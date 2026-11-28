@@ -461,3 +461,76 @@ def check_text(value, what):
         raise ContractRefusal("integrity", "schema",
                               f"{what} is text; this is {name_value(value)}")
     return value
+
+
+def retain_request(request, *, path=None, place=None):
+    """Persist client operands before dispatch; an existing file is immutable.
+
+    A complete fsynced file is published with link(2), so concurrent clients
+    cannot observe a partial document or overwrite another client's UUID.
+    """
+    import os
+    import tempfile
+    import uuid
+    from baton_v12.job_manager import creation
+
+    request = json.loads(json.dumps(request))
+    explicit = request["task"].get("job_id")
+    named = explicit
+    if path is None:
+        named = explicit or str(uuid.uuid4())
+        creation.ordinary_uuid(named)
+        base = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state")))
+        path = base / "baton-v12/creation-requests" / (named + ".json")
+    path = Path(path).absolute()
+
+    def sync_directory(directory):
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    def existing():
+        with path.open(encoding="utf-8") as stream:
+            held = json.load(stream)
+            os.fsync(stream.fileno())
+        sync_directory(path.parent)
+        candidate = json.loads(json.dumps(request))
+        candidate["task"].setdefault("job_id", held["request"]["task"]["job_id"])
+        creation.intent_of(candidate)
+        if held != {"request": candidate, "place": place}:
+            raise ContractRefusal("refused", "precondition",
+                                  "retained creation operands differ; use the original operands or a new UUID and request file")
+        return candidate, path
+
+    if path.exists():
+        return existing()
+    if "job_id" not in request["task"]:
+        request["task"]["job_id"] = named or str(uuid.uuid4())
+    creation.intent_of(request)
+    missing = []
+    directory = path.parent
+    while not directory.exists():
+        missing.append(directory)
+        directory = directory.parent
+    for directory in reversed(missing):
+        directory.mkdir(exist_ok=True)
+        sync_directory(directory.parent)
+    descriptor, temporary = tempfile.mkstemp(prefix=".creation-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump({"request": request, "place": place}, stream, sort_keys=True, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            # The winner's UUID replaces only an omitted caller UUID.
+            if explicit is None:
+                request["task"].pop("job_id", None)
+            return existing()
+        sync_directory(path.parent)
+    finally:
+        os.unlink(temporary)
+    return request, path

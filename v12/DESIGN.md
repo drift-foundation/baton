@@ -159,6 +159,18 @@ constraints change that specification and must not silently reinterpret earlier
 attempts or their evidence. These terms distinguish intent, execution setup and
 actual execution; they do not prescribe additional schema objects or manifests.
 
+Owner ruling 2026-11-28 (M386851), ordinary creation: the client MUST
+create a UUIDv4 using operating-system cryptographic randomness and durably
+retain that UUID and the original creation operands before first dispatch.
+The manager MUST require that UUID and a nonblank display name. Distinct UUIDs
+may share a name; a name neither reserves nor selects a Job. Exact retries,
+including after a lost reply or restart, MUST resolve the same Job and Work
+and return the full original durable receipt without additional effects.
+Changed intent under that UUID MUST refuse before additional effects. An
+interrupted reservation MUST resume under exclusive instance ownership.
+Document-level multi-Job submission replay remains independent. Store migration,
+existing-name backfill and general UUID cutover are separately selected work.
+
 **ID-2.** Route, Handler and Next answer different questions: who may claim, who
 currently holds the claim, and where the result should go. Only a successful
 atomic claim authorizes assignment execution. Ready, offered, reserved, heartbeating

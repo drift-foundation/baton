@@ -61,6 +61,13 @@ from tools.fresh_attempt_ports import BindingRefusal
 from tests.tools import test_bootstrap
 
 
+def fixture_job_id(name):
+    """Deterministic UUIDv4-shaped operands for tests, never client generation."""
+    import hashlib
+    import uuid
+    return str(uuid.UUID(bytes=name.encode()[:12].ljust(12, b"\0") + hashlib.sha256(name.encode()).digest()[:4], version=4))
+
+
 class ConnectedCreationCase(test_bootstrap.ValidFixture):
     """One really installed instance, and the real command against it.
 
@@ -120,6 +127,9 @@ class ConnectedCreationCase(test_bootstrap.ValidFixture):
                 "--task", task, "--statement", statement,
                 "--acceptance", "The CLI creates a bound, servable Job.",
                 "--work-scope", "v12/python/tools/job_manager.py"]
+        named.setdefault("job_id", fixture_job_id("job-" + task))
+        import uuid
+        named.setdefault("request_file", os.path.join(self.root, "request-" + str(uuid.uuid4()) + ".json"))
         for name, value in named.items():
             held += ["--" + name.replace("_", "-"), str(value)]
         return held
@@ -172,7 +182,7 @@ class ConnectedCreationCase(test_bootstrap.ValidFixture):
         return {one["job_id"]: one
                 for one in self.configuration().get("job_bindings") or []}
 
-    def job_work(self, job_id="job-cli-first"):
+    def job_work(self, job_id=fixture_job_id("job-cli-first")):
         """W386365: the Work an ordinary Job is created under -- its own,
         named from this instance's Authority and the Job identity."""
         from baton_v12.job_manager import creation
@@ -526,7 +536,7 @@ class TheInstallerInputIsOwnedOrRefused(ConnectedCreationCase):
         self.assertTrue(os.path.isfile(self.inputs_place()))
         self.assertFalse(os.path.islink(self.inputs_place()))
         # AND THE CREATION OVER IT STILL WORKS.
-        self.assertEqual(self.answered()["job_id"], "job-cli-first")
+        self.assertEqual(self.answered()["job_id"], fixture_job_id("job-cli-first"))
 
     def test_a_successful_install_owns_the_document_it_wrote(self):
         """And it is a regular file this install created, not a link."""
@@ -550,7 +560,7 @@ class TheConnectedCreation(ConnectedCreationCase):
     def test_the_command_creates_binds_and_submits_one_job(self):
         self.installed()
         held = self.answered()
-        self.assertEqual(held["job_id"], "job-cli-first")
+        self.assertEqual(held["job_id"], fixture_job_id("job-cli-first"))
         # W386365: ITS OWN WORK, not the one the install's Job runs under.
         self.assertEqual(held["work_id"], self.job_work())
         self.assertNotEqual(held["work_id"], self.work)
@@ -562,22 +572,22 @@ class TheConnectedCreation(ConnectedCreationCase):
         self.assertTrue(held["source"]["input_digest"].startswith("sha256:"))
         # THE BINDING IS PUBLISHED INTO THE CONFIGURATION.
         bound = self.bindings()
-        self.assertIn("job-cli-first", bound)
-        self.assertEqual(bound["job-cli-first"]["job_work_id"],
+        self.assertIn(fixture_job_id("job-cli-first"), bound)
+        self.assertEqual(bound[fixture_job_id("job-cli-first")]["job_work_id"],
                          self.job_work())
         self.assertEqual(bound["job-a"]["job_work_id"], self.work)
-        self.assertEqual(bound["job-cli-first"]["source_worker_id"], "impl-a")
+        self.assertEqual(bound[fixture_job_id("job-cli-first")]["source_worker_id"], "impl-a")
         # AND INTO THE INSTALL DOCUMENT, additively: the Job the install
         # already named is still there.
         named = [one["job_id"] for one in self.install_document()["jobs"]]
-        self.assertEqual(named, ["job-a", "job-cli-first"])
+        self.assertEqual(named, ["job-a", fixture_job_id("job-cli-first")])
         # THE SUBMISSION IS ADMITTED and the Job carries its own task.
         store, creation = self.rows()
-        self.assertEqual(held["submission_id"], "sub-job-cli-first")
-        task = creation.job_task_of(store, "job-cli-first")
+        self.assertEqual(held["submission_id"], "sub-" + fixture_job_id("job-cli-first"))
+        task = creation.job_task_of(store, fixture_job_id("job-cli-first"))
         self.assertIsNotNone(task)
         document = json.loads(task)
-        self.assertEqual(document["task_id"], "job-cli-first")
+        self.assertEqual(document["task_id"], fixture_job_id("job-cli-first"))
         self.assertIn("The first CLI task.", document["instructions"])
         # AND EVERY RESOLVED STAGE HAS A WORKER THAT CAN SERVE IT.
         self.assertEqual(held["servable"],
@@ -600,22 +610,22 @@ class TheConnectedCreation(ConnectedCreationCase):
                          said.getvalue())
         answer = json.loads(said.getvalue())
         store, creation = self.rows()
-        verified = json.loads(creation.job_task_of(store, "job-cli-verified"))
-        plain = json.loads(creation.job_task_of(store, "job-cli-first"))
+        verified = json.loads(creation.job_task_of(store, fixture_job_id("job-cli-verified")))
+        plain = json.loads(creation.job_task_of(store, fixture_job_id("job-cli-first")))
         self.assertEqual(verified["verification"],
                          ["python3", "-c", "raise SystemExit(3)"])
         self.assertEqual(plain["verification"],
                          ["python3", "-c", "raise SystemExit(0)"])
         self.assertIn("The verified task.", verified["instructions"])
         self.assertNotEqual(verified["instructions"], plain["instructions"])
-        self.assertEqual(answer["job_id"], "job-cli-verified")
+        self.assertEqual(answer["job_id"], fixture_job_id("job-cli-verified"))
         self.assertEqual(sorted(self.bindings()),
-                         ["job-a", "job-cli-first", "job-cli-verified"])
+                         sorted(["job-a", fixture_job_id("job-cli-first"), fixture_job_id("job-cli-verified")]))
         # THE SAME COMMAND AGAIN CONVERGES; another verification is refused.
         said = io.StringIO()
         self.assertEqual(job_manager.main(argv, stream=said), 0)
         self.assertEqual(json.loads(said.getvalue())["job_id"],
-                         "job-cli-verified")
+                         fixture_job_id("job-cli-verified"))
         changed = argv[:-1] + ["raise SystemExit(4)"]
         with self.assertRaises(ContractRefusal):
             job_manager.main(changed, stream=io.StringIO())
@@ -626,12 +636,12 @@ class TheConnectedCreation(ConnectedCreationCase):
         self.answered()
         self.answered(task="cli-second", statement="The second CLI task.")
         named = [one["job_id"] for one in self.install_document()["jobs"]]
-        self.assertEqual(named, ["job-a", "job-cli-first", "job-cli-second"])
+        self.assertEqual(named, ["job-a", fixture_job_id("job-cli-first"), fixture_job_id("job-cli-second")])
         self.assertEqual(sorted(self.bindings()),
-                         ["job-a", "job-cli-first", "job-cli-second"])
+                         sorted(["job-a", fixture_job_id("job-cli-first"), fixture_job_id("job-cli-second")]))
         store, creation = self.rows()
-        first = json.loads(creation.job_task_of(store, "job-cli-first"))
-        second = json.loads(creation.job_task_of(store, "job-cli-second"))
+        first = json.loads(creation.job_task_of(store, fixture_job_id("job-cli-first")))
+        second = json.loads(creation.job_task_of(store, fixture_job_id("job-cli-second")))
         self.assertNotEqual(first["instructions"], second["instructions"])
 
 
@@ -892,8 +902,8 @@ class TheReusableInstanceServesDefinedJobs(ConnectedCreationCase):
             self.assertEqual(job_manager.main(argv, stream=said), 0,
                              said.getvalue())
         store, creation = self.rows()
-        one = json.loads(creation.job_task_of(store, "job-labels-one"))
-        two = json.loads(creation.job_task_of(store, "job-labels-two"))
+        one = json.loads(creation.job_task_of(store, fixture_job_id("job-labels-one")))
+        two = json.loads(creation.job_task_of(store, fixture_job_id("job-labels-two")))
         self.assertIn("The first slice.", one["instructions"])
         self.assertIn("The second slice.", two["instructions"])
         self.assertEqual(one["verification"],
@@ -901,15 +911,15 @@ class TheReusableInstanceServesDefinedJobs(ConnectedCreationCase):
         self.assertEqual(two["verification"],
                          ["python3", "-c", "raise SystemExit(2)"])
         self.assertEqual(sorted(self.bindings()),
-                         ["job-labels-one", "job-labels-two"])
-        bound = self.bindings()["job-labels-one"]
+                         [fixture_job_id("job-labels-one"), fixture_job_id("job-labels-two")])
+        bound = self.bindings()[fixture_job_id("job-labels-one")]
         self.assertEqual(bound["line_declared_base"], self.BASE)
         self.assertEqual(bound["source_worker_id"], "impl-a")
         self.assertEqual(json.dumps(self.configuration()["workers"],
                                     sort_keys=True), configured)
         self.assertEqual(
             {one["job_id"] for one in self.install_document()["jobs"]},
-            {"job-labels-one", "job-labels-two"})
+            {fixture_job_id("job-labels-one"), fixture_job_id("job-labels-two")})
         # EACH JOB'S OWN WORK WAS CREATED ON THE DEPLOYMENT'S OWN
         # IMPLEMENTATION ROUTE -- the one its bootstrap registered impl-a on
         # -- and the review handoff route the implementation worker carries
@@ -918,12 +928,12 @@ class TheReusableInstanceServesDefinedJobs(ConnectedCreationCase):
         # W386365: two Jobs, two Works; the Work the manifests were installed
         # against is a name no Job uses and is never created.
         held = authority()
-        one_work = self.job_work("job-labels-one")
-        two_work = self.job_work("job-labels-two")
+        one_work = self.job_work(fixture_job_id("job-labels-one"))
+        two_work = self.job_work(fixture_job_id("job-labels-two"))
         self.assertNotEqual(one_work, two_work)
-        self.assertEqual(self.bindings()["job-labels-one"]["job_work_id"],
+        self.assertEqual(self.bindings()[fixture_job_id("job-labels-one")]["job_work_id"],
                          one_work)
-        self.assertEqual(self.bindings()["job-labels-two"]["job_work_id"],
+        self.assertEqual(self.bindings()[fixture_job_id("job-labels-two")]["job_work_id"],
                          two_work)
         self.assertIsNone(held.work_creation(derived))
         for made in (one_work, two_work):
@@ -946,7 +956,7 @@ class TheReusableInstanceServesDefinedJobs(ConnectedCreationCase):
             self.assertIn(name, bound.sessions, name)
         shown = status(job_store, bound, observed_at=fixtures.NOW)
         self.assertEqual(sorted(one["job_id"] for one in shown["jobs"]),
-                         ["job-labels-one", "job-labels-two"])
+                         [fixture_job_id("job-labels-one"), fixture_job_id("job-labels-two")])
         self.assertEqual(engine.vectors, [])
         # ONE REAL SWEEP CLAIMS THE FIRST JOB'S IMPLEMENTATION THROUGH THE
         # AUTHORITY -- the claim native-labels-3 refused -- and dispatches it
@@ -982,9 +992,9 @@ class TheReusableInstanceServesDefinedJobs(ConnectedCreationCase):
         # honestly queued behind it, not refused and not dispatched.
         self.assertEqual({job_id: stage["state"]
                           for job_id, stage in stages.items()},
-                         {"job-labels-one": "waiting",
-                          "job-labels-two": "queued"}, stages)
-        dispatched = ["job-labels-one"]
+                         {fixture_job_id("job-labels-one"): "waiting",
+                          fixture_job_id("job-labels-two"): "queued"}, stages)
+        dispatched = [fixture_job_id("job-labels-one")]
         for _ in range(4):
             reconcile(job_store, bound, now=fixtures.NOW)
             sweep(job_store, bound, now=fixtures.NOW)
@@ -1231,8 +1241,8 @@ class TheReusableInstanceComposesHandoffCapableWorkers(
         for work_id in (self.owned["authority_uuid"][:8] + "-W1", self.work):
             with self.assertRaises(Exception):
                 authority.project_work(work_id)
-        # AND THE SAME LANES STILL SERVE AN ORDINARY DEFAULT-TEMPLATE JOB.
-        held = self.answered()
+        # A changed template is a new intent and needs a fresh UUID.
+        held = self.answered(job_id=fixture_job_id("default-template"))
         self.assertEqual(held["template"]["origin"], "configured-default")
 
     def test_the_declared_contract_is_held_again_at_dispatch(self):
@@ -1414,23 +1424,23 @@ class TheSameIntentConverges(ConnectedCreationCase):
         self.assertEqual(json.dumps(self.configuration(), sort_keys=True),
                          before)
         named = [one["job_id"] for one in self.install_document()["jobs"]]
-        self.assertEqual(named, ["job-a", "job-cli-first"])
+        self.assertEqual(named, ["job-a", fixture_job_id("job-cli-first")])
         store, creation = self.rows()
         self.assertEqual(
             [one["job_id"] for one in creation.created_job_rows(store)],
-            ["job-cli-first"])
+            [fixture_job_id("job-cli-first")])
 
     def test_a_changed_intent_under_the_same_job_refuses(self):
         self.installed()
         self.answered()
         refusal, _said = self.refused(statement="A DIFFERENT statement.")
-        self.assertIn("job-cli-first", str(refusal))
+        self.assertIn(fixture_job_id("job-cli-first"), str(refusal))
         # AND THE FIRST CREATION IS UNTOUCHED.
         store, creation = self.rows()
-        document = json.loads(creation.job_task_of(store, "job-cli-first"))
+        document = json.loads(creation.job_task_of(store, fixture_job_id("job-cli-first")))
         self.assertIn("The first CLI task.", document["instructions"])
         named = [one["job_id"] for one in self.install_document()["jobs"]]
-        self.assertEqual(named, ["job-a", "job-cli-first"])
+        self.assertEqual(named, ["job-a", fixture_job_id("job-cli-first")])
 
 
 class AnInterruptedPublicationIsRecoverable(ConnectedCreationCase):
@@ -1456,24 +1466,24 @@ class AnInterruptedPublicationIsRecoverable(ConnectedCreationCase):
         # THE INSTALL DOCUMENT NAMES THE JOB AND THE CONFIGURATION DOES NOT:
         # the harmless direction, truthfully recorded.
         named = [one["job_id"] for one in self.install_document()["jobs"]]
-        self.assertEqual(named, ["job-a", "job-cli-first"])
-        self.assertNotIn("job-cli-first", self.bindings())
+        self.assertEqual(named, ["job-a", fixture_job_id("job-cli-first")])
+        self.assertNotIn(fixture_job_id("job-cli-first"), self.bindings())
         # AND NOTHING WAS SUBMITTED: no Job runs because of a half-published
         # binding. The Job's own task document IS already written -- the
         # reservation cut writes it, which is what makes the operation
         # replayable -- so what absence means here is the SUBMISSION's: no
         # stage row, nothing a scheduler could offer.
         store, creation = self.rows()
-        self.assertIsNotNone(creation.job_task_of(store, "job-cli-first"))
-        self.assertEqual(self.submitted("job-cli-first"), [])
+        self.assertIsNotNone(creation.job_task_of(store, fixture_job_id("job-cli-first")))
+        self.assertEqual(self.submitted(fixture_job_id("job-cli-first")), [])
         # THE SAME COMMAND AGAIN FINISHES IT, without a second entry.
         self.assertIs(bootstrap.prepare, held)
         answered = self.answered()
-        self.assertEqual(answered["job_id"], "job-cli-first")
+        self.assertEqual(answered["job_id"], fixture_job_id("job-cli-first"))
         self.assertEqual(
             [one["job_id"] for one in self.install_document()["jobs"]],
-            ["job-a", "job-cli-first"])
-        self.assertIn("job-cli-first", self.bindings())
+            ["job-a", fixture_job_id("job-cli-first")])
+        self.assertIn(fixture_job_id("job-cli-first"), self.bindings())
 
     def test_an_interruption_after_the_binding_is_finished_by_a_rerun(self):
         self.installed()
@@ -1488,16 +1498,16 @@ class AnInterruptedPublicationIsRecoverable(ConnectedCreationCase):
             with self.assertRaisesRegex(RuntimeError, "stopped the process"):
                 job_manager.main(self.argv(), stream=io.StringIO())
         # THE BINDING IS PUBLISHED AND NO SUBMISSION IS RECORDED.
-        self.assertIn("job-cli-first", self.bindings())
+        self.assertIn(fixture_job_id("job-cli-first"), self.bindings())
         store, creation = self.rows()
-        self.assertEqual(self.submitted("job-cli-first"), [])
+        self.assertEqual(self.submitted(fixture_job_id("job-cli-first")), [])
         operation.submission.submit = held
         # AND THE SAME COMMAND FINISHES IT, over the published binding.
         answered = self.answered()
-        self.assertEqual(answered["job_id"], "job-cli-first")
-        self.assertEqual(sorted(self.bindings()), ["job-a", "job-cli-first"])
+        self.assertEqual(answered["job_id"], fixture_job_id("job-cli-first"))
+        self.assertEqual(sorted(self.bindings()), sorted(["job-a", fixture_job_id("job-cli-first")]))
         self.assertEqual(
-            [one["kind"] for one in self.submitted("job-cli-first")],
+            [one["kind"] for one in self.submitted(fixture_job_id("job-cli-first"))],
             ["implementation", "review"])
 
 
@@ -1508,7 +1518,7 @@ class TheRefusalsAreTruthful(ConnectedCreationCase):
         self.installed()
         refusal, _said = self.refused(source="somewhere-else")
         self.assertIn("source selection is one of 'installed'", str(refusal))
-        self.assertNotIn("job-cli-first", self.bindings())
+        self.assertNotIn(fixture_job_id("job-cli-first"), self.bindings())
         self.assertEqual(
             [one["job_id"] for one in self.install_document()["jobs"]],
             ["job-a"])
@@ -1518,7 +1528,7 @@ class TheRefusalsAreTruthful(ConnectedCreationCase):
         refusal, _said = self.refused(
             template="baton.v12.job-template.nothing/9")
         self.assertIn("baton.v12.job-template.nothing/9", str(refusal))
-        self.assertNotIn("job-cli-first", self.bindings())
+        self.assertNotIn(fixture_job_id("job-cli-first"), self.bindings())
         self.assertEqual(
             [one["job_id"] for one in self.install_document()["jobs"]],
             ["job-a"])
@@ -1531,7 +1541,7 @@ class TheRefusalsAreTruthful(ConnectedCreationCase):
         """
         self.installed()
         refusal, _said = self.refused(provider_turn_seconds=0)
-        self.assertNotIn("job-cli-first", self.bindings())
+        self.assertNotIn(fixture_job_id("job-cli-first"), self.bindings())
         self.assertEqual(
             [one["job_id"] for one in self.install_document()["jobs"]],
             ["job-a"])
@@ -1570,7 +1580,7 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
 
     # W386365: the Work under test is the created Job's own. `created_as` is the Job
     # identity the case creates under; `minted_under` moves it.
-    created_as = "job-cli-first"
+    created_as = fixture_job_id("job-cli-first")
 
     @property
     def minted(self):
@@ -1683,7 +1693,7 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         from baton_v12.job_manager import creation as creating
         self.assertEqual(
             authority.work_creation(self.minted)["operation_id"],
-            creating.work_operation_id("job-cli-first", self.minted))
+            creating.work_operation_id(fixture_job_id("job-cli-first"), self.minted))
         # AND THE SAME REQUEST AGAIN REACHES THE SAME PLACE rather than
         # refusing about labels the Work already carries.
         again = self.stopped(self.labelled("Release-Foo", "V12"))
@@ -1710,8 +1720,8 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         authority = self.authority()
         self.assertEqual(authority.labels_of(self.minted), [])
         self.assertEqual(authority.work_label_events(self.minted), [])
-        self.assertNotIn("job-cli-first", self.bindings())
-        self.assertEqual(self.submitted("job-cli-first"), [])
+        self.assertNotIn(fixture_job_id("job-cli-first"), self.bindings())
+        self.assertEqual(self.submitted(fixture_job_id("job-cli-first")), [])
 
     def test_the_work_verb_is_how_a_reused_works_labels_are_added(self):
         """The refusal's own guidance, carried out through the real command."""
@@ -1736,10 +1746,9 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         again = self.stopped(self.labelled("v12"))
         self.assertIn("was not made by this creation", str(again))
         self.assertEqual(self.authority().labels_of(self.minted), ["v12"])
-        held = self.made(self.argv())
-        self.assertEqual(held["work"]["state"], "reused")
-        self.assertEqual(held["work"]["requested_labels"], [])
-        self.assertIn("job-cli-first", self.bindings())
+        changed = self.stopped(self.argv())
+        self.assertIn("DIFFERENT intent", str(changed))
+        self.assertNotIn(fixture_job_id("job-cli-first"), self.bindings())
         code, said = self.work_verb("list", "--label", "v12")
         self.assertEqual(json.loads(said)["work"], [self.minted])
 
@@ -1752,10 +1761,11 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         from baton_v12.authority import identity as grammar
         from baton_v12.job_manager import creation as creating
 
+        name, job_id = job_id, fixture_job_id(job_id)
         self.created_as = job_id
         self.installed(jobs=[], line_declared_base="a" * 40,
                        canonical_target_id="target-1")
-        refusal = self.stopped(self.labelled(*labels, job_id=job_id))
+        refusal = self.stopped(self.labelled(*labels, task=name, job_id=job_id))
         self.assertIn("is RESERVED", str(refusal))
         self.assertIn("reported no binding", str(refusal))
         authority = self.authority()
@@ -1769,25 +1779,25 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
                           in module.created_job_rows(store)], ["intended"])
         # AND THE SAME REQUEST AGAIN REACHES THE SAME PLACE: the record names
         # this creation, however the Job is spelled.
-        again = self.stopped(self.labelled(*labels, job_id=job_id))
+        again = self.stopped(self.labelled(*labels, task=name, job_id=job_id))
         self.assertIn("reported no binding", str(again))
         self.assertNotIn("label-work", str(again))
         self.assertEqual(authority.labels_of(self.minted), sorted(labels))
         return record
 
-    def test_a_130_character_job_id_mints_the_work_with_labels(self):
+    def test_a_130_character_name_mints_the_work_with_labels(self):
         self.minted_under("j" * 130, "v12")
 
-    def test_a_160_character_job_id_mints_the_work_without_labels(self):
+    def test_a_160_character_name_mints_the_work_without_labels(self):
         self.minted_under("j" * 160)
 
-    def test_a_job_id_longer_than_the_opaque_limit_mints_the_work(self):
+    def test_a_name_longer_than_the_opaque_limit_mints_the_work(self):
         self.minted_under("job-" + "x" * 300, "hot", "v12")
 
-    def test_a_job_id_outside_the_opaque_grammar_mints_the_work(self):
+    def test_a_name_outside_the_opaque_grammar_mints_the_work(self):
         self.minted_under("job/segment", "v12")
 
-    def test_a_job_id_with_a_space_mints_the_work_without_labels(self):
+    def test_a_name_with_a_space_mints_the_work_without_labels(self):
         self.minted_under("job with space")
 
     def test_distinct_job_ids_mint_under_distinct_identities(self):
@@ -1827,8 +1837,7 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         self.assertNotIn("Nothing was reserved", str(again))
         self.assertNotIn("repeat this creation without --label", str(again))
         collided = self.stopped(self.argv())
-        self.assertIn("already recorded with a different kind or signature",
-                      str(collided))
+        self.assertIn("DIFFERENT intent", str(collided))
         code, said = self.work_verb(
             "unlabel-work", "--participant", "baton.slaw",
             "--work", self.minted, "--operation-id", "labels-2",
@@ -1839,7 +1848,7 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         self.assertIn("reported no binding", str(third))
         self.assertNotIn("label-work", str(third))
         self.assertNotIn("minted the Work", str(third))
-        self.assertEqual(self.submitted("job-cli-first"), [])
+        self.assertEqual(self.submitted(fixture_job_id("job-cli-first")), [])
 
     def test_the_restoring_acts_at_full_capacity_run_in_the_named_order(
             self):
@@ -1907,7 +1916,7 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         self.assertNotIn("minted the Work", str(third))
         self.assertNotIn("label-work", str(third))
         self.assertEqual(self.authority().labels_of(self.minted), minted)
-        self.assertEqual(self.submitted("job-cli-first"), [])
+        self.assertEqual(self.submitted(fixture_job_id("job-cli-first")), [])
         record = self.authority().work_creation(self.minted)
         self.assertEqual(len(self.authority().work_label_events(self.minted)),
                          MAX_LABELS + 4)
@@ -1920,7 +1929,7 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         # W386365: the Job's own Work was not made, which is the stronger
         # form of "carries no label".
         self.assertIsNone(self.authority().work_creation(self.minted))
-        self.assertNotIn("job-cli-first", self.bindings())
+        self.assertNotIn(fixture_job_id("job-cli-first"), self.bindings())
         self.assertEqual(
             [one["job_id"] for one in self.install_document()["jobs"]],
             ["job-a"])
@@ -1932,7 +1941,7 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
                 refusal = self.stopped(self.labelled(bad))
                 self.assertIn("a Work label is 1 to 64 characters",
                               str(refusal))
-        self.assertNotIn("job-cli-first", self.bindings())
+        self.assertNotIn(fixture_job_id("job-cli-first"), self.bindings())
         self.assertEqual(
             [one["job_id"] for one in self.install_document()["jobs"]],
             ["job-a"])

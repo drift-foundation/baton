@@ -8,8 +8,8 @@ does all of that, once, inside the guard.
 
 One row per Job identity. An identical request finds its row; a different
 request under the same identity is refused before any Job exists; a refused
-request asked again is queued again, because a refusal before the reservation
-leaves nothing behind and the direct command may likewise be repeated.
+request asked again with identical operands is queued again. A recorded UUID
+retains its original intent even when the request was refused.
 """
 import json
 
@@ -62,29 +62,24 @@ def _place(place):
 def record(store, request, place):
     """Record what was asked, or find it. Answers the request's snapshot.
 
-    W386365 review R1: THE ROW RESERVES THE JOB IDENTITY while its request is
-    pending or created, on both paths, so a different intent is refused here
-    before anything is created. A REFUSED request reserves nothing -- its
-    creation was refused, and a refusal before the reservation leaves the
-    identity free, which is what an operator is told to rely on -- so the same
-    request asked again is queued again, and a different one replaces it. If
-    the refused creation had already reserved the Job, the creation's own
-    reservation still refuses a different intent, in its own words.
+    The row binds the UUID to the original intent in every state. A refused
+    exact request can be queued again after its prerequisite is repaired;
+    different intent requires a fresh UUID, even before Job reservation.
 
-    `attempts` counts every recording under this Job identity, replacements
-    included, so a request asked again after another one replaced it never
-    reuses an earlier act's identity.
+    `attempts` counts each requeue so late performers cannot settle another
+    attempt. Historical replacement receipts remain readable.
     """
     intent = creation.intent_of(request)
     place = _place(place)
+    if "work_route" in intent["request"] and intent["request"]["work_route"] != place["route"]:
+        _refuse("the requested Work route differs from the creation's instance operands")
     named = request_id(intent["job_id"], intent["request_digest"])
     held = status(store, intent["job_id"])
-    replacing = held is not None and held["request_digest"] != intent["request_digest"]
-    if replacing and held["state"] != "refused":
+    if held is not None and held["request_digest"] != intent["request_digest"]:
         _refuse(f"Job {name_value(intent['job_id'])} already has a recorded creation request for a DIFFERENT intent "
                 f"({name_value(held['request_digest'])}; this one is {name_value(intent['request_digest'])}). Nothing was "
                 f"recorded. Create the changed intent under another Job identity")
-    if held is not None and not replacing and held["state"] != "refused":
+    if held is not None and held["state"] != "refused":
         return attempt_status(store, intent["job_id"], named, held["attempts"], place=place)
     attempt = 1 if held is None else held["attempts"] + 1
     document = canonical_text({"request": intent["request"], "place": place})
@@ -92,12 +87,11 @@ def record(store, request, place):
     def perform(connection):
         now = store._now()
         row = _row(connection, intent["job_id"])
-        # A COMPLETED CREATION MADE WITHOUT A REQUEST -- every one before
-        # requests existed -- holds its identity too. Read inside this
-        # transaction, so it cannot complete between the caller's replay and
-        # this row. A reservation that never completed is left to the
-        # creation's own comparison, which refuses in its own words.
-        made = connection.execute("SELECT request_digest FROM template_jobs WHERE job_id=? AND state='created'",
+        if row is not None and json.loads(row["document"])["place"] != place:
+            _refuse("the UUID has different recorded instance operands or Work route; repeat the original operands")
+        # Direct creations and incomplete reservations bind the UUID too.
+        # Recheck inside this transaction before recording a queued request.
+        made = connection.execute("SELECT request_digest FROM template_jobs WHERE job_id=?",
                                   (intent["job_id"],)).fetchone()
         if made is not None and made["request_digest"] != intent["request_digest"]:
             _refuse(f"Job {name_value(intent['job_id'])} is already the creation of a DIFFERENT request "
@@ -106,15 +100,10 @@ def record(store, request, place):
         if attempt == 1 and row is None:
             connection.execute("INSERT INTO creation_requests (request_id, job_id, request_digest, document, state, attempts, recorded_at) "
                                "VALUES (?,?,?,?,'pending',1,?)", (named, intent["job_id"], intent["request_digest"], document, now))
-        elif row is not None and row["state"] == "refused" and row["attempts"] == attempt - 1:
-            if row["request_id"] != named:
-                connection.execute("DELETE FROM creation_requests WHERE request_id=? AND state='refused'", (row["request_id"],))
-                connection.execute("INSERT INTO creation_requests (request_id, job_id, request_digest, document, state, attempts, recorded_at) "
-                                   "VALUES (?,?,?,?,'pending',?,?)", (named, intent["job_id"], intent["request_digest"], document,
-                                                                      attempt, now))
-            else:
-                connection.execute("UPDATE creation_requests SET state='pending', attempts=?, document=?, recorded_at=?, answered_at=NULL, "
-                                   "answer=NULL WHERE request_id=?", (attempt, document, now, named))
+        elif (row is not None and row["state"] == "refused" and row["attempts"] == attempt - 1
+              and row["request_id"] == named and row["request_digest"] == intent["request_digest"]):
+            connection.execute("UPDATE creation_requests SET state='pending', attempts=?, document=?, recorded_at=?, answered_at=NULL, "
+                               "answer=NULL WHERE request_id=?", (attempt, document, now, named))
         else:
             _refuse(f"the creation request for Job {name_value(intent['job_id'])} changed while it was being recorded; "
                     f"run the same command again")
@@ -134,8 +123,8 @@ def attempt_status(store, job_id, named, attempt, *, place=None):
                     "repeat the recorded command")
         return _snapshot(row)
 
-    # Only a refusal frees a row for replacement. Keep answering the caller
-    # that submitted it from that attempt's immutable settlement receipt.
+    # An exact requeue (or a historical replacement) must not hide an earlier
+    # attempt's immutable refusal receipt.
     signature = job_signature(ANSWER_KIND, {"request_id": named, "attempt": attempt, "state": "refused"})
     found, receipt = store.replay(f"{ANSWER_KIND}:{named}:{attempt}:refused", signature, kind=ANSWER_KIND)
     if found and receipt.get("answer"):

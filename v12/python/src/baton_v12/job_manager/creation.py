@@ -84,6 +84,7 @@ recorded, bound, servable Job.
 
 import json
 import sqlite3
+import uuid
 
 from ..contracts import ContractRefusal, digest
 from ..contracts.errors import name_value, sample_of
@@ -98,7 +99,7 @@ __all__ = ["generated_work_id", "intent_of", "job_work_of",
            "ACQUIRE_KIND", "CREATE_KIND", "DERIVATION_MEMBERS",
            "INSTALLED_SOURCE", "INTENT_KIND", "PROFILE_MEMBERS",
            "create_operation_id", "create_template_job", "created_job_of",
-           "created_job_rows", "intent_operation_id", "job_id_for",
+           "created_job_rows", "intent_operation_id",
            "job_task_of", "resolution_of", "submission_id_for"]
 
 INTENT_KIND = "template_job.intend"
@@ -144,14 +145,15 @@ def create_operation_id(job_id):
     return f"{CREATE_KIND}:{job_id}"
 
 
-def job_id_for(task_id):
-    """The Job identity a request that states none resolves to.
-
-    DERIVED FROM WHAT THE CALLER DID NAME rather than invented, so an operator
-    never has to make up a second name for one task. `fresh_attempt` derives
-    its successor the same way and for the same reason.
-    """
-    return f"job-{boundaries.identity(task_id, 'a task id')}"
+def ordinary_uuid(value):
+    """Only the canonical OS-random UUIDv4 wire shape is admitted."""
+    try:
+        parsed = uuid.UUID(value) if type(value) is str else None
+    except ValueError:
+        parsed = None
+    if parsed is None or parsed.version != 4 or str(parsed) != value:
+        _refuse("an ordinary Job id must be a canonical UUIDv4")
+    return value
 
 
 def submission_id_for(job_id):
@@ -216,6 +218,9 @@ def create_template_job(store, operations, *, request, derivation,
         return value
 
     with ownership.held() as owner, ownership.invocation(operands["job_id"]):
+        found, value = _recorded(store, operands)
+        if found:
+            return value
         # DERIVED AND RESOLVED EXACTLY ONCE, INSIDE THE GUARD. The derivation
         # reads this instance's own configuration, and the one writer that
         # could change it is a manager whose guard this now holds -- so there
@@ -235,6 +240,7 @@ def create_template_job(store, operations, *, request, derivation,
         # signature of every creation, labelled or not, for a fact the digest
         # already carries.
         held = dict(operands,
+                    display_name=asked["task"]["task_id"],
                     work_id=resolution["task"]["work_id"],
                     template_version=resolution["template"]["version"],
                     labels=asked["labels"],
@@ -429,14 +435,13 @@ def _asked(request):
     `baton.v12.job-template-request/1` member by member, including the two
     scopes, the acceptance list and the permitted overrides -- so this takes
     exactly that document and adds the one thing a creation needs and a pure
-    resolution does not: the request may omit the identities this operation
-    derives.
+    resolution does not: a client-retained UUID and required display name.
 
     WHAT IS OMITTED HERE AND SUPPLIED LATER. `work_id` is the DEPLOYMENT's --
     the configured workers hold a Work in their own input manifests and
     `_disagreements` compares against it, so a caller naming one would be
     choosing which installed workers can serve the Job it is creating. The
-    `job_id` may be derived from the task id. Everything else is the caller's
+    `job_id` is the client-retained UUIDv4. Everything else is the caller's
     and travels verbatim into the resolution.
     """
     taken = boundaries.document(
@@ -444,16 +449,18 @@ def _asked(request):
         required=("schema", "task", "source_selection", "scope",
                   "acceptance"),
         optional=("template", "overrides", "control", "verification",
-                  "labels", "implementation_worker"))
+                  "labels", "implementation_worker", "work_route"))
     if taken["schema"] != templates.REQUEST_SCHEMA:
         _refuse(f"an ordinary Job creation request is "
                 f"{name_value(templates.REQUEST_SCHEMA)}, the resolver's own "
                 f"request contract; this is "
                 f"{name_value(taken['schema'])}")
     task = boundaries.document(taken["task"], "a creation request's task",
-                               required=("task_id", "statement"),
-                               optional=("job_id", "submission_id"))
-    boundaries.identity(task["task_id"], "a task id")
+                               required=("task_id", "statement", "job_id"),
+                               optional=("submission_id",))
+    boundaries.text(task["task_id"], "a Job display name")
+    if not task["task_id"].strip():
+        _refuse("a Job display name must be nonblank")
     boundaries.text(task["statement"], "a task statement")
     # THE SOURCE SELECTION IS A CHOICE, NOT A DIGEST. A creation names WHICH
     # of this deployment's installed sources it runs against; the digests that
@@ -500,9 +507,7 @@ def _asked(request):
     # on the caller's intent. `work_id` is NOT among them: it is the
     # deployment's, and a creation that needed it to find its own journal
     # entry would be R2 again.
-    job_id = boundaries.identity(
-        task["job_id"] if "job_id" in task else job_id_for(task["task_id"]),
-        "a Job id")
+    job_id = ordinary_uuid(task["job_id"])
     submission_id = boundaries.identity(
         task["submission_id"] if "submission_id" in task
         else submission_id_for(job_id), "a submission id")
@@ -528,6 +533,8 @@ def _asked(request):
     # ABSENT IS NOT THE SAME AS EMPTY. A request without the member says
     # nothing about labels, which is what every creation before this option
     # meant; the member is rewritten only when it is there.
+    if "work_route" in taken:
+        boundaries.text(taken["work_route"], "the requested Work route")
     if "implementation_worker" in taken:
         boundaries.identity(taken["implementation_worker"], "the selected implementation worker")
     labels = None
@@ -662,6 +669,7 @@ def _resolved(asked, derivation, held=None):
     request = dict(asked["request"])
     del request["source_selection"]
     request.pop("implementation_worker", None)
+    request.pop("work_route", None)
     # THE VERIFICATION IS THE TASK'S, NOT THE RESOLUTION'S: it reached the
     # worker through the composed task bytes above and is inside the Job's
     # input identity; the resolver's request contract does not carry it.
@@ -1029,8 +1037,8 @@ def _relabel_refused(store, authorization, operands):
     NOTHING IS SPENT. `_incomplete`'s promise -- fix what is named and run the
     same request again -- cannot hold for this refusal, because no repair
     makes a creation the author of Work it did not make; so the Job identity
-    is left unreserved and the guidance (label the Work as its own act, then
-    repeat this creation without --label) is runnable as written. A closed
+    has no Job reservation. Its queued request still binds its UUID; changed
+    operands require a fresh UUID. A closed
     Work is left to `_authorized`, which refuses it on its own terms.
 
     AND IT SPEAKS ONLY WHEN THERE IS NO RESERVATION (W385292 correction
@@ -1094,8 +1102,8 @@ def _relabel_sentence(operands, held, recorded):
             f"not apply -- whether the labels it names are new, already "
             f"carried or carried among others. Add them as their own "
             f"authorized act -- `baton-v12-stack work label-work --work "
-            f"{work_id} --label <value>` -- and repeat this creation without "
-            f"--label")
+            f"{work_id} --label <value>`; changed creation operands require a fresh UUID "
+            f"and retained request without --label")
 
 
 def _own_work_changed(operands, held):
@@ -1344,33 +1352,23 @@ def _reserved(store, operands, resolution, document, derived):
 def _acquired(store, operands, *, owner):
     """Take exclusive ownership of THIS creation's external effects.
 
-    `fresh_attempt._acquired`'s compare-and-swap, for its reason: a
-    reservation plus a replayable submission does not make the WORK BETWEEN
-    them happen once, and two identical concurrent requests both published a
-    binding. A holder continues its OWN interrupted work and nobody else's.
+    Reservation alone does not exclude simultaneous external effects. Both
+    ownership locks must be held; the new incarnation then records its
+    ownership and can continue an interrupted ordinary creation.
     """
     holder = _holder(store, owner)
     signature = job_signature(ACQUIRE_KIND,
                               dict(_intent_of(operands), holder=holder))
 
     def act(connection):
+        # The instance guard and per-UUID invocation lock are both held.
+        # Their kernel lifetime excludes the previous process; an incarnation
+        # string alone must not strand an interrupted ordinary creation.
         changed = connection.execute(
-            "UPDATE template_jobs SET holder = ? WHERE job_id = ? AND "
-            "(holder IS NULL OR holder = ?)",
-            (holder, operands["job_id"], holder)).rowcount
-        if changed == 0:
-            held = connection.execute(
-                "SELECT holder, state FROM template_jobs WHERE job_id = ?",
-                (operands["job_id"],)).fetchone()
-            _refuse(f"the creation of {name_value(operands['job_id'])} is "
-                    f"held by {name_value(held[0] if held else None)} and is "
-                    f"{name_value(held[1] if held else None)}; one creation "
-                    f"performs this identity's Work authorization, binding "
-                    f"and submission, and a second acting beside it would "
-                    f"publish them twice. Let that one finish, or re-run "
-                    f"under the same manager incarnation to continue its "
-                    f"interrupted work",
-                    category="refused", code="precondition")
+            "UPDATE template_jobs SET holder = ? WHERE job_id = ? AND state = 'intended'",
+            (holder, operands["job_id"])).rowcount
+        if changed != 1:
+            _refuse("the ordinary creation reservation is no longer pending")
         return {"job_id": operands["job_id"], "holder": holder}
 
     return store.transact(
@@ -1437,6 +1435,7 @@ def _completed(store, operands, *, resolution, derivation, work, bound,
         task=dict(resolution["task"]), source=dict(resolution["source"]),
         scope={"work": list(resolution["scope"]["work"]),
                "tests": list(resolution["scope"]["tests"])},
+        display_name=operands["display_name"],
         acceptance=list(resolution["acceptance"]),
         overrides={name: dict(value) for name, value
                    in resolution["overrides"].items()},

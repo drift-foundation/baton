@@ -45,6 +45,9 @@ NO LIVE EXECUTION OF ANY KIND. `--no-repositories` is passed, no Job is
 served, no runtime is started, no provider or credential is reached, and no
 version-control operation is performed by anything here.
 """
+from tests.tools.test_connected_creation import fixture_job_id
+
+import uuid
 import json
 import os
 from pathlib import Path
@@ -75,7 +78,7 @@ class PackagedCreationCase(connected.ConnectedCreationCase):
     """
 
     TASK = "pkg-first"
-    JOB = "job-pkg-first"
+    JOB = fixture_job_id("job-pkg-first")
     STATEMENT = "The task the packaged command was given."
     ACCEPTANCE = "The frozen command creates a bound, servable Job."
     SCOPE = "v12/python/tools/job_manager.py"
@@ -152,6 +155,8 @@ class PackagedCreationCase(connected.ConnectedCreationCase):
                 "--control", self.owned["control_store"],
                 "--authority", self.owned["authority_store"],
                 "--task", task or self.TASK,
+                "--job-id", fixture_job_id("job-" + (task or self.TASK)),
+                "--request-file", str(Path(self.root) / ("request-" + uuid.uuid4().hex + ".json")),
                 "--statement", statement or self.STATEMENT,
                 "--acceptance", self.ACCEPTANCE,
                 "--work-scope", self.SCOPE] + list(extra)
@@ -322,9 +327,9 @@ class TheFrozenCommandCreatesAnOrdinaryJob(PackagedCreationCase):
         self.packaged_answer()
         self.packaged_answer("pkg-second", "A second packaged task.")
         self.assertEqual(sorted(self.bindings()),
-                         ["job-a", self.JOB, "job-pkg-second"])
+                         sorted(["job-a", self.JOB, fixture_job_id("job-pkg-second")]))
         first = json.loads(self.job_task(self.JOB))
-        second = json.loads(self.job_task("job-pkg-second"))
+        second = json.loads(self.job_task(fixture_job_id("job-pkg-second")))
         self.assertNotEqual(first["instructions"], second["instructions"])
 
 
@@ -385,7 +390,7 @@ class TheFrozenCommandRefusesTruthfully(PackagedCreationCase):
             "--template", "baton.v12.job-template.not-shipped/9")
         self.assertIn("baton.v12.job-template.not-shipped/9", done.stderr)
         self.assertIn("is not one of them", done.stderr)
-        self.nothing_was_created("job-pkg-unknown")
+        self.nothing_was_created(fixture_job_id("job-pkg-unknown"))
 
     def test_an_unsupported_source_selection_is_refused_by_name(self):
         self.packaged_install()
@@ -395,7 +400,7 @@ class TheFrozenCommandRefusesTruthfully(PackagedCreationCase):
         self.assertIn("a creation's source selection is one of 'installed'",
                       done.stderr)
         self.assertIn("somewhere-else", done.stderr)
-        self.nothing_was_created("job-pkg-source")
+        self.nothing_was_created(fixture_job_id("job-pkg-source"))
 
     def test_an_operand_this_command_does_not_serve_is_refused(self):
         """AN UNPERMITTED OVERRIDE HAS NO OPERAND, which IS the enforcement.
@@ -421,7 +426,7 @@ class TheFrozenCommandRefusesTruthfully(PackagedCreationCase):
         # AND THE SUBCOMMANDS IN THAT USAGE ARE THIS BUILD'S OWN.
         self.assertIn("{submit,fresh-attempt,create,status,serve}",
                       done.stderr)
-        self.nothing_was_created("job-pkg-override")
+        self.nothing_was_created(fixture_job_id("job-pkg-override"))
 
     def test_the_permitted_override_reaches_the_resolved_limits(self):
         """AND THE ONE THAT IS PERMITTED IS HONOURED, end to end.

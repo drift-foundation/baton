@@ -18,6 +18,8 @@ must refuse.
 """
 
 import json
+import uuid
+import hashlib
 import threading
 import unittest
 from contextlib import contextmanager
@@ -40,7 +42,12 @@ else:
                           job, stage, submission)
 
 TASK = "w361912-a"
-JOB = "job-w361912-a"
+def fixture_uuid(name):
+    # Stable test operands only. Production clients use OS randomness.
+    return str(uuid.UUID(bytes=hashlib.sha256(name.encode()).digest()[:16], version=4))
+
+
+JOB = fixture_uuid("job-w361912-a")
 STATEMENT = "Create ordinary Jobs through manager-owned template admission."
 CRITERION = "A created Job is recorded, bound and servable."
 WORK_SCOPE = ("v12/python/src/baton_v12/job_manager/creation.py",)
@@ -69,6 +76,8 @@ def request(**named):
             "scope": {"work": list(WORK_SCOPE), "tests": list(TEST_SCOPE)},
             "acceptance": [CRITERION]}
     held.update(named)
+    if type(held.get("task")) is dict and "task_id" in held["task"]:
+        held["task"].setdefault("job_id", fixture_uuid("job-" + held["task"]["task_id"]))
     return held
 
 
@@ -396,7 +405,7 @@ class TheCreation(CreationCase):
                          templates.resolution_digest(stored))
         self.assertEqual(stored["task"]["statement"], STATEMENT)
         self.assertEqual(stored["acceptance"], [CRITERION])
-        self.assertIsNone(resolution_of(self.jobs, "job-nobody-created"))
+        self.assertIsNone(resolution_of(self.jobs, fixture_uuid("job-nobody-created")))
         self.assertEqual(held["template"]["version"],
                          templates.IMPLEMENTATION_REVIEW)
         self.assertEqual(held["template"]["origin"], "configured-default")
@@ -421,7 +430,7 @@ class TheCreation(CreationCase):
         self.assertEqual(rows[0]["work_id"], WORK_A)
         self.assertIsNotNone(rows[0]["created_at"])
         self.assertEqual(created_job_of(self.jobs, JOB)["job_id"], JOB)
-        self.assertIsNone(created_job_of(self.jobs, "job-nobody-created"))
+        self.assertIsNone(created_job_of(self.jobs, fixture_uuid("job-nobody-created")))
 
     def test_the_work_is_reused_rather_than_created(self):
         held = self.created()
@@ -631,7 +640,7 @@ class ReplayAndIdentity(CreationCase):
 
     def test_a_submission_identity_another_document_recorded_refuses(self):
         submit(self.jobs, submission(submission_id=f"sub-{JOB}",
-                                     jobs=[job("job-elsewhere", stages=[
+                                     jobs=[job(fixture_uuid("job-elsewhere"), stages=[
                                          stage("implementation", WORK_A)])]))
         caught = self.refused()
         self.assertIn(f"sub-{JOB}", caught.message)
@@ -645,11 +654,11 @@ class ReplayAndIdentity(CreationCase):
         self.assertEqual(self.rows()[0]["submission_id"], "sub-chosen")
 
     def test_a_chosen_job_identity_is_used_and_derived_otherwise(self):
-        self.assertEqual(creation.job_id_for(TASK), JOB)
+        self.assertEqual(request()["task"]["job_id"], JOB)
         held = self.created(request=request(
             task={"task_id": TASK, "statement": STATEMENT,
-                  "job_id": "job-chosen"}))
-        self.assertEqual(held["job_id"], "job-chosen")
+                  "job_id": fixture_uuid("job-chosen")}))
+        self.assertEqual(held["job_id"], fixture_uuid("job-chosen"))
 
     def test_two_creations_sharing_one_submission_identity_refuse(self):
         self.created(request=request(
@@ -748,7 +757,7 @@ class ChangedIntent(CreationCase):
 
     def test_a_changed_statement_is_a_different_creation(self):
         first = self.created()
-        changed = self.moved(task={"task_id": TASK,
+        changed = self.moved(task={"task_id": TASK, "job_id": JOB,
                                    "statement": "something else entirely"})
         # THE SUBMISSIONS ARE BYTE-IDENTICAL, which is the whole difficulty.
         resolved = templates.resolve(
@@ -1001,7 +1010,7 @@ class WhatItRefusesBeforeAnyEffect(CreationCase):
                 named = (piece.type.attr if type(piece.type) is ast.Attribute
                          else getattr(piece.type, "id", None))
                 self.assertIn(named,
-                              ("ContractRefusal", "IntegrityError",
+                              ("ContractRefusal", "IntegrityError", "ValueError",
                                "Refusal"),
                               f"{node.name} catches {named}")
 
@@ -1151,33 +1160,21 @@ class InterruptionAndRecovery(CreationCase):
         self.assertEqual([row["stage_id"] for row in stage_rows(self.jobs)],
                          [f"{JOB}/implementation", f"{JOB}/review"])
 
-    def test_a_reservation_held_by_another_incarnation_refuses_naming_it(self):
-        """DECIDING AN UNSEEN MANAGER HAS STOPPED IS NOT THIS OPERATION'S.
-
-        `fresh_attempt._acquired`'s rule: a holder continues its own
-        interrupted work and a different incarnation is refused naming the
-        holder rather than taking the work over.
-        """
-        class _Interrupted(Exception):
+    def test_a_new_incarnation_recovers_under_exclusive_ownership(self):
+        class Interrupted(Exception):
             pass
 
-        class _Dying(FakeBinding):
-            def create_binding(self, job_id, *, work_id, template_version):
-                raise _Interrupted("died holding the reservation")
+        class Dying(FakeBinding):
+            def create_binding(self, job_id, **kwargs):
+                raise Interrupted()
 
-        with self.assertRaises(_Interrupted):
-            self.created(binding=_Dying())
-        self.assertEqual(self.rows()[0]["holder"], "jobs-1@control.sqlite3")
-        other = self.store(incarnation="jobs-other")
-        with self.assertRaises(ContractRefusal) as caught:
-            create_template_job(
-                other, self.acts, request=request(),
-                derivation=FakeDerivation(),
-                authorization=self.authorization, binding=FakeBinding(),
-                ownership=self.ownership)
-        self.assertIn("jobs-1@control.sqlite3", caught.exception.message)
-        self.assertIn("same manager incarnation",
-                      caught.exception.message)
+        with self.assertRaises(Interrupted):
+            self.created(binding=Dying())
+        self.jobs.close()
+        self.jobs = self.store(incarnation="jobs-other")
+        held = self.created()
+        self.assertEqual(held["job_id"], JOB)
+        self.assertEqual(self.rows()[0]["holder"], "jobs-other@control.sqlite3")
 
     def test_the_same_incarnation_continues_its_own_interrupted_work(self):
         class _Interrupted(Exception):
@@ -1312,7 +1309,7 @@ class OneIdentityHasOneOwnerAcrossEveryEntryPoint(CreationCase):
         self.interrupted()
         with self.assertRaises(ContractRefusal) as caught:
             submit(self.jobs, self.foreign(submission_id=f"sub-{JOB}",
-                                           job_id="job-elsewhere"))
+                                           job_id=fixture_uuid("job-elsewhere")))
         self.assertIn(f"sub-{JOB}", caught.exception.message)
         self.assertIn("template creation", caught.exception.message)
 
@@ -1329,7 +1326,7 @@ class OneIdentityHasOneOwnerAcrossEveryEntryPoint(CreationCase):
         for _attempt in range(2):
             with self.assertRaises(ContractRefusal):
                 submit(self.jobs, self.foreign(submission_id=f"sub-{JOB}",
-                                               job_id="job-elsewhere"))
+                                               job_id=fixture_uuid("job-elsewhere")))
         held = self.created(binding=FakeBinding(bound=(JOB,)))
         self.assertEqual(held["submission_id"], f"sub-{JOB}")
         self.assertEqual(self.rows()[0]["state"], "created")
@@ -1484,7 +1481,7 @@ class TheReplayIsTheCallersIntent(CreationCase):
         """THE CHANGED-INTENT CHECK IS NOT WEAKENED, member by member."""
         first = self.created()
         for named in (
-                {"task": {"task_id": TASK,
+                {"task": {"task_id": TASK, "job_id": JOB,
                           "statement": "something else entirely"}},
                 {"acceptance": ["a completely different requirement"]},
                 {"scope": {"work": ["v12/python/tools/job_manager.py"],
@@ -1985,7 +1982,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
 
     def test_work_another_creation_minted_in_between_is_named_by_its_record(
             self):
-        other = creation.work_operation_id("job-other", WORK_A)
+        other = creation.work_operation_id(fixture_uuid("job-other"), WORK_A)
         self.authorization = RacingAuthorization(minted=other)
         caught = self.refused(authorization=self.authorization,
                               request=request(labels=["v12"]))
@@ -2006,7 +2003,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
         """
         from baton_v12.authority import identity as grammar
 
-        ids = ["job-short", "j" * 130, "j" * 160, "job-" + "x" * 400,
+        ids = [fixture_uuid("job-short"), "j" * 130, "j" * 160, "job-" + "x" * 400,
                "job/segment", "job with space", "job-\u00fc \U0001f680",
                "job:colon", "job\twith\ttabs"]
         minted = [creation.work_operation_id(one, WORK_A) for one in ids]
@@ -2025,18 +2022,16 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
                          f"{creation.CREATE_KIND}.work:"
                          + digest({"job_id": JOB, "work_id": WORK_A}))
 
-    def test_a_long_or_non_opaque_job_id_still_mints_the_work(self):
-        """THE REGRESSION ITSELF, at the port: ids every creation admitted
-        before the first correction, labelled or not, mint the Work under
-        an identity the Authority's grammar accepts, and an exact retry
-        replays rather than minting again."""
+    def test_uuid_jobs_with_long_or_non_opaque_names_mint_the_work(self):
+        """Display names may be long or contain slashes; Work operation IDs
+        still obey the Authority grammar and labelled retries mint once."""
         from baton_v12.authority import identity as grammar
 
         for job_id in ("j" * 130, "job/segment", "job-" + "x" * 300):
             for labels in ((), ("v12",)):
                 with self.subTest(job_id=job_id[:16], labels=labels):
-                    named = job_id + ("-labelled" if labels else "")
-                    task = {"task_id": TASK, "statement": STATEMENT,
+                    named = fixture_uuid(job_id + ("-labelled" if labels else ""))
+                    task = {"task_id": job_id, "statement": STATEMENT,
                             "job_id": named}
                     asked = request(task=task, **({"labels": list(labels)}
                                                   if labels else {}))
@@ -2185,10 +2180,10 @@ class TheCommandRequestsTheOperation(unittest.TestCase):
 
     def test_an_explicit_template_and_identities_travel(self):
         held = self.taken("--template", templates.IMPLEMENTATION_REVIEW,
-                          "--job-id", "job-chosen",
+                          "--job-id", fixture_uuid("job-chosen"),
                           "--submission-id", "sub-chosen")["request"]
         self.assertEqual(held["template"], templates.IMPLEMENTATION_REVIEW)
-        self.assertEqual(held["task"]["job_id"], "job-chosen")
+        self.assertEqual(held["task"]["job_id"], fixture_uuid("job-chosen"))
         self.assertEqual(held["task"]["submission_id"], "sub-chosen")
 
     def test_the_verb_delegates_every_decision_to_the_manager(self):
@@ -2311,11 +2306,13 @@ class ARequestRecordedForTheServingManager(CreationCase):
         self.requests.settle(self.jobs, first, "refused", refusal)
         self.assertEqual(self.requests.status(self.jobs, first["job_id"])["answer"], refusal)
         elsewhere = dict(self.PLACE, route="impl")
-        second = self.requests.record(self.jobs, request(), elsewhere)
+        with self.assertRaises(ContractRefusal):
+            self.requests.record(self.jobs, request(), elsewhere)
+        second = self.requests.record(self.jobs, request(), self.PLACE)
         self.assertEqual((second["request_id"], second["state"], second["attempts"], second["answer"]),
                          (first["request_id"], "pending", 2, None))
-        # THE PLACE IS THE LATEST COMMAND'S: what was repaired may be there.
-        self.assertEqual(self.requests.pending(self.jobs)[0]["place"], elsewhere)
+        # Repair the prerequisite, then retry the original operands.
+        self.assertEqual(self.requests.pending(self.jobs)[0]["place"], self.PLACE)
         # AND THE FIRST ATTEMPT'S ANSWER CANNOT BE WRITTEN OVER THE SECOND.
         with self.assertRaises(ContractRefusal):
             self.requests.settle(self.jobs, dict(first, attempts=3), "created", {"job_id": first["job_id"]})
@@ -2346,58 +2343,359 @@ class ARequestRecordedForTheServingManager(CreationCase):
         with self.assertRaises(ContractRefusal) as caught:
             self.requests.record(self.jobs, request(task={"task_id": TASK, "statement": "Changed."}), self.PLACE)
         self.assertIn("DIFFERENT request", caught.exception.message)
-        self.assertIsNone(self.requests.status(self.jobs, creation.job_id_for(TASK)))
+        self.assertIsNone(self.requests.status(self.jobs, JOB))
         # THE SAME INTENT IS RECORDED, and the creation's replay answers it.
         held = self.requests.record(self.jobs, request(), self.PLACE)
         self.assertEqual(held["state"], "pending")
         self.assertTrue(creation.recorded_creation(self.jobs, request())[0])
 
-    def test_a_refused_request_reserves_nothing_and_a_different_one_replaces_it(self):
-        """A refusal leaves the identity free, as the creation's own
-        refusals promise (W385292); the counter keeps every act distinct."""
+    def test_a_refused_request_retains_its_original_uuid_operands(self):
         refusal = {"category": "refused", "code": "precondition", "message": "no lane"}
-        changed = request(task={"task_id": TASK, "statement": "Changed."})
         first = self.requests.record(self.jobs, request(), self.PLACE)
         self.requests.settle(self.jobs, first, "refused", refusal)
-        second = self.requests.record(self.jobs, changed, self.PLACE)
-        self.assertNotEqual(second["request_id"], first["request_id"])
-        self.assertEqual((second["state"], second["attempts"]), ("pending", 2))
-        # WHILE IT IS PENDING, IT RESERVES: the first intent is now the change.
-        with self.assertRaises(ContractRefusal):
-            self.requests.record(self.jobs, request(), self.PLACE)
-        self.requests.settle(self.jobs, second, "refused", refusal)
-        third = self.requests.record(self.jobs, request(), self.PLACE)
-        self.assertEqual((third["request_id"], third["state"], third["attempts"]), (first["request_id"], "pending", 3))
-        self.requests.settle(self.jobs, third, "created", {"job_id": third["job_id"]})
-        held = self.requests.status(self.jobs, third["job_id"])
-        self.assertEqual((held["state"], held["attempts"]), ("created", 3))
+        before = self.requests.status(self.jobs, first["job_id"])
+        changed = request(task={"task_id": TASK, "statement": "Changed."})
         with self.assertRaises(ContractRefusal):
             self.requests.record(self.jobs, changed, self.PLACE)
+        self.assertEqual(self.requests.status(self.jobs, first["job_id"]), before)
+        second = self.requests.record(self.jobs, request(), self.PLACE)
+        self.assertEqual((second["request_id"], second["attempts"]), (first["request_id"], 2))
 
-    def test_waiter_reports_its_original_refusal_after_replacement(self):
-        import io
-        from types import SimpleNamespace
-        from tools import job_manager
-
+    def test_waiter_reports_its_original_refusal_after_exact_requeue(self):
         first = self.requests.record(self.jobs, request(), self.PLACE)
         refusal = {"category": "refused", "code": "precondition", "message": "first route unavailable"}
         self.requests.settle(self.jobs, first, "refused", refusal)
-        changed = request(task={"task_id": TASK, "statement": "Replacement."})
-        self.requests.record(self.jobs, changed, self.PLACE)
-        with self.assertRaises(ContractRefusal) as caught:
-            job_manager._requested(SimpleNamespace(no_wait=False, wait_seconds=0), io.StringIO(), self.jobs, request(), first)
-        self.assertIn(refusal["message"], str(caught.exception))
+        self.requests.record(self.jobs, request(), self.PLACE)
+        with self.assertRaisesRegex(ContractRefusal, "first route unavailable"):
+            self.requests.attempt_status(self.jobs, first["job_id"], first["request_id"], first["attempts"])
 
     def test_every_ordinary_job_names_its_own_work(self):
-        one = creation.generated_work_id("0000000a" + "0" * 24, "job-one")
-        self.assertEqual(one, creation.generated_work_id("0000000a" + "0" * 24, "job-one"))
+        one = creation.generated_work_id("0000000a" + "0" * 24, fixture_uuid("job-one"))
+        self.assertEqual(one, creation.generated_work_id("0000000a" + "0" * 24, fixture_uuid("job-one")))
         self.assertTrue(one.startswith("0000000a-W"))
-        self.assertNotEqual(one, creation.generated_work_id("0000000a" + "0" * 24, "job-two"))
-        self.assertNotEqual(one, creation.generated_work_id("0000000b" + "0" * 24, "job-one"))
+        self.assertNotEqual(one, creation.generated_work_id("0000000a" + "0" * 24, fixture_uuid("job-two")))
+        self.assertNotEqual(one, creation.generated_work_id("0000000b" + "0" * 24, fixture_uuid("job-one")))
         for bad in ("", None):
             with self.subTest(bad=bad):
                 with self.assertRaises(ContractRefusal):
                     creation.generated_work_id("0000000a" + "0" * 24, bad)
+
+
+# Import the module, not its TestCase classes: one registry owns each case.
+from tests.tools import test_connected_creation as connected_creation
+
+
+class OrdinaryUUID(connected_creation.ConnectedCreationCase):
+    """Real CLI, Authority, durable stores, ownership locks and binding writer.
+
+    Only the installed runtime bytes are a deterministic fixture. No provider,
+    engine or execution is simulated as having run. Boundary counters below
+    count actual calls and durable rows independently.
+    """
+
+    def setUp(self):
+        import os
+        from unittest import mock
+        from tools import creation_ports
+        from tests.manager import disk_roots
+        patcher = mock.patch.dict(os.environ, {"BATON_V12_STACK_TEST_ROOT": disk_roots.disk_backed_root()})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
+        self.installed()
+        store, _ = self.rows()
+        store.close()
+        self.boundaries = []
+        for owner, method, label in (
+                (creation_ports.WorkAuthorization, "create_work", "authorization"),
+                (creation_ports.NewJobBinding, "_publish_install", "binding-publication"),
+                (creation.submission, "submit", "submission"),
+                (templates, "submission_for_admission", "admission")):
+            original = getattr(owner, method)
+            def counted(*args, _original=original, _label=label, **kwargs):
+                self.boundaries.append(_label)
+                return _original(*args, **kwargs)
+            patcher = mock.patch.object(owner, method, counted)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def operands(self, path, *, name="same display name", job_id=None, incarnation="uuid-first", statement="An ordinary UUID Job."):
+        argv = connected_creation.ConnectedCreationCase.argv(self, task=name, statement=statement)
+        # These cases intentionally exercise automatic production generation,
+        # independently of the stable explicit IDs in older regression fixtures.
+        for flag in ("--job-id", "--request-file"):
+            if flag in argv:
+                at = argv.index(flag)
+                del argv[at:at + 2]
+        argv[argv.index("--incarnation") + 1] = incarnation
+        argv += ["--request-file", str(path)]
+        if job_id is not None:
+            argv += ["--job-id", job_id]
+        return argv
+
+    def run_create(self, argv):
+        import io
+        from tools import job_manager
+        out = io.StringIO()
+        self.assertEqual(job_manager.main(argv, stream=out), 0)
+        return json.loads(out.getvalue())
+
+    def retained(self, path):
+        from pathlib import Path
+        return json.loads(Path(path).read_text())
+
+    def counts(self):
+        import sqlite3
+        result = {}
+        for database, tables in (("job_store", ("template_jobs", "jobs", "submissions", "stages")),
+                                 ("authority_store", ("work", "work_creation", "authorization_decision"))):
+            with sqlite3.connect(self.owned[database]) as connection:
+                for table in tables:
+                    result[table] = connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+        from tools.creation_ports import NewJobBinding
+        from tools import bootstrap
+        result["bindings"] = len(bootstrap.jobs_of(NewJobBinding(self.state)._install()))
+        result["external_calls"] = {key: self.boundaries.count(key) for key in
+                                    ("authorization", "binding-publication", "submission", "admission")}
+        return result
+
+    def evidence(self, **values):
+        print("UUID evidence " + self._testMethodName + " " + json.dumps(values, sort_keys=True))
+
+    def test_client_retains_uuid_and_validates_name(self):
+        from pathlib import Path
+        from unittest import mock
+        from tools import job_manager
+        path = Path(self.root) / "client.json"
+        argv = self.operands(path)
+        before = self.counts()
+        # Fail at the first server-side lookup: the client file must already
+        # contain every operand, including the UUID, before any dispatch.
+        def lost(*args):
+            self.assertEqual(self.retained(path)["request"]["task"]["task_id"], "same display name")
+            raise ConnectionError("lost before first server response")
+        with mock.patch.object(job_manager, "_instance_of", lost):
+            with self.assertRaises(ConnectionError):
+                self.run_create(argv)
+        retained = self.retained(path)
+        named = retained["request"]["task"]["job_id"]
+        self.assertEqual(uuid.UUID(named).version, 4)
+        self.assertEqual(str(uuid.UUID(named)), named)
+        self.assertEqual(self.counts(), before)
+        # Python's uuid4 uses os.urandom; force its input at the client boundary.
+        from tools.creation_ports import retain_request
+        raw = request()
+        raw["task"].pop("job_id")
+        with mock.patch("os.urandom", return_value=bytes(range(16))) as entropy:
+            generated, _ = retain_request(raw, path=Path(self.root) / "entropy.json")
+        entropy.assert_called_once_with(16)
+        self.assertEqual(generated["task"]["job_id"], str(uuid.UUID(bytes=bytes(range(16)), version=4)))
+        for bad in ("", " \t\n"):
+            with self.subTest(name=bad), self.assertRaises(ContractRefusal):
+                self.run_create(self.operands(Path(self.root) / "invalid-name.json", name=bad))
+        missing = dict(retained["request"], task={"statement": STATEMENT, "job_id": named})
+        with self.assertRaises(ContractRefusal):
+            creation.intent_of(missing)
+        for bad in (None, "not-a-uuid", str(uuid.UUID(int=0)), str(uuid.uuid5(uuid.NAMESPACE_DNS, "name")), named.upper()):
+            invalid = json.loads(json.dumps(retained["request"]))
+            invalid["task"]["job_id"] = bad
+            with self.subTest(job_id=bad):
+                with self.assertRaises(ContractRefusal):
+                    creation.intent_of(invalid)
+                if type(bad) is str:
+                    with self.assertRaises(ContractRefusal):
+                        self.run_create(self.operands(Path(self.root) / "invalid-id.json", job_id=bad))
+        self.assertEqual(self.counts(), before)
+        answer = self.run_create(argv)
+        self.assertEqual(answer["job_id"], named)
+        self.assertEqual(self.retained(path), retained)
+        self.evidence(before=before, after=self.counts(), retained=retained, receipt=answer)
+
+    def test_duplicate_names(self):
+        from pathlib import Path
+        before = self.counts()
+        a = self.run_create(self.operands(Path(self.root) / "a.json"))
+        b = self.run_create(self.operands(Path(self.root) / "b.json"))
+        self.assertNotEqual(a["job_id"], b["job_id"])
+        self.assertNotEqual(a["work_id"], b["work_id"])
+        self.assertEqual(a["display_name"], b["display_name"])
+        store, _ = self.rows()
+        from baton_v12.job_manager.submission import job_of
+        with self.assertRaises(ContractRefusal):
+            job_of(store, a["display_name"])
+        for answer in (a, b):
+            self.assertEqual(job_of(store, answer["job_id"])["job_id"], answer["job_id"])
+            self.assertEqual(self.bindings()[answer["job_id"]]["job_work_id"], answer["work_id"])
+        after = self.counts()
+        for key in ("jobs", "template_jobs", "work", "work_creation", "submissions", "bindings"):
+            self.assertEqual(after[key] - before[key], 2, key)
+        self.assertEqual(after["external_calls"], dict.fromkeys(after["external_calls"], 2))
+        self.evidence(before=before, after=after, receipts=[a, b])
+
+    def test_concurrent_exact_retry(self):
+        from pathlib import Path
+        from unittest import mock
+        from tools import job_manager
+        path = Path(self.root) / "race.json"
+        argv = self.operands(path)
+        before = self.counts()
+        entered, release = threading.Event(), threading.Event()
+        original = creation._acquired
+        def pause(*args, **kwargs):
+            result = original(*args, **kwargs)
+            entered.set()
+            if not release.wait(15):
+                raise AssertionError("concurrent request never reached the barrier")
+            return result
+        answers, errors = [], []
+        def first():
+            try:
+                answers.append(self.run_create(argv))
+            except BaseException as error:
+                errors.append(error)
+        with mock.patch.object(creation, "_acquired", pause):
+            thread = threading.Thread(target=first)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(15))
+                # Same durable operands while the first owner is paused.
+                with self.assertRaises(ContractRefusal):
+                    self.run_create(argv)
+            finally:
+                release.set()
+                thread.join(20)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(answers), 1)
+        after = self.counts()
+        self.assertEqual(self.run_create(argv), answers[0])
+        self.assertEqual(self.counts(), after)
+        for key in ("jobs", "template_jobs", "work", "work_creation", "submissions", "bindings"):
+            self.assertEqual(after[key] - before[key], 1, key)
+        self.assertEqual(after["external_calls"], dict.fromkeys(after["external_calls"], 1))
+        self.evidence(before=before, after=after, receipt=answers[0])
+
+    def test_restart_after_reservation(self):
+        from pathlib import Path
+        from unittest import mock
+        path = Path(self.root) / "restart.json"
+        before = self.counts()
+        import subprocess
+        import sys
+        root = str(Path(__file__).resolve().parents[2])
+        script = """import os, sys
+sys.path[:0] = [sys.argv[1], sys.argv[1] + '/src']
+from tools import job_manager, creation_ports
+from baton_v12.job_manager import creation, submission, templates
+def forbidden(*args, **kwargs):
+    raise AssertionError('interrupted creation crossed an external boundary')
+creation_ports.WorkAuthorization.create_work = forbidden
+creation_ports.NewJobBinding._publish_install = forbidden
+submission.submit = forbidden
+templates.submission_for_admission = forbidden
+original = creation._acquired
+def interrupt(*args, **kwargs):
+    original(*args, **kwargs)
+    os._exit(79)  # Reservation and acquisition committed; no Python cleanup.
+creation._acquired = interrupt
+raise SystemExit(job_manager.main(sys.argv[2:]))
+"""
+        done = subprocess.run([sys.executable, "-B", "-I", "-c", script, root, *self.operands(path)],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 79, done.stderr)
+        reserved = self.counts()
+        self.assertEqual(reserved["template_jobs"], before["template_jobs"] + 1)
+        for key in before.keys() - {"template_jobs"}:
+            self.assertEqual(reserved[key], before[key], key)
+        # The kernel released the dead process's locks. Reopen durable state
+        # through the CLI with a different manager incarnation.
+        answer = self.run_create(self.operands(path, incarnation="uuid-restarted"))
+        self.assertEqual(answer["job_id"], self.retained(path)["request"]["task"]["job_id"])
+        after = self.counts()
+        self.assertEqual(self.run_create(self.operands(path, incarnation="uuid-third")), answer)
+        self.assertEqual(self.counts(), after)
+        for key in ("jobs", "template_jobs", "work", "work_creation", "submissions", "bindings"):
+            self.assertEqual(after[key] - before[key], 1, key)
+        self.assertEqual(after["external_calls"], dict.fromkeys(after["external_calls"], 1))
+        self.evidence(before=before, reserved=reserved, after=after, receipt=answer)
+
+    def test_lost_reply_restart(self):
+        from pathlib import Path
+        from unittest import mock
+        from tools import job_manager
+        path = Path(self.root) / "lost.json"
+        before = self.counts()
+        # The client receives no successful reply. Recover the expected
+        # receipt independently from the committed manager journal below.
+        with mock.patch.object(job_manager, "_emit", side_effect=ConnectionError("reply lost")):
+            with self.assertRaises(ConnectionError):
+                self.run_create(self.operands(path))
+        retained = self.retained(path)
+        store, _ = self.rows()
+        found, original = creation.recorded_creation(store, retained["request"])
+        self.assertTrue(found)
+        store.close()
+        after = self.counts()
+        # A genuinely fresh process: no inherited manager, port cache or
+        # remembered result. Any attempted external boundary is a failure.
+        import subprocess
+        import sys
+        root = str(Path(__file__).resolve().parents[2])
+        script = """import sys
+sys.path[:0] = [sys.argv[1], sys.argv[1] + '/src']
+from tools import job_manager, creation_ports
+from baton_v12.job_manager import submission, templates
+def forbidden(*args, **kwargs):
+    raise AssertionError('completed replay crossed an external creation boundary')
+creation_ports.WorkAuthorization.create_work = forbidden
+creation_ports.NewJobBinding._publish_install = forbidden
+submission.submit = forbidden
+templates.submission_for_admission = forbidden
+raise SystemExit(job_manager.main(sys.argv[2:]))
+"""
+        done = subprocess.run([sys.executable, "-B", "-I", "-c", script, root,
+                               *self.operands(path, incarnation="uuid-after-loss")],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        replay = json.loads(done.stdout)
+        self.assertEqual(replay, original)
+        self.assertEqual(self.retained(path), retained)
+        self.assertEqual(self.counts(), after)
+        self.assertEqual(after["external_calls"], dict.fromkeys(after["external_calls"], 1))
+        self.evidence(before=before, after=after, original=original, replay=replay)
+
+    def test_conflicting_uuid_has_no_effects(self):
+        from pathlib import Path
+        path = Path(self.root) / "original.json"
+        original = self.run_create(self.operands(path))
+        retained = self.retained(path)
+        before = self.counts()
+        # Bypass client retention to prove the manager, independently, refuses.
+        store, _ = self.rows()
+        from baton_v12.job_manager import creation_requests
+        for field, value in (("task_id", "changed name"), ("statement", "changed substantive intent")):
+            changed = json.loads(json.dumps(retained["request"]))
+            changed["task"][field] = value
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ContractRefusal, "DIFFERENT request"):
+                    creation.recorded_creation(store, changed)
+                with self.assertRaises(ContractRefusal):
+                    creation_requests.record(store, changed, retained["place"])
+                kwargs = {"name" if field == "task_id" else "statement": value}
+                with self.assertRaisesRegex(ContractRefusal, "DIFFERENT request"):
+                    self.run_create(self.operands(Path(self.root) / (field + ".json"),
+                                                  job_id=original["job_id"], **kwargs))
+                self.assertEqual(self.counts(), before)
+                self.assertEqual(creation.recorded_creation(store, retained["request"]), (True, original))
+        store.close()
+        route_argv = self.operands(Path(self.root) / "changed-route.json", job_id=original["job_id"])
+        with self.assertRaisesRegex(ContractRefusal, "DIFFERENT request"):
+            self.run_create(route_argv + ["--route", "baton.impl"])
+        with self.assertRaises(ContractRefusal):
+            self.run_create(self.operands(path, name="changed name"))
+        self.assertEqual(self.run_create(self.operands(path, incarnation="uuid-conflict-restart")), original)
+        self.assertEqual(self.counts(), before)
+        self.evidence(before=before, after=self.counts(), receipt=original)
 
 
 if __name__ == "__main__":

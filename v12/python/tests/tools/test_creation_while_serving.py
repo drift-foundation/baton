@@ -15,6 +15,8 @@ guard is a file lock and only a second process meets it as the field did.
 
 Nothing reaches an engine, a provider or a network.
 """
+from tests.tools.test_connected_creation import fixture_job_id
+
 import io
 import json
 import os
@@ -285,12 +287,13 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
             answer = self.command("missing-worker", "No worker selected.")
             self.assertNotEqual(answer.code, 0)
             self.assertIsNone(answer.said)
-            self.assertEqual(answer.err.splitlines(), [
+            self.assertTrue(answer.err.splitlines()[0].startswith("Creation operands retained at "))
+            self.assertEqual(answer.err.splitlines()[1:], [
                 "refused: Choose an implementation worker ('impl-a', 'impl-b') with --implementation-worker WORKER_ID."])
             held = self.recorded()
-            self.assertEqual(held.requests["job-missing-worker"]["state"], "refused")
-            self.assertNotIn("job-missing-worker", held.jobs)
-            self.assertNotIn("job-missing-worker", held.stages)
+            self.assertEqual(held.requests[fixture_job_id("job-missing-worker")]["state"], "refused")
+            self.assertNotIn(fixture_job_id("job-missing-worker"), held.jobs)
+            self.assertNotIn(fixture_job_id("job-missing-worker"), held.stages)
             self.assertEqual(held.operations, [])
 
         self.serve(operator)
@@ -331,7 +334,7 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
                 home = mounts["/run/baton/provider-home"]
                 identity = json.loads((home.parent / "record.json").read_bytes())["identity"]
                 worker = identity["worker_id"]
-                self.assertEqual(identity["job_id"], "job-capacity-" + worker[-1])
+                self.assertEqual(identity["job_id"], fixture_job_id("job-capacity-" + worker[-1]))
                 agent = CodexAgent()
                 agent._seen = launch.payload_of(json.loads(mounts[launch.LAUNCH_TARGET].read_bytes()))
                 scratch = Path(self.root, "scratch-" + worker)
@@ -371,7 +374,7 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
             # 7: a request this deployment cannot perform -- a route no
             #    configured implementation worker handles.
             seen["refused"] = self.command("serve-three", "The third served task.", "--route", "baton.impl")
-            seen["after_refusal"] = self.recorded().requests["job-serve-three"]
+            seen["after_refusal"] = self.recorded().requests[fixture_job_id("job-serve-three")]
             #    ...and the same request again with the fault removed is queued again.
             seen["repaired"] = self.command("serve-three", "The third served task.")
             # 10: the manager serves what it created, with no restart.
@@ -385,7 +388,7 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
 
         report = self.serve(operator)
         one, two, again = seen["one"], seen["two"], seen["again"]
-        for answer, job_id in ((one, "job-serve-one"), (two, "job-serve-two"), (seen["repaired"], "job-serve-three")):
+        for answer, job_id in ((one, fixture_job_id("job-serve-one")), (two, fixture_job_id("job-serve-two")), (seen["repaired"], fixture_job_id("job-serve-three"))):
             self.assertEqual(answer.code, 0, answer.err)
             self.assertEqual(answer.said["job_id"], job_id)
             self.assertEqual(answer.said["binding"]["job_work_id"], self.generated(job_id))
@@ -403,11 +406,11 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
         self.assertEqual(again.code, 0, again.err)
         self.assertEqual(again.out, one.out)
         held = self.recorded()
-        self.assertEqual(sorted(held.jobs), ["job-serve-one", "job-serve-three", "job-serve-two"])
+        self.assertEqual(sorted(held.jobs), [fixture_job_id("job-serve-one"), fixture_job_id("job-serve-three"), fixture_job_id("job-serve-two")])
         self.assertEqual(len(held.operations), 3, held.operations)
         self.assertEqual({job: row["state"] for job, row in held.requests.items()},
                          dict.fromkeys(held.jobs, "created"))
-        self.assertEqual(held.requests["job-serve-one"]["attempts"], 1)
+        self.assertEqual(held.requests[fixture_job_id("job-serve-one")]["attempts"], 1)
         # A CHANGED INTENT IS REFUSED BY THE COMMAND and recorded nowhere.
         self.assertNotEqual(seen["changed"].code, 0)
         self.assertIn("DIFFERENT", seen["changed"].err)
@@ -417,7 +420,7 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
         self.assertIn("baton.impl", seen["refused"].err)
         self.assertIn("the serving manager refused creation request", seen["refused"].err)
         self.assertEqual(seen["after_refusal"]["state"], "refused")
-        self.assertEqual(held.requests["job-serve-three"]["attempts"], 2)
+        self.assertEqual(held.requests[fixture_job_id("job-serve-three")]["attempts"], 2)
         # EACH JOB'S STAGES ARE ON ITS OWN WORK, and the binding says so.
         for job_id in held.jobs:
             self.assertEqual(set(held.stages[job_id].values()), {self.generated(job_id)}, job_id)
@@ -449,7 +452,7 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
         session = job_tui.Session(job_tui.source_from(status))
         session.read()
         painted = "\n".join(session.frame(30, 140).lines)
-        for job_id in ("job-serve-one", "job-serve-two", "job-serve-three"):
+        for job_id in (fixture_job_id("job-serve-one"), fixture_job_id("job-serve-two"), fixture_job_id("job-serve-three")):
             self.assertIn(job_id, painted)
         shown = {one["job_id"]: one for one in json.loads(said.getvalue())["jobs"]}
         states = sorted(stage["state"] for job in shown.values() for stage in job["stages"] if stage["kind"] == "implementation")
@@ -467,7 +470,7 @@ class OneRequestCannotStopTheManager(ServingCase):
         genuine = creation_ports.DeploymentDerivation.derived
 
         def faulting(port, selection=None):
-            if selection is not None and selection["job_id"] == "job-fault-one":
+            if selection is not None and selection["job_id"] == fixture_job_id("job-fault-one"):
                 raise RuntimeError("an owner port broke")
             return genuine(port, selection=selection) if selection is not None else genuine(port)
 
@@ -482,9 +485,9 @@ class OneRequestCannotStopTheManager(ServingCase):
         self.assertIn("run the same command again", seen["fault"].err)
         self.assertEqual(seen["next"].code, 0, seen["next"].err)
         held = self.recorded()
-        self.assertEqual(sorted(held.jobs), ["job-fault-two"])
+        self.assertEqual(sorted(held.jobs), [fixture_job_id("job-fault-two")])
         self.assertEqual({job: row["state"] for job, row in held.requests.items()},
-                         {"job-fault-one": "refused", "job-fault-two": "created"})
+                         {fixture_job_id("job-fault-one"): "refused", fixture_job_id("job-fault-two"): "created"})
 
 
 class TheDelayedPath(ServingCase):
@@ -506,7 +509,7 @@ class TheDelayedPath(ServingCase):
         waited = self.command("late-one", "The delayed task.", "--wait-seconds", "1")
         self.assertEqual(waited.code, job_manager.PENDING_EXIT, waited.err)
         self.assertEqual(waited.said["state"], "pending")
-        self.assertEqual(waited.said["job_id"], "job-late-one")
+        self.assertEqual(waited.said["job_id"], fixture_job_id("job-late-one"))
         self.assertGreaterEqual(waited.said["waited_seconds"], 1)
         request_id = waited.said["request_id"]
         # 14: --no-wait returns once the request is durable, and a repeat of
@@ -519,9 +522,9 @@ class TheDelayedPath(ServingCase):
         held = self.recorded()
         self.assertEqual(held.jobs, {})
         self.assertEqual(held.operations, [])
-        self.assertEqual(held.requests["job-late-one"]["state"], "pending")
-        self.assertEqual(held.requests["job-late-one"]["attempts"], 1)
-        late = self.generated("job-late-one")
+        self.assertEqual(held.requests[fixture_job_id("job-late-one")]["state"], "pending")
+        self.assertEqual(held.requests[fixture_job_id("job-late-one")]["attempts"], 1)
+        late = self.generated(fixture_job_id("job-late-one"))
         self.assertEqual(self.works(late)[late], (None, None))
         self.assertEqual(self.bindings(), {})
         # 5: THE MANAGER REACHES IT -- here by starting, with the request
@@ -535,14 +538,14 @@ class TheDelayedPath(ServingCase):
         self.serve(operator)
         guard.release()
         self.assertEqual(seen["answer"].code, 0, seen["answer"].err)
-        self.assertEqual(seen["answer"].said["job_id"], "job-late-one")
+        self.assertEqual(seen["answer"].said["job_id"], fixture_job_id("job-late-one"))
         self.assertEqual(seen["again"].out, seen["answer"].out)
         held = self.recorded()
-        self.assertEqual(sorted(held.jobs), ["job-late-one"])
+        self.assertEqual(sorted(held.jobs), [fixture_job_id("job-late-one")])
         self.assertEqual(len(held.operations), 1)
-        self.assertEqual(held.requests["job-late-one"]["request_id"], request_id)
-        self.assertEqual(held.requests["job-late-one"]["state"], "created")
-        self.assertEqual(held.requests["job-late-one"]["attempts"], 1)
+        self.assertEqual(held.requests[fixture_job_id("job-late-one")]["request_id"], request_id)
+        self.assertEqual(held.requests[fixture_job_id("job-late-one")]["state"], "created")
+        self.assertEqual(held.requests[fixture_job_id("job-late-one")]["attempts"], 1)
         self.assertIsNotNone(self.works(late)[late][1])
 
     def test_a_manager_that_dies_between_creating_and_answering_answers_once(self):
@@ -563,8 +566,8 @@ class TheDelayedPath(ServingCase):
         with mock.patch.object(creation_requests, "settle", dying):
             self.serve(expect=Died)
         held = self.recorded()
-        self.assertEqual(sorted(held.jobs), ["job-crash-one"])
-        self.assertEqual(held.requests["job-crash-one"]["state"], "pending")
+        self.assertEqual(sorted(held.jobs), [fixture_job_id("job-crash-one")])
+        self.assertEqual(held.requests[fixture_job_id("job-crash-one")]["state"], "pending")
         # The next manager finds the request, replays the creation and answers.
         seen = {}
 
@@ -572,17 +575,17 @@ class TheDelayedPath(ServingCase):
             seen["answer"] = self.command("crash-one", "The interrupted task.")
             # A replay can read the created Job before the manager repairs its request row.
             deadline = time.monotonic() + 30
-            while self.recorded().requests["job-crash-one"]["state"] == "pending":
+            while self.recorded().requests[fixture_job_id("job-crash-one")]["state"] == "pending":
                 self.assertLess(time.monotonic(), deadline, "the manager never settled the interrupted request")
                 time.sleep(0.02)
 
         self.serve(operator)
         self.assertEqual(seen["answer"].code, 0, seen["answer"].err)
         held = self.recorded()
-        self.assertEqual(sorted(held.jobs), ["job-crash-one"])
+        self.assertEqual(sorted(held.jobs), [fixture_job_id("job-crash-one")])
         self.assertEqual(len(held.operations), 1)
-        self.assertEqual(held.requests["job-crash-one"]["state"], "created")
-        self.assertEqual(held.requests["job-crash-one"]["attempts"], 1)
+        self.assertEqual(held.requests[fixture_job_id("job-crash-one")]["state"], "created")
+        self.assertEqual(held.requests[fixture_job_id("job-crash-one")]["attempts"], 1)
 
 
 class OneIntentPerJobOnBothPaths(ServingCase):
@@ -610,15 +613,15 @@ class OneIntentPerJobOnBothPaths(ServingCase):
         held = self.recorded()
         self.assertEqual(held.jobs, {})
         self.assertEqual(held.operations, [])
-        race = self.generated("job-race")
+        race = self.generated(fixture_job_id("job-race"))
         self.assertEqual(self.works(race)[race], (None, None))
         self.assertEqual(self.bindings(), {})
-        self.assertEqual(held.requests["job-race"]["state"], "pending")
+        self.assertEqual(held.requests[fixture_job_id("job-race")]["state"], "pending")
         # A again, with no manager serving: this command performs the request
         # that reserved the identity, and answers it.
         recovered = self.command("race", "First request")
         self.assertEqual(recovered.code, 0, recovered.err)
-        self.assertEqual(recovered.said["job_id"], "job-race")
+        self.assertEqual(recovered.said["job_id"], fixture_job_id("job-race"))
         self.assertEqual(recovered.said["binding"]["job_work_id"], race)
         self.assertIn("First request", json.dumps(recovered.said))
         again = self.command("race", "First request")
@@ -637,11 +640,11 @@ class OneIntentPerJobOnBothPaths(ServingCase):
         self.assertNotEqual(seen["changed"].code, 0)
         self.assertIn("DIFFERENT request", seen["changed"].err)
         held = self.recorded()
-        self.assertEqual(sorted(held.jobs), ["job-race"])
+        self.assertEqual(sorted(held.jobs), [fixture_job_id("job-race")])
         self.assertEqual(len(held.operations), 1)
-        self.assertEqual((held.requests["job-race"]["state"], held.requests["job-race"]["attempts"]), ("created", 1))
+        self.assertEqual((held.requests[fixture_job_id("job-race")]["state"], held.requests[fixture_job_id("job-race")]["attempts"]), ("created", 1))
         self.assertIsNotNone(self.works(race)[race][1])
-        self.assertEqual(sorted(self.bindings()), ["job-race"])
+        self.assertEqual(sorted(self.bindings()), [fixture_job_id("job-race")])
 
     def test_replay_cannot_replace_the_route_of_a_pending_request(self):
         self.pool()
@@ -651,7 +654,7 @@ class OneIntentPerJobOnBothPaths(ServingCase):
         guard.release()
         changed = self.command("route", "Routing", "--route", "baton.impl")
         self.assertNotEqual(changed.code, 0)
-        self.assertEqual(self.recorded().requests["job-route"]["state"], "pending")
+        self.assertEqual(self.recorded().requests[fixture_job_id("job-route")]["state"], "pending")
         resumed = self.command("route", "Routing")
         self.assertEqual(resumed.code, 0, resumed.err)
 
@@ -666,7 +669,8 @@ class OneIntentPerJobOnBothPaths(ServingCase):
             creation_requests.settle(store, held, "refused", {
                 "category": "refused", "code": "precondition", "message": "original attempt refused"})
             changed = dict(held["request"], task=dict(held["request"]["task"], statement="Replacement"))
-            creation_requests.record(store, changed, place)
+            with self.assertRaisesRegex(ContractRefusal, "DIFFERENT intent"):
+                creation_requests.record(store, changed, place)
             return perform(taken, store, control, held, place)
 
         with mock.patch.object(job_manager, "_performed", replace_before_guard):
@@ -674,8 +678,9 @@ class OneIntentPerJobOnBothPaths(ServingCase):
                 self.created(task="late", statement="First")
         self.assertFalse(self.recorded().jobs)
         self.assertFalse(self.bindings())
-        self.assertEqual(self.works(self.generated("job-late"))[self.generated("job-late")], (None, None))
-        self.assertEqual(self.command("late", "Replacement").code, 0)
+        self.assertEqual(self.works(self.generated(fixture_job_id("job-late")))[self.generated(fixture_job_id("job-late"))], (None, None))
+        self.assertNotEqual(self.command("late", "Replacement").code, 0)
+        self.assertEqual(self.command("late", "First").code, 0)
 
     def test_with_no_manager_the_command_records_its_intent_before_creating(self):
         """The stopped path reserves through the same row, so its creation
@@ -684,9 +689,9 @@ class OneIntentPerJobOnBothPaths(ServingCase):
         made = self.command("plain", "A task created with no manager serving.")
         self.assertEqual(made.code, 0, made.err)
         held = self.recorded()
-        self.assertEqual(held.requests["job-plain"]["state"], "created")
-        self.assertEqual(json.loads(held.requests["job-plain"]["answer"])["job_id"], "job-plain")
-        self.assertEqual(sorted(held.jobs), ["job-plain"])
+        self.assertEqual(held.requests[fixture_job_id("job-plain")]["state"], "created")
+        self.assertEqual(json.loads(held.requests[fixture_job_id("job-plain")]["answer"])["job_id"], fixture_job_id("job-plain"))
+        self.assertEqual(sorted(held.jobs), [fixture_job_id("job-plain")])
 
     def test_a_creation_with_no_request_row_still_replays_and_still_refuses_a_change(self):
         """PRESERVED: every Job created before requests existed has no row."""
@@ -699,17 +704,17 @@ class OneIntentPerJobOnBothPaths(ServingCase):
                               clock=job_manager._utc_clock())
         try:
             with store._connection:
-                store._connection.execute("DELETE FROM creation_requests WHERE job_id = 'job-legacy'")
+                store._connection.execute("DELETE FROM creation_requests WHERE job_id = ?", (fixture_job_id("job-legacy"),))
         finally:
             store.close()
         again = self.command("legacy", "A task created before requests existed.")
         self.assertEqual(again.code, 0, again.err)
         self.assertEqual(again.out, made.out)
-        self.assertNotIn("job-legacy", self.recorded().requests)
+        self.assertNotIn(fixture_job_id("job-legacy"), self.recorded().requests)
         changed = self.command("legacy", "A changed task.")
         self.assertNotEqual(changed.code, 0)
         self.assertIn("DIFFERENT request", changed.err)
-        self.assertNotIn("job-legacy", self.recorded().requests)
+        self.assertNotIn(fixture_job_id("job-legacy"), self.recorded().requests)
 
 
 if __name__ == "__main__":

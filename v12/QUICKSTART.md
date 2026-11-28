@@ -345,6 +345,35 @@ that is not serving leaves targets `pending`. Completed outcomes, verdicts and
 outputs are untouched, and a cancelled Job admits no replacement episode,
 correction round or fresh attempt.
 
+### Retain an ordinary creation before submitting it
+
+An ordinary `manager create` requires a nonblank `--task` display name. The
+client generates an OS-random UUIDv4 and writes the UUID and original operands
+to a durable JSON file before dispatch. Choose a recoverable path with
+`--request-file /path/to/creation.json`. This is a client-generated record of
+your operands; you do not author a manifest or launch packet.
+
+If `--request-file` is omitted, the client reports a file under
+`$XDG_STATE_HOME/baton-v12/creation-requests/` (default
+`~/.local/state/baton-v12/creation-requests/`) on stderr before dispatch.
+Preserve that file. After a lost reply or manager restart, repeat the original
+command with `--request-file` naming that file. It supplies the same UUID and
+compares all original request and instance operands. You can inspect the file
+as JSON: `request.task.job_id` is the UUID and `request.task.task_id` is the
+name. `--job-id` can supply an already retained canonical lowercase UUIDv4;
+malformed and non-v4 values refuse.
+
+An exact retry resumes the same reservation or returns the full original
+receipt, including Job and Work IDs. Changing the name, statement, scopes or
+other creation operands under the UUID refuses. To deliberately create a second
+Job, use a new request file and omit `--job-id` to generate a fresh UUID. The two
+Jobs may have identical names and will have distinct Works. Names do not select
+Jobs. Repeating a command without the retained file or UUID creates a new Job.
+
+The creation receipt includes `display_name`. Document-level submissions keep
+their own multi-Job replay and conflict rules. This ordinary-creation change
+does not migrate existing Jobs or change their historical identifiers.
+
 ### Choose a preconfigured implementation worker
 
 When creating independent implementation Jobs on an instance with several producers, add `--implementation-worker WORKER_ID` to each ordinary `manager create` command. Use the installed worker ID, such as `impl-a` for one Job and `impl-b` for the other. Both workers must be configured before starting the manager and eligible for the implementation Work route. Each Job uses its bound worker's input manifest, profile and credential reference. The creation receipt identifies the worker under `binding.source_worker_id`. An identical retry reuses that binding.

@@ -755,7 +755,7 @@ CONTRACTS = {
                               "source", "scope", "acceptance", "overrides",
                               "rules", "execution_limits", "derivation",
                               "work", "binding", "stages", "servable",
-                              "recorded_at"), ("control",)),
+                              "recorded_at"), ("control", "display_name")),
     "stage.act": (("stage_id", "job_id", "kind", "episode", "act",
                    "operation_id", "offer_id", "attempt_id", "work_id"), ()),
     "stage.receipt": (("stage_id", "episode", "act", "operation_id", "state",

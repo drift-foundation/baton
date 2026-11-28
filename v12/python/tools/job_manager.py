@@ -848,6 +848,9 @@ def _create(taken, clock, stream):
     place = {"instance": os.path.realpath(str(taken.instance)),
              "authority": os.path.realpath(str(taken.authority)),
              "route": taken.route}
+    from tools.creation_ports import retain_request
+    request, retained = retain_request(request, path=taken.request_file, place=place)
+    print(f"Creation operands retained at {retained}", file=sys.stderr, flush=True)
     # BEFORE ANYTHING IS OPENED: a store that belongs to another deployment
     # is refused without being created, read or recorded into.
     _instance_of(taken, place)
@@ -1047,6 +1050,8 @@ def _creation_request(taken):
                "scope": {"work": list(taken.work_scope),
                          "tests": list(taken.test_scope or ())},
                "acceptance": list(taken.acceptance)}
+    if getattr(taken, "route", None) is not None:
+        request["work_route"] = taken.route
     if getattr(taken, "implementation_worker", None) is not None:
         request["implementation_worker"] = taken.implementation_worker
     if taken.template is not None:
@@ -1548,9 +1553,7 @@ def main(argv, *, clock=None, stream=None):
                                "reused when it is open and created once when "
                                "it does not exist")
     creating.add_argument("--task", required=True,
-                          help="what this Job is called, in the operator's "
-                               "own words; the Job and submission identities "
-                               "are derived from it unless named")
+                          help="required nonblank display name; duplicate names are allowed")
     creating.add_argument("--implementation-worker", help="bind this Job to this installed implementation worker ID")
     creating.add_argument("--statement", required=True,
                           help="the task as stated. Preserved in the "
@@ -1608,10 +1611,9 @@ def main(argv, *, clock=None, stream=None):
                           help="return as soon as the request is durably "
                                "recorded for the serving manager (exit 0, "
                                "state pending)")
+    creating.add_argument("--request-file", help="retain original creation operands here before dispatch; reuse this file for exact retry")
     creating.add_argument("--job-id", default=None,
-                          help="the Job identity; derived from --task when "
-                               "omitted, so no operator or model has to "
-                               "invent a name")
+                          help="canonical UUIDv4; generated with OS randomness when omitted")
     creating.add_argument("--submission-id", default=None,
                           help="the submission identity; derived from the "
                                "Job id when omitted")
