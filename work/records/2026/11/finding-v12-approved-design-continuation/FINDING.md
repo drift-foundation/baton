@@ -40,3 +40,21 @@ Slawomir authorized baton.prompt to prepare this text correction without a claim
 Select the workflow by frozen template version at Job creation. The design review makes the opted-in Job eligible for an owner decision. The receipt binds the original Job and Work, design checkpoint/head/tree, matching independent accepted verdict ID, authenticated owner, implementation work scope, test scope, verification, and each active ruling’s stable ID and content digest. Display the proposed implementation scope before approval. Commit the receipt and its single pending code continuation in one Job Store transaction. This leaves one durable decision to reconcile after restart.
 
 Freeze the ruling set at approval. Additional rulings arrive through the Job inbox. Replacement or withdrawal of any bound ruling before launch holds the continuation. The owner can issue a fresh approval for the current snapshot while held. Preserve the earlier receipt, and bind the same pending continuation to the new decision; a replay of the old decision cannot reopen dispatch. Each decision has its own replay identity. Reusing that identity with changed operands refuses. The scheduler checks eligibility against the current bound rulings at launch authorization, including after restart. Ordinary Jobs retain their existing templates and outcomes.
+
+## 2026-11-28 · Proposed approval replay rule (K, claim 386868), pending owner decision
+
+The owner asked for a replay rule for approve-design under SCH-2n, covering three cases: a lost reply retried after restart, concurrent identical approvals, and re-approval after a bound ruling is replaced. K proposes that the decision identity is (Job, approval epoch). The epoch lives on the single continuation and advances only with a hold. The rest of the SCH-2n binding is the signature. This is a proposal, not a ruling. See evidence/approval-replay-rule/PROPOSAL.md.
+
+## 2026-11-28 · Owner ruling: approval replay rule, option A
+
+Slawomir selected option A of evidence/approval-replay-rule/PROPOSAL.md. An approval's decision identity is (Job, approval epoch), and the rest of the SCH-2n binding is its content. Pin the lookup order:
+- an exact historical replay returns the original receipt without changing launch eligibility;
+- conflicting content, or an unknown or stale approval, is refused.
+
+The epoch advances once per distinct pre-launch invalidation of a bound ruling. Replaying the same replacement or withdrawal does not advance it again. When ruling A is replaced by B and then restored to A, the original receipt stays readable and fresh approval is still required. Implementation remains a separate selection.
+
+Reconciled against HEAD 6a5cae1f: ordinary creation now binds a client-retained UUIDv4 (M386851). The Job component of the approval identity is that Job identity; the epoch stays store-assigned, so this ruling is unaffected. Text delta: evidence/approval-replay-rule/DESIGN.patch.
+
+## 2026-11-28 · Owner clarification after M386882
+
+Slawomir directed that invalidation follow the recorded replacement chain from each ruling bound by R0. In the A0 → B1 → A2 case, each replacement event advances the epoch once, even though A2 restores A0's text. Replaying either event leaves the epoch unchanged. A delayed epoch-1 approval is refused at epoch 2, and replaying R0 returns its receipt and keeps dispatch held. This supersedes the "ruling bound by the latest approval" test in the option-A text. C found that test cannot reach epoch 2, because A2's direct target is B1, which R0 never bound (review-2026-11-28T17-52-52Z.md). See evidence/approval-replay-rule/m386882-correction/DESIGN.patch.

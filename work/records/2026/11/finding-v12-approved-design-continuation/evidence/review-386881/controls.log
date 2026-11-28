@@ -1,0 +1,7 @@
+test_an_exact_retry_replays_the_first_answer (tests.job_manager.test_store.Journal.test_an_exact_retry_replays_the_first_answer) ... ok
+test_reusing_an_identity_with_other_operands_collides (tests.job_manager.test_store.Journal.test_reusing_an_identity_with_other_operands_collides) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.005s
+
+OK
