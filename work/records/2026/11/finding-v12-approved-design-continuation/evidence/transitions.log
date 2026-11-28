@@ -1,0 +1,12 @@
+test_manager_restart_delivers_decision_to_one_fresh_attempt (tests.tools.test_job_main_thread.ServingOwnerContinuation.test_manager_restart_delivers_decision_to_one_fresh_attempt)
+Real manager ticks and launch delivery, deterministic fake provider. ... ok
+test_stopped_owner_can_replace_multiple_rulings_with_a_standing_answer (tests.tools.test_job_main_thread.MainConversation.test_stopped_owner_can_replace_multiple_rulings_with_a_standing_answer) ... ok
+test_a_restart_before_the_command_publishes_it_once (tests.job_manager.test_exchange.TheCommandIsLevelTriggered.test_a_restart_before_the_command_publishes_it_once)
+The crash window this pass exists for, driven from both sides. ... ok
+test_an_accepted_verdict_hands_on_and_schedules_nothing_here (tests.job_manager.test_review_driver.AVerdictIsRoutedAndNeverInferred.test_an_accepted_verdict_hands_on_and_schedules_nothing_here) ... ok
+test_a_changes_requested_claim_reaches_the_correction_round (tests.job_manager.test_review_driver.TheReviewEndingTakesNoCallersVerdict.test_a_changes_requested_claim_reaches_the_correction_round) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 2.016s
+
+OK
