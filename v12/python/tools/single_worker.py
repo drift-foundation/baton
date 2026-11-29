@@ -4895,7 +4895,7 @@ def _context_mount(control, given, attempt_id):
     return context_delivery.context_mount_of(control, storage, attempt_id=attempt_id)
 
 
-def settlement_delivery(document, job_store, control_store, stage):
+def settlement_delivery(document, job_store, control_store, stage, *, worker_id=None):
     """Typed exchange read for explicit retained settlement, including review roles."""
     return _Observation(document, control_store, job_store=job_store,
-                        roles=("implementation", "review", "integration")).exchange_delivery(stage)
+                        roles=("implementation", "review", "integration"), worker_id=worker_id).exchange_delivery(stage)

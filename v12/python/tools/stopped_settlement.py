@@ -125,6 +125,29 @@ def _composed(configuration, jobs, control):
         lifetime_policy=stage_execution.native_lifetime_policy(configuration))
 
 
+def _removal_selection(configuration, jobs, control, held):
+    stage, allocation = _stage(jobs, held)
+    before = attempts.attempt_runtime_of(control, stage["attempt_id"])
+    declared = None
+    if before is not None and before["runtime_id"] is not None:
+        declared = intake.abandonment_declared(control, attempt_id=stage["attempt_id"])
+    expired_removal = declared is None and before is not None and before["execution_runtime"] == "destroyed" and before["cleanup"] == "pending"
+    if expired_removal:
+        deployment = _worker(configuration, allocation)
+        delivery = single_worker.settlement_delivery(deployment, jobs, control, stage, worker_id=allocation["worker_id"])
+        if delivery is None:
+            _refuse("removal has no validated retained faulted exchange")
+        selection = dict(held, operation_id="expired-removal")
+        owner.require_expired_removal(control, _core_request(control, stage, selection, delivery))
+    if declared is None and not expired_removal and (before is None or before["runtime_id"] is None
+                             or before["execution_runtime"] != "quiescent"):
+        _refuse(f"removal is for a positively stopped attempt: this one's runtime is recorded "
+                f"{None if before is None else before['execution_runtime']!r} and no removal of it was "
+                f"declared. A running attempt is stopped by "
+                f"cancellation or its deadline first; an attempt with no runtime has nothing to remove")
+    return stage, before, declared
+
+
 def remove(selector_path, *, job_id, stage_id, episode, reason, clock=None,
            compose=None):
     """REMOVE ONE POSITIVELY STOPPED ATTEMPT'S RUNTIME, through the
@@ -140,8 +163,11 @@ def remove(selector_path, *, job_id, stage_id, episode, reason, clock=None,
     exact runtime, proves it absent, retains the workspace and returns the
     exact token. Nothing installed reached it. This does, and adds no rule.
 
-    FOR A STOPPED ATTEMPT ONLY. A FIRST removal requires the attempt's
-    runtime recorded `quiescent` -- observed stopped, by a cancellation, an
+    A first removal also admits a faulted exchange with an exact destroyed,
+    cleanup-pending runtime and its expired, revoked, returned token. This
+    only routes to abandonment; its fresh writer exclusion remains required.
+
+    Otherwise a FIRST removal requires the attempt's runtime recorded `quiescent` -- observed stopped, by a cancellation, an
     expiry or a failure's own ending. A running, unknown or never-started
     attempt is refused: this is not a way to stop work, and the abandonment
     owner's own preconditions still decide everything else.
@@ -185,22 +211,20 @@ def remove(selector_path, *, job_id, stage_id, episode, reason, clock=None,
     with ExitStack() as opened:
         jobs = opened.enter_context(JobStore.open(selector["job_store"], authority_uuid=selector["authority_uuid"], incarnation="settlement-remove", clock=clock))
         control = opened.enter_context(ControlStore.open(selector["control_store"], incarnation="settlement-remove", clock=clock))
-        stage, _allocation = _stage(jobs, held)
-        before = attempts.attempt_runtime_of(control, stage["attempt_id"])
-        declared = None
-        if before is not None and before["runtime_id"] is not None:
-            declared = intake.abandonment_declared(control, attempt_id=stage["attempt_id"])
-        if declared is None and (before is None or before["runtime_id"] is None
-                                 or before["execution_runtime"] != "quiescent"):
-            _refuse(f"removal is for a positively stopped attempt: this one's runtime is recorded "
-                    f"{None if before is None else before['execution_runtime']!r} and no removal of it was "
-                    f"declared. A running attempt is stopped by "
-                    f"cancellation or its deadline first; an attempt with no runtime has nothing to remove")
+        # Reject obvious ineligibility before serving composition can configure
+        # stores or credentials. Repeat the complete selection under exclusion.
+        _removal_selection(configuration, jobs, control, held)
+        ownership = InstanceOwnership.of(control, configuration)
+        opened.enter_context(ownership.held())
+        opened.enter_context(ownership.invocation("settlement-remove:" + job_id))
+        if _binding(instance.read(selector_path), _document(selector["deployment"])) != held["binding"]:
+            _refuse("removal instance or deployment changed before exclusion was acquired")
+        stage, before, declared = _removal_selection(configuration, jobs, control, held)
+        operations = (compose or _composed)(configuration, jobs, control)
+        opened.callback(getattr(operations, "close", lambda: None))
         if declared is not None:
             # THE DECLARATION DECIDES, NOT THIS CALL. See the docstring.
             reason = declared["reason"]
-        operations = (compose or _composed)(configuration, jobs, control)
-        opened.callback(getattr(operations, "close", lambda: None))
         answered = operations.abandon_attempt(
             attempt_id=stage["attempt_id"], stage=stage, reason=reason)
         after = attempts.attempt_runtime_of(control, stage["attempt_id"])
@@ -258,7 +282,7 @@ def execute(command, selector_path, *, document=None, job_id=None, stage_id=None
         delivery = None
         port = None
         if report["state"] == "not-selected":
-            delivery = single_worker.settlement_delivery(deployment, jobs, control, stage)
+            delivery = single_worker.settlement_delivery(deployment, jobs, control, stage, worker_id=allocation["worker_id"])
             if delivery is None:
                 _refuse("settlement has no validated retained exchange delivery")
             authority = opened.enter_context(Authority.open_readonly(places["authority_store"], expected_authority_uuid=selector["authority_uuid"]))

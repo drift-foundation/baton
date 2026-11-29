@@ -94,6 +94,21 @@ def _state(store, request):
     return attempt, current, prepared
 
 
+def require_expired_removal(store, request):
+    """Validate the narrow destroyed/pending branch before abandonment declares.
+
+    The installed caller supplies the exact faulted exchange binding. This is
+    eligibility only: abandonment still owns fresh writer exclusion, fencing,
+    retention and replay.
+    """
+    request = _request(request)
+    attempt, token, _ = _state(store, request)
+    if (attempt["execution_runtime"] != "destroyed" or attempt["cleanup"] != "pending"
+            or any(token[key] is not True for key in ("expired", "revoked", "returned"))
+            or token["launch"] is None or token["activating"]):
+        raise ContractRefusal("refused", "precondition", "removal requires the exact destroyed pending attempt and its returned revoked expired token")
+
+
 def _observe(store, adapter, request):
     if store._connection.in_transaction:
         raise RuntimeError("runtime observation inside a transaction")

@@ -240,6 +240,36 @@ with ControlStore.open_readonly(sys.argv[1], incarnation="guard-proof", clock=la
                 self.call('settle-stopped', request)
         self.assertEqual(self.call('settlement-status', request)['settlement']['state'], 'not-selected')
 
+    def test_running_removal_refuses_before_serving_composition(self):
+        before = self.logical()
+        with mock.patch.object(command, '_composed', side_effect=AssertionError('serving composition')):
+            with self.assertRaisesRegex(ContractRefusal, 'positively stopped'):
+                command.remove(self.places['instance'], job_id='job-a', stage_id=self.stage['stage_id'], episode=1, reason='ineligible', clock=lambda: fixtures.NOW)
+        self.assertEqual(self.logical(), before)
+
+    def test_removal_revalidates_under_exclusion_before_composition(self):
+        from contextlib import contextmanager
+        from tools.fresh_attempt_ports import InstanceOwnership
+        real_held = InstanceOwnership.held
+        real_runtime = attempts.attempt_runtime_of
+        under_guard = False
+        observations = []
+        @contextmanager
+        def held(ownership):
+            nonlocal under_guard
+            with real_held(ownership):
+                under_guard = True
+                yield
+        def runtime(control, attempt):
+            observations.append(under_guard)
+            return dict(real_runtime(control, attempt), execution_runtime='running' if under_guard else 'quiescent')
+        before = self.logical()
+        with mock.patch.object(InstanceOwnership, 'held', held), mock.patch.object(attempts, 'attempt_runtime_of', side_effect=runtime), mock.patch.object(command, '_composed', side_effect=AssertionError('serving composition')):
+            with self.assertRaisesRegex(ContractRefusal, 'positively stopped'):
+                command.remove(self.places['instance'], job_id='job-a', stage_id=self.stage['stage_id'], episode=1, reason='changed selection', clock=lambda: fixtures.NOW)
+        self.assertEqual(observations, [False, True])
+        self.assertEqual(self.logical(), before)
+
     def test_unknown_and_foreign_engine_answers_hold_exact_generation(self):
         for runtime, running in (('foreign-runtime', False), (self.engine.runtime_id, None)):
             with self.subTest(runtime=runtime, running=running):
@@ -256,7 +286,7 @@ class BacklogRecovery(TestCase):
     """Real owners, disposable stores/Git, deterministic engine and failed agent.
 
     No scheduler release, writer revocation or cleanup receipt is supplied
-    by the test. The installed command refusal and owner API are distinct.
+    by the test. Recovery uses normal installed command dispatch.
     """
 
     def test_destroyed_expired_fault_recovers_through_abandonment(self):
@@ -265,7 +295,16 @@ class BacklogRecovery(TestCase):
     def test_uncertain_writer_listing_holds_until_reconciled_after_restart(self):
         self.exercise(uncertain=True)
 
-    def exercise(self, *, uncertain):
+    def test_missing_conflicting_and_ineligible_evidence_holds_allocation(self):
+        self.exercise(uncertain=False, invalid=True)
+
+    def test_provider_bound_preview_and_expired_recovery(self):
+        self.exercise(uncertain=False, provider_bound=True)
+
+    def test_foreign_provider_worker_holds_preview_and_removal(self):
+        self.exercise(uncertain=False, provider_bound=True, foreign_worker=True)
+
+    def exercise(self, *, uncertain, invalid=False, provider_bound=False, foreign_worker=False):
         from datetime import datetime, timedelta
         from baton_v12.job_manager import creation, status, sweep
         from baton_v12.worker_manager import intake, review_cycles
@@ -274,7 +313,8 @@ class BacklogRecovery(TestCase):
         from baton_v12.job_manager import templates
         import uuid
 
-        case = execution.ComposedOneJobCase()
+        from . import test_provider_selection as providers
+        case = providers.SelectedBase() if provider_bound else execution.ComposedOneJobCase()
         self.addCleanup(case.doCleanups)
         case.setUp()
         places = instance.layout(case.root)
@@ -292,6 +332,14 @@ class BacklogRecovery(TestCase):
             job_bindings=[dict(job_id=job, job_work_id=work, review_work_id=work,
                                line_declared_base=case.base, canonical_target_id='target-a', source_worker_id='implementation-worker')
                           for job, work in [('job-a', case.work), (queued_id, queued_work)]])
+        secret = Path(case.root) / 'provider.token'
+        secret.write_text(case.secret)
+        secret.chmod(0o600)
+        registry = Path(case.root) / 'credential-sources.json'
+        registry.write_text(json.dumps({'schema': 'baton.user-credential-sources/1', 'sources': [
+            {'provider': 'fixture', 'reference': 'fixture/one', 'path': str(secret)}]}))
+        registry.chmod(0o600)
+        case.config['credential_sources'] = str(registry)
         document = case.composed_document(**selection)
         instance.publish(places['deployment'], document)
         jobs, control, operations = case.serving(**dict(selection, job_bindings=selection['job_bindings'][:1]))
@@ -321,7 +369,7 @@ class BacklogRecovery(TestCase):
             jobs, control, operations = case.serving(**selection)
         stage = episodes.attempting(submission.stages_of(jobs, 'job-a')[0], episodes.episode_of(jobs, 'job-a/implementation', 1))
         deployment = next(w['deployment'] for w in document['workers'] if w['worker_id'] == 'implementation-worker')
-        delivery = single_worker.settlement_delivery(deployment, jobs, control, stage)
+        delivery = single_worker.settlement_delivery(deployment, jobs, control, stage, worker_id=scheduler.allocation_of(jobs, attempt)["worker_id"])
 
         case.worker_of(operations, 'implementation')._mounted(stage, attempt, checkpoint=False)
 
@@ -334,7 +382,7 @@ class BacklogRecovery(TestCase):
         import claude_agent
         original_provider = case.provider()
         def failed_provider(argv, **kwargs):
-            if argv[0] == claude_agent.PROVIDER_PROGRAM:
+            if argv[0] == claude_agent.PROVIDER_PROGRAM and argv != ['claude', '--version']:
                 marker.write_bytes(b'preserve failed implementation')
                 raise RuntimeError('deterministic handoff fault')
             return original_provider(argv, **kwargs)
@@ -348,6 +396,40 @@ class BacklogRecovery(TestCase):
         def files():
             return {str(p.relative_to(workspace)): p.read_bytes() for p in workspace.rglob('*') if p.is_file()}
         preserved_files = files()
+        def installed_preview():
+            with mock.patch.object(stage_execution, '_checkout', return_value=case.checkout), mock.patch.object(single_worker, 'effective_engine_run', return_value=case.engine):
+                return command.execute('settlement-preview', places['instance'], job_id='job-a', stage_id=stage['stage_id'], episode=1, operation_id='provider-preview', clock=lambda: fixtures.NOW)
+
+        if provider_bound:
+            # Use the ordinary preview over the original provider-backed launch.
+            self.assertEqual(installed_preview()['request']['request']['attempt_id'], attempt)
+        if foreign_worker:
+            from baton_v12.worker_manager import launch
+            from baton_v12 import provider_policy
+            launch_path = Path(deployment['launch_home']) / attempt / Path(launch.LAUNCH_TARGET).name
+            original_launch = launch_path.read_bytes()
+            def write_launch(content):
+                mode = launch_path.stat().st_mode & 0o777
+                launch_path.chmod(0o600)
+                try:
+                    launch_path.write_bytes(content)
+                finally:
+                    launch_path.chmod(mode)
+            payload = launch.payload_of(json.loads(original_launch))
+            foreign = provider_policy.delivery(deployment['provider_contract'],
+                adapter_digest=deployment['adapter_digest'], profile_digest=deployment['profile_digest'],
+                tool_policy_digest=deployment['input_manifest']['tool_policy_digest'],
+                authority_uuid=case.config['authority_uuid'], job_id='job-a',
+                worker_id='foreign-worker', attempt_id=attempt)
+            changed = launch.launch_document(session=payload['session'], contract=payload['contract'],
+                role=payload['role'], transport=payload['transport'],
+                job_execution=payload['job_execution'], provider_selection=foreign)
+            write_launch(launch._bytes(changed))
+            with self.assertRaises(ContractRefusal):
+                installed_preview()
+            self.assertEqual(scheduler.allocation_of(jobs, attempt)['allocation_state'], 'reserved')
+            self.assertEqual(review_cycles.writer_of(control, writer['writer_id']), writer)
+            write_launch(original_launch)
         runtime = attempts.attempt_runtime_of(control, attempt)['runtime_id']
         later = (datetime.fromisoformat(fixtures.NOW.replace('Z', '+00:00')) + timedelta(seconds=tokens.LIFETIME_SECONDS + 60)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
         self.enterContext(mock.patch.object(fixtures, 'NOW', later))
@@ -393,19 +475,90 @@ class BacklogRecovery(TestCase):
             self.assertEqual(episodes.episode_of(jobs, queued_id + '/implementation', 1), queued_episode)
             self.assertEqual(len(case.engine.starts), 1)
             operations.close()
-            # CLI gap: its first-call quiescent-only gate excludes this
-            # destroyed/pending state. A bounded correction would admit this
-            # exact selection to the existing abandonment owner, preserving
-            # its fresh exclusion, terminal retention and replay checks.
-            with self.assertRaises(ContractRefusal) as refused:
-                command.remove(places['instance'], job_id='job-a', stage_id=stage['stage_id'], episode=1,
-                               reason='recover expired fault', clock=lambda: later)
-            self.assertIn("runtime is recorded 'destroyed' and no removal", refused.exception.message)
         jobs.close()
         control.close()
         engine = case.engine
         with mock.patch.object(case, 'quiescing', return_value=engine):
             jobs, control, operations = case.serving(**selection)
+        def installed_remove(reason='recover expired fault'):
+            from tools import stack_command
+            operations.close()
+            output = io.StringIO()
+            answers = []
+            real_abandon = intake.abandon_attempt
+            def recording(*args, **kwargs):
+                answer = real_abandon(*args, **kwargs)
+                answers.append(answer)
+                return answer
+            with mock.patch.object(stage_execution, '_checkout', return_value=case.checkout), mock.patch.object(single_worker, 'effective_engine_run', return_value=engine), mock.patch.object(stack_command, 'frozen', return_value=True), mock.patch.object(stack_command, 'executable', return_value=places['command']), mock.patch.object(job_manager, '_utc_clock', return_value=lambda: later), mock.patch.object(intake, 'abandon_attempt', side_effect=recording), mock.patch('sys.stdout', output):
+                self.assertEqual(stack_command.main(['manager', 'settlement-remove', '--instance', places['instance'], '--job', 'job-a', '--stage', stage['stage_id'], '--episode', '1', '--reason', reason]), 0)
+            report = json.loads(output.getvalue())
+            self.assertTrue(report['removed'])
+            self.assertEqual(report['attempt_id'], attempt)
+            self.assertEqual(report['after'], {'execution_runtime': 'destroyed', 'cleanup': 'retained'})
+            self.assertEqual(report['reason'], 'recover expired fault')
+            return answers[0]
+
+        if foreign_worker:
+            write_launch(launch._bytes(changed))
+            effects = list(engine.vectors)
+            with mock.patch.object(command, '_composed', side_effect=AssertionError('ineligible composition')):
+                with self.assertRaises(ContractRefusal):
+                    installed_remove()
+            self.assertIsNone(intake.abandonment_declared(control, attempt_id=attempt))
+            self.assertEqual(scheduler.allocation_of(jobs, attempt)['allocation_state'], 'reserved')
+            self.assertEqual(review_cycles.writer_of(control, writer['writer_id']), writer)
+            self.assertEqual(files(), preserved_files)
+            self.assertEqual(engine.vectors, effects)
+            write_launch(original_launch)
+
+        if invalid:
+            # Corrupt only read-boundary answers; never manufacture a receipt
+            # or change the real token/attempt. Every refusal precedes intent.
+            real_token = tokens.token_of
+            variants = [None] + [dict(token, **{key: value}) for key, value in (
+                ('execution', 'another-attempt'), ('container', 'another-runtime'),
+                ('operation', 'another-start'),
+                ('launch', None), ('expired', False), ('revoked', False),
+                ('returned', False), ('activating', True), ('activation_started', None))]
+            for changed in variants:
+                def reading_token(store, domain, generation):
+                    if (domain, generation) == (token['domain'], token['generation']):
+                        return copy.deepcopy(changed)
+                    return real_token(store, domain, generation)
+                with self.subTest(token=changed), mock.patch.object(tokens, 'token_of', side_effect=reading_token):
+                    with self.assertRaises(ContractRefusal):
+                        installed_remove()
+                self.assertIsNone(intake.abandonment_declared(control, attempt_id=attempt))
+                self.assertEqual(scheduler.allocation_of(jobs, attempt)['allocation_state'], 'reserved')
+                self.assertEqual(files(), preserved_files)
+                self.assertEqual(len(engine.starts), 1)
+            real_request = command._core_request
+            for key in ('owner', 'launch', 'generation'):
+                def conflicting_request(*args):
+                    result = real_request(*args)
+                    result['token'][key] = 999 if key == 'generation' else 'another-identity'
+                    return result
+                with self.subTest(binding=key), mock.patch.object(command, '_core_request', side_effect=conflicting_request):
+                    with self.assertRaises(ContractRefusal):
+                        installed_remove()
+                self.assertIsNone(intake.abandonment_declared(control, attempt_id=attempt))
+                self.assertEqual(scheduler.allocation_of(jobs, attempt)['allocation_state'], 'reserved')
+            real_runtime = attempts.attempt_runtime_of
+            for runtime_state in ('running', 'uncertain', 'not-started'):
+                def reading_runtime(store, identity):
+                    result = real_runtime(store, identity)
+                    return dict(result, execution_runtime=runtime_state) if identity == attempt else result
+                with self.subTest(runtime=runtime_state), mock.patch.object(attempts, 'attempt_runtime_of', side_effect=reading_runtime):
+                    with self.assertRaises(ContractRefusal):
+                        installed_remove()
+                self.assertIsNone(intake.abandonment_declared(control, attempt_id=attempt))
+                self.assertEqual(scheduler.allocation_of(jobs, attempt)['allocation_state'], 'reserved')
+            with mock.patch.object(single_worker, 'settlement_delivery', return_value=None):
+                with self.assertRaises(ContractRefusal):
+                    installed_remove()
+            self.assertIsNone(intake.abandonment_declared(control, attempt_id=attempt))
+
         if uncertain:
             real_engine = type(engine).__call__
             def unknown_listing(engine, argv, **kwargs):
@@ -414,7 +567,7 @@ class BacklogRecovery(TestCase):
                 return real_engine(engine, argv, **kwargs)
             with mock.patch.object(type(engine), '__call__', unknown_listing):
                 with self.assertRaises(ContractRefusal) as refused:
-                    operations.abandon_attempt(attempt_id=attempt, stage=stage, reason='recover expired fault')
+                    installed_remove()
             self.assertEqual((refused.exception.category, refused.exception.code), ('policy', 'denied'))
             self.assertIn('existing helpers this manager could not observe', refused.exception.message)
             self.assertEqual(attempts.attempt_runtime_of(control, attempt)['cleanup'], 'pending')
@@ -424,7 +577,7 @@ class BacklogRecovery(TestCase):
             control.close()
             with mock.patch.object(case, 'quiescing', return_value=engine):
                 jobs, control, operations = case.serving(**selection)
-        answer = operations.abandon_attempt(attempt_id=attempt, stage=stage, reason='recover expired fault')
+        answer = installed_remove()
         self.assertEqual(answer['cleanup']['cleanup'], 'retained')
         cessation = intake.historical_writer_cessation(control, answer['cleanup']['operation'])
         self.assertEqual((cessation['attempt_id'], cessation['container'], cessation['state']), (attempt, runtime, 'absent'))
@@ -462,7 +615,11 @@ class BacklogRecovery(TestCase):
                 with mock.patch.object(case, 'quiescing', return_value=engine):
                     jobs, control, operations = case.serving(**selection)
                 effects = [v for v in engine.vectors if v[1] in ('create', 'start', 'stop', 'rm')]
-                self.assertEqual(operations.abandon_attempt(attempt_id=attempt, stage=stage, reason='recover expired fault'), answer)
+                self.assertEqual(installed_remove(reason='retry does not replace original reason'), answer)
+                jobs.close()
+                control.close()
+                with mock.patch.object(case, 'quiescing', return_value=engine):
+                    jobs, control, operations = case.serving(**selection)
                 self.assertEqual([v for v in engine.vectors if v[1] in ('create', 'start', 'stop', 'rm')], effects)
                 for _ in range(6):
                     sweep(jobs, operations, now=later)
