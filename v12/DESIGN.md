@@ -298,6 +298,30 @@ Existing unbound Jobs and their original receipts remain readable and exactly
 replayable; no historical project association may be invented. Parked Work start,
 views/filters, catalog stewardship extensions and live migration are not selected.
 
+### Parked Work capture — owner approval 2026-11-29
+
+Approved design `c1d15c2e`, after independent verdict
+`verdict-8129f1b5a81d11cbcbc9bc5a00d4e6720e2b37b62bf7683094d2338d6d202750`:
+an authenticated installed owner may capture a nonblank name, immutable objective
+revision 1, a registered project and optional ordinary labels as one durable open
+parked Work. The client MUST retain a cryptographically random UUIDv4 capture
+operation and its operands before dispatch. Exact replay, races and lost replies
+MUST resolve the same Work and original typed receipt; changed intent under that
+operation MUST refuse without additional effects. Duplicate display names are
+valid. Project/source validation and all capture writes belong to one Authority
+transaction. Capture creates no Job identity, allocation or runtime launch and
+parked Works remain unclaimable even with idle workers.
+
+Later nomination permits one automatic Job on the same Work and project.
+Same-intent interrupted starts resume; visible holds do not expire. Withdrawal,
+automatic repark and manual-mode expansion are deferred. Legacy unassigned Works
+remain readable and initially cannot be nominated. Planned host surfaces are
+`work capture`, `manager start-work` and a read-only Backlog tab. The first slice
+selects only Authority capture, persistence, replay and public reads; nomination,
+CLI, scheduler, read model, TUI and field migration remain later slices. Existing
+ordinary creation and historical Work/project reads and receipts retain their
+meaning and bytes.
+
 ## 4. Database use and authoritative facts
 
 **DB-1. No external I/O while holding a database lock or transaction.** A transaction

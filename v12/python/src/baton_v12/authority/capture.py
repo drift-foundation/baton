@@ -1,0 +1,53 @@
+"""Owner capture of parked Work, wholly within Authority transaction ownership."""
+import json
+from uuid import UUID
+
+from .catalog import _name, _owner, _uuid, select_project
+from .errors import Refusal
+from .identity import V12, check_text, check_work_id, signature_of
+from .labels import canonical_label_set
+
+
+def work_capture(core, work_id):
+    """Immutable capture receipt, or None for an uncaptured/historical Work."""
+    check_work_id(work_id)
+    if core._store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='work_capture'") is None:
+        return None
+    row = core._store.get("SELECT receipt FROM work_capture WHERE work_id=?", work_id)
+    return None if row is None else json.loads(row['receipt'])
+
+
+def capture_work(core, owner, *, project_uuid, source, display_name, objective,
+                 operation_id, labels=()):
+    actor = _owner(core, owner)
+    _uuid(operation_id)
+    _uuid(project_uuid)
+    _name(display_name)
+    check_text(source, 'capture source')
+    check_text(objective, 'capture objective')
+    if not objective.strip():
+        raise Refusal('capture objective must be nonblank')
+    wanted = canonical_label_set(labels)
+    operands = dict(project_uuid=project_uuid, source=source, display_name=display_name,
+                    objective=objective, labels=list(wanted), actor=actor)
+    at = core._now()
+
+    def act():
+        selected = select_project(core, owner, project_uuid, source)
+        # The operation UUID supplies a stable native identity without a Job ID.
+        work_id = f'{core.authority_uuid[:8]}-W{UUID(operation_id).int}'
+        if core.work_creation(work_id) is not None:
+            raise Refusal('capture cannot adopt an existing Work')
+        core.create_work(work_id, 'parked', contract=V12, phase='parked',
+                         labels=wanted, operation_id=operation_id + ':work')
+        receipt = dict(schema='baton.v12.work-capture/1', authority_uuid=core.authority_uuid,
+                       work_id=work_id, project_uuid=project_uuid, source=source,
+                       team_uuid=selected['team_uuid'], project_name=selected['display_name'],
+                       catalog_revision=selected['history'][-1]['operation_id'],
+                       display_name=display_name, objective=objective, objective_revision=1,
+                       labels=list(wanted), operation_id=operation_id, actor=actor, at=at)
+        core._store.run('INSERT INTO work_capture VALUES (?, ?, ?, ?)', work_id,
+                        project_uuid, operation_id, json.dumps(receipt, sort_keys=True))
+        return receipt
+
+    return core._store.replay(operation_id, signature_of('work-capture', operands), act, at=at)

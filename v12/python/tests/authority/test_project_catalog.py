@@ -175,6 +175,8 @@ class ProjectCatalog(unittest.TestCase):
             self.assertEqual(authority.catalog_teams(), [])
             self.assertEqual(authority.principal_of('baton.slaw'), 'principal:legacy-owner')
             self.assertEqual(authority.operation_result('legacy-create'), receipt)
+            self.assertIsNone(authority.work_capture('0123abcd-W7'))
+            self.assertIsNone(authority.work_project('0123abcd-W7'))
         self.assertEqual(Path(legacy).read_bytes(), before)
         with Authority.open(legacy) as authority:
             self.assertEqual(authority.create_work('0123abcd-W7', 'impl', operation_id='legacy-create'), receipt)
@@ -230,3 +232,176 @@ class ProjectCatalog(unittest.TestCase):
             with self.assertRaises(Refusal):
                 authority.register_team(owner, self.team, 'Baton', operation_id='readonly')
             self.assertEqual(authority.catalog_teams(), [])
+
+    def capture_setup(self):
+        self.team_register()
+        self.register()
+        return project_catalog._authenticate(instance.read(self.places['instance']), self.places['instance'])
+
+    def capture_args(self, **changes):
+        args = dict(project_uuid=self.first, source=self.source, display_name='Investigate later',
+                    objective='Preserve this exact objective.\nSecond line.', labels=['Later', 'topic.a'],
+                    operation_id=str(uuid4()))
+        args.update(changes)
+        return args
+
+    def test_capture_two_parked_works_survive_restart_with_idle_capacity(self):
+        from baton_v12.authority import V12
+        from baton_v12.job_manager import JobStore, activate_pool, pool_workers, allocation_rows, stage_rows, job_rows
+        from tests.job_manager import test_scheduling as scheduling
+        owner = self.capture_setup()
+        # Real pool/store owners; no provider or engine is invoked by capture.
+        with JobStore.open(self.places['job_store'], authority_uuid=self.authority_uuid,
+                           incarnation='capture-test', clock=lambda: scheduling.NOW) as jobs:
+            document = scheduling.pool(workers=[scheduling.worker('idle', 'implementation', 'baton.idle', ['implementation'])])
+            activate_pool(jobs, document, scheduling.principals(document))
+            self.assertEqual(len(pool_workers(jobs)), 1)
+            self.assertEqual(allocation_rows(jobs), [])
+            before_jobs = Path(self.places['job_store']).read_bytes()
+            receipts = []
+            with Authority.open(self.places['authority_store']) as authority:
+                authority.certify_contract(V12)
+                authority.add_route_handler('parked', 'baton.idle')
+                for _ in range(2):
+                    receipts.append(authority.capture_work(owner, **self.capture_args()))
+            self.assertNotEqual(receipts[0]['work_id'], receipts[1]['work_id'])
+            with Authority.open(self.places['authority_store']) as authority:
+                for receipt in receipts:
+                    work_id = receipt['work_id']
+                    self.assertEqual(authority.work_capture(work_id), receipt)
+                    self.assertEqual(authority.work_project(work_id), receipt)
+                    self.assertEqual(receipt['objective_revision'], 1)
+                    self.assertEqual(receipt['objective'], self.capture_args()['objective'])
+                    self.assertEqual(receipt['project_uuid'], self.first)
+                    self.assertNotIn('job_id', receipt)
+                    work = authority.project_work(work_id)
+                    self.assertEqual((work['status'], work['phase'], work['ready']), ('open', 'parked', False))
+                    self.assertEqual(work['labels'], ['later', 'topic.a'])
+                    with self.assertRaisesRegex(Refusal, 'parked'):
+                        authority.session('baton.idle').claim({'work_id': work_id, 'operation_id': str(uuid4())})
+                    self.assertIsNone(authority.assignment_of(work_id))
+                    self.assertEqual(authority.assignment_events(work_id), [])
+            self.assertEqual(allocation_rows(jobs), [])
+            self.assertEqual(stage_rows(jobs), [])
+            self.assertEqual(job_rows(jobs), [])
+            self.assertEqual(Path(self.places['job_store']).read_bytes(), before_jobs)
+        with Authority.open_readonly(self.places['authority_store']) as authority:
+            self.assertEqual([authority.work_capture(r['work_id']) for r in receipts], receipts)
+
+    def test_capture_races_and_lost_reply_return_identical_receipt(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        owner = self.capture_setup()
+        args = self.capture_args()
+        barrier = threading.Barrier(2)
+        def capture():
+            with Authority.open(self.places['authority_store']) as authority:
+                barrier.wait(timeout=10)
+                return json.dumps(authority.capture_work(owner, **args), sort_keys=True).encode()
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(capture) for _ in range(2)]
+            results = [future.result(timeout=20) for future in futures]
+        self.assertEqual(results[0], results[1])
+        # Discard the reply and retry from a newly opened Authority.
+        with Authority.open(self.places['authority_store']) as authority:
+            replay = authority.capture_work(owner, **args)
+            self.assertEqual(json.dumps(replay, sort_keys=True).encode(), results[0])
+            self.assertEqual(authority.operation_result(args['operation_id']), replay)
+            self.assertEqual(len(authority.works_with_labels(all_of=['later'])), 1)
+            for change in ({'display_name': 'Changed'}, {'objective': 'Changed'}, {'labels': []},
+                           {'project_uuid': self.second}, {'source': '/other'}):
+                with self.subTest(change=change), self.assertRaises(Refusal):
+                    authority.capture_work(owner, **dict(args, **change))
+            self.assertEqual(authority.work_capture(replay['work_id']), replay)
+            self.assertEqual(len(authority.works_with_labels(all_of=['later'])), 1)
+
+    def test_capture_authorization_validation_and_readonly_negatives(self):
+        from dataclasses import replace
+        from baton_v12.authority.session import Session
+        owner = self.capture_setup()
+        with Authority.open(self.places['authority_store']) as authority:
+            for actor in ('baton.slaw', {'participant': 'baton.slaw'}, None,
+                          authority.session('baton.worker'), replace(owner, authority_uuid=uuid4().hex)):
+                args = self.capture_args()
+                with self.subTest(actor=type(actor).__name__), self.assertRaises(Refusal):
+                    authority.capture_work(actor, **args)
+                self.assertIsNone(authority.operation_result(args['operation_id']))
+            for change in ({'project_uuid': self.second}, {'source': '/other'}, {'display_name': ' \n'},
+                           {'objective': '\t'}, {'objective': '\ud800'}, {'labels': ['bad label']},
+                           {'labels': ['same', 'SAME']}, {'labels': [f'label-{n}' for n in range(33)]},
+                           {'operation_id': 'not-uuid'}, {'operation_id': '00000000-0000-1000-8000-000000000000'}):
+                args = self.capture_args(**change)
+                with self.subTest(change=change), self.assertRaises(Refusal):
+                    authority.capture_work(owner, **args)
+                self.assertIsNone(authority.operation_result(args['operation_id']))
+            with self.assertRaisesRegex(Refusal, 'incompatible'):
+                authority.capture_work(replace(owner, sources=(self.source, '/other')),
+                                       **self.capture_args(source='/other'))
+            self.assertEqual(authority.works_with_labels(), [])
+        self.assertFalse(hasattr(Session, 'capture_work'))
+        with Authority.open_readonly(self.places['authority_store']) as authority:
+            with self.assertRaises(Refusal):
+                authority.capture_work(owner, **self.capture_args())
+
+    def test_capture_failure_rolls_back_work_labels_and_nested_receipt(self):
+        owner = self.capture_setup()
+        args = self.capture_args()
+        original = store_module.Store.run
+        def fail_capture(store, sql, *parameters):
+            if sql.startswith('INSERT INTO work_capture'):
+                raise RuntimeError('injected failure after Work creation')
+            return original(store, sql, *parameters)
+        with Authority.open(self.places['authority_store']) as authority:
+            with mock.patch.object(store_module.Store, 'run', fail_capture):
+                with self.assertRaisesRegex(RuntimeError, 'injected failure'):
+                    authority.capture_work(owner, **args)
+            self.assertEqual(authority.works_with_labels(), [])
+            self.assertIsNone(authority.operation_result(args['operation_id']))
+            self.assertIsNone(authority.operation_result(args['operation_id'] + ':work'))
+        with Authority.open(self.places['authority_store']) as authority:
+            receipt = authority.capture_work(owner, **args)
+            self.assertEqual(authority.work_capture(receipt['work_id']), receipt)
+            self.assertEqual(len(authority.work_label_events(receipt['work_id'])), 2)
+
+    def test_capture_preserves_ordinary_and_historical_receipts(self):
+        from baton_v12.authority import V12
+        owner = self.capture_setup()
+        with Authority.open(self.places['authority_store']) as authority:
+            direct = authority.create_work('0123abcd-W7', 'impl', operation_id='direct')
+            args = dict(project_uuid=self.first, source=self.source, job_id=str(uuid4()),
+                        work_id='0123abcd-W8', request_digest='sha256:original', route='impl',
+                        contract=V12, labels=[], operation_id='ordinary')
+            bound = authority.create_project_work(owner, **args)
+            capture_args = self.capture_args()
+            captured = authority.capture_work(owner, **capture_args)
+            authority.rename_project(owner, self.first, 'New name', operation_id='rename-after-capture')
+        with Authority.open(self.places['authority_store']) as authority:
+            self.assertEqual(authority.create_project_work(owner, **args), bound)
+            self.assertEqual(authority.work_project(args['work_id']), bound)
+            self.assertEqual(authority.operation_result('direct'), direct)
+            self.assertIsNone(authority.work_capture('0123abcd-W7'))
+            self.assertIsNone(authority.work_project('0123abcd-W7'))
+            self.assertEqual(authority.capture_work(owner, **capture_args), captured)
+            self.assertEqual(authority.work_capture(captured['work_id']), captured)
+            # Committed replay may survive source withdrawal; new effects may not.
+            from dataclasses import replace
+            withdrawn = replace(owner, sources=())
+            self.assertEqual(authority.capture_work(withdrawn, **capture_args), captured)
+            with self.assertRaises(Refusal):
+                authority.capture_work(withdrawn, **self.capture_args())
+
+    def test_capture_does_not_adopt_an_existing_work_or_creation_operation(self):
+        from uuid import UUID
+        from baton_v12.authority import V12
+        owner = self.capture_setup()
+        args = self.capture_args()
+        work_id = f"{self.authority_uuid[:8]}-W{UUID(args['operation_id']).int}"
+        with Authority.open(self.places['authority_store']) as authority:
+            original = authority.create_work(work_id, 'parked', contract=V12, phase='parked',
+                                             labels=args['labels'], operation_id=args['operation_id'] + ':work')
+            with self.assertRaisesRegex(Refusal, 'cannot adopt'):
+                authority.capture_work(owner, **args)
+            self.assertEqual(authority.project_work(work_id), original)
+            self.assertIsNone(authority.work_capture(work_id))
+            self.assertIsNone(authority.work_project(work_id))
+            self.assertIsNone(authority.operation_result(args['operation_id']))

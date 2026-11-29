@@ -137,7 +137,10 @@ def work_project(core, work_id):
     if core._store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='work_project'") is None:
         return None
     row = core._store.get("SELECT receipt FROM work_project WHERE work_id=?", work_id)
-    return None if row is None else json.loads(row["receipt"])
+    if row is not None:
+        return json.loads(row["receipt"])
+    from .capture import work_capture
+    return work_capture(core, work_id)
 
 
 def select_project(core, owner, project_uuid, source):

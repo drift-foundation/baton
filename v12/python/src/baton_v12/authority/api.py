@@ -142,6 +142,17 @@ class Authority:
         from . import catalog
         return catalog.create_project_work(self._core, owner, **operands)
 
+    def capture_work(self, owner, *, project_uuid, source, display_name, objective,
+                     operation_id, labels=()):
+        from . import capture
+        return capture.capture_work(self._core, owner, project_uuid=project_uuid,
+                                    source=source, display_name=display_name, objective=objective,
+                                    operation_id=operation_id, labels=labels)
+
+    def work_capture(self, work_id):
+        from . import capture
+        return capture.work_capture(self._core, work_id)
+
     def work_project(self, work_id):
         from . import catalog
         return catalog.work_project(self._core, work_id)

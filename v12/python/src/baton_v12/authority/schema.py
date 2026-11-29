@@ -738,3 +738,13 @@ CREATE TABLE IF NOT EXISTS work_project (
     receipt TEXT NOT NULL
 );
 """
+
+# Captures have no Job binding. Do not reinterpret historical work_project rows.
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS work_capture (
+    work_id TEXT PRIMARY KEY REFERENCES work(work_id),
+    project_uuid TEXT NOT NULL REFERENCES catalog_project(project_uuid),
+    operation_id TEXT NOT NULL UNIQUE,
+    receipt TEXT NOT NULL
+);
+"""
