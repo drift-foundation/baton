@@ -1,0 +1,6 @@
+test_ended_start_preserves_unrelated_reservation (tests.tools.test_owner_phase_start.OwnerPhaseStart.test_ended_start_preserves_unrelated_reservation) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 21.566s
+
+OK

@@ -6243,3 +6243,60 @@ def settle_revoked_resource(store, adapter, *, attempt_id, govern,
             f"this manager changes no permissions, and nothing here is collection success or "
             f"permission to delete, reset or reuse it")
     return answer
+
+
+def settle_ended_attempt(store, adapter, *, attempt_id):
+    """Retain an already absent execution for owner Start, independently of output."""
+    kind = "runtime.owner-start-retained"
+    operation = {"operation_id": kind + ":" + attempt_id}
+    row = attempts._require_attempt(store, attempt_id)
+    operands = {"attempt_id": attempt_id, "runtime_id": row["runtime_id"],
+                "assignment": attempts._fixed_assignment(row)}
+    signature = manager_signature(kind, operands)
+    found, result = store.replay(operation["operation_id"], signature, kind=kind)
+    if found:
+        return result
+    inventory = next(one for one in attempts.runtime_recovery_inventory(store) if one["attempt_id"] == attempt_id)
+    token = inventory["token"]
+    if (row["execution_runtime"] != "destroyed" or not token or not token["returned"]
+            or token["container"] != row["runtime_id"] or not attempts.start_submission_returned(store, row)):
+        raise ContractRefusal("refused", "precondition", "Start requires the exact ended runtime and returned launch token")
+    observed = adapter.observe(row["runtime_id"])
+    if observed["state"] != "absent":
+        raise ContractRefusal("refused", "precondition", "Start cannot prove exact runtime absence")
+    surviving, unknown = _surviving_writers(adapter, store, attempt_id)
+    if surviving or unknown:
+        raise ContractRefusal("refused", "precondition", "Start cannot exclude custody writers: " + str(unknown or surviving))
+    # Includes stopped foreign containers, which could otherwise restart writers.
+    adapter.prove_no_writable_mount(os.path.dirname(adapter.assignment_roots["workspace"]))
+    _record_writer_cessation(store, adapter, attempt_id, attempt=row, operation=operation, observed=observed)
+    def settle(connection):
+        current = attempts._require_attempt(store, attempt_id)
+        if (current["runtime_id"] != operands["runtime_id"] or current["execution_runtime"] != "destroyed"
+                or attempts._fixed_assignment(current) != operands["assignment"]):
+            raise ContractRefusal("refused", "precondition", "Start settlement runtime identity changed")
+        settled = _settle_recordless_cleanup(store, connection, attempt_id, observed, operation,
+            why="owner Start retained ended execution", custody=adapter)
+        return dict(settled, assignment=operands["assignment"], runtime_id=operands["runtime_id"],
+                    token={key: token[key] for key in ("domain", "generation", "owner", "launch", "container", "operation")})
+    return store.transact(operation["operation_id"], kind, signature, settle)
+
+
+def owner_start_cleanup_of(store, *, attempt_id, retention_policy_digest=None):
+    kind = "runtime.owner-start-retained"
+    operation = {"operation_id": kind + ":" + attempt_id}
+    record = store.operation_record(operation["operation_id"])
+    if record is None:
+        return None
+    row = attempts._require_attempt(store, attempt_id)
+    operands = {"attempt_id": attempt_id, "runtime_id": row["runtime_id"],
+                "assignment": attempts._fixed_assignment(row)}
+    found, result = store.replay(operation["operation_id"], manager_signature(kind, operands), kind=kind)
+    ceased = historical_writer_cessation(store, operation)
+    if (not found or ceased is None or ceased["container"] != row["runtime_id"]
+            or result["attempt_id"] != attempt_id or result["cleanup"] != "retained"
+            or result["runtime_id"] != row["runtime_id"] or result["assignment"] != operands["assignment"]
+            or result["token"]["container"] != row["runtime_id"]
+            or result["token"]["operation"] != attempts._start_operation_id(row)):
+        raise ContractRefusal("integrity", "schema", "Start custody has no exact committed cessation")
+    return result

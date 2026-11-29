@@ -3116,6 +3116,18 @@ class _SingleWorker:
                                             attempt_id=attempt_id,
                                             reason=reason)
 
+    def settle_ended_attempt(self, *, stage):
+        """Recover this worker's original mounts; preserve all exchange/output bytes."""
+        attempt = stage["attempt_id"]
+        launched = self._adopted(stage)
+        roots = self._mounted(stage, attempt, checkpoint=False, writer=False)[0]
+        try:
+            adapter = self._adapter(roots, None, None, launched, stage=stage, attempt_id=attempt)
+            return intake.settle_ended_attempt(self.control, adapter, attempt_id=attempt)
+        finally:
+            self._released()
+            workspaces.release_adopted_workspace(roots)
+
     def abandon_attempt(self, *, attempt_id, reason, stage, seconds=None,
                         reclaim=None):
         """The fourth ending, and THE ADOPTION WINDOW IT OPENS IS CLOSED BY
@@ -3928,6 +3940,9 @@ class _Operations(ManagerOperations):
 
     def admit(self, stage, job):
         return self._worker.admit(super().admit, stage, job)
+
+    def settle_ended_attempt(self, *, stage):
+        return self._worker.settle_ended_attempt(stage=stage)
 
     def cancel_attempt(self, *, attempt_id, reason):
         """W236087: the composed worker's own stop, reachable by its owner."""

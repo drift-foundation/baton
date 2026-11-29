@@ -5603,6 +5603,17 @@ class StageExecution:
                     code="capability")
         return fence(stage, reason=reason)
 
+    def settle_ended_attempt(self, *, stage):
+        recorded = allocation_of(self.pooled.store, stage["attempt_id"])
+        if recorded is None or any(stage[key] != recorded[key] for key in ("stage_id", "episode")) or stage["kind"] != recorded["lane"]:
+            _refuse("Start settlement differs from the exact allocation", category="refused", code="precondition")
+        if recorded["allocation_state"] == "recovery-required":
+            _refuse("Start cannot release a recovery-required provider allocation", category="refused", code="precondition")
+        worker = next((one["operations"] for one in self.workers if one["worker_id"] == recorded["worker_id"]), None)
+        if worker is None:
+            _refuse("Start settlement worker is not configured", category="refused", code="precondition")
+        return worker.settle_ended_attempt(stage=stage)
+
     def abandon_attempt(self, *, attempt_id, reason, stage, seconds=None,
                         reclaim=None):
         """Route the FOURTH ending to the worker that STARTED this attempt.

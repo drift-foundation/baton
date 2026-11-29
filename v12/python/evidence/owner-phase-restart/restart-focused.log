@@ -1,0 +1,47 @@
+test_missing_report_ended_review_can_start_again (tests.tools.test_owner_phase_start.OwnerPhaseStart.test_missing_report_ended_review_can_start_again) ... ok
+test_ended_implementation_can_start_again (tests.tools.test_owner_phase_start.OwnerPhaseStart.test_ended_implementation_can_start_again) ... ERROR
+
+======================================================================
+ERROR: test_ended_implementation_can_start_again (tests.tools.test_owner_phase_start.OwnerPhaseStart.test_ended_implementation_can_start_again)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/output/v12/python/tests/tools/test_owner_phase_start.py", line 114, in test_ended_implementation_can_start_again
+    selected = self.select('implementation', 'implementation-retry', 'Complete the retained work.')
+  File "/output/v12/python/tests/tools/test_owner_phase_start.py", line 62, in select
+    self.assertEqual(stack_command.main(['manager', *args]), 0)
+                     ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/output/v12/python/tools/stack_command.py", line 355, in main
+    return COMMANDS[subcommand](operands)
+           ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "/output/v12/python/tools/stack_command.py", line 82, in _manager
+    return job_manager.main(operands)
+           ~~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "/output/v12/python/tools/job_manager.py", line 1419, in main
+    return owner_phase_start.main(argv[1:], clock=clock, stream=stream)
+           ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/output/v12/python/tools/owner_phase_start.py", line 243, in main
+    result = start(args.instance, job_id=args.job, phase=args.phase, operation_id=args.operation, body=args.body,
+                   candidate=candidate, evidence=[json.loads(one) for one in args.evidence], clock=clock or _utc_clock())
+  File "/output/v12/python/tools/owner_phase_start.py", line 187, in start
+    return _start(selector_path, **operands, clock=clock)
+  File "/output/v12/python/tools/owner_phase_start.py", line 166, in _start
+    custody.prepare(control, selection=selection, profile=stage_execution._profile_of(configuration, None),
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                    retention_policy_digest=configuration['retention_policy_digest'])
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/output/v12/python/src/baton_v12/worker_manager/owner_phase_start.py", line 79, in prepare
+    writers = [review_cycles.writer_for_attempt(store, attempt_id=one['attempt_id'], generation=attempts.assignment_of(store, one['attempt_id'])['generation']) for one in selection['prior'].values() if attempts.assignment_of(store, one['attempt_id']) is not None]
+                                                                                                                                                                                                          ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/output/v12/python/src/baton_v12/worker_manager/attempts.py", line 740, in assignment_of
+    attempt = _require_attempt(store, attempt_id)
+  File "/output/v12/python/src/baton_v12/worker_manager/attempts.py", line 733, in _require_attempt
+    raise ContractRefusal("refused", "precondition",
+                          f"no runtime attempt {name_value(attempt_id)}")
+baton_v12.contracts.errors.ContractRefusal: no runtime attempt 'attempt-9e961a44d61dec01818eaa862c61ac2ec39af4ad0045fcf9bbb…
+
+----------------------------------------------------------------------
+Ran 2 tests in 44.590s
+
+FAILED (errors=1)
+error: Recipe `test-one` failed with exit code 1
+error: Recipe `test-one` failed on line 22 with exit code 1

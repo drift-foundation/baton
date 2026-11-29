@@ -1,0 +1,105 @@
+test_digest_and_symlink_corrections_are_refused_without_import (tests.tools.test_owner_phase_start.ExactInputs.test_digest_and_symlink_corrections_are_refused_without_import) ... ok
+test_project_binding_failure_preserves_approval_and_recovers_original_job (tests.tools.test_owner_phase_start.InstalledFieldShape.test_project_binding_failure_preserves_approval_and_recovers_original_job)
+Real creation, publication decision, rejected project binding and Start. ... Creation operands retained at /scratch/v12-w71917-_ow8_g1g/local-state/baton-v12/creation-requests/1a4faedc-e15e-411c-8747-8164ac6466b3.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.publisher
+work  0000000a-W175324561530110260088408256700189079405 already exists; left alone
+grant 0000000a-W175324561530110260088408256700189079405 approve/review/verify/integrate in its own scope
+owner 0000000a-W175324561530110260088408256700189079405 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                7cfef52492faee14cd6f038b28cab12177f6a8e2 established from line_declared_base
+configuration /scratch/v12-w71917-_ow8_g1g/publication-instance/deployment.json
+capacity      {"job_affinity": {"1a4faedc-e15e-411c-8747-8164ac6466b3": "impl-a"}, "jobs": 1, "note": "each Job is bound to one producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-_ow8_g1g/publication-instance/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-_ow8_g1g/publication-instance/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-_ow8_g1g/publication-instance/deployment.json"
+ok
+test_accepted_checkpoint_rerun_rejects_and_negative_rerun_accepts (tests.tools.test_owner_phase_start.OwnerPhaseStart.test_accepted_checkpoint_rerun_rejects_and_negative_rerun_accepts) ... ok
+test_cli_start_while_manager_serves_and_lost_reply_replay (tests.tools.test_owner_phase_start.OwnerPhaseStart.test_cli_start_while_manager_serves_and_lost_reply_replay) ... serving initialization complete: incarnation='serving-start' operations='tools.stage_execution:factory'
+ok
+test_committed_owner_disposition_wins_race_and_replays_unchanged (tests.tools.test_owner_phase_start.OwnerPhaseStart.test_committed_owner_disposition_wins_race_and_replays_unchanged) ... ok
+test_completed_integration_is_immutable_and_exact_receipt_replays (tests.tools.test_owner_phase_start.OwnerPhaseStart.test_completed_integration_is_immutable_and_exact_receipt_replays) ... Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/usr/lib/python3.13/unittest/__main__.py", line 18, in <module>
+    main(module=None)
+    ~~~~^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/unittest/main.py", line 104, in __init__
+    self.runTests()
+    ~~~~~~~~~~~~~^^
+  File "/usr/lib/python3.13/unittest/main.py", line 270, in runTests
+    self.result = testRunner.run(self.test)
+                  ~~~~~~~~~~~~~~^^^^^^^^^^^
+  File "/usr/lib/python3.13/unittest/runner.py", line 240, in run
+    test(result)
+    ~~~~^^^^^^^^
+  File "/usr/lib/python3.13/unittest/suite.py", line 84, in __call__
+    return self.run(*args, **kwds)
+           ~~~~~~~~^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/unittest/suite.py", line 122, in run
+    test(result)
+    ~~~~^^^^^^^^
+  File "/usr/lib/python3.13/unittest/suite.py", line 84, in __call__
+    return self.run(*args, **kwds)
+           ~~~~~~~~^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/unittest/suite.py", line 122, in run
+    test(result)
+    ~~~~^^^^^^^^
+  File "/usr/lib/python3.13/unittest/suite.py", line 84, in __call__
+    return self.run(*args, **kwds)
+           ~~~~~~~~^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/unittest/suite.py", line 122, in run
+    test(result)
+    ~~~~^^^^^^^^
+  File "/usr/lib/python3.13/unittest/case.py", line 707, in __call__
+    return self.run(*args, **kwds)
+           ~~~~~~~~^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/unittest/case.py", line 651, in run
+    self._callTestMethod(testMethod)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/usr/lib/python3.13/unittest/case.py", line 606, in _callTestMethod
+    if method() is not None:
+       ~~~~~~^^
+  File "/output/v12/python/tests/tools/test_owner_phase_start.py", line 457, in test_completed_integration_is_immutable_and_exact_receipt_replays
+    verdict = self.completed_review('accepted')
+  File "/output/v12/python/tests/tools/test_owner_phase_start.py", line 304, in completed_review
+    self.drive(self.job, self.ops, 'review', 'waiting')
+    ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/output/v12/python/tests/tools/test_stage_execution.py", line 4584, in drive
+    tick(job, composed, now=fixtures.NOW)
+    ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/output/v12/python/src/baton_v12/job_manager/manager.py", line 206, in sweep
+    spoken = _converse(store, operations, projection.stage_states(store,
+                                                                  operations))
+  File "/output/v12/python/src/baton_v12/job_manager/manager.py", line 476, in _converse
+    performed = (operations.dispatch(attempt, job)
+                 ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "/output/v12/python/tools/stage_execution.py", line 5478, in dispatch
+    return self.pooled.dispatch(stage, job)
+           ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/output/v12/python/src/baton_v12/job_manager/scheduler.py", line 1125, in dispatch
+    return self._worker(stage).dispatch(stage, job)
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/output/v12/python/src/baton_v12/job_manager/delegation.py", line 1074, in dispatch
+    return self._dispatch_exchange(stage, job)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/output/v12/python/tools/single_worker.py", line 3036, in command
+    published = exchange.publish_command(
+        launched.exchange,
+        exchange.command_document(session=self._session_of(attempt_id),
+                                  attempt_id=attempt_id))
+  File "/output/v12/python/src/baton_v12/worker_manager/exchange.py", line 603, in publish_command
+    published = _publish_once(delivery.command_root, name, payload)
+  File "/output/v12/python/src/baton_v12/worker_manager/exchange.py", line 676, in _publish_once
+    os.fsync(opened)
+    ~~~~~~~~^^^^^^^^
+KeyboardInterrupt
+error: Recipe `test-one` was terminated by signal 2
+error: Recipe `test-one` failed on line 22 with exit code 1

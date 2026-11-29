@@ -24,8 +24,9 @@ performs the same operation under that guard. A response still pending after
 30 seconds names the request; repeat the exact command for its final receipt.
 No routine supervisor stop is needed.
 
-Start requires positively settled prior runtimes, returned capacity, an accounted
-settled current Authority assignment, and no active review or writer. It refuses
+Start requires positively settled prior runtimes and an accounted current
+Authority assignment. It can settle an ended reservation as described below;
+active or uncertain writers still refuse. It refuses
 completed owner integration/disposition receipts and admitted publication successors.
 For a rejected review, it routes the Work while still fenced, then uses the
 cleanup owner's recorded absence proof to discharge that review's exact runtime
@@ -79,3 +80,21 @@ Read-only stage status includes `owner_starts`, `owner_start_pending`, fresh
 attempt identity and ordinary state. Historical failures, results, approvals and
 verdicts remain recorded. An old publication approval cannot race a pending or
 completed same-Job Start into admitting a separate recovery successor.
+
+An ended attempt whose exchange answered but whose phase report is missing can
+be restarted with the same command. Start asks the original allocated worker to
+prove the exact runtime absent, its launch settled and token returned, and to
+exclude custody writers and writable container mounts. It retains the workspace
+and exchange through the shared cleanup owner, then releases only that attempt's
+reservation. A missing review report ends its old attachment without creating a
+verdict; review restarts on the original candidate without rerunning implementation.
+An implementation restart retains the clean original Git head as its recovery
+checkpoint. Optional instructions and evidence reach the new attempt normally.
+A dirty or otherwise unreadable retained line remains a reported consumption
+blocker; Start does not reset or discard it.
+
+Start refuses a `recovery-required` allocation and does not clear provider context,
+credential, attribution, eligibility or Job-control holds. A separate gap remains:
+this version has no durable provider-wide owner quarantine independent of an
+attempt reservation. Reservation release is not proof of provider eligibility.
+Adding that quarantine and its owner release policy requires separate work.

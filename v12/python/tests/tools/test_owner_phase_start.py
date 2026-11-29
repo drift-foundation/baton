@@ -40,11 +40,23 @@ class OwnerPhaseStart(native.HandoffJobCase):
         submit(self.job, self.submission)
         self.template_job(self.job)
         self.ops.close()
+        from tools import stopped_settlement
+        self.enterContext(mock.patch.object(stopped_settlement, '_composed', side_effect=lambda config, jobs, control:
+            stage_execution.operations_from(config, jobs, control, engine_run=self.engine,
+                credential_provider=lambda *_: self.secret, clock=lambda: fixtures.NOW, checkout=self.checkout)))
+        original_engine = type(self.engine).__call__
+        def engine_run(engine, argv, **kwargs):
+            if argv[1] == 'ps' and argv[-1] == '{{.ID}}':
+                return engine.answer(stdout='')
+            return original_engine(engine, argv, **kwargs)
+        self.enterContext(mock.patch.object(type(self.engine), '__call__', engine_run))
 
-    def select(self, phase='implementation', operation='first', body=None):
+    def select(self, phase='implementation', operation='first', body=None, evidence=()):
         args = ['start-phase', '--instance', self.places['instance'], '--job', 'job-a', '--phase', phase, '--operation', operation]
         if body is not None:
             args += ['--body', body]
+        for reference in evidence:
+            args += ['--evidence', json.dumps(reference)]
         stream = io.StringIO()
         from contextlib import redirect_stdout
         from tools import stack_command
@@ -57,6 +69,131 @@ class OwnerPhaseStart(native.HandoffJobCase):
             engine_run=self.engine, credential_provider=lambda *_: self.secret, clock=lambda: fixtures.NOW, checkout=self.checkout)
         self._composed = self.ops
         self.addCleanup(self.ops.close)
+
+    def ended_answer(self, phase):
+        """Simulate fdc759f8's answered exchange, then expired runtime reclamation."""
+        from datetime import datetime, timedelta
+        from baton_v12.job_manager import sweep, scheduler
+        from baton_v12.worker_manager import attempts, intake, tokens
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        producer = self.only_attempt(self.ops, 'implementation')
+        self.assertEqual(self.turn(self.control, 'implementation', producer,
+            self.mounted(self.ops, 'implementation', producer), edits={'harness.py': "print('retained candidate')\n"}), 0)
+        attempt = producer
+        if phase == 'review':
+            self.drive(self.job, self.ops, 'review', 'waiting')
+            attempt = self.only_attempt(self.ops, 'review')
+            # A completed provider turn with no review-report.json is not a verdict.
+            self.assertEqual(self.turn(self.control, 'review', attempt,
+                self.mounted(self.ops, 'review', attempt)), 0)
+        self.ended_workspace = Path(self.mounted(self.ops, phase, attempt)['workspace'])
+        self.ended_bytes = {str(p.relative_to(self.ended_workspace)): p.read_bytes() for p in self.ended_workspace.rglob('*') if p.is_file() and '.git' not in p.parts}
+        runtime = attempts.attempt_runtime_of(self.control, attempt)['runtime_id']
+        self.engine.__dict__.setdefault('gone', set()).add(runtime)
+        later = (datetime.fromisoformat(fixtures.NOW.replace('Z', '+00:00')) + timedelta(seconds=tokens.LIFETIME_SECONDS + 60)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        adapter = job_manager._ReclaimAdapter('docker', self.engine, custodian_image_digest='sha256:' + 'c' * 64)
+        with mock.patch.object(self.control, '_clock', return_value=later):
+            intake.reclaim_expired_resource(self.control, adapter, attempt_id=attempt, govern=tokens.workspace_governance())
+            intake.settle_revoked_resource(self.control, adapter, attempt_id=attempt, govern=tokens.workspace_governance())
+            for _ in range(3):
+                sweep(self.job, self.ops, now=later)
+        self.assertEqual(attempts.attempt_runtime_of(self.control, attempt)['execution_runtime'], 'destroyed')
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'reserved')
+        self.ops.close()
+        self.enterContext(mock.patch.object(fixtures, 'NOW', later))
+        return attempt
+
+    def test_missing_report_ended_review_can_start_again(self):
+        from baton_v12.contracts import digest_of_bytes
+        from baton_v12.job_manager import review_verdicts, scheduler
+        from baton_v12.worker_manager import attempts
+        attempt = self.ended_answer('review')
+        generation = attempts.assignment_of(self.control, attempt)['generation']
+        self.assertIsNone(review_verdicts.matching(self.control, attempt_id=attempt, generation=generation))
+        producer = episodes.live_of(self.job, 'job-a/implementation')
+        evidence = Path(self.root, 'review-evidence.txt')
+        evidence.write_text('The prior review returned no report. Review the retained candidate.\n')
+        refs = [{'path': str(evidence), 'digest': digest_of_bytes(evidence.read_bytes())}]
+        body = 'Write the missing independent review report.'
+        # Crash after custody commits but before capacity release. The original
+        # reservation stays held, and the exact owner request resumes it.
+        with mock.patch.object(scheduler, 'release', side_effect=RuntimeError('simulated crash before allocation release')):
+            with self.assertRaisesRegex(RuntimeError, 'simulated crash'):
+                self.select('review', 'missing-report-retry', body, refs)
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'reserved')
+        selected = self.select('review', 'missing-report-retry', body, refs)
+        self.assertNotEqual(selected['attempt_id'], attempt)
+        self.assertEqual({name: (self.ended_workspace / name).read_bytes() for name in self.ended_bytes}, self.ended_bytes)
+        released = scheduler.allocation_of(self.job, attempt)
+        self.assertEqual(released['allocation_state'], 'released')
+        self.assertEqual(self.select('review', 'missing-report-retry', body, refs), selected)
+        self.assertEqual(scheduler.allocation_of(self.job, attempt), released)
+        self.assertEqual(episodes.live_of(self.job, 'job-a/implementation'), producer)
+        self.assertIsNone(review_verdicts.matching(self.control, attempt_id=attempt, generation=generation))
+        self.reconnect()
+        self.drive(self.job, self.ops, 'review', 'waiting')
+        self.finish_review(selected['attempt_id'], 'accepted')
+        self.assertTrue(any(body in prompt and 'prior review returned no report' in prompt for prompt in self.prompts))
+        self.assertEqual(episodes.live_of(self.job, 'job-a/implementation'), producer)
+        self.ops.close()
+        second = self.select('review', 'second-review')
+        self.assertNotEqual(second['attempt_id'], selected['attempt_id'])
+        self.assertEqual((second['job_id'], second['work_id']), (selected['job_id'], selected['work_id']))
+        self.assertEqual(self.select('review', 'missing-report-retry', body, refs), selected)
+
+    def test_ended_implementation_can_start_again(self):
+        from baton_v12.job_manager import scheduler
+        attempt = self.ended_answer('implementation')
+        selected = self.select('implementation', 'implementation-retry', 'Complete the retained work.')
+        self.assertNotEqual(selected['attempt_id'], attempt)
+        self.assertEqual({name: (self.ended_workspace / name).read_bytes() for name in self.ended_bytes}, self.ended_bytes)
+        released = scheduler.allocation_of(self.job, attempt)
+        self.assertEqual(released['allocation_state'], 'released')
+        self.assertEqual(self.select('implementation', 'implementation-retry', 'Complete the retained work.'), selected)
+        self.assertEqual(scheduler.allocation_of(self.job, attempt), released)
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        self.assertEqual(self.turn(self.control, 'implementation', selected['attempt_id'],
+            self.mounted(self.ops, 'implementation', selected['attempt_id']), edits={'harness.py': "print('rerun')\n"}), 0)
+        self.drive(self.job, self.ops, 'implementation', 'completed')
+
+    def test_ended_start_writer_uncertainty_and_provider_hold_preserve_reservation(self):
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import attempts, intake
+        attempt = self.ended_answer('review')
+        before = scheduler.allocation_rows(self.job)
+        state = attempts.attempt_runtime_of(self.control, attempt)
+        original = type(self.engine).__call__
+        def unknown(engine, argv, **kwargs):
+            if argv[1] == 'ps' and argv[-1] == '{{.ID}}':
+                return engine.answer(status=1, stderr='simulated inventory unavailable')
+            return original(engine, argv, **kwargs)
+        with mock.patch.object(type(self.engine), '__call__', unknown):
+            with self.assertRaisesRegex(ContractRefusal, 'inventory unavailable'):
+                self.select('review', 'unsafe-retry')
+        self.assertEqual(scheduler.allocation_rows(self.job), before)
+        self.assertEqual(attempts.attempt_runtime_of(self.control, attempt), state)
+        self.assertIsNone(intake.owner_start_cleanup_of(self.control, attempt_id=attempt))
+        scheduler.require_recovery(self.job, attempt)
+        held = scheduler.allocation_rows(self.job)
+        with self.assertRaisesRegex(ContractRefusal, 'recovery-required'):
+            self.select('review', 'held-retry')
+        self.assertEqual(scheduler.allocation_rows(self.job), held)
+        self.assertIsNone(intake.owner_start_cleanup_of(self.control, attempt_id=attempt))
+
+    def test_ended_start_preserves_unrelated_reservation(self):
+        from baton_v12.job_manager import scheduler, submission
+        attempt = self.ended_answer('review')
+        other = fixtures.job('job-b', stages=[dict(self.submission['jobs'][0]['stages'][0], work_id=fixtures.WORK_C)])
+        submit(self.job, fixtures.submission('unrelated-reservation', jobs=[other]))
+        stage = submission.stages_of(self.job, 'job-b')[0]
+        episode = episodes.live_of(self.job, stage['stage_id'])
+        reserved = scheduler.reserve(self.job, episodes.attempting(stage, episode))
+        selected = self.select('review', 'retry-with-neighbor')
+        self.assertNotEqual(selected['attempt_id'], attempt)
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'released')
+        self.assertEqual(scheduler.allocation_of(self.job, episode['attempt_id']), reserved)
 
     def test_unaccounted_authority_claim_refuses_without_launch(self):
         from baton_v12.job_manager import owner_phase_start

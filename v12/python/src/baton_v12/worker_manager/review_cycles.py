@@ -2378,6 +2378,7 @@ def _recovery_exclusion(store, attempt_id, retention_policy_digest, what):
     proofs = []
     for family, reader in (("abandoned", intake.abandonment_cleanup_of),
                            ("ordinary", intake.cleanup_of),
+                           ("owner-start", intake.owner_start_cleanup_of),
                            ("deadline", deadlines.deadline_cleanup_of)):
         try:
             proof = reader(store, attempt_id=attempt_id,
@@ -5283,3 +5284,32 @@ def hold_design_continuation(store, *, receipt):
         connection.execute("UPDATE review_lines SET state = 'correction-ready' WHERE line_id = ?", (line['line_id'],))
         return operands
     return store.transact(operation, kind, manager_signature(kind, operands), act)
+
+
+def end_retained_review(store, *, attempt_id):
+    """Release only this stopped attachment; do not author a review verdict."""
+    fixed = attempts.assignment_of(store, attempt_id)
+    attachment = review_for_attempt(store, attempt_id=attempt_id, generation=fixed["generation"])
+    if attachment is None:
+        return None
+    kind = "review-line.end-retained-review"
+    operation = kind + ":" + attempt_id
+    operands = {key: attachment[key] for key in ("attachment_id", "line_id", "checkpoint_id", "runtime_attempt_id", "assignment_generation")}
+    signature = manager_signature(kind, operands)
+    found, result = store.replay(operation, signature, kind=kind)
+    if found:
+        return result
+    if attachment["state"] == "ended":
+        return None
+    if intake.owner_start_cleanup_of(store, attempt_id=attempt_id) is None:
+        raise ContractRefusal("refused", "precondition", "review retirement requires committed Start custody")
+    def act(connection):
+        current = review_of(store, attachment["attachment_id"])
+        line = line_of(store, attachment["line_id"])
+        if current != attachment or line["state"] != "reviewing" or line["current_checkpoint_id"] != attachment["checkpoint_id"]:
+            raise ContractRefusal("refused", "precondition", "retained review no longer owns the current checkpoint")
+        connection.execute("UPDATE review_attachments SET state='ended',ended_at=? WHERE attachment_id=? AND state='active'",
+                           (store._now(), attachment["attachment_id"]))
+        connection.execute("UPDATE review_lines SET state='review-ready' WHERE line_id=?", (attachment['line_id'],))
+        return operands
+    return store.transact(operation, kind, signature, act)

@@ -123,6 +123,7 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
             selection = record
         else:
             opened.enter_context(InstanceOwnership.of(control, configuration).held())
+            _settle_prior(configuration, jobs, control, rows, stage)
             custody.prove_assignment(control, authority.assignment_of(stage['work_id']))
             live = [episodes.live_of(jobs, row['stage_id']) for row in rows]
             line = custody.inspect(control, authority_uuid=selected['authority_uuid'], work_id=stage['work_id'],
@@ -130,8 +131,8 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
             candidate, evidence = _inputs(candidate, evidence, line)
             profile = stage_execution._profile_of(configuration, None)
             if line is not None:
-                if line['state'] == 'writing' and (stage['kind'] != 'implementation' or candidate is None):
-                    owner.refuse('a failed publication requires its exact retained candidate before Start')
+                if line['state'] == 'writing' and stage['kind'] != 'implementation':
+                    owner.refuse('review requires a published checkpoint; resume the retained implementation first')
                 if candidate is not None:
                     from baton_v12.worker_manager import attempts, review_cycles
                     original = next((one for one in live if one and one['attempt_id'] == candidate['attempt_id']), None)
@@ -243,3 +244,40 @@ def main(argv, *, clock=None, stream=None):
                    candidate=candidate, evidence=[json.loads(one) for one in args.evidence], clock=clock or _utc_clock())
     print(json.dumps(result, sort_keys=True), file=stream or sys.stdout)
     return 0
+
+
+def _settle_prior(configuration, jobs, control, rows, selected):
+    """Settle only this Job's ended reservations through their original owners."""
+    from baton_v12.job_manager import scheduler, job_control, job_integration
+    from baton_v12.worker_manager import attempts, review_cycles
+    job_id = selected['job_id']
+    job_control.refuse_closed(jobs._connection, job_id, 'owner Start', now=jobs._now(), stage_id=selected['stage_id'])
+    if job_integration.receipt_of(jobs, job_id) or job_integration.declined_of(jobs, job_id):
+        owner.refuse('Start cannot replace a final owner integration disposition')
+    wanted = []
+    for row in rows:
+        episode = episodes.live_of(jobs, row['stage_id'])
+        if episode is None:
+            continue
+        allocation = scheduler.allocation_of(jobs, episode['attempt_id'])
+        if allocation is None or allocation['allocation_state'] == 'released':
+            continue
+        runtime = attempts.attempt_runtime_of(control, episode['attempt_id'])
+        if allocation['allocation_state'] == 'recovery-required':
+            owner.refuse('Start cannot release a recovery-required provider allocation')
+        if runtime is None or runtime['execution_runtime'] != 'destroyed':
+            owner.refuse('Start requires exact prior runtime cessation')
+        wanted.append(dict(row, **episode))
+    if not wanted:
+        return
+    operations = stopped_settlement._composed(configuration, jobs, control)
+    try:
+        for stage in wanted:
+            attempt = stage['attempt_id']
+            runtime = attempts.attempt_runtime_of(control, attempt)
+            if runtime['cleanup'] not in ('complete', 'retained'):
+                operations.settle_ended_attempt(stage=stage)
+            review_cycles.end_retained_review(control, attempt_id=attempt)
+            scheduler.release(jobs, attempt, 'cleanup-retained')
+    finally:
+        operations.close()

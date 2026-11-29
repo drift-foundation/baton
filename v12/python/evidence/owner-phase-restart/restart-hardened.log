@@ -1,0 +1,8 @@
+test_missing_report_ended_review_can_start_again (tests.tools.test_owner_phase_start.OwnerPhaseStart.test_missing_report_ended_review_can_start_again) ... ok
+test_ended_implementation_can_start_again (tests.tools.test_owner_phase_start.OwnerPhaseStart.test_ended_implementation_can_start_again) ... ok
+test_ended_start_writer_uncertainty_and_provider_hold_preserve_reservation (tests.tools.test_owner_phase_start.OwnerPhaseStart.test_ended_start_writer_uncertainty_and_provider_hold_preserve_reservation) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 70.914s
+
+OK

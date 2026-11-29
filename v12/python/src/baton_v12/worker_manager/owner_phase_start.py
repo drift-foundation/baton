@@ -73,9 +73,23 @@ def prepare(store, *, selection, profile, retention_policy_digest):
             refuse('the selected phase has no retained candidate')
         return store.transact(operation, kind, signature, lambda _: {'line_id': None})
     if line['state'] == 'writing':
-        if phase != 'implementation' or candidate is None:
-            refuse('a failed publication requires an exact retained candidate for implementation')
-        original = candidate['attempt_id']
+        if phase != 'implementation':
+            refuse('a writing line must first resume implementation')
+        if candidate is None:
+            writers = []
+            for one in selection['prior'].values():
+                runtime = attempts.attempt_runtime_of(store, one['attempt_id'])
+                if runtime is None:
+                    continue
+                writer = review_cycles.writer_for_attempt(store, attempt_id=one['attempt_id'], generation=runtime['assignment']['generation'])
+                if writer is not None and writer['state'] == 'active':
+                    writers.append(writer)
+            if len(writers) != 1 or intake.owner_start_cleanup_of(store, attempt_id=writers[0]['runtime_attempt_id']) is None:
+                refuse('Start needs exact retained writer custody')
+            original = writers[0]['runtime_attempt_id']
+            candidate = dict(attempt_id=original, base=line['declared_base'], head=profile.head_of(line['line_path']))
+        else:
+            original = candidate['attempt_id']
         fixed = attempts.assignment_of(store, original)
         if original not in [one['attempt_id'] for one in selection['prior'].values()]:
             refuse('the retained candidate belongs to another attempt')
