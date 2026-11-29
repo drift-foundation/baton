@@ -534,3 +534,55 @@ def retain_request(request, *, path=None, place=None):
     finally:
         os.unlink(temporary)
     return request, path
+
+
+class ProjectAdmission:
+    """Host-only catalog selection, shared by direct and serving creation.
+
+    Requests contain identity, never an actor or a grant. The installed owner's
+    OS custody gate authenticates the command and is checked again by the serving
+    host before new effects. Worker sessions expose neither this port nor writes
+    to the host request journal.
+    """
+    def __init__(self, root, authorization, configuration, request):
+        from tools import instance, project_catalog
+        from baton_v12.authority import Refusal
+        self.authorization = authorization
+        self.authority = authorization._authority
+        try:
+            path = instance.layout(root)["instance"]
+            selector = instance.read(path)
+            instance.verify(selector)
+            self.owner = project_catalog._authenticate(selector, path)
+            workers = configuration["workers"]
+            producer = request.get("implementation_worker")
+            selected = [w for w in workers if w["role"] == "implementation" and
+                        (producer is None or w["worker_id"] == producer)]
+            sources = {w["deployment"].get("nominated_source") for w in selected}
+            self.source = next(iter(sources)) if len(sources) == 1 else None
+        except Refusal as exc:
+            raise ContractRefusal("refused", "precondition", str(exc)) from exc
+
+    def validate(self, project_uuid):
+        from baton_v12.authority import Refusal
+        try:
+            self.authority.select_job_project(self.owner, project_uuid, self.source)
+        except Refusal as exc:
+            raise ContractRefusal("refused", "precondition", str(exc)) from exc
+
+    def bind(self, operands):
+        from baton_v12.authority import Refusal
+        from baton_v12.job_manager import creation
+        from tools.fresh_attempt_ports import ASSIGNMENT_CONTRACT
+        try:
+            auth = self.authorization
+            if auth._producers and not any(self.authority.handles_route(auth._route, p) for p in auth._producers):
+                raise Refusal(f"route {auth._route!r} resolves to none of this deployment's configured implementation workers ({', '.join(auth._producers)})")
+            return self.authority.create_project_work(
+                self.owner, project_uuid=operands["project_uuid"], source=self.source,
+                job_id=operands["job_id"], work_id=operands["work_id"],
+                request_digest=operands["request_digest"], route=auth._route,
+                contract=ASSIGNMENT_CONTRACT, labels=operands.get("labels") or (),
+                operation_id=creation.work_operation_id(operands["job_id"], operands["work_id"]))
+        except Refusal as exc:
+            raise ContractRefusal("refused", "precondition", str(exc)) from exc

@@ -352,14 +352,22 @@ class BacklogRecovery(TestCase):
             authority_uuid=case.config['authority_uuid'], route=fixtures.ROUTE, identity=identity,
             producers=job_manager._producers_of(document))
         self.addCleanup(authorization.dispose)
-        request = dict(schema=templates.REQUEST_SCHEMA,
+        from tests.job_manager.project_fixture import PROJECT, TEAM
+        from tools import project_catalog
+        instance.publish(places['install_inputs'], {'owner_participant': 'baton.slaw'})
+        owner = project_catalog._authenticate(selector, places['instance'])
+        source = next(w['deployment']['nominated_source'] for w in document['workers'] if w['worker_id'] == 'implementation-worker')
+        with Authority.open(case.authority_path) as authority:
+            authority.register_team(owner, TEAM, 'Fixture team', operation_id='team')
+            authority.register_project(owner, PROJECT, 'Fixture project', TEAM, source, operation_id='project')
+        request = dict(schema=creation.PROJECT_REQUEST_SCHEMA, project_uuid=PROJECT,
             task=dict(task_id='queued-backlog', job_id=queued_id, statement='Wait for the original worker.'),
             source_selection=creation.INSTALLED_SOURCE,
             scope=dict(work=['harness.py'], tests=['harness.py']), acceptance=['Run after capacity is safely released.'])
         with mock.patch.object(stage_execution, '_checkout', return_value=case.checkout), mock.patch.object(jobs, '_clock', return_value=fixtures.SOON):
             creation.create_template_job(jobs, None, request=request,
                 derivation=creation_ports.DeploymentDerivation(case.root, identity=identity),
-                authorization=authorization,
+                authorization=authorization, project_admission=creation_ports.ProjectAdmission(case.root, authorization, document, request),
                 binding=creation_ports.NewJobBinding(case.root, identity=identity),
                 ownership=creation_ports.InstanceOwnership.of(control, document, identity=identity))
         jobs.close()

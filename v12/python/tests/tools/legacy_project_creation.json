@@ -1,0 +1,327 @@
+{
+  "operation": {
+    "kind": "template_job.create",
+    "operation_id": "template_job.create:6a6f622d-4c65-4761-a379-20708104bd1c",
+    "refusal": null,
+    "result": "{\"acceptance\": [\"The CLI creates a bound, servable Job.\"], \"binding\": {\"canonical_target_id\": \"target-1\", \"job_id\": \"6a6f622d-4c65-4761-a379-20708104bd1c\", \"job_work_id\": \"0000000a-W46693840193397853694560595464260343277\", \"line_declared_base\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"review_work_id\": \"0000000a-W46693840193397853694560595464260343277\", \"source_worker_id\": \"impl-a\"}, \"derivation\": {\"declarations\": {\"implementation\": {\"impl-a\": [{\"constraints\": {\"allowed_media_types\": [\"application/octet-stream\", \"text/plain\"], \"link_policy\": \"forbid\", \"max_bytes\": 1048576, \"max_entries\": 100, \"validator_digest\": null}, \"name\": \"proposal\", \"path\": \"workspace/output\", \"required\": true, \"type\": \"directory-result\"}]}, \"review\": {\"review-a\": [{\"constraints\": {\"allowed_media_types\": [\"application/octet-stream\", \"text/plain\"], \"link_policy\": \"forbid\", \"max_bytes\": 1048576, \"max_entries\": 100, \"validator_digest\": null}, \"name\": \"proposal\", \"path\": \"workspace/output\", \"required\": true, \"type\": \"directory-result\"}]}}, \"input_digest\": \"sha256:fecc2cab7c08a95ff040839d0244bcbd19badd7a229b163414579541105432ca\", \"input_manifest\": {\"assignment_contract\": \"v12-assignment-1\", \"created_at\": \"2026-08-21T22:00:00.000Z\", \"credential_policy_digest\": \"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"extensions\": {}, \"human_contract\": {\"artifact_id\": \"w81115-task-1\", \"bytes\": 583, \"content_digest\": \"sha256:b76ff027f2ef5d1d0e43cc2f60e34d920c5747abaa522cf7c612b38f240aa63b\", \"locator\": \"artifact://contracts/w81115-task-1\", \"media_type\": \"application/json\"}, \"manifest_digest\": \"sha256:0b6a7494133b2b534dd6f3cd2af093bf44d3e0c2d00ba64bdadea0679090244d\", \"manifest_id\": \"input-manifest-1\", \"mount_policy_digest\": \"sha256:9999999999999999999999999999999999999999999999999999999999999999\", \"network_policy_digest\": \"sha256:8888888888888888888888888888888888888888888888888888888888888888\", \"outputs\": [{\"constraints\": {\"allowed_media_types\": [\"application/octet-stream\", \"text/plain\"], \"link_policy\": \"forbid\", \"max_bytes\": 1048576, \"max_entries\": 100, \"validator_digest\": null}, \"name\": \"proposal\", \"path\": \"workspace/output\", \"required\": true, \"type\": \"directory-result\"}], \"policy_digest\": \"sha256:2222222222222222222222222222222222222222222222222222222222222222\", \"record_binding\": {\"finding_digest\": \"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\", \"path\": \"work/records/2026/08/finding-v12-isolated-agent-workers\", \"plan_digest\": \"sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\", \"root\": \"baton-repository\"}, \"resource_policy_digest\": \"sha256:7777777777777777777777777777777777777777777777777777777777777777\", \"retention_policy_digest\": \"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\", \"role_instructions_digest\": \"sha256:2222222222222222222222222222222222222222222222222222222222222222\", \"runtime_profile_digest\": \"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"schema\": \"baton.worker-manifest/input\", \"sources\": [{\"consumption\": {\"baton.source-boundary/1\": {\"delivery\": \"nominated-mount\", \"profile\": \"generic\", \"workspace\": \"disk\"}}, \"content_manifest\": {\"entries\": [], \"entry_count\": 0, \"total_bytes\": 0, \"tree_digest\": \"sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\"}, \"destination\": \"source\", \"name\": \"source\", \"required\": true}], \"tool_policy_digest\": \"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"toolchain_digest\": \"sha256:4444444444444444444444444444444444444444444444444444444444444444\", \"version\": {\"major\": 1, \"minor\": 0}, \"work_ref\": {\"authority_uuid\": \"0000000a000000000000000000000000\", \"work_id\": \"0000000a-W46693840193397853694560595464260343277\"}, \"worker_image_digest\": \"sha256:5555555555555555555555555555555555555555555555555555555555555555\"}, \"policy_digest\": \"sha256:2222222222222222222222222222222222222222222222222222222222222222\", \"profiles\": {\"implementation\": {\"profile_digest\": \"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"profile_name\": \"reference\"}, \"review\": {\"profile_digest\": \"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"profile_name\": \"reference\"}}, \"task_document\": \"{\\\"declared_base\\\":null,\\\"instructions\\\":\\\"The first CLI task.\\\\n\\\\nAcceptance criteria:\\\\n  - The CLI creates a bound, servable Job.\\\\n\\\\nSelected work scope (the paths this task covers):\\\\n  - v12/python/tools/job_manager.py\\\\n\\\\nBounded test-change scope: none. This task changes no test.\\\\n\\\\nTemplate: baton.v12.job-template.implementation-review/1\\\\nWork: 0000000a-W46693840193397853694560595464260343277\\\\n\\\",\\\"schema\\\":\\\"baton.dogfood-task/2\\\",\\\"source_profile\\\":\\\"generic\\\",\\\"source_root\\\":\\\"source\\\",\\\"task_id\\\":\\\"6a6f622d-4c65-4761-a379-20708104bd1c\\\",\\\"verification\\\":[\\\"python3\\\",\\\"-c\\\",\\\"raise SystemExit(0)\\\"]}\", \"work_id\": \"0000000a-W46693840193397853694560595464260343277\"}, \"display_name\": \"Legacy project compatibility\", \"execution_limits\": {\"boundaries\": {\"host_verification\": {\"default_seconds\": 300, \"origin\": \"compatibility\", \"seconds\": 300, \"setting\": \"verification_command_seconds\"}, \"integration_verification\": {\"default_seconds\": 1800, \"origin\": \"compatibility\", \"seconds\": 1800, \"setting\": \"verification_command_seconds\"}, \"ordinary_verification\": {\"default_seconds\": 900, \"origin\": \"compatibility\", \"seconds\": 900, \"setting\": \"verification_command_seconds\"}, \"provider_turn\": {\"default_seconds\": 3600, \"origin\": \"compatibility\", \"seconds\": 3600, \"setting\": \"provider_turn_seconds\"}}, \"compatibility_generation\": 1, \"requested\": {}, \"scope\": \"per-invocation\", \"units\": \"seconds\"}, \"job_id\": \"6a6f622d-4c65-4761-a379-20708104bd1c\", \"overrides\": {}, \"recorded_at\": \"2026-11-29T04:07:21.684Z\", \"resolution_digest\": \"sha256:2575041b0258bf0d0e74d10fd87b9a92465704772928485957dd4d670e98ef8c\", \"rules\": {\"completion\": {\"deciding_role\": \"review\", \"delivers\": \"proposal\", \"outcome\": \"accepted\", \"verdict_output\": \"findings\"}, \"correction\": {\"episode_ending\": \"superseded-by-correction\", \"outcome\": \"correction\", \"repeats\": [\"implementation\", \"review\"]}, \"failure\": {\"outcome\": \"held\", \"recovery_operation\": \"fresh_attempt.admit\", \"stage_state\": \"exceptional\", \"terminal_policy\": \"report-and-hold\"}}, \"scope\": {\"tests\": [], \"work\": [\"v12/python/tools/job_manager.py\"]}, \"servable\": {\"implementation\": [\"impl-a\"], \"review\": [\"review-a\"]}, \"source\": {\"input_digest\": \"sha256:fecc2cab7c08a95ff040839d0244bcbd19badd7a229b163414579541105432ca\", \"policy_digest\": \"sha256:2222222222222222222222222222222222222222222222222222222222222222\"}, \"stages\": [\"6a6f622d-4c65-4761-a379-20708104bd1c/implementation\", \"6a6f622d-4c65-4761-a379-20708104bd1c/review\"], \"submission_id\": \"sub-6a6f622d-4c65-4761-a379-20708104bd1c\", \"task\": {\"job_id\": \"6a6f622d-4c65-4761-a379-20708104bd1c\", \"statement\": \"The first CLI task.\", \"submission_id\": \"sub-6a6f622d-4c65-4761-a379-20708104bd1c\", \"work_id\": \"0000000a-W46693840193397853694560595464260343277\"}, \"template\": {\"origin\": \"configured-default\", \"permitted_overrides\": [\"execution_limits\"], \"version\": \"baton.v12.job-template.implementation-review/1\"}, \"work\": {\"projection\": {\"assignment\": null, \"authority_uuid\": \"0000000a000000000000000000000000\", \"close_decision\": null, \"contract\": \"v12-assignment-1\", \"creation\": {\"at\": \"2026-11-29T04:07:21.561Z\", \"kind\": \"trusted-bootstrap\", \"operation_id\": \"template_job.create.work:sha256:2e044f88b301f5e6c48d363d368e2ba1aeb4d6b3f4493089388e4ac3b2489982\", \"scope\": \"scope:deployment\", \"work_id\": \"0000000a-W46693840193397853694560595464260343277\"}, \"fenced_generations\": [], \"gate\": null, \"generation_counter\": 0, \"handler\": null, \"labels\": [], \"live_generation\": null, \"outcome\": null, \"phase\": \"queued\", \"rationale\": null, \"ready\": true, \"route\": \"impl\", \"scope\": \"scope:deployment\", \"status\": \"open\", \"work_id\": \"0000000a-W46693840193397853694560595464260343277\"}, \"requested_labels\": [], \"state\": \"created\", \"work_id\": \"0000000a-W46693840193397853694560595464260343277\"}, \"work_id\": \"0000000a-W46693840193397853694560595464260343277\"}",
+    "settled_at": "2026-11-29T04:07:21.689Z",
+    "signature": "{\"kind\":\"template_job.create\",\"operands\":{\"job_id\":\"6a6f622d-4c65-4761-a379-20708104bd1c\",\"request_digest\":\"sha256:7ae22676797d755be7e71e28de6c9414023f7972180f0f4e478184bc93d5923e\",\"submission_id\":\"sub-6a6f622d-4c65-4761-a379-20708104bd1c\"}}",
+    "state": "committed"
+  },
+  "provenance": {
+    "base": "c01db50bf1d66b21edaa0a2f780c9f0a6b45301d",
+    "method": "Original tools.job_manager create on disposable installed state; no providers or engine"
+  },
+  "receipt": {
+    "acceptance": [
+      "The CLI creates a bound, servable Job."
+    ],
+    "binding": {
+      "canonical_target_id": "target-1",
+      "job_id": "6a6f622d-4c65-4761-a379-20708104bd1c",
+      "job_work_id": "0000000a-W46693840193397853694560595464260343277",
+      "line_declared_base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "review_work_id": "0000000a-W46693840193397853694560595464260343277",
+      "source_worker_id": "impl-a"
+    },
+    "derivation": {
+      "declarations": {
+        "implementation": {
+          "impl-a": [
+            {
+              "constraints": {
+                "allowed_media_types": [
+                  "application/octet-stream",
+                  "text/plain"
+                ],
+                "link_policy": "forbid",
+                "max_bytes": 1048576,
+                "max_entries": 100,
+                "validator_digest": null
+              },
+              "name": "proposal",
+              "path": "workspace/output",
+              "required": true,
+              "type": "directory-result"
+            }
+          ]
+        },
+        "review": {
+          "review-a": [
+            {
+              "constraints": {
+                "allowed_media_types": [
+                  "application/octet-stream",
+                  "text/plain"
+                ],
+                "link_policy": "forbid",
+                "max_bytes": 1048576,
+                "max_entries": 100,
+                "validator_digest": null
+              },
+              "name": "proposal",
+              "path": "workspace/output",
+              "required": true,
+              "type": "directory-result"
+            }
+          ]
+        }
+      },
+      "input_digest": "sha256:fecc2cab7c08a95ff040839d0244bcbd19badd7a229b163414579541105432ca",
+      "input_manifest": {
+        "assignment_contract": "v12-assignment-1",
+        "created_at": "2026-08-21T22:00:00.000Z",
+        "credential_policy_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "extensions": {},
+        "human_contract": {
+          "artifact_id": "w81115-task-1",
+          "bytes": 583,
+          "content_digest": "sha256:b76ff027f2ef5d1d0e43cc2f60e34d920c5747abaa522cf7c612b38f240aa63b",
+          "locator": "artifact://contracts/w81115-task-1",
+          "media_type": "application/json"
+        },
+        "manifest_digest": "sha256:0b6a7494133b2b534dd6f3cd2af093bf44d3e0c2d00ba64bdadea0679090244d",
+        "manifest_id": "input-manifest-1",
+        "mount_policy_digest": "sha256:9999999999999999999999999999999999999999999999999999999999999999",
+        "network_policy_digest": "sha256:8888888888888888888888888888888888888888888888888888888888888888",
+        "outputs": [
+          {
+            "constraints": {
+              "allowed_media_types": [
+                "application/octet-stream",
+                "text/plain"
+              ],
+              "link_policy": "forbid",
+              "max_bytes": 1048576,
+              "max_entries": 100,
+              "validator_digest": null
+            },
+            "name": "proposal",
+            "path": "workspace/output",
+            "required": true,
+            "type": "directory-result"
+          }
+        ],
+        "policy_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "record_binding": {
+          "finding_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "path": "work/records/2026/08/finding-v12-isolated-agent-workers",
+          "plan_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "root": "baton-repository"
+        },
+        "resource_policy_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+        "retention_policy_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "role_instructions_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "runtime_profile_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "schema": "baton.worker-manifest/input",
+        "sources": [
+          {
+            "consumption": {
+              "baton.source-boundary/1": {
+                "delivery": "nominated-mount",
+                "profile": "generic",
+                "workspace": "disk"
+              }
+            },
+            "content_manifest": {
+              "entries": [],
+              "entry_count": 0,
+              "total_bytes": 0,
+              "tree_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "destination": "source",
+            "name": "source",
+            "required": true
+          }
+        ],
+        "tool_policy_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "toolchain_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+        "version": {
+          "major": 1,
+          "minor": 0
+        },
+        "work_ref": {
+          "authority_uuid": "0000000a000000000000000000000000",
+          "work_id": "0000000a-W46693840193397853694560595464260343277"
+        },
+        "worker_image_digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "policy_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "profiles": {
+        "implementation": {
+          "profile_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "profile_name": "reference"
+        },
+        "review": {
+          "profile_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "profile_name": "reference"
+        }
+      },
+      "task_document": "{\"declared_base\":null,\"instructions\":\"The first CLI task.\\n\\nAcceptance criteria:\\n  - The CLI creates a bound, servable Job.\\n\\nSelected work scope (the paths this task covers):\\n  - v12/python/tools/job_manager.py\\n\\nBounded test-change scope: none. This task changes no test.\\n\\nTemplate: baton.v12.job-template.implementation-review/1\\nWork: 0000000a-W46693840193397853694560595464260343277\\n\",\"schema\":\"baton.dogfood-task/2\",\"source_profile\":\"generic\",\"source_root\":\"source\",\"task_id\":\"6a6f622d-4c65-4761-a379-20708104bd1c\",\"verification\":[\"python3\",\"-c\",\"raise SystemExit(0)\"]}",
+      "work_id": "0000000a-W46693840193397853694560595464260343277"
+    },
+    "display_name": "Legacy project compatibility",
+    "execution_limits": {
+      "boundaries": {
+        "host_verification": {
+          "default_seconds": 300,
+          "origin": "compatibility",
+          "seconds": 300,
+          "setting": "verification_command_seconds"
+        },
+        "integration_verification": {
+          "default_seconds": 1800,
+          "origin": "compatibility",
+          "seconds": 1800,
+          "setting": "verification_command_seconds"
+        },
+        "ordinary_verification": {
+          "default_seconds": 900,
+          "origin": "compatibility",
+          "seconds": 900,
+          "setting": "verification_command_seconds"
+        },
+        "provider_turn": {
+          "default_seconds": 3600,
+          "origin": "compatibility",
+          "seconds": 3600,
+          "setting": "provider_turn_seconds"
+        }
+      },
+      "compatibility_generation": 1,
+      "requested": {},
+      "scope": "per-invocation",
+      "units": "seconds"
+    },
+    "job_id": "6a6f622d-4c65-4761-a379-20708104bd1c",
+    "overrides": {},
+    "recorded_at": "2026-11-29T04:07:21.684Z",
+    "resolution_digest": "sha256:2575041b0258bf0d0e74d10fd87b9a92465704772928485957dd4d670e98ef8c",
+    "rules": {
+      "completion": {
+        "deciding_role": "review",
+        "delivers": "proposal",
+        "outcome": "accepted",
+        "verdict_output": "findings"
+      },
+      "correction": {
+        "episode_ending": "superseded-by-correction",
+        "outcome": "correction",
+        "repeats": [
+          "implementation",
+          "review"
+        ]
+      },
+      "failure": {
+        "outcome": "held",
+        "recovery_operation": "fresh_attempt.admit",
+        "stage_state": "exceptional",
+        "terminal_policy": "report-and-hold"
+      }
+    },
+    "scope": {
+      "tests": [],
+      "work": [
+        "v12/python/tools/job_manager.py"
+      ]
+    },
+    "servable": {
+      "implementation": [
+        "impl-a"
+      ],
+      "review": [
+        "review-a"
+      ]
+    },
+    "source": {
+      "input_digest": "sha256:fecc2cab7c08a95ff040839d0244bcbd19badd7a229b163414579541105432ca",
+      "policy_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    "stages": [
+      "6a6f622d-4c65-4761-a379-20708104bd1c/implementation",
+      "6a6f622d-4c65-4761-a379-20708104bd1c/review"
+    ],
+    "submission_id": "sub-6a6f622d-4c65-4761-a379-20708104bd1c",
+    "task": {
+      "job_id": "6a6f622d-4c65-4761-a379-20708104bd1c",
+      "statement": "The first CLI task.",
+      "submission_id": "sub-6a6f622d-4c65-4761-a379-20708104bd1c",
+      "work_id": "0000000a-W46693840193397853694560595464260343277"
+    },
+    "template": {
+      "origin": "configured-default",
+      "permitted_overrides": [
+        "execution_limits"
+      ],
+      "version": "baton.v12.job-template.implementation-review/1"
+    },
+    "work": {
+      "projection": {
+        "assignment": null,
+        "authority_uuid": "0000000a000000000000000000000000",
+        "close_decision": null,
+        "contract": "v12-assignment-1",
+        "creation": {
+          "at": "2026-11-29T04:07:21.561Z",
+          "kind": "trusted-bootstrap",
+          "operation_id": "template_job.create.work:sha256:2e044f88b301f5e6c48d363d368e2ba1aeb4d6b3f4493089388e4ac3b2489982",
+          "scope": "scope:deployment",
+          "work_id": "0000000a-W46693840193397853694560595464260343277"
+        },
+        "fenced_generations": [],
+        "gate": null,
+        "generation_counter": 0,
+        "handler": null,
+        "labels": [],
+        "live_generation": null,
+        "outcome": null,
+        "phase": "queued",
+        "rationale": null,
+        "ready": true,
+        "route": "impl",
+        "scope": "scope:deployment",
+        "status": "open",
+        "work_id": "0000000a-W46693840193397853694560595464260343277"
+      },
+      "requested_labels": [],
+      "state": "created",
+      "work_id": "0000000a-W46693840193397853694560595464260343277"
+    },
+    "work_id": "0000000a-W46693840193397853694560595464260343277"
+  },
+  "request": {
+    "acceptance": [
+      "The CLI creates a bound, servable Job."
+    ],
+    "schema": "baton.v12.job-template-request/1",
+    "scope": {
+      "tests": [],
+      "work": [
+        "v12/python/tools/job_manager.py"
+      ]
+    },
+    "source_selection": "installed",
+    "task": {
+      "job_id": "6a6f622d-4c65-4761-a379-20708104bd1c",
+      "statement": "The first CLI task.",
+      "task_id": "Legacy project compatibility"
+    }
+  },
+  "reservation": {
+    "created_at": "2026-11-29T04:07:21.689Z",
+    "holder": "cli-1@/scratch/v12-w71917-z729ownf/bootstrap-deployment/db/control.sqlite3",
+    "incarnation": "cli-1",
+    "intended_at": "2026-11-29T04:07:21.549Z",
+    "job_id": "6a6f622d-4c65-4761-a379-20708104bd1c",
+    "request": "{\"job_id\": \"6a6f622d-4c65-4761-a379-20708104bd1c\", \"request_digest\": \"sha256:7ae22676797d755be7e71e28de6c9414023f7972180f0f4e478184bc93d5923e\", \"submission_id\": \"sub-6a6f622d-4c65-4761-a379-20708104bd1c\"}",
+    "request_digest": "sha256:7ae22676797d755be7e71e28de6c9414023f7972180f0f4e478184bc93d5923e",
+    "resolution": "{\"acceptance\": [\"The CLI creates a bound, servable Job.\"], \"execution_limits\": {\"boundaries\": {\"host_verification\": {\"default_seconds\": 300, \"origin\": \"compatibility\", \"seconds\": 300, \"setting\": \"verification_command_seconds\"}, \"integration_verification\": {\"default_seconds\": 1800, \"origin\": \"compatibility\", \"seconds\": 1800, \"setting\": \"verification_command_seconds\"}, \"ordinary_verification\": {\"default_seconds\": 900, \"origin\": \"compatibility\", \"seconds\": 900, \"setting\": \"verification_command_seconds\"}, \"provider_turn\": {\"default_seconds\": 3600, \"origin\": \"compatibility\", \"seconds\": 3600, \"setting\": \"provider_turn_seconds\"}}, \"compatibility_generation\": 1, \"requested\": {}, \"scope\": \"per-invocation\", \"units\": \"seconds\"}, \"overrides\": {}, \"rules\": {\"completion\": {\"deciding_role\": \"review\", \"delivers\": \"proposal\", \"outcome\": \"accepted\", \"verdict_output\": \"findings\"}, \"correction\": {\"episode_ending\": \"superseded-by-correction\", \"outcome\": \"correction\", \"repeats\": [\"implementation\", \"review\"]}, \"failure\": {\"outcome\": \"held\", \"recovery_operation\": \"fresh_attempt.admit\", \"stage_state\": \"exceptional\", \"terminal_policy\": \"report-and-hold\"}}, \"schema\": \"baton.v12.job-template-resolution/1\", \"scope\": {\"tests\": [], \"work\": [\"v12/python/tools/job_manager.py\"]}, \"source\": {\"input_digest\": \"sha256:fecc2cab7c08a95ff040839d0244bcbd19badd7a229b163414579541105432ca\", \"policy_digest\": \"sha256:2222222222222222222222222222222222222222222222222222222222222222\"}, \"stages\": [{\"consumes\": [], \"depends_on\": [], \"kind\": \"implementation\", \"produces\": [\"proposal\"], \"profile_digest\": \"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"profile_name\": \"reference\", \"role\": \"implementation\", \"stage_id\": \"6a6f622d-4c65-4761-a379-20708104bd1c/implementation\", \"work_id\": \"0000000a-W46693840193397853694560595464260343277\"}, {\"consumes\": [\"proposal\"], \"depends_on\": [{\"job_id\": \"6a6f622d-4c65-4761-a379-20708104bd1c\", \"kind\": \"implementation\"}], \"kind\": \"review\", \"produces\": [\"findings\", \"logs\"], \"profile_digest\": \"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"profile_name\": \"reference\", \"role\": \"review\", \"stage_id\": \"6a6f622d-4c65-4761-a379-20708104bd1c/review\", \"work_id\": \"0000000a-W46693840193397853694560595464260343277\"}], \"submission\": {\"jobs\": [{\"input_digest\": \"sha256:fecc2cab7c08a95ff040839d0244bcbd19badd7a229b163414579541105432ca\", \"job_id\": \"6a6f622d-4c65-4761-a379-20708104bd1c\", \"policy_digest\": \"sha256:2222222222222222222222222222222222222222222222222222222222222222\", \"stages\": [{\"depends_on\": [], \"kind\": \"implementation\", \"profile_digest\": \"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"profile_name\": \"reference\", \"work_id\": \"0000000a-W46693840193397853694560595464260343277\"}, {\"depends_on\": [{\"job_id\": \"6a6f622d-4c65-4761-a379-20708104bd1c\", \"kind\": \"implementation\"}], \"kind\": \"review\", \"profile_digest\": \"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"profile_name\": \"reference\", \"work_id\": \"0000000a-W46693840193397853694560595464260343277\"}], \"terminal_policy\": \"report-and-hold\", \"test_scope\": []}], \"schema\": \"baton.v12.job-submission/1\", \"submission_id\": \"sub-6a6f622d-4c65-4761-a379-20708104bd1c\"}, \"task\": {\"job_id\": \"6a6f622d-4c65-4761-a379-20708104bd1c\", \"statement\": \"The first CLI task.\", \"submission_id\": \"sub-6a6f622d-4c65-4761-a379-20708104bd1c\", \"work_id\": \"0000000a-W46693840193397853694560595464260343277\"}, \"template\": {\"origin\": \"configured-default\", \"permitted_overrides\": [\"execution_limits\"], \"version\": \"baton.v12.job-template.implementation-review/1\"}}",
+    "resolution_digest": "sha256:2575041b0258bf0d0e74d10fd87b9a92465704772928485957dd4d670e98ef8c",
+    "state": "created",
+    "submission_id": "sub-6a6f622d-4c65-4761-a379-20708104bd1c",
+    "submission_signature": "{\"kind\":\"submission.record\",\"operands\":{\"jobs\":[{\"input_digest\":\"sha256:fecc2cab7c08a95ff040839d0244bcbd19badd7a229b163414579541105432ca\",\"job_id\":\"6a6f622d-4c65-4761-a379-20708104bd1c\",\"policy_digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\",\"stages\":[{\"depends_on\":[],\"kind\":\"implementation\",\"profile_digest\":\"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"profile_name\":\"reference\",\"work_id\":\"0000000a-W46693840193397853694560595464260343277\"},{\"depends_on\":[{\"job_id\":\"6a6f622d-4c65-4761-a379-20708104bd1c\",\"kind\":\"implementation\"}],\"kind\":\"review\",\"profile_digest\":\"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"profile_name\":\"reference\",\"work_id\":\"0000000a-W46693840193397853694560595464260343277\"}],\"terminal_policy\":\"report-and-hold\",\"test_scope\":[]}],\"schema\":\"baton.v12.job-submission/1\",\"submission_id\":\"sub-6a6f622d-4c65-4761-a379-20708104bd1c\"}}",
+    "task_document": "{\"declared_base\":null,\"instructions\":\"The first CLI task.\\n\\nAcceptance criteria:\\n  - The CLI creates a bound, servable Job.\\n\\nSelected work scope (the paths this task covers):\\n  - v12/python/tools/job_manager.py\\n\\nBounded test-change scope: none. This task changes no test.\\n\\nTemplate: baton.v12.job-template.implementation-review/1\\nWork: 0000000a-W46693840193397853694560595464260343277\\n\",\"schema\":\"baton.dogfood-task/2\",\"source_profile\":\"generic\",\"source_root\":\"source\",\"task_id\":\"6a6f622d-4c65-4761-a379-20708104bd1c\",\"verification\":[\"python3\",\"-c\",\"raise SystemExit(0)\"]}",
+    "template_version": "baton.v12.job-template.implementation-review/1",
+    "work_id": "0000000a-W46693840193397853694560595464260343277"
+  }
+}

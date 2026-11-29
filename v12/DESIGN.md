@@ -278,6 +278,26 @@ consume their configured assignments. A deployment MUST NOT run hidden duplicate
 consumers under one participant. One claim and its capacity cannot authorize two
 concurrent mutable executions.
 
+### Ordinary Job project ownership — owner ruling 2026-11-29
+
+Each newly created ordinary Job and its Work MUST bind to one explicitly
+selected registered project UUID, its owning team and its allowed installed
+source. Creation is host-initiated only: Slawomir or the host copilot acting on
+owner approval. Team membership and worker messages grant no creation authority.
+No name, source match or singleton may supply an omitted project selection.
+This selects slice B of PROJECT-OWNERSHIP-PLAN and supersedes its proposed
+ordinary-actor project creation grants for this path.
+
+The client MUST retain the project UUID with its original Job UUID and creation
+operands before dispatch. Direct commands and serving-manager admission MUST
+validate the same selection. Authority owns the immutable Work association; the
+Job store retains its admission receipt before runnable submission. Recoverable
+operations MUST preserve these identities across interruption and concurrent
+exact requests. Completed retries return the original complete receipt.
+Existing unbound Jobs and their original receipts remain readable and exactly
+replayable; no historical project association may be invented. Parked Work start,
+views/filters, catalog stewardship extensions and live migration are not selected.
+
 ## 4. Database use and authoritative facts
 
 **DB-1. No external I/O while holding a database lock or transaction.** A transaction

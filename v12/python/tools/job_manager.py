@@ -866,6 +866,13 @@ def _create(taken, clock, stream):
         # identity, so a second intent under it is refused here whether the
         # first is pending for a serving manager, being performed by another
         # command, or left behind by a manager that stopped.
+        # The queue is a host mutation surface too; membership or request prose
+        # cannot authenticate its caller. Recheck on the serving path as well.
+        from tools import instance, project_catalog
+        selector_path = instance.layout(place["instance"])["instance"]
+        project_catalog._authenticate(instance.read(selector_path), selector_path)
+        if "project_uuid" not in request:
+            raise ContractRefusal("refused", "precondition", "new ordinary Jobs require --project UUID")
         held = dict(creation_requests.record(store, request, place),
                     request=request)
         try:
@@ -941,7 +948,7 @@ def _created(taken, store, control, request, place, identity, deployment, owners
     for a recorded request (W386365). One composition of the four owner ports
     for both, so a request is performed exactly as the command would have.
     """
-    from tools.creation_ports import DeploymentDerivation, WorkAuthorization
+    from tools.creation_ports import DeploymentDerivation, WorkAuthorization, ProjectAdmission
 
     derivation = DeploymentDerivation(place["instance"], identity=identity)
     authorization = WorkAuthorization.opened(
@@ -953,7 +960,8 @@ def _created(taken, store, control, request, place, identity, deployment, owners
             store, _ReadOnly(control), request=request,
             derivation=derivation, authorization=authorization,
             binding=deployment,
-            ownership=ownership)
+            ownership=ownership,
+            project_admission=ProjectAdmission(place["instance"], authorization, deployment.configuration(), request))
     finally:
         # A SERVING MANAGER PERFORMS MANY OF THESE, so the Authority handle
         # this one opened is given back rather than left to process exit.
@@ -1050,6 +1058,10 @@ def _creation_request(taken):
                "scope": {"work": list(taken.work_scope),
                          "tests": list(taken.test_scope or ())},
                "acceptance": list(taken.acceptance)}
+    if getattr(taken, "project", None) is not None:
+        from baton_v12.job_manager.creation import PROJECT_REQUEST_SCHEMA
+        request["schema"] = PROJECT_REQUEST_SCHEMA
+        request["project_uuid"] = taken.project
     if getattr(taken, "route", None) is not None:
         request["work_route"] = taken.route
     if getattr(taken, "implementation_worker", None) is not None:
@@ -1593,6 +1605,7 @@ def main(argv, *, clock=None, stream=None):
                           help="the exact template version; omitted resolves "
                                "the configured default, which is still shown "
                                "in the answer with its origin")
+    creating.add_argument("--project", help="explicit registered project UUID (required for new Jobs)")
     creating.add_argument("--source", default="installed",
                           help="which source this Job runs against. One "
                                "value is supported -- the one this instance "

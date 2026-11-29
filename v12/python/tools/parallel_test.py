@@ -117,6 +117,7 @@ PARALLEL_MODULES = ("tests.job_manager.test_accepted_offer_retirement",
                     # and shares no file, port or engine with anything else.
                     "tests.authority.test_principal_scope",
                     "tests.authority.test_project_catalog",
+                    "tests.tools.test_project_job_binding",
                     "tests.authority.test_session",
                     # W29400's Work-label authority model. PARALLEL: every
                     # case owns a disposable authority under its own temporary

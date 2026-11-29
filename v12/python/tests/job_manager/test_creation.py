@@ -70,7 +70,8 @@ STAND_IN = {"root": "/does/not/exist", "job_store": "/does/not/exist/jobs",
 
 
 def request(**named):
-    held = {"schema": templates.REQUEST_SCHEMA,
+    from tests.job_manager.project_fixture import PROJECT
+    held = {"schema": creation.PROJECT_REQUEST_SCHEMA, "project_uuid": PROJECT,
             "task": {"task_id": TASK, "statement": STATEMENT},
             "source_selection": creation.INSTALLED_SOURCE,
             "scope": {"work": list(WORK_SCOPE), "tests": list(TEST_SCOPE)},
@@ -84,11 +85,12 @@ def request(**named):
 class FakeDerivation:
     """What the deployment says about the workers it installed."""
 
-    def __init__(self, work_id=WORK_A, input_digest=INPUT,
+    def __init__(self, work_id=None, input_digest=INPUT,
                  policy_digest=POLICY, profiles=None, identity=None,
                  refusal=None, task=None):
+        self.derive_work_id = work_id is None
         self.answer = {
-            "work_id": work_id, "input_digest": input_digest,
+            "work_id": WORK_A if work_id is None else work_id, "input_digest": input_digest,
             "policy_digest": policy_digest,
             "profiles": {"implementation": {
                              "profile_name": "reference",
@@ -117,6 +119,8 @@ class FakeDerivation:
         if self.refusal is not None:
             raise self.refusal
         held = json.loads(json.dumps(self.answer))
+        if self.derive_work_id and selection is not None and selection["job_id"] != JOB and held["work_id"] == WORK_A:
+            held["work_id"] = creation.generated_work_id(UUID, selection["job_id"])
         if selection is None or self.task is None:
             return held
         return dict(held, **self.task(selection))
@@ -294,6 +298,8 @@ class CreationCase(JobManagerCase):
         held = CURRENT.get("identity")
         CURRENT["identity"] = self.stand_in
         self.addCleanup(CURRENT.__setitem__, "identity", held)
+        from tests.job_manager.project_fixture import ProjectAdmission
+        self.project_admission = ProjectAdmission(self.root, UUID)
         self.derivation = FakeDerivation()
         self.authorization = FakeAuthorization()
         self.binding = FakeBinding()
@@ -302,7 +308,8 @@ class CreationCase(JobManagerCase):
     def created(self, **named):
         held = {"request": request(), "derivation": self.derivation,
                 "authorization": self.authorization,
-                "binding": self.binding, "ownership": self.ownership}
+                "binding": self.binding, "ownership": self.ownership,
+                "project_admission": self.project_admission}
         held.update(named)
         return create_template_job(self.jobs, self.acts, **held)
 
@@ -434,7 +441,7 @@ class TheCreation(CreationCase):
 
     def test_the_work_is_reused_rather_than_created(self):
         held = self.created()
-        self.assertEqual(held["work"]["state"], "reused")
+        self.assertEqual(held["work"]["state"], "created")
         self.assertEqual(self.authorization.created, [])
 
     def test_a_work_that_does_not_exist_yet_is_created_replayably(self):
@@ -718,7 +725,7 @@ class ReplayAndIdentity(CreationCase):
                     beside_store, self.acts,
                     request=request(), derivation=FakeDerivation(),
                     authorization=self.authorization, binding=self.binding,
-                    ownership=shared))
+                    ownership=shared, project_admission=self.project_admission))
             except ContractRefusal as caught:
                 refusals.append(caught)
             finally:
@@ -761,7 +768,8 @@ class ChangedIntent(CreationCase):
                                    "statement": "something else entirely"})
         # THE SUBMISSIONS ARE BYTE-IDENTICAL, which is the whole difficulty.
         resolved = templates.resolve(
-            {k: v for k, v in changed.items() if k != "source_selection"}
+            {k: v for k, v in changed.items() if k not in ("source_selection", "project_uuid", "schema")}
+            | {"schema": templates.REQUEST_SCHEMA}
             | {"task": {"job_id": JOB, "work_id": WORK_A,
                         "statement": "something else entirely"},
                "source": {"input_digest": INPUT, "policy_digest": POLICY}},
@@ -1699,7 +1707,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
         # AND THE GUIDANCE IS RUNNABLE AS WRITTEN, under this same identity.
         held = self.created(authorization=self.authorization,
                             request=request())
-        self.assertEqual(held["work"]["state"], "reused")
+        self.assertEqual(held["work"]["state"], "created")
         self.assertEqual(held["work"]["requested_labels"], [])
         self.assertEqual(self.authorization.labels, ["v12"])
 
@@ -1709,7 +1717,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
         """
         self.authorization = FakeAuthorization(labels=["v12"])
         held = self.created(authorization=self.authorization)
-        self.assertEqual(held["work"]["state"], "reused")
+        self.assertEqual(held["work"]["state"], "created")
         self.assertEqual(held["work"]["requested_labels"], [])
         self.assertEqual(self.authorization.labels, ["v12"])
 
@@ -1758,7 +1766,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
         self.assertEqual(len(self.rows()), 1)
         # WITHOUT LABELS THE SECOND JOB REUSES IT, as every creation has.
         held = self.created(request=request(task=second))
-        self.assertEqual(held["work"]["state"], "reused")
+        self.assertEqual(held["work"]["state"], "created")
         self.assertEqual(held["work"]["requested_labels"], [])
         self.assertEqual(len(self.rows()), 2)
 
@@ -1783,7 +1791,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
               ("hot", "v12"))])
         self.assertEqual(self.rows()[0]["state"], "intended")
         held = self.created(request=request(labels=["v12", "hot"]))
-        self.assertEqual(held["work"]["state"], "reused")
+        self.assertEqual(held["work"]["state"], "created")
         self.assertEqual(held["work"]["requested_labels"], ["hot", "v12"])
         # ONE MINTING ACT, and the Work carries what it was minted with.
         self.assertEqual(len(self.authorization.created), 1)
@@ -1851,7 +1859,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
         # same request -- `_incomplete`'s promise, kept.
         self.authorization.labels = ["v12"]
         held = self.created(request=request(labels=["v12"]))
-        self.assertEqual(held["work"]["state"], "reused")
+        self.assertEqual(held["work"]["state"], "created")
         self.assertEqual(held["work"]["requested_labels"], ["v12"])
         self.assertEqual(len(self.authorization.created), 1)
         self.assertNotEqual(self.rows()[0]["state"], "intended")
@@ -1927,7 +1935,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
         # FOLLOWING THE NAMED ORDER FINISHES IT.
         self.authorization.labels = list(minted)
         held = self.created(request=request(labels=minted))
-        self.assertEqual(held["work"]["state"], "reused")
+        self.assertEqual(held["work"]["state"], "created")
         self.assertEqual(held["work"]["requested_labels"], minted)
         self.assertEqual(len(self.authorization.created), 1)
         self.assertNotEqual(self.rows()[0]["state"], "intended")
@@ -1975,7 +1983,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
         second = {"task_id": "second-job", "statement": STATEMENT}
         held = self.created(authorization=self.authorization,
                             request=request(task=second))
-        self.assertEqual(held["work"]["state"], "reused")
+        self.assertEqual(held["work"]["state"], "created")
         self.assertEqual(held["work"]["requested_labels"], [])
         self.assertEqual(self.authorization.created, [])
         self.assertEqual(len(self.rows()), 2)
@@ -2036,7 +2044,8 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
                     asked = request(task=task, **({"labels": list(labels)}
                                                   if labels else {}))
                     authorization = FakeAuthorization(known=False)
-                    binding = FakeBinding(bound=[named])
+                    bound_work = creation.generated_work_id(UUID, named)
+                    binding = FakeBinding(bound=[named], work_id=bound_work)
                     held = self.created(authorization=authorization,
                                         binding=binding, request=asked)
                     self.assertEqual(held["work"]["state"], "created")
@@ -2045,7 +2054,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
                     (_, operation, applied), = authorization.created
                     self.assertEqual(operation,
                                      creation.work_operation_id(named,
-                                                                WORK_A))
+                                                                bound_work))
                     self.assertIsNone(grammar.opaque_id_fault(operation))
                     self.assertEqual(applied, labels)
                     again = self.created(authorization=authorization,
@@ -2407,7 +2416,7 @@ class OrdinaryUUID(connected_creation.ConnectedCreationCase):
         store.close()
         self.boundaries = []
         for owner, method, label in (
-                (creation_ports.WorkAuthorization, "create_work", "authorization"),
+                (creation_ports.ProjectAdmission, "bind", "authorization"),
                 (creation_ports.NewJobBinding, "_publish_install", "binding-publication"),
                 (creation.submission, "submit", "submission"),
                 (templates, "submission_for_admission", "admission")):
@@ -2589,7 +2598,7 @@ from tools import job_manager, creation_ports
 from baton_v12.job_manager import creation, submission, templates
 def forbidden(*args, **kwargs):
     raise AssertionError('interrupted creation crossed an external boundary')
-creation_ports.WorkAuthorization.create_work = forbidden
+creation_ports.ProjectAdmission.bind = forbidden
 creation_ports.NewJobBinding._publish_install = forbidden
 submission.submit = forbidden
 templates.submission_for_admission = forbidden
@@ -2647,7 +2656,7 @@ from tools import job_manager, creation_ports
 from baton_v12.job_manager import submission, templates
 def forbidden(*args, **kwargs):
     raise AssertionError('completed replay crossed an external creation boundary')
-creation_ports.WorkAuthorization.create_work = forbidden
+creation_ports.ProjectAdmission.bind = forbidden
 creation_ports.NewJobBinding._publish_install = forbidden
 submission.submit = forbidden
 templates.submission_for_admission = forbidden

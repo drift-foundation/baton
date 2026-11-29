@@ -414,6 +414,8 @@ class PublicationCase(unittest.TestCase):
         creation_case.CURRENT["identity"] = CURRENT["identity"]
         self.addCleanup(creation_case.CURRENT.__setitem__, "identity", held)
 
+        from tests.job_manager.project_fixture import ProjectAdmission
+        self.project_admission = ProjectAdmission(self.root, UUID)
         self.created = self.create_job()
         self.job_id = self.created["job_id"]
         self.stage_id = documents.stage_id(self.job_id, "implementation")
@@ -440,6 +442,7 @@ class PublicationCase(unittest.TestCase):
         held = {"request": creation_case.request(
             template=role_contract.PROPOSAL100M_TEMPLATE),
             "derivation": derivation,
+            "project_admission": self.project_admission,
             "authorization": creation_case.FakeAuthorization(),
             "binding": creation_case.FakeBinding(),
             "ownership": creation_case.FakeOwnership()}

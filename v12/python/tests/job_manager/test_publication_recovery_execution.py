@@ -4158,6 +4158,8 @@ class OneInstalledPublisherServesRecoveriesOnTwoWorks(_InstalledFixture):
 
         # THE TWO FAILED JOBS, each on its own Work with its own producer.
         workers = {one["worker_id"]: one for one in self.pool_workers()}
+        from tests.job_manager.project_fixture import ProjectAdmission
+        self.project_admission = ProjectAdmission(self.root, self.uuid)
         self.failed = {
             name: self.created_job(name, work, workers[producer],
                                    workers[reviewer])
@@ -4261,6 +4263,7 @@ class OneInstalledPublisherServesRecoveriesOnTwoWorks(_InstalledFixture):
                 template=role_contract.PROPOSAL100M_TEMPLATE,
                 task={"task_id": "publish-" + name,
                       "statement": case.STATEMENT}),
+            project_admission=self.project_admission,
             derivation=derivation, authorization=case.FakeAuthorization(),
             binding=case.FakeBinding(), ownership=case.FakeOwnership())
         stage_id = documents.stage_id(created["job_id"], "implementation")

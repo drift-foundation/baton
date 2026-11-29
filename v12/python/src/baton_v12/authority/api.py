@@ -134,6 +134,18 @@ class Authority:
         from . import catalog
         return catalog.project(self._core, project_uuid)
 
+    def select_job_project(self, owner, project_uuid, source):
+        from . import catalog
+        return catalog.select_project(self._core, owner, project_uuid, source)
+
+    def create_project_work(self, owner, **operands):
+        from . import catalog
+        return catalog.create_project_work(self._core, owner, **operands)
+
+    def work_project(self, work_id):
+        from . import catalog
+        return catalog.work_project(self._core, work_id)
+
     # -- configuration -------------------------------------------------------
     #
     # This face CONFIGURES and it does not act.  A bootstrap that could also

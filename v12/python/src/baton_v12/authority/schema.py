@@ -728,3 +728,13 @@ CREATE TABLE IF NOT EXISTS catalog_event (
     receipt TEXT NOT NULL
 );
 """
+
+# Immutable ordinary-creation association; no legacy backfill.
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS work_project (
+    work_id TEXT PRIMARY KEY REFERENCES work(work_id),
+    job_id TEXT NOT NULL UNIQUE,
+    project_uuid TEXT NOT NULL REFERENCES catalog_project(project_uuid),
+    receipt TEXT NOT NULL
+);
+"""

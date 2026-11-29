@@ -9,7 +9,7 @@ import json
 from uuid import UUID
 
 from .errors import Refusal
-from .identity import signature_of
+from .identity import check_opaque_id, signature_of
 
 
 @dataclass(frozen=True)
@@ -131,3 +131,53 @@ def rename_project(core, owner, project_uuid, display_name, operation_id):
 def _event(core, project_uuid, operation_id, receipt):
     core._store.run("INSERT INTO catalog_event(project_uuid, operation_id, receipt) VALUES (?, ?, ?)",
                     project_uuid, operation_id, json.dumps(receipt, sort_keys=True))
+
+
+def work_project(core, work_id):
+    if core._store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='work_project'") is None:
+        return None
+    row = core._store.get("SELECT receipt FROM work_project WHERE work_id=?", work_id)
+    return None if row is None else json.loads(row["receipt"])
+
+
+def select_project(core, owner, project_uuid, source):
+    _owner(core, owner)
+    row = project(core, project_uuid)
+    if source not in owner.sources or row["source"] != source:
+        raise Refusal("selected project is incompatible with the installed Job source")
+    if not core._store.get("SELECT team_uuid FROM catalog_team WHERE team_uuid=?", row["team_uuid"]):
+        raise Refusal("selected project has no registered owning team")
+    return row
+
+
+def create_project_work(core, owner, *, project_uuid, source, job_id, work_id,
+                        request_digest, route, contract, labels, operation_id):
+    actor = _owner(core, owner)
+    _uuid(job_id)
+    _uuid(project_uuid)
+    check_opaque_id(operation_id, "a project Work creation operation")
+    binding_operation = operation_id + ":project"
+    operands = dict(project_uuid=project_uuid, source=source, job_id=job_id,
+                    work_id=work_id, request_digest=request_digest, route=route,
+                    contract=contract, labels=list(labels), actor=actor)
+    at = core._now()
+
+    def act():
+        # Selection, Work minting and association share the Authority transaction.
+        selected = select_project(core, owner, project_uuid, source)
+        if core.work_creation(work_id) is not None:
+            raise Refusal("project creation cannot adopt an existing unbound Work")
+        core.create_work(work_id, route, contract=contract, labels=labels,
+                         operation_id=operation_id)
+        receipt = dict(schema="baton.v12.project-job-binding/1", authority_uuid=core.authority_uuid,
+                       work_id=work_id, job_id=job_id, project_uuid=project_uuid,
+                       team_uuid=selected["team_uuid"], source=source,
+                       project_name=selected["display_name"],
+                       catalog_revision=selected["history"][-1]["operation_id"],
+                       request_digest=request_digest, operation_id=binding_operation,
+                       actor=actor, at=at)
+        core._store.run("INSERT INTO work_project VALUES (?, ?, ?, ?)", work_id, job_id,
+                        project_uuid, json.dumps(receipt, sort_keys=True))
+        return receipt
+
+    return core._store.replay(binding_operation, signature_of("project-work-create", operands), act, at=at)

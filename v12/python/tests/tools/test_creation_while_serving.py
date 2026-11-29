@@ -140,11 +140,15 @@ class ServingCase(test_connected_creation.ConnectedCreationCase):
         SERVING.update(configuration=os.path.join(self.state, "deployment.json"), engine=self.engine,
                        checkout=self.checkout, profile=profile, composed=0)
         self.addCleanup(SERVING.clear)
+        self.register_creation_project()
 
     # -- the operator's command, in its own process --------------------------
 
     def command(self, task, statement, *extra):
-        argv = [sys.executable, "-B", "-m", "tools.job_manager", *self.argv(task=task, statement=statement), *extra]
+        project = self.creation_project
+        if "--implementation-worker" in extra:
+            project = self.creation_projects[extra[extra.index("--implementation-worker") + 1]]
+        argv = [sys.executable, "-B", "-m", "tools.job_manager", *self.argv(task=task, statement=statement, project=project), *extra]
         started = time.monotonic()
         done = subprocess.run(argv, cwd=str(PYTHON_ROOT), capture_output=True, text=True, timeout=120,
                               env=dict(os.environ, PYTHONPATH=os.pathsep.join(["src", "."]), PYTHONDONTWRITEBYTECODE="1"))
@@ -375,8 +379,9 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
             #    configured implementation worker handles.
             seen["refused"] = self.command("serve-three", "The third served task.", "--route", "baton.impl")
             seen["after_refusal"] = self.recorded().requests[fixture_job_id("job-serve-three")]
-            #    ...and the same request again with the fault removed is queued again.
-            seen["repaired"] = self.command("serve-three", "The third served task.")
+            # Changed intent needs a new UUID, including after refusal.
+            seen["changed_route"] = self.command("serve-three", "The third served task.")
+            seen["repaired"] = self.command("serve-four", "The third served task.")
             # 10: the manager serves what it created, with no restart.
             from tests.tools.test_single_worker import launching
             limit = time.monotonic() + 60
@@ -388,7 +393,7 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
 
         report = self.serve(operator)
         one, two, again = seen["one"], seen["two"], seen["again"]
-        for answer, job_id in ((one, fixture_job_id("job-serve-one")), (two, fixture_job_id("job-serve-two")), (seen["repaired"], fixture_job_id("job-serve-three"))):
+        for answer, job_id in ((one, fixture_job_id("job-serve-one")), (two, fixture_job_id("job-serve-two")), (seen["repaired"], fixture_job_id("job-serve-four"))):
             self.assertEqual(answer.code, 0, answer.err)
             self.assertEqual(answer.said["job_id"], job_id)
             self.assertEqual(answer.said["binding"]["job_work_id"], self.generated(job_id))
@@ -406,10 +411,12 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
         self.assertEqual(again.code, 0, again.err)
         self.assertEqual(again.out, one.out)
         held = self.recorded()
-        self.assertEqual(sorted(held.jobs), [fixture_job_id("job-serve-one"), fixture_job_id("job-serve-three"), fixture_job_id("job-serve-two")])
+        self.assertEqual(sorted(held.jobs), sorted(fixture_job_id("job-serve-" + suffix) for suffix in ("one", "two", "three", "four")))
+        self.assertEqual(held.jobs[fixture_job_id("job-serve-three")]["state"], "intended")
+        self.assertNotIn(fixture_job_id("job-serve-three"), held.stages)
         self.assertEqual(len(held.operations), 3, held.operations)
         self.assertEqual({job: row["state"] for job, row in held.requests.items()},
-                         dict.fromkeys(held.jobs, "created"))
+                         dict(dict.fromkeys(held.jobs, "created"), **{fixture_job_id("job-serve-three"): "refused"}))
         self.assertEqual(held.requests[fixture_job_id("job-serve-one")]["attempts"], 1)
         # A CHANGED INTENT IS REFUSED BY THE COMMAND and recorded nowhere.
         self.assertNotEqual(seen["changed"].code, 0)
@@ -420,9 +427,11 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
         self.assertIn("baton.impl", seen["refused"].err)
         self.assertIn("the serving manager refused creation request", seen["refused"].err)
         self.assertEqual(seen["after_refusal"]["state"], "refused")
-        self.assertEqual(held.requests[fixture_job_id("job-serve-three")]["attempts"], 2)
+        self.assertEqual(held.requests[fixture_job_id("job-serve-three")]["attempts"], 1)
+        self.assertNotEqual(seen["changed_route"].code, 0)
+        self.assertIn("DIFFERENT", seen["changed_route"].err)
         # EACH JOB'S STAGES ARE ON ITS OWN WORK, and the binding says so.
-        for job_id in held.jobs:
+        for job_id in held.stages:
             self.assertEqual(set(held.stages[job_id].values()), {self.generated(job_id)}, job_id)
             self.assertEqual(self.bindings()[job_id]["job_work_id"], self.generated(job_id))
         # THE SOLE MANAGER NEVER GAVE UP ITS INSTANCE: the guard object it
@@ -452,9 +461,10 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
         session = job_tui.Session(job_tui.source_from(status))
         session.read()
         painted = "\n".join(session.frame(30, 140).lines)
-        for job_id in (fixture_job_id("job-serve-one"), fixture_job_id("job-serve-two"), fixture_job_id("job-serve-three")):
-            self.assertIn(job_id, painted)
+        for name in ("serve-one", "serve-two", "serve-four"):
+            self.assertIn(name, painted)
         shown = {one["job_id"]: one for one in json.loads(said.getvalue())["jobs"]}
+        self.assertEqual(set(shown), set(held.stages))
         states = sorted(stage["state"] for job in shown.values() for stage in job["stages"] if stage["kind"] == "implementation")
         self.assertEqual(states, ["queued", "queued", "waiting"], shown)
 

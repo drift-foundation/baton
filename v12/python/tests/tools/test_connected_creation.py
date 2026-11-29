@@ -77,6 +77,10 @@ class ConnectedCreationCase(test_bootstrap.ValidFixture):
     is composed -- which is the fresh-install order itself.
     """
 
+    def document(self, **members):
+        members.setdefault("owner_participant", "baton.slaw")
+        return super().document(**members)
+
     def stand_in_runtime(self):
         """A directory shaped like a one-folder bundle, and nothing more."""
         source = Path(self.root) / "stand-in-distro"
@@ -87,6 +91,7 @@ class ConnectedCreationCase(test_bootstrap.ValidFixture):
 
     def installed(self, **members):
         """One instance, installed by the real installer."""
+        members.setdefault("owner_participant", "baton.slaw")
         document = self.document(**members)
         document.pop("state_root", None)
         inputs = os.path.join(self.root, "operator-inputs.json")
@@ -115,7 +120,29 @@ class ConnectedCreationCase(test_bootstrap.ValidFixture):
                                incarnation="manager-1",
                                clock=lambda: "2026-09-02T00:00:00.000Z"):
             pass
+        self.register_creation_project()
         return self.state, out.getvalue()
+
+    def register_creation_project(self):
+        from baton_v12.authority import Authority
+        from tools import instance, project_catalog
+        from tests.job_manager.project_fixture import PROJECT, TEAM
+        from baton_v12.job_manager import JobStore
+        with JobStore.open(self.owned["job_store"], authority_uuid=self.owned["authority_uuid"],
+                           incarnation="fixture-project", clock=job_manager._utc_clock()):
+            pass
+        selector = instance.layout(self.state)["instance"]
+        owner = project_catalog._authenticate(instance.read(selector), selector)
+        workers = [w for w in self.configuration()["workers"] if w["role"] == "implementation"]
+        self.creation_projects = {}
+        with Authority.open(self.owned["authority_store"]) as authority:
+            authority.register_team(owner, TEAM, "Fixture team", operation_id="fixture-team")
+            for index, worker in enumerate(workers):
+                project = PROJECT if index == 0 else fixture_job_id("project-" + worker["worker_id"])
+                authority.register_project(owner, project, "Fixture project", TEAM,
+                                           worker["deployment"]["nominated_source"], operation_id="fixture-project-" + str(index))
+                self.creation_projects[worker["worker_id"]] = project
+        self.creation_project = PROJECT
 
     def argv(self, task="cli-first", statement="The first CLI task.",
              **named):
@@ -127,6 +154,9 @@ class ConnectedCreationCase(test_bootstrap.ValidFixture):
                 "--task", task, "--statement", statement,
                 "--acceptance", "The CLI creates a bound, servable Job.",
                 "--work-scope", "v12/python/tools/job_manager.py"]
+        if not hasattr(self, "creation_project"):
+            self.register_creation_project()
+        named.setdefault("project", self.creation_projects.get(named.get("implementation_worker"), self.creation_project))
         named.setdefault("job_id", fixture_job_id("job-" + task))
         import uuid
         named.setdefault("request_file", os.path.join(self.root, "request-" + str(uuid.uuid4()) + ".json"))

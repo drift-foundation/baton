@@ -94,13 +94,16 @@ from . import (documents, execution_limits, role_capability, role_contract,
 from .schema import check_authority
 from .store import job_signature
 
-__all__ = ["generated_work_id", "intent_of", "job_work_of",
+__all__ = ["generated_work_id", "intent_of", "job_work_of", "project_binding_of",
            "recorded_creation",
            "ACQUIRE_KIND", "CREATE_KIND", "DERIVATION_MEMBERS",
            "INSTALLED_SOURCE", "INTENT_KIND", "PROFILE_MEMBERS",
            "create_operation_id", "create_template_job", "created_job_of",
            "created_job_rows", "intent_operation_id",
            "job_task_of", "resolution_of", "submission_id_for"]
+
+PROJECT_REQUEST_SCHEMA = "baton.v12.project-job-request/1"
+PROJECT_BIND_KIND = "template_job.project-bind"
 
 INTENT_KIND = "template_job.intend"
 ACQUIRE_KIND = "template_job.acquire"
@@ -145,14 +148,14 @@ def create_operation_id(job_id):
     return f"{CREATE_KIND}:{job_id}"
 
 
-def ordinary_uuid(value):
+def ordinary_uuid(value, *, what="ordinary Job id"):
     """Only the canonical OS-random UUIDv4 wire shape is admitted."""
     try:
         parsed = uuid.UUID(value) if type(value) is str else None
     except ValueError:
         parsed = None
     if parsed is None or parsed.version != 4 or str(parsed) != value:
-        _refuse("an ordinary Job id must be a canonical UUIDv4")
+        _refuse(f"an {what} must be a canonical UUIDv4")
     return value
 
 
@@ -162,7 +165,7 @@ def submission_id_for(job_id):
 
 
 def create_template_job(store, operations, *, request, derivation,
-                        authorization, binding, ownership):
+                        authorization, binding, ownership, project_admission=None):
     """Create one ordinary Job from a versioned template, or replay doing so.
 
     Answers a `template-job.created` document. Every refusal names the fact
@@ -228,7 +231,11 @@ def create_template_job(store, operations, *, request, derivation,
         # between two readings for anybody to get wrong. The first cut read it
         # twice and compared them, which is how R2's replay came to depend on
         # a fact the caller never stated.
+        if "project_uuid" not in asked["request"] or project_admission is None:
+            _refuse("new ordinary Jobs require an explicit registered project UUID and host creation authority",
+                    category="refused", code="precondition")
         derived, resolution = _resolved(asked, derivation)
+        project_admission.validate(asked["request"]["project_uuid"])
         # BEFORE THE FIRST EFFECT: no reservation, no Work, no binding has
         # been made yet, and a Job the configured lanes cannot serve under the
         # selected result contract is refused right here (W385331 C1).
@@ -245,11 +252,12 @@ def create_template_job(store, operations, *, request, derivation,
                     template_version=resolution["template"]["version"],
                     labels=asked["labels"],
                     resolution_digest=templates.resolution_digest(resolution))
+        held["project_uuid"] = asked["request"]["project_uuid"]
         if "implementation_worker" in asked["request"]:
             held["implementation_worker"] = asked["request"]["implementation_worker"]
         return _owned(store, resolution=resolution, operands=held,
                       derived=derived, authorization=authorization,
-                      binding=binding, owner=owner)
+                      binding=binding, owner=owner, project_admission=project_admission)
 
 
 def _identity_of(asked):
@@ -334,7 +342,7 @@ def _changed(store, operands):
 
 
 def _owned(store, *, resolution, operands, derived, authorization,
-           binding, owner):
+           binding, owner, project_admission):
     """Everything that happens while this process owns the instance."""
     job_id = operands["job_id"]
     document = resolution["submission"]
@@ -358,7 +366,12 @@ def _owned(store, *, resolution, operands, derived, authorization,
 
     # -- CUT B: the Work authorization, then the binding. Both idempotent, and
     #    the binding is inert until the Job exists.
+    project_binding = project_admission.bind(operands)
+    _record_project_binding(store, operands, project_binding)
     authorized = _authorized(authorization, operands)
+    # The project operation minted this Work, including on recovery. The
+    # subsequent open/label check observes it; it does not change its origin.
+    authorized["state"] = "created"
     bound = _bound(binding, operands, resolution=resolution)
 
     # -- THE SELECTOR DECIDES SERVABILITY, not this module and not the
@@ -406,7 +419,8 @@ def _owned(store, *, resolution, operands, derived, authorization,
     # defect the re-read inside the guard exists to catch.
     return _completed(store, operands, resolution=resolution,
                       derivation=derived, work=authorized,
-                      bound=bound, servable=servable, recorded=recorded)
+                      bound=bound, servable=servable, recorded=recorded,
+                      project_binding=project_binding)
 
 
 def _incomplete(why, *, reserved):
@@ -449,12 +463,18 @@ def _asked(request):
         required=("schema", "task", "source_selection", "scope",
                   "acceptance"),
         optional=("template", "overrides", "control", "verification",
-                  "labels", "implementation_worker", "work_route"))
-    if taken["schema"] != templates.REQUEST_SCHEMA:
+                  "labels", "implementation_worker", "work_route", "project_uuid"))
+    if taken["schema"] not in (templates.REQUEST_SCHEMA, PROJECT_REQUEST_SCHEMA):
         _refuse(f"an ordinary Job creation request is "
                 f"{name_value(templates.REQUEST_SCHEMA)}, the resolver's own "
                 f"request contract; this is "
                 f"{name_value(taken['schema'])}")
+    if taken["schema"] == PROJECT_REQUEST_SCHEMA:
+        if "project_uuid" not in taken:
+            _refuse("a project creation requires an explicit project UUID")
+        ordinary_uuid(taken["project_uuid"], what="explicit project UUID")
+    elif "project_uuid" in taken:
+        _refuse("project selection requires the versioned project creation request")
     task = boundaries.document(taken["task"], "a creation request's task",
                                required=("task_id", "statement", "job_id"),
                                optional=("submission_id",))
@@ -667,6 +687,8 @@ def _resolved(asked, derivation, held=None):
     derived = (_derived(derivation, selection=selection) if held is None
                else held)
     request = dict(asked["request"])
+    request["schema"] = templates.REQUEST_SCHEMA
+    request.pop("project_uuid", None)
     del request["source_selection"]
     request.pop("implementation_worker", None)
     request.pop("work_route", None)
@@ -1405,7 +1427,7 @@ def _intent(operands, *, state):
 
 
 def _completed(store, operands, *, resolution, derivation, work, bound,
-               servable, recorded):
+               servable, recorded, project_binding):
     """CUT C: the intent becomes a creation, and the answer is journalled.
 
     THE WHOLE RESOLUTION TRAVELS IN THE ANSWER, and so does its digest. A
@@ -1435,7 +1457,7 @@ def _completed(store, operands, *, resolution, derivation, work, bound,
         task=dict(resolution["task"]), source=dict(resolution["source"]),
         scope={"work": list(resolution["scope"]["work"]),
                "tests": list(resolution["scope"]["tests"])},
-        display_name=operands["display_name"],
+        display_name=operands["display_name"], project_binding=project_binding,
         acceptance=list(resolution["acceptance"]),
         overrides={name: dict(value) for name, value
                    in resolution["overrides"].items()},
@@ -1654,3 +1676,35 @@ def resolution_of(store, job_id):
                 f"{name_value(held['resolution_digest'])}; a row and the "
                 f"identity it is filed under cannot disagree")
     return resolution
+
+
+def project_binding_of(store, job_id):
+    """Durable admission snapshot, readable offline; None means unbound legacy."""
+    with store.read_snapshot():
+        record = store.operation_record(f"{PROJECT_BIND_KIND}:{job_id}")
+        if record is None:
+            completed = store.operation_record(create_operation_id(job_id))
+            if completed is not None and completed["state"] == "committed":
+                value = completed["result"]
+                value = json.loads(value) if isinstance(value, str) else value
+                if isinstance(value, dict) and "project_binding" in value:
+                    _refuse("a bound Job is missing its durable project admission snapshot")
+            return None
+    if record["kind"] != PROJECT_BIND_KIND or record["state"] != "committed":
+        _refuse("the Job project binding journal is inconsistent")
+    result = record["result"]
+    result = json.loads(result) if isinstance(result, str) else result
+    if not isinstance(result, dict) or result.get("schema") != "baton.v12.project-job-binding/1" or result.get("job_id") != job_id or result.get("authority_uuid") != store.authority_uuid:
+        _refuse("the Job project admission snapshot is inconsistent")
+    for name in ("project_uuid", "team_uuid"):
+        ordinary_uuid(result.get(name), what=name)
+    return result
+
+
+def _record_project_binding(store, operands, receipt):
+    expected = {key: operands[key] for key in ("job_id", "work_id", "project_uuid", "request_digest")}
+    expected["authority_uuid"] = store.authority_uuid
+    if type(receipt) is not dict or any(receipt.get(k) != v for k, v in expected.items()):
+        _refuse("Authority project binding disagrees with the reserved creation")
+    return store.transact(f"{PROJECT_BIND_KIND}:{operands['job_id']}", PROJECT_BIND_KIND,
+                          job_signature(PROJECT_BIND_KIND, expected), lambda connection: receipt)
