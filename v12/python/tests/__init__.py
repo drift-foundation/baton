@@ -25,6 +25,10 @@ engine through their own `subprocess.run` and their own skip conditions; they
 never went through this boundary. A deterministic case that genuinely wants the
 real runner asks for it out loud with `allowed_live_engine()`.
 """
+from .git_isolation import preflight as _git_fixture_preflight
+
+_git_fixture_preflight()
+
 import contextlib
 import os
 

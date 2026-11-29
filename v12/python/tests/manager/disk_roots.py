@@ -28,6 +28,8 @@ import pathlib
 import shutil
 import tempfile
 
+from tests.git_isolation import FixtureIsolationRefusal, require_fixture_root
+
 from baton_v12.worker_manager.source_boundary import (MEMORY_FILESYSTEMS,
                                                       filesystem_of)
 
@@ -37,23 +39,9 @@ DISTRIBUTION = pathlib.Path(__file__).resolve().parents[2]
 
 
 def candidates():
-    """Where a disk-backed root might be, in the order they are tried.
-
-    THE DISTRIBUTION ITSELF IS ON THE LIST because a checkout is the one
-    directory a test run is guaranteed to have and is almost always on real
-    storage -- and because it is the same filesystem the run's own artifacts
-    are already on, so a run that can write its results can write this.
-
-    W384870: it is tried LAST. On a host whose `/tmp` is a tmpfs the previous
-    order fell through to the checkout before `/var/tmp`, and every case a
-    kill or a crash interrupted left its `v12-w71917-*` root inside the
-    package directory: 61 of them, referenced by 48 baseline errors, before
-    the 2026-10-29 cleanup. `/var/tmp` is real storage on every host this
-    runs on and is where `tools.environment` already puts its test roots.
-    """
+    """Explicit selection, system temporary root, then /var/tmp; never checkout."""
     named = os.environ.get(VARIABLE)
-    return ([named] if named else []) + [tempfile.gettempdir(), "/var/tmp",
-                                         str(DISTRIBUTION)]
+    return ([named] if named else []) + [tempfile.gettempdir(), "/var/tmp"]
 
 
 def disk_backed_root():
@@ -67,6 +55,13 @@ def disk_backed_root():
     named = os.environ.get(VARIABLE)
     tried = []
     for place in candidates():
+        try:
+            require_fixture_root(place)
+        except FixtureIsolationRefusal as failure:
+            tried.append(f"{place} (enclosing Git repository)")
+            if place == named:
+                raise AssertionError(str(failure)) from failure
+            continue
         try:
             kind = filesystem_of(place)
         except Exception as failure:                     # noqa: BLE001

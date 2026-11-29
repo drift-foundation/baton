@@ -1084,6 +1084,89 @@ class TheRecipesUseIt(unittest.TestCase):
                 self.assertFalse(bare.startswith("source ") or bare.startswith(". "),
                                  name + ": " + bare)
 
+class GitFixtureIsolation(unittest.TestCase):
+    def setUp(self):
+        from tests import git_isolation
+        self.guard = git_isolation
+        self.temp = tempfile.TemporaryDirectory(prefix="v12-git-isolation-", dir="/var/tmp")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.outer = self.root / "outer"
+        self.outer.mkdir()
+        (self.outer / ".git").mkdir()
+        self.nested = self.outer / "scratch" / "fixture"
+        self.nested.mkdir(parents=True)
+
+    def test_enclosing_repository_refuses_before_any_git_invocation(self):
+        with mock.patch("subprocess.run", side_effect=AssertionError("no Git call allowed")):
+            with self.assertRaises(self.guard.FixtureIsolationRefusal):
+                self.guard.require_fixture_root(self.nested)
+        self.assertEqual(list((self.outer / ".git").iterdir()), [])
+
+    def test_gitfile_and_dangling_git_link_refuse(self):
+        (self.outer / ".git").rmdir()
+        (self.outer / ".git").write_text("gitdir: /not/used\n")
+        with self.assertRaises(self.guard.FixtureIsolationRefusal):
+            self.guard.require_fixture_root(self.nested)
+        (self.outer / ".git").unlink()
+        (self.outer / ".git").symlink_to(self.root / "absent")
+        with self.assertRaises(self.guard.FixtureIsolationRefusal):
+            self.guard.require_fixture_root(self.nested)
+
+    def test_symlink_alias_and_bare_repository_refuse(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.nested, target_is_directory=True)
+        with self.assertRaises(self.guard.FixtureIsolationRefusal):
+            self.guard.require_fixture_root(alias)
+        (self.outer / ".git").rmdir()
+        (self.outer / "HEAD").write_text("ref: refs/heads/main\n")
+        (self.outer / "objects").mkdir()
+        (self.outer / "refs").mkdir()
+        with self.assertRaises(self.guard.FixtureIsolationRefusal):
+            self.guard.require_fixture_root(self.nested)
+
+    def test_each_root_and_inherited_git_redirect_refuses(self):
+        for name in self.guard.ROOTS:
+            with self.subTest(name=name), self.assertRaises(self.guard.FixtureIsolationRefusal):
+                self.guard.preflight(environ={name: str(self.nested)}, temporary=self.root, source=self.root)
+        for name in self.guard.REDIRECTS:
+            with self.subTest(name=name), self.assertRaises(self.guard.FixtureIsolationRefusal):
+                self.guard.preflight(environ={name: ""}, temporary=self.root, source=self.root)
+
+    def test_export_requires_independent_metadata_if_nested(self):
+        with self.assertRaises(self.guard.FixtureIsolationRefusal):
+            self.guard.preflight(environ={}, temporary=self.root, source=self.nested)
+        (self.nested / ".git").mkdir()
+        self.guard.preflight(environ={}, temporary=self.root, source=self.nested)
+        (self.nested / ".git" / "commondir").write_text("../../foreign\n")
+        with self.assertRaises(self.guard.FixtureIsolationRefusal):
+            self.guard.preflight(environ={}, temporary=self.root, source=self.nested)
+
+    def test_external_export_and_safe_root_pass(self):
+        self.guard.preflight(environ={}, temporary=self.root, source=self.root)
+        self.assertEqual(self.guard.require_fixture_root(self.root), str(self.root))
+
+    def test_disk_helper_rechecks_changed_explicit_root(self):
+        from tests.manager import disk_roots
+        with mock.patch.dict(os.environ, {disk_roots.VARIABLE: str(self.nested)}):
+            with self.assertRaisesRegex(AssertionError, "inside Git repository"):
+                disk_roots.disk_backed_root()
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(tempfile, "gettempdir", return_value=str(self.nested)):
+            self.assertNotIn(str(disk_roots.DISTRIBUTION), disk_roots.candidates())
+            self.assertEqual(disk_roots.disk_backed_root(), "/var/tmp")
+
+    def test_real_test_import_refuses_unsafe_root_before_fixture_body(self):
+        import subprocess
+        from tests import git_isolation
+        distribution = Path(git_isolation.__file__).resolve().parents[1]
+        env = dict(os.environ, TMPDIR=str(self.nested), PYTHONPATH=str(distribution / "src"))
+        result = subprocess.run([sys.executable, "-c", "import tests; print('fixture-started')"],
+                                cwd=distribution, env=env, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("fixture-started", result.stdout)
+        self.assertIn("FixtureIsolationRefusal", result.stderr)
+        self.assertEqual(list((self.outer / ".git").iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

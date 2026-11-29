@@ -44,7 +44,7 @@ Prerequisites by what you run:
 | a built bundle (`just build` from `v12/`) | `tools-packaged` group | `test-all` builds one unless `BATON_V12_STACK_DISTRO` names one, and sets `BATON_V12_STACK_PACKAGING_REQUIRED=1` so absence fails |
 | `BATON_W32577_IMAGE_DIGEST=sha256:…` the reviewed, preloaded reference-worker image | supervised group, `test-all` | refused when unset |
 | `BATON_V12_INITIAL_ACCESS_ENGINE=1`, `BATON_V12_PRIVATE_LINE_IMAGE=sha256:…`, `BATON_V12_WORKSPACE_GROUP=<gid>` | the four initial-access engine cases (`tests.manager.test_private_line_access_engine`) | the cases skip when the first is unset and assert the other two; they are REQUIRED coverage, so a skip there fails an accounted run |
-| real (non-tmpfs) storage | workspace fixtures | `BATON_V12_DISK_ROOT` names it; otherwise `$TMPDIR`, then `/var/tmp`, then this checkout are tried |
+| real (non-tmpfs) storage | workspace fixtures | `BATON_V12_DISK_ROOT` names it; otherwise `$TMPDIR`, then `/var/tmp` are tried; enclosing Git repositories refuse |
 
 Limitation: `test-all` does not set the initial-access variables for you. Until
 the operator-prepared image and workspace group exist, an accounted full run
@@ -282,3 +282,24 @@ declares. A full `test-all` is an integration checkpoint: it is run when the
 owning Work explicitly selects one, its log is retained in that Work's
 evidence, and a retry after a fix is a NEW selected checkpoint, not an
 automatic rerun. Declare the affected groups in the handoff and run only those.
+
+
+## Git fixture isolation
+
+Before importing test modules, `tests.git_isolation.preflight` rejects temporary
+and explicit disk/stack roots beneath any Git repository (including gitfiles,
+symlink aliases and bare layouts), inherited Git repository redirection, source
+exports that discover an enclosing checkout, and linked/shared source metadata.
+The disk-root helper rechecks each selected path and never falls back to the
+checkout. Explicit unsafe roots fail; they are not silently replaced.
+
+Use disk-backed fixture roots outside every repository. A disposable source copy
+inside a checkout needs its own independent `.git` directory; a linked worktree
+is not independent. An export outside every checkout may have no repository.
+Each fixture that mutates Git must create/verify its own repository before the
+mutation and must not override these boundaries with a source-checkout cwd or
+Git environment. Preflight is a guard against accidental discovery, not a
+sandbox against deliberately redirected subprocesses or concurrent path changes.
+When a fixture changes root settings after import, call `require_fixture_root`
+before allocating or invoking Git. Read-only HEAD/index checks cannot establish
+that refs, objects, packs, configuration or FETCH_HEAD were unchanged.
