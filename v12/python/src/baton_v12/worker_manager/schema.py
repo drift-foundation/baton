@@ -117,7 +117,10 @@ STORE_KIND = "baton.v12.python.worker-manager"
 # 19 adds retained failed-execution settlement and an acting fence. Old writers
 # must not open this journal and overlook its new permission-withdrawal record.
 # Fresh development stores only; no migration is selected (W375444).
-SCHEMA_VERSION = 19
+# 20 permits immutable verdicts from multiple review attempts of one checkpoint.
+# Schema 19 remains readable; owner Start upgrades only its verdict cardinality
+# under the instance guard, preserving every row and journal receipt.
+SCHEMA_VERSION = 20
 
 TABLES = ("meta", "operations", "offers", "attempts", "observations",
           "profiles", "agent_sessions", "posture_slots", "manifests",
@@ -1022,7 +1025,7 @@ CREATE UNIQUE INDEX line_one_active_review
 CREATE TABLE checkpoint_verdicts (
     verdict_id            TEXT PRIMARY KEY,
     line_id               TEXT NOT NULL REFERENCES review_lines(line_id),
-    checkpoint_id         TEXT NOT NULL UNIQUE REFERENCES line_checkpoints(checkpoint_id),
+    checkpoint_id         TEXT NOT NULL REFERENCES line_checkpoints(checkpoint_id),
     attachment_id         TEXT NOT NULL UNIQUE REFERENCES review_attachments(attachment_id),
     authority_uuid        TEXT NOT NULL,
     work_id               TEXT NOT NULL,

@@ -762,7 +762,7 @@ class ControlStore:
                 f"a {STORE_KIND} store; this manager opens its own stores and "
                 f"adopts nothing. Nothing was changed")
         version = recorded.get(_META_SCHEMA_VERSION)
-        if version != str(SCHEMA_VERSION):
+        if version not in ("19", str(SCHEMA_VERSION)):
             raise ContractRefusal(
                 "integrity", "schema",
                 f"the control store at {name_value(path)} is schema "

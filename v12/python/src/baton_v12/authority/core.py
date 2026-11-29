@@ -98,7 +98,7 @@ CAPABILITIES = ("verify", "review", "approve", "integrate", "close",
                 # grants no new capability by implication -- a technical review
                 # receipt is about a candidate, and answering a question is not
                 # that act.
-                "answer-handoff")
+                "answer-handoff", "start-phase")
 _CAPABILITY_SET = frozenset(CAPABILITIES)
 # SPELLED AS A LITERAL ABOVE AND HELD TO ITS OWNER HERE. `messages` is what
 # REQUIRES this capability, so it owns the name -- but this tuple is the one
@@ -1847,6 +1847,32 @@ class Core:
             operation_id,
             signature_of("pass", {"expect": expect, "to_route": to_route,
                                   "comment": comment}), body)
+
+    def start_phase(self, *, work_id, operation_id, to_route, expect, actor):
+        """Owner-selected routing after host-proved cessation; never a claim."""
+        check_work_id(work_id)
+        _text(to_route, "the selected phase route")
+        expect = normalize_assignment(expect)
+        if expect is not None and expect["work_ref"]["work_id"] != work_id:
+            raise Refusal("Start assignment belongs to another Work")
+
+        def body():
+            work = self._work(work_id)
+            decision = self._require_capability(actor, "start-phase", "start-phase", scope=work["scope"])
+            if work["status"] != "open" or work["gate"] is not None:
+                raise Refusal("Start requires open ungated Work")
+            if self.assignment_of(work_id) != expect:
+                raise Refusal("Start's exact prior assignment changed")
+            if expect is not None:
+                self._end_assignment(expect, phase="queued", cause="owner-start", fence=False,
+                                     reason="host-proved cessation before owner Start")
+            self._store.run("UPDATE work SET route = ? WHERE work_id = ?", to_route, work_id)
+            self._record_decision("start-phase", operation_id, decision)
+            return {"work_id": work_id, "route": to_route, "prior_assignment": expect,
+                    "actor": actor, "operation_id": operation_id}
+
+        return self._replay(operation_id, signature_of("start-phase", {
+            "work_id": work_id, "to_route": to_route, "expect": expect, "actor": actor}), body)
 
     def route_fenced(self, expect, *, operation_id, fence_operation_id,
                      from_route, to_route):

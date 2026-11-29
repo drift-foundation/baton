@@ -1,0 +1,245 @@
+"""Authenticated owner Start of a declared phase on the original Job."""
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+
+from baton_v12.authority import Authority, claim_signature
+from baton_v12.contracts import digest, digest_of_bytes
+from baton_v12.job_manager import JobStore, episodes, owner_phase_start as owner, submission
+from baton_v12.worker_manager import AuthorityPort, ControlStore, claimed_offers_for
+from baton_v12.worker_manager import owner_phase_start as custody
+from tools import instance, single_worker, stack, stage_execution, stopped_settlement
+from tools.fresh_attempt_ports import InstanceOwnership
+from tools.manual_job import _owner_actor
+
+
+def _reference(value):
+    if type(value) is not dict or set(value) != {'path', 'digest'}:
+        owner.refuse('an input reference has exactly path and digest')
+    path = Path(value['path'])
+    if not path.is_absolute() or path.is_symlink():
+        owner.refuse('Start input references require absolute regular files')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            owner.refuse('Start input is not a regular file')
+        raw = os.read(fd, 32769)
+    finally:
+        os.close(fd)
+    if len(raw) > 32768 or digest_of_bytes(raw) != value['digest']:
+        owner.refuse('Start input exceeds its bound or differs from its exact digest')
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeError:
+        owner.refuse('Start correction and evidence must be UTF-8 text')
+    return dict(value, text=text)
+
+
+def _inputs(candidate, evidence, line):
+    held = None
+    if candidate is not None:
+        if type(candidate) is not dict or set(candidate) != {'attempt_id', 'base', 'head', 'correction'}:
+            owner.refuse('candidate requires attempt_id, base, head and correction')
+        if line is None or candidate['base'] != line['declared_base']:
+            owner.refuse('candidate base differs from this Job development line')
+        for key in ('base', 'head'):
+            value = candidate[key]
+            if type(value) is not str or len(value) != 40 or any(c not in '0123456789abcdef' for c in value):
+                owner.refuse('candidate identities are full Git SHA-1 object IDs')
+        correction = _reference(candidate['correction'])
+        # Validate only in a disposable copy. Never apply owner content to the
+        # product checkout or retained producer's line.
+        with tempfile.TemporaryDirectory(prefix='baton-start-') as root:
+            environment = {'PATH': os.defpath, 'HOME': root, 'GIT_CONFIG_NOSYSTEM': '1',
+                           'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_TERMINAL_PROMPT': '0'}
+            def git(*args, input=None):
+                done = subprocess.run(['git', '-c', 'core.hooksPath=' + os.devnull, *args], input=input, capture_output=True, timeout=30, env=environment)
+                if done.returncode:
+                    owner.refuse('prepared correction is unsafe, ambiguous or does not apply to the selected Git head')
+                return done.stdout
+            clone = str(Path(root, 'candidate'))
+            git('clone', '--no-hardlinks', '--no-checkout', '--', line['line_path'], clone)
+            git('-C', clone, 'checkout', '--detach', candidate['head'])
+            git('-C', clone, 'merge-base', '--is-ancestor', candidate['base'], candidate['head'])
+            git('-C', clone, 'apply', '--index', '--check', '--', input=correction['text'].encode())
+            git('-C', clone, 'apply', '--index', '--', input=correction['text'].encode())
+            changes = git('-C', clone, 'diff', '--raw', '--no-abbrev', '--no-renames', '-z', 'HEAD').split(b'\0')
+            for entry in changes:
+                if entry.startswith(b':') and any(mode in entry.split()[:2] for mode in (b':120000', b'120000', b':160000', b'160000')):
+                    owner.refuse('prepared correction changes a symlink or Git submodule')
+        held = dict(candidate, correction=correction)
+    materials = [_reference(one) for one in evidence]
+    if len(json.dumps(dict(candidate=held, evidence=materials)).encode()) > 40000:
+        owner.refuse('Start inputs exceed the bounded inbox delivery; use concise evidence')
+    return held, materials
+
+
+def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=None, evidence=(), clock):
+    selected = instance.read(selector_path)
+    with stack.admission(Path(selected['state'])), ExitStack() as opened:
+        instance.verify(selected)
+        actor = _owner_actor(selected, selector_path)
+        configuration = stopped_settlement._document(selected['deployment'])
+        places = instance.layout(selected['destination'])
+        if configuration['authority_uuid'] != selected['authority_uuid'] or Path(configuration['authority_store']).resolve() != Path(places['authority_store']).resolve():
+            owner.refuse('Start deployment and installed Authority differ')
+        options = dict(incarnation='owner-start', clock=clock)
+        jobs = opened.enter_context(JobStore.open(selected['job_store'], authority_uuid=selected['authority_uuid'], **options))
+        control = opened.enter_context(ControlStore.open(selected['control_store'], **options))
+        authority = opened.enter_context(Authority.open(places['authority_store'], expected_authority_uuid=selected['authority_uuid']))
+        rows = submission.stages_of(jobs, job_id)
+        matches = [row for row in rows if row['stage_id'] == phase or row['kind'] == phase]
+        if len(matches) != 1:
+            owner.refuse('Start requires one unambiguous declared phase')
+        stage = matches[0]
+        work = authority.project_work(stage['work_id'])
+        if not authority.holds_capability(actor['participant'], 'start-phase', scope=work['scope']):
+            owner.refuse('the installed owner needs the start-phase capability in this Work scope')
+        requested = dict(job_id=job_id, phase=phase, operation_id=operation_id,
+                         body=body, candidate=candidate, evidence=list(evidence))
+        if jobs.operation_record(owner.request_identity(requested)) is not None:
+            owner.enqueue(jobs, selector_path, requested)  # enforce the queued original operands after restart too
+        # Replay is selected solely by stable caller operands, before reading
+        # mutable runtime, line or input files. Retained input text is journalled.
+        operation = owner.KIND + ':' + digest(dict(job_id=job_id, operation=operation_id))[7:]
+        old = jobs.operation_record(operation)
+        intent = jobs.operation_record(operation + ':intent')
+        if old is not None or intent is not None:
+            record = json.loads((old or intent)['result'])
+            original_candidate = record['candidate']
+            refs = None if original_candidate is None else dict(original_candidate, correction={key: original_candidate['correction'][key] for key in ('path', 'digest')})
+            original_evidence = [{key: item[key] for key in ('path', 'digest')} for item in record['evidence']]
+            if (record['phase'], record['body'], refs, original_evidence, record['actor']) != (phase, body, candidate, list(evidence), actor):
+                owner.refuse('Start operation was already used with different operands')
+            if old is not None:
+                return record
+            opened.enter_context(InstanceOwnership.of(control, configuration).held())
+            selection = record
+        else:
+            opened.enter_context(InstanceOwnership.of(control, configuration).held())
+            custody.prove_assignment(control, authority.assignment_of(stage['work_id']))
+            live = [episodes.live_of(jobs, row['stage_id']) for row in rows]
+            line = custody.inspect(control, authority_uuid=selected['authority_uuid'], work_id=stage['work_id'],
+                                   attempt_ids=[one['attempt_id'] for one in live if one])
+            candidate, evidence = _inputs(candidate, evidence, line)
+            profile = stage_execution._profile_of(configuration, None)
+            if line is not None:
+                if line['state'] == 'writing' and (stage['kind'] != 'implementation' or candidate is None):
+                    owner.refuse('a failed publication requires its exact retained candidate before Start')
+                if candidate is not None:
+                    from baton_v12.worker_manager import attempts, review_cycles
+                    original = next((one for one in live if one and one['attempt_id'] == candidate['attempt_id']), None)
+                    if original is None or profile.head_of(line['line_path']) != candidate['head']:
+                        owner.refuse('candidate does not identify the current retained producer and Git head')
+                    fixed = attempts.assignment_of(control, candidate['attempt_id'])
+                    writer = review_cycles.writer_for_attempt(control, attempt_id=candidate['attempt_id'], generation=fixed['generation'])
+                    if writer is None or writer['line_id'] != line['line_id']:
+                        owner.refuse('candidate belongs to another development line')
+            if stage['kind'] == 'review':
+                custody.reviewable(control, line)
+            selection = owner.request(jobs, authority, job_id, phase, operation_id=operation_id, actor=actor,
+                                      body=body, candidate=candidate, evidence=evidence)
+        # Use the declared outgoing implementation route for review. For
+        # implementation reuse the original claim route, never an endpoint alias.
+        implementation = next(row for row in rows if row['kind'] == 'implementation')
+        prior = episodes.episodes_of(jobs, implementation['stage_id'])
+        routes = {claim['work_route'] for one in prior for claim in claimed_offers_for(control, one['attempt_id'])}
+        if stage['kind'] == 'review':
+            routes = {one['deployment']['review_route'] for one in configuration['workers'] if one['role'] == 'implementation'}
+        if not routes and stage['kind'] == 'implementation':
+            routes = {work['route']}
+        if len(routes) != 1:
+            owner.refuse('the selected phase has no unambiguous configured route')
+        route = routes.pop()
+        workers = [one for one in configuration['workers'] if one['role'] == stage['kind'] and authority.handles_route(route, one['deployment']['participant'])]
+        if not workers:
+            owner.refuse('no configured phase-specific worker handles the selected route')
+        fixed = authority.assignment_of(stage['work_id'])
+        custody.prove_assignment(control, fixed)
+        custody.prepare(control, selection=selection, profile=stage_execution._profile_of(configuration, None),
+                        retention_policy_digest=configuration['retention_policy_digest'])
+        custody.discharge_review_gate(control, authority, selection, route, configuration['retention_policy_digest'],
+            lambda participant: AuthorityPort(single_worker._AuthoritySession(authority.session(participant)), claim_signature))
+        # Freeze the exact assignment operand before asking Authority, so a
+        # lost reply never selects the new generation on retry.
+        key = operation + ':assignment'
+        from baton_v12.job_manager.store import job_signature
+        assigned = jobs.transact(key, 'owner.start-assignment', job_signature('owner.start-assignment', {'operation': operation}),
+                                 lambda _: {'expect': fixed})
+        authority.session(actor['participant']).start_phase({'work_id': stage['work_id'], 'operation_id': operation,
+                                                           'to_route': route, 'expect': assigned['expect']})
+        return owner.admit(jobs, control, authority, selection)
+
+
+def start(selector_path, *, job_id, phase, operation_id, body=None, candidate=None, evidence=(), clock):
+    """Perform under the instance guard, or ask its serving owner to perform."""
+    from baton_v12.worker_manager import workspaces
+    operands = dict(job_id=job_id, phase=phase, operation_id=operation_id,
+                    body=body, candidate=candidate, evidence=list(evidence))
+    try:
+        return _start(selector_path, **operands, clock=clock)
+    except workspaces.ManagerActive:
+        pass
+    selected = instance.read(selector_path)
+    with JobStore.open(selected['job_store'], authority_uuid=selected['authority_uuid'], incarnation='owner-start-client', clock=clock) as jobs:
+        request = owner.enqueue(jobs, selector_path, operands)
+        import time
+        until = time.monotonic() + 30
+        while True:
+            answer = owner.request_answer(jobs, request)
+            if answer is not None:
+                if 'refusal' in answer:
+                    from baton_v12.contracts import ContractRefusal
+                    refusal = answer['refusal']
+                    raise ContractRefusal(refusal['category'], refusal['code'], refusal['message'])
+                return answer['receipt']
+            if time.monotonic() >= until:
+                return dict(state='pending', request_id=request['request_id'], job_id=job_id,
+                            message='The serving manager will perform this request; retry identical operands for its receipt.')
+            time.sleep(0.2)
+
+
+def answer_requests(jobs, control, *, clock):
+    """Called by the sole serving manager between sweeps, borrowing its guard."""
+    from baton_v12.contracts import ContractRefusal
+    for request in owner.queued(jobs):
+        try:
+            selected = instance.read(request['instance'])
+            if (Path(selected['job_store']).resolve() != Path(jobs.database).resolve()
+                    or Path(selected['control_store']).resolve() != Path(control.database).resolve()):
+                owner.refuse('Start request names another serving instance')
+            result = _start(request['instance'], **request['operands'], clock=clock)
+        except ContractRefusal as error:
+            answer = {'refusal': dict(category=error.category, code=error.code, message=str(error))}
+        except Exception as error:
+            # Retain any committed Start intent, custody and routing. One
+            # failed request must not terminate the serving manager.
+            import traceback
+            traceback.print_exc(file=sys.stderr)
+            answer = {'refusal': dict(category='ambiguous', code='operation',
+                message=f'Start stopped on {type(error).__name__}: {error}; its durable state is retained.')}
+        else:
+            answer = {'receipt': result}
+        owner.answer_request(jobs, request, answer)
+
+
+def main(argv, *, clock=None, stream=None):
+    from tools.job_manager import _utc_clock
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('instance', 'job', 'phase', 'operation'):
+        parser.add_argument('--' + name, required=True)
+    parser.add_argument('--body')
+    parser.add_argument('--candidate', help='JSON file with exact retained commit and correction reference')
+    parser.add_argument('--evidence', action='append', default=[], help='JSON path/digest reference (repeatable)')
+    args = parser.parse_args(argv)
+    candidate = None if args.candidate is None else json.loads(Path(args.candidate).read_text())
+    result = start(args.instance, job_id=args.job, phase=args.phase, operation_id=args.operation, body=args.body,
+                   candidate=candidate, evidence=[json.loads(one) for one in args.evidence], clock=clock or _utc_clock())
+    print(json.dumps(result, sort_keys=True), file=stream or sys.stdout)
+    return 0

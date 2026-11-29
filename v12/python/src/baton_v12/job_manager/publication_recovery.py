@@ -1985,6 +1985,10 @@ def _refuse_cancelled(connection, job_id, what):
     unreachable in its commonest case -- while refusing on a cancellation is
     the ruling.
     """
+    from . import owner_phase_start
+    for row in connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed'", (owner_phase_start.INTENT,)):
+        if json.loads(row['result'])['job_id'] == job_id:
+            _refuse("owner Start fences historical publication recovery approval for this Job")
     held = cancellation.fenced(connection, job_id)
     if held is not None and held.get("trigger", "operator") == "operator":
         _refuse(f"Job {name_value(job_id)} was cancelled at "
@@ -2467,6 +2471,10 @@ def _reserved(jobs, operands, record, *, document, prior_job_id):
     intended = job_signature("submission.record", document)
 
     def act(connection):
+        from . import owner_phase_start
+        if owner_phase_start.pending(jobs, prior_job_id) or owner_phase_start.selections(jobs, prior_job_id):
+            _refuse("an owner Start fences the historical publication approval; no successor is admitted")
+
         _refuse_cancelled(connection, prior_job_id,
                           "a publication recovery admission")
         job_control.refuse_uncertain(connection, prior_job_id,
@@ -2701,6 +2709,7 @@ def end_prior_assignment(jobs, control, *, decision_id, ending, exclusion,
         _refuse(f"recovery {name_value(job_id)} has no admission "
                 f"reservation; the prior assignment is ended as part of an "
                 f"admission that began, never ahead of one")
+    _refuse_cancelled(jobs._connection, decision['job_id'], "ending a prior assignment for publication recovery")
     failed = _failed_publication(jobs, control, job_id=decision["job_id"],
                                  stage_id=decision["stage_id"],
                                  episode=decision["episode"])

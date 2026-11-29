@@ -34,6 +34,11 @@ def _entry(entry):
     # Authority envelopes, owner authentication and custody locators stay host
     # side. The conversational text is the same text main displays.
     body = entry["body"]
+    if entry["kind"] == "owner.start-phase":
+        body = body or "Start the selected phase using its normal role, inputs, process and output contract."
+        body = "Owner Start for attempt " + entry["attempt_id"] + ": " + body
+        if entry.get('candidate') is not None or entry.get('evidence'):
+            body += "\nExact retained candidate, prepared correction and separate evidence (input only):\n" + json.dumps({key: entry[key] for key in ('candidate', 'evidence')}, sort_keys=True)
     if type(body) is dict:
         body = body["body"]
     kind = entry["kind"]
@@ -144,6 +149,14 @@ def phase_start(store, authority, job_id, attempt_id):
         published(store, job_id, attempt_id, page)
         return page
     page = read(store, authority, job_id)
+    from . import owner_phase_start
+    selected = owner_phase_start.for_attempt(store, job_id, attempt_id)
+    if selected is not None:
+        # A long pre-existing conversation must not push this attempt's own
+        # instruction beyond the first page delivered before provider start.
+        records = main_thread._records(store, PUBLICATION, job_id)
+        target = next(one for one in records if one['entry']['message_id'] == selected['message_id'])
+        page = read(store, authority, job_id, after=target['sequence'] - 1)
     operands = {"job_id": job_id, "attempt_id": attempt_id, "page": page}
     held = store.transact(operation, "worker-inbox.start",
                           job_signature("worker-inbox.start", {"job_id": job_id, "attempt_id": attempt_id}), lambda _: operands)

@@ -83,7 +83,7 @@ def read(store, authority, job_id, *, thread=None):
                                   "checkpoint_id": None if yielded is None else yielded["checkpoint_id"],
                                   "state": "delivered" if delivered else "answer-recorded" if decision else "open",
                                   "decision": decision})
-    for kind in (NOTE, DECISION, RULING):
+    for kind in (NOTE, DECISION, RULING, "owner.start-phase"):
         for record in _records(store, kind, job_id):
             entries.append(((record["after_messages"] - 1, 1, record["sequence"]), record))
     ordered = [entry for _, entry in sorted(entries, key=lambda pair: pair[0])]

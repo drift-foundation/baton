@@ -513,7 +513,7 @@ def materialized(store, stages=None):
     from .publication_execution import execution_gate as publication_gate
     from .retained_recovery import execution_gate
 
-    from . import creation, manual, main_thread
+    from . import creation, manual, main_thread, owner_phase_start
     with store.read_snapshot():
         manual_jobs = manual.snapshot_in(store._connection, store._now())
         selections = {phase["execution_job_id"]: dict(job_id=job["job_id"], phase=phase["phase"], state=phase["state"],
@@ -534,6 +534,8 @@ def materialized(store, stages=None):
             allocation = scheduler.allocation_of(store, live["attempt_id"]) if live is not None else None
             stage = scheduler.effective_stage(stage, pool, allocation)
             owned[stage_id] = {
+                "owner_start_pending": owner_phase_start.pending(store, stage["job_id"]),
+                "owner_starts": owner_phase_start.selections(store, stage["job_id"]),
                 "stage": stage, "episode": live, "manual_phase": selections.get(stage["job_id"]),
                 "recovery_gate": execution_gate(store, stage["job_id"]),
                 # W385695 / DESIGN REC-9: AND THE PUBLICATION RECOVERY'S OWN
@@ -805,6 +807,8 @@ def gates_of(stage, held):
     entry = held.get(stage["stage_id"], {})
     recovery = entry.get("recovery_gate")
     gates = [] if recovery is None else [recovery]
+    if entry.get("owner_start_pending"):
+        gates.append(documents.dependency_gate(stage_id=stage["stage_id"], state="owner-start-pending", open=False))
     publication = entry.get("publication_gate")
     if publication is not None:
         gates.append(publication)
@@ -875,6 +879,8 @@ def control_closed(evaluation, stage_id):
 
 
 def _owed(entry):
+    if entry.get("owner_start_pending"):
+        return None
     selection = entry.get("manual_phase")
     if selection and (selection["state"] != "selected" or selection["expired"] or selection["timing"] != "trusted"):
         return None
@@ -1219,6 +1225,7 @@ def _stage_status(entry, held):
     allocations = entry["allocations"]
     allocation = entry["allocation"]
     return documents.stage_status(
+        owner_starts=entry.get("owner_starts", []), owner_start_pending=entry.get("owner_start_pending", []),
         stage_id=stage["stage_id"], job_id=stage["job_id"],
         kind=stage["kind"], state=entry["state"], work_id=stage["work_id"],
         profile_name=stage["profile_name"],

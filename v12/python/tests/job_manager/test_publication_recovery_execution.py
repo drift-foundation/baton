@@ -764,8 +764,8 @@ class TheApprovalNowReachesARealAdmission(PublicationExecutionCase):
                     self.jobs, worker=self.ported()["binding"]
                     .publication_worker())}
         self.assertTrue(all(one["available"] for one in owed.values()), owed)
-        self.assertEqual(self.jobs.schema_version,
-                         publication_recovery.RECOVERY_STORE_GENERATION)
+        self.assertGreaterEqual(self.jobs.schema_version,
+                                publication_recovery.RECOVERY_STORE_GENERATION)
         self.assertEqual(answer["job_id"], self.recovery_job_id)
         self.assertEqual(answer["work_id"], WORK_A)
         self.assertEqual(answer["work"], {"work_id": WORK_A,
@@ -1905,9 +1905,19 @@ class TheNineHundredSecondBoundIsAbsoluteAndEnforcedTwice(
                          "faulted")
         self.assertFalse(os.path.lexists(os.path.join(
             self.workspace_of(self.publication_attempt), "output.json")))
-        survivors = subprocess.run(["pgrep", "-f", marker],
-                                   capture_output=True, text=True)
-        self.assertEqual(survivors.stdout.strip(), "", survivors.stdout)
+        # Linux process supervision already depends on /proc. Observe it
+        # directly rather than adding a procps executable prerequisite.
+        survivors = []
+        for pid in os.listdir('/proc'):
+            if not pid.isdecimal():
+                continue
+            try:
+                with open('/proc/' + pid + '/cmdline', 'rb') as command:
+                    if marker.encode() in command.read():
+                        survivors.append(pid)
+            except (FileNotFoundError, ProcessLookupError):
+                pass  # The process exited while being observed.
+        self.assertEqual(survivors, [])
         caught = self.refusal(
             publication_execution.publish, self.jobs, self.seam(),
             decision_id="D1", now=PUBLISHED)
@@ -5387,6 +5397,8 @@ class TheReviewersRequiredVerificationIsSupervisedAndBounded(
         self.count += 1
         scratch = os.path.join(self.root, f"scratch-{self.count}")
         os.makedirs(scratch)
+        # This unit seam begins after the review launch observation.
+        self.agent._seen = {'role': 'review'}
         environment = dict(self.agent._child_environments(scratch)["provider"])
         environment["PATH"] = tools + os.pathsep + os.environ["PATH"]
         ledger = os.path.join(scratch, "ledger")

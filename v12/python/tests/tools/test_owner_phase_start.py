@@ -1,0 +1,745 @@
+"""Real installed owner CLI, stores and manager; daemon/provider process simulated.
+
+All repositories, selectors and stores are disposable. The worker adapter,
+verification command, Git checkpoints, assignments and dispatch are real.
+"""
+import io
+import json
+import os
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from baton_v12.authority import Authority
+from baton_v12.contracts import ContractRefusal
+from baton_v12.job_manager import episodes, job_control, main_thread, submit, worker_inbox
+from tests.job_manager import fixtures
+from tests.tools import test_native_handoffs as native
+from tools import instance, job_manager, stage_execution
+
+
+class OwnerPhaseStart(native.HandoffJobCase):
+    def setUp(self):
+        super().setUp()
+        self.places = instance.layout(self.root)
+        Path(self.places['stores']).mkdir(mode=0o700)
+        os.rename(self.authority_path, self.places['authority_store'])
+        self.authority_path = self.config['authority_store'] = self.places['authority_store']
+        self.job_path, self.control_path = self.places['job_store'], self.places['control_store']
+        Path(self.places['distro']).mkdir()
+        Path(self.places['command']).write_text('fixture installed runtime\n')
+        instance.publish(self.places['instance'], instance.emit(self.root, authority_uuid=self.config['authority_uuid'],
+                         identity={'fixture': True}, runtime=instance.manifest(self.places['distro']), now=1))
+        instance.publish(self.places['install_inputs'], {'owner_participant': native.OWNER})
+        instance.publish(self.places['deployment'], self.composed_document(line_declared_base=self.base))
+        with Authority.open(self.authority_path, expected_authority_uuid=self.config['authority_uuid']) as authority:
+            authority.grant_capability(native.OWNER, 'start-phase', scope=authority.project_work(self.work)['scope'])
+        self.job, self.control, self.ops = self.serving()
+        # Ordinary owner delivery has implementation and review, with manual integration.
+        self.submission['jobs'][0]['stages'] = [row for row in self.submission['jobs'][0]['stages'] if row['kind'] != 'integration']
+        submit(self.job, self.submission)
+        self.template_job(self.job)
+        self.ops.close()
+
+    def select(self, phase='implementation', operation='first', body=None):
+        args = ['start-phase', '--instance', self.places['instance'], '--job', 'job-a', '--phase', phase, '--operation', operation]
+        if body is not None:
+            args += ['--body', body]
+        stream = io.StringIO()
+        from contextlib import redirect_stdout
+        from tools import stack_command
+        with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), redirect_stdout(stream):
+            self.assertEqual(stack_command.main(['manager', *args]), 0)
+        return json.loads(stream.getvalue())
+
+    def reconnect(self):
+        self.ops = stage_execution.operations_from(self.composed_document(line_declared_base=self.base), self.job, self.control,
+            engine_run=self.engine, credential_provider=lambda *_: self.secret, clock=lambda: fixtures.NOW, checkout=self.checkout)
+        self._composed = self.ops
+        self.addCleanup(self.ops.close)
+
+    def test_unaccounted_authority_claim_refuses_without_launch(self):
+        from baton_v12.job_manager import owner_phase_start
+        with Authority.open(self.authority_path, expected_authority_uuid=self.config['authority_uuid']) as authority:
+            worker = next(one for one in self.composed_document(line_declared_base=self.base)['workers'] if one['role'] == 'implementation')
+            authority.session(worker['deployment']['participant']).claim({'work_id': self.work, 'operation_id': 'unaccounted-claim'})
+        with self.assertRaisesRegex(ContractRefusal, 'accounted runtime cessation'):
+            self.select()
+        self.assertEqual(owner_phase_start.pending(self.job, 'job-a'), [])
+        self.assertEqual(self.engine.starts, [])
+
+    def test_missing_owner_capability_refuses_without_selection_or_launch(self):
+        from baton_v12.job_manager import owner_phase_start
+        before = episodes.live_of(self.job, 'job-a/implementation')
+        with Authority.open(self.authority_path, expected_authority_uuid=self.config['authority_uuid']) as authority:
+            authority.revoke_capability(native.OWNER, 'start-phase', scope=authority.project_work(self.work)['scope'])
+        with self.assertRaisesRegex(ContractRefusal, 'start-phase capability'):
+            self.select()
+        self.assertEqual(episodes.live_of(self.job, 'job-a/implementation'), before)
+        self.assertEqual(owner_phase_start.pending(self.job, 'job-a'), [])
+        self.assertEqual(owner_phase_start.selections(self.job, 'job-a'), [])
+        self.assertEqual(self.engine.starts, [])
+
+    def test_no_message_uses_normal_dispatch_and_replay(self):
+        before = episodes.live_of(self.job, 'job-a/implementation')
+        selected = self.select()
+        self.assertEqual(selected['work_id'], self.work)
+        self.assertEqual(selected['job_id'], 'job-a')
+        self.assertNotEqual(selected['attempt_id'], before['attempt_id'])
+        self.assertEqual(self.select(), selected)
+        from baton_v12.job_manager import projection
+        view = projection.materialized(self.job)['owned']['job-a/implementation']
+        self.assertEqual(view['owner_starts'], [selected])
+        self.assertEqual(view['owner_start_pending'], [])
+        self.assertEqual(view['episode']['attempt_id'], selected['attempt_id'])
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        self.assertEqual(self.only_attempt(self.ops, 'implementation'), selected['attempt_id'])
+        self.assertEqual(self.turn(self.control, 'implementation', selected['attempt_id'],
+                                  self.mounted(self.ops, 'implementation', selected['attempt_id']),
+                                  edits={'harness.py': "print('owner Start verification')\n"}), 0)
+        self.drive(self.job, self.ops, 'implementation', 'completed')
+        self.assertEqual(job_control.rounds_used_in(self.job._connection, 'job-a'), 0)
+        self.assertEqual(len(self.engine.starts), 1)
+
+    def test_instruction_is_bound_before_provider_and_notes_do_not_start(self):
+        selected = self.select(body='Use the narrower correction and retain concise evidence.')
+        with Authority.open_readonly(self.authority_path, expected_authority_uuid=self.config['authority_uuid']) as authority:
+            first = worker_inbox.phase_start(self.job, authority, 'job-a', selected['attempt_id'])
+            self.assertIn(selected['attempt_id'], first['entries'][0]['body'])
+            self.assertIn('narrower correction', first['entries'][0]['body'])
+            actor = selected['actor']
+            main_thread.note(self.job, authority, 'job-a', 'ordinary note', actor=actor, operation_id='note')
+            self.assertEqual(worker_inbox.phase_start(self.job, authority, 'job-a', selected['attempt_id']), first)
+        self.assertEqual(episodes.live_of(self.job, 'job-a/implementation')['attempt_id'], selected['attempt_id'])
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        self.assertEqual(self.only_attempt(self.ops, 'implementation'), selected['attempt_id'])
+        roots = self.mounted(self.ops, 'implementation', selected['attempt_id'])
+        self.ops.close()
+        launches = len(self.engine.starts)
+        with self.assertRaises(ContractRefusal):
+            self.select(operation='conflicting')
+        self.assertEqual(len(self.engine.starts), launches)
+        self.assertEqual(self.select(body='Use the narrower correction and retain concise evidence.'), selected)
+        self.assertEqual(self.turn(self.control, 'implementation', selected['attempt_id'], roots,
+                                  edits={'harness.py': "print('instruction delivered')\n"}), 0)
+        self.assertTrue(any('Use the narrower correction' in prompt for prompt in self.prompts))
+
+    def test_review_selection_preserves_producer_and_uses_review_worker(self):
+        self.review_selection(False)
+
+    def test_review_selection_without_message_uses_normal_review_contract(self):
+        self.review_selection(True)
+
+    def review_selection(self, no_message):
+        selected = self.select()
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        self.assertEqual(self.turn(self.control, 'implementation', selected['attempt_id'],
+                                  self.mounted(self.ops, 'implementation', selected['attempt_id']),
+                                  edits={'harness.py': "print('candidate')\n"}), 0)
+        self.drive(self.job, self.ops, 'implementation', 'completed')
+        before = episodes.live_of(self.job, 'job-a/implementation')
+        self.ops.close()
+        review = self.select('review', 'review-selection', 'Review this exact retained candidate independently.')
+        self.assertEqual(episodes.live_of(self.job, 'job-a/implementation'), before)
+        # A second deliberate selection without a message uses the same normal
+        # reviewer contract; the first receipt remains immutable.
+        if no_message:
+            first_review = review
+            review = self.select('review', 'review-no-message')
+            self.assertNotEqual(review['attempt_id'], first_review['attempt_id'])
+            self.assertEqual(self.select('review', 'review-selection', 'Review this exact retained candidate independently.'), first_review)
+        self.reconnect()
+        self.drive(self.job, self.ops, 'review', 'waiting')
+        self.assertEqual(self.only_attempt(self.ops, 'review'), review['attempt_id'])
+        self.assertNotEqual(self.worker_of(self.ops, 'implementation').given['participant'],
+                            self.worker_of(self.ops, 'review').given['participant'])
+        from tests.tools.test_native_handoffs import composed
+        report = dict(composed.TheComposedJobTraversesReviewAndAcceptance.REPORT, verdict='rejected' if no_message else 'accepted')
+        self.assertEqual(self.turn(self.control, 'review', review['attempt_id'],
+                                  self.mounted(self.ops, 'review', review['attempt_id']),
+                                  edits={'review-report.json': json.dumps(report)}), 0)
+        self.assertTrue(any(review['attempt_id'] in prompt for prompt in self.prompts))
+        if not no_message:
+            self.assertTrue(any('Review this exact retained candidate independently.' in prompt for prompt in self.prompts))
+        else:
+            from baton_v12.job_manager import sweep
+            for _ in range(12):
+                sweep(self.job, self.ops, now=fixtures.NOW)
+            self.ops.close()
+            launches = len(self.engine.starts)
+            rerun = self.select('review', 'replace-verdict')
+            self.assertNotEqual(rerun['attempt_id'], review['attempt_id'])
+            self.assertEqual(len(self.engine.starts), launches)
+
+    def completed_review(self, disposition):
+        from baton_v12.job_manager import sweep, review_verdicts
+        from baton_v12.worker_manager import attempts
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        producer = self.only_attempt(self.ops, 'implementation')
+        self.assertEqual(self.turn(self.control, 'implementation', producer,
+                                  self.mounted(self.ops, 'implementation', producer),
+                                  edits={'harness.py': "print('retained checkpoint')\n"}), 0)
+        self.drive(self.job, self.ops, 'review', 'waiting')
+        review = episodes.live_of(self.job, 'job-a/review')['attempt_id']
+        self.finish_review(review, disposition)
+        for _ in range(4):
+            sweep(self.job, self.ops, now=fixtures.NOW)
+        generation = attempts.assignment_of(self.control, review)['generation']
+        verdict = review_verdicts.matching(self.control, attempt_id=review, generation=generation)
+        self.assertEqual(verdict['disposition'], disposition)
+        self.ops.close()
+        return verdict
+
+    def finish_review(self, attempt, disposition):
+        report = dict(native.composed.TheComposedJobTraversesReviewAndAcceptance.REPORT, verdict=disposition)
+        self.assertEqual(self.turn(self.control, 'review', attempt,
+                                  self.mounted(self.ops, 'review', attempt),
+                                  edits={'review-report.json': json.dumps(report)}), 0)
+        if disposition == 'accepted':
+            self.drive(self.job, self.ops, 'review', 'completed')
+        else:
+            from baton_v12.job_manager import sweep
+            for _ in range(12):
+                sweep(self.job, self.ops, now=fixtures.NOW)
+
+    def test_accepted_checkpoint_rerun_rejects_and_negative_rerun_accepts(self):
+        from baton_v12.job_manager import job_integration, review_verdicts, sweep
+        from baton_v12.worker_manager import attempts, review_cycles
+        old = self.completed_review('accepted')
+        retained = [review_cycles.verdict_of(self.control, old['verdict_id'])]
+        for number, disposition in enumerate(('rejected', 'accepted')):
+            selected = self.select('review', 'rerun-' + str(number), 'Reassess this same checkpoint with new evidence.')
+            self.assertEqual(selected['job_id'], 'job-a')
+            self.assertEqual(selected['work_id'], self.work)
+            self.assertIsNone(review_cycles.integration_checkpoint(self.control, old['line_id']))
+            old_attempt = old['attempt_id']
+            self.assertIsNone(review_verdicts.matching(self.control, attempt_id=old_attempt,
+                              generation=attempts.assignment_of(self.control, old_attempt)['generation']))
+            self.reconnect()
+            with self.assertRaises(ContractRefusal):
+                job_integration.accepted_candidate(self.job, 'job-a', self.ops, self.control)
+            self.drive(self.job, self.ops, 'review', 'waiting')
+            self.assertIsNone(review_cycles.integration_checkpoint(self.control, old['line_id']))
+            with self.assertRaises(ContractRefusal):
+                self.select('implementation', 'conflicting-writer-' + str(number))
+            with self.assertRaises(ContractRefusal):
+                self.select('review', 'conflicting-review-' + str(number))
+            self.assertEqual(self.select('review', 'rerun-' + str(number), 'Reassess this same checkpoint with new evidence.'), selected)
+            self.finish_review(selected['attempt_id'], disposition)
+            for _ in range(4):
+                sweep(self.job, self.ops, now=fixtures.NOW)
+            current = review_verdicts.matching(self.control, attempt_id=selected['attempt_id'],
+                      generation=attempts.assignment_of(self.control, selected['attempt_id'])['generation'])
+            self.assertEqual(current['checkpoint_id'], old['checkpoint_id'])
+            self.assertEqual(current['disposition'], disposition)
+            self.assertEqual(current['importable'], disposition == 'accepted')
+            self.assertIsNone(review_verdicts.matching(self.control, attempt_id=old_attempt,
+                              generation=attempts.assignment_of(self.control, old_attempt)['generation']))
+            for historic in retained:
+                self.assertEqual(review_cycles.verdict_of(self.control, historic['verdict_id']), historic)
+            retained.append(review_cycles.verdict_of(self.control, current['verdict_id']))
+            old = current
+            self.ops.close()
+        self.assertEqual(job_control.rounds_used_in(self.job._connection, 'job-a'), 0)
+
+    def test_cli_start_while_manager_serves_and_lost_reply_replay(self):
+        import signal
+        import subprocess
+        import sys
+        import threading
+        import time
+        from baton_v12.job_manager import owner_phase_start
+        old = self.completed_review('accepted')
+        failed, answers = [], []
+        ended = threading.Event()
+        def before_serve(*_):
+            pass
+        def operator():
+            try:
+                limit = time.monotonic() + 30
+                while signal.getsignal(signal.SIGTERM) is before_serve and not ended.wait(0.02):
+                    self.assertLess(time.monotonic(), limit)
+                code = "from tools import job_manager; from tests.job_manager import fixtures; import sys; raise SystemExit(job_manager.main(sys.argv[1:], clock=lambda: fixtures.NOW))"
+                args = [sys.executable, '-B', '-c', code, 'start-phase', '--instance', self.places['instance'],
+                        '--job', 'job-a', '--phase', 'review', '--operation', 'served-review', '--body', 'New serving review instructions']
+                children = [subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+                for child in children:
+                    out, err = child.communicate(timeout=50)
+                    self.assertEqual(child.returncode, 0, err)
+                    answers.append(json.loads(out))
+            except BaseException as error:
+                failed.append(error)
+            finally:
+                if not ended.is_set():
+                    os.kill(os.getpid(), signal.SIGTERM)
+        saved = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT)}
+        signal.signal(signal.SIGTERM, before_serve)
+        beside = threading.Thread(target=operator)
+        beside.start()
+        def compose(_, jobs, control):
+            ops = stage_execution.operations_from(self.composed_document(line_declared_base=self.base), jobs, control,
+                engine_run=self.engine, credential_provider=lambda *_: self.secret,
+                clock=lambda: fixtures.NOW, checkout=self.checkout)
+            self._composed = ops
+            return ops
+        try:
+            with mock.patch.object(job_manager, '_operations_from', side_effect=compose):
+                self.assertEqual(job_manager.main(['--store', self.job_path, '--incarnation', 'serving-start',
+                    '--authority-uuid', self.config['authority_uuid'], 'serve', '--control', self.control_path,
+                    '--operations', 'tools.stage_execution:factory', '--interval', '1'],
+                    clock=lambda: fixtures.NOW, stream=io.StringIO()), 0)
+        finally:
+            ended.set()
+            beside.join(60)
+            for number, handler in saved.items():
+                signal.signal(number, handler)
+        if failed:
+            raise failed[0]
+        self.assertEqual(len(answers), 2)
+        self.assertEqual(answers[0], answers[1])
+        self.assertIn('attempt_id', answers[0])
+        self.assertEqual(self.select('review', 'served-review', 'New serving review instructions'), answers[0])
+        self.assertEqual(owner_phase_start.selections(self.job, 'job-a'), [answers[0]])
+        self.assertEqual(owner_phase_start.queued(self.job), [])
+        self.reconnect()
+        self.drive(self.job, self.ops, 'review', 'waiting')
+        self.assertEqual(episodes.live_of(self.job, 'job-a/review')['attempt_id'], answers[0]['attempt_id'])
+        from baton_v12.worker_manager import review_cycles
+        self.assertIsNone(review_cycles.integration_checkpoint(self.control, old['line_id']))
+
+    def test_unresolved_rerun_never_falls_back_to_prior_acceptance(self):
+        from baton_v12.job_manager import job_integration, review_verdicts, review_uncertainty, sweep
+        from baton_v12.worker_manager import attempts, review_cycles
+        old = self.completed_review('accepted')
+        saved = review_cycles.verdict_of(self.control, old['verdict_id'])
+        selected = self.select('review', 'uncertain-review')
+        self.reconnect()
+        self.drive(self.job, self.ops, 'review', 'waiting')
+        report = {'schema': 'baton.review-uncertainty/1', 'findings': 'The new evidence leaves acceptance unresolved.'}
+        self.assertEqual(self.turn(self.control, 'review', selected['attempt_id'],
+            self.mounted(self.ops, 'review', selected['attempt_id']), edits={'review-report.json': json.dumps(report)}), 0)
+        for _ in range(5):
+            sweep(self.job, self.ops, now=fixtures.NOW)
+        self.assertIsNone(review_cycles.integration_checkpoint(self.control, old['line_id']))
+        self.assertIsNone(review_verdicts.matching(self.control, attempt_id=old['attempt_id'],
+            generation=attempts.assignment_of(self.control, old['attempt_id'])['generation']))
+        self.assertEqual(review_cycles.verdict_of(self.control, old['verdict_id']), saved)
+        self.assertEqual(len(review_uncertainty.items_of(self.job)), 1)
+        with self.assertRaises(ContractRefusal):
+            job_integration.accepted_candidate(self.job, 'job-a', self.ops, self.control)
+        with self.assertRaises(ContractRefusal):
+            self.select('review', 'must-not-replace-unresolved-writer')
+
+    def test_completed_integration_is_immutable_and_exact_receipt_replays(self):
+        from baton_v12.job_manager import job_integration
+        verdict = self.completed_review('accepted')
+        self.reconnect()
+        args = dict(candidate=verdict['head_object'],
+                    target={'commit': verdict['head_object'], 'tree': verdict['tree_object']},
+                    actor={'participant': native.OWNER, 'principal': 'owner'}, operations=self.ops, control=self.control)
+        receipt = job_integration.record(self.job, 'job-a', **args)
+        with self.assertRaisesRegex(ContractRefusal, 'final owner integration disposition'):
+            self.select('review', 'after-integration')
+        self.assertEqual(job_integration.record(self.job, 'job-a', **args), receipt)
+        self.assertEqual(job_integration.receipt_of(self.job, 'job-a'), receipt)
+
+    def test_schema19_read_and_start_upgrade_preserve_old_verdict_and_receipts(self):
+        from baton_v12.worker_manager import ControlStore, review_cycles
+        from baton_v12.worker_manager.schema import SCHEMA
+        old = self.completed_review('accepted')
+        saved = review_cycles.verdict_of(self.control, old['verdict_id'])
+        # Construct the actual predecessor table in disposable fixture state,
+        # copying only real product-produced rows and receipts unchanged.
+        connection = self.control._connection
+        connection.execute('PRAGMA foreign_keys=OFF')
+        definition = SCHEMA[SCHEMA.index('CREATE TABLE checkpoint_verdicts ('):]
+        definition = definition[:definition.index(') STRICT;') + len(') STRICT;')]
+        definition = definition.replace('checkpoint_verdicts (', 'old_verdicts (', 1).replace(
+            'checkpoint_id         TEXT NOT NULL REFERENCES', 'checkpoint_id         TEXT NOT NULL UNIQUE REFERENCES')
+        connection.execute('BEGIN IMMEDIATE')
+        connection.execute(definition)
+        connection.execute('INSERT INTO old_verdicts SELECT * FROM checkpoint_verdicts')
+        connection.execute('DROP TABLE checkpoint_verdicts')
+        connection.execute('ALTER TABLE old_verdicts RENAME TO checkpoint_verdicts')
+        connection.execute("UPDATE meta SET value='19' WHERE key='schema_version'")
+        connection.execute('COMMIT')
+        connection.execute('PRAGMA foreign_keys=ON')
+        with ControlStore.open_readonly(self.control_path, incarnation='legacy-reader', clock=lambda: fixtures.NOW) as old_store:
+            self.assertEqual(review_cycles.verdict_of(old_store, old['verdict_id']), saved)
+        selected = self.select('review', 'upgrade-rerun')
+        self.assertEqual(connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], '20')
+        self.assertEqual(review_cycles.verdict_of(self.control, old['verdict_id']), saved)
+        self.assertEqual(connection.execute('PRAGMA foreign_key_check').fetchall(), [])
+        self.reconnect()
+        self.drive(self.job, self.ops, 'review', 'waiting')
+        self.finish_review(selected['attempt_id'], 'accepted')
+        self.assertEqual(review_cycles.verdict_of(self.control, old['verdict_id']), saved)
+        self.assertNotEqual(review_cycles.integration_checkpoint(self.control, old['line_id'])['verdict_id'], old['verdict_id'])
+
+    def test_pending_start_crash_holds_old_acceptance_and_replays_after_restart(self):
+        from baton_v12.job_manager import JobStore, job_integration, owner_phase_start
+        from baton_v12.worker_manager import review_cycles
+        old = self.completed_review('accepted')
+        with mock.patch.object(owner_phase_start, 'admit', side_effect=RuntimeError('lost admission reply')):
+            with self.assertRaisesRegex(RuntimeError, 'lost admission reply'):
+                self.select('review', 'interrupted-start', 'Retain the new instruction')
+        [pending] = owner_phase_start.pending(self.job, 'job-a')
+        self.assertIsNone(review_cycles.integration_checkpoint(self.control, old['line_id']))
+        self.reconnect()
+        with self.assertRaises(ContractRefusal):
+            job_integration.accepted_candidate(self.job, 'job-a', self.ops, self.control)
+        self.ops.close()
+        receipt = self.select('review', 'interrupted-start', 'Retain the new instruction')
+        self.assertEqual(receipt['attempt_id'], pending['attempt_id'])
+        with JobStore.open(self.job_path, authority_uuid=self.config['authority_uuid'], incarnation='restart', clock=lambda: fixtures.NOW) as reopened:
+            self.assertEqual(owner_phase_start.selections(reopened, 'job-a'), [receipt])
+            self.assertEqual(owner_phase_start.pending(reopened, 'job-a'), [])
+        self.assertEqual(self.select('review', 'interrupted-start', 'Retain the new instruction'), receipt)
+
+    def test_start_wins_race_against_stale_integration_decision(self):
+        from baton_v12.job_manager import job_integration
+        verdict = self.completed_review('accepted')
+        self.reconnect()
+        accepted = job_integration.accepted_candidate
+        calls = []
+        def racing(*args):
+            value = accepted(*args)
+            if not calls:
+                calls.append(value)
+                self.select('review', 'wins-integration-race')
+            return value
+        with mock.patch.object(job_integration, 'accepted_candidate', side_effect=racing):
+            with self.assertRaises(ContractRefusal):
+                job_integration.record(self.job, 'job-a', candidate=verdict['head_object'],
+                    target={'commit': verdict['head_object'], 'tree': verdict['tree_object']},
+                    actor={'participant': native.OWNER, 'principal': 'owner'}, operations=self.ops, control=self.control)
+        self.assertIsNone(job_integration.receipt_of(self.job, 'job-a'))
+
+    def test_committed_owner_disposition_wins_race_and_replays_unchanged(self):
+        from baton_v12.job_manager import job_integration, owner_phase_start
+        verdict = self.completed_review('accepted')
+        self.reconnect()
+        original = owner_phase_start.request
+        receipts = []
+        def racing(*args, **kw):
+            receipts.append(job_integration.decline(self.job, 'job-a', candidate=verdict['head_object'],
+                reason='Keep this candidate historical', actor={'participant': native.OWNER, 'principal': 'owner'},
+                operations=self.ops, control=self.control))
+            return original(*args, **kw)
+        with mock.patch.object(owner_phase_start, 'request', side_effect=racing):
+            with self.assertRaisesRegex(ContractRefusal, 'final owner integration disposition'):
+                self.select('review', 'loses-disposition-race')
+        self.assertEqual(job_integration.declined_of(self.job, 'job-a'), receipts[0])
+        self.assertEqual(owner_phase_start.pending(self.job, 'job-a'), [])
+        self.assertEqual(owner_phase_start.selections(self.job, 'job-a'), [])
+        from baton_v12.worker_manager import review_cycles
+        self.assertEqual(review_cycles.integration_checkpoint(self.control, verdict['line_id'])['verdict_id'], verdict['verdict_id'])
+
+
+    def test_settled_publication_fault_recovers_retained_head_on_same_job(self):
+        from baton_v12.contracts import digest_of_bytes
+        from baton_v12.job_manager import sweep, submission
+        from baton_v12.worker_manager import attempts, frozen_output_of, review_cycles
+        from tools import stopped_settlement
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        original = self.only_attempt(self.ops, 'implementation')
+        noisy = "print('project binding verification')\n"
+        self.assertEqual(self.turn(self.control, 'implementation', original,
+                                   self.mounted(self.ops, 'implementation', original),
+                                   edits={'harness.py': noisy, 'big.txt': 'x' * (1048576 + 4096)}), 1)
+        self.engine.stopped = True
+        for _ in range(6):
+            sweep(self.job, self.ops, now=fixtures.NOW)
+        self.assertIsNone(frozen_output_of(self.control, original))
+        self.assertEqual(self.states(self.job, self.ops)['review'], 'blocked')
+        writer = review_cycles.writer_for_attempt(self.control, attempt_id=original,
+                    generation=attempts.assignment_of(self.control, original)['generation'])
+        line = review_cycles.line_of(self.control, writer['line_id'])
+        head = self.worker_of(self.ops, 'implementation').stage.deployment.profile.head_of(line['line_path'])
+        # Supported installed removal, with only the daemon and credentials
+        # replaced at their normal composition boundaries.
+        self.ops.close()
+        def compose(configuration, jobs, control):
+            return stage_execution.operations_from(configuration, jobs, control, engine_run=self.engine,
+                credential_provider=lambda *_: self.secret, clock=lambda: fixtures.NOW, checkout=self.checkout)
+        with mock.patch.object(stopped_settlement, '_composed', side_effect=compose):
+            out = io.StringIO()
+            self.assertEqual(job_manager.main(['settlement-remove', '--instance', self.places['instance'], '--job', 'job-a',
+                '--stage', 'job-a/implementation', '--episode', '1', '--reason', 'settled publication output fault'],
+                clock=lambda: fixtures.NOW, stream=out), 0, out.getvalue())
+        self.reconnect()
+        for _ in range(3):
+            sweep(self.job, self.ops, now=fixtures.NOW)
+        self.ops.close()
+        before = attempts.attempt_runtime_of(self.control, original)
+        import subprocess
+        clone = Path(self.root, 'prepared-correction')
+        def git(*args):
+            done = subprocess.run(['git', *args], capture_output=True, timeout=30)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return done.stdout
+        git('clone', '--no-hardlinks', '--', line['line_path'], str(clone))
+        (clone / '.git/info/attributes').write_text('big.txt binary\n')
+        (clone / 'big.txt').unlink()
+        (clone / 'harness.py').write_text("print('project binding verified')\n")
+        correction = Path(self.root, 'prepared-correction.patch')
+        correction.write_bytes(git('-C', str(clone), 'diff', '--binary', head))
+        evidence = Path(self.root, 'evidence-reference.txt')
+        evidence.write_text('Original required verification passed; the oversized file remains in the retained original Git head.\n')
+        selected = dict(attempt_id=original, base=self.base, head=head,
+                        correction={'path': str(correction), 'digest': digest_of_bytes(correction.read_bytes())})
+        descriptor = Path(self.root, 'candidate.json')
+        descriptor.write_text(json.dumps(selected))
+        argv = ['start-phase', '--instance', self.places['instance'], '--job', 'job-a', '--phase', 'implementation',
+                '--operation', 'recover-smaller', '--candidate', str(descriptor), '--evidence',
+                json.dumps({'path': str(evidence), 'digest': digest_of_bytes(evidence.read_bytes())}),
+                '--body', 'Apply the prepared smaller correction and keep bulky logs outside the proposal.']
+        out = io.StringIO()
+        self.assertEqual(job_manager.main(argv, clock=lambda: fixtures.NOW, stream=out), 0)
+        selected = json.loads(out.getvalue())
+        self.assertEqual(attempts.attempt_runtime_of(self.control, original), before)
+        self.assertIsNone(frozen_output_of(self.control, original))
+        self.engine.stopped = False
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        attempt = selected['attempt_id']
+        self.assertEqual(self.only_attempt(self.ops, 'implementation'), attempt)
+        provider = self.provider
+        def correcting(*args, **kw):
+            run = provider(*args, **kw)
+            def apply(argv, **options):
+                import claude_agent
+                if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                    done = subprocess.run(['git', 'apply', '--binary', '-'], cwd=options['cwd'], input=correction.read_bytes(), capture_output=True)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                return run(argv, **options)
+            return apply
+        with mock.patch.object(self, 'provider', side_effect=correcting):
+            self.assertEqual(self.turn(self.control, 'implementation', attempt, self.mounted(self.ops, 'implementation', attempt)), 0)
+        self.drive(self.job, self.ops, 'implementation', 'completed')
+        self.drive(self.job, self.ops, 'review', 'waiting')
+        review = self.only_attempt(self.ops, 'review')
+        attachment = review_cycles.review_for_attempt(self.control, attempt_id=review,
+                    generation=attempts.assignment_of(self.control, review)['generation'])
+        checkpoint = review_cycles.checkpoint_of(self.control, attachment['checkpoint_id'])
+        corrected = review_cycles.writer_for_attempt(self.control, attempt_id=attempt,
+                    generation=attempts.assignment_of(self.control, attempt)['generation'])
+        self.assertEqual(checkpoint['writer_id'], corrected['writer_id'])
+        self.assertNotEqual(checkpoint['evidence']['head'], head)
+        self.assertEqual(len(submission.job_rows(self.job)), 1)
+        self.assertIsNone(frozen_output_of(self.control, original))
+
+    def test_concurrent_installed_callers_replay_after_restart_and_second_start_is_fresh(self):
+        import subprocess
+        import sys
+        from baton_v12.job_manager import JobStore, owner_phase_start
+        code = "from tools import job_manager; from tests.job_manager import fixtures; import sys; raise SystemExit(job_manager.main(sys.argv[1:], clock=lambda: fixtures.NOW))"
+        args = [sys.executable, '-B', '-c', code, 'start-phase', '--instance', self.places['instance'],
+                '--job', 'job-a', '--phase', 'implementation', '--operation', 'concurrent']
+        from baton_v12.worker_manager import workspaces
+        while (guard := workspaces.held_manager_instance(self.config['workspace_storage'])) is not None:
+            guard.release()
+        children = [subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+        results = [child.communicate(timeout=30) for child in children]
+        answers = []
+        for child, (out, err) in zip(children, results):
+            self.assertEqual(child.returncode, 0, err)
+            answers.append(json.loads(out))
+        self.assertEqual(answers[0], answers[1])
+        original = answers[0]
+        with JobStore.open(self.job_path, authority_uuid=self.config['authority_uuid'], incarnation='restarted-reader', clock=lambda: fixtures.NOW) as reopened:
+            self.assertEqual(owner_phase_start.selections(reopened, 'job-a'), [original])
+        self.assertEqual(self.select(operation='concurrent'), original)
+        second = self.select(operation='deliberate-second')
+        self.assertNotEqual(second['attempt_id'], original['attempt_id'])
+        self.assertEqual((second['job_id'], second['work_id']), (original['job_id'], original['work_id']))
+        self.assertEqual(self.select(operation='concurrent'), original)
+        self.assertEqual(job_control.rounds_used_in(self.job._connection, 'job-a'), 0)
+        self.assertEqual(len(self.engine.starts), 0)
+
+    def test_expiry_cancellation_changed_replay_and_legacy_read(self):
+        from baton_v12.job_manager import JobStore, cancellation, owner_phase_start, submission
+        before = submission.job_rows(self.job)
+        with JobStore.open_readonly(self.job_path, authority_uuid=self.config['authority_uuid'], incarnation='old-reader', clock=lambda: fixtures.NOW) as legacy:
+            self.assertEqual(owner_phase_start.selections(legacy, 'job-a'), [])
+            self.assertEqual(submission.job_rows(legacy), before)
+        selected = self.select()
+        with self.assertRaises(ContractRefusal):
+            self.select(body='changed replay')
+        # A committed replay precedes the deadline gate, while a new invocation
+        # on the same expired Job refuses without an extra episode or launch.
+        from tools import owner_phase_start as command
+        later = '2026-09-03T00:00:00.000Z'
+        self.assertEqual(command.start(self.places['instance'], job_id='job-a', phase='implementation', operation_id='first', clock=lambda: later), selected)
+        with self.assertRaises(ContractRefusal):
+            command.start(self.places['instance'], job_id='job-a', phase='implementation', operation_id='expired', clock=lambda: later)
+        self.assertEqual(len(owner_phase_start.selections(self.job, 'job-a')), 1)
+        self.assertEqual(submission.job_rows(self.job), before)
+        self.assertEqual(len(self.engine.starts), 0)
+        cancellation.request(self.job, job_id='job-a', reason='owner cancellation')
+        with self.assertRaises(ContractRefusal):
+            self.select(operation='cancelled')
+        self.assertEqual(self.select(), selected)
+
+
+class InstalledFieldShape(unittest.TestCase):
+    def test_project_binding_failure_preserves_approval_and_recovers_original_job(self):
+        """Real creation, publication decision, rejected project binding and Start.
+
+        The fault is the bootstrap's actual closed Job binding validator,
+        not a substituted exception or hand-written approval/result row.
+        """
+        import subprocess
+        from baton_v12.contracts import digest_of_bytes
+        from baton_v12.job_manager import creation, manager, publication_recovery, submission
+        from baton_v12.worker_manager import attempts, frozen_output_of, review_cycles
+        from tests.job_manager import test_publication_recovery_execution as field
+        from tools import bootstrap, owner_phase_start, stopped_settlement
+
+        case = field.TheConnectedRecoveryFromARealPooledProducer()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        self.enterContext(mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(Path(case.root, 'local-state'))}))
+        # Select finite heavy-native limits through the ordinary create CLI.
+        created = case.created
+        def create():
+            cli = case.cli
+            def selected(*args, **kw):
+                if 'create' in args:
+                    args += ('--control-profile', job_control.HEAVY_NATIVE_HANDOFF_PROFILE, '--provider-turn-seconds', '7200')
+                with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW):
+                    return cli(*args, **kw)
+            with mock.patch.object(case, 'cli', side_effect=selected):
+                return created()
+        with mock.patch.object(case, 'created', side_effect=create):
+            job_id = case.failed_at_publication()
+        original = case.attempt
+        self.assertIsNone(frozen_output_of(case.control, original))
+        case.operations.close()
+        read = case.inspected(job_id)
+        self.assertTrue(read['eligible'], read['holds'])
+        # Reproduce the c01db50b project-binding boundary: catalog ownership
+        # exists, but bootstrap's closed execution binding cannot carry a
+        # candidate's project_uuid field. The approval is durable before this
+        # real binding refusal. No recovery Job is submitted.
+        inputs = Path(case.places['install_inputs'])
+        document = json.loads(inputs.read_text())
+        for row in document['jobs']:
+            if row['job_id'] == job_id:
+                row['project_uuid'] = '00000000-0000-4000-8000-000000000001'
+        inputs.write_text(json.dumps(document))
+        try:
+            code, result = case.decided(job_id, read, decision='oversized-approval')
+            self.assertNotEqual(code, 0, result)
+        except bootstrap.BootstrapRefusal as refused:
+            self.assertIn('project_uuid', str(refused))
+        approval = publication_recovery.decision_of(case.jobs, 'oversized-approval')
+        self.assertEqual(approval['disposition'], publication_recovery.APPROVED)
+        self.assertIsNone(publication_recovery.admission_of(case.jobs, 'oversized-approval'))
+        self.assertEqual(len(submission.job_rows(case.jobs)), 1)
+        places = instance.layout(case.state)
+        Path(places['destination']).chmod(0o700)
+        Path(places['distro']).mkdir(exist_ok=True)
+        Path(places['command']).write_text('fixture installed source entry point\n')
+        instance.publish(places['instance'], instance.emit(case.state, authority_uuid=case.config['authority_uuid'],
+                         identity={'fixture': True}, runtime=instance.manifest(places['distro']), now=1))
+        # Let the actual manager reconcile the removal's capacity settlement.
+        case.restarted(same_engine=True)
+        for _ in range(2):
+            manager.sweep(case.jobs, case.operations, now=case.now)
+        case.operations.close()
+        writer, line = case.line()
+        head = read['producer']['head']
+        clone = Path(case.root, 'prepared-small')
+        def git(*args):
+            done = subprocess.run(['git', *args], capture_output=True, timeout=30)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return done.stdout
+        git('clone', '--no-hardlinks', '--', line['line_path'], str(clone))
+        (clone / '.git/info/attributes').write_text('big.txt binary\n')
+        (clone / 'big.txt').unlink()
+        (clone / 'harness.py').write_text("print('project binding correction verified')\n")
+        patch = Path(case.root, 'small.patch')
+        patch.write_bytes(git('-C', str(clone), 'diff', '--binary', head))
+        note = Path(case.root, 'evidence.txt')
+        note.write_text('Original overflow and successful verification are retained with the failed producer; publication approval remains historical.\n')
+        candidate = Path(case.root, 'candidate.json')
+        candidate.write_text(json.dumps({'attempt_id': original, 'base': case.base, 'head': head,
+            'correction': {'path': str(patch), 'digest': digest_of_bytes(patch.read_bytes())}}))
+        args = ['start-phase', '--instance', places['instance'], '--job', job_id, '--phase', 'implementation',
+                '--operation', 'small-correction', '--candidate', str(candidate), '--evidence',
+                json.dumps({'path': str(note), 'digest': digest_of_bytes(note.read_bytes())})]
+        out = io.StringIO()
+        self.assertEqual(job_manager.main(args, clock=lambda: case.now, stream=out), 0)
+        selected = json.loads(out.getvalue())
+        self.assertEqual(selected['work_id'], approval['work_id'])
+        self.assertEqual(publication_recovery.decision_of(case.jobs, 'oversized-approval'), approval)
+        self.assertIsNone(publication_recovery.admission_of(case.jobs, 'oversized-approval'))
+        self.assertIsNone(frozen_output_of(case.control, original))
+        case.engine.stopped = False
+        case.restarted(same_engine=True)
+        case.drive(case.jobs, case.operations, 'implementation', 'waiting')
+        stage = case.stage_of(job_id, 'implementation')
+        self.assertEqual(stage['attempt_id'], selected['attempt_id'])
+        provider = case.provider
+        def correcting(*args, **kw):
+            run = provider(*args, **kw)
+            def apply(argv, **options):
+                import claude_agent
+                if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                    done = subprocess.run(['git', 'apply', '--binary', '-'], cwd=options['cwd'], input=patch.read_bytes(), capture_output=True)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                return run(argv, **options)
+            return apply
+        with mock.patch.object(case, 'provider', side_effect=correcting):
+            self.assertEqual(case.producer_turn(stage), 0)
+        case.drive(case.jobs, case.operations, 'implementation', 'completed')
+        case.drive(case.jobs, case.operations, 'review', 'waiting')
+        review = case.stage_of(job_id, 'review')
+        attachment = review_cycles.review_for_attempt(case.control, attempt_id=review['attempt_id'],
+                    generation=attempts.assignment_of(case.control, review['attempt_id'])['generation'])
+        checkpoint = review_cycles.checkpoint_of(case.control, attachment['checkpoint_id'])
+        corrected = review_cycles.writer_for_attempt(case.control, attempt_id=stage['attempt_id'],
+                    generation=attempts.assignment_of(case.control, stage['attempt_id'])['generation'])
+        self.assertEqual(checkpoint['writer_id'], corrected['writer_id'])
+        self.assertNotEqual(checkpoint['evidence']['head'], head)
+        self.assertEqual(len(submission.job_rows(case.jobs)), 1)
+        self.assertEqual(publication_recovery.decision_of(case.jobs, 'oversized-approval'), approval)
+
+
+class ExactInputs(unittest.TestCase):
+    def test_digest_and_symlink_corrections_are_refused_without_import(self):
+        import subprocess
+        import tempfile
+        from baton_v12.contracts import digest_of_bytes
+        from tools.owner_phase_start import _inputs, _reference
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            repo = root / 'producer'
+            def git(*args):
+                done = subprocess.run(['git', *args], capture_output=True, check=True)
+                return done.stdout.decode().strip()
+            git('init', str(repo))
+            (repo / 'file').write_text('original\n')
+            git('-C', str(repo), 'add', 'file')
+            git('-C', str(repo), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'base')
+            head = git('-C', str(repo), 'rev-parse', 'HEAD')
+            patch = root / 'correction.patch'
+            patch.write_text('diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+/etc/passwd\n\\ No newline at end of file\n')
+            reference = {'path': str(patch), 'digest': digest_of_bytes(patch.read_bytes())}
+            with self.assertRaises(ContractRefusal):
+                _reference(dict(reference, digest='sha256:' + '0' * 64))
+            link = root / 'alias'
+            link.symlink_to(patch)
+            with self.assertRaises(ContractRefusal):
+                _reference(dict(reference, path=str(link)))
+            with self.assertRaisesRegex(ContractRefusal, 'symlink or Git submodule'):
+                _inputs({'attempt_id': 'producer', 'base': head, 'head': head, 'correction': reference}, [],
+                        {'line_path': str(repo), 'declared_base': head})
+            self.assertFalse((repo / 'link').exists())
+            self.assertEqual(git('-C', str(repo), 'status', '--porcelain'), '')

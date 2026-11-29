@@ -1079,6 +1079,59 @@ it: runtime `destroyed` with its cleanup settled. A removal that has only been
 declared shows the recorded runtime and cleanup state, and the attempt's current
 fault and runtime evidence stay visible (owner follow-up 2026-11-28, M386780). [Ruling](../work/records/2026/11/finding-v12-settled-attempt-phase-state/FINDING.md).
 
+### Owner-directed Start phase — owner selection 2026-11-29
+
+The authenticated host CLI MUST support an explicit Start action selecting a
+declared phase of an existing Job, optionally with an instruction and exact
+candidate and evidence references. Each admitted deliberate invocation creates
+a fresh attempt on the SAME Job and Work. Exact replay MUST return the original
+receipt and attempt across restart and concurrent callers. Ordinary thread notes
+MUST NOT schedule work. With no instruction, the selected phase uses its normal
+role, inputs, process and output contract. An optional instruction MUST reach the
+Job thread/inbox, bound to the selected attempt, before its provider starts.
+
+Start MUST use actual manager dispatch, the phase-specific worker, Authority
+assignment, writer exclusion, verification and independent review gates. Read-only
+operator views MUST expose the selection, fresh attempt and state. Historical
+results, failures, approvals and verdicts remain readable and unchanged. MANUAL
+support and existing-store read/upgrade compatibility MUST be preserved.
+
+Owner rerun ruling 2026-11-29: the new phase overrides the previous outcome,
+positive or negative. At committed Start the new attempt is current and the old
+result is historical. Dependent dispatch and integration MUST wait while the new
+outcome is pending or unresolved; only the new outcome decides the next transition.
+An unintegrated exact checkpoint MAY receive a fresh independent review with new
+instructions/evidence after any verdict. Preserve every old attempt, message,
+verdict and receipt unchanged and attributable. A stale verdict or receipt MUST
+NOT authorize a new effect. Completed owner integrations and final dispositions
+are immutable: Start MUST refuse to undo them, including when the decisions race.
+Ordinary owner selection MUST work while the instance serves, through the existing
+single manager and durable operations; stopping a supervisor is not a routine
+Start prerequisite. Active or uncertain conflicting phases/writers still exclude
+Start. These rules supersede the initial one-verdict-per-checkpoint restriction.
+
+For a settled failed publication with retained candidate and no manifest, normal
+review remains blocked. A previously recorded publication approval MUST remain
+historical evidence without admitting a conflicting successor. A selected
+implementation attempt MUST have a supported, identity-validated way to access
+the original retained Git commit, a prepared correction and separate evidence.
+Unsafe or ambiguous imports and conflicting execution or approvals MUST refuse.
+After corrected handoff, native independent review receives the exact smaller
+candidate on the original Job. Ordinary output caps remain unchanged; bulky test
+logs belong in worker evidence areas, with concise references in the proposal.
+
+Start admission retains the original Job and stage deadlines and clock origins
+under LIM-5. It passes the unchanged Job-control gate; expired, cancelled,
+fenced, uncertain or writer-unsafe Jobs refuse without launch. Exact committed
+replay returns before re-evaluating admission. No new budget or profile is
+created. Subsequent review uses the same Job budget and its stage's earliest
+execution-admission origin. Any deadline exception requires a separate explicit
+owner ruling; none is selected here.
+
+Deliberate owner Starts have their own journal operation kind and do not consume
+automatic correction rounds or continuation allowances. They introduce no counted
+allowance pool and do not modify historical controls, fences or limits.
+
 ## 13. Security, credentials and trust
 
 **SEC-1.** This v12 deployment uses trusted selected worker images with strict

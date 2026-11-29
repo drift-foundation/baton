@@ -104,6 +104,9 @@ def target_commit(repository, commit):
 
 def accepted_candidate(store, job_id, operations, control):
     """This Job's phases and its retained, importable accepted candidate, or a refusal."""
+    from . import owner_phase_start
+    if owner_phase_start.pending(store, job_id):
+        _refuse('owner Start is pending; wait for its new outcome')
     snapshot = projection.materialized(store)
     job = next((row for row in snapshot["jobs"] if row["job_id"] == job_id), None)
     if job is None:
@@ -155,6 +158,7 @@ def record(store, job_id, *, candidate, target, actor, operations, control):
         return value
     if type(actor) is not dict or not actor.get("participant") or not actor.get("principal"):
         _refuse("recording an integration requires the verified owner binding")
+    phase_identity = _phase_identity(store, job_id)
     phases, verdict = accepted_candidate(store, job_id, operations, control)
     if candidate != verdict["head_object"]:
         _refuse(f"candidate {candidate} is not Job {job_id}'s accepted candidate {verdict['head_object']}")
@@ -163,6 +167,7 @@ def record(store, job_id, *, candidate, target, actor, operations, control):
                 f"{verdict['tree_object']}; this form records exact-tree integrations only")
 
     def perform(connection):
+        _recheck_current(store, job_id, phase_identity)
         now = store._now()
         if job_control.advance_watermark(connection, now) > now:
             _refuse("the clock is earlier than the persisted Job Store watermark")
@@ -173,6 +178,26 @@ def record(store, job_id, *, candidate, target, actor, operations, control):
                 "phases": phases}
 
     return _transacted(store, job_id, operation, KIND, signature, perform)
+
+
+def _phase_identity(store, job_id):
+    from . import episodes, submission
+    return [(row['stage_id'], episodes.live_of(store, row['stage_id'])) for row in submission.stages_of(store, job_id)]
+
+
+def _recheck_current(store, job_id, phase_identity):
+    """Local compare-and-commit against Start, without cross-store I/O.
+
+    Start's reservation and final owner disposition serialize in this Job
+    journal. Its pending intent closes this gate before custody can change;
+    its admission changes the attempt IDs. Either change invalidates the
+    observation made before this transaction.
+    """
+    from . import owner_phase_start
+    if owner_phase_start.pending(store, job_id):
+        _refuse('owner Start is pending; wait for its new outcome')
+    if _phase_identity(store, job_id) != phase_identity:
+        _refuse('the current phase changed before the owner decision')
 
 
 def _reason(reason):
@@ -205,11 +230,13 @@ def decline(store, job_id, *, candidate, reason, actor, operations, control):
         return value
     if type(actor) is not dict or not actor.get("participant") or not actor.get("principal"):
         _refuse("declining an integration requires the verified owner binding")
+    phase_identity = _phase_identity(store, job_id)
     phases, verdict = accepted_candidate(store, job_id, operations, control)
     if candidate != verdict["head_object"]:
         _refuse(f"candidate {candidate} is not Job {job_id}'s accepted candidate {verdict['head_object']}")
 
     def perform(connection):
+        _recheck_current(store, job_id, phase_identity)
         now = store._now()
         if job_control.advance_watermark(connection, now) > now:
             _refuse("the clock is earlier than the persisted Job Store watermark")

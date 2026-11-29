@@ -71,6 +71,7 @@ _MINT = object()
 #
 # `required` and `optional` are the WHOLE key set.  Anything else refuses.
 _TRANSITIONS = {
+    "start_phase": {"required": ("work_id", "operation_id", "to_route", "expect"), "optional": (), "actor": True},
     "claim": {"required": ("work_id", "operation_id"), "optional": ()},
     "activity": {"required": ("expect", "key"), "optional": ()},
     "advance_contract": {

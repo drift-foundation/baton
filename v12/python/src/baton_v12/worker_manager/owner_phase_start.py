@@ -1,0 +1,182 @@
+"""Custody preparation for an owner-selected phase under the instance guard."""
+from ..contracts import ContractRefusal
+from . import attempts, review_cycles, intake, manager_signature
+
+
+def refuse(message):
+    raise ContractRefusal('refused', 'precondition', message)
+
+
+def inspect(store, *, authority_uuid, work_id, attempt_ids):
+    """Refuse uncertainty before changing any line or admitting an episode."""
+    wanted = set(attempt_ids)
+    for record in attempts.runtime_recovery_inventory(store):
+        state = record['runtime']
+        assignment = state['assignment']
+        if assignment['work_ref'] != dict(authority_uuid=authority_uuid, work_id=work_id):
+            continue
+        wanted.discard(record['attempt_id'])
+        token = record['token']
+        if state['execution_runtime'] != 'destroyed' or state['cleanup'] not in ('complete', 'retained') or not token or not token['returned']:
+            refuse('Start requires positive cessation, settled cleanup and returned writer resources: ' + record['attempt_id'])
+    # An episode that was never admitted has no runtime and holds no writer.
+    for attempt in wanted:
+        if attempts.attempt_runtime_of(store, attempt) is not None:
+            refuse('Start could not account for the selected attempt')
+    rows = store._connection.execute('SELECT line_id FROM review_lines WHERE authority_uuid=? AND work_id=?', (authority_uuid, work_id)).fetchall()
+    if len(rows) > 1:
+        refuse('Start found ambiguous development lines')
+    line = None if not rows else review_cycles.line_of(store, rows[0]['line_id'])
+    if line is not None:
+        active = store._connection.execute("SELECT attachment_id FROM review_attachments WHERE line_id=? AND state='active'", (line['line_id'],)).fetchall()
+        if active:
+            refuse('Start cannot replace an active review attachment')
+        if line['state'] in ('integrated', 'integrating'):
+            refuse('Start cannot replace an integrated candidate')
+    return line
+
+
+def prove_assignment(store, assignment):
+    if assignment is None:
+        return
+    matches = [record for record in attempts.runtime_recovery_inventory(store)
+               if all(record['runtime']['assignment'].get(key) == value for key, value in assignment.items())]
+    if not matches:
+        refuse('the current Authority assignment has no accounted runtime cessation')
+    for record in matches:
+        state, token = record['runtime'], record['token']
+        if state['execution_runtime'] != 'destroyed' or state['cleanup'] not in ('complete', 'retained') or not token or not token['returned']:
+            refuse('the current Authority assignment still has unresolved writer safety')
+
+
+def reviewable(store, line):
+    if line is None or line['current_checkpoint_id'] is None:
+        refuse('review requires a retained verified publication')
+
+
+def prepare(store, *, selection, profile, retention_policy_digest):
+    _upgrade_verdicts(store)
+    kind = 'review-line.owner-start'
+    operation = kind + ':' + selection['operation_id']
+    signature = manager_signature(kind, selection)
+    found, result = store.replay(operation, signature, kind=kind)
+    if found:
+        return result
+    line = inspect(store, authority_uuid=selection['actor']['authority_uuid'], work_id=selection['work_id'],
+                   attempt_ids=[one['attempt_id'] for one in selection['prior'].values()])
+    phase = selection['stage_kind']
+    candidate = selection['candidate']
+    if phase == 'review':
+        reviewable(store, line)
+    if line is None:
+        if phase == 'review' or candidate is not None:
+            refuse('the selected phase has no retained candidate')
+        return store.transact(operation, kind, signature, lambda _: {'line_id': None})
+    if line['state'] == 'writing':
+        if phase != 'implementation' or candidate is None:
+            refuse('a failed publication requires an exact retained candidate for implementation')
+        original = candidate['attempt_id']
+        fixed = attempts.assignment_of(store, original)
+        if original not in [one['attempt_id'] for one in selection['prior'].values()]:
+            refuse('the retained candidate belongs to another attempt')
+        checkpoint = review_cycles.freeze_unreleased_recovered_checkpoint(
+            store, attempt_id=original, generation=fixed['generation'], profile=profile,
+            candidate={key: candidate[key] for key in ('base', 'head')}, retention_policy_digest=retention_policy_digest)
+        line = review_cycles.line_of(store, checkpoint['line_id'])
+    checkpoint = None if line['current_checkpoint_id'] is None else review_cycles.checkpoint_of(store, line['current_checkpoint_id'])
+    if candidate is not None:
+        if checkpoint is None or any(checkpoint['evidence'][key] != candidate[key] for key in ('base', 'head')):
+            refuse('selected candidate differs from the retained checkpoint')
+        writer = review_cycles.writer_of(store, checkpoint['writer_id'])
+        if writer['runtime_attempt_id'] != candidate['attempt_id']:
+            refuse('selected candidate has another producer')
+    if phase == 'review' and checkpoint is None:
+        refuse('review requires a verified published checkpoint')
+    if line['state'] not in ('idle', 'correction-ready', 'review-ready', 'rejected', 'held', 'accepted'):
+        refuse('the retained line is not available for the selected phase')
+    if checkpoint is not None:
+        profile.validate(line['line_path'], checkpoint['evidence'], current=True)
+    before = line['state']
+    target = ('review-ready' if phase == 'review' else 'correction-ready' if checkpoint else 'idle')
+
+    def act(connection):
+        current = review_cycles.line_of(store, line['line_id'])
+        if current['state'] != before or current['current_checkpoint_id'] != line['current_checkpoint_id']:
+            refuse('the retained line moved during Start preparation')
+        if connection.execute("SELECT 1 FROM line_writers WHERE line_id=? AND state='active'", (line['line_id'],)).fetchone():
+            refuse('an active writer still owns the line')
+        connection.execute('DELETE FROM integration_eligibility WHERE line_id=?', (line['line_id'],))
+        connection.execute('UPDATE review_lines SET state=? WHERE line_id=?', (target, line['line_id']))
+        return {'line_id': line['line_id'], 'checkpoint_id': line['current_checkpoint_id'], 'state': target, 'attempt_id': selection['attempt_id'], 'phase': phase}
+    return store.transact(operation, kind, signature, act)
+
+
+def _upgrade_verdicts(store):
+    """Exact 19 -> 20 upgrade under the caller's exclusive instance guard.
+
+    Only the obsolete per-checkpoint UNIQUE constraint changes. Old readers
+    remain supported; this is not a general migration or a rewritten verdict.
+    Transactional DDL and the version recheck make interruption/replay atomic.
+    """
+    from .schema import SCHEMA
+    connection = store._connection
+    if connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '19':
+        return
+    connection.execute('PRAGMA foreign_keys=OFF')
+    try:
+        connection.execute('BEGIN IMMEDIATE')
+        if connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == '19':
+            definition = SCHEMA[SCHEMA.index('CREATE TABLE checkpoint_verdicts ('):]
+            definition = definition[:definition.index(') STRICT;') + len(') STRICT;')]
+            connection.execute(definition.replace('CREATE TABLE checkpoint_verdicts (', 'CREATE TABLE checkpoint_verdicts_v20 (', 1))
+            connection.execute('INSERT INTO checkpoint_verdicts_v20 SELECT * FROM checkpoint_verdicts ORDER BY rowid')
+            connection.execute('DROP TABLE checkpoint_verdicts')
+            connection.execute('ALTER TABLE checkpoint_verdicts_v20 RENAME TO checkpoint_verdicts')
+            if connection.execute('PRAGMA foreign_key_check').fetchone() is not None:
+                refuse('verdict cardinality upgrade found inconsistent custody references')
+            connection.execute("UPDATE meta SET value='20' WHERE key='schema_version'")
+        connection.execute('COMMIT')
+    except BaseException:
+        if connection.in_transaction:
+            connection.execute('ROLLBACK')
+        raise
+    finally:
+        connection.execute('PRAGMA foreign_keys=ON')
+
+
+def discharge_review_gate(store, authority, selection, route, retention_policy_digest, port_for):
+    """Finish a negative review's stopped-runtime handoff, not its verdict.
+
+    A rejected review deliberately leaves the Work held. Start selects its new
+    route, then the existing cleanup owner carries its exact absence proof to
+    Authority. Other gate kinds and uncertain runtimes remain closed.
+    """
+    work = authority.project_work(selection['work_id'])
+    if work['gate'] is None:
+        return
+    for prior in selection['prior'].values():
+        attempt = prior['attempt_id']
+        runtime = attempts.attempt_runtime_of(store, attempt)
+        fixed = None if runtime is None else runtime['assignment']
+        if fixed is None or work['gate']['token'] != 'runtime-quiescence:' + str(fixed['generation']):
+            continue
+        attachment = review_cycles.review_for_attempt(store, attempt_id=attempt, generation=fixed['generation'])
+        if attachment is None:
+            continue
+        row = store._connection.execute('SELECT verdict_id FROM checkpoint_verdicts WHERE attachment_id=?',
+                                        (attachment['attachment_id'],)).fetchone()
+        if row is None:
+            continue
+        verdict = review_cycles.verdict_of(store, row['verdict_id'])
+        from . import claimed_offers_for
+        claimed = claimed_offers_for(store, attempt)
+        if len(claimed) != 1:
+            refuse('Start requires the rejected reviewer exact original route')
+        session = authority.session(fixed['participant'])
+        session.route_fenced(dict(expect=fixed, operation_id=selection['operation_id'] + ':route-held',
+            fence_operation_id=verdict['review_fence']['intent']['authority_operation_id'],
+            from_route=claimed[0]['work_route'], to_route=route))
+        intake.discharge_quiescence_gate(store, port_for(fixed['participant']), attempt_id=attempt,
+                                        retention_policy_digest=retention_policy_digest)
+        return
+    refuse('Start cannot discharge an unrelated or unresolved Work gate')

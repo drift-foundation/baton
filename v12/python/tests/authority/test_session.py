@@ -145,7 +145,7 @@ class Minting(SessionCase):
             "activity", "advance_contract", "approve", "cancel", "claim",
             "close", "end", "install_gate", "integrate", "pass_work",
             "publish", "reject_plan", "review", "route_fenced", "satisfy_gate",
-            "settle_operation", "verify",
+            "settle_operation", "verify", "start_phase",
             # W29400: the two Work-label mutations, entered deliberately.
             "label_work", "unlabel_work",
             # W385331: the two native handoff mutations, entered deliberately

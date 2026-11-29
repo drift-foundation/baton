@@ -184,7 +184,7 @@ INTEGRATOR_GRANT = "integrate"
 # serve EXECUTION. Who may approve, record an integration and close is a grant,
 # and a grant is made here, in the bound Work's own scope.
 DISPOSITION = ("owner_participant",)
-OWNER_GRANTS = ("approve", "integrate", "close")
+OWNER_GRANTS = ("approve", "integrate", "close", "start-phase")
 
 # W385331 (review 2026-11-20T19-39-15Z R4): THE NATIVE HANDOFF ROUTING, as a
 # selection of THIS helper, which is the configuration and grant owner the

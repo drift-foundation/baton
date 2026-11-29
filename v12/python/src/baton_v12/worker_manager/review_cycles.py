@@ -3594,6 +3594,34 @@ def _restorable_line(store, writer, what):
     return line
 
 
+def current_verdict(store, checkpoint_id):
+    """The latest outcome, excluding attempts superseded by an owner Start.
+
+    Historical readers still use verdict_of. The custody Start journal fences
+    the old outcome even before its replacement review has attached or ended.
+    """
+    row = store._connection.execute(
+        "SELECT verdict_id FROM checkpoint_verdicts WHERE checkpoint_id=? ORDER BY rowid DESC LIMIT 1",
+        (checkpoint_id,)).fetchone()
+    if row is None:
+        return None
+    verdict = verdict_of(store, row['verdict_id'])
+    attachment = review_of(store, verdict['attachment_id'])
+    for record in store._connection.execute(
+            "SELECT result FROM operations WHERE kind='review-line.owner-start' AND state='committed' ORDER BY rowid DESC"):
+        selected = json.loads(record['result'])
+        if selected.get('line_id') != verdict['line_id']:
+            continue
+        if selected.get('checkpoint_id') == checkpoint_id and (
+                selected.get('phase') != 'review' or selected.get('attempt_id') != attachment['runtime_attempt_id']):
+            return None
+        break
+    latest = store._connection.execute(
+        "SELECT attachment_id FROM review_attachments WHERE checkpoint_id=? ORDER BY rowid DESC LIMIT 1",
+        (checkpoint_id,)).fetchone()
+    return verdict if latest and latest['attachment_id'] == verdict['attachment_id'] else None
+
+
 def _correcting_verdict(store, checkpoint_id, line_id, what):
     """The committed changes-requested verdict this correction came from.
 
@@ -3611,16 +3639,10 @@ def _correcting_verdict(store, checkpoint_id, line_id, what):
     `checkpoint_verdicts` is created, which is what `_verdict_row`'s own
     comment is about.
     """
-    row = store._connection.execute(
-        "SELECT verdict_id FROM checkpoint_verdicts WHERE checkpoint_id = ?",
-        (checkpoint_id,)).fetchone()
-    if row is None:
-        raise ContractRefusal(
-            "refused", "precondition",
-            f"{what}'s based checkpoint carries no recorded verdict; a "
-            f"correction is restored behind the changes-requested decision "
-            f"that scheduled it")
-    verdict = verdict_of(store, row["verdict_id"])
+    verdict = current_verdict(store, checkpoint_id)
+    if verdict is None:
+        raise ContractRefusal('refused', 'precondition',
+                              f"{what}'s based checkpoint has no current verdict")
     if verdict["disposition"] != "changes-requested":
         raise ContractRefusal(
             "refused", "precondition",
@@ -4922,6 +4944,8 @@ def integration_checkpoint(store, line_id):
         raise ContractRefusal("integrity", "digest",
                               "integration eligibility has no exact accepted verdict")
     verdict = verdict_of(store, verdict["verdict_id"])
+    if current_verdict(store, checkpoint['checkpoint_id']) != verdict:
+        raise ContractRefusal('refused', 'precondition', 'integration verdict is historical')
     attachment = review_of(store, verdict["attachment_id"])
     attempt, current_result = _completed_review(store, attachment, verdict=verdict)
     _current_fence(store, attempt, verdict["review_fence"],

@@ -1,0 +1,176 @@
+"""Explicit owner selections, distinct from notes and automatic corrections.
+
+The installed entry point holds the instance execution guard while preparing
+custody. The Job journal reserves the selection before any cross-owner effect;
+that reservation closes ordinary scheduling until admission completes.
+"""
+from ..contracts import ContractRefusal, digest
+from ..worker_manager import boundaries
+from . import episodes, job_control, main_thread, submission
+from .store import job_signature
+
+KIND = 'owner.start-phase'
+INTENT = KIND + '.intent'
+ENDING = 'owner-started'
+
+
+def refuse(message):
+    raise ContractRefusal('refused', 'precondition', message)
+
+
+def selections(store, job_id):
+    return main_thread._records(store, KIND, job_id)
+
+
+def pending(store, job_id):
+    completed = {one['operation_id'] for one in selections(store, job_id)}
+    return [one for one in main_thread._records(store, INTENT, job_id) if one['operation_id'] not in completed]
+
+
+def for_attempt(store, job_id, attempt_id):
+    return next((one for one in selections(store, job_id) if one['attempt_id'] == attempt_id), None)
+
+
+def request(store, authority, job_id, phase, *, operation_id, actor, body=None, candidate=None, evidence=()):
+    """Reserve a deliberate selection once; replay precedes admission guards."""
+    actor = main_thread._actor(store, authority, actor)
+    boundaries.identity(operation_id, 'Start operation')
+    boundaries.identity(job_id, 'Start Job')
+    boundaries.identity(phase, 'Start phase')
+    if body is not None:
+        body = main_thread._text(body)
+    operands = dict(job_id=job_id, phase=phase, actor=actor, body=body,
+                    candidate=candidate, evidence=list(evidence))
+    operation = KIND + ':' + digest(dict(job_id=job_id, operation=operation_id))[7:]
+    signature = job_signature(KIND, operands)
+    found, previous = store.replay(operation, signature, kind=KIND)
+    if found:
+        return previous
+    count = len(main_thread._messages(store, authority, job_id))
+
+    def reserve(connection):
+        rows = submission.stages_of(store, job_id)
+        selected = [row for row in rows if row['stage_id'] == phase or row['kind'] == phase]
+        if len(selected) != 1:
+            refuse('Start requires one unambiguous declared phase')
+        stage = selected[0]
+        if stage['kind'] not in ('implementation', 'review'):
+            refuse('this Start contract serves implementation and independent review phases')
+        from . import job_integration
+        if job_integration.receipt_of(store, job_id) or job_integration.declined_of(store, job_id):
+            refuse('Start cannot replace a final owner integration disposition')
+        now = store._now()
+        job_control.refuse_closed(connection, job_id, 'owner Start', now=now, stage_id=stage['stage_id'])
+        if pending(store, job_id):
+            refuse('another owner Start is pending; retry its exact operation')
+        # The entire Job must be unallocated, including downstream execution.
+        for row in rows:
+            live = episodes.live_of(store, row['stage_id'])
+            if live is not None:
+                episodes._unheld(store, live, row['kind'])
+        from . import publication_recovery
+        for decision in publication_recovery.decisions_for(store, job_id):
+            if publication_recovery.admission_of(store, decision['decision_id']) is not None or any(row['job_id'] == publication_recovery.recovery_job_id(decision['decision_id']) for row in submission.job_rows(store)):
+                refuse('a publication recovery already admitted a successor')
+        advances = [row for row in rows if row['stage_id'] == stage['stage_id'] or
+                    stage['kind'] == 'implementation' and row['kind'] == 'review']
+        prior = {row['stage_id']: episodes.live_of(store, row['stage_id']) for row in advances}
+        if any(value is None for value in prior.values()):
+            refuse('Start requires reconciled current episodes')
+        number = prior[stage['stage_id']]['episode'] + 1
+        _, attempt_id = episodes.identities(store.authority_uuid, stage['stage_id'], number)
+        record = dict(operands, operation_id=operation, signature=signature, stage_id=stage['stage_id'],
+                    work_id=stage['work_id'], stage_kind=stage['kind'], kind=KIND, attempt_id=attempt_id, prior=prior,
+                    thread_id=main_thread.identity(job_id), message_id=operation,
+                    author=actor['participant'], after_messages=count,
+                    sequence=connection.execute('SELECT coalesce(max(rowid),0)+1 FROM operations').fetchone()[0],
+                    recorded_at=now)
+        from . import worker_inbox
+        import json
+        page = {'entries': [dict(worker_inbox._entry(record), sequence=worker_inbox.MAX_SEQUENCE)],
+                'last_sequence': worker_inbox.MAX_SEQUENCE}
+        if len(json.dumps(page).encode('utf-8')) > worker_inbox.MAX_BYTES:
+            refuse('Start instruction and exact input references exceed the inbox delivery bound')
+        return record
+
+    return store.transact(operation + ':intent', INTENT, job_signature(INTENT, operands), reserve)
+
+
+def admit(store, custody, authority, selection):
+    """Publish fresh episodes atomically after the installed custody preflight.
+
+    Called only while holding the instance guard. No old receipt, ending,
+    result, approval or verdict is edited or copied onto a fresh episode.
+    """
+    operation = selection['operation_id']
+    found, previous = store.replay(operation, selection['signature'], kind=KIND)
+    if found:
+        return previous
+
+    import json
+    intent = store.operation_record(operation + ':intent')
+    prepared = custody.operation_record('review-line.owner-start:' + operation)
+    routed = authority.operation_result(operation)
+    if (intent is None or intent['state'] != 'committed' or json.loads(intent['result']) != selection
+            or prepared is None or prepared['state'] != 'committed' or routed is None):
+        refuse('Start has no exact committed selection, custody preparation and Authority routing')
+
+    def advance(connection):
+        now = store._now()
+        job_control.refuse_closed(connection, selection['job_id'], 'owner Start', now=now, stage_id=selection['stage_id'])
+        for stage_id, prior in selection['prior'].items():
+            current = episodes.live_of(store, stage_id)
+            if current != prior:
+                refuse('the selected episode changed before Start admission')
+            episodes._unheld(store, current, 'selected')
+        opened = {}
+        for stage_id, prior in selection['prior'].items():
+            number = prior['episode'] + 1
+            offer, attempt = episodes.identities(store.authority_uuid, stage_id, number)
+            connection.execute('UPDATE episodes SET ended_state=?,ended_revision=?,ended_at=? WHERE stage_id=? AND episode=? AND ended_state IS NULL',
+                               (ENDING, number, now, stage_id, prior['episode']))
+            connection.execute('INSERT INTO episodes(stage_id,episode,offer_id,attempt_id,opened_at,incarnation) VALUES(?,?,?,?,?,?)',
+                               (stage_id, number, offer, attempt, now, store.incarnation))
+            opened[stage_id] = dict(episode=number, attempt_id=attempt, offer_id=offer)
+        return dict(selection, opened=opened, admitted_at=now)
+    return store.transact(operation, KIND, selection['signature'], advance)
+
+
+QUEUE = KIND + '.request'
+ANSWER = KIND + '.answer'
+
+
+def request_identity(operands):
+    return QUEUE + ':' + digest(dict(job_id=operands['job_id'], operation=operands['operation_id']))[7:]
+
+
+def enqueue(store, instance, operands):
+    """A request to the existing manager, not an admission or a new scheduler."""
+    identity = request_identity(operands)
+    request = dict(request_id=identity, instance=str(instance), operands=operands)
+    original = store.transact(identity, QUEUE, job_signature(QUEUE, request), lambda _: request)
+    request = original
+    retry = 0
+    while (answer := request_answer(store, request)) is not None and 'refusal' in answer:
+        retry += 1
+        request = dict(original, request_id=identity + ':retry:' + str(retry))
+        request = store.transact(request['request_id'], QUEUE, job_signature(QUEUE, request), lambda _: request)
+    return request
+
+
+def request_answer(store, request):
+    import json
+    record = store.operation_record(request['request_id'] + ':answer')
+    return None if record is None else json.loads(record['result'])
+
+
+def queued(store):
+    import json
+    rows = store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (QUEUE,))
+    return [request for row in rows for request in [json.loads(row['result'])]
+            if request_answer(store, request) is None]
+
+
+def answer_request(store, request, answer):
+    return store.transact(request['request_id'] + ':answer', ANSWER,
+                          job_signature(ANSWER, request), lambda _: answer)

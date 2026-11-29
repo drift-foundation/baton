@@ -296,6 +296,7 @@ PARALLEL_MODULES = ("tests.job_manager.test_accepted_offer_retirement",
                     # `test_stage_execution`: real version control and real
                     # worker children, each inside its own temporary root.
                     "tests.tools.test_native_handoffs",
+                    "tests.tools.test_owner_phase_start",
                     "tests.tools.test_job_main_thread",
                     "tests.tools.test_design_approval",
                     "tests.tools.test_worker_inbox",

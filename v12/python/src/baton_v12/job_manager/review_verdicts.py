@@ -66,6 +66,8 @@ def matching(control, *, attempt_id, generation):
     if len(found) != 1:
         return None
     verdict = found[0]
+    if review_cycles.current_verdict(control, candidate) != verdict:
+        return None
     # M386422: IMPORTABLE is the product's own integration eligibility -- the
     # line's accepted, frozen current checkpoint with this exact accepted
     # verdict (`review_cycles.integration_checkpoint`). Anything it refuses or
@@ -76,7 +78,7 @@ def matching(control, *, attempt_id, generation):
             eligible = review_cycles.integration_checkpoint(control, attachment["line_id"])
         except ContractRefusal:
             eligible = None
-        importable = (eligible is not None and eligible["checkpoint_id"] == verdict["checkpoint_id"])
+        importable = (eligible is not None and eligible["verdict_id"] == verdict["verdict_id"])
     return {"disposition": verdict["disposition"],
             "verdict_id": verdict["verdict_id"],
             "attachment_id": verdict["attachment_id"],
