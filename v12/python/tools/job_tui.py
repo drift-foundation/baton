@@ -289,7 +289,13 @@ def _list_blocks(state, view, columns):
             blocks.append([_cut(mark + str(job_id) + ABSENT, columns)])
             continue
         seen = held[1]
-        name, headline = str(job_id), seen["labelled_headline"]
+        name = held[2].get("display_name")
+        if not isinstance(name, str) or not name.strip():
+            name = str(job_id)
+        else:
+            # Reserve the status column even when the recorded name is long.
+            name = _cut(name, max(1, columns - len(mark) - len(seen["labelled_headline"]) - 3))
+        headline = seen["labelled_headline"]
         gap = max(3, columns - len(mark) - len(name) - len(headline))
         block = [_cut(mark + name + " " * gap + headline, columns)]
         if seen["headline_reason"]:

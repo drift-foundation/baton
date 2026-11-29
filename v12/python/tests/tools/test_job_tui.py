@@ -27,6 +27,8 @@ import unittest
 from pathlib import Path
 
 from tools import job_observation, job_tui, job_viewer, stack, stack_command
+from tests.job_manager import test_creation as creation_tests
+from baton_v12.job_manager import status
 
 NOW = "2026-11-26T12:00:00.000Z"
 EPOCH = datetime.datetime.fromisoformat(NOW.replace("Z", "+00:00")).timestamp()
@@ -133,7 +135,80 @@ class PhaseRowWording(Case):
         self.assertIn("admission unknown", seen(document(job), "job-a")["phases"][0]["row_position"])
 
 
+class RecordedNames(creation_tests.CreationCase, Case):
+    def test_ordinary_duplicate_names_reach_published_snapshot_and_keep_identity(self):
+        name = "Repair the Jobs viewer"
+        ids = [creation_tests.fixture_uuid("viewer-one"), creation_tests.fixture_uuid("viewer-two")]
+        for job_id in ids:
+            receipt = self.created(request=creation_tests.request(task={
+                "task_id": name, "job_id": job_id, "statement": creation_tests.STATEMENT}))
+            self.assertEqual(receipt["display_name"], name)
+        changes = self.jobs._connection.total_changes
+        doc = status(self.jobs, self.acts, observed_at=NOW)
+        self.assertEqual({job["job_id"]: job["display_name"] for job in doc["jobs"]},
+                         dict.fromkeys(ids, name))
+        # The real publisher transports manager status verbatim. Only its
+        # subprocess boundary is simulated; creation, store and projection run.
+        settings = {"BATON_V12_JOB_STORE": self.job_path,
+                    "BATON_V12_CONTROL_STORE": self.control_path,
+                    "BATON_V12_AUTHORITY_UUID": creation_tests.UUID}
+        def publish(document):
+            def manager_status(argv, **kwargs):
+                self.assertIn("status", argv)
+                return subprocess.CompletedProcess(argv, 0, json.dumps(document), "")
+            self.assertTrue(stack.publish_once(self.root, settings, runner=manager_status))
+        publish(doc)
+        session = job_tui.Session(lambda: stack.snapshot_path(self.root).read_bytes(), clock=lambda: 100.0, wall=lambda: EPOCH)
+        session.read()
+        ordered = [job["job_id"] for job in doc["jobs"]]
+        lines = self.painted(session).lines
+        for index, job_id in enumerate(ordered):
+            headline = seen(doc, job_id)["labelled_headline"]
+            self.assertEqual(lines[3 + index].strip().removeprefix("> ").rstrip(),
+                             name + " " * (100 - 2 - len(name) - len(headline)) + headline)
+            self.assertNotIn(job_id, self.text(session))
+            self.assertNotIn(job_id[:8], self.text(session))
+        for index, job_id in enumerate(ordered):
+            if index:
+                session.key("down")
+            session.key("open")
+            self.assertEqual(session.state.job_id, job_id)
+            self.assertTrue(self.painted(session, columns=60).lines[0].startswith(job_id))
+            session.key("back")
+        doc["jobs"].reverse()
+        publish(doc)
+        session.read()
+        self.assertEqual(session.state.job_id, ordered[-1])
+        self.assertEqual(self.painted(session).selected, 3)
+        session.key("open")
+        self.assertTrue(self.painted(session).lines[0].startswith(ordered[-1]))
+        session.read()
+        self.assertEqual(session.state.job_id, ordered[-1])
+        self.assertEqual(self.jobs._connection.total_changes, changes)
+
+
 class TheList(Case):
+    def test_unusable_names_fall_back_to_id(self):
+        for name in (None, "", " \t", 42, [], {}):
+            with self.subTest(name=name):
+                job = dict(queued_job("legacy-job"), display_name=name)
+                session = self.session(document(job))
+                session.read()
+                self.assertTrue(self.selected_line(session).startswith("> legacy-job "))
+
+    def test_names_preserve_status_and_supplied_spacing(self):
+        for job in (queued_job("one"), running_job("two"), held_job("three")):
+            for name in ("  Shared name  ", "A long name " * 20):
+                with self.subTest(job=job["job_id"], name=name):
+                    job["display_name"] = name
+                    doc = document(job)
+                    session = self.session(doc)
+                    session.read()
+                    row = self.selected_line(session, columns=60)
+                    self.assertTrue(row.endswith(seen(doc, job["job_id"])["labelled_headline"]))
+                    if len(name) < 20:
+                        self.assertTrue(row.startswith("> " + name))
+
     def test_case_01_one_row_per_job_with_headline_reason_and_counts(self):
         doc = document(running_job("job-run"), held_job("job-held"), queued_job("job-wait"))
         session = self.session(doc)

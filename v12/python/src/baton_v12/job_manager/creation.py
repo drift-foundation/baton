@@ -1470,6 +1470,20 @@ def _completed(store, operands, *, resolution, derivation, work, bound,
 
 # -- the owned reads ---------------------------------------------------------
 
+def display_name_of(store, job_id):
+    """The name in the committed creation receipt; legacy Jobs have none."""
+    record = store.operation_record(create_operation_id(job_id))
+    if record is None or record["kind"] != CREATE_KIND or record["state"] != "committed":
+        return None
+    result = record["result"]
+    if isinstance(result, str):
+        result = json.loads(result)
+    if not isinstance(result, dict) or result.get("job_id") != job_id:
+        return None
+    name = result.get("display_name")
+    return name if isinstance(name, str) and name.strip() else None
+
+
 def created_job_rows(store):
     from . import schema
 

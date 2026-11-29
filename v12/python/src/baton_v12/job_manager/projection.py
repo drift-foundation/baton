@@ -513,7 +513,7 @@ def materialized(store, stages=None):
     from .publication_execution import execution_gate as publication_gate
     from .retained_recovery import execution_gate
 
-    from . import manual, main_thread
+    from . import creation, manual, main_thread
     with store.read_snapshot():
         manual_jobs = manual.snapshot_in(store._connection, store._now())
         selections = {phase["execution_job_id"]: dict(job_id=job["job_id"], phase=phase["phase"], state=phase["state"],
@@ -632,6 +632,7 @@ def materialized(store, stages=None):
         for stage in rows:
             grouped.setdefault(stage["job_id"], []).append(stage)
         return {"jobs": jobs, "stages": rows, "owned": owned, "manual_jobs": manual_jobs,
+                "display_names": {job["job_id"]: creation.display_name_of(store, job["job_id"]) for job in jobs},
                 "stages_by_job": grouped,
                 "owner_questions": {job["job_id"]: main_thread.outstanding(store, job["job_id"]) for job in jobs},
                 # W383215: THE FENCES, IN THE SAME READ VIEW as the episodes
@@ -1097,6 +1098,8 @@ def status(store, operations, *, observed_at):
             stages.append(stage)
         jobs.append(documents.job_status(
             job_id=job["job_id"], submission_id=job["submission_id"],
+            **({"display_name": snapshot["display_names"][job["job_id"]]}
+               if snapshot["display_names"][job["job_id"]] is not None else {}),
             created_at=snapshot["job_origins"][job["job_id"]],
             input_digest=job["input_digest"],
             policy_digest=job["policy_digest"],

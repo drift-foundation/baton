@@ -468,10 +468,14 @@ read-only, and quitting leaves every Job as it was.
 python3 -m tools.job_tui --status "$DEST/state/status.json"      # the same program over a named document
 ```
 
-- **List**: one row per Job in the snapshot's own order, with its headline and,
-  beneath it, the reason when there is one. The header counts Jobs and how many
+- **List**: one row per Job in the snapshot's own order, with its recorded
+  display name and headline. Duplicate names are shown as supplied, without ID
+  suffixes. Older records without a usable name show their Job ID. Long names
+  are clipped to leave room for the status. A reason appears beneath the row
+  when there is one. The header counts Jobs and how many
   need a decision.
-- **Detail**: the selected Job's headline, reason and summary, then one row per
+- **Detail**: the selected Job's full Job ID (for CLI commands), headline,
+  reason and summary, then one row per
   phase with its position and reason. The selected phase also shows its attempt
   identity, recorded facts, timing and requested model.
   The detail shows a phase's name before its role when it has one.
@@ -487,6 +491,11 @@ python3 -m tools.job_tui --status "$DEST/state/status.json"      # the same prog
 - It refuses, with exit 2, when standard input or output is not a terminal;
   `monitor` is the plain-text view. `--interval` sets the seconds between
   reads (default 5).
+
+Ordinary creation records `display_name` in its durable creation receipt. The
+status projection reads that receipt in the same snapshot as the Job rows and
+publishes the optional `display_name` member. The TUI reads that member only;
+names never select Jobs, and no name backfill or store write occurs on refresh.
 
 ### Main conversation
 
