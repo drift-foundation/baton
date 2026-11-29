@@ -1272,6 +1272,12 @@ class CodexToClaude(SelectedBase):
             return super().turn(control, role, attempt_id, roots, **operands)
 
     def test_cancellation_of_frozen_authentication_failure(self):
+        self.cancel_authentication_failure(expire_first=False)
+
+    def test_cancellation_after_expiry_return(self):
+        self.cancel_authentication_failure(expire_first=True)
+
+    def cancel_authentication_failure(self, *, expire_first):
         from baton_v12.job_manager import cancellation, ending, scheduler, status, JobStore
         from baton_v12.worker_manager import frozen_output_of, intake, review_cycles, attempts, tokens, ControlStore
         from tools import stage_execution
@@ -1338,23 +1344,50 @@ class CodexToClaude(SelectedBase):
                 engine_run=self.engine, credential_provider=lambda *args: self.fail("unexpected new credential request"),
                 clock=lambda: fixtures.NOW, checkout=self.checkout)
             self.addCleanup(composed.close)
+        if expire_first:
+            from datetime import datetime, timedelta
+            from tools.job_manager import _ReclaimAdapter
+
+            runtime = attempts.attempt_runtime_of(control, attempt)["runtime_id"]
+            self.engine.__dict__.setdefault("gone", set()).add(runtime)
+            self.worker_of(composed, "implementation").refresh_runtime(dict(self.stage_for(attempt), attempt_id=attempt))
+            later = datetime.fromisoformat(fixtures.NOW.replace("Z", "+00:00")) + timedelta(seconds=tokens.LIFETIME_SECONDS + 60)
+            self.enterContext(mock.patch.object(fixtures, "NOW", later.isoformat(timespec="milliseconds").replace("+00:00", "Z")))
+            adapter = _ReclaimAdapter("docker", self.engine, custodian_image_digest="sha256:" + "c"*64)
+            with mock.patch.object(control, "_clock", return_value=fixtures.NOW):
+                intake.reclaim_expired_resource(control, adapter, attempt_id=attempt, govern=tokens.workspace_governance())
+                settled = intake.settle_revoked_resource(control, adapter, attempt_id=attempt, govern=tokens.workspace_governance())
+            self.assertEqual(settled["settled"], "returned", settled)
+            original_return = control.operation_record(tokens._returned_id(domain, gen))
+        cancellation_vectors = len(self.engine.vectors)
         restart()
         for _ in range(2):
             report = sweep(job, composed, now=fixtures.NOW)
             self.assertIn("inventory unavailable", str(report["spoken"]))
             self.assertEqual(review_cycles.writer_of(control, writer)["state"], "active")
-            self.assertFalse(tokens.token_of(control, domain, gen)["returned"])
+            self.assertEqual(tokens.token_of(control, domain, gen)["returned"], expire_first)
             self.assertEqual(scheduler.allocation_of(job, attempt)["allocation_state"], "reserved")
             self.assertEqual(cancel_status()["targets"][0]["state"], "ending-in-progress")
             restart()
         uncertain = False
+        if expire_first:
+            token = tokens.token_of(control, domain, gen)
+            for changed in ({"launch": "foreign-launch"}, {"container": "foreign-runtime"}, {"owner": "foreign-owner"}):
+                with self.subTest(changed=changed):
+                    self.assertFalse(tokens.expiry_return_matches(control, dict(token, **changed)))
+            with mock.patch.object(tokens, "outstanding", return_value=[{"generation": gen + 1}]):
+                report = sweep(job, composed, now=fixtures.NOW)
+                self.assertIn("no longer holds its workspace reservation", str(report["spoken"]))
+                self.assertEqual(review_cycles.writer_of(control, writer)["state"], "active")
+                self.assertEqual(scheduler.allocation_of(job, attempt)["allocation_state"], "reserved")
+                self.assertEqual(control.operation_record(tokens._returned_id(domain, gen)), original_return)
         from baton_v12.contracts import ContractRefusal
         interrupted = ContractRefusal("unavailable", "transport", "simulated interruption before token return")
         with mock.patch.object(intake, "_released", side_effect=interrupted):
             report = sweep(job, composed, now=fixtures.NOW)
         self.assertIn("simulated interruption", str(report["spoken"]))
         self.assertIsNotNone(intake.cleanup_of(control, attempt_id=attempt, retention_policy_digest=self.config["retention_policy_digest"]))
-        self.assertFalse(tokens.token_of(control, domain, gen)["returned"])
+        self.assertEqual(tokens.token_of(control, domain, gen)["returned"], expire_first)
         self.assertEqual(scheduler.allocation_of(job, attempt)["allocation_state"], "reserved")
         self.assertIsNone(ending.settlement_of(job, alloc["stage_id"], alloc["episode"]))
         restart()
@@ -1368,8 +1401,10 @@ class CodexToClaude(SelectedBase):
         self.assertEqual(scheduler.allocation_of(job, attempt)["allocation_state"], "released")
         returned = control.operation_record(tokens._returned_id(domain, gen))
         self.assertEqual(returned["kind"], tokens.RETURNED_KIND)
-        self.assertEqual(sum(v[1:3] == ["rm", "--volumes"] and v[-1] == row["runtime_id"] for v in self.engine.vectors), 1)
-        self.assertFalse(any(v[1:3] == ["rm", "--force"] and v[-1] == row["runtime_id"] for v in self.engine.vectors))
+        if expire_first:
+            self.assertEqual(returned, original_return)
+        self.assertEqual(sum(v[1:3] == ["rm", "--volumes"] and v[-1] == row["runtime_id"] for v in self.engine.vectors[cancellation_vectors:]), 0 if expire_first else 1)
+        self.assertFalse(any(v[1:3] == ["rm", "--force"] and v[-1] == row["runtime_id"] for v in self.engine.vectors[cancellation_vectors:]))
         before = list(self.engine.vectors)
         restart()
         cancellation.request(job, job_id=job_id, reason="retire failed correction")

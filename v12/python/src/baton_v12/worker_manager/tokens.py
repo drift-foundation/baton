@@ -279,6 +279,17 @@ def _document(control, operation_id, kind):
     return taken
 
 
+def expiry_return_matches(control, token):
+    """Match the signed expiry revocation and return to the original workspace holder."""
+    domain, generation = token["domain"], token["generation"]
+    binding = {key: token[key] for key in ("domain", "generation", "owner", "container")}
+    revoked = _document(control, _revoked_id(domain, generation), REVOKED_KIND)
+    returned = _document(control, _returned_id(domain, generation), RETURNED_KIND)
+    return (revoked == dict(binding, expired_at=token["expires_at"])
+            and returned == dict(binding, launch=token["launch"], stopped=True)
+            and not outstanding(control, domain))
+
+
 def outstanding(control, domain):
     """Every generation of this domain that has been acquired and not returned.
 

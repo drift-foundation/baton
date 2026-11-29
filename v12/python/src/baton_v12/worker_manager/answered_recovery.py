@@ -276,7 +276,11 @@ def verified_unable_writer(control, port, adapter, profile, writer_id, *, reason
         refuse("the retained unable attempt no longer owns its original implementation line")
     token = unable_workspace_token(control, attempt)
     if token["returned"] or token["revoked"]:
-        refuse("the original unable attempt no longer holds its workspace reservation")
+        from . import tokens
+        if (row["execution_runtime"] != "destroyed" or row["cleanup"] != "pending"
+                or not (token["expired"] and token["revoked"] and token["returned"])
+                or token["activating"] or not tokens.expiry_return_matches(control, token)):
+            refuse("the original unable attempt no longer holds its workspace reservation")
     helpers, unknown = intake._surviving_writers(adapter, control, attempt)
     if helpers or unknown:
         refuse("cannot exclude surviving custody writers of the unable attempt")
