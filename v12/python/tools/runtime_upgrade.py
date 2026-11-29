@@ -44,9 +44,8 @@ from tools import instance, stack
 SCHEMA = "baton.v12.runtime-upgrade/1"
 INTENT = "runtime-upgrade.json"
 HISTORY = "runtime-upgrades.jsonl"
-# W386447 review 2026-11-27 [1]. A phase is SETTLED only in one of these
-# states, which no worker executes in; every other state, and any state this
-# code does not know, may be executing.
+# These workflow states need no additional cessation proof. Other states may
+# also have ended execution, but require the correlated evidence below.
 SETTLED_STATES = ("blocked", "queued", "awaiting-answer", "answered",
                   "changes-requested", "completed", "exceptional")
 # And only when its recorded runtime, if one was ever attached, is gone. The
@@ -88,8 +87,9 @@ def unresolved(status, *, worker_id=None):
     Read from what the document actually publishes for each stage: its
     `state` and its recorded runtime's `execution_runtime`. A held phase
     (`awaiting-answer`, `answered`) whose runtime was destroyed is settled; a
-    `waiting` or `running` attempt, a runtime still attached, an unknown state
-    or a document that does not describe every Job is not. Shared by the
+    different phase label requires positive, coherent cessation and token-return
+    evidence for its current attempt. A runtime still attached or a document
+    that does not describe every Job is not settled. Shared by the
     upgrade and by the field launcher's guard before it stops anything.
     """
     if type(status) is not dict or status.get("canonical") is not True \
@@ -113,7 +113,7 @@ def unresolved(status, *, worker_id=None):
                         if row["worker_id"] == worker_id and row["allocation_state"] in scheduler.LIVE_STATES:
                             found.append(f"stage {name}, attempt {row['assignment_id']} has a {row['allocation_state']} allocation on {worker_id}")
             state = stage.get("state")
-            if state not in SETTLED_STATES:
+            if state not in SETTLED_STATES and not _execution_ended(stage):
                 found.append(name + " is " + str(state))
                 continue
             runtime = stage.get("runtime")
@@ -125,6 +125,58 @@ def unresolved(status, *, worker_id=None):
                 found.append(name + " (" + str(state) + ") has a runtime "
                              + str(axis))
     return found
+
+
+def _execution_ended(stage):
+    """Upgrade permission only; never release a reservation or admit a Start.
+
+    A worker answer (including unable), missing report, or destroyed axis alone
+    cannot establish this. Read the host's attempt-bound cessation and completion
+    facts, and reject a stale observation paired with another allocation.
+    """
+    def mapping(value):
+        return value if type(value) is dict else {}
+
+    def known(row, key):
+        fact = mapping(row.get(key))
+        return fact.get("value") if fact.get("known") is True else None
+
+    attempt = stage.get("attempt_id")
+    runtime = mapping(stage.get("runtime"))
+    diagnostic = mapping(stage.get("attempt_diagnostics"))
+    execution = mapping(diagnostic.get("execution"))
+    cause = mapping(diagnostic.get("cause"))
+    runtime_id = runtime.get("runtime_id")
+    if not isinstance(attempt, str) or not attempt or not isinstance(runtime_id, str) or not runtime_id:
+        return False
+    if diagnostic.get("attempt_id") != attempt or ("attempt_id" in runtime and runtime["attempt_id"] != attempt):
+        return False
+    if diagnostic.get("schema") != "baton.v12.attempt-failure-cause/1":
+        return False
+    if runtime.get("execution_runtime") != "destroyed" or known(execution, "execution_runtime") != "destroyed":
+        return False
+    if known(execution, "runtime_id") != runtime_id or known(cause, "runtime_id") != runtime_id:
+        return False
+    if known(cause, "outcome") != "ceased-absent" or known(cause, "cessation") != "absent":
+        return False
+    if known(diagnostic, "completion") is not True:
+        return False
+    token = mapping(diagnostic.get("token"))
+    if known(token, "returned") is False or known(token, "activating") is True:
+        return False
+    for bound in (known(execution, "token_bound_runtime_id"), known(token, "container"), known(diagnostic, "revoked_container")):
+        if bound is not None and bound != runtime_id:
+            return False
+    allocation = mapping(stage.get("allocation"))
+    allocations = stage.get("allocations")
+    if allocation.get("assignment_id") != attempt or allocation.get("episode") != stage.get("episode"):
+        return False
+    if type(allocations) is not list or allocation not in allocations:
+        return False
+    for row in allocations:
+        if type(row) is not dict or (row.get("allocation_state") in scheduler.LIVE_STATES and row.get("assignment_id") != attempt):
+            return False
+    return True
 
 
 def _quiet(document, reader, *, worker_id=None):

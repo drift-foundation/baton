@@ -6,6 +6,7 @@ what the upgrade does with its answer. What is proved is the contract: what is r
 refused before any effect, and how an interrupted upgrade is finished.
 """
 import io
+import copy
 import json
 import os
 from pathlib import Path
@@ -208,6 +209,132 @@ class NothingIsReplacedUnderSomethingRunning(Fixture):
             return quiet(settings)
         self.assertEqual(self.upgrade(reader=reading)[0], 0)
         self.assertEqual(held, [True])
+
+
+class EndedExecutionCanKeepItsWorkflowHold(Fixture):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.prepare_ended_job()
+
+    @classmethod
+    def prepare_ended_job(cls):
+        from tests.tools import test_owner_phase_start
+        from tools import job_status
+
+        # Real disposable stores and host settlement; only the engine/provider
+        # are simulated. Never manufacture a live receipt or edit a database.
+        from types import MethodType
+        from tests.tools import test_stage_execution
+        from baton_v12.job_manager import submit
+
+        fixture = cls.job_fixture = test_stage_execution.ComposedOneJobCase()
+        cls.addClassCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.places = instance.layout(fixture.root)
+        Path(fixture.places['stores']).mkdir(mode=0o700)
+        os.rename(fixture.authority_path, fixture.places['authority_store'])
+        fixture.authority_path = fixture.config['authority_store'] = fixture.places['authority_store']
+        fixture.job_path, fixture.control_path = fixture.places['job_store'], fixture.places['control_store']
+        Path(fixture.places['distro']).mkdir()
+        Path(fixture.places['command']).write_text('fixture installed runtime\n')
+        instance.publish(fixture.places['instance'], instance.emit(fixture.root,
+            authority_uuid=fixture.config['authority_uuid'], identity={'fixture': True},
+            runtime=instance.manifest(fixture.places['distro']), now=1))
+        instance.publish(fixture.places['deployment'], fixture.composed_document(line_declared_base=fixture.base))
+        fixture.job, fixture.control, fixture.ops = fixture.serving()
+        fixture.submission['jobs'][0]['stages'] = [row for row in fixture.submission['jobs'][0]['stages'] if row['kind'] != 'integration']
+        submit(fixture.job, fixture.submission)
+        fixture.ops.close()
+        fixture.reconnect = MethodType(test_owner_phase_start.OwnerPhaseStart.reconnect, fixture)
+        cls.attempt = test_owner_phase_start.OwnerPhaseStart.ended_answer(fixture, 'review')
+        cls.settings = instance.settings(instance.read(cls.job_fixture.places['instance']))
+        cls.status = job_status.read(cls.settings)
+
+    def setUp(self):
+        super().setUp()
+        self.review = next(s for s in self.status['jobs'][0]['stages'] if s['kind'] == 'review')
+        self.assertEqual(self.review['state'], 'answering')
+        self.assertEqual(self.review['attempt_id'], self.attempt)
+        self.assertEqual(self.review['allocation']['allocation_state'], 'reserved')
+        self.assertEqual(self.review['attempt_diagnostics']['cause']['outcome']['value'], 'ceased-absent')
+        self.assertIs(self.review['attempt_diagnostics']['completion']['value'], True)
+
+    def test_supported_upgrade_preserves_original_job_and_every_held_fact(self):
+        from tools import job_status
+        fixture = self.job_fixture
+        before_files = {p: p.read_bytes() for p in Path(fixture.places['stores']).rglob('*') if p.is_file()}
+        launches = list(fixture.engine.starts)
+        stream = io.StringIO()
+        with mock.patch('tools.bootstrap._identity_of', said):
+            code = stack.main(['--instance', fixture.places['instance'], 'upgrade-runtime', '--distro', str(self.source)], stream=stream)
+        self.assertEqual(code, 0, stream.getvalue())
+        after = job_status.read(self.settings)
+        # Observation time changes; all Job identities, attempts, reservations,
+        # evidence, prior outcomes and lack of a review verdict must survive.
+        self.assertEqual(after['jobs'], self.status['jobs'])
+        self.assertEqual({p: p.read_bytes() for p in before_files}, before_files)
+        self.assertEqual(fixture.engine.starts, launches)
+        self.assertEqual(instance.read(fixture.places['instance'])['runtime']['digest'], self.new['digest'])
+
+    def test_phase_label_does_not_replace_execution_evidence(self):
+        for state in ('answering', 'waiting', 'running', 'starting', 'resuming'):
+            with self.subTest(state=state):
+                status = copy.deepcopy(self.status)
+                review = next(s for s in status['jobs'][0]['stages'] if s['kind'] == 'review')
+                review['state'] = state
+                self.assertEqual(runtime_upgrade.unresolved(status), [])
+
+    def test_worker_image_reservation_gate_is_still_separate(self):
+        for state in ('reserved', 'recovery-required'):
+            with self.subTest(state=state):
+                status = copy.deepcopy(self.status)
+                review = next(s for s in status['jobs'][0]['stages'] if s['kind'] == 'review')
+                review['allocation']['allocation_state'] = state
+                for row in review['allocations']:
+                    if row['assignment_id'] == self.attempt:
+                        row['allocation_state'] = state
+                found = runtime_upgrade.unresolved(status, worker_id=review['allocation']['worker_id'])
+                self.assertTrue(any('has a ' + state + ' allocation' in reason for reason in found), found)
+
+    def test_incoherent_or_missing_evidence_refuses_before_upgrade_effects(self):
+        cases = [
+            (('runtime', 'execution_runtime'), value) for value in ('running', 'uncertain', 'quiescent', 'not-started')
+        ] + [
+            (('attempt_id',), 'stale-attempt'),
+            (('runtime', 'attempt_id'), 'stale-attempt'),
+            (('runtime', 'runtime_id'), 'other-runtime'),
+            (('attempt_diagnostics', 'attempt_id'), 'stale-attempt'),
+            (('allocation', 'assignment_id'), 'stale-attempt'),
+            (('allocation', 'episode'), 999),
+            (('attempt_diagnostics',), None),
+            (('attempt_diagnostics', 'completion', 'known'), False),
+            (('attempt_diagnostics', 'completion', 'value'), False),
+            (('attempt_diagnostics', 'cause'), None),
+            (('attempt_diagnostics', 'cause', 'runtime_id', 'value'), 'other-runtime'),
+            (('attempt_diagnostics', 'cause', 'cessation', 'value'), 'unknown'),
+            (('attempt_diagnostics', 'cause', 'outcome', 'value'), 'ordered-without-outcome'),
+            (('attempt_diagnostics', 'execution', 'runtime_id', 'value'), 'other-runtime'),
+            (('attempt_diagnostics', 'execution', 'execution_runtime', 'value'), 'running'),
+            (('attempt_diagnostics', 'execution', 'token_bound_runtime_id'), {'known': True, 'value': 'other-runtime'}),
+            (('attempt_diagnostics', 'token', 'returned'), {'known': True, 'value': False}),
+            (('attempt_diagnostics', 'token', 'activating'), {'known': True, 'value': True}),
+            (('attempt_diagnostics', 'revoked_container'), {'known': True, 'value': 'other-runtime'}),
+            (('attempt_diagnostics', 'token', 'container'), {'known': True, 'value': 'other-runtime'}),
+        ]
+        for path, value in cases:
+            with self.subTest(path=path, value=value):
+                status = copy.deepcopy(self.status)
+                target = next(s for s in status['jobs'][0]['stages'] if s['kind'] == 'review')
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                self.assertIn('not settled', self.refused(reader=lambda _: status))
+                self.assertUnchanged()
+        status = copy.deepcopy(self.status)
+        status['jobs'][0]['stages'].append(stage('other', 'waiting', runtime=None))
+        self.assertIn('other is waiting', self.refused(reader=lambda _: status))
+        self.assertUnchanged()
 
 
 class WhatIsNotIdentifiedIsNotReplaced(Fixture):
