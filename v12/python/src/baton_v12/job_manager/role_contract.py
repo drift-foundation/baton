@@ -406,11 +406,15 @@ _PROPOSAL100M = dict(_HANDOFF, schema=PROPOSAL100M_CONTRACT_SCHEMA,
                                   if one["name"] == CANDIDATE_OUTPUT else dict(one)
                                   for one in _HANDOFF_OUTPUTS))
 
+DESIGN_TEMPLATE = "baton.v12.job-template.design-code/1"
+DESIGN_CONTRACT_SCHEMA = "baton.v12.development-role-contract.design-code/1"
+_DESIGN = dict(_HANDOFF, schema=DESIGN_CONTRACT_SCHEMA, template=DESIGN_TEMPLATE)
+
 # EVERY REVISION THIS BUILD CARRIES, keyed by its own schema name. Closed, so a
 # descriptor naming a schema that is not a key refuses as a VERSION.
 _REVISIONS = {CONTRACT_SCHEMA: _BASELINE,
               HANDOFF_CONTRACT_SCHEMA: _HANDOFF,
-              PROPOSAL100M_CONTRACT_SCHEMA: _PROPOSAL100M}
+              PROPOSAL100M_CONTRACT_SCHEMA: _PROPOSAL100M, DESIGN_CONTRACT_SCHEMA: _DESIGN}
 
 
 def _authored(revision):
@@ -625,13 +629,13 @@ def check_any_role_contract(document,
 #
 # `/1` IS ABSENT ON PURPOSE AND `contract_for` SAYS SO. Absence is the legacy
 # answer, which is what preserves every Job already resolved against `/1`.
-TEMPLATE_CONTRACTS = (BASELINE_TEMPLATE, HANDOFF_TEMPLATE, PROPOSAL100M_TEMPLATE)
+TEMPLATE_CONTRACTS = (BASELINE_TEMPLATE, HANDOFF_TEMPLATE, PROPOSAL100M_TEMPLATE, DESIGN_TEMPLATE)
 
 # WHICH REVISION EACH BOUND TEMPLATE RESOLVES TO. One entry per bound version,
 # so adding a template without choosing its descriptor is a KeyError at import
 # rather than a deployment resolving a template to nothing.
 _BY_TEMPLATE = {BASELINE_TEMPLATE: _BASELINE, HANDOFF_TEMPLATE: _HANDOFF,
-                PROPOSAL100M_TEMPLATE: _PROPOSAL100M}
+                PROPOSAL100M_TEMPLATE: _PROPOSAL100M, DESIGN_TEMPLATE: _DESIGN}
 
 
 def contract_for(version):
@@ -663,7 +667,7 @@ def is_handoff_capable(version):
     exactly as it did.
     """
     boundaries.text(version, "a job template version")
-    return version in (HANDOFF_TEMPLATE, PROPOSAL100M_TEMPLATE)
+    return version in (HANDOFF_TEMPLATE, PROPOSAL100M_TEMPLATE, DESIGN_TEMPLATE)
 
 
 # -- what this module is held to at import ------------------------------------

@@ -2386,6 +2386,7 @@ class ClaudeAgent:
         # W112029: THE BYTES AS WELL AS THE DOCUMENT, so the ordinary-test
         # observation can name the exact task this turn consumed.
         task, task_bytes = _read_task()
+        task = _approved_design_task(task, handoff_context)
         if contextual is not None and _task_digest(task_bytes) != contextual["task_digest"]:
             raise TaskRefusal("context task bytes disagree with launch")
         scratch = self._scratch()
@@ -2845,6 +2846,9 @@ class ClaudeAgent:
         # the output must be declared, because a response nobody declared is
         # a response nobody can publish.
         response_context = _handoff_context("review")
+        approval_context = response_context
+        if response_context is not None and "request" not in response_context:
+            response_context = None
         response_output, absent = _lifted(absent, RESPONSE_OUTPUT)
         if response_context is not None and response_output is None:
             raise TaskRefusal(
@@ -2855,7 +2859,7 @@ class ClaudeAgent:
                          if response_output is not None else None)
         findings = os.path.join(OUTPUT_ROOT, findings_output["path"])
         logs = os.path.join(OUTPUT_ROOT, logs_output["path"])
-        task = _task()
+        task = _approved_design_task(_task(), approval_context)
         # THE FIRST REVIEW WORKLOAD IS THE PREPARED LINE, EXPLICITLY. Another
         # profile is refused rather than attempted: what a review reads is a
         # frozen checkpoint on a private Git line, and there is no second
@@ -6750,6 +6754,8 @@ def _handoff_context(role):
                         "the delivered owner decision does not answer the "
                         "escalation of the continued request")
         return document
+    if document.get("design_approval") is not None and "request" not in document:
+        return document
     _handoff_message(document.get("request"), "the pending request")
     checkpoint = document.get("checkpoint")
     if type(checkpoint) is not dict \
@@ -8143,3 +8149,20 @@ def _digest(value):
     return "sha256:" + hashlib.sha256(
         json.dumps(value, sort_keys=True,
                    separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _approved_design_task(task, context):
+    if context is None or context.get('design_approval') is None:
+        return task
+    receipt = context['design_approval']
+    if not isinstance(receipt, dict) or receipt.get('job_id') != context.get('job_id'):
+        raise TaskRefusal('design approval names a different Job')
+    assignment = receipt.get('assignment')
+    if not isinstance(assignment, dict) or set(assignment) != {'statement', 'scope', 'verification'}:
+        raise TaskRefusal('design approval must carry the implementation assignment')
+    if not isinstance(assignment['verification'], list) or not assignment['verification'] or not all(isinstance(word, str) and word for word in assignment['verification']):
+        raise TaskRefusal('design approval must carry verification argv')
+    instructions = assignment['statement'] + '\nSelected work and test scope: ' + json.dumps(assignment['scope'], sort_keys=True)
+    instructions += '\nImplement the independently reviewed design retained in this workspace. Approved checkpoint and verdict: ' + json.dumps(receipt['design'], sort_keys=True)
+    instructions += '\nFrozen owner rulings: ' + json.dumps(receipt['rulings'], sort_keys=True)
+    return dict(task, instructions=instructions, verification=assignment['verification'])

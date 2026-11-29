@@ -508,3 +508,31 @@ work. Answers remain recorded awaiting delivery until the manager resumes the
 same Job. These commands share `job_manager.main_thread` with library clients.
 
 Each attempt may show an inbox sequence: delivery only, with comprehension and action unknown. This is the last fetched sequence claimed by the worker and validated against manager publications, not a scheduling signal. An absent member means no fetch evidence is recorded.
+
+### Design approval
+
+Jobs created with `baton.v12.job-template.design-code/1` show **Awaiting design
+approval** after independent design acceptance, with the reviewed revision and
+approval epoch. **Design approved** means the receipt is committed and the code
+continuation is pending; it does not mean a runtime has launched. A pre-launch
+replacement or withdrawal on a bound ruling chain returns the headline to
+**Awaiting design approval**. Status and TUI share this interpretation.
+
+The JSON `design_approval` member retains the approval receipt, current epoch,
+recorded invalidation message IDs, opened episode identities and launch
+authorization. The receipt's design verdict remains separate from the current
+code stage's `review_verdict`. Inspect/propose with `manager design-proposal`
+and approve the displayed JSON with `manager approve-design` (see QUICKSTART).
+An exact historical retry returns its receipt without changing this status.
+
+To withdraw a standing ruling through the owner CLI:
+
+```sh
+baton-v12-stack manager thread withdraw --instance /absolute/instance/instance.json \
+  --job JOB_UUID --operation stable-withdrawal-id --supersedes RULING_MESSAGE_ID
+```
+
+Each replacement/withdrawal event has its own stable operation identity. Retrying
+it across restart does not advance the epoch again. In A0 → B1 → A2, restoring
+A0's text at A2 still requires fresh approval at epoch 2. A same-text ruling that
+replaces nothing is unrelated and does not invalidate the approval.

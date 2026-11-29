@@ -1132,7 +1132,16 @@ def status(store, operations, *, observed_at):
             # W385263 / M386422: the owner's integration receipt, read from
             # this Job store alone, so DONE needs no serving process.
             **_integration_of(store, job["job_id"])))
+    from . import design_approval
     for job in jobs:
+        if design_approval.selected(store, job['job_id']):
+            state = design_approval.continuation(store, job['job_id'])
+            verdicts = [stage.get('review_verdict') for stage in job['stages'] if stage['kind'] == 'review']
+            accepted = next((v for v in verdicts if v and v['disposition'] == 'accepted'), None)
+            if state is not None:
+                job['design_approval'] = state
+            elif accepted:
+                job['design_approval'] = {'epoch': 0, 'receipt': None, 'opened': None, 'launched': None, 'design': accepted}
         questions = snapshot["owner_questions"][job["job_id"]]
         if questions:
             job["owner_questions"] = questions

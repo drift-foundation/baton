@@ -122,6 +122,12 @@ def _job_headline(job, phases):
         if job["cancellation"].get("shutdown") == "complete":
             return "CANCELLED", "Cancellation shutdown complete: every target has settled and nothing further is admitted."
         return "CANCELLATION REQUESTED", ""
+    approval = job.get('design_approval')
+    if isinstance(approval, dict) and approval.get('launched') is None:
+        receipt = approval.get('receipt')
+        if receipt is None or receipt['epoch'] != approval['epoch']:
+            return "Awaiting design approval", "Approval epoch " + str(approval['epoch']) + "; reviewed revision " + str((receipt or approval).get('design', {}).get('head', (receipt or approval).get('design', {}).get('head_object', 'unknown')))
+        return "Design approved", "Pending code continuation at epoch " + str(approval['epoch'])
     if manual_open and _mapping(job.get("budget")).get("expired") is True:
         return "BUDGET EXHAUSTED", "The Job wall budget has expired; further phase starts are refused."
     if any(phase["execution_position"] == "in progress" for phase in phases):

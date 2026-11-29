@@ -103,7 +103,7 @@ def check_authority(value, *, what):
 # constraint is the only thing that moves -- which is why `REBUILT_OBJECTS`
 # names them and `store._created_name` is told, instead of this step
 # pretending to be a create.
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 # W197661 review 2026-09-18T02-59-56Z [R2]: `deferrals` was in `SCHEMA` and in
 # the migration and NOT here, and `JobStore`'s required-table validation reads
@@ -136,6 +136,18 @@ TEMPLATE_JOB_STATES = ("intended", "created")
 
 # Each named assignment owns one immutable selection and its disposition.
 # Their union is the owner-paced wall budget, including time waiting for capacity.
+_DESIGN_APPROVAL = """
+CREATE TABLE design_continuations (
+ job_id TEXT PRIMARY KEY REFERENCES jobs(job_id),
+ epoch INTEGER NOT NULL CHECK(epoch >= 0),
+ receipt TEXT NOT NULL,
+ chains TEXT NOT NULL,
+ invalidations TEXT NOT NULL,
+ opened TEXT,
+ launched TEXT
+);
+"""
+
 _MANUAL_SCHEMA = """
 CREATE TABLE manual_jobs (
   job_id TEXT PRIMARY KEY,
@@ -765,7 +777,7 @@ CREATE UNIQUE INDEX template_jobs_one_submission
   ON template_jobs (submission_id);
 CREATE INDEX template_jobs_by_state
   ON template_jobs (state, intended_at);
-""" + _MANUAL_SCHEMA + _MANUAL_FREEZE + _CREATION_REQUESTS
+""" + _MANUAL_SCHEMA + _MANUAL_FREEZE + _CREATION_REQUESTS + _DESIGN_APPROVAL
 
 # version already recorded -> the statements that carry it to the next one.
 #
@@ -783,6 +795,7 @@ CREATE INDEX template_jobs_by_state
 # An entry that does not exist is a version this build refuses to migrate, so
 # the key has to be present even though its text is empty.
 MIGRATIONS = {
+    13: _DESIGN_APPROVAL,
     10: _MANUAL_SCHEMA,
     11: _MANUAL_FREEZE,
     12: _CREATION_REQUESTS,

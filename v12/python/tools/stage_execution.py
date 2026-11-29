@@ -1574,6 +1574,12 @@ class StageComposition:
             jobs, deployment.control, deployment.authority, role=self.role,
             job_id=job_id, stage_id=stage["stage_id"],
             episode=stage["episode"])
+        from baton_v12.job_manager import design_approval
+        approval = design_approval.continuation(jobs, job_id)
+        if approval is not None and approval['opened'] is not None:
+            if document is None:
+                document = {"schema": native_handoffs.CONTEXT_SCHEMA, "role": self.role, "job_id": job_id}
+            document['design_approval'] = approval['receipt']
         if document is not None:
             # JOURNALLED UNDER THE ATTEMPT (review 2026-11-20T19-39-15Z R3):
             # what this attempt was told is the host's durable fact about it,
@@ -2414,11 +2420,20 @@ class StageComposition:
         fence = self._fence_operation(answered)
         if fence is None:
             return None
+        from baton_v12.job_manager import design_approval
+        design_review = (self.role == "review" and answered.get("outcome") == "accepted"
+                         and design_approval.selected(deployment.jobs, stage["job_id"])
+                         and design_approval.continuation(deployment.jobs, stage["job_id"]) is None)
+        target = self._next_route(worker, answered)
+        if design_review:
+            checkpoint = review_cycles.checkpoint_of(deployment.control, answered["checkpoint_id"])
+            writer = review_cycles.writer_of(deployment.control, checkpoint["writer_id"])
+            target = self._claim_route(writer["runtime_attempt_id"])
         return worker.handoff(
             expect=assignment, attempt_id=attempt_id,
             fence_operation_id=fence,
             from_route=self._claim_route(attempt_id),
-            to_route=self._next_route(worker, answered))
+            to_route=target)
 
     def _claim_route(self, attempt_id):
         """The one route this attempt's own committed claim was authorized on.
@@ -5489,6 +5504,8 @@ class StageExecution:
         if self.deployment is not None:
             from baton_v12.job_manager import main_thread
             main_thread.reconcile(self.deployment.jobs, self.deployment.control, self.authority)
+            from baton_v12.job_manager import design_approval
+            design_approval.reconcile(self.deployment.jobs, self.deployment.control)
         return result
 
     def _inbox_tick(self):
@@ -5738,6 +5755,9 @@ class StageExecution:
         """Drive one claimed stage into its own accepted composition."""
         if stage.get("kind") == "integration":
             return self.integrator.run(stage, job)
+        from baton_v12.job_manager import design_approval
+        if self.deployment is not None:
+            design_approval.authorize_launch(self.deployment.jobs, stage)
         return self.pooled.launch(stage, job)
 
     def conclude(self, stage, job):

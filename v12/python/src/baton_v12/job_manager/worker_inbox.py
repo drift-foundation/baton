@@ -40,6 +40,8 @@ def _entry(entry):
     if kind in (main_thread.RULING, main_thread.DECISION) and "supersedes" in entry:
         kind = main_thread.RULING
         body = {"text": body, "supersedes": entry["supersedes"]}
+        if entry.get("withdrawal"):
+            body["withdrawal"] = True
     return {"message_id": entry["message_id"], "author": entry["author"],
             "kind": kind, "body": body, "phase": None if entry.get("phase") is None else entry["phase"].rsplit("/", 1)[-1]}
 

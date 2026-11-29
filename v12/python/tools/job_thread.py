@@ -13,7 +13,7 @@ def main(argv=None, *, clock=None, stream=None):
     from tools.manual_job import _owner_actor
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", nargs="?", default="read", choices=("read", "note", "ruling", "answer"))
+    parser.add_argument("action", nargs="?", default="read", choices=("read", "note", "ruling", "withdraw", "answer"))
     parser.add_argument("--instance", required=True)
     parser.add_argument("--job", required=True)
     parser.add_argument("--thread", default="main", choices=("main",))
@@ -27,11 +27,11 @@ def main(argv=None, *, clock=None, stream=None):
     args = parser.parse_args(argv)
     if args.standing and args.action != "answer":
         parser.error("--standing applies to a targeted answer")
-    if args.supersedes and args.action != "ruling" and not args.standing:
+    if args.supersedes and args.action not in ("ruling", "withdraw") and not args.standing:
         parser.error("--supersedes requires a ruling or standing answer")
-    if args.action != "read" and not args.body:
+    if args.action not in ("read", "withdraw") and not args.body:
         parser.error("note, ruling and answer require --body")
-    if args.action in ("note", "ruling") and not args.operation:
+    if args.action in ("note", "ruling", "withdraw") and not args.operation:
         parser.error("note and ruling require a stable --operation for safe retries")
     if args.action == "answer" and not all((args.request, args.phase, args.checkpoint)):
         parser.error("answer requires --request, --phase and --checkpoint")
@@ -47,6 +47,10 @@ def main(argv=None, *, clock=None, stream=None):
             elif args.action == "ruling":
                 main_thread.ruling(jobs, authority, args.job, args.body, actor=actor, operation_id=args.operation,
                                    supersedes=args.supersedes, thread=args.thread)
+            elif args.action == "withdraw":
+                if len(args.supersedes) != 1:
+                    parser.error("withdraw requires exactly one --supersedes message ID")
+                main_thread.withdraw(jobs, authority, args.job, args.supersedes[0], actor=actor, operation_id=args.operation)
             elif args.action == "answer":
                 main_thread.answer(jobs, authority, args.job, args.request, args.body, phase=args.phase, checkpoint_id=args.checkpoint, actor=actor, thread=args.thread, standing=args.standing, supersedes=args.supersedes)
             result = main_thread.read(jobs, authority, args.job, thread=args.thread)

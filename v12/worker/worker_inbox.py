@@ -113,7 +113,7 @@ def rulings(after=0, *, command_root=None):
         raise ValueError('cursor beyond this attempt inbox')
     for entry in entries:
         if entry['message_id'] not in replaced:
-            entry['status'] = 'active'
+            entry['status'] = 'withdrawn' if entry['body'].get('withdrawal') else 'active'
     return {'entries': entries, 'last_sequence': last}
 
 

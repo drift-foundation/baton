@@ -1,0 +1,417 @@
+"""SCH-2n deterministic joined acceptance; no Docker or live provider calls."""
+import copy
+import json
+import os
+from pathlib import Path
+from unittest import mock
+
+from baton_v12.contracts import ContractRefusal, canonical_text
+from baton_v12.job_manager import design_approval as approval, episodes, main_thread, sweep, role_contract
+from baton_v12.worker_manager import review_cycles
+from tests.tools import test_native_handoffs as fixture
+
+
+class DesignApproval(fixture.HandoffJobCase):
+    def setUp(self):
+        super().setUp()
+        from baton_v12.worker_manager import exchange
+        self.published_commands = []
+        self.invocations = []
+        publish = exchange.publish_command
+        def observed(delivery, document):
+            result = publish(delivery, document)
+            if result['published']:
+                self.published_commands.append(dict(document, command_digest=result['command_digest']))
+            return result
+        patch = mock.patch.object(exchange, 'publish_command', observed)
+        patch.start()
+        self.addCleanup(patch.stop)
+        from tools import instance
+        root = Path(self.root, 'owner-instance')
+        root.mkdir(mode=0o700)
+        self.job_id = "5ecfbab5-f5ed-4c64-b756-4799615c5231"
+        self.places = instance.layout(root)
+        Path(self.places['stores']).mkdir()
+        # Relocate before opening any execution stores. All clients and the
+        # manager use these exact files; no authority data is fabricated.
+        os.rename(self.authority_path, self.places['authority_store'])
+        self.authority_path = self.places['authority_store']
+        self.config['authority_store'] = self.authority_path
+        self.job_path = self.places['job_store']
+        self.control_path = self.places['control_store']
+        Path(self.places['distro']).mkdir()
+        Path(self.places['command']).write_text('fixture runtime identity; never executed\n')
+        Path(self.places['install_inputs']).write_text(json.dumps({'owner_participant': fixture.OWNER}))
+        instance.create(self.places['instance'], instance.emit(root, authority_uuid=self.config['authority_uuid'],
+            identity={'fixture': True}, runtime=instance.manifest(self.places['distro']), now=fixture.fixtures.NOW))
+
+    def provider(self, edits=None, status=0):
+        run = super().provider(edits, status)
+        def observed(argv, **options):
+            self.invocations.append(list(argv))
+            return run(argv, **options)
+        return observed
+
+    def cli(self, action, document):
+        import subprocess
+        import sys
+        path = Path(self.root, 'approval-input.json')
+        path.write_text(json.dumps(document))
+        code = "from tools.job_manager import main; import sys; raise SystemExit(main(sys.argv[1:], clock=lambda: '" + fixture.fixtures.NOW + "'))"
+        result = subprocess.run([sys.executable, '-B', '-c', code, action, '--instance', self.places['instance'],
+            '--job', self.job_id, '--document', str(path)], capture_output=True, text=True, timeout=30, env=dict(os.environ, PYTHONPATH=os.pathsep.join((str(Path(__file__).resolve().parents[2]), str(Path(__file__).resolve().parents[2] / 'src')))))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def started_design(self, *, ordinary=False):
+        import io
+        from types import SimpleNamespace
+        from tools import bootstrap, job_manager, stage_execution
+        from baton_v12.job_manager import creation
+        # Real creation and real installed binding publication, all under the
+        # disposable fixture root. Only engine/provider execution is fake.
+        document = self.bootstrap_document()
+        document['state_root'] = self.places['destination']
+        document['owner_participant'] = fixture.OWNER
+        configured = super().composed_document(line_declared_base=self.base)
+        document['workers'] = [dict(worker, participant=worker['deployment']['participant']) for worker in configured['workers']]
+        document['jobs'][0]['source_worker_id'] = 'implementation-worker'
+        bootstrap.persist_identity(bootstrap.layout(document['state_root']), self.config['authority_uuid'])
+        Path(self.places['install_inputs']).write_text(json.dumps(document))
+        bootstrap.prepare(document, stream=io.StringIO())
+        job, control = self.stores('design-create')
+        result = io.StringIO()
+        argv = ['--store', self.job_path, '--incarnation', 'creation-client', '--authority-uuid', self.config['authority_uuid'],
+            'create', '--instance', self.places['destination'], '--control', self.control_path, '--authority', self.authority_path,
+            '--task', 'design-code', '--job-id', self.job_id, '--request-file', str(Path(self.root, 'creation.json')),
+            '--statement', 'Write DESIGN.md and submit it for independent review.', '--acceptance', 'Review the exact design.',
+            '--work-scope', 'DESIGN.md', '--work-scope', 'harness.py', '--template', role_contract.HANDOFF_TEMPLATE if ordinary else role_contract.DESIGN_TEMPLATE]
+        import contextlib
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(job_manager.main(argv, clock=lambda: fixture.fixtures.NOW, stream=result), 0)
+        created = creation.created_job_of(job, self.job_id)
+        self.work = created['work_id']
+        self.engine = self.quiescing()
+        self.created_configuration = json.loads(Path(self.places['deployment']).read_text())
+        composed = stage_execution.operations_from(self.created_configuration, job, control, engine_run=self.engine,
+            credential_provider=lambda *_: self.secret, clock=lambda: fixture.fixtures.NOW, checkout=self.checkout)
+        self.addCleanup(composed.close)
+        self._composed = composed
+        self.drive(job, composed, 'implementation', 'waiting')
+        attempt = self.only_attempt(composed, 'implementation')
+        return SimpleNamespace(job=job, control=control, composed=composed, attempt_id=attempt,
+            roots=self.mounted(composed, 'implementation', attempt))
+
+    def composed_document(self, **members):
+        if hasattr(self, 'created_configuration'):
+            return self.created_configuration
+        return super().composed_document(**members)
+
+    def reconnected(self, held):
+        held.job.close()
+        held.control.close()
+        held.job, held.control = self.stores('design-restart')
+        return super().reconnected(held)
+
+    def starts(self):
+        return [v for v in self.engine.vectors if v[1] == 'start']
+
+    def job_execution_for(self, role, attempt_id):
+        from baton_v12.job_manager import scheduler, submission
+        worker = self.worker_of(self._composed, role)
+        jobs = worker.stage.deployment.jobs
+        allocation = scheduler.allocation_of(jobs, attempt_id)
+        stage = next(dict(s) for s in submission.stage_rows(jobs) if s['stage_id'] == allocation['stage_id'])
+        stage['attempt_id'] = attempt_id
+        return worker._job_execution(stage)
+
+    def line(self, held):
+        deployment = self.deployment_of(held)
+        return review_cycles.line_of(held.control, deployment.line_for(self.job_id)['line_id'])
+
+    def reviewed_design(self, *, ordinary=False):
+        held = self.started_design(ordinary=ordinary)
+        self.assertEqual(self.turn(held.control, 'implementation', held.attempt_id, held.roots,
+            edits={'harness.py': "print('design')\n", 'DESIGN.md': 'Approved design bytes.\n'}), 0)
+        self.drive(held.job, held.composed, 'implementation', 'completed')
+        self.drive(held.job, held.composed, 'review', 'waiting')
+        held.review = self.only_attempt(held.composed, 'review')
+        self.assertEqual(self.turn(held.control, 'review', held.review, self.mounted(held.composed, 'review', held.review),
+            edits={'review-report.json': json.dumps({'schema': 'baton.review-report/1', 'verdict': 'accepted', 'findings': 'design independently checked'})}), 0)
+        self.drive(held.job, held.composed, 'review', 'completed')
+        self.a = self.authority()
+        self.actor = dict(authority_uuid=self.a.authority_uuid, participant=fixture.OWNER,
+                          principal=self.a.principal_of(fixture.OWNER), uid=os.getuid())
+        self.held = held
+        self.design_starts = len(self.starts())
+        self.design_commands = len(self.published_commands)
+        self.design_work = self.work
+        self.assignment = dict(statement='Implement the approved design.', scope={'work': ['harness.py'], 'tests': ['tests']}, verification=['python3', '-c', 'print("verified code")'])
+        return held
+
+    def propose(self):
+        return approval.proposal(self.held.job, self.held.control, self.job_id, self.assignment)
+
+    def approve(self, request=None, actor=None):
+        return approval.approve(self.held.job, self.held.control, self.a, request or self.propose(), actor=actor or self.actor)
+
+    def ticks(self, n=3):
+        for _ in range(n):
+            sweep(self.held.job, self.held.composed, now=fixture.fixtures.NOW)
+
+    def code_turn(self, held):
+        self.assertEqual(self.turn(held.control, 'implementation', held.resumed, held.resumed_roots,
+            edits={'harness.py': "print('approved code')\n"}), 0)
+        self.assertEqual(self.effects(), dict.fromkeys(('episodes', 'attempts', 'reservations', 'commands', 'launches', 'provider_calls'), 1))
+
+    def effects(self):
+        from baton_v12.job_manager import scheduler
+        return dict(episodes=len(episodes.episodes_of(self.held.job, self.job_id + '/implementation')) - 1,
+            attempts=self.held.control._connection.execute('SELECT count(*) FROM attempts').fetchone()[0] - 2,
+            reservations=len(scheduler.allocation_rows(self.held.job)) - 2,
+            commands=len(self.published_commands) - self.design_commands,
+            launches=len(self.starts()) - self.design_starts, provider_calls=len(self.prompts) - 2)
+
+    def assert_zero(self):
+        self.assertEqual(episodes.live_of(self.held.job, self.job_id + '/implementation')['episode'], 1)
+        self.assertEqual(self.effects(), dict.fromkeys(('episodes', 'attempts', 'reservations', 'commands', 'launches', 'provider_calls'), 0))
+        self.assertEqual(len(self.prompts), 2)
+        self.assertEqual(len(self.starts()), self.design_starts)
+        self.assertEqual(len(self.published_commands), self.design_commands)
+        from baton_v12.job_manager import scheduler
+        self.assertEqual(len(scheduler.allocation_rows(self.held.job)), 2)
+        self.assertEqual(self.held.control._connection.execute('SELECT count(*) FROM attempts').fetchone()[0], 2)
+
+    def rule(self, operation, body, supersedes=()):
+        return main_thread.ruling(self.held.job, self.a, self.job_id, body, actor=self.actor, operation_id=operation, supersedes=supersedes)
+
+    def test_approval_restart_before_dispatch(self):
+        held = self.reviewed_design()
+        from baton_v12.job_manager import reading
+        from tools import job_observation, job_tui, job_viewer
+        status = reading.read_status(self.job_path, authority_uuid=self.a.authority_uuid,
+            incarnation='status', clock=lambda: fixture.fixtures.NOW, control_store=self.control_path)
+        view = job_observation.job_view(status, status['jobs'][0])
+        self.assertEqual(view['headline'], 'Awaiting design approval')
+        self.assertIn('Awaiting design approval', str(job_tui.frame(job_tui.State(), job_viewer.Snapshot(status, received_at=0), 0, 0, 30, 300)))
+        earlier = self.rule('prior-rule', 'Original scope note')
+        self.rule('current-rule', 'Implement within the approved scopes.', [earlier['message_id']])
+        expected = self.propose()
+        self.assertEqual(self.cli('design-proposal', self.assignment), expected)
+        receipt = self.cli('approve-design', expected)
+        self.assert_zero()
+        # The post-commit seam belongs to the approval owner, and no code
+        # effect is hidden in it. Exact replay never reaches it again.
+        with mock.patch.object(approval, 'after_commit', side_effect=AssertionError('replay reached commit')):
+            self.assertEqual(self.approve(expected), receipt)
+        self.assertEqual(approval.continuation(held.job, self.job_id)['receipt'], receipt)
+        print('SCH-2n post-commit ' + json.dumps(dict(receipt=receipt, effects=self.effects()), sort_keys=True))
+        held.composed.close()
+        self.reconnected(held)
+        self.assertEqual(canonical_text(self.cli('approve-design', expected)), canonical_text(receipt))
+        self.resumed(held)
+        self.assertEqual(len(self.starts()) - self.design_starts, 1)
+        self.assertEqual(len(self.published_commands) - self.design_commands, 1)
+        self.assertEqual(self.published_commands[-1]['attempt_id'], held.resumed)
+        from baton_v12.job_manager import scheduler
+        allocation = scheduler.allocation_of(held.job, held.resumed)
+        self.assertEqual(allocation['episode'], 2)
+        self.assertEqual(held.job._connection.execute('SELECT work_id FROM stages WHERE stage_id = ?', (allocation['stage_id'],)).fetchone()[0], self.design_work)
+        context = json.loads(Path(held.resumed_roots['inputs'], 'handoff.json').read_text())
+        self.assertEqual(context['design_approval'], receipt)
+        self.ticks()
+        held.composed.close()
+        self.reconnected(held)
+        self.ticks()
+        self.assertEqual(len(self.starts()) - self.design_starts, 1)
+        self.assertEqual(sum(c['attempt_id'] == held.resumed for c in self.published_commands), 1)
+        self.assertEqual(Path(self.line(held)['line_path'], 'DESIGN.md').read_text(), 'Approved design bytes.\n')
+        self.assertEqual(review_cycles.writer_for_attempt(held.control, attempt_id=held.resumed,
+            generation=self.deployment_of(held).generation_of(held.resumed))['based_checkpoint_id'], receipt['design']['checkpoint_id'])
+        self.assertEqual(self.turn(held.control, 'implementation', held.resumed, held.resumed_roots,
+            edits={'harness.py': "print('implemented')\n"}), 0)
+        self.assertIn('Implement the approved design.', self.prompts[-1])
+        self.assertEqual(len(self.prompts), 3)
+        self.assertIn(self.assignment['verification'], self.invocations)
+        self.assertEqual(set(self.effects().values()), {1})
+        print('SCH-2n first code effect ' + json.dumps(dict(job_id=self.job_id, work_id=self.design_work, attempt_id=held.resumed, command=self.published_commands[-1], effects=self.effects()), sort_keys=True))
+        self.ticks()
+        self.assertEqual(canonical_text(self.approve(expected)), canonical_text(receipt))
+        self.assertEqual(len(self.attempts_of(held, 'implementation')), 1)
+        design_verdict = review_cycles.verdict_of(held.control, receipt['design']['verdict_id'])
+        self.assertEqual(design_verdict['checkpoint_id'], receipt['design']['checkpoint_id'])
+        self.drive(held.job, held.composed, 'review', 'waiting')
+        reviewer = self.only_attempt_of(held.composed, 'review', exclude=held.review)
+        self.assertEqual(self.turn(held.control, 'review', reviewer, self.mounted(held.composed, 'review', reviewer),
+            edits={'review-report.json': json.dumps({'schema': 'baton.review-report/1', 'verdict': 'changes-requested', 'findings': 'Correct the code.'})}), 0)
+        self.drive(held.job, held.composed, 'implementation', 'waiting', ticks=12)
+        correction = self.only_attempt_of(held.composed, 'implementation', exclude=held.resumed)
+        self.assertEqual(self.turn(held.control, 'implementation', correction, self.mounted(held.composed, 'implementation', correction),
+            edits={'harness.py': "print('corrected code')\n"}), 0)
+        self.drive(held.job, held.composed, 'review', 'waiting', ticks=12)
+        final = self.only_attempt_of(held.composed, 'review', exclude=reviewer)
+        self.assertEqual(self.turn(held.control, 'review', final, self.mounted(held.composed, 'review', final),
+            edits={'review-report.json': json.dumps({'schema': 'baton.review-report/1', 'verdict': 'accepted', 'findings': 'Code independently checked.'})}), 0)
+        self.drive(held.job, held.composed, 'review', 'completed')
+        from baton_v12.job_manager import review_verdicts
+        code_verdict = review_verdicts.matching(held.control, attempt_id=final, generation=self.deployment_of(held).generation_of(final))
+        self.assertEqual(code_verdict['disposition'], 'accepted')
+        print('SCH-2n independent verdicts ' + json.dumps(dict(design_verdict_id=design_verdict['verdict_id'], design_checkpoint_id=design_verdict['checkpoint_id'], code_verdict=code_verdict), sort_keys=True))
+        self.assertNotEqual(code_verdict['checkpoint_id'], design_verdict['checkpoint_id'])
+        self.assertEqual(review_cycles.verdict_of(held.control, receipt['design']['verdict_id']), design_verdict)
+        self.assertEqual(sum(c['attempt_id'] == held.resumed for c in self.published_commands), 1)
+
+
+    def test_precommit_rollback(self):
+        self.reviewed_design()
+        with mock.patch.object(approval, 'before_commit', side_effect=RuntimeError('precommit cut')):
+            with self.assertRaises(RuntimeError):
+                self.approve()
+        self.assertIsNone(approval.continuation(self.held.job, self.job_id))
+        self.assertEqual(self.operations(self.held.job, approval.APPROVE), 0)
+        self.assert_zero()
+        request = self.propose()
+        with mock.patch.object(approval, 'after_commit', side_effect=RuntimeError('committed before reply')):
+            with self.assertRaises(RuntimeError):
+                self.approve(request)
+        committed = approval.continuation(self.held.job, self.job_id)['receipt']
+        self.assert_zero()
+        self.assertEqual(self.cli('approve-design', request), committed)
+
+    def test_concurrent_approval_and_conflicts(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from baton_v12.job_manager import JobStore
+        from baton_v12.worker_manager import ControlStore
+        from baton_v12.authority import Authority
+        self.reviewed_design()
+        request = self.propose()
+        def client():
+            with JobStore.open(self.job_path, authority_uuid=self.a.authority_uuid, incarnation='concurrent', clock=lambda: fixture.fixtures.NOW) as jobs:
+                with ControlStore.open_readonly(self.control_path, incarnation='reader', clock=lambda: fixture.fixtures.NOW) as control:
+                    with Authority.open_readonly(self.authority_path, expected_authority_uuid=self.a.authority_uuid) as authority:
+                        return approval.approve(jobs, control, authority, request, actor=self.actor)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: client(), range(2)))
+        self.assertEqual(canonical_text(results[0]), canonical_text(results[1]))
+        self.assertEqual(self.operations(self.held.job, approval.APPROVE), 1)
+        for member, value in [('statement', 'conflicting task'), ('verification', ['false']), ('scope', {'work': ['other'], 'tests': []})]:
+            changed = copy.deepcopy(request)
+            changed['assignment'][member] = value
+            with self.assertRaises(ContractRefusal) as error:
+                self.approve(changed)
+            self.assertIn(results[0]['receipt_id'], str(error.exception))
+        self.assert_zero()
+
+    def test_unauthorized_or_stale(self):
+        self.reviewed_design()
+        request = self.propose()
+        wrong = dict(self.actor, participant=fixture.REVIEWER, principal=self.a.principal_of(fixture.REVIEWER))
+        with self.assertRaises(ContractRefusal):
+            self.approve(request, wrong)
+        for field, value in [('head', '0' * 40), ('verdict_id', 'verdict-foreign'), ('checkpoint_id', 'checkpoint-foreign'), ('work_id', 'foreign-work')]:
+            changed = copy.deepcopy(request)
+            changed['design'][field] = value
+            with self.assertRaises(ContractRefusal):
+                self.approve(changed)
+        with self.assertRaises(ContractRefusal):
+            self.approve(dict(request, epoch=5))
+        self.assertIsNone(approval.continuation(self.held.job, self.job_id))
+        self.assert_zero()
+
+    def test_replacement_chain_restart_and_reapproval(self):
+        held = self.reviewed_design()
+        a0 = self.rule('A0', 'Original text')
+        original = self.propose()
+        r0 = self.approve(original)
+        b1 = self.rule('B1', 'Replacement', [a0['message_id']])
+        delayed = self.propose()
+        a2 = self.rule('A2', 'Original text', [b1['message_id']])
+        held.composed.close()
+        self.reconnected(held)
+        self.assertEqual(self.rule('B1', 'Replacement', [a0['message_id']]), b1)
+        self.assertEqual(self.rule('A2', 'Original text', [b1['message_id']]), a2)
+        self.assertEqual(approval.continuation(held.job, self.job_id)['epoch'], 2)
+        with self.assertRaises(ContractRefusal):
+            self.approve(delayed)
+        self.assertEqual(self.approve(original), r0)
+        self.ticks()
+        self.assert_zero()
+        fresh = self.propose()
+        self.assertEqual([r['message_id'] for r in fresh['rulings']], [a2['message_id']])
+        r2 = self.approve(fresh)
+        self.assertNotEqual(r2['receipt_id'], r0['receipt_id'])
+        self.resumed(held)
+        self.assertEqual(self.approve(original), r0)
+        self.assertEqual(self.approve(fresh), r2)
+        self.code_turn(held)
+        self.assertEqual(len(self.attempts_of(held, 'implementation')), 1)
+
+    def test_withdrawal_before_launch(self):
+        held = self.reviewed_design()
+        bound = self.rule('bound', 'Must be approved')
+        request = self.propose()
+        original = self.approve(request)
+        authorize = approval.authorize_launch
+        withdrawals = []
+        def invalidate(store, stage):
+            if stage['kind'] == 'implementation' and stage['episode'] == 2:
+                withdrawals.append(main_thread.withdraw(store, self.a, self.job_id, bound['message_id'], actor=self.actor, operation_id='withdraw'))
+            return authorize(store, stage)
+        with mock.patch.object(approval, 'authorize_launch', invalidate):
+            self.ticks(6)
+        self.assertTrue(withdrawals)
+        withdrawn = withdrawals[0]
+        self.assertEqual(len(self.starts()), self.design_starts)
+        self.assertEqual(len(self.prompts), 2)
+        held.composed.close()
+        self.reconnected(held)
+        self.assertEqual(main_thread.withdraw(held.job, self.a, self.job_id, bound['message_id'], actor=self.actor, operation_id='withdraw'), withdrawn)
+        self.ticks()
+        self.assertEqual(len(self.starts()), self.design_starts)
+        self.assertEqual(len(self.prompts), 2)
+        self.assertEqual(self.approve(request), original)
+        self.assertEqual(self.propose()['epoch'], 1)
+        self.assertEqual(self.propose()['rulings'], [])
+        self.approve()
+        self.resumed(held)
+        self.code_turn(held)
+        import worker_inbox
+        # Inspect the actual delivered inbox, through the worker reader.
+        commands = [p.parent for p in Path(self.config['launch_home']).rglob('.inbox.json') if json.loads(p.read_text())['attempt_id'] == held.resumed]
+        self.assertEqual(len(commands), 1)
+        page = worker_inbox.rulings(command_root=str(commands[0]))
+        self.assertFalse([r for r in page['entries'] if r['status'] == 'active'])
+
+    def test_unrelated_same_text_ruling(self):
+        held = self.reviewed_design()
+        self.rule('bound', 'Same text')
+        request = self.propose()
+        original = self.approve(request)
+        other = self.rule('unrelated', 'Same text')
+        self.assertEqual(approval.continuation(held.job, self.job_id)['epoch'], 0)
+        self.assertEqual(self.approve(request), original)
+        self.resumed(held)
+        from baton_v12.job_manager import worker_inbox
+        page = worker_inbox.read(held.job, self.a, self.job_id)
+        self.assertIn(other['message_id'], [r['message_id'] for r in page['entries']])
+        context = json.loads(Path(held.resumed_roots['inputs'], 'handoff.json').read_text())
+        self.assertEqual(context['design_approval']['rulings'], original['rulings'])
+        self.code_turn(held)
+        self.assertIn(other['message_id'], self.prompts[-1])
+
+    def test_ordinary_template_unchanged(self):
+        from baton_v12.job_manager import templates
+        from baton_v12.contracts import digest
+        # Frozen documents measured from checkpoint a0930310, before SCH-2n.
+        expected = ['83a737b83b7615981e1437895ceb0ddb5ba8a13fd47097366e817135a308c1eb',
+                    '2388d55d0a469efec272bb0f67bfa3ec2b5c3d6c8c8afbd3d5f244117ae4e2fe',
+                    '0589d8544907d5753688a234addfb879760691c41c687805c243a98b0cc3240b',
+                    '53ddac5c23e3b8065ff1579f65e6240978e608b59b2c853418b514262d51ed35']
+        for number, value in enumerate(expected, 1):
+            self.assertEqual(digest(templates.template_document('baton.v12.job-template.implementation-review/' + str(number))), 'sha256:' + value)
+        held = self.reviewed_design(ordinary=True)
+        with self.assertRaises(ContractRefusal):
+            self.propose()
+        self.ticks()
+        self.assertIsNone(approval.continuation(held.job, self.job_id))
+        self.assertEqual(episodes.live_of(held.job, self.job_id + '/implementation')['episode'], 1)

@@ -178,7 +178,8 @@ sys.addaudithook(audit)
 raise SystemExit(job_manager.main(sys.argv[1:]))
 """
         done = subprocess.run([sys.executable, '-B', '-c', code, 'thread', '--instance', places['instance'], '--job', 'job-a', *args],
-                              capture_output=True, text=True, timeout=30)
+                              capture_output=True, text=True, timeout=30,
+                              env=dict(os.environ, PYTHONPATH=os.pathsep.join((str(Path(__file__).resolve().parents[2]), str(Path(__file__).resolve().parents[2] / "src")))))
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 

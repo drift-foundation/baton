@@ -89,7 +89,7 @@ def read(store, authority, job_id, *, thread=None):
     ordered = [entry for _, entry in sorted(entries, key=lambda pair: pair[0])]
     rulings = [entry for entry in ordered if entry["kind"] in (DECISION, RULING) and "supersedes" in entry]
     replaced = {target for ruling in rulings for target in ruling["supersedes"]}
-    return {"rulings": [dict(ruling, status="superseded" if ruling["message_id"] in replaced else "active") for ruling in rulings],
+    return {"rulings": [dict(ruling, status="superseded" if ruling["message_id"] in replaced else "withdrawn" if ruling.get("withdrawal") else "active") for ruling in rulings],
             "job_id": job_id, "name": "main", "thread_id": thread_id,
             "entries": ordered,
             "requests": questions, "open_requests": [one for one in questions if one["state"] == "open"]}
@@ -124,8 +124,12 @@ def _write(store, kind, operation, operands, count):
             from . import worker_inbox
             worker_inbox.check_ruling_size(dict(operands, kind=kind, message_id=operation))
         sequence = connection.execute("SELECT count(*) FROM operations").fetchone()[0] + 1
-        return dict(operands, kind=kind, message_id=operation, recorded_at=store._now(),
-                    after_messages=count, sequence=sequence)
+        record = dict(operands, kind=kind, message_id=operation, recorded_at=store._now(),
+                      after_messages=count, sequence=sequence)
+        if "supersedes" in record:
+            from . import design_approval
+            design_approval.ruling_event(store, record)
+        return record
     return store.transact(operation, kind, job_signature(kind, operands), act)
 
 
@@ -224,3 +228,14 @@ def reconcile(store, custody, authority):
                 # Cancellation, expiry, budget and allocation fences keep the
                 # answer durable and pending; one held Job cannot stop others.
                 continue
+
+
+def withdraw(store, authority, job_id, target, *, actor, operation_id):
+    """Withdraw a standing ruling with a stable, replayable event identity."""
+    actor = _actor(store, authority, actor)
+    messages = _messages(store, authority, job_id)
+    boundaries.identity(operation_id, 'withdrawal operation')
+    operation = RULING + ':' + digest({'job_id': job_id, 'operation': operation_id})[7:]
+    return _write(store, RULING, operation, dict(job_id=job_id, thread_id=identity(job_id),
+        author=actor['participant'], actor=actor, body='Withdraw standing ruling ' + target,
+        phase=None, supersedes=_targets([target]), withdrawal=True), len(messages))

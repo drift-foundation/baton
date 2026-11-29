@@ -1417,6 +1417,9 @@ def main(argv, *, clock=None, stream=None):
         return job_thread.main(argv[1:], clock=clock, stream=stream)
     from tools import (job_cancellation, publication_decision,
                        recovery_decision, stopped_settlement, review_uncertainty, credential_recovery)
+    if argv and argv[0] in ("design-proposal", "approve-design"):
+        from tools import design_approval_command
+        return design_approval_command.main(argv, clock=clock, stream=stream)
     if argv and (argv[0] in ("add-phase", "start-phase", "finish-phase", "close-job")
                  or argv[0] == "create" and any(word == "--mode" or word.startswith("--mode=") for word in argv[1:])):
         from tools import manual_job
@@ -1456,6 +1459,7 @@ def main(argv, *, clock=None, stream=None):
                     "run its control loop. Instance-addressed commands: "
                     "settlement-preview, settle-stopped, settlement-status, settlement-remove, "
                     "create --mode manual, add-phase, start-phase, finish-phase, close-job, "
+                    "design-proposal, approve-design, "
                     "cancel-job, cancel-status, recovery-item, "
                     "recovery-decide, publication-inspect, "
                     "publication-decide, publication-status "

@@ -442,3 +442,37 @@ Retry the unchanged request after interruption. Status distinguishes
 a new selection requires the expected current assignment. Preview and status
 open existing stores read-only, with no migration or writable fallback. Preview
 may inspect the exact runtime; status reads only durable settlement records.
+
+### Continue a reviewed design on its original Job
+
+At creation, explicitly select `--template baton.v12.job-template.design-code/1`.
+The first implementation writes the design; independent acceptance shows
+**Awaiting design approval**. Existing `implementation-review/1` through `/4`
+keep their existing behavior. MANUAL phases remain owner-selected separately.
+
+Write an implementation assignment JSON file with `statement`, `scope` (separate
+`work` and `tests` path lists), and `verification` (the command argv). Inspect the
+complete approval operands before approving:
+
+```sh
+baton-v12-stack manager design-proposal --instance /absolute/instance/instance.json \
+  --job JOB_UUID --document implementation.json > approval.json
+baton-v12-stack manager approve-design --instance /absolute/instance/instance.json \
+  --job JOB_UUID --document approval.json
+```
+
+Use the installation's authenticated owner account. The receipt binds the Job,
+original Work, exact design checkpoint/head/tree and independent accepted verdict,
+implementation assignment, verification and active ruling IDs/content hashes.
+Approval only commits the receipt and pending continuation; it starts no worker.
+The serving manager (including after restart) starts the code continuation once.
+The code worker receives the retained design, approved assignment and frozen
+rulings. Code has its own independent review and correction cycle.
+
+Retain `approval.json` for retries. Exact retries return the original receipt,
+even after its epoch becomes historical; they never restore eligibility. Changed
+operands at the same epoch refuse. A replacement or withdrawal along a bound
+ruling's replacement chain holds dispatch and advances the epoch once per recorded
+event. Inspect a fresh proposal and approve that new snapshot to continue. A new
+unrelated ruling is delivered through the inbox without invalidating approval.
+No approval performs integration or merges a repository.

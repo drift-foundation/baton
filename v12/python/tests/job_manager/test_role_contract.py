@@ -558,7 +558,8 @@ class TheRegistryBindsTwoRevisionsAndPreservesTheFirst(unittest.TestCase):
         were, which is the property this case was written for."""
         self.assertEqual(
             sorted(templates.TEMPLATES),
-            ["baton.v12.job-template.implementation-review/1",
+            ["baton.v12.job-template.design-code/1",
+             "baton.v12.job-template.implementation-review/1",
              "baton.v12.job-template.implementation-review/2",
              "baton.v12.job-template.implementation-review/3",
              "baton.v12.job-template.implementation-review/4"])

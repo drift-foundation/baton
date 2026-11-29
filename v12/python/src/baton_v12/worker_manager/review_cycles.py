@@ -5230,3 +5230,32 @@ def review_boundary(store, *, attachment_id, profile, preparing=None):
     finally:
         if not handed:
             workspaces.release_adopted_workspace(roots)
+
+
+def hold_design_continuation(store, *, receipt):
+    """Release an accepted design for its owner-approved code successor.
+
+    This is a distinct custody act; neither the accepted verdict nor its
+    checkpoint is rewritten. The Job owner supplies its committed receipt.
+    """
+    expected = receipt['design']
+    checkpoint = checkpoint_of(store, expected['checkpoint_id'])
+    verdict = verdict_of(store, expected['verdict_id'])
+    operands = {key: expected[key] for key in ('work_id', 'line_id', 'checkpoint_id', 'verdict_id', 'head', 'tree')}
+    kind = 'review-line.design-continuation'
+    operation = kind + ':' + expected['checkpoint_id']
+    def act(connection):
+        line = line_of(store, expected['line_id'])
+        if (line['state'] != 'accepted' or line['current_checkpoint_id'] != checkpoint['checkpoint_id']
+                or line['work_id'] != expected['work_id'] or checkpoint['state'] != 'frozen'
+                or verdict['disposition'] != 'accepted' or verdict['checkpoint_id'] != checkpoint['checkpoint_id']
+                or verdict['line_id'] != line['line_id'] or checkpoint['evidence']['head'] != expected['head']
+                or checkpoint['evidence']['tree'] != expected['tree']):
+            raise ContractRefusal('refused', 'precondition', 'design continuation requires the exact accepted design')
+        # Eligibility is the current line projection, unique per line. Its
+        # supporting verdict remains immutable history; code must earn its
+        # own eligibility instead of inheriting the design's acceptance.
+        connection.execute("DELETE FROM integration_eligibility WHERE line_id = ? AND checkpoint_id = ?", (line['line_id'], checkpoint['checkpoint_id']))
+        connection.execute("UPDATE review_lines SET state = 'correction-ready' WHERE line_id = ?", (line['line_id'],))
+        return operands
+    return store.transact(operation, kind, manager_signature(kind, operands), act)
