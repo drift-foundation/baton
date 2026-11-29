@@ -110,6 +110,30 @@ class Authority:
         """
         return self._core.authority_uuid
 
+    def register_team(self, owner, team_uuid, display_name, *, operation_id):
+        from . import catalog
+        return catalog.register_team(self._core, owner, team_uuid, display_name, operation_id)
+
+    def register_project(self, owner, project_uuid, display_name, team_uuid, source, *, operation_id):
+        from . import catalog
+        return catalog.register_project(self._core, owner, project_uuid, display_name, team_uuid, source, operation_id)
+
+    def rename_project(self, owner, project_uuid, display_name, *, operation_id):
+        from . import catalog
+        return catalog.rename_project(self._core, owner, project_uuid, display_name, operation_id)
+
+    def catalog_teams(self):
+        from . import catalog
+        return catalog.teams(self._core)
+
+    def catalog_projects(self):
+        from . import catalog
+        return catalog.projects(self._core)
+
+    def catalog_project(self, project_uuid):
+        from . import catalog
+        return catalog.project(self._core, project_uuid)
+
     # -- configuration -------------------------------------------------------
     #
     # This face CONFIGURES and it does not act.  A bootstrap that could also

@@ -250,6 +250,22 @@ different workers. Organizational hierarchy does not imply shared repositories,
 Work containment or dependency. Authorization resolution must be inspectable and
 fail closed on ambiguity. Rich hierarchy/inheritance policy is separately scoped.
 
+Owner ruling 2026-11-29, catalog slice of design checkpoint `03bd0ace`
+(design Job `abcdaf9e-2596-4071-92ea-e3ec7e705c39`): Authority owns the project
+catalog. Each project MUST have a UUIDv4 stable across rename and restart, a
+required nonblank display name (duplicates allowed), exactly one stable registered
+owning team assigned at registration, and an explicit allowed installed source.
+Multiple projects MAY share both team and repository. Slawomir alone registers
+projects and performs audited rename by UUID, through authenticated owner authority,
+never a caller-supplied actor name. The host copilot MAY submit owner-approved Jobs
+but gains no catalog stewardship. Supported host operations MUST provide registration,
+rename, readback and minimal team provisioning, with durable exact replay returning
+the original receipt and conflicting reuse refusing without effects. Rename MUST
+preserve registration receipts and durable history. This slice excludes team transfer,
+archive/delete, Job admission changes, worker-originated creation, parked Work, TUI,
+live migration and deployment. Additive catalog storage MUST preserve existing store
+records and their replay contracts; no existing Job or Work is reinterpreted.
+
 **ID-6.** Roles describe intent: implementation, research, review, tuning,
 integration and approval. Providers/models are independently configured runtime
 capabilities. A capable worker may serve multiple intents serially. Soft context

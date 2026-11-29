@@ -266,7 +266,13 @@ def _pool(operands):
     return pool.main(operands)
 
 
+def _catalog(operands):
+    from tools import project_catalog
+    return project_catalog.main(operands)
+
+
 COMMANDS = {
+    "catalog": _catalog,
     "bootstrap": _bootstrap,
     "start": _stack("start"), "stop": _stack("stop"),
     "status": _stack("status"), "publish": _stack("publish"),

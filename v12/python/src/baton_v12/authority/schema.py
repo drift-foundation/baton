@@ -704,3 +704,27 @@ CREATE TABLE IF NOT EXISTS work_message_transition (
     FOREIGN KEY (work_id) REFERENCES work (work_id)
 ) STRICT;
 """
+
+# Additive catalog extension of schema 7. Existing Work/operation contracts are
+# unchanged. Writable open installs empty tables; old read-only stores remain
+# readable and report an empty catalog. No backfill or live migration is implied.
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS catalog_team (
+    team_uuid TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    registration_operation TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS catalog_project (
+    project_uuid TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    team_uuid TEXT NOT NULL REFERENCES catalog_team(team_uuid),
+    source TEXT NOT NULL,
+    registration_operation TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS catalog_event (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_uuid TEXT NOT NULL REFERENCES catalog_project(project_uuid),
+    operation_id TEXT NOT NULL UNIQUE,
+    receipt TEXT NOT NULL
+);
+"""

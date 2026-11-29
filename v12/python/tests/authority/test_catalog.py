@@ -159,6 +159,7 @@ class TheMigrationChecklistIsRead(unittest.TestCase):
                                  # counterpart because the frozen host has no
                                  # principal to port -- which is the finding.
                                  "test_principal_scope.py",
+                                 "test_project_catalog.py",
                                  "test_session.py", "test_store.py",
                                  # W29400's Work-label authority model. Like
                                  # the principal seam, it carries no frozen

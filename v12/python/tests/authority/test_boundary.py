@@ -141,6 +141,9 @@ class ExportedSurface(unittest.TestCase):
                     # updated, so this case failed at `433b09d6` before
                     # W321689 touched it.
                     "open_readonly",
+                    # Owner-authenticated project catalog; no worker session acts.
+                    "catalog_project", "catalog_projects", "catalog_teams",
+                    "register_project", "register_team", "rename_project",
                     # configuration
                     "add_route_handler", "canonical_target",
                     "capabilities_of", "certify_contract", "create_work",
@@ -290,7 +293,7 @@ class Isolation(unittest.TestCase):
         allowed = {"json", "os", "re", "sqlite3", "stat", "uuid", "datetime",
                    "pathlib", "typing", "collections", "contextlib", "hashlib",
                    "secrets", "subprocess", "multiprocessing", "threading",
-                   "time", "itertools", "functools"}
+                   "time", "itertools", "functools", "dataclasses"}
         for source in authority_sources():
             tree = ast.parse(source.read_text(encoding="utf-8"), str(source))
             for node in ast.walk(tree):
@@ -370,6 +373,8 @@ class Isolation(unittest.TestCase):
             connection.close()
         self.assertEqual(tables - {"sqlite_sequence"}, {
             "meta", "certified_contract", "contract_transition", "policy",
+            # ID-5 catalog ownership and append-only rename history.
+            "catalog_team", "catalog_project", "catalog_event",
             # W16821 schema 2: the principal separated from the endpoint
             # address, the deployment mapping between them, and the
             # configuration generation every authorization decision names.

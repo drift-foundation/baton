@@ -1,0 +1,232 @@
+"""Disposable installed-host commands against the real Authority catalog."""
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+from uuid import uuid4
+
+from baton_v12.authority import Authority, Refusal
+from baton_v12.authority import store as store_module
+from tools import instance, project_catalog, stack_command
+
+
+class ProjectCatalog(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.root.chmod(0o700)
+        self.places = instance.layout(self.root)
+        Path(self.places['stores']).mkdir()
+        self.authority_uuid = uuid4().hex
+        with Authority.create(self.places['authority_store'], authority_uuid=self.authority_uuid) as authority:
+            authority.bind_endpoint('baton.slaw', 'principal:slawomir')
+        Path(self.places['job_store']).touch()
+        Path(self.places['distro']).mkdir()
+        Path(self.places['command']).write_text('fixture runtime; never executed\n')
+        Path(self.places['install_inputs']).write_text(json.dumps({'owner_participant': 'baton.slaw'}))
+        self.source = str(self.root / 'installed-source')
+        Path(self.source).mkdir()
+        self.deployment = {'workers': [{'worker_id': 'implementation', 'deployment': {'nominated_source': self.source}}]}
+        Path(self.places['deployment']).write_text(json.dumps(self.deployment))
+        selected = instance.emit(self.root, authority_uuid=self.authority_uuid, identity={'fixture': True},
+                                 runtime=instance.manifest(self.places['distro']), now=1)
+        instance.create(self.places['instance'], selected)
+        self.team, self.first, self.second = (str(uuid4()) for _ in range(3))
+
+    def call(self, verb, *, expected=0, **operands):
+        argv = [verb, '--instance', self.places['instance']]
+        for key, value in operands.items():
+            argv.extend(['--' + key.replace('_', '-'), value])
+        output = io.StringIO()
+        self.assertEqual(project_catalog.main(argv, stream=output), expected, output.getvalue())
+        return json.loads(output.getvalue()) if expected == 0 else output.getvalue()
+
+    def team_register(self):
+        return self.call('register-team', team=self.team, name='Baton', operation_id='team')
+
+    def register(self, project=None, name='Baton-v12', operation_id='register', **changes):
+        args = dict(project=project or self.first, name=name, operation_id=operation_id, team=self.team, source=self.source)
+        args.update(changes)
+        return self.call('register-project', **args)
+
+    def test_two_projects_share_team_and_source_restart_and_exact_replay(self):
+        team_receipt = self.team_register()
+        first = self.register()
+        second = self.register(self.second, 'Baton-v13', 'second')
+        self.assertNotEqual(first['project_uuid'], second['project_uuid'])
+        # Every call opens and closes the real store; no in-memory catalog survives.
+        self.assertEqual(self.team_register(), team_receipt)
+        self.assertEqual(self.register(), first)
+        self.assertEqual(self.register(self.second, 'Baton-v13', 'second'), second)
+        rows = self.call('list-projects')
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({row['team_uuid'] for row in rows}, {self.team})
+        self.assertEqual({row['source'] for row in rows}, {self.source})
+        self.assertEqual(self.call('list-teams')[0]['team_uuid'], self.team)
+        self.assertEqual(first['actor']['principal'], 'principal:slawomir')
+
+    def test_duplicate_names_rename_history_and_original_receipt(self):
+        self.team_register()
+        original = self.register()
+        self.register(self.second, 'Baton-v12', 'second')
+        rename = self.call('rename-project', project=self.first, name='Baton-renamed', operation_id='rename')
+        self.assertEqual(rename['previous_name'], 'Baton-v12')
+        self.assertEqual(self.call('rename-project', project=self.first, name='Baton-renamed', operation_id='rename'), rename)
+        self.assertEqual(self.register(), original)
+        row = self.call('show-project', project=self.first)
+        self.assertEqual(row['display_name'], 'Baton-renamed')
+        self.assertEqual(row['history'], [original, rename])
+        self.assertEqual(row['registration_operation'], 'register')
+        self.assertEqual(row['team_uuid'], self.team)
+        self.assertEqual(row['source'], self.source)
+
+    def test_conflicting_operation_reuse_and_uuid_reuse_have_no_effects(self):
+        self.team_register()
+        self.register()
+        before = self.call('show-project', project=self.first)
+        for changes in ({'name': 'different'}, {'project': self.second}, {'operation_id': 'different-op'}):
+            with self.subTest(changes=changes):
+                self.register(expected=2, **changes)
+        self.call('rename-project', project=self.first, name='oops', operation_id='register', expected=2)
+        self.assertEqual(self.call('show-project', project=self.first), before)
+        self.assertEqual(len(self.call('list-projects')), 1)
+        with Authority.open_readonly(self.places['authority_store']) as authority:
+            self.assertIsNone(authority.operation_result('different-op'))
+
+    def test_invalid_operands_refuse_without_records(self):
+        self.team_register()
+        for changes in ({'team': str(uuid4())}, {'name': ' \n\t'}, {'source': '/not-installed'},
+                        {'project': 'not-a-uuid'}, {'project': '00000000-0000-1000-8000-000000000000'},
+                        {'source': self.source + '/../installed-source'}):
+            with self.subTest(changes=changes):
+                self.register(expected=2, **changes)
+        self.assertEqual(self.call('list-projects'), [])
+        with Authority.open_readonly(self.places['authority_store']) as authority:
+            self.assertIsNone(authority.operation_result('register'))
+        self.call('rename-project', project=self.first, name='unknown', operation_id='rename', expected=2)
+        self.call('register-team', team=str(uuid4()), name=' ', operation_id='bad-team', expected=2)
+
+    def test_unauthorized_os_identity_refuses_before_writable_open(self):
+        for verb, operands in (
+            ('register-team', dict(team=self.team, name='Baton', operation_id='team')),
+            ('register-project', dict(project=self.first, name='Baton', team=self.team, source=self.source, operation_id='project')),
+            ('rename-project', dict(project=self.first, name='Other', operation_id='rename'))):
+            with self.subTest(verb=verb), mock.patch('tools.manual_job.os.getuid', return_value=os.getuid() + 1), \
+                    mock.patch.object(Authority, 'open', side_effect=AssertionError('unauthenticated writable open')):
+                self.call(verb, expected=2, **operands)
+        self.assertEqual(self.call('list-teams'), [])
+        self.assertEqual(self.call('list-projects'), [])
+
+    def test_caller_actor_and_worker_session_cannot_mutate_catalog(self):
+        with Authority.open(self.places['authority_store']) as authority:
+            for actor in ('baton.slaw', {'participant': 'baton.slaw'}, None):
+                with self.assertRaises(Refusal):
+                    authority.register_team(actor, self.team, 'Baton', operation_id='forged')
+            self.assertEqual(authority.catalog_teams(), [])
+        with redirect_stdout(io.StringIO()), mock.patch('sys.stderr', io.StringIO()):
+            with self.assertRaises(SystemExit):
+                project_catalog.main(['register-team', '--instance', self.places['instance'], '--team', self.team,
+                                      '--name', 'Baton', '--operation-id', 'team', '--actor', 'baton.slaw'])
+        from baton_v12.authority.session import Session
+        self.assertFalse(hasattr(Session, 'register_project'))
+        self.assertFalse(hasattr(Session, 'register_team'))
+
+    def test_untrusted_owner_configuration_refuses_before_mutation(self):
+        Path(self.places['install_inputs']).write_text('{}')
+        self.call('register-team', team=self.team, name='Baton', operation_id='team', expected=2)
+        self.assertEqual(self.call('list-teams'), [])
+
+    def test_source_must_be_present_in_owner_controlled_deployment(self):
+        self.team_register()
+        Path(self.places['deployment']).write_text(json.dumps({'workers': []}))
+        self.register(expected=2)
+        Path(self.places['deployment']).write_text(json.dumps(self.deployment))
+        Path(self.source).rmdir()
+        self.register(expected=2)
+        self.assertEqual(self.call('list-projects'), [])
+
+    def test_readback_is_readonly_and_packaged_dispatch_reaches_command(self):
+        self.team_register()
+        receipt = self.register()
+        with mock.patch.object(Authority, 'open', side_effect=AssertionError('read opened writable store')):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(stack_command.main(['catalog', 'show-project', '--instance', self.places['instance'],
+                                                    '--project', self.first]), 0)
+            self.assertEqual(json.loads(output.getvalue())['history'], [receipt])
+
+    def test_existing_store_compatibility_and_readonly_does_not_install_tables(self):
+        legacy = str(self.root / 'legacy.sqlite3')
+        old_schema = store_module.SCHEMA.split('CREATE TABLE IF NOT EXISTS catalog_team')[0]
+        with mock.patch.object(store_module, 'SCHEMA', old_schema):
+            with Authority.create(legacy, authority_uuid=self.authority_uuid) as authority:
+                authority.bind_endpoint('baton.slaw', 'principal:legacy-owner')
+                receipt = authority.create_work('0123abcd-W7', 'impl', operation_id='legacy-create')
+        before = Path(legacy).read_bytes()
+        with Authority.open_readonly(legacy) as authority:
+            self.assertEqual(authority.catalog_projects(), [])
+            self.assertEqual(authority.catalog_teams(), [])
+            self.assertEqual(authority.principal_of('baton.slaw'), 'principal:legacy-owner')
+            self.assertEqual(authority.operation_result('legacy-create'), receipt)
+        self.assertEqual(Path(legacy).read_bytes(), before)
+        with Authority.open(legacy) as authority:
+            self.assertEqual(authority.create_work('0123abcd-W7', 'impl', operation_id='legacy-create'), receipt)
+            self.assertEqual(authority.catalog_projects(), [])
+            self.assertEqual(authority.principal_of('baton.slaw'), 'principal:legacy-owner')
+            self.assertEqual(authority.operation_result('legacy-create'), receipt)
+        with Authority.open_readonly(legacy) as authority:
+            self.assertEqual(authority.catalog_projects(), [])
+
+    def test_concurrent_registration_one_uuid_has_one_winner(self):
+        self.team_register()
+        command = [sys.executable, '-B', '-m', 'tools.stack_command', 'catalog', 'register-project',
+                   '--instance', self.places['instance'], '--project', self.first, '--name', 'Baton-v12',
+                   '--team', self.team, '--source', self.source, '--operation-id']
+        children = [subprocess.Popen(command + [operation], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    for operation in ('racer-a', 'racer-b')]
+        try:
+            results = [(child, child.communicate(timeout=30)) for child in children]
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+        self.assertEqual(sorted(child.returncode for child, _ in results), [0, 2], results)
+        self.assertEqual(len(self.call('list-projects')), 1)
+        self.assertEqual(len(self.call('show-project', project=self.first)['history']), 1)
+
+    def test_rename_conflict_and_blank_preserve_history(self):
+        self.team_register()
+        self.register()
+        renamed = self.call('rename-project', project=self.first, name='Renamed', operation_id='rename')
+        self.call('rename-project', project=self.first, name='Different', operation_id='rename', expected=2)
+        self.call('rename-project', project=self.first, name=' ', operation_id='blank', expected=2)
+        self.assertEqual(self.call('show-project', project=self.first)['history'][-1], renamed)
+        self.assertEqual(len(self.call('show-project', project=self.first)['history']), 2)
+
+    def test_exact_replay_survives_source_withdrawal_without_new_effects(self):
+        self.team_register()
+        original = self.register()
+        Path(self.places['deployment']).write_text(json.dumps({'workers': []}))
+        self.assertEqual(self.register(), original)
+        self.register(self.second, operation_id='new', expected=2)
+        self.assertEqual(len(self.call('list-projects')), 1)
+
+    def test_owner_capability_is_authority_bound_and_readonly_cannot_write(self):
+        from dataclasses import replace
+        selector = instance.read(self.places['instance'])
+        owner = project_catalog._authenticate(selector, self.places['instance'])
+        with Authority.open(self.places['authority_store']) as authority:
+            with self.assertRaises(Refusal):
+                authority.register_team(replace(owner, authority_uuid=uuid4().hex), self.team, 'Baton', operation_id='foreign')
+        with Authority.open_readonly(self.places['authority_store']) as authority:
+            with self.assertRaises(Refusal):
+                authority.register_team(owner, self.team, 'Baton', operation_id='readonly')
+            self.assertEqual(authority.catalog_teams(), [])
