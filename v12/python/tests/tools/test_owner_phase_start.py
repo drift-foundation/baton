@@ -70,7 +70,7 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self._composed = self.ops
         self.addCleanup(self.ops.close)
 
-    def ended_answer(self, phase):
+    def ended_answer(self, phase, *, collect_before_expiry=False):
         """Simulate fdc759f8's answered exchange, then expired runtime reclamation."""
         from datetime import datetime, timedelta
         from baton_v12.job_manager import sweep, scheduler
@@ -87,6 +87,12 @@ class OwnerPhaseStart(native.HandoffJobCase):
             # A completed provider turn with no review-report.json is not a verdict.
             self.assertEqual(self.turn(self.control, 'review', attempt,
                 self.mounted(self.ops, 'review', attempt)), 0)
+        if collect_before_expiry:
+            # The field review was frozen and collected before its token expired.
+            from baton_v12.worker_manager import frozen_output_of
+            sweep(self.job, self.ops, now=fixtures.NOW)
+            self.assertEqual(frozen_output_of(self.control, attempt)['disposition'], 'unable')
+            self.assertIsNotNone(intake.intake_receipt_of(self.control, attempt))
         self.ended_workspace = Path(self.mounted(self.ops, phase, attempt)['workspace'])
         self.ended_bytes = {str(p.relative_to(self.ended_workspace)): p.read_bytes() for p in self.ended_workspace.rglob('*') if p.is_file() and '.git' not in p.parts}
         runtime = attempts.attempt_runtime_of(self.control, attempt)['runtime_id']
@@ -103,6 +109,48 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.ops.close()
         self.enterContext(mock.patch.object(fixtures, 'NOW', later))
         return attempt
+
+    def test_cancel_ended_review_releases_only_after_custody_is_proved(self):
+        from baton_v12.job_manager import cancellation, scheduler, sweep, review_verdicts
+        from baton_v12.worker_manager import attempts, review_cycles
+        attempt = self.ended_answer('review', collect_before_expiry=True)
+        generation = attempts.assignment_of(self.control, attempt)['generation']
+        starts, turns = list(self.engine.starts), list(self.prompts)
+        original_episodes = episodes.episodes_of(self.job, 'job-a/review')
+        def shutdown():
+            return cancellation.report(self.job, 'job-a', now=fixtures.NOW,
+                observed_of=lambda entry: cancellation.observed_from(self.control, entry['attempt']['attempt_id']))['shutdown']
+        cancellation.request(self.job, job_id='job-a', reason='retire the held review')
+        self.reconnect()
+        with mock.patch.object(self.ops, 'settle_ended_attempt', side_effect=ContractRefusal(
+                'refused', 'precondition', 'writer inventory unavailable')):
+            report = sweep(self.job, self.ops, now=fixtures.NOW)
+        self.assertIn('writer inventory unavailable', str(report['spoken']))
+        self.assertNotEqual(shutdown(), 'complete')
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'reserved')
+        # Losing the process after custody commits still leaves the attachment
+        # and the worker reserved until a later sweep finishes retirement.
+        with mock.patch.object(review_cycles, 'end_retained_review', side_effect=RuntimeError('interrupt retirement')):
+            with self.assertRaisesRegex(RuntimeError, 'interrupt retirement'):
+                sweep(self.job, self.ops, now=fixtures.NOW)
+        self.assertEqual(attempts.attempt_runtime_of(self.control, attempt)['cleanup'], 'retained')
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'reserved')
+        self.ops.close()
+        self.reconnect()
+        sweep(self.job, self.ops, now=fixtures.NOW)
+        released = scheduler.allocation_of(self.job, attempt)
+        self.assertEqual(released['allocation_state'], 'released')
+        self.assertEqual(attempts.attempt_runtime_of(self.control, attempt)['cleanup'], 'retained')
+        self.assertEqual(review_cycles.review_for_attempt(self.control, attempt_id=attempt, generation=generation)['state'], 'ended')
+        self.ops.close()
+        self.reconnect()
+        sweep(self.job, self.ops, now=fixtures.NOW)
+        self.assertEqual(scheduler.allocation_of(self.job, attempt), released)
+        self.assertEqual(episodes.episodes_of(self.job, 'job-a/review'), original_episodes)
+        self.assertEqual(shutdown(), 'complete')
+        self.assertIsNone(review_verdicts.matching(self.control, attempt_id=attempt, generation=generation))
+        self.assertEqual({name: (self.ended_workspace / name).read_bytes() for name in self.ended_bytes}, self.ended_bytes)
+        self.assertEqual((list(self.engine.starts), list(self.prompts)), (starts, turns))
 
     def test_missing_report_ended_review_can_start_again(self):
         from baton_v12.contracts import digest_of_bytes

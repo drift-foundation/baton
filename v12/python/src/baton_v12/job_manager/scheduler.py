@@ -729,6 +729,10 @@ def reconcile_allocations(store, held=None):
         runtime = observed.get("runtime") or {}
         cleanup = runtime.get("cleanup")
         pending = release_blocker(store, allocation["assignment_id"]) is not None
+        if cancellation.cancelled_ended_review(entry.get("cancellation"), entry.get("ending"), runtime, allocation):
+            # Custody commits before the review attachment is retired. A restart
+            # between those commits must still leave release to that owner.
+            continue
         if cancellation.pending_unable_retirement(entry, observed):
             continue  # The stopped runtime can precede the original token return.
         if cleanup in ("complete", "retained") and not pending:

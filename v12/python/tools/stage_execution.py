@@ -5787,7 +5787,32 @@ class StageExecution:
         """
         if stage.get("kind") == "integration":
             return self.integrator.run(stage, job)
+        if self.deployment is not None and stage.get("kind") == "review" and stage.get("job_id"):
+            from baton_v12.job_manager import cancellation
+            jobs, control = self.deployment.jobs, self.deployment.control
+            fence = cancellation.fence_of(jobs, stage["job_id"])
+            if cancellation.selected_attempt(fence, stage["stage_id"], stage["episode"], stage["attempt_id"]):
+                registered = ending.ending_of(jobs, stage["stage_id"], stage["episode"])
+                runtime = attempt_runtime_of(control, stage["attempt_id"])
+                allocation = allocation_of(jobs, stage["attempt_id"])
+                if cancellation.cancelled_ended_review(fence, registered, runtime, allocation):
+                    return self._retire_ended_review(stage, registered["intent"], runtime, allocation)
         return self.pooled.conclude(stage, job)
+
+    def _retire_ended_review(self, stage, intent, runtime, allocation):
+        from baton_v12.worker_manager import intake
+        jobs, control = self.deployment.jobs, self.deployment.control
+        attempt = stage["attempt_id"]
+        if (allocation["allocation_state"] != "reserved"
+                or allocation["stage_id"] != stage["stage_id"] or allocation["episode"] != stage["episode"]
+                or allocation["participant"] != intent["assignment"]["participant"]
+                or intent["attempt_id"] != attempt or runtime["assignment"] != intent["assignment"]):
+            _refuse("cancelled review must retain its exact assignment and reservation", category="refused", code="precondition")
+        evidence = review_driver.cancelled_review_evidence(control, intent)
+        if intake.owner_start_cleanup_of(control, attempt_id=attempt) is None:
+            self.settle_ended_attempt(stage=stage)
+        review_cycles.end_retained_review(control, attempt_id=attempt)
+        return ending.settle_ending(jobs, stage, assignment=intent["assignment"], evidence=evidence)
 
     # -- handles -------------------------------------------------------------
 

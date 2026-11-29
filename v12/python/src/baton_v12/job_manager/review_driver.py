@@ -514,6 +514,17 @@ def _let_go(control, *, attempt_id, retention_policy_digest, what):
     return settled
 
 
+def cancelled_review_evidence(control, intent):
+    """Correlate the frozen review and its intake before retiring its custody."""
+    terminal = {"ending": "answered", "disposition": intent["disposition"],
+                "manifest_digest": intent["terminal_manifest_digest"]}
+    frozen, receipt, _, _, _ = _retained(control, intent["attempt_id"], disposition=intent["disposition"],
+        terminal=terminal, retention_disposition=intent["retention_disposition"],
+        retention_policy_digest=intent["retention_policy_digest"], what="cancelled review")
+    return {"result_id": frozen["result_id"], "manifest_digest": frozen["manifest_digest"],
+            "receipt_digest": receipt["receipt_digest"], "outcome": "cancelled"}
+
+
 def _retained(control, attempt_id, *, disposition, terminal,
               retention_disposition, retention_policy_digest, what):
     """The committed custody evidence a resumed ending answers from.

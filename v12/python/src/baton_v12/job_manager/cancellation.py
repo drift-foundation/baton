@@ -438,6 +438,17 @@ def pending_unable_retirement(entry, observed):
                 and selected_attempt(entry.get("cancellation"), intent["stage_id"], intent["episode"], intent["attempt_id"]))
 
 
+def cancelled_ended_review(fence, ending, runtime, allocation):
+    if not fence or not ending or not runtime or not allocation or allocation["allocation_state"] == "released":
+        return False
+    intent = ending.get("intent")
+    if not intent or ending["settlement"] is not None or intent["kind"] != "review" or intent["disposition"] != "unable":
+        return False
+    return (runtime.get("execution_runtime") == "destroyed" and runtime.get("cleanup") in ("pending", "retained")
+            and allocation["assignment_id"] == intent["attempt_id"]
+            and selected_attempt(fence, intent["stage_id"], intent["episode"], intent["attempt_id"]))
+
+
 def target_state(entry, observed, targets, requested_at):
     """One target's reported state, from persisted rows and live facts only.
 
@@ -464,7 +475,8 @@ def target_state(entry, observed, targets, requested_at):
         if "claim" not in receipts:
             return "awaiting-offer-lapse"
         return "fenced-unstarted" if fenced_unstarted is not None else "pending"
-    if pending_unable_retirement(entry, observed):
+    if (pending_unable_retirement(entry, observed)
+            or cancelled_ended_review(entry.get("cancellation"), entry.get("ending"), axes, entry.get("allocation"))):
         return "ending-in-progress"
     if _ceased(axes):
         # OVER, AND WHOSE DOING IT WAS: an attempt this request ordered or
