@@ -11,6 +11,7 @@ and tree, not a copy of the worktree and not the mutable checkout pathname.
 """
 
 import os
+import tempfile
 
 from .contracts import digest
 from .source_profiles.checkout import (GIT_PROFILE, ProfileRefusal,
@@ -435,6 +436,32 @@ class GitCheckpointProfile:
         repository = _path(repository, "a private line repository")
         self._clean(repository)
         return self._head(repository)
+
+    def verify_retained_proposal(self, repository, transport, *, base, entry, head):
+        """Read a failed turn's transport correspondence, without importing or accepting it."""
+        repository = _path(repository, "a private line repository")
+        transport = _path(transport, "a retained proposal bundle")
+        for value in (base, entry, head):
+            check_declared_base(value)
+        if self.head_of(repository) != head:
+            raise ProfileRefusal("unable implementation line differs from its retained proposal head")
+        self._run(["git", "-C", repository, "merge-base", "--is-ancestor", base, entry], "proposal entry ancestry")
+        self._run(["git", "-C", repository, "merge-base", "--is-ancestor", entry, head], "proposal head ancestry")
+        self._run(["git", "-C", repository, "bundle", "verify", transport], "retained proposal bundle verification")
+        heads = self._run(["git", "-C", repository, "bundle", "list-heads", transport], "retained proposal bundle heads")
+        if heads.splitlines() != [head + " HEAD"]:
+            raise ProfileRefusal("retained proposal bundle does not name the exact failed turn head")
+        # The live line already has the head. Check the transport where only
+        # the declared base and its history can satisfy prerequisites.
+        with tempfile.TemporaryDirectory(prefix=".verify-proposal-", dir=os.path.dirname(repository)) as isolated:
+            self._run(["git", "init", "--bare", "--quiet", isolated], "retained proposal repository")
+            git = ["git", "-C", isolated]
+            self._run(git + ["fetch", "--no-tags", "--quiet", repository, base + ":refs/heads/base"],
+                      "retained proposal prerequisite")
+            self._run(git + ["bundle", "unbundle", transport], "retained proposal unpack")
+            self._run(git + ["cat-file", "-e", head + "^{tree}"], "retained proposal tree")
+            self._run(git + ["fsck", "--connectivity-only", "--no-dangling", head], "retained proposal connectivity")
+        return head
 
     def freeze(self, repository, *, line_id, revision, declared_base):
         repository = _path(repository, "a private line repository")

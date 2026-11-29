@@ -1244,6 +1244,16 @@ owners where applicable.
 
 An explicit cancellation that observed the exact implementation episode may retire its attribution-held, frozen `unable` result when custody and retention are verified and the line has no new candidate. The manager fences the exact assignment, excludes all remaining writers, releases the implementation line, and finishes governed cleanup against the original reservation. Uncertain identity or writer safety holds settlement across restart. The frozen failure and prior review verdict remain readable. This retirement publishes no candidate and schedules no further work.
 
+The retained-proposal cancellation assignment (2026-11-29, Work
+94f6c0a9-W167218635092623103689962756918744341401) extends that ending to an
+unfinished proposal from the same frozen `unable` turn. Before releasing its
+writer, prove the exact retained envelope, output custody, proposal base and
+head, bundle correspondence and original line ownership under writer exclusion.
+An advanced head is preserved as failed-turn evidence, without checkpointing,
+acceptance or integration. Replay settles the original reservation once and
+preserves the timeout, attribution failure, prior checkpoint and review history.
+The unchanged-entry no-proposal ending remains supported.
+
 Owner 2026-11-22 additionally selects immutable `native-handoff-heavy/1` for
 future implementation/review Jobs: 7200 seconds per provider invocation,
 9000 seconds per stage and 21600 seconds per Job including queue time; ordinary

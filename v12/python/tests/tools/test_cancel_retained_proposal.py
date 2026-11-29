@@ -1,0 +1,327 @@
+"""Retained timeout proposal cancellation over disposable stores and synthetic runtime I/O."""
+from contextlib import contextmanager
+import copy
+import json
+import os
+import subprocess
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from baton_v12.job_manager import sweep
+from baton_v12.worker_manager import model_attribution
+from tests.job_manager import fixtures
+from tests.tools import test_provider_selection as providers
+
+
+class RetainedProposalCancellation(unittest.TestCase):
+    def test_field_timeout_cancellation_and_restart(self):
+        case = providers.CodexToClaude()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        scenario(case)
+
+    def test_safety_refusals_preserve_ownership_until_remedy(self):
+        case = providers.CodexToClaude()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        scenario(case, safety=True)
+
+
+    def test_incomplete_bundle_sealed_before_cancellation_holds_across_restart(self):
+        case = providers.CodexToClaude()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        scenario(case, incomplete=True)
+
+
+def scenario(self, *, safety=False, incomplete=False):
+    from baton_v12.job_manager import cancellation, ending, scheduler, status, JobStore
+    from baton_v12.worker_manager import frozen_output_of, intake, review_cycles, attempts, tokens, ControlStore
+    from tools import stage_execution
+
+    # A second Job is deliberately dependency-blocked throughout this scenario.
+    from baton_v12.job_manager import submission
+    self.submission["jobs"].append(fixtures.job("job-b", stages=[fixtures.stage(work_id=fixtures.WORK_C,
+        depends_on=[{"job_id": "job-a", "kind": "integration"}])]))
+    held = providers.SelectedCase.reviewed(self, "changes-requested")
+    job, control, composed = held.job, held.control, held.composed
+    self.drive(job, composed, "implementation", "waiting", ticks=12)
+    attempt, = [a for a in self.worker_of(composed, "implementation").stage._prepared if a != held.attempt_id]
+    prior = model_attribution._read(control, "provider.attribution-ending", held.review)
+    verdict = review_cycles.verdict_of(control, prior["verdict_id"])
+    self.assertEqual(verdict["disposition"], "changes-requested")
+    uncertain = True
+    base_engine = type(self.engine).__call__
+    def inspect_engine(engine, argv, **kwargs):
+        if argv[1] == "ps" and (argv[-1].startswith("name=") or argv[-1] == "{{.ID}}"):
+            return engine.answer(status=1, stderr="fixture inventory unavailable") if uncertain and argv[-1] == "{{.ID}}" else engine.answer(stdout="")
+        return base_engine(engine, argv, **kwargs)
+    self.enterContext(mock.patch.object(type(self.engine), "__call__", inspect_engine))
+    original = self.provider
+
+    def failing_provider(**kwargs):
+        run = original(**kwargs)
+        def invoke(argv, **opts):
+            if argv[:2] == ["codex", "exec"]:
+                self.invocations.append(list(argv))
+                self.write(os.path.join(opts["cwd"], "harness.py"), "print('partial timeout edit')\n")
+                os.write(opts["stderr"], b"timeout (synthetic)\n")
+                raise subprocess.TimeoutExpired(argv, 3600)
+            return run(argv, **opts)
+        return invoke
+
+    if incomplete:
+        import claude_agent
+        publish = claude_agent.ClaudeAgent._publish_line
+
+        def publish_incomplete(agent, proposal, *args, **kwargs):
+            publish(agent, proposal, *args, **kwargs)
+            bundle = Path(proposal, claude_agent.BUNDLE)
+            header, separator, pack = bundle.read_bytes().partition(b"\n\n")
+            self.assertTrue(pack.startswith(b"PACK"))
+            bundle.write_bytes(header + separator + pack[:12])
+
+        self.enterContext(mock.patch.object(claude_agent.ClaudeAgent, "_publish_line", publish_incomplete))
+    with mock.patch.object(self, "provider", failing_provider):
+        self.turn(control, "implementation", attempt, self.mounted(composed, "implementation", attempt))
+    sweep(job, composed, now=fixtures.NOW)
+    selected = model_attribution.selection_of(control, attempt)
+    diagnostic = Path(selected["logs_root"], attempt, "provider.stderr.log")
+    failure = diagnostic.read_bytes()
+    self.assertIn(b"timeout (synthetic)", failure)
+    account = model_attribution.assessment_of(control, attempt)
+    self.assertEqual(account["cause"], "model-attribution-invalid")
+    frozen = frozen_output_of(control, attempt)
+    self.assertEqual(frozen["disposition"], "unable")
+    receipt = intake.intake_receipt_of(control, attempt)
+    job_id = self.submission["jobs"][0]["job_id"]
+    def cancel_status():
+        return cancellation.report(job, job_id, now=fixtures.NOW,
+            observed_of=lambda entry: cancellation.observed_from(control, entry["attempt"]["attempt_id"]))
+
+    other_before = (submission.job_of(job, "job-b"), submission.stages_of(job, "job-b"))
+    from baton_v12.worker_manager import manifests
+    manifest = manifests.load_manifest(control, frozen["manifest_digest"], "resultManifest")
+    proposal = next(o for o in manifest["outputs"] if o["type"] == "git-change-proposal")
+    claim = proposal["result_metadata"]["baton.git-proposal/1"]
+    self.assertNotEqual(claim["head"], review_cycles.checkpoint_of(control, verdict["checkpoint_id"])["head_object"])
+    artifact_bytes = {a["custody_locator"]: {str(p.relative_to(a["custody_locator"][7:])): p.read_bytes()
+        for p in Path(a["custody_locator"][7:]).rglob("*") if p.is_file()} for a in receipt["artifacts"]}
+    result = json.loads((Path(proposal["artifact"]["locator"][7:]) / "result.json").read_bytes())
+    self.assertIn("timeout", str(result))
+    self.assertIn("provider-failed", str(result))
+    self.assertEqual(account["outcome"], "held")
+    runtime = attempts.attempt_runtime_of(control, attempt)["runtime_id"]
+    # Simulate external removal at the engine boundary. The real runtime owner observes it.
+    self.engine.__dict__.setdefault("gone", set()).add(runtime)
+    self.worker_of(composed, "implementation").refresh_runtime(dict(self.stage_for(attempt), attempt_id=attempt))
+    self.assertEqual(attempts.attempt_runtime_of(control, attempt)["execution_runtime"], "destroyed")
+    self.assertEqual(attempts.attempt_runtime_of(control, attempt)["cleanup"], "pending")
+    starts, turns = list(self.engine.starts), list(self.invocations)
+    cancellation.request(job, job_id=job_id, reason="retire failed correction")
+    alloc = scheduler.allocation_of(job, attempt)
+    row = attempts._require_attempt(control, attempt)
+    domain = tokens.domain_of("workspace", tokens.workspace_identity(row))
+    gen = tokens.generation_of(control, domain, execution=attempt, operation=attempts._start_operation_id(row))
+    writer = self.worker_of(composed, "implementation").stage._prepared[attempt]["writer_id"]
+    def restart():
+        nonlocal job, control, composed
+        composed.close()
+        job.close()
+        control.close()
+        job = JobStore.open(self.job_path, authority_uuid=self.config["authority_uuid"], incarnation="retire-restart", clock=lambda: fixtures.NOW)
+        control = ControlStore.open(self.control_path, incarnation="retire-restart", clock=lambda: fixtures.NOW)
+        self.addCleanup(job.close)
+        self.addCleanup(control.close)
+        self.image_test_control = control
+        composed = stage_execution.operations_from(self.composed_document(line_declared_base=self.base), job, control,
+            engine_run=self.engine, credential_provider=lambda *args: self.fail("unexpected new credential request"),
+            clock=lambda: fixtures.NOW, checkout=self.checkout)
+        self.addCleanup(composed.close)
+    restart()
+    for _ in range(2):
+        report = sweep(job, composed, now=fixtures.NOW)
+        self.assertIn("inventory unavailable", str(report["spoken"]))
+        self.assertEqual(review_cycles.writer_of(control, writer)["state"], "active")
+        self.assertFalse(tokens.token_of(control, domain, gen)["returned"])
+        self.assertEqual(scheduler.allocation_of(job, attempt)["allocation_state"], "reserved")
+        self.assertEqual(cancel_status()["targets"][0]["state"], "ending-in-progress")
+        restart()
+    uncertain = False
+    if incomplete:
+        for _ in range(2):
+            report = sweep(job, composed, now=fixtures.NOW)
+            self.assertIn("retained proposal unpack", str(report["spoken"]))
+            self.assertEqual(review_cycles.writer_of(control, writer)["state"], "active")
+            self.assertEqual(scheduler.allocation_of(job, attempt)["allocation_state"], "reserved")
+            self.assertFalse(tokens.token_of(control, domain, gen)["returned"])
+            self.assertIsNone(ending.settlement_of(job, alloc["stage_id"], alloc["episode"]))
+            restart()
+        return
+    if safety:
+        from baton_v12.job_manager import review_driver
+        from baton_v12.worker_manager import answered_recovery
+        from baton_v12.worker_manager.oci import OciAdapter
+        from tests.tools.test_stage_execution import InventoryEngine
+        line = review_cycles.line_of(control, verdict["line_id"])
+        root = Path(line["line_path"])
+
+        def refused(words):
+            for _ in range(2):
+                report = sweep(job, composed, now=fixtures.NOW)
+                self.assertIn(words, str(report["spoken"]))
+                self.assertEqual(review_cycles.writer_of(control, writer)["state"], "active")
+                self.assertFalse(tokens.token_of(control, domain, gen)["returned"])
+                self.assertEqual(scheduler.allocation_of(job, attempt)["allocation_state"], "reserved")
+                self.assertIsNone(ending.settlement_of(job, alloc["stage_id"], alloc["episode"]))
+
+        for runtime_state in ("running", "uncertain", "quiescent"):
+            with self.subTest(runtime=runtime_state), mock.patch.object(OciAdapter, "observe", return_value={"state": runtime_state, "why": "synthetic contradictory observation"}):
+                refused("runtime is not positively stopped")
+        impl_stage = self.worker_of(composed, "implementation").stage
+        actual_end, allocation_of = impl_stage.end, scheduler.allocation_of
+        def wrong_allocation(*args, **kw):
+            def allocated(store, identity):
+                value = allocation_of(store, identity)
+                return dict(value, episode=999) if identity == attempt else value
+            with mock.patch.object(scheduler, "allocation_of", side_effect=allocated):
+                return actual_end(*args, **kw)
+        with mock.patch.object(impl_stage, "end", side_effect=wrong_allocation):
+            refused("requires its original reserved allocation")
+        for mount in ({"Type": "bind", "Source": str(root), "RW": True},
+                      {"Type": "bind", "Source": str(root), "RW": None}):
+            with self.subTest(mount=mount):
+                engine = InventoryEngine(self.engine, {"a" * 64: [mount]})
+                actual = OciAdapter.prove_no_writable_mount
+                def inventory(adapter, path):
+                    with mock.patch.object(adapter, "run", engine):
+                        return actual(adapter, path)
+                with mock.patch.object(OciAdapter, "prove_no_writable_mount", inventory):
+                    refused("writable mount" if mount["RW"] else "unknown container mount access")
+        with mock.patch.object(OciAdapter, "surviving_helpers", return_value=None):
+            refused("cannot exclude surviving custody writers")
+        original_verified = answered_recovery.verified_unable_writer
+        original_token = tokens.token_of
+        @contextmanager
+        def foreign_reservation(*args, **kwargs):
+            def foreign(store, token_domain, generation):
+                value = original_token(store, token_domain, generation)
+                return dict(value, container="foreign-runtime") if token_domain == domain and generation == gen else value
+            with mock.patch.object(tokens, "token_of", side_effect=foreign):
+                with original_verified(*args, **kwargs):
+                    yield
+        with mock.patch.object(answered_recovery, "verified_unable_writer", foreign_reservation):
+            refused("verified launch on its original reservation")
+        actual_token = answered_recovery.unable_workspace_token
+        def wrong_token(store, target):
+            return dict(actual_token(store, target), revoked=True)
+        with mock.patch.object(answered_recovery, "unable_workspace_token", side_effect=wrong_token):
+            refused("no longer holds its workspace reservation")
+        actual_retire = review_driver.retire_held_unable
+        def wrong_identity(*args, **kw):
+            return actual_retire(*args, **dict(kw, writer_id="wrong-writer"))
+        with mock.patch.object(review_driver, "retire_held_unable", side_effect=wrong_identity):
+            refused("does not own this implementation writer")
+        # Same bytes through a foreign locator are not this receipt's custody.
+        original_receipt = intake.intake_receipt_of
+        def wrong_custody(store, target):
+            value = copy.deepcopy(original_receipt(store, target))
+            if target == attempt:
+                value["artifacts"][0]["custody_locator"] += "-foreign"
+            return value
+        with mock.patch.object(review_driver, "intake_receipt_of", side_effect=wrong_custody):
+            refused("custody receipt does not identify")
+        transport = Path(proposal["artifact"]["locator"][7:]) / claim["transport"]
+        original_bytes = transport.read_bytes()
+        mode = transport.stat().st_mode & 0o777
+        transport.chmod(mode | 0o200)
+        transport.write_bytes(original_bytes + b"damaged")
+        refused("custody bytes differ")
+        transport.write_bytes(original_bytes)
+        transport.chmod(mode)
+        envelope = root / "output.json"
+        original_envelope = envelope.read_bytes()
+        envelope.write_bytes(b"{}")
+        refused("schema")
+        envelope.write_bytes(original_envelope)
+        self.vcs("-C", str(root), "commit", "--allow-empty", "-m", "unrecorded later head")
+        refused("differs from its retained proposal head")
+        self.vcs("-C", str(root), "reset", "--hard", claim["head"])
+        # Change the format claim at the read boundary; the independently retained seal refuses it.
+        original_load = review_driver.load_manifest
+        for changes, message in (({"head": "0" * 40}, "custody result differs"), ({"base": "0" * 40}, "base differs"),
+                                 ({"transport": "absent.bundle"}, "measured nothing there"), ({"extra": "unowned"}, "also carries extra")):
+            altered = copy.deepcopy(manifest)
+            next(o for o in altered["outputs"] if o["type"] == "git-change-proposal")["result_metadata"]["baton.git-proposal/1"].update(changes)
+            def altered_load(store, key, kind):
+                return altered if key == frozen["manifest_digest"] else original_load(store, key, kind)
+            with self.subTest(claim=changes), mock.patch.object(review_driver, "load_manifest", side_effect=altered_load):
+                refused(message)
+        profile = self.worker_of(composed, "implementation").stage.deployment.profile
+        wrong_bundle = str(Path(self.root, "wrong.bundle"))
+        entry = review_cycles.checkpoint_of(control, verdict["checkpoint_id"])["head_object"]
+        self.vcs("-C", str(root), "update-ref", "refs/heads/fixture-wrong", entry)
+        self.vcs("-C", str(root), "bundle", "create", wrong_bundle, claim["base"] + "..refs/heads/fixture-wrong")
+        self.vcs("-C", str(root), "update-ref", "-d", "refs/heads/fixture-wrong")
+        from baton_v12.source_profiles import ProfileRefusal
+        with self.assertRaisesRegex(ProfileRefusal, "bundle does not name"):
+            profile.verify_retained_proposal(str(root), wrong_bundle, base=claim["base"], entry=entry, head=claim["head"])
+        restart()
+    from baton_v12.contracts import ContractRefusal
+    interrupted = ContractRefusal("unavailable", "transport", "simulated interruption before token return")
+    if safety:
+        before_cleanup = ContractRefusal("unavailable", "transport", "simulated interruption before cleanup")
+        with mock.patch.object(intake, "finish_removed_cleanup", side_effect=before_cleanup):
+            report = sweep(job, composed, now=fixtures.NOW)
+        self.assertIn("simulated interruption before cleanup", str(report["spoken"]))
+        self.assertEqual(review_cycles.writer_of(control, writer)["state"], "revoked")
+        self.assertFalse(tokens.token_of(control, domain, gen)["returned"])
+        self.assertIsNone(intake.cleanup_of(control, attempt_id=attempt, retention_policy_digest=self.config["retention_policy_digest"]))
+        restart()
+    with mock.patch.object(intake, "_released", side_effect=interrupted):
+        report = sweep(job, composed, now=fixtures.NOW)
+    self.assertIn("simulated interruption", str(report["spoken"]))
+    self.assertIsNotNone(intake.cleanup_of(control, attempt_id=attempt, retention_policy_digest=self.config["retention_policy_digest"]))
+    self.assertFalse(tokens.token_of(control, domain, gen)["returned"])
+    self.assertEqual(scheduler.allocation_of(job, attempt)["allocation_state"], "reserved")
+    self.assertIsNone(ending.settlement_of(job, alloc["stage_id"], alloc["episode"]))
+    restart()
+    for _ in range(2):
+        report = sweep(job, composed, now=fixtures.NOW)
+    settled = ending.settlement_of(job, alloc["stage_id"], alloc["episode"])
+    self.assertIsNotNone(settled, report)
+    cleanup = intake.cleanup_of(control, attempt_id=attempt, retention_policy_digest=self.config["retention_policy_digest"])
+    self.assertIsNotNone(cleanup)
+    self.assertTrue(tokens.token_of(control, domain, gen)["returned"])
+    self.assertEqual(scheduler.allocation_of(job, attempt)["allocation_state"], "released")
+    returned = control.operation_record(tokens._returned_id(domain, gen))
+    self.assertEqual(returned["kind"], tokens.RETURNED_KIND)
+    self.assertEqual(sum(v[1:3] == ["rm", "--volumes"] and v[-1] == row["runtime_id"] for v in self.engine.vectors), 0)
+    self.assertFalse(any(v[1:3] == ["rm", "--force"] and v[-1] == row["runtime_id"] for v in self.engine.vectors))
+    before = list(self.engine.vectors)
+    restart()
+    cancellation.request(job, job_id=job_id, reason="retire failed correction")
+    sweep(job, composed, now=fixtures.NOW)
+    self.assertFalse(any(v[1] in ("start", "rm") for v in self.engine.vectors[len(before):]))
+    self.assertEqual(ending.settlement_of(job, alloc["stage_id"], alloc["episode"]), settled)
+    self.assertEqual(intake.cleanup_of(control, attempt_id=attempt, retention_policy_digest=self.config["retention_policy_digest"]), cleanup)
+    self.assertEqual(review_cycles.verdict_of(control, prior["verdict_id"]), verdict)
+    self.assertEqual(diagnostic.read_bytes(), failure)
+    self.assertEqual(control.operation_record(tokens._returned_id(domain, gen)), returned)
+    self.assertEqual(review_cycles.line_of(control, verdict["line_id"])["current_checkpoint_id"], verdict["checkpoint_id"])
+    snapshot = status(job, composed, observed_at=fixtures.NOW)["jobs"][0]["cancellation"]
+    self.assertEqual(snapshot["shutdown"], "complete", snapshot["targets"])
+    self.assertEqual(cancel_status(), snapshot)
+    self.assertEqual(model_attribution.assessment_of(control, attempt), account)
+    self.assertEqual(intake.intake_receipt_of(control, attempt), receipt)
+    self.assertEqual(frozen_output_of(control, attempt), frozen)
+
+    self.assertEqual((submission.job_of(job, "job-b"), submission.stages_of(job, "job-b")), other_before)
+    self.assertEqual(self.engine.starts, starts)
+    self.assertEqual(self.invocations, turns)
+    self.assertEqual(review_cycles.writer_of(control, writer)["state"], "revoked")
+    self.assertEqual({a["custody_locator"]: {str(p.relative_to(a["custody_locator"][7:])): p.read_bytes()
+        for p in Path(a["custody_locator"][7:]).rglob("*") if p.is_file()} for a in receipt["artifacts"]}, artifact_bytes)
+    from baton_v12.integration import driver
+    self.assertIsNone(driver.publication_for_attempt(control, attempt_id=attempt))

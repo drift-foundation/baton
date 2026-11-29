@@ -264,7 +264,7 @@ def unable_workspace_token(control, attempt):
 
 
 @contextmanager
-def verified_unable_writer(control, port, adapter, profile, writer_id, *, reason):
+def verified_unable_writer(control, port, adapter, profile, writer_id, *, reason, retained_head=None):
     """Remove only the stopped, token-bound runtime. Keep the token through writer exclusion."""
     from . import attempts, intake, review_cycles
     writer = review_cycles.writer_of(control, writer_id)
@@ -281,19 +281,27 @@ def verified_unable_writer(control, port, adapter, profile, writer_id, *, reason
     if helpers or unknown:
         refuse("cannot exclude surviving custody writers of the unable attempt")
     state, _, _ = attempts._observed(adapter, token["container"])
-    if state not in ("quiescent", "absent"):
+    if state not in ("quiescent", "absent") or (row["execution_runtime"] == "destroyed" and state != "absent"):
         refuse("unable attempt runtime is not positively stopped")
     # The original release replays this same durable assignment fence. A
     # stopped container must lose its authority before its mounts are removed.
-    attempts.finalize_quiescent_assignment(control, port, attempt_id=attempt, reason=reason)
+    if row["execution_runtime"] == "quiescent":
+        attempts.finalize_quiescent_assignment(control, port, attempt_id=attempt, reason=reason)
     adapter.remove_stopped_writer(token["container"])
     adapter.prove_no_writable_mount(os.path.dirname(line["line_path"]))
+    adapter.prove_line_consumable(control, assignment_id=attempt, generation=writer["assignment_generation"])
     base = (review_cycles.checkpoint_of(control, writer["based_checkpoint_id"])["head_object"]
             if writer["based_checkpoint_id"] else line["declared_base"])
-    if profile.head_of(line["line_path"]) != base:
+    try:
+        expected = retained_head(line, base) if retained_head is not None else base
+    except OSError as failure:
+        refuse(f"cannot verify retained unable output ({_cause(failure)})")
+    if profile.head_of(line["line_path"]) != expected:
         refuse("unable implementation line differs from its entry head")
     active = _retiring.set((control, attempt))
     try:
+        if row["execution_runtime"] == "destroyed":
+            attempts.finalize_quiescent_assignment(control, port, attempt_id=attempt, reason=reason)
         yield
     finally:
         _retiring.reset(active)

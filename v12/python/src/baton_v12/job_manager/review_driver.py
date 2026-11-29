@@ -647,9 +647,54 @@ def prepare_review(control, *, checkpoint_id, attempt_id, generation,
             "boundary": boundary}
 
 
+def _unable_proposal_head(control, adapter, profile, attempt_id, manifest, artifacts, line, entry):
+    """Prove failed output correspondence; this never publishes a proposal or checkpoint."""
+    import os
+    from ..integration import driver
+    from ..worker_manager import sealing, workspaces
+    output = driver._one_output(manifest)
+    claims = [one for one in manifest["outputs"] if driver.CLAIM_NAMESPACE in one.get("result_metadata", {})]
+    if claims != [output]:
+        _refuse("unable result must carry exactly one proposal claim on its proposal output")
+    claim = driver._claim_of(output)
+    driver._object_name(claim["base"], "unable proposal base")
+    driver._object_name(claim["head"], "unable proposal head")
+    if claim["base"] != line["declared_base"]:
+        _refuse("unable proposal base differs from its original line")
+    envelope, measured = sealing._completion_envelope(adapter.assignment_roots, adapter.declared_outputs,
+        attempts._fixed_assignment(attempts._require_attempt(control, attempt_id)), "unable")
+    if envelope is None or measured != manifest["completion_manifest_digest"]:
+        _refuse("unable completion envelope differs from the frozen result")
+    custody = adapter._custody(attempt_id)
+    if os.path.realpath(custody) != custody:
+        _refuse("unable retained custody resolves through a substituted path")
+    if sealing._committed_result(custody, manifest) != manifest:
+        _refuse("unable custody result differs from the frozen result")
+    expected_artifacts = []
+    for one in manifest["outputs"]:
+        original = next(o for o in envelope["outputs"] if o["name"] == one["name"])
+        if any(original[key] != one[key] for key in ("status", "content_manifest", "result_metadata")):
+            _refuse("unable frozen output differs from its completion envelope")
+        if one["status"] != "present":
+            continue
+        place = os.path.join(custody, one["name"])
+        if os.path.realpath(place) != place:
+            _refuse("unable retained output resolves through a substituted path")
+        measured = workspaces.directory_manifest(place)
+        if measured != one["content_manifest"]:
+            _refuse("unable retained custody bytes differ from the frozen output")
+        expected_artifacts.append(dict(artifact_id=one["artifact"]["artifact_id"], content_digest=measured["tree_digest"],
+            bytes=measured["total_bytes"], custody_locator="file://" + place))
+    if sorted(expected_artifacts, key=lambda a: a["artifact_id"]) != sorted(artifacts, key=lambda a: a["artifact_id"]):
+        _refuse("unable custody receipt does not identify the exact retained outputs")
+    verify = boundaries.capability(getattr(profile, "verify_retained_proposal", None), "retained unable proposal verification")
+    return verify(line["line_path"], os.path.join(custody, output["name"], claim["transport"]),
+        base=claim["base"], entry=entry, head=claim["head"])
+
+
 def retire_held_unable(control, port, adapter, *, attempt_id, terminal, writer_id, generation,
                       profile, retention_disposition, retention_policy_digest, assessment):
-    """Settle a fenced no-candidate ending without binding a successful attribution or publishing work."""
+    """Settle a failed ending without binding successful attribution or publishing work."""
     from ..worker_manager import answered_recovery, intake, tokens
     frozen, receipt, artifacts, _, retained = _retained(control, attempt_id,
         disposition="unable", terminal=terminal, retention_disposition=retention_disposition,
@@ -661,14 +706,15 @@ def retire_held_unable(control, port, adapter, *, attempt_id, terminal, writer_i
             or {a["artifact_id"] for a in artifacts} != {a["artifact_id"] for a in retained}):
         _refuse("held attribution and retained custody must identify the exact frozen unable result")
     manifest = load_manifest(control, frozen["manifest_digest"], "resultManifest")
+    retained_head = None
     if any("baton.git-proposal/1" in output.get("result_metadata", {}) for output in manifest["outputs"]):
-        _refuse("unable implementation includes a candidate proposal")
+        retained_head = lambda line, entry: _unable_proposal_head(control, adapter, profile, attempt_id, manifest, artifacts, line, entry)
     writer = review_cycles.writer_for_attempt(control, attempt_id=attempt_id, generation=generation)
     if writer is None or writer["writer_id"] != writer_id:
         _refuse("cancellation does not own this implementation writer")
     _profile_of_the_line(control, profile, writer["line_id"])
     if writer["state"] == "active":
-        with answered_recovery.verified_unable_writer(control, port, adapter, profile, writer_id, reason=_NO_CANDIDATE):
+        with answered_recovery.verified_unable_writer(control, port, adapter, profile, writer_id, reason=_NO_CANDIDATE, retained_head=retained_head):
             released = review_cycles.release_writer(control, writer_id=writer_id, generation=generation,
                 port=port, reason=_NO_CANDIDATE)
     else:

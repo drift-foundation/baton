@@ -1978,6 +1978,10 @@ class StageComposition:
             deployment.jobs, job_id)
         account = self.cancelled_unable(stage, context["disposition"])
         if account is not None:
+            allocation = scheduler.allocation_of(deployment.jobs, attempt_id)
+            if (not allocation or allocation["allocation_state"] != "reserved"
+                    or allocation["stage_id"] != stage["stage_id"] or allocation["episode"] != stage["episode"]):
+                _refuse("cancelled unable implementation requires its original reserved allocation")
             retired = review_driver.retire_held_unable(deployment.control, worker.port, context["adapter"],
                 attempt_id=attempt_id, terminal=context["terminal"], writer_id=prepared["writer_id"],
                 generation=prepared["generation"], profile=deployment.profile, assessment=account,
