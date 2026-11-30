@@ -248,9 +248,14 @@ def create_template_job(store, operations, *, request, derivation,
             found, value = store.replay(f"{snapshot_kind}:{asked['job_id']}", job_signature(snapshot_kind, operands), kind=snapshot_kind)
             derived, resolution = json.loads(value["derived"]), templates.owned_resolution(json.loads(value["resolution"]))
         else:
-            derived, resolution = _resolved(asked, derivation)
-            if hasattr(binding, "source_binding"):
-                derived["project_source"] = binding.source_binding(asked["request"]["project_uuid"], project_admission.source)
+            # Select the source before task/manifest derivation: their frozen
+            # identity must describe the same base the line will materialize.
+            # Replays above keep the original snapshot, including old tasks.
+            project_source = (binding.source_binding(asked["request"]["project_uuid"], project_admission.source)
+                              if hasattr(binding, "source_binding") else None)
+            derived, resolution = _resolved(asked, derivation, project_source=project_source)
+            if project_source is not None:
+                derived["project_source"] = project_source
         if nomination is not None and resolution["task"]["work_id"] != nomination["work_id"]:
             _refuse("nomination derivation changed the captured Work")
         project_admission.validate(asked["request"]["project_uuid"])
@@ -691,7 +696,7 @@ def _labels(value):
     return wanted
 
 
-def _resolved(asked, derivation, held=None):
+def _resolved(asked, derivation, held=None, *, project_source=None):
     """The resolution, from the caller's request and the deployment's facts.
 
     THE DERIVATION IS HELD TO A CLOSED SHAPE before it is believed. It is a
@@ -738,6 +743,8 @@ def _resolved(asked, derivation, held=None):
             selection[key] = asked["request"][key]
     if asked.get("verification") is not None:
         selection["verification"] = list(asked["verification"])
+    if project_source is not None:
+        selection["source_revision"] = project_source["revision"]
     derived = (_derived(derivation, selection=selection) if held is None
                else held)
     request = dict(asked["request"])

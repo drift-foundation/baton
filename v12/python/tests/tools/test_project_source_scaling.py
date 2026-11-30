@@ -14,10 +14,10 @@ from uuid import uuid4
 
 from baton_v12.authority import Authority
 from baton_v12.checkpoint_profiles import GitCheckpointProfile
-from baton_v12.contracts import ContractRefusal
+from baton_v12.contracts import ContractRefusal, digest, digest_of_bytes
 from baton_v12.source_profiles import ProfileRefusal
 from baton_v12.job_manager import JobStore, creation, scheduler
-from tools import instance, pool, project_catalog
+from tools import instance, pool, project_catalog, single_worker
 from tests.tools import test_connected_startup, test_parked_work_nomination
 
 
@@ -48,6 +48,76 @@ class ProjectSourceScaling(test_connected_startup.ConnectedStartupCase):
         self.git('-C', self.seed, 'commit', '-m', 'base')
         self.BASE = self.git('-C', self.seed, 'rev-parse', 'HEAD')
         self.profile_seam = GitCheckpointProfile(self.profile_run)
+
+    def git_task(self, revision):
+        task = json.loads(Path(self.task_document).read_bytes())
+        task.update(source_profile='git-line', declared_base=revision)
+        raw = json.dumps(task).encode()
+        Path(self.task_document).write_bytes(raw)
+        manifest = copy.deepcopy(self.config['input_manifest'])
+        manifest['human_contract'].update(bytes=len(raw), content_digest=digest_of_bytes(raw))
+        manifest['manifest_digest'] = digest({k: v for k, v in manifest.items() if k != 'manifest_digest'})
+        self.config['input_manifest'] = manifest
+
+    def test_advanced_install_freezes_task_base_for_both_roles_and_restart(self):
+        import claude_agent
+
+        original = self.BASE
+        self.git_task(original)
+        held = self.deployment()
+        old = self.create_on('impl-a')
+        reader = single_worker.job_task_reader(held['jobs'])
+        old_bytes = reader(job_id=old['job_id'])
+        self.assertEqual(json.loads(old_bytes)['declared_base'], original)
+        self.git('-C', self.seed, 'commit', '--allow-empty', '-m', 'new admitted base')
+        self.BASE = self.git('-C', self.seed, 'rev-parse', 'HEAD')
+        self.assertNotEqual(self.BASE, original)
+        install = Path(self.state, 'install-inputs.json')
+        document = json.loads(install.read_text())
+        document.update(line_declared_base=self.BASE, canonical_target_id='target-1')
+        install.write_text(json.dumps(document))
+        job_id = str(uuid4())
+        operands = dict(job_id=job_id, implementation_worker='impl-1', project=self.creation_project)
+        receipt = self.answered(**operands)
+        frozen = reader(job_id=job_id)
+        self.assertEqual(json.loads(frozen)['declared_base'], self.BASE)
+        self.assertEqual(reader(job_id=old['job_id']), old_bytes)
+        observed = self.running(held, [receipt])[0]
+        producer = self.launched_workers[observed['worker_id']]
+        roots = producer.stage._prepared[observed['attempt_id']]['boundary']['roots']
+        self.assertEqual(Path(roots['inputs'], single_worker.TASK_DOCUMENT).read_text(), frozen)
+        for role in ('implementation', 'review'):
+            worker = next(w['operations']._worker for w in held['composed'].workers if w['role'] == role)
+            manifest, raw = worker._for_job(dict(job_id=job_id))
+            self.assertEqual(raw.decode(), frozen)
+            self.assertEqual(manifest['human_contract']['content_digest'], digest_of_bytes(raw))
+            task = json.loads(raw)
+            with mock.patch.object(claude_agent, 'OUTPUT_ROOT', observed['workspace']):
+                agent = claude_agent.ClaudeAgent(run=subprocess.run)
+                checkout = agent._checkout(task, self.source)
+                self.assertEqual(checkout['base'], self.BASE)
+                self.assertEqual(agent._observed(observed['workspace'], task)['base'], self.BASE)
+        # Exercise the adapter's real object transport against that task base.
+        workspace = Path(observed['workspace'])
+        (workspace / 'change.txt').write_text('candidate change\n')
+        self.git('-C', workspace, 'add', 'change.txt')
+        self.git('-C', workspace, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                 'commit', '-m', 'candidate')
+        head = self.git('-C', workspace, 'rev-parse', 'HEAD')
+        proposal = Path(self.root, 'proposal')
+        agent._publish_line(str(proposal), str(workspace), checkout['base'], head, None,
+                            dict(base=checkout['base'], head=head))
+        self.assertEqual(json.loads((proposal / claude_agent.RESULT).read_text())['base'], self.BASE)
+        verified = subprocess.run(['git', '-C', str(workspace), 'bundle', 'verify', str(proposal / claude_agent.BUNDLE)],
+                                  capture_output=True, text=True, timeout=20)
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assertIn(self.BASE, verified.stdout + verified.stderr)
+        self.adopted(held)
+        self.assertEqual(self.answered(**operands), receipt)
+        self.assertEqual(single_worker.job_task_reader(held['jobs'])(job_id=job_id), frozen)
+        self.assertEqual(reader(job_id=old['job_id']), old_bytes)
+        self.ticked(held, rounds=2)
+        self.assertEqual(len(self.engine.starts), 2)
 
     def profile_run(self, argv):
         result = subprocess.run(argv, capture_output=True, text=True, timeout=20)
@@ -192,6 +262,7 @@ class ProjectSourceScaling(test_connected_startup.ConnectedStartupCase):
 
     def test_interrupted_admission_keeps_original_source_revision(self):
         from tools.creation_ports import ProjectAdmission
+        self.git_task("a" * 40)
         held = self.deployment()
         job = str(uuid4())
         operands = dict(job_id=job, implementation_worker='impl-1', project=self.creation_project)
@@ -208,6 +279,7 @@ class ProjectSourceScaling(test_connected_startup.ConnectedStartupCase):
         self.assertEqual(receipt, self.answered(**operands))
         self.assertEqual(creation.project_source_of(held['jobs'], job),
             dict(project_uuid=self.creation_project, source=self.source, revision=self.BASE))
+        self.assertEqual(json.loads(single_worker.job_task_reader(held["jobs"])(job_id=job))["declared_base"], self.BASE)
         self.running(held, [receipt])
 
     def test_foreign_project_source_same_commit_refuses_before_workspace_reuse(self):

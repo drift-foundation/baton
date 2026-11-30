@@ -26,6 +26,7 @@ import os
 import shutil
 import stat
 import unittest
+from uuid import UUID
 
 from baton_v12.contracts import ContractRefusal, digest, digest_of_bytes
 from baton_v12.worker_manager import launch
@@ -51,6 +52,8 @@ from tests.tools.test_single_worker import (Engine, SingleWorkerCase, claimed_of
 
 FIRST = "job-first"
 SECOND = "job-second"
+POOL_FIRST = str(UUID(hex=digest("pool-first")[7:39], version=4))
+POOL_SECOND = str(UUID(hex=digest("pool-second")[7:39], version=4))
 
 
 class DeliveryCase(SingleWorkerCase):
@@ -100,6 +103,7 @@ class DeliveryCase(SingleWorkerCase):
         self.installed_manifest = self.held(given)["input_manifest"]
         worker = self.worker_for(given)
         worker.judgment_document = None
+        worker.stage = None
         worker.job_task = lambda *, job_id: tasks.get(job_id)
         return worker
 
@@ -321,6 +325,41 @@ class EachJobCarriesItsOwnVerification(DeliveryCase):
         self.assertEqual(json.loads(job_task.compose_task(
             json.dumps(held).encode(), task_id="j", instructions="do")),
             {"task_id": "j", "instructions": "do"})
+
+
+class AdmittedGitRevision(DeliveryCase):
+    def test_git_profiles_freeze_the_revision_in_task_and_manifest(self):
+        self.worker_serving("implementation", {})
+        for profile in ("git", "git-line"):
+            with self.subTest(profile=profile):
+                installed = json.loads(self.held(self.configured_as(0, "implementation")[0])["task_bytes"])
+                installed.update(source_profile=profile, declared_base="a" * 40)
+                raw = json.dumps(installed).encode()
+                selection = self.selection(FIRST, "Use the admitted revision.")
+                delivered = job_task.per_job_delivery(raw, self.installed_manifest,
+                    dict(selection, source_revision="b" * 40))
+                task = json.loads(delivered["task_document"])
+                self.assertEqual(task["declared_base"], "b" * 40)
+                self.assertEqual(task["source_profile"], profile)
+                contract = delivered["input_manifest"]["human_contract"]
+                self.assertEqual(contract["content_digest"], digest_of_bytes(delivered["task_document"].encode()))
+                legacy = job_task.per_job_delivery(raw, self.installed_manifest, selection)
+                self.assertEqual(json.loads(legacy["task_document"])["declared_base"], "a" * 40)
+                self.assertNotEqual(job_input_identity(legacy["input_manifest"]), job_input_identity(delivered["input_manifest"]))
+                for bad in ("short", "B" * 40, 7):
+                    with self.assertRaises(ContractRefusal):
+                        job_task.per_job_delivery(raw, self.installed_manifest, dict(selection, source_revision=bad))
+                del installed["declared_base"]
+                with self.assertRaises(ContractRefusal):
+                    job_task.per_job_delivery(json.dumps(installed).encode(), self.installed_manifest,
+                        dict(selection, source_revision="b" * 40))
+
+    def test_generic_and_opaque_legacy_tasks_keep_their_source_contract(self):
+        for installed in ({"task_id": "old", "instructions": "old"},
+                          {"task_id": "old", "instructions": "old", "source_profile": "generic", "declared_base": None}):
+            task = json.loads(job_task.compose_task(json.dumps(installed).encode(),
+                task_id="new", instructions="new", source_revision="b" * 40))
+            self.assertEqual(task, dict(installed, task_id="new", instructions="new"))
 
 
 class RestartProvesWhatWasPublished(DeliveryCase):
@@ -769,6 +808,7 @@ class PoolDeliveryCase(DeliveryCase):
             configure_workspace_storage
 
         job, control = self.stores(incarnation)
+        self.jobs = job
         certify_profile(control, "runtime", "reference", fixtures.PROFILE)
         configure_workspace_storage(control, self.storage)
         self.group = input_roots.configured_group(control)
@@ -792,9 +832,10 @@ class PoolDeliveryCase(DeliveryCase):
     def composition(self, control, role, *, worker_id):
         """The real `StageComposition`, over this case's lines and profile."""
         lines = self.lines
-        held_control, held_profile = control, self.profile_seam
+        held_control, held_profile, held_jobs = control, self.profile_seam, self.jobs
 
         class Deployment:
+            jobs = held_jobs
             control = held_control
             profile = held_profile
 
@@ -2133,13 +2174,20 @@ class TheCreatedJobRunsThroughThePoolServingLoop(ServingCase):
         from baton_v12.job_manager import creation
         from tests.job_manager.fixtures import FakeOperations
 
+        from tests.job_manager.project_fixture import ProjectAdmission, PROJECT
+        if not hasattr(self, "project_admission"):
+            self.project_admission = ProjectAdmission(self.root, self.config["authority_uuid"])
         ports = self.creation_ports(installed,
                                     work_id=work_id or self.work)
+        ports["project_admission"] = self.project_admission
         if not task:
             ports["derivation"].task = None
         request = {
-            "schema": templates.REQUEST_SCHEMA,
-            "task": {"task_id": task_id, "statement": statement},
+            "schema": creation.PROJECT_REQUEST_SCHEMA,
+            "task": {"task_id": task_id, "statement": statement,
+                     "job_id": str(UUID(hex=digest(task_id)[7:39], version=4))},
+            "project_uuid": PROJECT,
+            "template": "baton.v12.job-template.implementation-review/1",
             "source_selection": creation.INSTALLED_SOURCE,
             "scope": {"work": ["v12/python/tools/stage_execution.py"],
                       "tests": ["v12/python/tests/tools/"
@@ -2445,12 +2493,12 @@ class TwoCreatedJobsRunThroughOnePoolServingLoop(ServingCase):
             schema=stage_execution.MULTI_CONFIG_SCHEMA,
             workers=workers,
             job_bindings=[
-                {"job_id": "job-pool-first", "job_work_id": self.work,
+                {"job_id": POOL_FIRST, "job_work_id": self.work,
                  "review_work_id": self.work,
                  "line_declared_base": "a" * 40,
                  "canonical_target_id": "target-a",
                  "source_worker_id": "implementation-worker"},
-                {"job_id": "job-pool-second",
+                {"job_id": POOL_SECOND,
                  "job_work_id": self.SECOND_WORK,
                  "review_work_id": self.SECOND_WORK,
                  "line_declared_base": "b" * 40,
@@ -2466,10 +2514,10 @@ class TwoCreatedJobsRunThroughOnePoolServingLoop(ServingCase):
             self.second_worker("implementation", "implementation-worker-b",
                                self.SECOND_PRODUCER)["deployment"])
         created = {
-            "job-pool-first": self.create(
+            POOL_FIRST: self.create(
                 jobs, first_installed, task_id="pool-first",
                 statement="The FIRST requested pool task."),
-            "job-pool-second": self.create(
+            POOL_SECOND: self.create(
                 jobs, second_installed, task_id="pool-second",
                 statement="The SECOND requested pool task.",
                 work_id=self.SECOND_WORK)}
@@ -2499,8 +2547,8 @@ class TwoCreatedJobsRunThroughOnePoolServingLoop(ServingCase):
                 for job_id in created}
         return {"jobs": jobs, "control": control, "composed": composed,
                 "created": created, "stages": held,
-                "installed": {"job-pool-first": first_installed,
-                              "job-pool-second": second_installed}}
+                "installed": {POOL_FIRST: first_installed,
+                              POOL_SECOND: second_installed}}
 
     def test_both_created_jobs_are_served_their_own_requested_bytes(self):
         """TWO JOBS, ONE LOOP, TWO DELIVERIES, NOTHING CROSSED."""
@@ -2514,21 +2562,21 @@ class TwoCreatedJobsRunThroughOnePoolServingLoop(ServingCase):
             # AND NOT THE DEPLOYMENT'S INSTALLED TASK.
             self.assertNotEqual(self.published(stage["attempt_id"]),
                                 held["installed"][job_id]["task_bytes"])
-        self.assertNotEqual(published["job-pool-first"]["instructions"],
-                            published["job-pool-second"]["instructions"])
+        self.assertNotEqual(published[POOL_FIRST]["instructions"],
+                            published[POOL_SECOND]["instructions"])
         self.assertIn("The FIRST requested pool task.",
-                      published["job-pool-first"]["instructions"])
+                      published[POOL_FIRST]["instructions"])
         self.assertIn("The SECOND requested pool task.",
-                      published["job-pool-second"]["instructions"])
+                      published[POOL_SECOND]["instructions"])
         # NEITHER ROOT CARRIES A WORD OF THE OTHER JOB.
         self.assertNotIn(
-            "job-pool-second",
+            POOL_SECOND,
             self.published(
-                held["stages"]["job-pool-first"]["attempt_id"]).decode())
+                held["stages"][POOL_FIRST]["attempt_id"]).decode())
         self.assertNotIn(
-            "job-pool-first",
+            POOL_FIRST,
             self.published(
-                held["stages"]["job-pool-second"]["attempt_id"]).decode())
+                held["stages"][POOL_SECOND]["attempt_id"]).decode())
 
     def test_both_attempts_are_recorded_against_their_own_identity(self):
         """THE DURABLE RECORD, for both, written by the loop."""
@@ -2542,8 +2590,8 @@ class TwoCreatedJobsRunThroughOnePoolServingLoop(ServingCase):
                 recorded[job_id],
                 held["installed"][job_id]["input_manifest"][
                     "manifest_digest"])
-        self.assertNotEqual(recorded["job-pool-first"],
-                            recorded["job-pool-second"])
+        self.assertNotEqual(recorded[POOL_FIRST],
+                            recorded[POOL_SECOND])
 
     def test_both_jobs_reach_their_own_started_runtime(self):
         """TWO JOBS CODING SIMULTANEOUSLY, through one loop.
@@ -2593,16 +2641,16 @@ class TwoCreatedJobsRunThroughOnePoolServingLoop(ServingCase):
         states = {job_id: self.stages(held["jobs"], held["composed"],
                                       job_id)["implementation"]
                   for job_id in held["stages"]}
-        self.assertEqual(states["job-pool-first"], "waiting")
-        self.assertEqual(states["job-pool-second"], "exceptional")
+        self.assertEqual(states[POOL_FIRST], "waiting")
+        self.assertEqual(states[POOL_SECOND], "exceptional")
         self.assertEqual(len(self.engine.starts), 1)
-        second = held["stages"]["job-pool-second"]
+        second = held["stages"][POOL_SECOND]
         self.assertIsNone(second["runtime"]["runtime_id"])
         self.assertEqual(second["runtime"]["execution_runtime"], "uncertain")
         self.assertTrue(
             second["attempt_diagnostics"]["start_failure_recorded"]["value"])
         self.assertEqual(
-            held["stages"]["job-pool-first"]["runtime"]["execution_runtime"],
+            held["stages"][POOL_FIRST]["runtime"]["execution_runtime"],
             "running")
         for job_id, stage in held["stages"].items():
             self.assertEqual(
@@ -2618,10 +2666,10 @@ class TwoCreatedJobsRunThroughOnePoolServingLoop(ServingCase):
             .deployment
         lines = {job_id: deployment.line_for(job_id)
                  for job_id in held["stages"]}
-        self.assertNotEqual(lines["job-pool-first"]["line_id"],
-                            lines["job-pool-second"]["line_id"])
-        self.assertEqual(lines["job-pool-first"]["work_id"], self.work)
-        self.assertEqual(lines["job-pool-second"]["work_id"],
+        self.assertNotEqual(lines[POOL_FIRST]["line_id"],
+                            lines[POOL_SECOND]["line_id"])
+        self.assertEqual(lines[POOL_FIRST]["work_id"], self.work)
+        self.assertEqual(lines[POOL_SECOND]["work_id"],
                          self.SECOND_WORK)
         for job_id, stage in held["stages"].items():
             granted = review_cycles.writer_for_attempt(
@@ -2632,7 +2680,7 @@ class TwoCreatedJobsRunThroughOnePoolServingLoop(ServingCase):
             # AND THE PRODUCER THE SCHEDULER ALLOCATED IS THIS JOB'S OWN.
             self.assertEqual(stage["allocation"]["worker_id"],
                              "implementation-worker"
-                             if job_id == "job-pool-first"
+                             if job_id == POOL_FIRST
                              else "implementation-worker-b")
 
 

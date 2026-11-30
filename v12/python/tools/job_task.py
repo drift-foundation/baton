@@ -34,11 +34,14 @@ WHAT THIS IS AND IS NOT A READER OF, because `_task_bytes` is explicit that
 the host does not parse this document: "`claude_agent` owns that vocabulary at
 the receiving end, and a host-side copy of it would be a second reader of one
 contract." This is a SUBSTITUTION of two named members and not a second
-reader. It decodes the installed bytes, replaces exactly `task_id` and
+reader. It decodes the installed bytes, replaces `task_id` and
 `instructions` -- the two the caller's request owns -- and re-serializes.
-Every other member travels as the deployment wrote it: `verification` is the
+Project-bound Git tasks also substitute `declared_base` with the admitted
+source revision before freezing the task and its manifest. Legacy deliveries
+without that revision retain their installed bytes. Other members travel as
+the deployment wrote them: `verification` is the
 deployment's command, `source_root` is a constant of the contract,
-`source_profile` and `declared_base` are the source profile's. Nothing else is
+`source_profile` remains the source profile's. Nothing else is
 interpreted, nothing is defaulted, and the receiving adapter remains the only
 party that validates the vocabulary. If a substitution produced a document
 that adapter refuses, the adapter is the right owner of that refusal.
@@ -98,8 +101,9 @@ def _refuse(message, *, category="integrity", code="schema"):
 # exist before anything is resolved.
 SELECTION_MEMBERS = ("job_id", "work_id", "statement", "acceptance", "scope",
                      "template_version")
-# And the one a selection MAY carry: the request's own verification argv.
-SELECTION_OPTIONAL = ("verification", "project_uuid", "team_uuid")
+# Optional request metadata and the admitted source revision, supplied by
+# creation before derivation; this revision is never re-read during delivery.
+SELECTION_OPTIONAL = ("verification", "project_uuid", "team_uuid", "source_revision")
 # And the ones the CALLER supplies: `work_id` is the deployment's own answer
 # and `creation_ports` adds it, so a creation never has to read the
 # configuration twice to compose one task.
@@ -208,9 +212,8 @@ def instructions_for(selection):
     return rendered
 
 
-def compose_task(installed, *, task_id, instructions, verification=None):
-    """The installed task document with exactly two members substituted --
-    three when the request states its own verification argv.
+def compose_task(installed, *, task_id, instructions, verification=None, source_revision=None):
+    """Substitute task intent, optional verification and admitted Git revision.
 
     `installed` is the bytes `single_worker._task_bytes` read and held. What
     comes back is TEXT, and `delivered_bytes` below is the one place it becomes
@@ -271,6 +274,18 @@ def compose_task(installed, *, task_id, instructions, verification=None):
             _refuse(f"a composed task's verification is a non-empty list of "
                     f"argument words; this is {name_value(verification)}")
         held["verification"] = list(verification)
+    # Only Git profiles own a declared revision. Generic and older opaque
+    # adapter documents keep their source contract, as do historical tasks
+    # for which admission never supplied a revision.
+    if source_revision is not None and held.get("source_profile") in ("git", "git-line"):
+        from baton_v12.source_profiles import check_declared_base, ProfileRefusal
+        try:
+            check_declared_base(source_revision)
+        except ProfileRefusal as refusal:
+            _refuse(str(refusal))
+        if "declared_base" not in held:
+            _refuse("the installed Git task carries no declared_base", category="refused", code="precondition")
+        held["declared_base"] = source_revision
     return json.dumps(held, sort_keys=True, ensure_ascii=False,
                       separators=(",", ":"))
 
@@ -372,6 +387,7 @@ def per_job_delivery(installed_task, installed_manifest, selection):
     instructions = instructions_for(selection)
     task = compose_task(installed_task, task_id=selection["job_id"],
                         instructions=instructions,
-                        verification=selection.get("verification"))
+                        verification=selection.get("verification"),
+                        source_revision=selection.get("source_revision"))
     return {"task_document": task,
             "input_manifest": manifest_for(installed_manifest, task)}
