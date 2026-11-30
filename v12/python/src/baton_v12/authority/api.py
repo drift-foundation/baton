@@ -161,6 +161,15 @@ class Authority:
         from . import nomination
         return nomination.work_selection(self._core, work_id)
 
+    def work_snapshot(self):
+        """Consistent read-only Work, capture and nomination facts."""
+        def read():
+            return dict(authority_uuid=self.authority_uuid, observed_at=self._core._now(), works=[
+                dict(self.project_work(work_id), capture=self.work_capture(work_id),
+                     nomination=self.work_selection(work_id))
+                for work_id in self.works_with_labels()])
+        return self._core._store.read_snapshot(read)
+
     def work_capture(self, work_id):
         from . import capture
         return capture.work_capture(self._core, work_id)

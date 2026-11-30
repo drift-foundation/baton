@@ -1050,5 +1050,137 @@ class ProjectFilters(Case):
             job_tui.main(["--status", "unused", "--unassigned", "--project", "p"])
 
 
-if __name__ == "__main__":                                  # pragma: no cover
+
+
+from tests.tools import test_connected_creation, test_parked_work_nomination
+
+
+class ParkedVisibility(test_connected_creation.ConnectedCreationCase):
+    capture_pair = test_parked_work_nomination.NominationCase.capture_pair
+    start_argv = test_parked_work_nomination.NominationCase.start_argv
+    start = test_parked_work_nomination.NominationCase.start
+
+    def setUp(self):
+        super().setUp()
+        self.installed(jobs=[], line_declared_base='a' * 40, canonical_target_id='target-1')
+        self.capture_pair()
+
+    def snapshot_document(self):
+        from baton_v12.job_manager.reading import read_status
+        return read_status(self.owned['job_store'], authority_uuid=self.owned['authority_uuid'],
+                           incarnation='observer', clock=lambda: NOW,
+                           authority_store=self.owned['authority_store'])
+
+    def test_normal_snapshot_start_filters_details_and_nomination(self):
+        from baton_v12.job_manager import work_views
+        from unittest import mock
+        from tools.creation_ports import ProjectAdmission
+        doc = self.snapshot_document()
+        self.assertEqual(doc['jobs'], [])
+        self.assertEqual(len(doc['works']), 2)
+        ids = [work_views.identity(w) for w in doc['works']]
+        fed = Fed(doc)
+        for project, expected in ((None, ids), (self.creation_project, ids), ('unassigned', [])):
+            session = job_tui.Session(fed, project=project)
+            session.read()
+            self.assertEqual(job_tui.view_of(session.snapshot, project).ids(), expected)
+            session.filter(None)
+            self.assertEqual(job_tui.view_of(session.snapshot).ids(), ids)
+        session = job_tui.Session(fed)
+        session.read()
+        text = '\n'.join(session.frame(24, 160).lines)
+        self.assertIn('PARKED', text)
+        for work in doc['works']:
+            self.assertIn(work['display_name'], text)
+            self.assertIn(work['project_binding']['project_name'], text)
+            self.assertIn(work['project_binding']['team_name'], text)
+        session.key('filter')
+        self.assertEqual(session.state.project, 'unassigned')
+        self.assertIsNone(session.state.job_id)
+        while session.state.project is not None:
+            session.key('filter')
+        self.assertEqual(len(job_tui.view_of(session.snapshot).ids()), 2)
+        target = (self.owned['authority_uuid'], self.captures[1]['work_id'])
+        while session.state.job_id != target:
+            session.key('down')
+        session.key('open')
+        text = '\n'.join(session.frame(24, 200).lines)
+        self.assertIn(self.captures[1]['objective'], text)
+        self.assertIn(target[1], text)
+        self.assertNotIn('Job age', text)
+        # A partial selection stays visible until the matching Job is observed.
+        bind = ProjectAdmission.bind
+        def interrupt(port, operands):
+            bind(port, operands)
+            raise RuntimeError('simulated admission interruption')
+        with mock.patch.object(ProjectAdmission, 'bind', interrupt), self.assertRaises(RuntimeError):
+            self.start()
+        fed.next = self.snapshot_document()
+        session.read()
+        self.assertEqual(session.state.job_id, target)
+        self.assertIn('admission incomplete', '\n'.join(session.frame(24, 200).lines))
+        self.start()
+        fed.next = self.snapshot_document()
+        session.read()
+        self.assertEqual(session.state.job_id, self.job)
+        self.assertEqual(session.state.screen, 'detail')
+        session.key('back')
+        self.assertEqual(len(job_tui.view_of(session.snapshot).ids()), 2)
+        self.assertNotIn(target, job_tui.view_of(session.snapshot).ids())
+        self.assertNotIn(job_tui.ABSENT, '\n'.join(session.frame(24, 160).lines))
+        session.filter('unassigned')
+        session.filter(None)
+        self.assertEqual(len(job_tui.view_of(session.snapshot).ids()), 2)
+
+    def test_reads_do_not_change_stores_and_unavailable_is_not_empty(self):
+        from baton_v12.job_manager import project_views
+        paths = [Path(self.owned[key]) for key in ('authority_store', 'job_store', 'control_store')]
+        before = [path.read_bytes() for path in paths]
+        for _ in range(2):
+            doc = self.snapshot_document()
+            session = job_tui.Session(lambda: doc, project=self.creation_project)
+            session.read()
+            for key in ('filter', 'filter', 'open', 'down', 'back', 'read'):
+                session.key(key)
+                session.frame(8, 60)
+        self.assertEqual(before, [path.read_bytes() for path in paths])
+        missing = project_views.catalog(doc, str(Path(self.root, 'absent.sqlite3')), self.owned['authority_uuid'])
+        session = job_tui.Session(lambda: missing)
+        session.read()
+        self.assertIn('Backlog unavailable', '\n'.join(session.frame(24, 300).lines))
+
+
+class WorkIdentity(Case):
+    def test_duplicate_names_reordering_old_schema_and_launch_filters(self):
+        from baton_v12.job_manager import work_views, project_views
+        from unittest import mock
+        works = [dict(authority_uuid=authority, work_id='same-work', display_name='Same name', phase='parked',
+                      project_binding=dict(schema=project_views.SCHEMA, state='unassigned', project_id=None))
+                 for authority in ('authority-a', 'authority-b')]
+        doc = dict(document(queued_job('same-work')), works=works,
+                   work_read=dict(schema=work_views.SCHEMA, state='available', observed_at=NOW))
+        session = self.session(doc)
+        session.read()
+        session.key('end')
+        self.assertEqual(session.state.job_id, ('authority-b', 'same-work'))
+        self.fed.next = dict(doc, works=list(reversed(works)))
+        session.read()
+        self.assertEqual(session.state.job_id, ('authority-b', 'same-work'))
+        self.assertEqual(len(job_tui.view_of(session.snapshot).ids()), 3)
+        session.key('open')
+        self.assertIn('authority-b', self.text(session))
+        for args, expected in (([], None), (['--project', 'p'], 'p'), (['--unassigned'], 'unassigned')):
+            with mock.patch.object(sys.stdin, 'isatty', return_value=True), mock.patch.object(sys.stdout, 'isatty', return_value=True), mock.patch.object(job_tui, 'run', return_value=0) as run:
+                self.assertEqual(job_tui.main(['--status', 'snapshot'] + args), 0)
+                self.assertEqual(run.call_args.kwargs.get('project'), expected)
+        self.fed.next = document()
+        session.read()
+        session.key('back')
+        self.assertIn('Backlog unavailable', self.text(session, columns=200))
+        self.fed.next = dict(doc, works=[None])
+        session.read()
+        self.assertFalse(session.snapshot.connected)
+
+
+if __name__ == '__main__':
     unittest.main()

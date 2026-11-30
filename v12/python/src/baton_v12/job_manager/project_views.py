@@ -48,8 +48,11 @@ def catalog(document, path, authority_uuid):
     result = dict(document)
     try:
         with Authority.open_readonly(path, expected_authority_uuid=authority_uuid) as authority:
+            work_snapshot = authority.work_snapshot()
             projects = authority.catalog_projects()
             teams = {row["team_uuid"]: row["display_name"] for row in authority.catalog_teams()}
+        from . import work_views
+        result.update(work_views.join(document, work_snapshot, projects, teams))
         result["project_catalog"] = dict(state="available", projects=projects)
         indexed = {row["project_uuid"]: row for row in projects}
         result["jobs"] = []
@@ -63,6 +66,8 @@ def catalog(document, path, authority_uuid):
                     view.update(project_name=row["display_name"], team_name=teams[row["team_uuid"]], names_source="catalog")
             result["jobs"].append(dict(job, project_binding=view))
     except (Refusal, OSError, ValueError, sqlite3.Error) as exc:
+        result["work_read"] = dict(schema="baton.v12.work-read/1", state="unavailable", reason=str(exc))
+        result["works"] = []
         result["project_catalog"] = dict(state="unavailable", reason=str(exc))
         result["jobs"] = [dict(job, project_binding=dict(job["project_binding"], state="unavailable", reason="catalog unavailable"))
                           if (job.get("project_binding") or {}).get("state") == "bound" else job for job in document["jobs"]]
@@ -73,6 +78,7 @@ def project_ids(document):
     """Known stable identities, including empty catalog projects and offline bindings."""
     known = {row["project_uuid"] for row in (document.get("project_catalog") or {}).get("projects", [])}
     known.update((job.get("project_binding") or {}).get("project_id") for job in document.get("jobs") or [])
+    known.update((work.get("project_binding") or {}).get("project_id") for work in document.get("works") or [])
     return sorted(known - {None})
 
 
@@ -89,7 +95,10 @@ def select(document, project=None):
         view = job.get("project_binding") or {}
         return view.get("state") == "unassigned" if project == "unassigned" else view.get("project_id") == project
     unavailable = sum((job.get("project_binding") or {}).get("state") not in ("bound", "unassigned") for job in jobs)
-    return dict(document, jobs=[job for job in jobs if matches(job)], project_filter=project, project_filter_unavailable=max(unavailable, document.get("project_filter_unavailable", 0)))
+    selected = dict(document, jobs=[job for job in jobs if matches(job)], project_filter=project, project_filter_unavailable=max(unavailable, document.get("project_filter_unavailable", 0)))
+    if "works" in document:
+        selected["works"] = [work for work in document["works"] if matches(work)]
+    return selected
 
 
 def labels(document, job):

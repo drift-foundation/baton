@@ -1,0 +1,13 @@
+{
+  "base": "8fb08c8a24d364965765034a51a7a61ac132db68",
+  "note": "Post-run candidate hashes; evidence files excluded. No before-run identity was recorded.",
+  "files": {
+    "v12/README.md": "1e773d213fd7a1e47becd13aba84ad1d46e0af089c4bcad47bb68fdaed0df6ea",
+    "v12/python/src/baton_v12/authority/api.py": "313a8bef4e9bf90fcbe0390882897c05fe177f64a1b88fdce436cdf90e8bcfe2",
+    "v12/python/src/baton_v12/job_manager/project_views.py": "bac3699e03eadb54340578395421c3789acc0006b454447bd49857ad32408d54",
+    "v12/python/tests/tools/test_job_tui.py": "8832b4fb50da5f60d6a5d39538ad0b92a08f9234af111e453f738b98421b3a1a",
+    "v12/python/tools/job_tui.py": "d1882d7e98cdf69facf13f1ddea1d6d5273fcd1a00f4f5bdaa4686f84acce432",
+    "v12/python/tools/job_viewer.py": "dad2e6ce01a1220210987fc1e1615647cbdee68ae5b19693b4ca1381ba5bd941",
+    "v12/python/src/baton_v12/job_manager/work_views.py": "90cd4f837c5e9f61020f86c3a6bee06bed7f0d5b185d5dbfd2b0de14aac4baf5"
+  }
+}

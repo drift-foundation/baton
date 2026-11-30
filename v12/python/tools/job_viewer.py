@@ -41,7 +41,7 @@ import stat
 import sys
 import time
 
-from baton_v12.job_manager import documents, project_views
+from baton_v12.job_manager import documents, project_views, work_views
 from tools import job_observation
 from tools.job_observation import _elapsed, _instant, _duration, _activity, _stage_line, _reason, _live_episode, _allocated, MAX_ACTIVITY_BYTES, MAX_INSTANT_TEXT, ALLOCATION_FIELDS
 
@@ -181,6 +181,7 @@ def read_snapshot(source, *, received_at):
     _shaped(held)
     try:
         project_views.validate(held)
+        work_views.validate(held)
     except ValueError as exc:
         _refuse(str(exc))
     return Snapshot(held, received_at=received_at, published_at=getattr(source, "published_at", None))
@@ -248,6 +249,10 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
         jobs = [job for job in jobs if job.get("mode") == "MANUAL" and job.get("lifecycle") == "open"]
         if not jobs:
             return lines + ["  No open MANUAL Jobs in this snapshot."]
+    lines.append(work_views.availability(snapshot.document or {}))
+    for work in work_views.backlog(snapshot.document or {}):
+        seen = work_views.view(snapshot.document, work)
+        lines.append('WORK ' + seen['job_name'] + ' | ' + seen['project_name'] + ' | ' + seen['team_name'] + '   ' + seen['headline'])
     if not jobs:
         lines.append(("  (no Jobs in this filter" if (snapshot.document or {}).get("project_filter") else "  (this snapshot reports no Jobs")
                      + ("" if snapshot.canonical

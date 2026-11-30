@@ -368,3 +368,17 @@ it is an honest statement of what this subtree depends on.
   rather than passing a string comparison.
 - If anything fails *after* the claim, the manager releases it, so the
   Job returns to being offerable instead of stranding the Handler.
+
+The read-only TUI lists parked Works alongside Jobs by default, including when
+an instance has no Jobs. Work rows show their recorded name, project, team and
+PARKED state; Enter opens the objective, full Work/Authority identities,
+association and nomination details. Work details scroll with the arrow keys.
+A nomination awaiting its Job snapshot remains visible as admission incomplete /
+join pending. When the Job appears, its row replaces the Work row and selection
+follows the Job.
+
+Use `tui --project PROJECT_UUID` or `tui --unassigned` to filter at launch.
+Press `p` to cycle the same project filters interactively, including All projects;
+`--all-projects` starts with the combined list. Unassigned means a confirmed
+missing association. An unavailable Authority or older snapshot is reported as
+backlog unavailable. Viewing, filtering and refresh do not nominate or dispatch.

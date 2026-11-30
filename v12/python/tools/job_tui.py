@@ -30,7 +30,7 @@ import sys
 import time
 
 from tools import job_observation, job_viewer
-from baton_v12.job_manager import project_views
+from baton_v12.job_manager import project_views, work_views
 
 __all__ = ["MIN_ROWS", "MIN_COLUMNS", "INTERVAL_SECONDS", "DECISION_NEEDED",
            "ABSENT", "State", "View", "Frame", "Session", "view_of", "settle",
@@ -64,7 +64,7 @@ class State:
 
     project: object = None
     screen: str = LIST
-    job_id: object = None       # the selected Job's identity, or None before any
+    job_id: object = None       # Job ID or (authority UUID, Work ID); never a display name
     job_at: int = 0             # where it last sat, so a vanished one keeps its place
     job_top: int = 0            # first body line shown on the list
     stage_id: object = None     # the selected phase's identity on the detail screen
@@ -79,6 +79,7 @@ class View:
     """The read model's answer for one snapshot: Jobs in the snapshot's own order."""
 
     failure: object = None
+    transitions: tuple = ()    # (full Work identity, linked Job identity)
     jobs: tuple = ()            # ((job_id, job_view dict, job document), ...)
 
     def ids(self):
@@ -115,7 +116,10 @@ def view_of(snapshot, project=None):
         if not isinstance(job, dict):
             continue
         jobs.append((job.get("job_id"), job_observation.job_view(document, job, labels=project_views.labels(document, job)), job))
-    return View(jobs=tuple(jobs))
+    for work in work_views.backlog(document):
+        jobs.append((work_views.identity(work), work_views.view(document, work), work))
+    transitions = tuple((work_views.identity(work), work['job_id']) for work in document.get('works', []) if work.get('job_id'))
+    return View(jobs=tuple(jobs), transitions=transitions)
 
 
 def _entries(present, selected, at):
@@ -133,6 +137,11 @@ def settle(state, view):
         return state
     ids = view.ids()
     job_id, job_at = state.job_id, state.job_at
+    if job_id not in ids:
+        linked = dict(view.transitions).get(job_id)
+        if linked in ids:
+            job_id = linked
+            state = dataclasses.replace(state, stage_id=None, stage_top=0, stage_line=0)
     if job_id is None and ids:
         job_id = ids[0]
     if job_id in ids:
@@ -144,7 +153,7 @@ def settle(state, view):
             stage_id = stages[0]
         if stage_id in stages:
             stage_at = stages.index(stage_id)
-    stage_line = state.stage_line if stage_id == state.stage_id and stage_id in view.stages(job_id) else 0
+    stage_line = state.stage_line if isinstance(job_id, tuple) or (stage_id == state.stage_id and stage_id in view.stages(job_id)) else 0
     return dataclasses.replace(state, job_id=job_id, job_at=job_at, stage_id=stage_id,
                                stage_at=stage_at, stage_line=stage_line)
 
@@ -211,6 +220,13 @@ def step(state, key, view, *, page=10, rows=None):
     if key == "back":
         return dataclasses.replace(state, screen=LIST, stage_id=None, stage_at=0, stage_top=0)
     if key in ("up", "down", "pgup", "pgdn", "home", "end"):
+        held = view.job(state.job_id)
+        if held and held[1].get('kind') == 'work':
+            limit = max(0, len(held[1]['details']) - ((rows or 8) - 3))
+            line = {'up': state.stage_line - 1, 'down': state.stage_line + 1,
+                    'pgup': state.stage_line - page, 'pgdn': state.stage_line + page,
+                    'home': 0, 'end': limit}[key]
+            return dataclasses.replace(state, stage_line=max(0, min(limit, line)))
         hidden = _hidden(state, view, rows)
         line = min(state.stage_line, hidden)
         # WITHIN THE SELECTED PHASE FIRST. Its identity stays selected while its
@@ -305,7 +321,7 @@ def _list_blocks(state, view, columns):
         # Each attribution column retains space even with a long Job name.
         portion = max(1, (available - 6) // 4)
         name_width = max(1, available - 6 - 2 * portion)
-        name = seen["job_name"]
+        name = ("Work " if seen.get("kind") == "work" else "") + seen["job_name"]
         suffix = " (" + str(job_id)[:8] + ")"
         if name.endswith(suffix) and len(name) > name_width and name_width > len(suffix):
             name = _cut(name[:-len(suffix)], name_width - len(suffix)) + suffix
@@ -367,10 +383,14 @@ def frame(state, snapshot, now, wall_now, rows, columns):
         return Frame(tuple(lines + [""] * (rows - 4) + [_cut(LIST_KEYS, columns)]), None, state)
     if state.screen == LIST:
         waiting = sum(1 for one in view.jobs if one[1]["headline"] == DECISION_NEEDED)
-        count = len(view.jobs)
+        count = sum(not isinstance(one[0], tuple) for one in view.jobs)
+        work_count = len(view.jobs) - count
         head = [_cut("Baton v12 Jobs   %d Job%s · %d need%s a decision"
                      % (count, "" if count == 1 else "s", waiting, "s" if waiting == 1 else ""), columns),
                 _cut(said, columns), _cut(project_views.filter_label(snapshot.document or {}, state.project), columns)]
+        if work_count or 'work_read' in (snapshot.document or {}):
+            head[0] = _cut(head[0] + ' · %d Works' % work_count, columns)
+        head[2] = _cut(head[2] + '; ' + work_views.availability(snapshot.document or {}), columns)
         blocks, selected = _list_blocks(state, view, columns)
         if not blocks:
             blocks = [["  no Jobs in this filter" if state.project else "  no Jobs in this snapshot" if snapshot.document is not None
@@ -383,6 +403,13 @@ def frame(state, snapshot, now, wall_now, rows, columns):
         if held is None:
             head = [_cut(str(state.job_id) + ABSENT, columns), _cut(said, columns), ""]
             body, at, top, keys = [], None, 0, ABSENT_KEYS
+        elif held[1].get('kind') == 'work':
+            seen = held[1]
+            head = [_cut('Work ' + seen['job_name'] + ' | ' + seen['project_name'] + ' | ' + seen['team_name'] + '   ' + seen['headline'], columns), _cut(said, columns)]
+            height = rows - len(head) - 1
+            top = min(state.stage_line, max(0, len(seen['details']) - height))
+            body = [_cut(line, columns) for line in seen['details'][top:top + height]]
+            at, keys = None, DETAIL_KEYS
         else:
             seen, job = held[1], held[2]
             head = [_cut(seen["job_name"] + " | " + seen["project_name"] + "   " + seen["labelled_headline"], columns),

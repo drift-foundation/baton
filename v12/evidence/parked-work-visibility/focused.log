@@ -1,0 +1,416 @@
+test_case_07_stale_at_fifteen_seconds_on_both_screens_and_fresh_again (tests.tools.test_job_tui.Freshness.test_case_07_stale_at_fifteen_seconds_on_both_screens_and_fresh_again) ... ok
+test_case_08_a_failed_read_says_why_and_keeps_the_last_good_content (tests.tools.test_job_tui.Freshness.test_case_08_a_failed_read_says_why_and_keeps_the_last_good_content) ... ok
+test_case_09_no_status_file_at_start_says_not_read_yet_and_stays_up (tests.tools.test_job_tui.Freshness.test_case_09_no_status_file_at_start_says_not_read_yet_and_stays_up) ... ok
+test_case_13_a_whole_session_opens_only_the_status_file_read_only (tests.tools.test_job_tui.ItOnlyReads.test_case_13_a_whole_session_opens_only_the_status_file_read_only) ... ok
+test_case_10_every_key_at_the_top_middle_and_bottom_and_unknown_keys (tests.tools.test_job_tui.Keys.test_case_10_every_key_at_the_top_middle_and_bottom_and_unknown_keys) ... ok
+test_case_11_narrow_wide_long_and_resized_terminals_keep_the_selection (tests.tools.test_job_tui.Keys.test_case_11_narrow_wide_long_and_resized_terminals_keep_the_selection) ... ok
+test_normal_snapshot_start_filters_details_and_nomination (tests.tools.test_job_tui.ParkedVisibility.test_normal_snapshot_start_filters_details_and_nomination) ... Creation operands retained at /scratch/v12-w71917-zq042q6i/nomination.json
+Creation operands retained at /scratch/v12-w71917-zq042q6i/nomination.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+work  0000000a-W92044206800060127203299017290265096035 already exists; left alone
+grant 0000000a-W92044206800060127203299017290265096035 approve/review/verify/integrate in its own scope
+owner 0000000a-W92044206800060127203299017290265096035 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa established from line_declared_base
+configuration /scratch/v12-w71917-zq042q6i/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"7b5d47cf-e4ca-4c1f-bf85-28b76f526f2b": "impl-a"}, "jobs": 1, "note": "each Job is bound to one producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-zq042q6i/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-zq042q6i/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-zq042q6i/bootstrap-deployment/deployment.json"
+ok
+test_reads_do_not_change_stores_and_unavailable_is_not_empty (tests.tools.test_job_tui.ParkedVisibility.test_reads_do_not_change_stores_and_unavailable_is_not_empty) ... ok
+test_case_01_manual_research_phases_have_distinct_names (tests.tools.test_job_tui.PhaseNames.test_case_01_manual_research_phases_have_distinct_names) ... ok
+test_case_02_refresh_preserves_overview_identity_and_label (tests.tools.test_job_tui.PhaseNames.test_case_02_refresh_preserves_overview_identity_and_label) ... ok
+test_case_03_ordinary_rows_are_byte_equal (tests.tools.test_job_tui.PhaseNames.test_case_03_ordinary_rows_are_byte_equal) ... ok
+test_case_04_missing_invalid_and_role_only_ids_keep_old_row (tests.tools.test_job_tui.PhaseNames.test_case_04_missing_invalid_and_role_only_ids_keep_old_row) ... ok
+test_case_05_prefixed_role_is_not_duplicated (tests.tools.test_job_tui.PhaseNames.test_case_05_prefixed_role_is_not_duplicated) ... ok
+test_case_06_foreign_prefix_is_shown_whole (tests.tools.test_job_tui.PhaseNames.test_case_06_foreign_prefix_is_shown_whole) ... ok
+test_case_07_long_name_is_ellipsized_without_wrapping (tests.tools.test_job_tui.PhaseNames.test_case_07_long_name_is_ellipsized_without_wrapping) ... ok
+test_case_08_tall_phase_keeps_named_first_line_pinned (tests.tools.test_job_tui.PhaseNames.test_case_08_tall_phase_keeps_named_first_line_pinned) ... ok
+test_case_09_vanished_named_phase_keeps_absent_line (tests.tools.test_job_tui.PhaseNames.test_case_09_vanished_named_phase_keeps_absent_line) ... ok
+test_case_10_named_labels_leave_other_phase_lines_and_list_unchanged (tests.tools.test_job_tui.PhaseNames.test_case_10_named_labels_leave_other_phase_lines_and_list_unchanged) ... ok
+test_phase_progress_and_admission_have_distinct_words (tests.tools.test_job_tui.PhaseRowWording.test_phase_progress_and_admission_have_distinct_words) ... ok
+test_bad_binding_snapshot_preserves_selection_and_last_good_read (tests.tools.test_job_tui.ProjectFilters.test_bad_binding_snapshot_preserves_selection_and_last_good_read) ... ok
+test_cycle_handles_unknown_binding_and_empty_catalog_project (tests.tools.test_job_tui.ProjectFilters.test_cycle_handles_unknown_binding_and_empty_catalog_project) ... ok
+test_filters_duplicate_names_refresh_and_unavailable_are_distinct (tests.tools.test_job_tui.ProjectFilters.test_filters_duplicate_names_refresh_and_unavailable_are_distinct) ... ok
+test_stack_forwards_filters_to_monitor_and_tui (tests.tools.test_job_tui.ProjectFilters.test_stack_forwards_filters_to_monitor_and_tui) ... usage: job_tui [-h] [--status STATUS] [--interval INTERVAL]
+               [--project PROJECT | --unassigned | --all-projects]
+job_tui: error: argument --project: not allowed with argument --unassigned
+ok
+test_ordinary_duplicate_names_reach_published_snapshot_and_keep_identity (tests.tools.test_job_tui.RecordedNames.test_ordinary_duplicate_names_reach_published_snapshot_and_keep_identity) ... ok
+test_case_06_the_selected_phase_is_kept_and_a_vanished_one_is_one_line (tests.tools.test_job_tui.TheDetail.test_case_06_the_selected_phase_is_kept_and_a_vanished_one_is_one_line) ... ok
+test_case_06_the_last_fact_of_a_tall_phase_is_reachable_and_the_phase_stays_selected (tests.tools.test_job_tui.TheDetailOfALongPhase.test_case_06_the_last_fact_of_a_tall_phase_is_reachable_and_the_phase_stays_selected) ... ok
+test_case_10_page_home_and_end_within_and_between_tall_phases (tests.tools.test_job_tui.TheDetailOfALongPhase.test_case_10_page_home_and_end_within_and_between_tall_phases) ... ok
+test_case_01_one_row_per_job_with_headline_reason_and_counts (tests.tools.test_job_tui.TheList.test_case_01_one_row_per_job_with_headline_reason_and_counts) ... ok
+test_case_02_the_retained_a1_case_carries_exactly_the_read_models_strings (tests.tools.test_job_tui.TheList.test_case_02_the_retained_a1_case_carries_exactly_the_read_models_strings) ... ok
+test_case_03_a_selected_job_that_comes_to_need_a_decision_changes_in_place (tests.tools.test_job_tui.TheList.test_case_03_a_selected_job_that_comes_to_need_a_decision_changes_in_place) ... ok
+test_case_04_the_selection_follows_its_job_through_insertion_and_reordering (tests.tools.test_job_tui.TheList.test_case_04_the_selection_follows_its_job_through_insertion_and_reordering) ... ok
+test_case_05_a_vanished_job_is_one_line_and_never_stale_content (tests.tools.test_job_tui.TheList.test_case_05_a_vanished_job_is_one_line_and_never_stale_content) ... ok
+test_names_preserve_status_and_supplied_spacing (tests.tools.test_job_tui.TheList.test_names_preserve_status_and_supplied_spacing) ... ok
+test_unusable_names_show_unnamed_and_id (tests.tools.test_job_tui.TheList.test_unusable_names_show_unnamed_and_id) ... ok
+test_case_11_the_real_program_accepts_exactly_60_by_8_and_refuses_one_less (tests.tools.test_job_tui.TheRealProgram.test_case_11_the_real_program_accepts_exactly_60_by_8_and_refuses_one_less)
+Review 2026-11-26T03-55-01Z [1]: the loop laid out one column short, so ... ok
+test_case_12_q_ctrl_c_and_sigterm_restore_the_terminal_and_leave_nothing (tests.tools.test_job_tui.TheRealProgram.test_case_12_q_ctrl_c_and_sigterm_restore_the_terminal_and_leave_nothing) ... ok
+test_case_14_without_a_terminal_it_refuses_with_exit_2_and_draws_nothing (tests.tools.test_job_tui.TheRealProgram.test_case_14_without_a_terminal_it_refuses_with_exit_2_and_draws_nothing) ... ok
+test_case_15_manual_jobs_show_the_read_models_labelled_headline_and_counts (tests.tools.test_job_tui.WhatItIsBuiltOn.test_case_15_manual_jobs_show_the_read_models_labelled_headline_and_counts) ... ok
+test_case_16_it_edits_nothing_it_is_built_on_and_is_reachable_beside_monitor (tests.tools.test_job_tui.WhatItIsBuiltOn.test_case_16_it_edits_nothing_it_is_built_on_and_is_reachable_beside_monitor) ... ok
+test_case_17_a_review_held_for_its_report_shows_the_read_models_sentence (tests.tools.test_job_tui.WhatItIsBuiltOn.test_case_17_a_review_held_for_its_report_shows_the_read_models_sentence) ... ok
+test_duplicate_names_reordering_old_schema_and_launch_filters (tests.tools.test_job_tui.WorkIdentity.test_duplicate_names_reordering_old_schema_and_launch_filters) ... ok
+test_restart_selection_runs_one_implementation_then_independent_review (tests.tools.test_parked_work_nomination.JoinedNomination.test_restart_selection_runs_one_implementation_then_independent_review) ... Creation operands retained at /scratch/v12-w71917-iaoz7t4w/nomination.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W231625136333992266927067859125563993875 already exists; left alone
+grant 0000000a-W231625136333992266927067859125563993875 approve/review/verify/integrate in its own scope
+owner 0000000a-W231625136333992266927067859125563993875 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-iaoz7t4w/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"77940568-fdf2-4405-9f6c-901da82cc58b": "impl-a", "job-a": "impl-a"}, "jobs": 2, "note": "each Job is bound to one producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-iaoz7t4w/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-iaoz7t4w/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-iaoz7t4w/bootstrap-deployment/deployment.json"
+creation request creation-request-b47793e2a095ff8278ef747e999d294e created Job '77940568-fdf2-4405-9f6c-901da82cc58b'
+Creation operands retained at /scratch/v12-w71917-iaoz7t4w/nomination.json
+ok
+test_concurrent_exact_selection_and_conflicting_intent (tests.tools.test_parked_work_nomination.NominationCase.test_concurrent_exact_selection_and_conflicting_intent) ... Creation operands retained at /scratch/v12-w71917-45ilb_0c/conflict.json
+ok
+test_owner_gate_and_project_override_and_objective_are_preserved (tests.tools.test_parked_work_nomination.NominationCase.test_owner_gate_and_project_override_and_objective_are_preserved) ... Creation operands retained at /scratch/v12-w71917-95bhx7rp/nomination.json
+ok
+test_remaining_admission_cuts_preserve_one_selection (tests.tools.test_parked_work_nomination.NominationCase.test_remaining_admission_cuts_preserve_one_selection) ... Creation operands retained at /scratch/v12-w71917-zpi4pp7_/reservation.json
+Creation operands retained at /scratch/v12-w71917-zpi4pp7_/reservation.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+work  0000000a-W180244084693669403081245042189442335726 already exists; left alone
+grant 0000000a-W180244084693669403081245042189442335726 approve/review/verify/integrate in its own scope
+owner 0000000a-W180244084693669403081245042189442335726 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa established from line_declared_base
+configuration /scratch/v12-w71917-zpi4pp7_/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"1cf007b2-34a9-4cc0-b638-7a52c30321a2": "impl-a"}, "jobs": 1, "note": "each Job is bound to one producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-zpi4pp7_/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-zpi4pp7_/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-zpi4pp7_/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-zpi4pp7_/reservation.json
+Creation operands retained at /scratch/v12-w71917-zpi4pp7_/binding.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+work  0000000a-W180244084693669403081245042189442335726 already exists; left alone
+grant 0000000a-W180244084693669403081245042189442335726 approve/review/verify/integrate in its own scope
+owner 0000000a-W180244084693669403081245042189442335726 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W201609242202227505523505234709950574670 already exists; left alone
+grant 0000000a-W201609242202227505523505234709950574670 approve/review/verify/integrate in its own scope
+owner 0000000a-W201609242202227505523505234709950574670 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-zpi4pp7_/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"1cf007b2-34a9-4cc0-b638-7a52c30321a2": "impl-a", "a3a542f0-4d99-4f53-9d8e-e3abc75b7c50": "impl-a"}, "jobs": 2, "note": "each Job is bound to one producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-zpi4pp7_/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-zpi4pp7_/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-zpi4pp7_/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-zpi4pp7_/binding.json
+Creation operands retained at /scratch/v12-w71917-zpi4pp7_/binding.json
+Creation operands retained at /scratch/v12-w71917-zpi4pp7_/activation.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+work  0000000a-W180244084693669403081245042189442335726 already exists; left alone
+grant 0000000a-W180244084693669403081245042189442335726 approve/review/verify/integrate in its own scope
+owner 0000000a-W180244084693669403081245042189442335726 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W201609242202227505523505234709950574670 already exists; left alone
+grant 0000000a-W201609242202227505523505234709950574670 approve/review/verify/integrate in its own scope
+owner 0000000a-W201609242202227505523505234709950574670 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W320788512990213008129332323089564621204 already exists; left alone
+grant 0000000a-W320788512990213008129332323089564621204 approve/review/verify/integrate in its own scope
+owner 0000000a-W320788512990213008129332323089564621204 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-zpi4pp7_/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"1cf007b2-34a9-4cc0-b638-7a52c30321a2": "impl-a", "a3a542f0-4d99-4f53-9d8e-e3abc75b7c50": "impl-a", "faef2342-0542-42b1-8670-3dcf0f2f5c52": "impl-a"}, "jobs": 3, "note": "each Job is bound to one producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-zpi4pp7_/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-zpi4pp7_/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-zpi4pp7_/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-zpi4pp7_/activation.json
+Creation operands retained at /scratch/v12-w71917-zpi4pp7_/activation.json
+Creation operands retained at /scratch/v12-w71917-zpi4pp7_/submission.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+work  0000000a-W180244084693669403081245042189442335726 already exists; left alone
+grant 0000000a-W180244084693669403081245042189442335726 approve/review/verify/integrate in its own scope
+owner 0000000a-W180244084693669403081245042189442335726 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W201609242202227505523505234709950574670 already exists; left alone
+grant 0000000a-W201609242202227505523505234709950574670 approve/review/verify/integrate in its own scope
+owner 0000000a-W201609242202227505523505234709950574670 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W320788512990213008129332323089564621204 already exists; left alone
+grant 0000000a-W320788512990213008129332323089564621204 approve/review/verify/integrate in its own scope
+owner 0000000a-W320788512990213008129332323089564621204 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W319678748404748738394885464543299032507 already exists; left alone
+grant 0000000a-W319678748404748738394885464543299032507 approve/review/verify/integrate in its own scope
+owner 0000000a-W319678748404748738394885464543299032507 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-zpi4pp7_/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"1cf007b2-34a9-4cc0-b638-7a52c30321a2": "impl-a", "a3a542f0-4d99-4f53-9d8e-e3abc75b7c50": "impl-a", "b51fc466-2944-451f-8f3d-fb242e5c562c": "impl-a", "faef2342-0542-42b1-8670-3dcf0f2f5c52": "impl-a"}, "jobs": 4, "note": "each Job is bound to one producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-zpi4pp7_/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-zpi4pp7_/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-zpi4pp7_/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-zpi4pp7_/submission.json
+Creation operands retained at /scratch/v12-w71917-zpi4pp7_/submission.json
+ok
+test_selected_identity_and_ordinary_creation_and_capture_controls (tests.tools.test_parked_work_nomination.NominationCase.test_selected_identity_and_ordinary_creation_and_capture_controls) ... Creation operands retained at /scratch/v12-w71917-mzppxc2t/nomination.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+work  0000000a-W130398743712043327184844524058356469982 already exists; left alone
+grant 0000000a-W130398743712043327184844524058356469982 approve/review/verify/integrate in its own scope
+owner 0000000a-W130398743712043327184844524058356469982 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa established from line_declared_base
+configuration /scratch/v12-w71917-mzppxc2t/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"754c4876-9720-4fde-a808-ecb3af54ff26": "impl-a"}, "jobs": 1, "note": "each Job is bound to one producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-mzppxc2t/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-mzppxc2t/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-mzppxc2t/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-mzppxc2t/nomination.json
+Creation operands retained at /scratch/v12-w71917-mzppxc2t/request-d40d5aaa-1523-4361-a671-e7c6fdc1edf3.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+work  0000000a-W130398743712043327184844524058356469982 already exists; left alone
+grant 0000000a-W130398743712043327184844524058356469982 approve/review/verify/integrate in its own scope
+owner 0000000a-W130398743712043327184844524058356469982 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W89580494203801172597317364293123395887 already exists; left alone
+grant 0000000a-W89580494203801172597317364293123395887 approve/review/verify/integrate in its own scope
+owner 0000000a-W89580494203801172597317364293123395887 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-mzppxc2t/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"6a6f622d-4469-4265-a374-207213ee4231": "impl-a", "754c4876-9720-4fde-a808-ecb3af54ff26": "impl-a"}, "jobs": 2, "note": "each Job is bound to one producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-mzppxc2t/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-mzppxc2t/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-mzppxc2t/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-mzppxc2t/request-4ee8516a-e679-467b-b15d-d8d4d018b278.json
+ok
+test_selection_cut_restart_replays_original_snapshot_and_receipt (tests.tools.test_parked_work_nomination.NominationCase.test_selection_cut_restart_replays_original_snapshot_and_receipt) ... Creation operands retained at /scratch/v12-w71917-l3eudkrf/nomination.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+work  0000000a-W157812261934000343176566156148345868945 already exists; left alone
+grant 0000000a-W157812261934000343176566156148345868945 approve/review/verify/integrate in its own scope
+owner 0000000a-W157812261934000343176566156148345868945 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa established from line_declared_base
+configuration /scratch/v12-w71917-l3eudkrf/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"f2a1c87f-fa18-4eff-82e1-fe7d9fd750f4": "impl-a"}, "jobs": 1, "note": "each Job is bound to one producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-l3eudkrf/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-l3eudkrf/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-l3eudkrf/bootstrap-deployment/deployment.json"
+creation request creation-request-5a70f49d2652221e1f96d7832cc1456c created Job 'f2a1c87f-fa18-4eff-82e1-fe7d9fd750f4'
+Creation operands retained at /scratch/v12-w71917-l3eudkrf/nomination.json
+ok
+test_a_connected_snapshot_without_the_job_still_refuses (tests.tools.test_job_viewer.AMalformedRefreshDoesNotEndTheView.test_a_connected_snapshot_without_the_job_still_refuses)
+A view that answered "not read yet" for a Job that genuinely is not ... ok
+test_a_json_list_is_refused_rather_than_crashing (tests.tools.test_job_viewer.AMalformedRefreshDoesNotEndTheView.test_a_json_list_is_refused_rather_than_crashing)
+`held.get` on a list raises AttributeError, which escapes as a ... ok
+test_a_nested_malformed_document_never_replaces_the_good_one (tests.tools.test_job_viewer.AMalformedRefreshDoesNotEndTheView.test_a_nested_malformed_document_never_replaces_the_good_one)
+REVIEW claim168169 [P2]. `{"schema": ..., "jobs": [null]}` carried ... ok
+test_a_truncated_document_disconnects_and_keeps_the_last_view (tests.tools.test_job_viewer.AMalformedRefreshDoesNotEndTheView.test_a_truncated_document_disconnects_and_keeps_the_last_view) ... ok
+test_an_oversize_document_disconnects_rather_than_exiting (tests.tools.test_job_viewer.AMalformedRefreshDoesNotEndTheView.test_an_oversize_document_disconnects_rather_than_exiting) ... ok
+test_detail_on_a_first_unreadable_snapshot_does_not_exit (tests.tools.test_job_viewer.AMalformedRefreshDoesNotEndTheView.test_detail_on_a_first_unreadable_snapshot_does_not_exit)
+"I have not managed to look" and "I looked and it is not there" ... ok
+test_the_loop_retries_after_a_bad_document (tests.tools.test_job_viewer.AMalformedRefreshDoesNotEndTheView.test_the_loop_retries_after_a_bad_document) ... ok
+test_an_enormous_integer_renders_unknown_through_a_real_json_read (tests.tools.test_job_viewer.AnInvalidCountIsUnknownAndNeverAnException.test_an_enormous_integer_renders_unknown_through_a_real_json_read)
+THROUGH THE REAL PATH: JSON text, `read_snapshot`, then both ... ok
+test_every_out_of_domain_count_is_unknown (tests.tools.test_job_viewer.AnInvalidCountIsUnknownAndNeverAnException.test_every_out_of_domain_count_is_unknown) ... ok
+test_the_largest_valid_producer_count_still_renders (tests.tools.test_job_viewer.AnInvalidCountIsUnknownAndNeverAnException.test_the_largest_valid_producer_count_still_renders)
+THE BOUND IS A BOUND, not a refusal of every large number. The ... ok
+test_the_ordinary_refresh_and_render_survive_it (tests.tools.test_job_viewer.AnInvalidCountIsUnknownAndNeverAnException.test_the_ordinary_refresh_and_render_survive_it)
+`refresh` installs the snapshot and rendering happens outside its ... ok
+test_the_viewer_ceiling_is_the_producers_own (tests.tools.test_job_viewer.AnInvalidCountIsUnknownAndNeverAnException.test_the_viewer_ceiling_is_the_producers_own)
+Two copies of one number, held together. The worker manager's parser ... ok
+test_an_unobserved_attempt_reports_activity_unknown (tests.tools.test_job_viewer.NothingIsInvented.test_an_unobserved_attempt_reports_activity_unknown)
+W61599's source exists now, and absence is still `unknown`. ... ok
+test_an_unread_manager_says_nobody_looked (tests.tools.test_job_viewer.NothingIsInvented.test_an_unread_manager_says_nobody_looked)
+`canonical: false` is the difference between "nothing is running" ... ok
+test_elapsed_comes_from_source_times_and_not_the_wall_clock (tests.tools.test_job_viewer.NothingIsInvented.test_elapsed_comes_from_source_times_and_not_the_wall_clock)
+A stage whose start nobody recorded has an UNKNOWN elapsed. The ... ok
+test_episode_opening_is_not_an_invocation_start (tests.tools.test_job_viewer.NothingIsInvented.test_episode_opening_is_not_an_invocation_start)
+An episode is opened before admission/launch and cannot time a turn. ... ok
+test_an_advancing_observation_stays_fresh (tests.tools.test_job_viewer.StaleBytesAreNeverReportedFresh.test_an_advancing_observation_stays_fresh)
+And the reversal: when the manager IS advancing, the view does not ... ok
+test_an_observation_that_was_already_old_is_stale_on_first_read (tests.tools.test_job_viewer.StaleBytesAreNeverReportedFresh.test_an_observation_that_was_already_old_is_stale_on_first_read)
+A view that only watched its own reads would call a two-hour-old ... ok
+test_an_unreadable_observation_time_is_treated_as_stale (tests.tools.test_job_viewer.StaleBytesAreNeverReportedFresh.test_an_unreadable_observation_time_is_treated_as_stale)
+A view that cannot tell how old its facts are must not present them ... ok
+test_refresh_interval_does_not_change_freshness (tests.tools.test_job_viewer.StaleBytesAreNeverReportedFresh.test_refresh_interval_does_not_change_freshness) ... ok
+test_rereading_an_unchanged_document_goes_stale (tests.tools.test_job_viewer.StaleBytesAreNeverReportedFresh.test_rereading_an_unchanged_document_goes_stale)
+The source is not advancing. Reading it again is not news. ... ok
+test_a_foreign_schema_refuses (tests.tools.test_job_viewer.TheBoundsAreHonest.test_a_foreign_schema_refuses) ... ok
+test_a_locator_read_is_bounded_and_visibly_truncated (tests.tools.test_job_viewer.TheBoundsAreHonest.test_a_locator_read_is_bounded_and_visibly_truncated) ... ok
+test_a_stage_with_no_frozen_output_says_unavailable (tests.tools.test_job_viewer.TheBoundsAreHonest.test_a_stage_with_no_frozen_output_says_unavailable) ... ok
+test_an_artifact_without_a_locator_is_unavailable_not_guessed (tests.tools.test_job_viewer.TheBoundsAreHonest.test_an_artifact_without_a_locator_is_unavailable_not_guessed) ... ok
+test_an_oversize_snapshot_refuses_rather_than_omitting_jobs (tests.tools.test_job_viewer.TheBoundsAreHonest.test_an_oversize_snapshot_refuses_rather_than_omitting_jobs)
+A view that dropped the tail would silently omit Jobs -- and a Job ... ok
+test_read_locator_takes_no_path_operand (tests.tools.test_job_viewer.TheBoundsAreHonest.test_read_locator_takes_no_path_operand)
+A HELPER-SHAPE CHECK, and nothing more. Review claim168257: this is ... ok
+test_a_canonical_read_does_not_carry_the_nobody_looked_warning (tests.tools.test_job_viewer.TheCanonicalReaderIsExercised.test_a_canonical_read_does_not_carry_the_nobody_looked_warning) ... ok
+test_a_held_stage_says_what_it_is_waiting_on (tests.tools.test_job_viewer.TheCanonicalReaderIsExercised.test_a_held_stage_says_what_it_is_waiting_on) ... ok
+test_a_model_free_completed_stage_renders_through_the_real_reader (tests.tools.test_job_viewer.TheCanonicalReaderIsExercised.test_a_model_free_completed_stage_renders_through_the_real_reader)
+The completion path this viewer has to be able to show, taken from ... ok
+test_the_canonical_read_performs_no_act (tests.tools.test_job_viewer.TheCanonicalReaderIsExercised.test_the_canonical_read_performs_no_act)
+The operations surface records every act it is asked for, so an ... ok
+test_two_jobs_stay_isolated_through_the_canonical_reader (tests.tools.test_job_viewer.TheCanonicalReaderIsExercised.test_two_jobs_stay_isolated_through_the_canonical_reader) ... ok
+test_a_detail_request_for_an_absent_job_refuses_with_status_two (tests.tools.test_job_viewer.TheCommandIsOrdinary.test_a_detail_request_for_an_absent_job_refuses_with_status_two) ... ok
+test_it_reads_a_status_document_an_operator_already_has (tests.tools.test_job_viewer.TheCommandIsOrdinary.test_it_reads_a_status_document_an_operator_already_has) ... ok
+test_a_live_stage_keeps_its_identity_too (tests.tools.test_job_viewer.TheDefaultWidthKeepsEveryFactItCarries.test_a_live_stage_keeps_its_identity_too) ... ok
+test_a_malformed_instant_cannot_widen_the_line (tests.tools.test_job_viewer.TheDefaultWidthKeepsEveryFactItCarries.test_a_malformed_instant_cannot_widen_the_line)
+The document is the manager's, but a malformed one does not get to ... ok
+test_a_quiet_stage_gains_no_continuation_line (tests.tools.test_job_viewer.TheDefaultWidthKeepsEveryFactItCarries.test_a_quiet_stage_gains_no_continuation_line)
+`unknown` has no timing to carry, so it costs no line. A view that ... ok
+test_every_terminal_state_keeps_count_instant_and_identity_at_width (tests.tools.test_job_viewer.TheDefaultWidthKeepsEveryFactItCarries.test_every_terminal_state_keeps_count_instant_and_identity_at_width) ... ok
+test_a_file_uri_locator_is_read_as_a_locator (tests.tools.test_job_viewer.TheDrillDownIsWiredAndUsesLocatorSemantics.test_a_file_uri_locator_is_read_as_a_locator)
+`integration_bundle` already treats `file:///...` as a locator; the ... ok
+test_a_locator_that_is_not_a_regular_file_refuses (tests.tools.test_job_viewer.TheDrillDownIsWiredAndUsesLocatorSemantics.test_a_locator_that_is_not_a_regular_file_refuses)
+A fifo would block this program forever and a symlink would let the ... ok
+test_a_relative_reference_is_never_resolved_against_the_cwd (tests.tools.test_job_viewer.TheDrillDownIsWiredAndUsesLocatorSemantics.test_a_relative_reference_is_never_resolved_against_the_cwd)
+Where this program happens to be running is not part of the ... ok
+test_an_absolute_path_locator_also_reads (tests.tools.test_job_viewer.TheDrillDownIsWiredAndUsesLocatorSemantics.test_an_absolute_path_locator_also_reads) ... ok
+test_an_unpublished_artifact_or_stage_refuses (tests.tools.test_job_viewer.TheDrillDownIsWiredAndUsesLocatorSemantics.test_an_unpublished_artifact_or_stage_refuses) ... ok
+test_drilling_down_without_identities_refuses (tests.tools.test_job_viewer.TheDrillDownIsWiredAndUsesLocatorSemantics.test_drilling_down_without_identities_refuses) ... ok
+test_the_artifact_is_selected_out_of_the_snapshot_by_identity (tests.tools.test_job_viewer.TheDrillDownIsWiredAndUsesLocatorSemantics.test_the_artifact_is_selected_out_of_the_snapshot_by_identity) ... ok
+test_the_command_drills_down_through_identities (tests.tools.test_job_viewer.TheDrillDownIsWiredAndUsesLocatorSemantics.test_the_command_drills_down_through_identities) ... ok
+test_the_drill_down_banner_uses_the_configured_threshold (tests.tools.test_job_viewer.TheDrillDownIsWiredAndUsesLocatorSemantics.test_the_drill_down_banner_uses_the_configured_threshold)
+REVIEW claim168257 [P2]. `_drilled` called `_banner` without the ... ok
+test_UNATTRIBUTED_or_MALFORMED_timing_keeps_its_unknown (tests.tools.test_job_viewer.TheDurationSaysWhetherItIsStillRunning.test_UNATTRIBUTED_or_MALFORMED_timing_keeps_its_unknown) ... ok
+test_a_LIVE_invocation_is_the_only_one_called_running (tests.tools.test_job_viewer.TheDurationSaysWhetherItIsStillRunning.test_a_LIVE_invocation_is_the_only_one_called_running) ... ok
+test_a_TERMINAL_stage_reports_the_frozen_duration_and_no_note (tests.tools.test_job_viewer.TheDurationSaysWhetherItIsStillRunning.test_a_TERMINAL_stage_reports_the_frozen_duration_and_no_note) ... ok
+test_an_ENDED_invocation_under_an_OPEN_stage_is_PAST_TENSE (tests.tools.test_job_viewer.TheDurationSaysWhetherItIsStillRunning.test_an_ENDED_invocation_under_an_OPEN_stage_is_PAST_TENSE) ... ok
+test_the_FIXED_COLUMNS_still_carry_the_STAGE_ID (tests.tools.test_job_viewer.TheDurationSaysWhetherItIsStillRunning.test_the_FIXED_COLUMNS_still_carry_the_STAGE_ID)
+Review R1's rule: the variable-width sentence goes on its own ... ok
+test_a_spinning_or_nonfinite_interval_refuses (tests.tools.test_job_viewer.TheIntervalIsFiniteAndPositive.test_a_spinning_or_nonfinite_interval_refuses) ... ok
+test_the_command_refuses_one_too (tests.tools.test_job_viewer.TheIntervalIsFiniteAndPositive.test_the_command_refuses_one_too) ... ok
+test_a_reservation_without_a_runtime_still_shows_its_worker (tests.tools.test_job_viewer.TheKnownIdentitiesAreShown.test_a_reservation_without_a_runtime_still_shows_its_worker)
+An assignment before a runtime exists is exactly the case an ... ok
+test_an_absent_runtime_and_reservation_say_unknown (tests.tools.test_job_viewer.TheKnownIdentitiesAreShown.test_an_absent_runtime_and_reservation_say_unknown) ... ok
+test_an_exact_identifier_is_never_clipped_in_detail (tests.tools.test_job_viewer.TheKnownIdentitiesAreShown.test_an_exact_identifier_is_never_clipped_in_detail)
+A 100-column clamp cut identifiers in half -- precisely the view an ... ok
+test_the_real_scheduler_reservation_is_displayed (tests.tools.test_job_viewer.TheKnownIdentitiesAreShown.test_the_real_scheduler_reservation_is_displayed)
+The reservation exists BEFORE any runtime does, so its worker and ... ok
+test_the_runtime_fixed_assignment_fields_are_rendered (tests.tools.test_job_viewer.TheKnownIdentitiesAreShown.test_the_runtime_fixed_assignment_fields_are_rendered)
+These are the runtime's OWN assignment, retained beside the ... ok
+test_an_owner_locator_whose_file_is_gone_is_unavailable_not_invented (tests.tools.test_job_viewer.TheOwnerProducedArtifactReachesTheView.test_an_owner_locator_whose_file_is_gone_is_unavailable_not_invented)
+The owner recorded where it put the artifact; if that is no longer ... ok
+test_an_owner_produced_artifact_is_selected_and_read (tests.tools.test_job_viewer.TheOwnerProducedArtifactReachesTheView.test_an_owner_produced_artifact_is_selected_and_read) ... ok
+test_the_owners_artifact_is_shown_in_the_detail_view (tests.tools.test_job_viewer.TheOwnerProducedArtifactReachesTheView.test_the_owners_artifact_is_shown_in_the_detail_view) ... ok
+test_a_foreign_job_still_refuses_against_the_real_reader (tests.tools.test_job_viewer.TheRealObservationReaderReachesTheView.test_a_foreign_job_still_refuses_against_the_real_reader) ... ok
+test_the_view_renders_the_real_model_free_completion (tests.tools.test_job_viewer.TheRealObservationReaderReachesTheView.test_the_view_renders_the_real_model_free_completion) ... ok
+test_a_known_zero_is_not_an_unknown_count (tests.tools.test_job_viewer.TheTrustedActivityCountIsShownAndNeverEmbellished.test_a_known_zero_is_not_an_unknown_count) ... ok
+test_a_live_stage_and_a_terminal_one_disagree_on_purpose (tests.tools.test_job_viewer.TheTrustedActivityCountIsShownAndNeverEmbellished.test_a_live_stage_and_a_terminal_one_disagree_on_purpose)
+The same count and the same instant, rendered two ways. This is the ... ok
+test_a_live_stage_shows_the_count_and_a_relative_age (tests.tools.test_job_viewer.TheTrustedActivityCountIsShownAndNeverEmbellished.test_a_live_stage_shows_the_count_and_a_relative_age) ... ok
+test_a_missing_instant_is_unknown_rather_than_now (tests.tools.test_job_viewer.TheTrustedActivityCountIsShownAndNeverEmbellished.test_a_missing_instant_is_unknown_rather_than_now)
+A count with no instant is not a fresh one. Neither rendering may ... ok
+test_a_terminal_stage_shows_the_instant_and_never_an_age (tests.tools.test_job_viewer.TheTrustedActivityCountIsShownAndNeverEmbellished.test_a_terminal_stage_shows_the_instant_and_never_an_age)
+THE CASE THAT WOULD HAVE CAUGHT THE DEFECT. `4s ago` beside ... ok
+test_activity_changes_no_view_decision (tests.tools.test_job_viewer.TheTrustedActivityCountIsShownAndNeverEmbellished.test_activity_changes_no_view_decision)
+IT IS A DIAGNOSTIC AND NOTHING BRANCHES ON IT. Approver ruling ... ok
+test_every_shape_of_absence_reports_unknown (tests.tools.test_job_viewer.TheTrustedActivityCountIsShownAndNeverEmbellished.test_every_shape_of_absence_reports_unknown)
+THREE DIFFERENT ABSENCES, ONE HONEST ANSWER. No runtime at all, a ... ok
+test_rendering_activity_opens_no_store_and_performs_no_act (tests.tools.test_job_viewer.TheTrustedActivityCountIsShownAndNeverEmbellished.test_rendering_activity_opens_no_store_and_performs_no_act)
+The viewer gains NO second read path. Rendering the count touches ... ok
+test_snapshot_staleness_and_activity_age_are_separate_clocks (tests.tools.test_job_viewer.TheTrustedActivityCountIsShownAndNeverEmbellished.test_snapshot_staleness_and_activity_age_are_separate_clocks)
+A FRESH SNAPSHOT CAN CARRY AN OLD ACTIVITY INSTANT, and that is a ... ok
+test_the_count_is_read_from_the_snapshot_and_not_invented (tests.tools.test_job_viewer.TheTrustedActivityCountIsShownAndNeverEmbellished.test_the_count_is_read_from_the_snapshot_and_not_invented)
+Two different counts render differently. A view that ignored the ... ok
+test_a_failed_read_disconnects_and_keeps_saying_so (tests.tools.test_job_viewer.TheViewNeverHidesItsOwnAge.test_a_failed_read_disconnects_and_keeps_saying_so)
+The last good reading is kept because it was true once -- as long ... ok
+test_a_fresh_reading_shows_when_it_was_observed (tests.tools.test_job_viewer.TheViewNeverHidesItsOwnAge.test_a_fresh_reading_shows_when_it_was_observed) ... ok
+test_a_reconnect_clears_the_warning (tests.tools.test_job_viewer.TheViewNeverHidesItsOwnAge.test_a_reconnect_clears_the_warning) ... ok
+test_an_unrefreshed_view_becomes_conspicuously_stale (tests.tools.test_job_viewer.TheViewNeverHidesItsOwnAge.test_an_unrefreshed_view_becomes_conspicuously_stale) ... ok
+test_a_foreign_identity_refuses_instead_of_rendering_empty (tests.tools.test_job_viewer.TheViewShowsTheJobsThatAreThere.test_a_foreign_identity_refuses_instead_of_rendering_empty)
+An empty detail view for a Job that is not here reads exactly like ... ok
+test_reserved_identities_are_not_presented_as_attempts (tests.tools.test_job_viewer.TheViewShowsTheJobsThatAreThere.test_reserved_identities_are_not_presented_as_attempts)
+Phase/work identities remain visible; unadmitted attempt identities do not. ... ok
+test_two_independent_jobs_are_both_visible_and_distinct (tests.tools.test_job_viewer.TheViewShowsTheJobsThatAreThere.test_two_independent_jobs_are_both_visible_and_distinct)
+The whole reason this Work exists: V12 runs Jobs in parallel and an ... ok
+test_a_changed_observation_is_visible_on_the_next_tick (tests.tools.test_job_viewer.TheViewerPerformsNoAct.test_a_changed_observation_is_visible_on_the_next_tick)
+THE REFRESH LATENCY, TESTED LOGICALLY RATHER THAN BY WAITING. ... ok
+test_refreshing_only_reads (tests.tools.test_job_viewer.TheViewerPerformsNoAct.test_refreshing_only_reads) ... /output/v12/python/tests/tools/test_job_viewer.py:742: ResourceWarning: unclosed file <_io.TextIOWrapper name='/dev/null' mode='w' encoding='UTF-8'>
+  viewer.run(ticks=3, stream=open(os.devnull, "w"))
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+test_the_loop_sleeps_between_reads_and_does_not_spin (tests.tools.test_job_viewer.TheViewerPerformsNoAct.test_the_loop_sleeps_between_reads_and_does_not_spin) ... /output/v12/python/tests/tools/test_job_viewer.py:815: ResourceWarning: unclosed file <_io.TextIOWrapper name='/dev/null' mode='w' encoding='UTF-8'>
+  viewer.run(ticks=4, stream=open(os.devnull, "w"))
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+test_the_module_constructs_no_serving_factory (tests.tools.test_job_viewer.TheViewerPerformsNoAct.test_the_module_constructs_no_serving_factory)
+Read the imports rather than the paragraph promising the absence. ... ok
+test_the_store_is_unchanged_by_being_viewed (tests.tools.test_job_viewer.TheViewerPerformsNoAct.test_the_store_is_unchanged_by_being_viewed)
+The disposable owner state is established before and compared ... /output/v12/python/tests/tools/test_job_viewer.py:751: ResourceWarning: unclosed file <_io.TextIOWrapper name='/dev/null' mode='w' encoding='UTF-8'>
+  viewer.run(ticks=3, stream=open(os.devnull, "w"))
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+test_a_FAILED_VERIFICATION_renders_DIFFERENTLY (tests.tools.test_job_viewer.TheWorkerDeclaredEndingIsRenderedFromTheRealProjection.test_a_FAILED_VERIFICATION_renders_DIFFERENTLY) ... ok
+test_a_FOREIGN_ATTEMPTS_diagnostic_never_reaches_a_LINE (tests.tools.test_job_viewer.TheWorkerDeclaredEndingIsRenderedFromTheRealProjection.test_a_FOREIGN_ATTEMPTS_diagnostic_never_reaches_a_LINE)
+`delegation` refuses a diagnostic about another attempt, so the ... ok
+test_a_PROVIDER_TIMEOUT_is_rendered_on_the_LIST_and_the_DETAIL (tests.tools.test_job_viewer.TheWorkerDeclaredEndingIsRenderedFromTheRealProjection.test_a_PROVIDER_TIMEOUT_is_rendered_on_the_LIST_and_the_DETAIL) ... ok
+test_an_unadmitted_exceptional_state_keeps_unknown_cause (tests.tools.test_job_viewer.TheWorkerDeclaredEndingIsRenderedFromTheRealProjection.test_an_unadmitted_exceptional_state_keeps_unknown_cause) ... ok
+test_the_VIEW_PERFORMS_NO_ACT_while_rendering_a_declaration (tests.tools.test_job_viewer.TheWorkerDeclaredEndingIsRenderedFromTheRealProjection.test_the_VIEW_PERFORMS_NO_ACT_while_rendering_a_declaration) ... ok
+
+----------------------------------------------------------------------
+Ran 138 tests in 18.308s
+
+OK
