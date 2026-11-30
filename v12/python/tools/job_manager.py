@@ -1132,10 +1132,15 @@ def _status(taken, clock, stream):
             "`exchange: null`, which means nobody looked.")
     from baton_v12.job_manager.reading import read_status
 
+    from baton_v12.job_manager import project_views
     factory = None if taken.observe is None else lambda jobs, control: _observation_from(taken.observe, jobs, control)
-    return _emit(read_status(taken.store, authority_uuid=taken.authority_uuid,
+    document = read_status(taken.store, authority_uuid=taken.authority_uuid,
                             incarnation=taken.incarnation, clock=clock,
-                            control_store=taken.control, observation_factory=factory), stream)
+                            control_store=taken.control, observation_factory=factory, authority_store=taken.authority_store)
+    try:
+        return _emit(project_views.select(document, taken.project), stream)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def _observation_from(name, store, control):
@@ -1709,6 +1714,9 @@ def main(argv, *, clock=None, stream=None):
                               "no act, and it does not refresh the runtime "
                               "axis -- that is the serving loop's, because "
                               "reconciling records what it saw")
+    from baton_v12.job_manager import project_views
+    project_views.arguments(reading)
+    reading.add_argument("--authority-store", help="read-only project catalog, including empty projects")
     reading.set_defaults(run=_status)
 
     serving = commands.add_parser(

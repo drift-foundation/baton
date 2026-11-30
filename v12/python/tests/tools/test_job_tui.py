@@ -40,7 +40,7 @@ A1_ATTEMPT = "attempt-5c8cded2904fc3d5832ec474e045dde81fa63a770b5903e97a07abff7a
 def held_job(job_id="job-w385263-a1", hold="model-attribution-missing"):
     """The retained A1 shape: implementation held for the owner, review waiting on it."""
     runtime = {"model_attribution_hold": hold} if hold else {}
-    return {"job_id": job_id, "stages": [
+    return {"job_id": job_id, "display_name": job_id, "stages": [
         {"stage_id": job_id + "/implementation", "state": "answering", "kind": "implementation",
          "attempt_id": A1_ATTEMPT, "episode": 1, "gates": [],
          "episodes": [{"attempt_id": A1_ATTEMPT, "episode": 1}],
@@ -52,14 +52,14 @@ def held_job(job_id="job-w385263-a1", hold="model-attribution-missing"):
 
 
 def queued_job(job_id):
-    return {"job_id": job_id, "stages": [
+    return {"job_id": job_id, "display_name": job_id, "stages": [
         {"stage_id": job_id + "/implementation", "state": "queued", "kind": "implementation",
          "attempt_id": None, "episode": None, "gates": [], "episodes": [], "allocation": None}]}
 
 
 def running_job(job_id):
     attempt = "attempt-" + job_id
-    return {"job_id": job_id, "stages": [
+    return {"job_id": job_id, "display_name": job_id, "stages": [
         {"stage_id": job_id + "/implementation", "state": "running", "kind": "implementation",
          "attempt_id": attempt, "episode": 1, "gates": [],
          "episodes": [{"episode": 1, "attempt_id": attempt}],
@@ -164,16 +164,18 @@ class RecordedNames(creation_tests.CreationCase, Case):
         lines = self.painted(session).lines
         for index, job_id in enumerate(ordered):
             headline = seen(doc, job_id)["labelled_headline"]
-            self.assertEqual(lines[3 + index].strip().removeprefix("> ").rstrip(),
-                             name + " " * (100 - 2 - len(name) - len(headline)) + headline)
+            self.assertIn(job_id[:8], lines[3 + index])
+            self.assertTrue(lines[3 + index].endswith(headline))
+            self.assertIn("Fixture project", lines[3 + index])
             self.assertNotIn(job_id, self.text(session))
-            self.assertNotIn(job_id[:8], self.text(session))
+
         for index, job_id in enumerate(ordered):
             if index:
                 session.key("down")
             session.key("open")
             self.assertEqual(session.state.job_id, job_id)
-            self.assertTrue(self.painted(session, columns=60).lines[0].startswith(job_id))
+            self.assertTrue(self.painted(session, columns=160).lines[0].startswith(name))
+            self.assertIn("Fixture project", self.painted(session, columns=160).lines[0])
             session.key("back")
         doc["jobs"].reverse()
         publish(doc)
@@ -181,20 +183,20 @@ class RecordedNames(creation_tests.CreationCase, Case):
         self.assertEqual(session.state.job_id, ordered[-1])
         self.assertEqual(self.painted(session).selected, 3)
         session.key("open")
-        self.assertTrue(self.painted(session).lines[0].startswith(ordered[-1]))
+        self.assertIn(ordered[-1][:8], self.painted(session).lines[0])
         session.read()
         self.assertEqual(session.state.job_id, ordered[-1])
         self.assertEqual(self.jobs._connection.total_changes, changes)
 
 
 class TheList(Case):
-    def test_unusable_names_fall_back_to_id(self):
+    def test_unusable_names_show_unnamed_and_id(self):
         for name in (None, "", " \t", 42, [], {}):
             with self.subTest(name=name):
                 job = dict(queued_job("legacy-job"), display_name=name)
                 session = self.session(document(job))
                 session.read()
-                self.assertTrue(self.selected_line(session).startswith("> legacy-job "))
+                self.assertTrue(self.selected_line(session).startswith("> Unnamed (legacy-job) "))
 
     def test_names_preserve_status_and_supplied_spacing(self):
         for job in (queued_job("one"), running_job("two"), held_job("three")):
@@ -236,7 +238,7 @@ class TheList(Case):
         self.assertEqual(listed[4].strip(), view["headline_reason"])
         session.key("open")
         detail = self.painted(session, rows=30, columns=160).lines
-        self.assertEqual(detail[0], "job-w385263-a1   " + view["labelled_headline"])
+        self.assertEqual(detail[0], "job-w385263-a1 | Binding unavailable   " + view["labelled_headline"])
         self.assertEqual(detail[2].strip(), view["headline_reason"])
         self.assertTrue(detail[3].strip().startswith(view["summary"] + " · Job age "), detail[3])
         body = [line.strip() for line in detail]
@@ -715,7 +717,8 @@ class Keys(Case):
             self.assertEqual(session.state.job_id, "job-25")
         session.key("end")
         narrow = self.painted(session, 24, 60)
-        self.assertTrue(narrow.lines[narrow.selected].endswith("…"))
+        self.assertIn("…", narrow.lines[narrow.selected])
+        self.assertTrue(narrow.lines[narrow.selected].endswith(job_tui.DECISION_NEEDED))
         self.assertTrue(narrow.lines[narrow.selected + 1].endswith("…"))      # the reason is cut, not wrapped
         self.assertEqual(len(narrow.lines[narrow.selected + 1]), 60)
         # the offset moves only when it has to
@@ -899,7 +902,7 @@ class WhatItIsBuiltOn(Case):
         session.key("down")
         session.key("open")
         detail = self.painted(session, columns=120).lines
-        self.assertEqual(detail[0], "study-closed   " + seen(doc, "study-closed")["labelled_headline"])
+        self.assertEqual(detail[0], "study-closed | Binding unavailable   " + seen(doc, "study-closed")["labelled_headline"])
         self.assertIn(seen(doc, "study-closed")["summary"], detail[3])
 
     def test_case_16_it_edits_nothing_it_is_built_on_and_is_reachable_beside_monitor(self):
@@ -936,6 +939,115 @@ class WhatItIsBuiltOn(Case):
         lines = self.painted(session, columns=120).lines
         at = lines.index("> " + review["role"].ljust(15) + " " + review["row_position"])
         self.assertEqual(lines[at + 1].strip(), review["reason"])
+
+
+class ProjectFilters(Case):
+    def test_cycle_handles_unknown_binding_and_empty_catalog_project(self):
+        from baton_v12.job_manager import project_views
+        unknown = dict(queued_job("unknown"), project_binding=None)
+        legacy = dict(queued_job("legacy"), project_binding=dict(schema=project_views.SCHEMA, state="unassigned", project_id=None))
+        doc = document(unknown, legacy)
+        doc["project_catalog"] = dict(state="available", projects=[dict(project_uuid="empty")])
+        session = self.session(doc)
+        session.read()
+        self.assertIn("1 Job(s) have unavailable bindings", self.text(session, columns=160))
+        session.key("filter")
+        self.assertEqual(session.state.project, "unassigned")
+        self.assertEqual(session.state.job_id, "legacy")
+        session.key("filter")
+        self.assertEqual(session.state.project, "empty")
+        self.assertIsNone(session.state.job_id)
+        self.assertIn("no Jobs in this filter", self.text(session))
+        session.key("filter")
+        self.assertIsNone(session.state.project)
+        self.assertEqual(session.state.job_id, "unknown")
+        self.assertEqual(project_views.project_ids(dict(doc, project_catalog=None)), [])
+
+    def test_bad_binding_snapshot_preserves_selection_and_last_good_read(self):
+        from baton_v12.job_manager import project_views
+        job = dict(queued_job("known"), project_binding=dict(schema=project_views.SCHEMA, state="unassigned", project_id=None))
+        good = document(job)
+        session = self.session(good)
+        session.read()
+        for invalid in ([], "unassigned", dict(schema="future", state="unassigned"),
+                        dict(schema=project_views.SCHEMA, state="unassigned", project_id="p"),
+                        dict(schema=project_views.SCHEMA, state="bound", project_id=["p"])):
+            with self.subTest(binding=invalid):
+                self.fed.next = document(dict(job, project_binding=invalid))
+                session.read()
+                self.assertEqual(session.snapshot.document, good)
+                self.assertFalse(session.snapshot.connected)
+                self.assertEqual(session.state.job_id, "known")
+                session.key("filter")
+                self.text(session)
+
+    def test_filters_duplicate_names_refresh_and_unavailable_are_distinct(self):
+        from baton_v12.job_manager import project_views
+        import io
+        first, second = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+        jobs = [queued_job(first), queued_job(second), queued_job("legacy"), queued_job("old-producer")]
+        for job, project in zip(jobs, ("project-a", "project-b")):
+            job.update(display_name="Design review", project_binding=dict(schema=project_views.SCHEMA, state="bound",
+                       project_id=project, team_id="team", project_name=project, team_name="Baton"))
+        jobs[2]["project_binding"] = dict(schema=project_views.SCHEMA, state="unassigned", project_id=None)
+        doc = document(*jobs)
+        doc["project_catalog"] = dict(state="available", projects=[dict(project_uuid=key) for key in ("project-a", "project-b", "empty")])
+        session = self.session(doc)
+        session.read()
+        session.key("down")
+        self.assertEqual(session.state.job_id, second)
+        session.filter("project-a")
+        self.assertEqual(session.state.job_id, first)
+        self.assertNotIn(job_tui.ABSENT, self.text(session))
+        session.filter(None)
+        session.key("down")
+        self.assertEqual(session.state.job_id, second)
+        session.key("open")
+        self.assertIn("Design review", self.text(session))
+        self.assertIn("project-b", self.text(session))
+        # A changed filter deliberately clears the excluded detail selection.
+        session.filter("empty")
+        self.assertIsNone(session.state.job_id)
+        self.assertIn("no Jobs in this filter", self.text(session))
+        session.filter("unassigned")
+        self.assertEqual(session.state.job_id, "legacy")
+        self.assertEqual(job_tui.view_of(session.snapshot, "unassigned").ids(), ["legacy"])
+        self.assertEqual(project_views.labels(doc, jobs[3])["project_name"], "Binding unavailable")
+        with self.assertRaisesRegex(ValueError, "unknown project UUID"):
+            session.filter("missing")
+        for option, expected in ((["--project", "project-a"], "project-a"), (["--unassigned"], "Unassigned"), (["--project", "empty"], "no Jobs")):
+            out = io.StringIO()
+            self.assertEqual(job_viewer.main(option, source=lambda: doc, stream=out), 0)
+            self.assertIn(expected, out.getvalue())
+        out = io.StringIO()
+        self.assertEqual(job_viewer.main(["--project", "missing"], source=lambda: doc, stream=out), 2)
+        self.assertIn("unknown project UUID", out.getvalue())
+        out = io.StringIO()
+        self.assertEqual(job_viewer.main(["--project", "empty"], source=lambda: doc, stream=out), 0)
+        self.assertIn("no Jobs in this filter", out.getvalue())
+        self.assertNotIn("snapshot reports no Jobs", out.getvalue())
+        # Name changes and reordered snapshots never retarget a selected UUID.
+        session.filter(None)
+        session.key("home")
+        session.key("down")
+        changed = document(*reversed(jobs))
+        changed["jobs"][-2]["display_name"] = "Renamed"
+        state = job_tui.settle(session.state, job_tui.view_of(job_viewer.read_snapshot(changed, received_at=100)))
+        self.assertEqual(state.job_id, second)
+
+    def test_stack_forwards_filters_to_monitor_and_tui(self):
+        from unittest import mock
+        with mock.patch.object(job_tui, "main", return_value=0) as run:
+            self.assertEqual(stack.main(["--root", "/scratch/state", "tui", "--unassigned"]), 0)
+            self.assertIn("--unassigned", run.call_args.args[0])
+        with tempfile.TemporaryDirectory() as root:
+            stack.snapshot_path(Path(root)).parent.mkdir(parents=True, exist_ok=True)
+            stack.snapshot_path(Path(root)).write_text(json.dumps(document()))
+            with mock.patch.object(job_viewer, "main", return_value=0) as run:
+                self.assertEqual(stack.main(["--root", root, "monitor", "--project", "project-a"]), 0)
+                self.assertEqual(run.call_args.args[0][-2:], ["--project", "project-a"])
+        with self.assertRaises(SystemExit):
+            job_tui.main(["--status", "unused", "--unassigned", "--project", "p"])
 
 
 if __name__ == "__main__":                                  # pragma: no cover

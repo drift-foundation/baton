@@ -30,6 +30,7 @@ import sys
 import time
 
 from tools import job_observation, job_viewer
+from baton_v12.job_manager import project_views
 
 __all__ = ["MIN_ROWS", "MIN_COLUMNS", "INTERVAL_SECONDS", "DECISION_NEEDED",
            "ABSENT", "State", "View", "Frame", "Session", "view_of", "settle",
@@ -49,7 +50,7 @@ ABSENT = " — not in the current snapshot"
 
 LIST, DETAIL = "list", "detail"
 
-LIST_KEYS = " ↑↓ select   Enter open   n next needing a decision   r read now   q quit"
+LIST_KEYS = " ↑↓ select   Enter open   p project   n next needing a decision   r read now   q quit"
 DETAIL_KEYS = " ↑↓ phase   Esc back   r read now   q quit"
 # When the selected phase has more lines than the screen: ↑↓ move through its
 # lines first and reach the neighbouring phase only at its first or last line.
@@ -61,6 +62,7 @@ ABSENT_KEYS = " Esc back   r read now   q quit"
 class State:
     """Everything the two screens remember between keys and refreshes."""
 
+    project: object = None
     screen: str = LIST
     job_id: object = None       # the selected Job's identity, or None before any
     job_at: int = 0             # where it last sat, so a vanished one keeps its place
@@ -76,6 +78,7 @@ class State:
 class View:
     """The read model's answer for one snapshot: Jobs in the snapshot's own order."""
 
+    failure: object = None
     jobs: tuple = ()            # ((job_id, job_view dict, job document), ...)
 
     def ids(self):
@@ -99,14 +102,20 @@ class Frame:
     state: State                # the state with its scroll offset as painted
 
 
-def view_of(snapshot):
+def view_of(snapshot, project=None):
     """Every word comes from `job_view`; this only pairs it with the Job's identity."""
     jobs = []
-    for job in snapshot.jobs():
+    if snapshot.document is None:
+        return View()
+    try:
+        document = project_views.select(snapshot.document or {}, project)
+    except ValueError as exc:
+        return View(failure=str(exc))
+    for job in document.get("jobs", []):
         if not isinstance(job, dict):
             continue
-        jobs.append((job.get("job_id"), job_observation.job_view(snapshot.document, job), job))
-    return View(tuple(jobs))
+        jobs.append((job.get("job_id"), job_observation.job_view(document, job, labels=project_views.labels(document, job)), job))
+    return View(jobs=tuple(jobs))
 
 
 def _entries(present, selected, at):
@@ -120,6 +129,8 @@ def _entries(present, selected, at):
 
 def settle(state, view):
     """After a refresh: the same identities stay selected, wherever they now sit."""
+    if view.failure:
+        return state
     ids = view.ids()
     job_id, job_at = state.job_id, state.job_at
     if job_id is None and ids:
@@ -289,13 +300,16 @@ def _list_blocks(state, view, columns):
             blocks.append([_cut(mark + str(job_id) + ABSENT, columns)])
             continue
         seen = held[1]
-        name = held[2].get("display_name")
-        if not isinstance(name, str) or not name.strip():
-            name = str(job_id)
-        else:
-            # Reserve the status column even when the recorded name is long.
-            name = _cut(name, max(1, columns - len(mark) - len(seen["labelled_headline"]) - 3))
         headline = seen["labelled_headline"]
+        available = max(3, columns - len(mark) - len(headline) - 3)
+        # Each attribution column retains space even with a long Job name.
+        portion = max(1, (available - 6) // 4)
+        name_width = max(1, available - 6 - 2 * portion)
+        name = seen["job_name"]
+        suffix = " (" + str(job_id)[:8] + ")"
+        if name.endswith(suffix) and len(name) > name_width and name_width > len(suffix):
+            name = _cut(name[:-len(suffix)], name_width - len(suffix)) + suffix
+        name = " | ".join((_cut(name, name_width), _cut(seen["project_name"], portion), _cut(seen["team_name"], portion)))
         gap = max(3, columns - len(mark) - len(name) - len(headline))
         block = [_cut(mark + name + " " * gap + headline, columns)]
         if seen["headline_reason"]:
@@ -345,18 +359,21 @@ def frame(state, snapshot, now, wall_now, rows, columns):
     if rows < MIN_ROWS or columns < MIN_COLUMNS:
         said = _cut("terminal too small: needs %dx%d" % (MIN_COLUMNS, MIN_ROWS), max(1, columns))
         return Frame(tuple([said] + [""] * max(0, rows - 1))[:max(1, rows)], None, state)
-    view = view_of(snapshot)
+    view = view_of(snapshot, state.project)
     state = settle(state, view)
     said = banner(snapshot, now, wall_now)
+    if view.failure:
+        lines = ["Project filter unavailable", _cut(said, columns), _cut(view.failure, columns)]
+        return Frame(tuple(lines + [""] * (rows - 4) + [_cut(LIST_KEYS, columns)]), None, state)
     if state.screen == LIST:
         waiting = sum(1 for one in view.jobs if one[1]["headline"] == DECISION_NEEDED)
         count = len(view.jobs)
         head = [_cut("Baton v12 Jobs   %d Job%s · %d need%s a decision"
                      % (count, "" if count == 1 else "s", waiting, "s" if waiting == 1 else ""), columns),
-                _cut(said, columns), ""]
+                _cut(said, columns), _cut(project_views.filter_label(snapshot.document or {}, state.project), columns)]
         blocks, selected = _list_blocks(state, view, columns)
         if not blocks:
-            blocks = [["  no Jobs in this snapshot" if snapshot.document is not None
+            blocks = [["  no Jobs in this filter" if state.project else "  no Jobs in this snapshot" if snapshot.document is not None
                        else "  no snapshot has been read"]]
         body, at, top = _window(blocks, selected, state.job_top, rows - len(head) - 1)
         state = dataclasses.replace(state, job_top=top)
@@ -368,7 +385,7 @@ def frame(state, snapshot, now, wall_now, rows, columns):
             body, at, top, keys = [], None, 0, ABSENT_KEYS
         else:
             seen, job = held[1], held[2]
-            head = [_cut(str(state.job_id) + "   " + seen["labelled_headline"], columns),
+            head = [_cut(seen["job_name"] + " | " + seen["project_name"] + "   " + seen["labelled_headline"], columns),
                     _cut(said, columns)]
             if seen["headline_reason"]:
                 head.append(_cut("  " + seen["headline_reason"], columns))
@@ -414,12 +431,12 @@ def frame(state, snapshot, now, wall_now, rows, columns):
 class Session:
     """The pure parts joined to the bounded reader. Still no terminal."""
 
-    def __init__(self, source, *, clock=time.monotonic, wall=time.time, interval=INTERVAL_SECONDS):
+    def __init__(self, source, *, clock=time.monotonic, wall=time.time, interval=INTERVAL_SECONDS, project=None):
         self.interval = job_viewer.checked_interval(interval)
         self.viewer = job_viewer.JobViewer(source, clock=clock, wall=wall, interval=self.interval,
                                            sleeper=lambda seconds: None)
         self.clock, self.wall = clock, wall
-        self.state = State()
+        self.state = State(project=project)
         self.read_at = None
         self.rows = None            # the height last painted, so keys can move within a tall phase
 
@@ -431,16 +448,29 @@ class Session:
         """One read of the snapshot. Never an act."""
         self.viewer.refresh()
         self.read_at = self.clock()
-        self.state = settle(self.state, view_of(self.snapshot))
+        self.state = settle(self.state, view_of(self.snapshot, self.state.project))
+
+    def filter(self, project):
+        project_views.select(self.snapshot.document or {}, project)
+        view = view_of(self.snapshot, project)
+        state = dataclasses.replace(self.state, project=project, job_top=0)
+        if state.job_id not in view.ids():
+            state = dataclasses.replace(state, job_id=None, job_at=0, screen=LIST, stage_id=None)
+        self.state = settle(state, view)
 
     def due(self):
         return self.read_at is None or self.clock() - self.read_at >= self.interval
 
     def key(self, name, *, page=10):
-        if name == "read":
+        if name == "filter":
+            doc = self.snapshot.document or {}
+            choices = [None, "unassigned"] + project_views.project_ids(doc)
+            current = choices.index(self.state.project) if self.state.project in choices else -1
+            self.filter(choices[(current + 1) % len(choices)])
+        elif name == "read":
             self.read()
         elif name is not None:
-            self.state = step(self.state, name, view_of(self.snapshot), page=page, rows=self.rows)
+            self.state = step(self.state, name, view_of(self.snapshot, self.state.project), page=page, rows=self.rows)
         return self.state
 
     def frame(self, rows, columns):
@@ -462,7 +492,7 @@ def source_from(place):
     return read
 
 
-_NAMED = {"k": "up", "j": "down", "g": "home", "G": "end", "n": "next", "r": "read",
+_NAMED = {"p": "filter", "k": "up", "j": "down", "g": "home", "G": "end", "n": "next", "r": "read",
           "q": "quit", "\n": "open", "\r": "open", "l": "open", "h": "back",
           "\x1b": "back", "\x7f": "back", "\x08": "back", "\x03": "quit"}
 
@@ -487,11 +517,11 @@ class _Signalled(Exception):
         self.number = number
 
 
-def run(place, *, interval=INTERVAL_SECONDS, source=None):
+def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None):
     """The curses loop: read keys, call the pure parts, paint. Returns the exit code."""
     import curses
 
-    session = Session(source_from(place) if source is None else source, interval=interval)
+    session = Session(source_from(place) if source is None else source, interval=interval, project=project)
 
     def signalled(number, _frame):
         raise _Signalled(number)
@@ -561,6 +591,7 @@ def main(argv=None, *, stream=None, source=None):
                         help="path to the published status document, as `monitor` reads it")
     parser.add_argument("--interval", type=float, default=INTERVAL_SECONDS,
                         help="seconds between reads of the snapshot")
+    project_views.arguments(parser)
     taken = parser.parse_args(argv)
     if taken.status is None and source is None:
         parser.error("--status is required without an instance read source")
@@ -576,8 +607,8 @@ def main(argv=None, *, stream=None, source=None):
         return 2
     try:
         if source is None:
-            return run(taken.status, interval=interval)
-        return run(taken.status, interval=interval, source=source)
+            return run(taken.status, interval=interval, **({"project": taken.project} if taken.project else {}))
+        return run(taken.status, interval=interval, source=source, **({"project": taken.project} if taken.project else {}))
     except Exception as failure:                    # noqa: BLE001 -- reported after the terminal is restored
         print("error: " + type(failure).__name__ + ": " + str(failure), file=stream)
         return 1

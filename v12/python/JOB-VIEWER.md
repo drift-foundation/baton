@@ -536,3 +536,27 @@ Each replacement/withdrawal event has its own stable operation identity. Retryin
 it across restart does not advance the epoch again. In A0 → B1 → A2, restoring
 A0's text at A2 still requires fresh approval at epoch 2. A same-text ruling that
 replaces nothing is unrelated and does not invalidate the approval.
+
+
+### Project display and filtering
+
+`status`, `monitor` and `tui` accept mutually exclusive `--project UUID`,
+`--unassigned` and `--all-projects` (the default). The standalone `job_viewer`
+and `job_tui` accept the same options. In the TUI, `p` cycles All projects,
+Unassigned and the known project UUIDs; the active filter is displayed above
+the rows. Changing filters clears an excluded selection. Refresh preserves the
+selected Job UUID even when names duplicate or rows reorder.
+
+Rows show Job name, project, team and the existing status headline. Detail
+headings include Job name and project; plain-text details and JSON retain full
+identities and binding provenance. Missing legacy names appear as Unnamed with
+their Job ID. Confirmed unbound records appear as Unassigned. Older snapshots
+without binding information show Binding unavailable and do not match Unassigned.
+
+Installed reads consult the catalog read-only, including registered projects
+with no Jobs. A known empty project produces an empty result; an unknown UUID
+refuses. If the catalog cannot be read, retained admission identities remain
+filterable and lookup failure is explicit. Without a catalog, an unseen UUID
+cannot be classified as empty. Low-level `job_manager status` accepts
+`--authority-store PATH` for this optional catalog read. No viewing operation
+creates, migrates, repairs or reassigns a binding.

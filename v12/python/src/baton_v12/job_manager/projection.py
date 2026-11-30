@@ -513,7 +513,7 @@ def materialized(store, stages=None):
     from .publication_execution import execution_gate as publication_gate
     from .retained_recovery import execution_gate
 
-    from . import creation, manual, main_thread, owner_phase_start, owner_settlement
+    from . import creation, project_views, manual, main_thread, owner_phase_start, owner_settlement
     with store.read_snapshot():
         manual_jobs = manual.snapshot_in(store._connection, store._now())
         selections = {phase["execution_job_id"]: dict(job_id=job["job_id"], phase=phase["phase"], state=phase["state"],
@@ -636,6 +636,7 @@ def materialized(store, stages=None):
         for stage in rows:
             grouped.setdefault(stage["job_id"], []).append(stage)
         return {"jobs": jobs, "stages": rows, "owned": owned, "manual_jobs": manual_jobs,
+                "project_bindings": {job["job_id"]: project_views.binding(store, job["job_id"]) for job in jobs},
                 "display_names": {job["job_id"]: creation.display_name_of(store, job["job_id"]) for job in jobs},
                 "stages_by_job": grouped,
                 "owner_questions": {job["job_id"]: main_thread.outstanding(store, job["job_id"]) for job in jobs},
@@ -1106,6 +1107,7 @@ def status(store, operations, *, observed_at):
             stages.append(stage)
         jobs.append(documents.job_status(
             job_id=job["job_id"], submission_id=job["submission_id"],
+            project_binding=snapshot["project_bindings"][job["job_id"]],
             **({"display_name": snapshot["display_names"][job["job_id"]]}
                if snapshot["display_names"][job["job_id"]] is not None else {}),
             created_at=snapshot["job_origins"][job["job_id"]],

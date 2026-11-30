@@ -457,11 +457,11 @@ class JobOutcomesFirst(Fixture):
         job["stages"][0]["exchange"] = {"terminal": {"ending": "faulted", "fault_code": "agent", "adapter_failure": None}}
         job["stages"][1]["gates"] = [{"stage_id": "job-a/implementation", "state": "exceptional", "open": False}]
         text = self.shown([job])
-        self.assertIn("Job job-a: FAILED", text)
+        self.assertIn("Job Unnamed (job-a) | Binding unavailable | Unknown: FAILED", text)
         self.assertIn("implementation: unknown (reported state: exceptional); admission unknown", text)
         self.assertIn("agent fault; cause unknown", text)
         self.assertIn("review: planned — waiting on job-a/implementation (exceptional)", text)
-        self.assertLess(text.index("Job job-a:"), text.index("Services:"))
+        self.assertLess(text.index("Job Unnamed (job-a) | Binding unavailable | Unknown:"), text.index("Services:"))
         self.assertLess(text.index("review: planned"), text.index("manager"))
         self.assertIn("manager    running", text)
         self.assertIn("publisher  running", text)
@@ -478,7 +478,7 @@ class JobOutcomesFirst(Fixture):
         jobs[4]["stages"][1]["gates"] = [{"stage_id":"another-job/input","state":"waiting","open":False}]
         text = self.shown(jobs)
         for job_id, outcome in [("active", "IN PROGRESS"), ("queued", "QUEUED"), ("done", "ALL PHASES COMPLETE"), ("correction", "CHANGES REQUESTED"), ("held", "BLOCKED"), ("unknown", "UNKNOWN")]:
-            self.assertIn("Job " + job_id + ": " + outcome, text)
+            self.assertIn("Job Unnamed (" + job_id + ") | Binding unavailable | Unknown: " + outcome, text)
         self.assertNotIn("accepted", text)
 
     def test_absent_unreadable_and_empty_are_not_conflated(self):
@@ -492,7 +492,7 @@ class JobOutcomesFirst(Fixture):
         for members, qualification in [({"observed": time.time() - 1000}, "stale"), ({"canonical": False}, "noncanonical; outcomes unconfirmed")]:
             with self.subTest(members=members):
                 text = self.shown([self.job()], **members)
-                self.assertLess(text.index(qualification), text.index("Job job-a: FAILED"))
+                self.assertLess(text.index(qualification), text.index("Job Unnamed (job-a) | Binding unavailable | Unknown: FAILED"))
                 self.assertIn("runtime", text)
                 self.assertIn("unknown", text)
                 empty = self.shown([], **members)
@@ -530,7 +530,7 @@ class JobOutcomesFirst(Fixture):
         self.assertNotIn("CANCELLED", text.replace("CANCELLATION", ""))
         job["cancellation"]["shutdown"] = "complete"
         text = self.shown([job])
-        self.assertIn("Job job-a: CANCELLED", text)
+        self.assertIn("Job Unnamed (job-a) | Binding unavailable | Unknown: CANCELLED", text)
         self.assertIn("shutdown complete", text)
         self.assertNotIn("CANCELLATION REQUESTED", text)
 
@@ -543,7 +543,7 @@ class JobOutcomesFirst(Fixture):
         self.assertNotIn("COMPLETED", text)
         job["stages"][0]["state"] = "exceptional"
         text = self.shown([job])
-        self.assertIn("Job job-a: FAILED", text)
+        self.assertIn("Job Unnamed (job-a) | Binding unavailable | Unknown: FAILED", text)
         self.assertIn("shutdown unresolved", text)
 
     def test_one_snapshot_supplies_jobs_and_runtime_without_writes(self):
@@ -560,7 +560,7 @@ class JobOutcomesFirst(Fixture):
         job["stages"][0]["exchange"] = []
         job["stages"][1]["gates"] = "unknown"
         text = self.shown([job, {"job_id": "empty", "stages": None}])
-        self.assertIn("Job empty: UNKNOWN", text)
+        self.assertIn("Job Unnamed (empty) | Binding unavailable | Unknown: UNKNOWN", text)
         self.assertIn("blocker unknown", text)
 
     def test_published_identities_cannot_inject_terminal_lines(self):
@@ -2386,7 +2386,7 @@ class AnInstanceIsWatchedThroughTheSharedDurableReader(unittest.TestCase):
             with self.subTest(argv=argv):
                 code, text = self.run_stack(*argv)
                 self.assertEqual(code, 0, text)
-                self.assertIn("Job " + self.JOB + ": DONE", text) if argv[0] == "status" else self.assertIn("DONE", text)
+                self.assertIn("Job Unnamed (" + self.JOB + ") | Binding unavailable | Unknown: DONE", text) if argv[0] == "status" else self.assertIn("DONE", text)
                 self.assertNotIn("READY FOR INTEGRATION", text)
                 self.assertNotIn("refused", text)
         frame = self.tui_frame()

@@ -1,0 +1,130 @@
+"""Read-only project attribution and exact-identity predicates for every viewer."""
+from baton_v12.contracts import ContractRefusal
+
+SCHEMA = "baton.v12.job-project-view/1"
+
+
+def validate(document):
+    """Reject unreadable extensions before a viewer replaces its last good snapshot."""
+    catalog = document.get("project_catalog")
+    if catalog is not None:
+        if not isinstance(catalog, dict) or catalog.get("state") not in ("available", "unavailable"):
+            raise ValueError("unreadable project catalog")
+        projects = catalog.get("projects", [])
+        if not isinstance(projects, list) or any(not isinstance(row, dict) or not isinstance(row.get("project_uuid"), str) for row in projects):
+            raise ValueError("unreadable project catalog identities")
+    for job in document.get("jobs") or []:
+        view = job.get("project_binding")
+        if view is None:
+            continue  # An older producer supplies no binding knowledge.
+        if not isinstance(view, dict) or view.get("schema") != SCHEMA or view.get("state") not in ("bound", "unassigned", "unavailable"):
+            raise ValueError("unreadable Job project binding")
+        project = view.get("project_id")
+        if project is not None and not isinstance(project, str):
+            raise ValueError("unreadable Job project identity")
+        if view["state"] == "bound" and (not project or not isinstance(view.get("team_id"), str)):
+            raise ValueError("bound Job lacks project or team identity")
+        if view["state"] == "unassigned" and project is not None:
+            raise ValueError("unassigned Job carries a project identity")
+
+
+def binding(store, job_id):
+    from . import creation
+    try:
+        receipt = creation.project_binding_of(store, job_id)
+    except (ContractRefusal, ValueError) as exc:
+        return dict(schema=SCHEMA, state="unavailable", project_id=None, reason=str(exc))
+    if receipt is None:
+        return dict(schema=SCHEMA, state="unassigned", project_id=None)
+    return dict(schema=SCHEMA, state="bound", project_id=receipt["project_uuid"],
+                team_id=receipt["team_uuid"], project_name=receipt.get("project_name") or receipt["project_uuid"],
+                receipt=receipt, names_source="admission receipt")
+
+
+def catalog(document, path, authority_uuid):
+    """Enrich names and include empty projects, without changing admission facts."""
+    from baton_v12.authority import Authority, Refusal
+    import sqlite3
+    result = dict(document)
+    try:
+        with Authority.open_readonly(path, expected_authority_uuid=authority_uuid) as authority:
+            projects = authority.catalog_projects()
+            teams = {row["team_uuid"]: row["display_name"] for row in authority.catalog_teams()}
+        result["project_catalog"] = dict(state="available", projects=projects)
+        indexed = {row["project_uuid"]: row for row in projects}
+        result["jobs"] = []
+        for job in document["jobs"]:
+            view = dict(job.get("project_binding") or {})
+            if view.get("state") == "bound":
+                row = indexed.get(view["project_id"])
+                if row is None or row["team_uuid"] != view["team_id"] or row["team_uuid"] not in teams:
+                    view.update(state="unavailable", reason="catalog binding is missing or inconsistent")
+                else:
+                    view.update(project_name=row["display_name"], team_name=teams[row["team_uuid"]], names_source="catalog")
+            result["jobs"].append(dict(job, project_binding=view))
+    except (Refusal, OSError, ValueError, sqlite3.Error) as exc:
+        result["project_catalog"] = dict(state="unavailable", reason=str(exc))
+        result["jobs"] = [dict(job, project_binding=dict(job["project_binding"], state="unavailable", reason="catalog unavailable"))
+                          if (job.get("project_binding") or {}).get("state") == "bound" else job for job in document["jobs"]]
+    return result
+
+
+def project_ids(document):
+    """Known stable identities, including empty catalog projects and offline bindings."""
+    known = {row["project_uuid"] for row in (document.get("project_catalog") or {}).get("projects", [])}
+    known.update((job.get("project_binding") or {}).get("project_id") for job in document.get("jobs") or [])
+    return sorted(known - {None})
+
+
+def select(document, project=None):
+    """None is All projects; unassigned selects only confirmed unbound Jobs."""
+    if project is None:
+        return document
+    jobs = document.get("jobs") or []
+    if project != "unassigned":
+        if project not in project_ids(document):
+            available = (document.get("project_catalog") or {}).get("state") == "available"
+            raise ValueError("unknown project UUID: " + project if available else "project catalog unavailable; cannot resolve project UUID: " + project)
+    def matches(job):
+        view = job.get("project_binding") or {}
+        return view.get("state") == "unassigned" if project == "unassigned" else view.get("project_id") == project
+    unavailable = sum((job.get("project_binding") or {}).get("state") not in ("bound", "unassigned") for job in jobs)
+    return dict(document, jobs=[job for job in jobs if matches(job)], project_filter=project, project_filter_unavailable=max(unavailable, document.get("project_filter_unavailable", 0)))
+
+
+def labels(document, job):
+    view = job.get("project_binding") or {}
+    state = view.get("state")
+    name = job.get("display_name")
+    name = name if isinstance(name, str) and name.strip() else "Unnamed (" + str(job.get("job_id")) + ")"
+    if isinstance(job.get("display_name"), str) and job["display_name"].strip() and sum(one.get("display_name") == job["display_name"] for one in document.get("jobs", [])) > 1:
+        name += " (" + str(job.get("job_id"))[:8] + ")"
+    project = view.get("project_name") or view.get("project_id") or "Binding unavailable"
+    if state == "unassigned":
+        project = "Unassigned"
+    elif state != "bound":
+        project += " (binding unavailable)" if view.get("project_id") else ""
+    team = view.get("team_name") or view.get("team_id") or ("Unknown (no project binding)" if state == "unassigned" else "Unknown")
+    return dict(job_name=name, project_name=project, team_name=team)
+
+
+def arguments(parser):
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--project", help="filter by stable project UUID")
+    group.add_argument("--unassigned", action="store_const", const="unassigned", dest="project", help="only confirmed unassigned Jobs")
+    group.add_argument("--all-projects", action="store_const", const=None, dest="project", help="all projects (default)")
+
+
+def argv(project):
+    return [] if project is None else (["--unassigned"] if project == "unassigned" else ["--project", project])
+
+
+def filter_label(document, project=None):
+    selected = select(document, project) if document else {}
+    label = "Filter: " + ("Unassigned" if project == "unassigned" else project or "All projects")
+    unavailable = max(selected.get("project_filter_unavailable", 0), sum(
+        (job.get("project_binding") or {}).get("state") not in ("bound", "unassigned")
+        for job in document.get("jobs") or []))
+    if unavailable:
+        label += f"; {unavailable} Job(s) have unavailable bindings"
+    return label

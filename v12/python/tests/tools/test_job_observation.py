@@ -120,6 +120,21 @@ class SharedObservation(unittest.TestCase):
         calls = {node.func.id for node in ast.walk(source) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
         self.assertTrue(calls.isdisjoint({"open", "exec", "eval", "__import__"}))
 
+    def test_project_labels_are_supplied_without_changing_status_or_inputs(self):
+        from baton_v12.job_manager import project_views
+        doc = document()
+        job = doc["jobs"][0]
+        job.update(display_name="Design review", project_binding=dict(
+            schema=project_views.SCHEMA, state="bound", project_id="project-a",
+            project_name="Baton-v12", team_id="team-a", team_name="Baton"))
+        before = copy.deepcopy(doc)
+        labels = project_views.labels(doc, job)
+        observed = model.job_view(doc, job, labels=labels)
+        self.assertEqual({key: observed[key] for key in labels}, labels)
+        self.assertEqual({key: value for key, value in observed.items() if key not in labels}, model.job_view(doc, job))
+        self.assertEqual(doc, before)
+        self.assertEqual(labels, project_views.labels(doc, job))
+
     def test_unrecognized_operations_are_not_relayed(self):
         doc = document()
         stage = doc["jobs"][0]["stages"][0]
@@ -1063,7 +1078,7 @@ class JobHeadlines(unittest.TestCase):
         original = copy.deepcopy(doc)
         for rendered in views(doc):
             lines = rendered.splitlines()
-            idx = next(i for i, line in enumerate(lines) if line.startswith(("Job job-a:", "JOB job-a ")))
+            idx = next(i for i, line in enumerate(lines) if line.startswith(("Job Unnamed (job-a) |", "JOB Unnamed (job-a) |")))
             self.assertTrue(lines[idx].endswith(headline), lines[idx])
             if reason:
                 self.assertIn(reason, lines[idx + 1])

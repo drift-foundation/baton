@@ -1206,8 +1206,8 @@ def attempt_lines(held, *, detail=False):
     return lines
 
 
-def job_view(document, job):
-    """Interpret one Job from a published document, without I/O or mutation."""
+def job_view(document, job, *, labels=None):
+    """Interpret one Job without I/O; callers supply shared project display labels."""
     phases = [stage_view(stage, _mapping(document).get("observed_at"), job)
               for stage in _rows(_mapping(job).get("stages"))]
     count = sum(phase["attempt_count"] for phase in phases if phase["state"] in _STATUS_STAGE_STATES and phase["state"] not in TERMINAL_STATES)
@@ -1222,7 +1222,7 @@ def job_view(document, job):
         if job.get("closed_at"):
             summary += "; closed at " + _status_text(job["closed_at"])
         label = "MANUAL OPEN   " if job.get("lifecycle") == "open" else "MANUAL · "
-    return {"headline": headline, "labelled_headline": label + headline, "headline_reason": reason, "phases": phases, "open_admitted": count,
+    return {**{key: _status_text(value) for key, value in _mapping(labels).items()}, "headline": headline, "labelled_headline": label + headline, "headline_reason": reason, "phases": phases, "open_admitted": count,
             "review_verdict": review_verdict(job), "integration": integration_receipt(job),
             "integration_declined": integration_declined(job),
             "recorded_runtimes": sum(stage.get("runtime") is not None for stage in _rows(_mapping(job).get("stages"))),

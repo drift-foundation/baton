@@ -41,7 +41,7 @@ import stat
 import sys
 import time
 
-from baton_v12.job_manager import documents
+from baton_v12.job_manager import documents, project_views
 from tools import job_observation
 from tools.job_observation import _elapsed, _instant, _duration, _activity, _stage_line, _reason, _live_episode, _allocated, MAX_ACTIVITY_BYTES, MAX_INSTANT_TEXT, ALLOCATION_FIELDS
 
@@ -179,6 +179,10 @@ def read_snapshot(source, *, received_at):
         _refuse("this view reads " + documents.STATUS_SCHEMA + " and " + documents.MANUAL_STATUS_SCHEMA + "; this is "
                 + repr(schema))
     _shaped(held)
+    try:
+        project_views.validate(held)
+    except ValueError as exc:
+        _refuse(str(exc))
     return Snapshot(held, received_at=received_at, published_at=getattr(source, "published_at", None))
 
 
@@ -238,12 +242,14 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
     lines = [_banner(snapshot, now, wall_now=wall_now,
                      stale_seconds=stale_seconds)]
     jobs = snapshot.jobs()
+    if (snapshot.document or {}).get("project_filter"):
+        lines.append(project_views.filter_label(snapshot.document, snapshot.document["project_filter"]))
     if todo:
         jobs = [job for job in jobs if job.get("mode") == "MANUAL" and job.get("lifecycle") == "open"]
         if not jobs:
             return lines + ["  No open MANUAL Jobs in this snapshot."]
     if not jobs:
-        lines.append("  (this snapshot reports no Jobs"
+        lines.append(("  (no Jobs in this filter" if (snapshot.document or {}).get("project_filter") else "  (this snapshot reports no Jobs")
                      + ("" if snapshot.canonical
                         else "; the manager was not read, so this is "
                              "'nobody looked' rather than 'nothing is "
@@ -253,8 +259,8 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
     observed_at = snapshot.observed_at
     for job in jobs:
         lines.append("")
-        observed = job_observation.job_view(snapshot.document, job)
-        lines.append("JOB " + str(job.get("job_id") or UNKNOWN)
+        observed = job_observation.job_view(snapshot.document, job, labels=project_views.labels(snapshot.document, job))
+        lines.append("JOB " + observed["job_name"] + " | " + observed["project_name"] + " | " + observed["team_name"]
                      + "   submission " + str(job.get("submission_id")
                                               or UNKNOWN) + "   " + observed["labelled_headline"])
         if observed["headline_reason"]:
@@ -348,10 +354,12 @@ def render_detail(snapshot, job_id, *, now, wall_now=None,
                 + "; it holds "
                 + (", ".join(repr(one.get("job_id"))
                              for one in snapshot.jobs()) or "nothing"))
-    observed = job_observation.job_view(snapshot.document, job)
+    observed = job_observation.job_view(snapshot.document, job, labels=project_views.labels(snapshot.document, job))
     lines = ["",
-             "JOB " + str(job.get("job_id")) + "   " + observed["labelled_headline"],
+             "JOB " + observed["job_name"] + " | " + observed["project_name"] + "   " + observed["labelled_headline"],
              *(["  " + observed["headline_reason"]] if observed["headline_reason"] else []),
+             "  Job UUID     " + str(job.get("job_id")),
+             "  binding      " + json.dumps(job.get("project_binding"), sort_keys=True),
              "  submission   " + str(job.get("submission_id") or UNKNOWN),
              "  input        " + str(job.get("input_digest") or UNKNOWN),
              "  policy       " + str(job.get("policy_digest") or UNKNOWN),
@@ -661,6 +669,7 @@ def main(argv=None, *, stream=sys.stdout, source=None):
     parser.add_argument("--ticks", type=int, default=1,
                         help="number of bounded refreshes; the default reads "
                              "once and exits")
+    project_views.arguments(parser)
     taken = parser.parse_args(argv)
     try:
         viewer = JobViewer(source if source is not None else _source_from(taken.status),
@@ -668,6 +677,11 @@ def main(argv=None, *, stream=sys.stdout, source=None):
         if taken.artifact is not None:
             return _drilled(viewer, taken, stream)
         def render(snapshot, **timing):
+            try:
+                if snapshot.document is not None and taken.project is not None:
+                    snapshot = Snapshot(project_views.select(snapshot.document, taken.project), received_at=snapshot.received_at, connected=snapshot.connected, failure=snapshot.failure, published_at=snapshot.published_at)
+            except ValueError as exc:
+                raise ViewerRefusal(str(exc)) from exc
             if taken.job is None:
                 return render_list(snapshot, todo=taken.todo, **timing)
             return render_detail(snapshot, taken.job, **timing)

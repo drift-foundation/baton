@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from baton_v12.job_manager import JobStore, status
+from baton_v12.job_manager import JobStore, project_views, status
 from baton_v12.worker_manager import ControlStore
 from tests.tools import test_connected_creation, test_stage_execution
 from tools import instance, job_manager, job_observation, stack, stage_execution
@@ -180,7 +180,7 @@ class OfflineJobStatus(test_connected_creation.ConnectedCreationCase,
                 self.assertIn(needle.encode(), drawn, drawn.decode(errors='replace'))
 
             until('study')
-            until('job-offline-queued')
+            until('offline-queued')
             until('CLOSED')
             until('QUEUED')
             os.write(master, b'G\n')
@@ -225,11 +225,11 @@ class OfflineJobStatus(test_connected_creation.ConnectedCreationCase,
         self.assertEqual(made.returncode, 0, made.stderr)
         queued = json.loads(made.stdout)
         before = self.durable_bytes()
-        self.assertEqual(queued['job_id'], 'job-offline-queued')
-        self.assertEqual(queued['binding']['job_work_id'], self.job_work('job-offline-queued'))
+        self.assertEqual(queued['job_id'], test_connected_creation.fixture_job_id('job-offline-queued'))
+        self.assertEqual(queued['binding']['job_work_id'], self.job_work(test_connected_creation.fixture_job_id('job-offline-queued')))
         shown = self.client('status')
-        self.assertIn('Job study: MANUAL · CLOSED', shown)
-        self.assertIn('Job job-offline-queued: QUEUED', shown)
+        self.assertIn('Job Unnamed (study) | Unassigned | Unknown (no project binding): MANUAL · CLOSED', shown)
+        self.assertIn('offline-queued |', shown)
         self.assertIn('Retained findings:', shown)
         exported = json.loads(self.client('status', '--json'))
         manager = subprocess.run(self.client_argv('tools.job_manager', [
@@ -240,7 +240,7 @@ class OfflineJobStatus(test_connected_creation.ConnectedCreationCase,
         self.assertEqual(manager.returncode, 0, manager.stderr)
         self.assertEqual([job_facts(job) for job in json.loads(manager.stdout)['jobs']],
                          [job_facts(job) for job in exported['jobs']])
-        self.assertEqual({one['job_id'] for one in exported['jobs']}, {'study', 'job-offline-queued'})
+        self.assertEqual({one['job_id'] for one in exported['jobs']}, {'study', test_connected_creation.fixture_job_id('job-offline-queued')})
         by_id = {one['job_id']: one for one in exported['jobs']}
         self.assertEqual(job_facts(by_id['study']), job_facts(completed['jobs'][0]))
         result = by_id['study']['stages'][0]['result']
@@ -252,8 +252,8 @@ class OfflineJobStatus(test_connected_creation.ConnectedCreationCase,
         self.assertNotEqual(activity['observed_at'], exported['observed_at'])
         self.assertIn('last at ' + activity['observed_at'], shown)
         for job in exported['jobs']:
-            view = job_observation.job_view(exported, job)
-            self.assertIn('Job ' + job['job_id'] + ': ' + view['labelled_headline'], shown)
+            view = job_observation.job_view(exported, job, labels=project_views.labels(exported, job))
+            self.assertIn('Job ' + view['job_name'] + ' | ' + view['project_name'] + ' | ' + view['team_name'] + ': ' + view['labelled_headline'], shown)
             for phase in view['phases']:
                 self.assertIn(phase['stage_id'] + ': ' + phase['position'], shown)
                 for fact in phase['facts']:
@@ -263,7 +263,7 @@ class OfflineJobStatus(test_connected_creation.ConnectedCreationCase,
         # An explicitly old export must never shadow the newer queued Job.
         stack.snapshot_path(root).write_text(json.dumps(completed))
         old = stack.snapshot_path(root).read_bytes()
-        self.assertIn('Job job-offline-queued: QUEUED', self.client('status'))
+        self.assertIn('offline-queued |', self.client('status'))
         self.assertEqual([job_facts(job) for job in json.loads(self.client('status', '--json'))['jobs']],
                          [job_facts(job) for job in exported['jobs']])
         self.terminal(locator)

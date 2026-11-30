@@ -60,6 +60,60 @@ class ProjectJobBinding(test_connected_creation.ConnectedCreationCase):
         self.assertEqual(creation.project_binding_of(store, receipt["job_id"]), bound)
         return bound
 
+    def test_project_views_restart_readonly_shared_source_and_empty_catalog(self):
+        from baton_v12.job_manager import read_status, project_views
+        from tools import job_tui, job_viewer, job_status
+        ids = [str(uuid4()), str(uuid4()), str(uuid4())]
+        selected = [self.projects[0], self.projects[1], self.projects[0]]
+        receipts = [self.answered(task="Design review", job_id=job, project=project)
+                    for job, project in zip(ids, selected)]
+        empty = str(uuid4())
+        self.catalog("register-project", project=empty, name="Empty", team=self.team,
+                     source=self.source, operation_id="empty-project")
+        def read():
+            return read_status(self.owned["job_store"], authority_uuid=self.owned["authority_uuid"],
+                incarnation="project-reader", clock=lambda: "2026-11-29T00:00:00.000Z",
+                authority_store=self.owned["authority_store"])
+        # Reopen the actual stores for every observation: no service, provider or writable reader.
+        from baton_v12.job_manager import JobStore
+        with mock.patch.object(Authority, "open", side_effect=AssertionError("writable authority")), mock.patch.object(JobStore, "open", side_effect=AssertionError("writable jobs")):
+            doc = read()
+            self.assertEqual(read(), doc)
+        self.assertEqual(len(doc["jobs"]), 3)
+        self.assertEqual({job["project_binding"]["team_name"] for job in doc["jobs"]}, {"Baton"})
+        self.assertEqual({job["project_binding"]["receipt"]["source"] for job in doc["jobs"]}, {self.source})
+        for project in self.projects:
+            self.assertEqual({job["job_id"] for job in project_views.select(doc, project)["jobs"]},
+                             {job for job, selected_project in zip(ids, selected) if selected_project == project})
+        self.assertEqual(project_views.select(doc, empty)["jobs"], [])
+        self.assertEqual(project_views.select(doc, "unassigned")["jobs"], [])
+        out = io.StringIO()
+        self.assertEqual(job_viewer.main(["--project", self.projects[1]], source=read, stream=out), 0)
+        self.assertIn("Baton-v13", out.getvalue())
+        self.assertNotIn("Baton-v12", out.getvalue())
+        settings = {"BATON_V12_JOB_STORE": self.owned["job_store"], "BATON_V12_CONTROL_STORE": self.owned["control_store"],
+                    "BATON_V12_AUTHORITY_UUID": self.owned["authority_uuid"],
+                    "BATON_V12_STAGE_EXECUTION_CONFIG": instance.layout(self.state)["deployment"]}
+        # The inert installer intentionally has no execution workspace group.
+        # Simulate only the unused exchange reader; project reads remain real.
+        observer = SimpleNamespace(observe_exchange=lambda stage: None)
+        with mock.patch("tools.stage_execution.observation_from", return_value=observer):
+            self.assertEqual({row["project_binding"]["project_id"] for row in job_status.read(settings)["jobs"]}, set(self.projects))
+        session = job_tui.Session(read, project=self.projects[0])
+        session.read()
+        session.key("down")
+        chosen = session.state.job_id
+        session.read()
+        self.assertEqual(session.state.job_id, chosen)
+        self.assertEqual(len(job_tui.view_of(session.snapshot, self.projects[0]).jobs), 2)
+        with mock.patch.object(Authority, "open_readonly", side_effect=OSError("unavailable")):
+            missing = read()
+        self.assertEqual({row["project_binding"]["state"] for row in missing["jobs"]}, {"unavailable"})
+        self.assertEqual(project_views.select(missing, "unassigned")["jobs"], [])
+        self.assertEqual(len(project_views.select(missing, self.projects[0])["jobs"]), 2)
+        for job, project, receipt in zip(ids, selected, receipts):
+            self.assertEqual(self.answered(task="Design review", job_id=job, project=project), receipt)
+
     def test_binding_read_spans_concurrent_creation(self):
         job = str(uuid4())
         store, _ = self.rows()
@@ -262,6 +316,8 @@ class ProjectJobBinding(test_connected_creation.ConnectedCreationCase):
             store._connection.execute("DELETE FROM operations WHERE operation_id=?", (f"{creation.PROJECT_BIND_KIND}:{receipt['job_id']}",))
         with self.assertRaisesRegex(ContractRefusal, "missing.*snapshot"):
             creation.project_binding_of(store, receipt["job_id"])
+        from baton_v12.job_manager import project_views
+        self.assertEqual(project_views.binding(store, receipt["job_id"])["state"], "unavailable")
 
     def test_original_unbound_receipt_replays_without_historical_binding(self):
         from baton_v12.job_manager import submission
@@ -276,6 +332,11 @@ class ProjectJobBinding(test_connected_creation.ConnectedCreationCase):
         store.transact(operation["operation_id"], operation["kind"], operation["signature"], lambda connection: legacy["receipt"])
         self.assertEqual(creation.recorded_creation(store, legacy["request"]), (True, legacy["receipt"]))
         self.assertIsNone(creation.project_binding_of(store, row["job_id"]))
+        from baton_v12.job_manager import project_views, read_status
+        projected = read_status(self.owned["job_store"], authority_uuid=self.owned["authority_uuid"],
+                                incarnation="legacy-reader", clock=job_manager._utc_clock())
+        self.assertEqual([job["job_id"] for job in project_views.select(projected, "unassigned")["jobs"]], [row["job_id"]])
+        self.assertEqual(projected["jobs"][0]["project_binding"]["state"], "unassigned")
         argv = self.argv(task=legacy["request"]["task"]["task_id"], statement=legacy["request"]["task"]["statement"], job_id=row["job_id"])
         index = argv.index("--project")
         del argv[index:index + 2]

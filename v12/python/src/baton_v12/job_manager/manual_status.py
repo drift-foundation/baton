@@ -1,5 +1,5 @@
 """Project named owner-facing assignments from the same snapshot as their executions."""
-from . import documents
+from . import documents, project_views
 
 
 def _stage(job, phase, execution, states):
@@ -40,6 +40,7 @@ def combine(jobs, owner_jobs):
             execution = ordinary.pop(phase["execution_job_id"], None)
             stages.append(_stage(job, phase, execution, states))
         manual.append(documents.job_status(job_id=job["job_id"], submission_id=None,
+                                           project_binding=dict(schema=project_views.SCHEMA, state="unassigned", project_id=None),
                                            input_digest=None, policy_digest=None, test_scope=[], terminal_policy="owner-close",
                                            execution_limits=None, stages=stages, cancellation=None, mode="MANUAL",
                                            lifecycle=job["lifecycle"], budget=job["budget"], created_at=job["created_at"],

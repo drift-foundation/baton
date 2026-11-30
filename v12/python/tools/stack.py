@@ -1151,12 +1151,15 @@ def _print_job_outcomes(published, stream):
         return
     qualification = published["state"] + (", canonical" if published["canonical"] else ", noncanonical; outcomes unconfirmed")
     print("Jobs (" + qualification + "):", file=stream)
+    from baton_v12.job_manager import project_views
     jobs = published["document"].get("jobs") or []
+    if published["document"].get("project_filter"):
+        print(project_views.filter_label(published["document"], published["document"]["project_filter"]), file=stream)
     if not jobs:
         print("  No Jobs observed" + ("; idle" if published["state"] == "fresh" and published["canonical"] else "; current workload unknown"), file=stream)
     for job in jobs:
-        observed = job_observation.job_view(published["document"], job)
-        print("Job " + _status_text(job.get("job_id")) + ": " + observed["labelled_headline"], file=stream)
+        observed = job_observation.job_view(published["document"], job, labels=project_views.labels(published["document"], job))
+        print("Job " + observed["job_name"] + " | " + observed["project_name"] + " | " + observed["team_name"] + ": " + observed["labelled_headline"], file=stream)
         if observed["headline_reason"]:
             print("  " + observed["headline_reason"], file=stream)
         print("  Job age " + job_observation.job_age(job, published["document"].get("observed_at")), file=stream)
@@ -1179,7 +1182,7 @@ def _print_job_outcomes(published, stream):
             print("  Cancellation: " + _status_text(cancellation.get("trigger")) + "; shutdown " + _status_text(cancellation.get("shutdown")), file=stream)
 
 
-def status(root, *, stream=sys.stdout, environ=None, now=None, reader=None, as_json=False):
+def status(root, *, stream=sys.stdout, environ=None, now=None, reader=None, as_json=False, project=None):
     answer, snapshot_read = _status_observation(root, now=now, environ=environ)
     if reader is not None:
         document = reader()
@@ -1187,6 +1190,13 @@ def status(root, *, stream=sys.stdout, environ=None, now=None, reader=None, as_j
                          "observed_age_seconds": 0.0, "published_age_seconds": 0.0}
         answer["jobs"] = _jobs(snapshot_read)
         answer["runtime"] = runtime_boundary(root, now=now, held=snapshot_read)
+    if project is not None:
+        from baton_v12.job_manager import project_views
+        try:
+            snapshot_read["document"] = project_views.select(snapshot_read.get("document") or {}, project)
+        except ValueError as exc:
+            raise StackRefusal(str(exc)) from exc
+        answer["jobs"] = _jobs(snapshot_read)
     if as_json:
         if snapshot_read["state"] in ("absent", "unreadable"):
             raise StackRefusal("no status document is available for export")
@@ -1240,13 +1250,23 @@ def publish_once(root, settings, *, runner=subprocess.run, environ=None):
     than a copy.
     """
     root = Path(root)
+    catalog_args = []
+    config_path = settings.get("BATON_V12_STAGE_EXECUTION_CONFIG")
+    if config_path:
+        try:
+            authority_path = json.loads(Path(config_path).read_text()).get("authority_store")
+            if authority_path is not None:
+                catalog_args = ["--authority-store", authority_path]
+        except (OSError, ValueError, KeyError) as exc:
+            print("status catalog configuration unreadable: " + str(exc), file=sys.stderr)
+            return False
     done = runner(_child("manager", [
                    "--store", settings["BATON_V12_JOB_STORE"],
                    "--incarnation", "v12-stack-publisher",
                    "--authority-uuid", settings["BATON_V12_AUTHORITY_UUID"],
                    "status",
                    "--control", settings["BATON_V12_CONTROL_STORE"],
-                   "--observe", "tools.stage_execution:observing_factory"]),
+                   "--observe", "tools.stage_execution:observing_factory"] + catalog_args),
                   cwd=str(DISTRIBUTION), env=child_environment(environ),
                   capture_output=True, text=True)
     if done.returncode != 0:
@@ -1312,7 +1332,7 @@ def instance_settings(place, environ):
     return document, prepared
 
 
-def monitor(root, *, interval, ticks, stream=sys.stdout, todo=False, environ=None):
+def monitor(root, *, interval, ticks, stream=sys.stdout, todo=False, environ=None, project=None):
     """The read-only monitor, over the snapshot the PUBLISHER writes.
 
     W183883: an installed instance must be watchable without the development
@@ -1333,10 +1353,11 @@ def monitor(root, *, interval, ticks, stream=sys.stdout, todo=False, environ=Non
     instance configuration it replays the snapshot file, as before.
     """
     from tools import job_viewer
+    from baton_v12.job_manager import project_views
 
     if environ is not None and any(environ.get(name) for name in REQUIRED):
         from tools import job_status
-        return job_viewer.main(["--interval", str(interval), "--ticks", str(ticks)] + (["--todo"] if todo else []),
+        return job_viewer.main(["--interval", str(interval), "--ticks", str(ticks)] + (["--todo"] if todo else []) + project_views.argv(project),
                                stream=stream, source=job_status.source(configured(environ)))
     place = snapshot_path(root)
     if not place.exists():
@@ -1345,10 +1366,10 @@ def monitor(root, *, interval, ticks, stream=sys.stdout, todo=False, environ=Non
             "nothing to watch. Start this stack first, or ask it for `status` "
             "to see why it has not published one.")
     return job_viewer.main(["--status", str(place), "--interval", str(interval),
-                            "--ticks", str(ticks)] + (["--todo"] if todo else []), stream=stream)
+                            "--ticks", str(ticks)] + (["--todo"] if todo else []) + project_views.argv(project), stream=stream)
 
 
-def tui(root, *, interval, environ=None):
+def tui(root, *, interval, environ=None, project=None):
     """W386308: the read-only terminal interface, over the same published snapshot.
 
     Like `monitor` it reads and nothing else; leaving it does not stop
@@ -1356,11 +1377,12 @@ def tui(root, *, interval, environ=None):
     starts by saying nothing has been read and keeps looking.
     """
     from tools import job_tui
+    from baton_v12.job_manager import project_views
 
     if environ is None or not any(environ.get(name) for name in REQUIRED):
-        return job_tui.main(["--status", str(snapshot_path(root)), "--interval", str(interval)])
+        return job_tui.main(["--status", str(snapshot_path(root)), "--interval", str(interval)] + project_views.argv(project))
     from tools import job_status
-    return job_tui.main(["--interval", str(interval)], source=job_status.source(configured(environ)))
+    return job_tui.main(["--interval", str(interval)] + project_views.argv(project), source=job_status.source(configured(environ)))
 
 
 def repository(document, *, stream=sys.stdout):
@@ -1512,6 +1534,9 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
     terminal = commands.add_parser("tui")
     terminal.add_argument("--interval", type=float, default=5.0,
                           help="seconds between reads of the snapshot")
+    from baton_v12.job_manager import project_views
+    for surface in (reading, watching, terminal):
+        project_views.arguments(surface)
     taken = parser.parse_args(argv)
     environ = os.environ if environ is None else environ
     if taken.command == "upgrade-runtime":
@@ -1559,7 +1584,7 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
             if not taken.snapshot and any(environ.get(name) for name in REQUIRED):
                 settings = configured(environ)
                 reader = lambda: job_status.read(settings)
-            return status(root, stream=stream, environ=environ, reader=reader, as_json=taken.json)
+            return status(root, stream=stream, environ=environ, reader=reader, as_json=taken.json, project=taken.project)
         if taken.command == "repository":
             if not taken.instance:
                 print("refused: `repository` reads an instance's own "
@@ -1568,12 +1593,12 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
             return repository(document, stream=stream)
         if taken.command == "monitor":
             return monitor(root, interval=taken.interval, ticks=taken.ticks,
-                           stream=stream, todo=taken.todo,
+                           stream=stream, todo=taken.todo, project=taken.project,
                            # THE INSTANCE MONITOR reads the shared durable read; a `--root` monitor and
                            # an explicit `--snapshot` replay the publisher file exactly as before.
                            environ=environ if taken.instance and not taken.snapshot else None)
         if taken.command == "tui":
-            return tui(root, interval=taken.interval, environ=environ)
+            return tui(root, interval=taken.interval, environ=environ, **({"project": taken.project} if taken.project else {}))
         return publish(root, environ=environ)
     except StackRefusal as refusal:
         print("refused: " + str(refusal), file=stream)

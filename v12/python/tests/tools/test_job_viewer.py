@@ -109,12 +109,12 @@ class TheViewShowsTheJobsThatAreThere(ViewerCase):
         """The whole reason this Work exists: V12 runs Jobs in parallel and an
         operator could not see them."""
         shown = self.listed()
-        self.assertIn("JOB job-a", shown)
-        self.assertIn("JOB job-b", shown)
+        self.assertIn("JOB Unnamed (job-a)", shown)
+        self.assertIn("JOB Unnamed (job-b)", shown)
         # AND THEIR STAGES DO NOT BLEED TOGETHER. job-a has implementation and
         # review; job-b has implementation alone.
-        first = shown.index("JOB job-a")
-        second = shown.index("JOB job-b")
+        first = shown.index("JOB Unnamed (job-a)")
+        second = shown.index("JOB Unnamed (job-b)")
         self.assertLess(first, second)
         self.assertIn("job-a/review", shown[first:second])
         # AND A BLOCKED STAGE SAYS WHAT IT IS WAITING ON, in identities rather
@@ -216,7 +216,7 @@ class TheViewNeverHidesItsOwnAge(ViewerCase):
         self.assertIn("!! DISCONNECTED", shown)
         self.assertIn("OSError", shown)
         # THE JOBS ARE STILL THERE, under the warning rather than instead of it.
-        self.assertIn("JOB job-a", shown)
+        self.assertIn("JOB Unnamed (job-a)", shown)
 
     def test_a_reconnect_clears_the_warning(self):
         held = [self.document(), None, self.document()]
@@ -333,7 +333,7 @@ class AMalformedRefreshDoesNotEndTheView(ViewerCase):
         shown = "\n".join(render_list(viewer.snapshot, now=self.now))
         self.assertIn("!! DISCONNECTED", shown)
         self.assertIn("refused:", shown)
-        self.assertIn("JOB job-a", shown)
+        self.assertIn("JOB Unnamed (job-a)", shown)
 
     def test_a_json_list_is_refused_rather_than_crashing(self):
         """`held.get` on a list raises AttributeError, which escapes as a
@@ -374,7 +374,7 @@ class AMalformedRefreshDoesNotEndTheView(ViewerCase):
                 # raise.
                 shown = "\n".join(render_list(viewer.snapshot, now=self.now))
                 self.assertIn("!! DISCONNECTED", shown)
-                self.assertIn("JOB job-a", shown)
+                self.assertIn("JOB Unnamed (job-a)", shown)
 
     def test_detail_on_a_first_unreadable_snapshot_does_not_exit(self):
         """"I have not managed to look" and "I looked and it is not there"
@@ -405,7 +405,7 @@ class AMalformedRefreshDoesNotEndTheView(ViewerCase):
         viewer.refresh()
         viewer.refresh()
         self.assertFalse(viewer.snapshot.connected)
-        self.assertIn("JOB job-a", "\n".join(
+        self.assertIn("JOB Unnamed (job-a)", "\n".join(
             render_list(viewer.snapshot, now=self.now)))
 
 
@@ -848,7 +848,7 @@ class TheCanonicalReaderIsExercised(ViewerCase):
                                                      received_at=self.now),
                                        now=self.now))
         self.assertNotIn("NOT read", shown)
-        self.assertIn("JOB job-a", shown)
+        self.assertIn("JOB Unnamed (job-a)", shown)
 
     def test_two_jobs_stay_isolated_through_the_canonical_reader(self):
         _, held = self.canonical()
@@ -857,7 +857,7 @@ class TheCanonicalReaderIsExercised(ViewerCase):
         shown = "\n".join(render_list(read_snapshot(held,
                                                      received_at=self.now),
                                        now=self.now))
-        first, second = shown.index("JOB job-a"), shown.index("JOB job-b")
+        first, second = shown.index("JOB Unnamed (job-a)"), shown.index("JOB Unnamed (job-b)")
         self.assertNotIn("job-b/", shown[first:second])
         self.assertNotIn("job-a/", shown[second:])
 
@@ -967,9 +967,9 @@ class TheRealObservationReaderReachesTheView(
         self.assertTrue(snapshot.canonical)
         self.assertNotIn("NOT read", shown)
         # BOTH JOBS, BOUND AND SEPARATE, through the real observation.
-        self.assertIn("JOB job-a", shown)
-        self.assertIn("JOB job-b", shown)
-        first, second = shown.index("JOB job-a"), shown.index("JOB job-b")
+        self.assertIn("JOB Unnamed (job-a)", shown)
+        self.assertIn("JOB Unnamed (job-b)", shown)
+        first, second = shown.index("JOB Unnamed (job-a)"), shown.index("JOB Unnamed (job-b)")
         self.assertNotIn("job-b/", shown[first:second])
         self.assertNotIn("job-a/", shown[second:])
         # THE MODEL-FREE COMPLETION: completed with no runtime at all.
@@ -1117,8 +1117,8 @@ class TheCommandIsOrdinary(ViewerCase):
         code = job_viewer.main(["--status", self.written(), "--ticks", "1",
                                 "--interval", "1"], stream=stream)
         self.assertEqual(code, 0)
-        self.assertIn("JOB job-a", stream.getvalue())
-        self.assertIn("JOB job-b", stream.getvalue())
+        self.assertIn("JOB Unnamed (job-a)", stream.getvalue())
+        self.assertIn("JOB Unnamed (job-b)", stream.getvalue())
 
     def test_a_detail_request_for_an_absent_job_refuses_with_status_two(self):
         import io
