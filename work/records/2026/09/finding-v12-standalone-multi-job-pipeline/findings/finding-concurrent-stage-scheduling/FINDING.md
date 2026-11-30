@@ -814,3 +814,27 @@ Review `review-2026-09-05T12-31-47Z.md` corrects only the endpoint spelling in
 the final review: the registered distinct integrator participant is
 `baton.merge`, not the role-derived label `baton.integ`. The approval and every
 preflight condition remain unchanged.
+
+## 2026-11-30 owner ruling for future Job assignment
+
+On first assignment, prefer a reviewer from a different provider than the
+implementer when eligible choices permit it. Two Codex subscriptions count as
+one provider for this preference. Every selection must satisfy the Job's
+explicit profile requirements and existing hard review-independence rules.
+Once assigned, the worker stays bound to that Job and role through completion.
+A subsequent phase attempt waits for its assigned worker unless the owner
+explicitly reassigns the role. This supersedes the earlier soft continuation
+fallback for the proposed workflow. Release execution capacity between attempts.
+Separate workers sharing a subscription can serve concurrent attempts.
+
+The owner wants variety and balanced use. The tie-break policy for first
+assignment remains open. This entry records a product decision for follow-up
+implementation; the existing scheduler still implements soft affinity.
+
+2026-11-30 owner confirmation supersedes the open tie-break above. Evaluate
+diversity among eligible workers available at first assignment. Allow an
+independent same-provider reviewer when permitted and no different provider is
+available. Mandatory cross-provider review waits. Within the preferred rank,
+use least recent new assignment, never-assigned first, then ascending stable
+worker ID. Continuations keep the existing assignment. This gives reproducible
+choices and spreads new assignments among equally eligible workers.

@@ -171,3 +171,14 @@ Append-only stage-episode recovery is this leaf's baseline.
 
 Unrelated exhaustive hardening does not gate this leaf unless a measured
 failure makes the happy-path concurrency claim false.
+
+2026-11-30 follow-up. Before implementing the new assignment rule, reflect the
+dated FINDING ruling in the normative design and settle the first-assignment
+tie-break. Verify cross-provider preference, hard-profile refusal, and a
+correction waiting on its assigned worker even when a matching worker is free.
+
+2026-11-30 update. The availability and tie-break decision is settled in FINDING
+and specified in SCH-3a. Next verify first assignment with a busy cross-provider
+reviewer under both optional and mandatory diversity, deterministic rotation on
+equal eligibility, and preservation of the chosen worker across a correction and
+restart until an explicit owner reassignment.

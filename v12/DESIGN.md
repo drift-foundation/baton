@@ -268,9 +268,8 @@ records and their replay contracts; no existing Job or Work is reinterpreted.
 
 **ID-6.** Roles describe intent: implementation, research, review, tuning,
 integration and approval. Providers/models are independently configured runtime
-capabilities. A capable worker may serve multiple intents serially. Soft context
-affinity may prefer a previous producer; it cannot become hidden ownership or
-prevent another eligible worker from progressing. Required independent review
+capabilities. A capable worker may serve multiple intents serially. Implementation and review each retain their assigned worker for the Job under SCH-3a.
+Release execution capacity between attempts when settlement permits it. Required independent review
 is a hard separation constraint.
 
 **ID-7.** The interactive copilot collaborates with the human; background workers
@@ -949,6 +948,10 @@ and two independent reviewer lanes. Smaller pools are valid configurations but
 do not prove that target. Contention on one resource serializes that resource;
 independent Jobs may share an immutable base and run concurrently.
 
+**SCH-3a. First assignment and continuity (owner 2026-11-30).** At first assignment for a Job role, consider available project workers satisfying the Job’s allowed profiles and all hard independence requirements. For review, prefer a provider different from the implementer’s. Distinct subscriptions to the same provider count as one provider for this comparison. If only same-provider reviewers are available, select one when the Job permits it. A hard cross-provider requirement waits for a qualifying reviewer. Within the highest eligible rank, select the worker least recently given a new assignment, considering never-assigned workers first. Break an exact tie by ascending stable worker ID. Continuing an existing assignment does not count as a new assignment.
+
+Persist the chosen worker for that Job and role across handoffs, corrections and manager restarts. When the assigned worker is unavailable, the attempt waits until that worker is available or the authenticated owner explicitly reassigns the role. Execution capacity is serialized per worker. Independent workers may execute concurrently using the same subscription. Context restoration remains subject to CTX-2 and CTX-3.
+
 **SCH-4.** Dependencies name the stage they constrain: an outcome needed for all
 useful work, implementation eligibility, or later acceptance/integration. Planning
 may proceed ahead when its inputs are already valid. Recheck the gate at admission.
@@ -961,8 +964,8 @@ honestly. Private retained directories are not implicit inputs for later Jobs.
 
 **SCH-6.** Pool/profile changes are explicit immutable configuration generations.
 Existing allocations keep their original identities and recovery obligations;
-new policy affects new admissions. A failed preferred worker may lead to another
-eligible offer only after the old offer/execution is safely resolved.
+new policy affects new admissions. After worker failure, offering the assigned role to another worker requires
+explicit owner reassignment under SCH-3a and safe resolution of the old offer or execution.
 
 A stopped instance may explicitly replace one configured provider worker’s image and CLI build while retaining its Jobs. Match the selected image’s installed adapter and entrypoint to the provider contract. New admissions for affected stages use the selected worker profile. Existing attempts remain bound to their original generation, and an interrupted replacement is safe to retry. A reserved or recovery-required allocation on the selected worker holds replacement before any write and identifies the stage and attempt to the operator. Other workers keep their configured images.
 
