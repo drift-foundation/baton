@@ -7,7 +7,7 @@ RUN npm install -g "@openai/codex@0.169.0" \
     && npm cache clean --force
 RUN apt-get update \
     && apt-get install --no-install-recommends -y ca-certificates git python3 \
-       python3-jsonschema \
+       python3-jsonschema python3-venv just=1.40.0-1+b1 \
     && rm -rf /var/lib/apt/lists/*
 COPY python/src/baton_v12/attempt_log_format.py \
      /opt/baton/attempt_log_format.py

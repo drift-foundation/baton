@@ -104,7 +104,7 @@ RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_VERSION}" \
 # toolchain appear.
 RUN apt-get update \
     && apt-get install --no-install-recommends -y ca-certificates git python3 \
-       python3-jsonschema \
+       python3-jsonschema python3-venv just=1.40.0-1+b1 \
     && rm -rf /var/lib/apt/lists/*
 
 # THE WORKER, UNMODIFIED, AND ITS FROZEN CONTRACT AS DATA.
