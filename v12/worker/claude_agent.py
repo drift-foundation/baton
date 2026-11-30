@@ -2905,7 +2905,7 @@ class ClaudeAgent:
             prompt=(_response_prompt(task, source, response_context,
                                      RESPONSE_REPORT)
                     if response_context is not None
-                    else _review_prompt(task, source, REVIEW_REPORT,
+                    else _review_prompt(task, source, os.path.abspath(os.path.join(room, REVIEW_REPORT)),
                                         checked)),
             supervised=supervised)
         if supervised is not None:

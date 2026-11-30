@@ -3092,6 +3092,33 @@ class ReviewCase(AdapterCase):
     def findings(self, *parts):
         return os.path.join(self.outputs, "findings", *parts)
 
+    def reviewed_from_changed_directory(self, document, *, uncertainty=False):
+        """A deterministic reviewer follows the delivered prompt after verification."""
+        verification = os.path.join(self.home, "verification directory")
+        os.makedirs(verification)
+
+        def after():
+            prompt = self.calls[-1][0][-1]
+            child = subprocess.run(
+                [sys.executable, "-c", """
+import json, os, pathlib, runpy, sys
+os.chdir(sys.argv[1])
+runpy.run_path(sys.argv[2])
+prompt = sys.stdin.read()
+decision = prompt.split('write your decision to ', 1)[1].split(' as a JSON', 1)[0]
+uncertain = prompt.split('Write uncertainty to ', 1)[1].split(' instead:', 1)[0]
+assert decision == uncertain
+destination = uncertain if sys.argv[4] == 'uncertainty' else decision
+pathlib.Path(destination).write_text(sys.argv[3], encoding='utf-8')
+""", verification, os.path.join(self.source, "harness.py"),
+                 json.dumps(document), "uncertainty" if uncertainty else "verdict"],
+                cwd=self.calls[-1][1]["cwd"], input=prompt,
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(child.returncode, 0, child.stderr)
+            self.assertIn("the reviewed harness", child.stdout)
+
+        return self.reviewed(report=None, after=after)
+
     def logs(self, *parts):
         return os.path.join(self.outputs, "logs", *parts)
 
@@ -3107,6 +3134,19 @@ class ReviewCase(AdapterCase):
 
 class TheReviewTurnAuthorsAVerdictItDidNotDecide(ReviewCase):
     """The positive turn: a validated report becomes a claim and two outputs."""
+
+    def test_changed_directory_reviewer_writes_to_the_delivered_destination(self):
+        document = json.loads(self.report(verdict="changes-requested",
+                                          findings="Verification ran; coverage needs correction."))
+        answer = self.reviewed_from_changed_directory(document)
+        self.assertEqual(answer["disposition"], "completed")
+        self.assertEqual(self.claim(answer)["verdict"], document["verdict"])
+        self.assertEqual(json.loads(self.read(self.findings(claude_agent.REVIEW_RESULT))), document)
+        room = self.calls[-1][1]["cwd"]
+        destination = os.path.join(room, claude_agent.REVIEW_REPORT)
+        self.assertTrue(os.path.isabs(destination))
+        self.assertEqual(json.loads(self.read(destination)), document)
+        self.assertEqual(json.loads(self.read(self.logs(claude_agent.REVIEW_LOG)))["report_state"], "usable")
 
     def test_a_valid_report_produces_findings_logs_and_one_claim(self):
         answered = self.reviewed()
@@ -3235,6 +3275,21 @@ class NoUsableReportIsNoVerdictAtAll(ReviewCase):
 
     def test_a_provider_that_wrote_nothing_decided_nothing(self):
         self.unable(report=None)
+
+    def test_misplaced_report_is_missing_even_with_a_stale_report(self):
+        stale = os.path.join(self.home, "previous-review", claude_agent.REVIEW_REPORT)
+        self.write(stale, self.report(findings="stale acceptance"))
+
+        def after():
+            elsewhere = os.path.join(self.calls[-1][1]["cwd"], "result-attempt-other",
+                                     claude_agent.REVIEW_REPORT)
+            self.write(elsewhere, self.report(verdict="changes-requested"))
+
+        self.unable(report=None, after=after)
+        log = json.loads(self.read(self.logs(claude_agent.REVIEW_LOG)))
+        self.assertEqual(log["report_state"], "missing")
+        self.assertIsNone(log["verdict"])
+        self.assertTrue(os.path.isfile(stale))
 
     def test_a_failed_provider_earns_no_verdict_even_with_a_report(self):
         """A turn that failed is a turn whose account is incomplete, and an
@@ -5183,6 +5238,16 @@ while True: signal.pause()
 
 
 class ExplicitReviewUncertainty(ReviewCase):
+    def test_changed_directory_uncertainty_uses_the_same_delivered_destination(self):
+        document = {"schema": claude_agent.REVIEW_UNCERTAINTY_SCHEMA,
+                    "findings": "Verification ran; independent evidence remains unresolved."}
+        answer = self.reviewed_from_changed_directory(document, uncertainty=True)
+        self.assertEqual(answer["disposition"], "completed")
+        self.assertIsNone(self.claim(answer))
+        self.assertEqual(json.loads(self.read(self.findings(claude_agent.REVIEW_RESULT))), document)
+        metadata = next(x for x in answer["outputs"] if x["name"] == "findings")["result_metadata"]
+        self.assertEqual(metadata[claude_agent.REVIEW_UNCERTAINTY_CLAIM]["outcome"], "uncertain")
+
     def test_uncertainty_preserves_findings_without_a_verdict_claim(self):
         document = {"schema": claude_agent.REVIEW_UNCERTAINTY_SCHEMA,
                     "findings": "Cannot decide: retained evidence lacks the required observation."}
