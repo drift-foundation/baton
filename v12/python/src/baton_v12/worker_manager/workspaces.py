@@ -3927,6 +3927,28 @@ def settlement_preparation(control, assignment_id):
     return prepared
 
 
+def settlement_roots(control, assignment_id):
+    """Read-only root identity proof for ending an outstanding execution.
+
+    This grants no adoption/preparation or filesystem-write capability. The
+    instance owner uses these paths only for observation and runtime retirement;
+    the token remains outstanding until the intake owner proves cessation.
+    """
+    from . import attempts, review_cycles
+    prepared = settlement_preparation(control, assignment_id)
+    storage = configured_workspace_storage(control)
+    roots = dict(_revalidated_roots(storage.place, assignment_id, "settlement roots", control))
+    if prepared.get("workspace_layout") == "line":
+        fixed = attempts.assignment_of(control, assignment_id)
+        writer = review_cycles.writer_for_attempt(control, attempt_id=assignment_id, generation=fixed["generation"])
+        if writer is None:
+            _denied("settlement line has no exact writer provenance")
+        line = review_cycles.line_of(control, writer["line_id"])
+        roots["workspace"] = line["line_path"]
+    require_prepared(control, assignment_id, roots, "settlement root identity")
+    return roots
+
+
 def record_preparation(control, assignment_id, roots, published):
     """Record that every governed host preparation writer has finished.
 

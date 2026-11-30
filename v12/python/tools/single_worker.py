@@ -3116,14 +3116,17 @@ class _SingleWorker:
                                             attempt_id=attempt_id,
                                             reason=reason)
 
-    def settle_ended_attempt(self, *, stage):
+    def settle_ended_attempt(self, *, stage, retire_stopped=False):
         """Recover this worker's original mounts; preserve all exchange/output bytes."""
         attempt = stage["attempt_id"]
         launched = self._adopted(stage)
-        roots = self._mounted(stage, attempt, checkpoint=False, writer=False)[0]
+        roots = workspaces.settlement_roots(self.control, attempt) if retire_stopped else self._mounted(stage, attempt, checkpoint=False, writer=False)[0]
         try:
-            adapter = self._adapter(roots, None, None, launched, stage=stage, attempt_id=attempt)
-            return intake.settle_ended_attempt(self.control, adapter, attempt_id=attempt)
+            orphan = credentials.OrphanTeardown(attempt, homes=[self.credential_home]) if retire_stopped and self.given["credential_resolution"] else None
+            adapter = self._adapter(roots, None, orphan, launched, stage=stage, attempt_id=attempt)
+            if retire_stopped and launched is not None and getattr(launched, "exchange", None) is not None:
+                intake.retain_removal_terminal(self.control, attempt_id=attempt, observation=exchange.observation(launched.exchange))
+            return intake.settle_ended_attempt(self.control, adapter, attempt_id=attempt, retire_stopped=retire_stopped)
         finally:
             self._released()
             workspaces.release_adopted_workspace(roots)
@@ -3941,8 +3944,8 @@ class _Operations(ManagerOperations):
     def admit(self, stage, job):
         return self._worker.admit(super().admit, stage, job)
 
-    def settle_ended_attempt(self, *, stage):
-        return self._worker.settle_ended_attempt(stage=stage)
+    def settle_ended_attempt(self, *, stage, retire_stopped=False):
+        return self._worker.settle_ended_attempt(stage=stage, retire_stopped=retire_stopped)
 
     def cancel_attempt(self, *, attempt_id, reason):
         """W236087: the composed worker's own stop, reachable by its owner."""

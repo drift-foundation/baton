@@ -1123,6 +1123,27 @@ it: runtime `destroyed` with its cleanup settled. A removal that has only been
 declared shows the recorded runtime and cleanup state, and the attempt's current
 fault and runtime evidence stay visible (owner follow-up 2026-11-28, M386780). [Ruling](../work/records/2026/11/finding-v12-settled-attempt-phase-state/FINDING.md).
 
+### Standalone owner settlement — owner selection 2026-11-30
+
+The authenticated installed owner may request `manager settle-attempt` for a
+Job, declared phase and exact attempt, immediately and while the manager serves.
+Eligibility follows execution facts for any phase, including an answered `unable`
+review with sealed evidence, no accepted verdict, an exited exact container and
+an outstanding unexpired token. Settlement MUST prove exact termination, retire
+the stopped runtime through the engine, verify absence and writer exclusion,
+preserve terminal facts and sealed evidence, and return the exact token before
+releasing its reservation. Missing proof MUST name the failing check and retain
+the reservation. Recovery-required allocations and provider health/eligibility
+holds remain separate and MUST NOT be cleared by settlement.
+
+The action MUST journal attributable intent and a durable receipt. Exact retries,
+concurrent callers and interruption/restart converge without duplicate effects
+or release of a later assignment. It MUST NOT choose a verdict, alter prior phase
+outcomes, reopen/start a phase, cancel a Job or discard evidence. A later deliberate
+`start-phase` remains a separate owner operation. This extends the stopped and
+already-absent settlement paths; token expiry and manager shutdown are not
+prerequisites for this action.
+
 ### Owner-directed Start phase — owner selection 2026-11-29
 
 The authenticated host CLI MUST support an explicit Start action selecting a

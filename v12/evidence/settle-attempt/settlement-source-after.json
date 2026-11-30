@@ -1,0 +1,74 @@
+{
+ "boundary": "HEAD plus the SHA-256 of every modified, added, deleted, renamed or untracked file under the scope, plus the SHA-256 of every non-ignored file of each declared consumed input whether changed or not; gitignored paths excluded; other paths outside the scope excluded; an absent declared input refuses",
+ "changed": [
+  {
+   "path": "v12/python/src/baton_v12/job_manager/owner_settlement.py",
+   "sha256": "aadb0b7c642e0a312bf3a6ecc2e785d196aa5bfc2b002ae9a09c75fbfb5a7714",
+   "status": "??"
+  },
+  {
+   "path": "v12/python/tools/owner_settlement.py",
+   "sha256": "2cba7bf11d299ec8ff7bb4ed6e050a290a7c561343f2809190cb72e19d145510",
+   "status": "??"
+  },
+  {
+   "path": "v12/DESIGN.md",
+   "sha256": "a33a00108ec309317c9b89f1c6da2eb6bd6080a413e858f12ec5f89e6b642c7b",
+   "status": "M"
+  },
+  {
+   "path": "v12/python/DEPLOYMENT.md",
+   "sha256": "772e47b82fb0c1a339c8e37eaa5d536ce46cb76e301fb808c708c9c89591d1b5",
+   "status": "M"
+  },
+  {
+   "path": "v12/python/src/baton_v12/job_manager/scheduler.py",
+   "sha256": "aaedeaf16fe68ee8dd1698906d55bfbb73c7bbd04b9a82f8112414fa7aaf485d",
+   "status": "M"
+  },
+  {
+   "path": "v12/python/src/baton_v12/worker_manager/intake.py",
+   "sha256": "10ae091273f1e65b2b29a07da92705cb1bd312608a00f5edd9182b2ffdef8783",
+   "status": "M"
+  },
+  {
+   "path": "v12/python/src/baton_v12/worker_manager/oci.py",
+   "sha256": "63e0a856d6aa12eca5c4915bfdf257e01b729b7591fb5ea2676bf8cde644482b",
+   "status": "M"
+  },
+  {
+   "path": "v12/python/src/baton_v12/worker_manager/workspaces.py",
+   "sha256": "85733fcbbcb7c43a124946759e8718e0eae96039c00022acf4c169f83fc694b5",
+   "status": "M"
+  },
+  {
+   "path": "v12/python/tests/tools/test_owner_phase_start.py",
+   "sha256": "4cfdf870450cb97100aa12f692563e02db8ecdf4522f33bc7d6c94c244f0efef",
+   "status": "M"
+  },
+  {
+   "path": "v12/python/tools/job_manager.py",
+   "sha256": "0d07e7c622d56e75ee9c557d9ee1fbde7955d4c481ba93f46b45109e9c281a50",
+   "status": "M"
+  },
+  {
+   "path": "v12/python/tools/single_worker.py",
+   "sha256": "64f09491c4e9639c0376609ce8eee6beabb14de7f99d001ce74cf575c916b0d7",
+   "status": "M"
+  },
+  {
+   "path": "v12/python/tools/stage_execution.py",
+   "sha256": "c0ad97007eb06c8c2bedf74d2d5ff247f16051d9763a5ac4d55ff363ea546a4f",
+   "status": "M"
+  }
+ ],
+ "changed_count": 12,
+ "consumed": [],
+ "consumed_count": 0,
+ "content_digest": "f2cba93ce2678701d80afa27f738c7b13391490c0bba09534b55b4965d888de9",
+ "head": "519db52337bae3b46a9a274b896d249af4474b86",
+ "inputs": [],
+ "scope": [
+  "v12"
+ ]
+}

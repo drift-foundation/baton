@@ -5607,7 +5607,7 @@ class StageExecution:
                     code="capability")
         return fence(stage, reason=reason)
 
-    def settle_ended_attempt(self, *, stage):
+    def settle_ended_attempt(self, *, stage, retire_stopped=False):
         recorded = allocation_of(self.pooled.store, stage["attempt_id"])
         if recorded is None or any(stage[key] != recorded[key] for key in ("stage_id", "episode")) or stage["kind"] != recorded["lane"]:
             _refuse("Start settlement differs from the exact allocation", category="refused", code="precondition")
@@ -5616,7 +5616,10 @@ class StageExecution:
         worker = next((one["operations"] for one in self.workers if one["worker_id"] == recorded["worker_id"]), None)
         if worker is None:
             _refuse("Start settlement worker is not configured", category="refused", code="precondition")
-        return worker.settle_ended_attempt(stage=stage)
+        settle = getattr(worker, "settle_ended_attempt", None)
+        if settle is None:
+            _refuse("settlement worker has no retained-ending capability", category="refused", code="capability")
+        return settle(stage=stage, retire_stopped=retire_stopped)
 
     def abandon_attempt(self, *, attempt_id, reason, stage, seconds=None,
                         reclaim=None):

@@ -3623,6 +3623,16 @@ class OciAdapter:
         return self._removed(taken["runtime_id"], "a destroyed",
                              attempt_id=taken["runtime_attempt_id"], require_absence=require_absence)
 
+    def retire_stopped(self, command):
+        """Owner-selected retirement; never use removal to stop an active runtime."""
+        held = boundaries.document(command, "an owner settlement retirement",
+            required=("attempt_id", "runtime_id", "assignment", "operation"))
+        observed = self.observe(held["runtime_id"])
+        if observed["state"] not in ("quiescent", "absent"):
+            raise ContractRefusal("refused", "precondition", "settlement exact runtime termination is unproved")
+        return self._removed(held["runtime_id"], "an owner-settled",
+            attempt_id=held["attempt_id"], require_absence=observed["state"] == "absent")
+
     def destroy_failed_start(self, command):
         """W34998: remove the runtime a FAILED START created, and prove it.
 

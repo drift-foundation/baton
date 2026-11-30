@@ -1,0 +1,108 @@
+"""Authenticated standalone settlement of one exact ended attempt."""
+import argparse
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import sys
+import time
+
+from baton_v12.contracts import ContractRefusal
+from baton_v12.job_manager import JobStore, owner_settlement as owner
+from baton_v12.worker_manager import ControlStore, workspaces
+from tools import instance, stack, stopped_settlement
+from tools.fresh_attempt_ports import InstanceOwnership
+from tools.manual_job import _owner_actor
+
+
+def _perform(selector_path, operands, *, clock, expected_actor=None):
+    selected = instance.read(selector_path)
+    with stack.admission(Path(selected['state'])), ExitStack() as opened:
+        instance.verify(selected)
+        actor = _owner_actor(selected, selector_path)
+        if expected_actor is not None and actor != expected_actor:
+            owner.refuse('settlement requester differs from the authenticated installed owner')
+        configuration = stopped_settlement._document(selected['deployment'])
+        places = instance.layout(selected['destination'])
+        if configuration['authority_uuid'] != selected['authority_uuid'] or Path(configuration['authority_store']).resolve() != Path(places['authority_store']).resolve():
+            owner.refuse('settlement deployment and installed Authority differ')
+        jobs = opened.enter_context(JobStore.open(selected['job_store'], authority_uuid=selected['authority_uuid'], incarnation='owner-settlement', clock=clock))
+        control = opened.enter_context(ControlStore.open(selected['control_store'], incarnation='owner-settlement', clock=clock))
+        # Reserve original operands even when the serving owner must do the work.
+        request = owner.enqueue(jobs, selector_path, operands, actor)
+        ownership = InstanceOwnership.of(control, configuration)
+        opened.enter_context(ownership.held())
+        opened.enter_context(ownership.invocation('owner-settlement'))
+        binding = stopped_settlement._binding(selected, configuration)
+        from baton_v12.job_manager.store import job_signature
+        found, result = jobs.replay(owner.identity(operands), job_signature(owner.KIND, dict(operands=operands, actor=actor, binding=binding)), kind=owner.KIND)
+        if found:
+            owner.answer_request(jobs, request, {'receipt': result})
+            return result
+        try:
+            owner.select(jobs, operands)
+            operations = stopped_settlement._composed(configuration, jobs, control)
+            opened.callback(operations.close)
+            result = owner.settle(jobs, control, operations, operands, actor, binding)
+            owner.answer_request(jobs, request, {'receipt': result})
+            return result
+        except ContractRefusal as error:
+            owner.answer_request(jobs, request, {'refusal': dict(category=error.category, code=error.code, message=str(error))})
+            raise
+
+
+
+def settle(selector_path, *, job_id, phase, attempt_id, operation_id, clock):
+    from baton_v12.worker_manager import boundaries
+    operands = dict(job_id=job_id, phase=phase, attempt_id=attempt_id, operation_id=operation_id)
+    for key, value in operands.items():
+        boundaries.identity(value, 'settlement ' + key)
+    try:
+        return _perform(selector_path, operands, clock=clock)
+    except workspaces.ManagerActive:
+        pass
+    selected = instance.read(selector_path)
+    actor = _owner_actor(selected, selector_path)
+    with JobStore.open(selected['job_store'], authority_uuid=selected['authority_uuid'], incarnation='settlement-client', clock=clock) as jobs:
+        request = owner.enqueue(jobs, selector_path, operands, actor)
+        until = time.monotonic() + 30
+        while True:
+            answer = owner.request_answer(jobs, request)
+            if answer is not None:
+                if 'refusal' in answer:
+                    refusal = answer['refusal']
+                    raise ContractRefusal(refusal['category'], refusal['code'], refusal['message'])
+                return answer['receipt']
+            if time.monotonic() >= until:
+                return dict(state='pending', request_id=request['request_id'], job_id=job_id,
+                            message='Retry identical operands for the serving manager settlement receipt.')
+            time.sleep(0.2)
+
+
+def answer_requests(jobs, control, *, clock):
+    for request in owner.queued(jobs):
+        try:
+            selected = instance.read(request['instance'])
+            if (Path(selected['job_store']).resolve() != Path(jobs.database).resolve()
+                    or Path(selected['control_store']).resolve() != Path(control.database).resolve()):
+                owner.refuse('settlement request names another serving instance')
+            result = _perform(request['instance'], request['operands'], clock=clock, expected_actor=request['actor'])
+        except ContractRefusal as error:
+            answer = {'refusal': dict(category=error.category, code=error.code, message=str(error))}
+        except Exception as error:
+            answer = {'refusal': dict(category='ambiguous', code='operation',
+                message=f'Settlement interrupted on {type(error).__name__}: {error}; retry the exact operation.')}
+        else:
+            answer = {'receipt': result}
+        owner.answer_request(jobs, request, answer)
+
+
+def main(argv, *, clock=None, stream=None):
+    from tools.job_manager import _utc_clock
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('instance', 'job', 'phase', 'attempt', 'operation'):
+        parser.add_argument('--' + name, required=True)
+    args = parser.parse_args(argv)
+    result = settle(args.instance, job_id=args.job, phase=args.phase, attempt_id=args.attempt,
+                    operation_id=args.operation, clock=clock or _utc_clock())
+    print(json.dumps(result, sort_keys=True), file=stream or sys.stdout)
+    return 0

@@ -1255,10 +1255,10 @@ def _serve(taken, clock, stream):
                 if taken.once:
                     return _emit(reconcile(store, operations, now=clock()),
                                  stream)
-                from baton_v12.job_manager import creation_requests, owner_phase_start
+                from baton_v12.job_manager import creation_requests, owner_phase_start, owner_settlement
 
                 def asked():
-                    return creation_requests.has_pending(store) or bool(owner_phase_start.queued(store))
+                    return creation_requests.has_pending(store) or bool(owner_phase_start.queued(store)) or bool(owner_settlement.queued(store))
 
                 class Asked(Exception):
                     """A creation request arrived while the loop waited."""
@@ -1304,6 +1304,8 @@ def _serve(taken, clock, stream):
                     # inside a sweep.
                     from tools import owner_phase_start as start_command
                     start_command.answer_requests(store, control, clock=clock)
+                    from tools import owner_settlement as settlement_command
+                    settlement_command.answer_requests(store, control, clock=clock)
                     ownership = _answer_requests(taken, store, control)
                     if ownership is None:
                         continue
@@ -1426,6 +1428,9 @@ def _producers_of(configuration, *, worker_id=None):
 
 def main(argv, *, clock=None, stream=None):
     import argparse
+    if argv and argv[0] == "settle-attempt":
+        from tools import owner_settlement
+        return owner_settlement.main(argv[1:], clock=clock, stream=stream)
     if argv and argv[0] == "start-phase" and any(word == "--operation" or word.startswith("--operation=") for word in argv):
         from tools import owner_phase_start
         return owner_phase_start.main(argv[1:], clock=clock, stream=stream)
@@ -1474,7 +1479,7 @@ def main(argv, *, clock=None, stream=None):
         prog="job_manager",
         description="Submit Jobs to the v12 Job manager, read its status, or "
                     "run its control loop. Instance-addressed commands: "
-                    "settlement-preview, settle-stopped, settlement-status, settlement-remove, "
+                    "settle-attempt, settlement-preview, settle-stopped, settlement-status, settlement-remove, "
                     "create --mode manual, add-phase, start-phase, finish-phase, close-job, "
                     "design-proposal, approve-design, "
                     "cancel-job, cancel-status, recovery-item, "

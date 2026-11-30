@@ -2081,3 +2081,36 @@ with its existing readiness checks. Use `status --snapshot`, `monitor`, or
 `python3 -m tools.job_tui --status export.json` for explicit file diagnostics
 and replay. Ordinary `manager create` can queue a Job while the manager is
 stopped; submitting and reading do not start it.
+
+### Settle an exact ended attempt without starting another phase
+
+Use the installing owner's OS account and the canonical installed selector:
+
+```sh
+<installed-command> manager settle-attempt --instance <instance.json> \
+    --job <job-id> --phase <declared-phase-or-stage-id> \
+    --attempt <exact-attempt-id> --operation <stable-owner-operation-id>
+```
+
+This action works while the manager serves. It requests settlement through that
+manager and waits up to 30 seconds; a pending response names the durable request.
+Repeat **all the same operands** after a pending response, lost reply or restart.
+The receipt identifies the authenticated owner, Job, Work, phase, episode,
+attempt, exact runtime/token cleanup and released allocation. Reusing an operation
+with changed operands refuses. A retry after a concrete safety refusal rechecks
+that same selection; it does not select a later attempt.
+
+The container must already have ended. Settlement verifies its exact identity and
+termination, retires it through the engine, proves absence and writer exclusion,
+returns its token and releases only its allocation. It does not wait for token
+expiry. This includes a review answered `unable` with sealed evidence and no
+usable report. Terminal facts, sealed output, findings and prior phase outcomes
+remain evidence; settlement supplies no review verdict. An active or uncertain
+runtime, unsettled start, unknown/surviving writer or recovery-required allocation
+refuses with the failing check and keeps capacity held. Provider health and
+eligibility holds are not cleared.
+
+Settlement neither cancels the Job nor starts/reopens a phase. If another attempt
+is wanted, issue a separate deliberate `manager start-phase` after settlement;
+that operation retains its own admission, custody and authority checks. The older
+`settle-stopped` and `settlement-remove` commands retain their existing contracts.

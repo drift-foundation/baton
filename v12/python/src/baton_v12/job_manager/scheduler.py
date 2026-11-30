@@ -547,7 +547,7 @@ def reserve(store, stage, *, excluded=None):
                           perform)
 
 
-def _move(store, assignment_id, state, reason):
+def _move(store, assignment_id, state, reason, *, refuse_recovery=False):
     """One settlement act, always through the journal.
 
     W71877 review [P2]: this returned early whenever the allocation was
@@ -587,6 +587,8 @@ def _move(store, assignment_id, state, reason):
             _refuse(f"allocation {name_value(assignment_id)} is released; a "
                     f"released allocation is not quarantined again, and its "
                     f"capacity is already back in circulation")
+        if refuse_recovery and current["allocation_state"] == "recovery-required":
+            _refuse("settlement cannot discharge a recovery-required allocation")
         if current["allocation_state"] == state:
             return allocation_of(store, assignment_id)
         now = store._now()
@@ -630,6 +632,12 @@ def _move(store, assignment_id, state, reason):
 def release(store, assignment_id, reason):
     return _move(store, assignment_id, "released",
                  boundaries.text(reason, "an allocation release reason"))
+
+
+def release_settled(store, assignment_id, reason):
+    """Release exact settled capacity without racing a provider recovery hold."""
+    return _move(store, assignment_id, "released",
+                 boundaries.text(reason, "an allocation release reason"), refuse_recovery=True)
 
 
 def require_recovery(store, assignment_id):

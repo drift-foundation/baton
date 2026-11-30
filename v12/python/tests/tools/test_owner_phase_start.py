@@ -110,6 +110,198 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.enterContext(mock.patch.object(fixtures, 'NOW', later))
         return attempt
 
+    def stopped_field(self, phase='review'):
+        """Real answered/sealed field state, before the original token expires."""
+        from baton_v12.job_manager import sweep, scheduler
+        from baton_v12.worker_manager import attempts, frozen_output_of, intake
+        real_engine = type(self.engine).__call__
+        def filtered(engine, argv, **kwargs):
+            # The fixture has no custody-helper containers. Honor Docker's
+            # name filter instead of returning the execution as a helper.
+            if argv[1] == 'ps' and any(str(word).startswith('name=') for word in argv):
+                return engine.answer(stdout='')
+            return real_engine(engine, argv, **kwargs)
+        self.enterContext(mock.patch.object(type(self.engine), '__call__', filtered))
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        producer = self.only_attempt(self.ops, 'implementation')
+        self.assertEqual(self.turn(self.control, 'implementation', producer,
+            self.mounted(self.ops, 'implementation', producer), edits={'harness.py': "print('retained candidate')\n"}), 0)
+        attempt = producer
+        if phase == 'review':
+            self.drive(self.job, self.ops, 'review', 'waiting')
+            attempt = self.only_attempt(self.ops, 'review')
+            self.assertEqual(self.turn(self.control, 'review', attempt, self.mounted(self.ops, 'review', attempt)), 0)
+            sweep(self.job, self.ops, now=fixtures.NOW)
+            self.assertEqual(frozen_output_of(self.control, attempt)['disposition'], 'unable')
+            self.assertIsNotNone(intake.intake_receipt_of(self.control, attempt))
+        else:
+            # Reconcile the exited engine without running publication/cleanup.
+            self.engine.stopped = True
+            self.worker_of(self.ops, phase).refresh_runtime(dict(episodes.live_of(self.job, 'job-a/' + phase), job_id='job-a', stage_id='job-a/' + phase, kind=phase))
+        runtime = attempts.attempt_runtime_of(self.control, attempt)
+        self.assertEqual(runtime['execution_runtime'], 'quiescent')
+        token = next(one['token'] for one in attempts.runtime_recovery_inventory(self.control) if one['attempt_id'] == attempt)
+        self.assertFalse(token['expired'])
+        self.assertFalse(token['returned'])
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'reserved')
+        self.ops.close()
+        return attempt
+
+    def settle_exact(self, attempt, phase='review', operation='settle-field'):
+        from tools import stack_command
+        from contextlib import redirect_stdout
+        output = io.StringIO()
+        with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), redirect_stdout(output):
+            self.assertEqual(stack_command.main(['manager', 'settle-attempt', '--instance', self.places['instance'],
+                '--job', 'job-a', '--phase', phase, '--attempt', attempt, '--operation', operation]), 0)
+        return json.loads(output.getvalue())
+
+    def test_standalone_settlement_missing_report_before_expiry_and_replay(self):
+        from baton_v12.job_manager import scheduler, submission
+        from baton_v12.worker_manager import attempts, frozen_output_of, intake, tokens
+        attempt = self.stopped_field()
+        frozen = frozen_output_of(self.control, attempt)
+        receipt = intake.intake_receipt_of(self.control, attempt)
+        from baton_v12.job_manager import review_verdicts
+        generation = attempts.assignment_of(self.control, attempt)['generation']
+        self.assertIsNone(review_verdicts.matching(self.control, attempt_id=attempt, generation=generation))
+        prior = episodes.episodes_of(self.job, 'job-a/implementation')
+        current = episodes.episodes_of(self.job, 'job-a/review')
+        jobs = submission.job_rows(self.job)
+        files = {}
+        for artifact in receipt['artifacts']:
+            from urllib.parse import unquote, urlparse
+            locator = Path(unquote(urlparse(artifact['custody_locator']).path))
+            self.assertTrue(locator.exists(), locator)
+            for path in ([locator] if locator.is_file() else locator.rglob('*')):
+                if path.is_file():
+                    files[str(path)] = path.read_bytes()
+        self.assertTrue(files)
+        starts, prompts = list(self.engine.starts), list(self.prompts)
+        result = self.settle_exact(attempt)
+        self.assertEqual(result['actor']['participant'], native.OWNER)
+        self.assertEqual(result['attempt_id'], attempt)
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'released')
+        self.assertTrue(tokens.token_of(self.control, result['cleanup']['token']['domain'], result['cleanup']['token']['generation'])['returned'])
+        self.assertEqual(attempts.attempt_runtime_of(self.control, attempt)['cleanup'], 'retained')
+        self.assertEqual(frozen_output_of(self.control, attempt), frozen)
+        self.assertEqual(intake.intake_receipt_of(self.control, attempt), receipt)
+        self.assertIsNone(review_verdicts.matching(self.control, attempt_id=attempt, generation=generation))
+        self.assertIsNotNone(intake.removal_terminal_of(self.control, attempt_id=attempt))
+        self.assertEqual(episodes.episodes_of(self.job, 'job-a/implementation'), prior)
+        self.assertEqual(episodes.episodes_of(self.job, 'job-a/review'), current)
+        self.assertEqual(submission.job_rows(self.job), jobs)
+        effects = list(self.engine.vectors)
+        self.assertEqual(self.settle_exact(attempt), result)  # lost reply, new store handles
+        self.assertEqual(self.engine.vectors, effects)
+        self.assertEqual(self.engine.starts, starts)
+        self.assertEqual(self.prompts, prompts)
+        self.assertEqual({path: Path(path).read_bytes() for path in files}, files)
+        with self.assertRaises(ContractRefusal):
+            self.settle_exact(attempt, phase='implementation')
+        # Another eligible Job obtains this reviewer, with its own Work and
+        # attempt. The stopped Job gets no new episode or invocation.
+        other = fixtures.job('job-b', stages=[dict(self.submission['jobs'][0]['stages'][1], work_id=fixtures.WORK_C, depends_on=[])])
+        submit(self.job, fixtures.submission('settlement-capacity', jobs=[other]))
+        stage = submission.stages_of(self.job, 'job-b')[0]
+        episode = episodes.live_of(self.job, stage['stage_id'])
+        reserved = scheduler.reserve(self.job, episodes.attempting(stage, episode))
+        self.assertEqual(reserved['worker_id'], result['allocation']['worker_id'])
+        self.assertEqual(self.settle_exact(attempt), result)
+        self.assertEqual(scheduler.allocation_of(self.job, episode['attempt_id']), reserved)
+
+
+    def test_standalone_implementation_settlement(self):
+        from baton_v12.job_manager import scheduler
+        attempt = self.stopped_field('implementation')
+        before = episodes.episodes_of(self.job, 'job-a/implementation')
+        result = self.settle_exact(attempt, phase='implementation')
+        self.assertEqual(result['attempt_id'], attempt)
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'released')
+        self.assertEqual(episodes.episodes_of(self.job, 'job-a/implementation'), before)
+        self.assertEqual(self.settle_exact(attempt, phase='implementation'), result)
+
+    def test_standalone_refusals_and_interrupted_token_return(self):
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import intake, tokens
+        from tools import owner_settlement
+        attempt = self.stopped_field()
+        with mock.patch.object(owner_settlement, '_owner_actor', side_effect=ContractRefusal('refused', 'precondition', 'unauthorized caller')):
+            with self.assertRaisesRegex(ContractRefusal, 'unauthorized'):
+                self.settle_exact(attempt)
+        with self.assertRaisesRegex(ContractRefusal, 'does not belong'):
+            self.settle_exact('wrong-attempt', operation='wrong')
+        self.engine.stopped = False
+        with self.assertRaisesRegex(ContractRefusal, 'termination'):
+            self.settle_exact(attempt)
+        self.engine.stopped = True
+        original = type(self.engine).__call__
+        for variant in ('uncertain', 'wrong-identity'):
+            def bad_inspection(engine, argv, **kwargs):
+                if argv[1] == 'inspect':
+                    if variant == 'uncertain':
+                        return engine.answer(status=1, stderr='engine unavailable')
+                    answer = original(engine, argv, **kwargs)
+                    body = json.loads(answer['stdout'])
+                    body['Id'] = 'foreign-runtime'
+                    return engine.answer(stdout=json.dumps(body))
+                return original(engine, argv, **kwargs)
+            with self.subTest(variant=variant), mock.patch.object(type(self.engine), '__call__', bad_inspection):
+                with self.assertRaisesRegex(ContractRefusal, 'termination'):
+                    self.settle_exact(attempt)
+            self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'reserved')
+        with mock.patch.object(intake, '_surviving_writers', return_value=([{'helper_identity': 'survivor'}], None)):
+            with self.assertRaisesRegex(ContractRefusal, 'custody writers'):
+                self.settle_exact(attempt)
+        with mock.patch.object(intake, '_released', side_effect=RuntimeError('cut before token return')):
+            with self.assertRaisesRegex(RuntimeError, 'cut before token'):
+                self.settle_exact(attempt)
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'reserved')
+        result = self.settle_exact(attempt)
+        self.assertTrue(tokens.token_of(self.control, result['cleanup']['token']['domain'], result['cleanup']['token']['generation'])['returned'])
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'released')
+
+    def test_standalone_retirement_cut_and_surviving_mount_resume_without_second_remove(self):
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import attempts, tokens, workspaces
+        attempt = self.stopped_field()
+        runtime = attempts.attempt_runtime_of(self.control, attempt)['runtime_id']
+        root = workspaces.settlement_roots(self.control, attempt)['workspace']
+        original = type(self.engine).__call__
+        foreign = 'f' * 64
+        def surviving(engine, argv, **kwargs):
+            if argv[1] == 'ps' and argv[-1] == '{{.ID}}':
+                return engine.answer(stdout=foreign + '\n')
+            if argv[1] == 'inspect' and argv[-1] == foreign:
+                return engine.answer(stdout=json.dumps([{'Type': 'bind', 'Source': root, 'RW': True}]))
+            return original(engine, argv, **kwargs)
+        with mock.patch.object(type(self.engine), '__call__', surviving):
+            with self.assertRaisesRegex(ContractRefusal, 'writ|overlap'):
+                self.settle_exact(attempt)
+        self.assertIn(runtime, self.engine.gone)
+        token = next(one['token'] for one in attempts.runtime_recovery_inventory(self.control) if one['attempt_id'] == attempt)
+        self.assertFalse(token['returned'])
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'reserved')
+        result = self.settle_exact(attempt)  # fresh composed owners after removal and failed proof
+        self.assertTrue(tokens.token_of(self.control, token['domain'], token['generation'])['returned'])
+        self.assertEqual(len([v for v in self.engine.vectors if v[1] == 'rm' and v[-1] == runtime]), 1)
+        self.assertEqual(self.settle_exact(attempt), result)
+        old = episodes.live_of(self.job, 'job-a/review')
+        selected = self.select('review', 'separate-deliberate-start')
+        self.assertNotEqual(selected['attempt_id'], old['attempt_id'])
+        self.assertEqual(self.settle_exact(attempt), result)
+        self.assertEqual(episodes.live_of(self.job, 'job-a/review')['attempt_id'], selected['attempt_id'])
+
+    def test_standalone_recovery_hold_is_not_released(self):
+        from baton_v12.job_manager import scheduler
+        attempt = self.stopped_field()
+        scheduler.require_recovery(self.job, attempt)
+        before = scheduler.allocation_of(self.job, attempt)
+        with self.assertRaisesRegex(ContractRefusal, 'recovery-required'):
+            self.settle_exact(attempt)
+        self.assertEqual(scheduler.allocation_of(self.job, attempt), before)
+
     def test_cancel_ended_review_releases_only_after_custody_is_proved(self):
         from baton_v12.job_manager import cancellation, scheduler, sweep, review_verdicts
         from baton_v12.worker_manager import attempts, review_cycles
@@ -430,6 +622,68 @@ class OwnerPhaseStart(native.HandoffJobCase):
             old = current
             self.ops.close()
         self.assertEqual(job_control.rounds_used_in(self.job._connection, 'job-a'), 0)
+
+    def test_standalone_cli_concurrent_requests_while_manager_serves(self):
+        import signal
+        import subprocess
+        import sys
+        import threading
+        import time
+        from baton_v12.job_manager import owner_settlement
+        attempt = self.stopped_field()
+        before = episodes.episodes_of(self.job, 'job-a/review')
+        failed, answers = [], []
+        ended = threading.Event()
+        def before_serve(*_):
+            pass
+        def operator():
+            try:
+                limit = time.monotonic() + 30
+                while signal.getsignal(signal.SIGTERM) is before_serve and not ended.wait(0.02):
+                    self.assertLess(time.monotonic(), limit)
+                code = "from tools import job_manager; from tests.job_manager import fixtures; import sys; raise SystemExit(job_manager.main(sys.argv[1:], clock=lambda: fixtures.NOW))"
+                args = [sys.executable, '-B', '-c', code, 'settle-attempt', '--instance', self.places['instance'],
+                        '--job', 'job-a', '--phase', 'review', '--attempt', attempt, '--operation', 'served-settlement']
+                children = [subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+                for child in children:
+                    out, err = child.communicate(timeout=50)
+                    self.assertEqual(child.returncode, 0, err)
+                    answers.append(json.loads(out))
+            except BaseException as error:
+                failed.append(error)
+            finally:
+                if not ended.is_set():
+                    os.kill(os.getpid(), signal.SIGTERM)
+        saved = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT)}
+        signal.signal(signal.SIGTERM, before_serve)
+        beside = threading.Thread(target=operator)
+        beside.start()
+        def compose(_, jobs, control):
+            ops = stage_execution.operations_from(self.composed_document(line_declared_base=self.base), jobs, control,
+                engine_run=self.engine, credential_provider=lambda *_: self.secret,
+                clock=lambda: fixtures.NOW, checkout=self.checkout)
+            self._composed = ops
+            return ops
+        try:
+            with mock.patch.object(job_manager, '_operations_from', side_effect=compose):
+                self.assertEqual(job_manager.main(['--store', self.job_path, '--incarnation', 'serving-start',
+                    '--authority-uuid', self.config['authority_uuid'], 'serve', '--control', self.control_path,
+                    '--operations', 'tools.stage_execution:factory', '--interval', '1'],
+                    clock=lambda: fixtures.NOW, stream=io.StringIO()), 0)
+        finally:
+            ended.set()
+            beside.join(60)
+            for number, handler in saved.items():
+                signal.signal(number, handler)
+        if failed:
+            raise failed[0]
+        self.assertEqual(len(answers), 2)
+        self.assertEqual(answers[0], answers[1])
+        self.assertIn('attempt_id', answers[0])
+        self.assertEqual(self.settle_exact(attempt, operation='served-settlement'), answers[0])
+        self.assertEqual(owner_settlement.queued(self.job), [])
+        self.assertEqual(episodes.episodes_of(self.job, 'job-a/review'), before)
+        self.assertEqual(answers[0]['attempt_id'], attempt)
 
     def test_cli_start_while_manager_serves_and_lost_reply_replay(self):
         import signal
@@ -790,13 +1044,33 @@ class InstalledFieldShape(unittest.TestCase):
         self.addCleanup(case.doCleanups)
         case.setUp()
         self.enterContext(mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(Path(case.root, 'local-state'))}))
+        # Ordinary creation now requires the installed selector and project
+        # catalog. Supply those real prerequisites before the older recovery
+        # fixture calls create; keep the original binding-failure assertion.
+        from baton_v12.job_manager import JobStore
+        from tests.job_manager.project_fixture import PROJECT, TEAM
+        from tools import project_catalog
+        places = instance.layout(case.state)
+        Path(places['destination']).chmod(0o700)
+        Path(places['distro']).mkdir(exist_ok=True)
+        Path(places['command']).write_text('fixture installed source entry point\n')
+        instance.publish(places['instance'], instance.emit(case.state, authority_uuid=case.config['authority_uuid'],
+                         identity={'fixture': True}, runtime=instance.manifest(places['distro']), now=1))
+        with JobStore.open(places['job_store'], authority_uuid=case.config['authority_uuid'], incarnation='fixture-project', clock=lambda: fixtures.NOW):
+            pass
+        actor = project_catalog._authenticate(instance.read(places['instance']), places['instance'])
+        configuration = json.loads(Path(places['deployment']).read_text())
+        source = next(w['deployment']['nominated_source'] for w in configuration['workers'] if w['role'] == 'implementation')
+        with Authority.open(places['authority_store']) as authority:
+            authority.register_team(actor, TEAM, 'Fixture team', operation_id='fixture-team')
+            authority.register_project(actor, PROJECT, 'Fixture project', TEAM, source, operation_id='fixture-project')
         # Select finite heavy-native limits through the ordinary create CLI.
         created = case.created
         def create():
             cli = case.cli
             def selected(*args, **kw):
                 if 'create' in args:
-                    args += ('--control-profile', job_control.HEAVY_NATIVE_HANDOFF_PROFILE, '--provider-turn-seconds', '7200')
+                    args += ('--project', PROJECT, '--control-profile', job_control.HEAVY_NATIVE_HANDOFF_PROFILE, '--provider-turn-seconds', '7200')
                 with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW):
                     return cli(*args, **kw)
             with mock.patch.object(case, 'cli', side_effect=selected):

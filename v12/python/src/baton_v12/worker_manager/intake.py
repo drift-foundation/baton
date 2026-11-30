@@ -6245,8 +6245,9 @@ def settle_revoked_resource(store, adapter, *, attempt_id, govern,
     return answer
 
 
-def settle_ended_attempt(store, adapter, *, attempt_id):
-    """Retain an already absent execution for owner Start, independently of output."""
+def settle_ended_attempt(store, adapter, *, attempt_id, retire_stopped=False):
+    """Retain exact ended execution, optionally retiring an owner-selected stopped runtime."""
+    from . import tokens
     kind = "runtime.owner-start-retained"
     operation = {"operation_id": kind + ":" + attempt_id}
     row = attempts._require_attempt(store, attempt_id)
@@ -6255,31 +6256,56 @@ def settle_ended_attempt(store, adapter, *, attempt_id):
     signature = manager_signature(kind, operands)
     found, result = store.replay(operation["operation_id"], signature, kind=kind)
     if found:
+        _released(store, tokens.workspace_governance(), row, attempt_id, result)
         return result
     inventory = next(one for one in attempts.runtime_recovery_inventory(store) if one["attempt_id"] == attempt_id)
     token = inventory["token"]
-    if (row["execution_runtime"] != "destroyed" or not token or not token["returned"]
-            or token["container"] != row["runtime_id"] or not attempts.start_submission_returned(store, row)):
-        raise ContractRefusal("refused", "precondition", "Start requires the exact ended runtime and returned launch token")
-    observed = adapter.observe(row["runtime_id"])
-    if observed["state"] != "absent":
-        raise ContractRefusal("refused", "precondition", "Start cannot prove exact runtime absence")
+    if (row["execution_runtime"] not in (("quiescent", "destroyed") if retire_stopped else ("destroyed",))
+            or not token or (not retire_stopped and not token["returned"])
+            or token["container"] != row["runtime_id"] or token["execution"] != attempt_id
+            or token["operation"] != attempts._start_operation_id(row)
+            or token["activating"] or token["activation_started"] is None
+            or not attempts.start_submission_returned(store, row)):
+        raise ContractRefusal("refused", "precondition", "settlement requires exact ended runtime, token and returned start submission")
+    # Reuse the stopped-settlement owner's complete workspace/token binding check.
+    if retire_stopped:
+        from . import stopped_settlement
+        stopped_settlement._state(store, dict(operands, start_operation_id=token["operation"],
+            token={key: token[key] for key in ("domain", "generation", "owner", "launch")}))
+    state, _, _ = attempts._observed(adapter, row["runtime_id"])
+    if state not in (("quiescent", "absent") if retire_stopped else ("absent",)):
+        raise ContractRefusal("refused", "precondition", "settlement exact runtime termination is unproved: " + state)
     surviving, unknown = _surviving_writers(adapter, store, attempt_id)
     if surviving or unknown:
-        raise ContractRefusal("refused", "precondition", "Start cannot exclude custody writers: " + str(unknown or surviving))
-    # Includes stopped foreign containers, which could otherwise restart writers.
+        raise ContractRefusal("refused", "precondition", "settlement cannot exclude custody writers: " + str(unknown or surviving))
+    store.transact(operation["operation_id"] + ":intent", kind + ".intent", manager_signature(kind + ".intent", operands), lambda _: operands)
+    if retire_stopped:
+        observed = adapter.retire_stopped(dict(operands, operation=operation))
+        if observed.get("runtime_id") != row["runtime_id"] or observed.get("state") != "absent":
+            raise ContractRefusal("refused", "precondition", "settlement exact runtime absence is unproved")
+        for provider in ("credentials", "launch"):
+            _provider_ending(observed[provider], provider)
+        if _unsettled_providers(observed):
+            raise ContractRefusal("refused", "precondition", "settlement delivery teardown unresolved: " + str(_unsettled_providers(observed)))
+    else:
+        observed = adapter.observe(row["runtime_id"])
     adapter.prove_no_writable_mount(os.path.dirname(adapter.assignment_roots["workspace"]))
-    _record_writer_cessation(store, adapter, attempt_id, attempt=row, operation=operation, observed=observed)
+    # Replays after a cut retain the first exact proof, rather than re-signing
+    # it with a different observation sentence or a now-returned token.
+    if historical_writer_cessation(store, operation) is None:
+        _record_writer_cessation(store, adapter, attempt_id, attempt=row, operation=operation, observed=observed)
     def settle(connection):
         current = attempts._require_attempt(store, attempt_id)
-        if (current["runtime_id"] != operands["runtime_id"] or current["execution_runtime"] != "destroyed"
+        if (current["runtime_id"] != operands["runtime_id"]
                 or attempts._fixed_assignment(current) != operands["assignment"]):
-            raise ContractRefusal("refused", "precondition", "Start settlement runtime identity changed")
+            raise ContractRefusal("refused", "precondition", "settlement runtime identity changed")
         settled = _settle_recordless_cleanup(store, connection, attempt_id, observed, operation,
-            why="owner Start retained ended execution", custody=adapter)
+            why="owner retained ended execution", custody=adapter)
         return dict(settled, assignment=operands["assignment"], runtime_id=operands["runtime_id"],
                     token={key: token[key] for key in ("domain", "generation", "owner", "launch", "container", "operation")})
-    return store.transact(operation["operation_id"], kind, signature, settle)
+    result = store.transact(operation["operation_id"], kind, signature, settle)
+    _released(store, tokens.workspace_governance(), row, attempt_id, result)
+    return result
 
 
 def owner_start_cleanup_of(store, *, attempt_id, retention_policy_digest=None):
