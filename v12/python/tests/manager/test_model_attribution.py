@@ -145,6 +145,21 @@ class ConfiguredCodex(unittest.TestCase):
         args.update(changes)
         return subject.validate(claim, self.delivery, **args)
 
+    def test_review_uses_its_own_receipt_and_retains_all_evidence_gates(self):
+        from baton_v12.provider_policy import context_record
+        review = dict(self.invocation, phase="review",
+                      context_label=context_record(self.delivery["contract"]["adapter"], "review"))
+        value = self.record(phase="review", invocation=review)
+        self.assertTrue(subject.acceptable(value))
+        self.assertEqual(value["contributors"], [])
+        self.assertEqual(value["actual_participation"], "unknown")
+        self.assertEqual(self.validate(value, phase="review", invocation_raw=self.json.dumps(review).encode()), value)
+        for changed in (self.invocation, dict(review, status=1), dict(review, environment_validated=False),
+                        dict(review, phase="implementation"), dict(review, evidenced_cli_build="0.168.0"), None):
+            with self.subTest(receipt=changed):
+                self.assertFalse(subject.acceptable(self.record(phase="review", invocation=changed)))
+        self.assertFalse(subject.acceptable(self.record(phase="review", invocation=review, raw=b"")))
+
     def test_launch_record_binds_attempt_and_observation_without_stdout(self):
         receipt = dict(self.invocation, schema="baton.codex-launch/1",
                        attempt_id=self.delivery["attempt_id"], observation="complete")

@@ -1,9 +1,9 @@
-"""Codex 0.169.0 adapter; native composition remains gated.
+"""Codex 0.169.0 adapter for declared fresh implementation and review roles.
 
-Arguments/version are grounded in retained N3 inventory. Instruction and home
-preparation use the shared D interface. There is no Codex policy realization
-or credential filename until qualified integration supplies one. Terminal
-success is grounded in a retained turn; actual contributors remain unknown.
+Arguments/version are grounded in retained inventory. Instruction and home
+preparation use the shared provider policy. Completed invocation evidence is
+grounded in a retained turn; actual contributors remain unknown. Native image
+and live-provider qualification remain separate from this source capability.
 """
 import json
 import re

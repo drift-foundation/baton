@@ -246,6 +246,11 @@ class InventoryAndRecipe(unittest.TestCase):
 
 
 class JoinedCodex(unittest.TestCase):
+    def setUp(self):
+        import worker_inbox
+        # Detached fixture: never consume the enclosing worker's live inbox.
+        self.enterContext(mock.patch.object(worker_inbox, "available", return_value=False))
+
     def test_production_mapping_is_explicit_and_roles_remain_bounded(self):
         import provider_policy as policy
         from tests.manager import codex_fixtures as fixture
@@ -253,8 +258,8 @@ class JoinedCodex(unittest.TestCase):
         self.assertEqual(adapter["credential"], {"mode": "seeded-retained", "path": "codex/auth.json"})
         self.assertEqual(adapter["environment_policy"]["CODEX_HOME"], policy.HOME + "/codex")
         self.assertEqual(adapter["managed_entries"][0]["path"], "instructions/WORKER.md")
-        self.assertEqual(policy.LABEL_ROLES["codex"], ["implementation"])
-        for role in ("review", "integration"):
+        self.assertEqual(policy.LABEL_ROLES["codex"], ["implementation", "review"])
+        for role in ("integration",):
             with self.assertRaises(policy.PolicyRefusal): policy.context_label(adapter, role)
         with self.assertRaises(policy.PolicyRefusal): policy.adapter(dict(fixture.SELECTED, provider="unknown"), network="bridge")
 
@@ -341,18 +346,18 @@ class JoinedCodex(unittest.TestCase):
                 self.assertEqual(completed["attribution"]["contributors"], [])
                 # The worker validates the real delivered identity before role use.
                 agent._seen["role"] = "review"
-                with self.assertRaises(codex_agent.TaskRefusal):
-                    agent._provider_selection()
+                self.assertEqual(agent._provider_selection(), delivery)
 
     def test_bound_role_list_is_single_source(self):
         import provider_policy as policy
         from tests.manager import codex_fixtures as fixture
         with fixture.simulated(policy):
             adapter = policy.adapter(fixture.SELECTED, network="bridge")
-            for role in ("review", "integration", "publication", None):
+            for role in ("integration", "publication", None):
                 with self.assertRaises(policy.PolicyRefusal):
                     policy.validate_execution(adapter, role)
             policy.validate_execution(adapter, "implementation")
+            policy.validate_execution(adapter, "review")
             with self.assertRaises(policy.PolicyRefusal):
                 policy.validate_execution(adapter, "implementation", {})
         # Changing a role in a bound document also changes adapter identity;

@@ -805,6 +805,11 @@ def composed(held, *, worker_id, role, participant, image_reference,
             from baton_v12 import provider_policy
             provider_policy.validate_execution(identities["adapter"], role)
             provider_policy.validate_credential_slots(identities["adapter"], sorted(profile), profile)
+            if provider_selection["provider"] == "codex" and role == "review":
+                # Review is a separately selected runtime profile, never an
+                # implicit alternative to an admitted implementation profile.
+                identities["runtime_profile"] = dict(identities["runtime_profile"], name="codex-fresh-review")
+                identities["profile_digest"] = provider_policy.digest(identities["runtime_profile"])
         from datetime import datetime, timezone
 
         bounds = next_run_bindings.deployment_bounds(

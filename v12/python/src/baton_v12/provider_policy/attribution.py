@@ -202,7 +202,7 @@ def configured_record(delivery, *, phase, evidenced_build, raw, partial, raw_dig
                  and delivery["profile_digest"] == digest(profile)
                  and profile["provider"] == "codex" and profile["model"] == selected["requested_model"]
                  and profile["cli_build"] == selected["cli_build"]
-                 and adapter["participation_sources"] == [] and phase == "implementation")
+                 and adapter["participation_sources"] == [] and phase in ("implementation", "review"))
     except (ValueError, KeyError, TypeError):
         pass
     if selected["cli_build"] != codex.CLI_BUILD or evidenced_build != codex.CLI_BUILD:

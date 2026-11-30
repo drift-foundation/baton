@@ -90,7 +90,7 @@ class ServingCase(test_connected_creation.ConnectedCreationCase):
             code = bootstrap.main(["--inputs", place, *operands, "--repository-source", self.SOURCE], stream=out, runner=self.git)
         self.assertEqual(code, 0, out.getvalue())
 
-    def pool(self, *, two_codex=False):
+    def pool(self, *, two_codex=False, codex_review=False):
         """Install, compose two workers by the product's own verb, configure."""
         from baton_v12.worker_manager import source_boundary
         from tests.job_manager.test_review_driver import Profile
@@ -120,7 +120,7 @@ class ServingCase(test_connected_creation.ConnectedCreationCase):
             lanes.append(("impl-b", "implementation", "baton.impl-b"))
         workers = []
         for worker_id, role, participant in lanes:
-            codex = two_codex and role == "implementation"
+            codex = two_codex and (role == "implementation" or codex_review and role == "review")
             build = "0.169.0" if codex else "2.1.247"
             selected = dict(provider="codex", requested_model="gpt-6-astra", reported_identity="gpt-6-astra", cli_build=build) if codex else None
             if two_codex and not codex:
@@ -729,3 +729,19 @@ class OneIntentPerJobOnBothPaths(ServingCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InstalledCodexReviewer(ServingCase):
+    def test_installer_preserves_explicit_codex_review_selection(self):
+        self.pool(two_codex=True, codex_review=True)
+        configured = self.configuration()
+        workers = {one["worker_id"]: one["deployment"] for one in configured["workers"]}
+        producer, reviewer = workers["impl-a"], workers["review-a"]
+        self.assertEqual(reviewer["launch_role"], "review")
+        self.assertEqual(reviewer["profile_name"], "codex-fresh-review")
+        self.assertNotEqual(producer["profile_digest"], reviewer["profile_digest"])
+        self.assertNotEqual(producer["participant"], reviewer["participant"])
+        self.assertNotEqual(producer["credential_profile"], reviewer["credential_profile"])
+        self.assertEqual(reviewer["provider_contract"]["selection"]["provider"], "codex")
+        self.assertEqual(reviewer["provider_contract"]["adapter"]["entrypoint"], ["python3", "/opt/baton/codex_entry.py"])
+        self.assertEqual(self.engine.starts, [])  # Configuration selects no live Job.

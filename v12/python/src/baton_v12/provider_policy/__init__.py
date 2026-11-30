@@ -62,7 +62,7 @@ MANAGED = {"claude": {"path": ".claude/CLAUDE.md", "kind": INSTRUCTIONS_KIND},
            "codex": {"path": "instructions/WORKER.md", "kind": INSTRUCTIONS_KIND}}
 LABEL_SCHEMA = "baton.native-worker-context/1"
 LABEL_BOUND = 2048
-LABEL_ROLES = {"claude": ["implementation", "review"], "codex": ["implementation"]}
+LABEL_ROLES = {"claude": ["implementation", "review"], "codex": ["implementation", "review"]}
 # Entry and delivered-slot names are host/worker interface facts, not vendor
 # credential filenames. They do not select a credential source.
 ENTRYPOINTS = {"claude": ["python3", "/opt/baton/dogfood_entry.py"],

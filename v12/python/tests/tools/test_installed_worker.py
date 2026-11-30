@@ -5,6 +5,7 @@ real engine is contacted. THE PASSING CASE IS EXACT: its image trees are assembl
 `worker/Dockerfile.codex` and `worker/Dockerfile.claude` COPY lines and ENTRYPOINT, from this tree's bytes, so it is
 the contents a build of this source installs at /opt/baton.
 """
+import copy
 import io
 import json
 import os
@@ -118,6 +119,18 @@ class Fixture(unittest.TestCase):
 
 
 class TheExactInstalledContentsQualify(Fixture):
+
+    def test_codex_review_uses_the_same_measured_entry_and_shared_protocol(self):
+        reviewer = copy.deepcopy(self.deployment["workers"][0])
+        reviewer["worker_id"] = "independent-codex-review"
+        reviewer["role"] = "review"
+        self.deployment["workers"].append(reviewer)
+        report = self.measure()
+        self.assertTrue(report["qualified"])
+        selected = next(one for one in report["workers"] if one["worker_id"] == reviewer["worker_id"])
+        self.assertEqual(selected["entrypoint"], ["python3", "/opt/baton/codex_entry.py"])
+        for path in ("baton_worker.py", "codex_agent.py", "claude_agent.py", "provider_policy/attribution.py"):
+            self.assertTrue(selected["measured"][path]["equal"])
 
     def test_images_holding_exactly_this_trees_worker_code_qualify(self):
         report = self.measure()

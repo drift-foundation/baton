@@ -1824,3 +1824,144 @@ class CodexToClaude(SelectedBase):
         self.assertIn("host acceptance: held", model_attribution.diagnostic_of(held.control, held.attempt_id))
         with self.assertRaises(ContractRefusal): model_attribution.assess(held.control, held.attempt_id)
         with self.assertRaises(ContractRefusal): model_attribution.bind_ending(held.control, held.attempt_id, {})
+
+
+class NativeCodexReview(CodexToClaude):
+    """Real pool/worker/checkpoint/verdict, synthetic engine and provider only.
+
+    Claude capacity is reserved through the scheduler for another Job. No live
+    account, image qualification or provider behavior is claimed by these tests.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.review_contract = copy.deepcopy(self.codex_contract)
+        self.review_contract["runtime_profile"]["name"] = "codex-fresh-review"
+        self.review_profile = digest(self.review_contract["runtime_profile"])
+        review = self.submission["jobs"][0]["stages"][1]
+        review.update(profile_name="codex-fresh-review", profile_digest=self.review_profile)
+        import worker_inbox
+        self.enterContext(mock.patch.object(worker_inbox, "available", return_value=False))
+
+    def worker(self, role, **members):
+        value = super().worker(role, **members)
+        if role == "review":
+            deployment = value["deployment"]
+            deployment.update(provider_contract=copy.deepcopy(self.review_contract),
+                profile_digest=self.review_profile, profile_name="codex-fresh-review",
+                adapter_digest=digest(self.review_contract["adapter"]), credential_slots=["codex"],
+                credential_profile={"codex": {"provider": "fixture", "reference": "independent-review-subscription"}})
+            manifest = deployment["input_manifest"]
+            manifest["runtime_profile_digest"] = self.review_profile
+            manifest.pop("manifest_digest"); manifest["manifest_digest"] = digest(manifest)
+        return value
+
+    def composed_document(self, **members):
+        from baton_v12.authority import Authority
+        with Authority.open(self.authority_path, expected_authority_uuid=self.config["authority_uuid"]) as authority:
+            participant = "baton.second-reviewer"
+            principal = authority.principal_of(participant)
+            authority.add_route_handler("rview", participant)
+        claude = SelectedBase.worker(self, "review", participant=participant,
+            principal=principal, review_route=self.INTEGRATION_ROUTE)
+        claude["worker_id"] = "claude-review-capacity"
+        document = super().composed_document(**members)
+        document["workers"].insert(1, claude)
+        from tools import stage_execution
+        document["schema"] = stage_execution.MULTI_CONFIG_SCHEMA
+        document["job_bindings"] = [{"job_id": "job-a", "job_work_id": self.work,
+            "review_work_id": self.work, "line_declared_base": self.base,
+            "canonical_target_id": document["canonical_target_id"], "source_worker_id": "implementation-worker"}]
+        return document
+
+    def serving(self, **members):
+        from baton_v12.job_manager import scheduler
+        answer = super().serving(**members)
+        job, control, composed = answer
+        # Capacity reservation via its owner, not a forged worker/engine fact.
+        submit(job, fixtures.submission("occupied-submission", jobs=[fixtures.job("occupied-claude", stages=[
+            fixtures.stage("review", fixtures.WORK_B, profile_name=self.config["profile_name"],
+                           profile_digest=self.config["profile_digest"])])]))
+        row = fixtures.JobManagerCase.attempting(self, job, "occupied-claude/review")
+        self.occupied = scheduler.reserve(job, row)
+        self.assertEqual(self.occupied["worker_id"], "claude-review-capacity")
+        return answer
+
+    def turn(self, control, role, attempt_id, roots, **operands):
+        if role != "review":
+            return super().turn(control, role, attempt_id, roots, **operands)
+        import claude_agent, codex_agent
+        credentials = Path(self.root, "credential-" + attempt_id[:12]); credentials.mkdir(exist_ok=True)
+        (credentials / "codex").write_text("SYNTHETIC ONLY\n")
+        with mock.patch.object(claude_agent, "ClaudeAgent", codex_agent.CodexAgent):
+            return SelectedBase.turn(self, control, role, attempt_id, roots, **operands)
+
+    def states(self, job, composed):
+        from baton_v12.job_manager import status
+        projected = status(job, composed, observed_at=fixtures.NOW)
+        selected = next(one for one in projected["jobs"] if one["job_id"] == "job-a")
+        return {one["kind"]: one["state"] for one in selected["stages"]}
+
+    def test_codex_review_records_exact_checkpoint_without_waiting_for_claude(self):
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import review_cycles
+        held = SelectedCase.reviewed(self)
+        self.drive(held.job, held.composed, "review", "completed")
+        producer = model_attribution.selection_of(held.control, held.attempt_id)["delivery"]
+        reviewer = model_attribution.selection_of(held.control, held.review)["delivery"]
+        allocations = [scheduler.allocation_of(held.job, attempt) for attempt in (held.attempt_id, held.review)]
+        for field in ("assignment_id", "worker_id", "participant", "canonical_principal"):
+            self.assertNotEqual(allocations[0][field], allocations[1][field])
+        self.assertEqual(allocations[1]["worker_id"], "review-worker")
+        self.assertEqual(producer["home_identity"]["job_id"], reviewer["home_identity"]["job_id"])
+        self.assertNotEqual(producer["profile_digest"], reviewer["profile_digest"])
+        self.assertNotEqual(producer["home_identity"], reviewer["home_identity"])
+        self.assertNotEqual(provider_home.location(self.config["provider_home_root"], producer["home_identity"]),
+                            provider_home.location(self.config["provider_home_root"], reviewer["home_identity"]))
+        workers = {one["worker_id"]: one["deployment"] for one in held.composed.deployment.given["workers"]}
+        self.assertNotEqual(workers["implementation-worker"]["credential_profile"]["codex"],
+                            workers["review-worker"]["credential_profile"]["codex"])
+        self.assertEqual(reviewer["contract"]["selection"]["provider"], "codex")
+        account = self.assert_recorded(held.control, held.review, "review")
+        self.assertEqual(account["attribution"]["basis"], "configured-model")
+        self.assertEqual(account["attribution"]["contributors"], [])
+        binding = model_attribution._read(held.control, "provider.attribution-ending", held.review)
+        verdict = review_cycles.verdict_of(held.control, binding["verdict_id"])
+        checkpoint = model_attribution._read(held.control, "provider.attribution-ending", held.attempt_id)["checkpoint_id"]
+        self.assertEqual(verdict["checkpoint_id"], checkpoint)
+        self.assertEqual(verdict["disposition"], "accepted")
+        self.assertEqual(len(self.invocations), 2)
+        self.assertEqual(len(self.engine.starts), 2)
+        self.assertIn("Assigned role: implementation", self.invocations[0][-1])
+        self.assertIn("Assigned role: review", self.invocations[1][-1])
+        self.assertEqual(scheduler.allocation_of(held.job, self.occupied["assignment_id"])["allocation_state"], "reserved")
+
+    def test_frozen_claude_review_profile_waits_despite_free_codex_subscription(self):
+        review = self.submission["jobs"][0]["stages"][1]
+        review.update(profile_name=self.config["profile_name"], profile_digest=self.config["profile_digest"])
+        held = self.implemented()
+        for _ in range(5):
+            sweep(held.job, held.composed, now=fixtures.NOW)
+        self.assertEqual(self.states(held.job, held.composed)["review"], "queued")
+        self.assertEqual(len(self.invocations), 1)
+        self.assertEqual(self.worker_of(held.composed, "review").stage._prepared, {})
+
+    def test_producer_participant_or_principal_cannot_be_a_codex_reviewer(self):
+        from baton_v12.contracts import ContractRefusal
+        from tools import stage_execution
+        original = self.composed_document(line_declared_base=self.base)
+        for field in ("participant", "principal"):
+            document = copy.deepcopy(original)
+            producer = next(one for one in document["workers"] if one["role"] == "implementation")
+            reviewer = next(one for one in document["workers"] if one["worker_id"] == "review-worker")
+            reviewer["deployment"][field] = producer["deployment"][field]
+            with self.subTest(field=field), self.assertRaises(ContractRefusal):
+                stage_execution.held_configuration(document, checkout=self.checkout)
+        self.assertEqual(self.invocations, [])
+
+
+# Reuse the fixture implementation, never collect the parent's unrelated cases.
+for _name in dir(CodexToClaude):
+    if _name.startswith("test_"):
+        setattr(NativeCodexReview, _name, None)
+del _name

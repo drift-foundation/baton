@@ -953,6 +953,26 @@ becomes a separately selected bounded Job rather than an endless enlarged thread
 Earlier review journals remain immutable; a changed candidate requires a new
 review disposition for those exact bytes.
 
+Native Codex review qualification (2026-11-30): a separately configured Codex
+worker MAY perform ordinary review on the same Job's exact frozen checkpoint,
+including a Codex-produced candidate when the frozen selection permits
+same-provider review. It MUST use a distinct participant/principal, allocation,
+review runtime profile, credential reference and fresh private context. Use the
+existing worker pool, review report, attribution and verdict owners; account
+names confer no capability. Declare and deliver the review role through the
+shared adapter policy and worker instructions. Configured-model attribution
+retains its stated limitations for both roles.
+
+Capacity pressure MUST NOT change frozen review requirements or installed
+selections. A Job bound to a provider-diverse reviewer remains ineligible for
+Codex reviewing Codex, even with a different subscription. Exact review profile
+eligibility and all hard identity/context separations remain mandatory. A pool's
+descriptive provider-diversity label is not a per-Job grant or a fallback policy.
+Deterministic qualification MUST exercise ordinary composition, worker protocol,
+checkpoint/verdict binding and actual allocation with Claude capacity occupied;
+live credentials, provider behavior and deployed image qualification remain
+separate operational selections.
+
 **REV-4.** The default delivered product is an independently reviewed PR-like
 proposal: actual retained artifact/commits, exact base, changed paths, test evidence,
 review and provenance. Hosting-service PR creation is optional. Completion means

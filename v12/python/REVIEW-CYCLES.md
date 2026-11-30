@@ -88,6 +88,48 @@ wiring and the ordinary one-Job lifecycle proof require separate acceptance.
 
 ## Deployment wiring
 
+### Selected native Codex reviewer
+
+The ordinary `pool compose-worker` path accepts `--role review` with an explicit
+Codex provider/model/build selection and `codex=operator-file:REFERENCE` credential
+mapping. The reference is an operator-configured registry key, not a privileged
+account name. Use a distinct participant/principal, worker identity and credential
+reference from the producer. Composition derives the `codex-fresh-review`
+runtime profile and uses `codex_entry.py`, the shared worker instructions and
+the ordinary review-report protocol. Fresh review does not support provider
+context reuse. No existing deployment or Job selection is changed by enabling
+this capability in source.
+
+The admitted Job's exact review profile remains mandatory. A Job explicitly bound
+to Claude review waits for compatible Claude capacity; a free Codex subscription
+does not supply provider diversity for a Codex producer. The pool's derived
+`separation_class` describes its membership, not a per-Job permission to reroute.
+Select the appropriate reviewer before admission. Existing admitted bindings
+cannot be silently changed to gain capacity.
+
+Qualification has separate layers: shared policy declares the review role;
+composition binds its profile, credential reference and route; installed-worker
+measurement checks the selected image's entrypoint and code; runtime admission
+and attribution check the exact image, invocation, role label, instructions and
+framed completion evidence; the review driver binds a normal verdict to the
+frozen checkpoint. Codex attribution is explicitly configured-model acceptance,
+with actual contributors unknown. A successful invocation is not a verdict.
+
+Offline coverage in `tests.tools.test_provider_selection.NativeCodexReview`
+uses real stores, scheduler, worker exchange, Git checkpoint and verdict owners,
+with synthetic engine observations and provider output. It reserves Claude
+capacity through the scheduler, then demonstrates two Codex launches/turns and
+one exact-checkpoint verdict, or a waiting Claude-bound review. This is not an
+observed running Claude provider. `InstalledCodexReviewer` in
+`test_creation_while_serving` exercises installer/composer selection with no Job
+launch. The Codex selection and attribution tests cover capability and evidence
+refusals. These simulations do not qualify credentials, authentication, a deployed
+image, Docker confinement or live model behavior. Deployment must separately
+select and measure a matched host/worker build, authorize the review participant
+on the installed review route, resolve its own credential reference, and qualify
+the actual provider invocation and review report. No production credentials or
+provider calls are needed for the deterministic tests.
+
 The generic manager receives a checkpoint profile capability. The included
 `GitCheckpointProfile` owns all Git argument vectors and retains checkpoints
 under `refs/baton/checkpoints/<line-id>/<revision>`. Its injected runner accepts

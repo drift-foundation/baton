@@ -28,6 +28,24 @@ class CodexComposition(unittest.TestCase):
         self.assertEqual(adapter["credential"], {"mode": "seeded-retained", "path": "codex/auth.json"})
         self.assertEqual(adapter["environment_policy"]["CODEX_HOME"], policy.HOME + "/codex")
 
+    def test_independent_review_composes_through_the_ordinary_pool(self):
+        producer = self.compose()
+        reviewer = self.compose(role="review", worker_id="independent-codex",
+            participant="baton.independent-codex",
+            credentials=["codex=operator-file:independent-subscription"])
+        given = pool.admitted(self.fixture.held, reviewer, "independent-principal")["deployment"]
+        Path(given["nominated_source"]).mkdir(parents=True)
+        checked = single_worker._held(given, roles=("implementation", "review"))
+        self.assertEqual(checked["launch_role"], "review")
+        self.assertEqual(checked["review_route"], pool.REVIEW_ROUTES["review"])
+        self.assertNotEqual(checked["profile_digest"], producer["deployment"]["profile_digest"])
+        self.assertEqual(checked["credential_profile"]["codex"]["reference"], "independent-subscription")
+        adapter = checked["provider_contract"]["adapter"]
+        policy.validate_execution(adapter, "review")
+        self.assertIn(b"Assigned role: review", policy.context_label(adapter, "review"))
+        with self.assertRaises(policy.PolicyRefusal):
+            policy.validate_execution(adapter, "review", {})
+
     def test_composition_binds_codex_slot_entry_and_role(self):
         with fixture.simulated(policy):
             worker = self.compose()
@@ -38,12 +56,12 @@ class CodexComposition(unittest.TestCase):
             self.assertEqual(set(checked["credential_profile"]), {"codex"})
             adapter = checked["provider_contract"]["adapter"]
             self.assertEqual(adapter["entrypoint"], policy.ENTRYPOINTS["codex"])
-            self.assertEqual(adapter["context_label"]["roles"], ["implementation"])
+            self.assertEqual(adapter["context_label"]["roles"], ["implementation", "review"])
             self.assertEqual(adapter["participation_sources"], [])
 
     def test_composer_refuses_wrong_roles_and_slot_names(self):
         with fixture.simulated(policy):
-            for role in ("review", "integration", "publication"):
+            for role in ("integration", "publication"):
                 with self.subTest(role=role), self.assertRaises(pool.PoolRefusal):
                     self.compose(role=role)
             for credentials in (["claude=operator-file:synthetic-only"],
@@ -55,7 +73,7 @@ class CodexComposition(unittest.TestCase):
         with fixture.simulated(policy):
             worker = self.compose()
             original = pool.admitted(self.fixture.held, worker, "fixture-principal")["deployment"]
-            for changes in ({"launch_role": "review"}, {"launch_role": "integration"},
+            for changes in ({"launch_role": "integration"},
                             {"credential_slots": ["claude"]},
                             {"credential_profile": {"claude": original["credential_profile"]["codex"]}},
                             {"provider_context": {}}):
