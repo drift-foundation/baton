@@ -1222,7 +1222,7 @@ def job_view(document, job, *, labels=None):
         if job.get("closed_at"):
             summary += "; closed at " + _status_text(job["closed_at"])
         label = "MANUAL OPEN   " if job.get("lifecycle") == "open" else "MANUAL · "
-    return {**{key: _status_text(value) for key, value in _mapping(labels).items()}, "headline": headline, "labelled_headline": label + headline, "headline_reason": reason, "phases": phases, "open_admitted": count,
+    return {**{key: _status_text(value) for key, value in _mapping(labels).items()}, "headline": headline, "labelled_headline": label + headline + (" · ARCHIVED" if job.get("archived") else ""), "headline_reason": reason, "phases": phases, "open_admitted": count,
             "review_verdict": review_verdict(job), "integration": integration_receipt(job),
             "integration_declined": integration_declined(job),
             "recorded_runtimes": sum(stage.get("runtime") is not None for stage in _rows(_mapping(job).get("stages"))),

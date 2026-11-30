@@ -1465,6 +1465,14 @@ report the failure clearly; successful reading of every filesystem permission or
 WAL/sidecar configuration is not required. No custom snapshot reader is required
 merely to avoid SQLite-managed filesystem effects.
 
+Owner decision carried forward 2026-11-30: the owner may archive an individual
+closed or retired Job by UUID and restore normal visibility. Archive state is
+durable on the Job across restart and shared across operator views. Default
+lists hide archived Jobs and retain unarchived terminal Jobs; explicit filters
+select archived or all Jobs. Direct lookup, history, receipts and terminal
+disposition remain available and unchanged. Owner writes use the CLI; the TUI
+only views and filters. Parked Work visibility is unaffected.
+
 **OBS-2.** Separate configured/reported activity from manager-observed evidence.
 Show reserved, starting, command-published, receipted, running, answering and
 retained-result states with observation time and freshness. A live container or

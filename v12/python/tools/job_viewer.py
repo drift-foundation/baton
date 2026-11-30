@@ -41,7 +41,7 @@ import stat
 import sys
 import time
 
-from baton_v12.job_manager import documents, project_views, work_views
+from baton_v12.job_manager import documents, project_views, work_views, job_archive
 from tools import job_observation
 from tools.job_observation import _elapsed, _instant, _duration, _activity, _stage_line, _reason, _live_episode, _allocated, MAX_ACTIVITY_BYTES, MAX_INSTANT_TEXT, ALLOCATION_FIELDS
 
@@ -242,13 +242,14 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
     """The list view: every Job, and how old this reading is."""
     lines = [_banner(snapshot, now, wall_now=wall_now,
                      stale_seconds=stale_seconds)]
-    jobs = snapshot.jobs()
+    jobs = job_archive.select(snapshot.document or {}, (snapshot.document or {}).get("archive_filter", "visible"))["jobs"]
     if (snapshot.document or {}).get("project_filter"):
         lines.append(project_views.filter_label(snapshot.document, snapshot.document["project_filter"]))
     if todo:
         jobs = [job for job in jobs if job.get("mode") == "MANUAL" and job.get("lifecycle") == "open"]
         if not jobs:
             return lines + ["  No open MANUAL Jobs in this snapshot."]
+    lines.append("Jobs: " + (snapshot.document or {}).get("archive_filter", "visible"))
     lines.append(work_views.availability(snapshot.document or {}))
     for work in work_views.backlog(snapshot.document or {}):
         seen = work_views.view(snapshot.document, work)
@@ -675,6 +676,7 @@ def main(argv=None, *, stream=sys.stdout, source=None):
                         help="number of bounded refreshes; the default reads "
                              "once and exits")
     project_views.arguments(parser)
+    job_archive.arguments(parser)
     taken = parser.parse_args(argv)
     try:
         viewer = JobViewer(source if source is not None else _source_from(taken.status),
@@ -688,6 +690,8 @@ def main(argv=None, *, stream=sys.stdout, source=None):
             except ValueError as exc:
                 raise ViewerRefusal(str(exc)) from exc
             if taken.job is None:
+                if snapshot.document is not None:
+                    snapshot = Snapshot(dict(snapshot.document, archive_filter=taken.archive), received_at=snapshot.received_at, connected=snapshot.connected, failure=snapshot.failure, published_at=snapshot.published_at)
                 return render_list(snapshot, todo=taken.todo, **timing)
             return render_detail(snapshot, taken.job, **timing)
         viewer.run(ticks=max(1, taken.ticks), render=render, stream=stream)

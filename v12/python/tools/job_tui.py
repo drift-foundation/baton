@@ -30,7 +30,7 @@ import sys
 import time
 
 from tools import job_observation, job_viewer
-from baton_v12.job_manager import project_views, work_views
+from baton_v12.job_manager import project_views, work_views, job_archive
 
 __all__ = ["MIN_ROWS", "MIN_COLUMNS", "INTERVAL_SECONDS", "DECISION_NEEDED",
            "ABSENT", "State", "View", "Frame", "Session", "view_of", "settle",
@@ -50,7 +50,7 @@ ABSENT = " — not in the current snapshot"
 
 LIST, DETAIL = "list", "detail"
 
-LIST_KEYS = " ↑↓ select   Enter open   p project   n next needing a decision   r read now   q quit"
+LIST_KEYS = " ↑↓ select   Enter open   p project   a archive filter   n decision   r read now   q quit"
 DETAIL_KEYS = " ↑↓ phase   Esc back   r read now   q quit"
 # When the selected phase has more lines than the screen: ↑↓ move through its
 # lines first and reach the neighbouring phase only at its first or last line.
@@ -63,6 +63,7 @@ class State:
     """Everything the two screens remember between keys and refreshes."""
 
     project: object = None
+    archive: str = "visible"
     screen: str = LIST
     job_id: object = None       # Job ID or (authority UUID, Work ID); never a display name
     job_at: int = 0             # where it last sat, so a vanished one keeps its place
@@ -103,13 +104,13 @@ class Frame:
     state: State                # the state with its scroll offset as painted
 
 
-def view_of(snapshot, project=None):
+def view_of(snapshot, project=None, archive="visible"):
     """Every word comes from `job_view`; this only pairs it with the Job's identity."""
     jobs = []
     if snapshot.document is None:
         return View()
     try:
-        document = project_views.select(snapshot.document or {}, project)
+        document = job_archive.select(project_views.select(snapshot.document or {}, project), archive)
     except ValueError as exc:
         return View(failure=str(exc))
     for job in document.get("jobs", []):
@@ -375,7 +376,7 @@ def frame(state, snapshot, now, wall_now, rows, columns):
     if rows < MIN_ROWS or columns < MIN_COLUMNS:
         said = _cut("terminal too small: needs %dx%d" % (MIN_COLUMNS, MIN_ROWS), max(1, columns))
         return Frame(tuple([said] + [""] * max(0, rows - 1))[:max(1, rows)], None, state)
-    view = view_of(snapshot, state.project)
+    view = view_of(snapshot, state.project, state.archive)
     state = settle(state, view)
     said = banner(snapshot, now, wall_now)
     if view.failure:
@@ -387,7 +388,7 @@ def frame(state, snapshot, now, wall_now, rows, columns):
         work_count = len(view.jobs) - count
         head = [_cut("Baton v12 Jobs   %d Job%s · %d need%s a decision"
                      % (count, "" if count == 1 else "s", waiting, "s" if waiting == 1 else ""), columns),
-                _cut(said, columns), _cut(project_views.filter_label(snapshot.document or {}, state.project), columns)]
+                _cut(said, columns), _cut(project_views.filter_label(snapshot.document or {}, state.project) + "; Jobs: " + state.archive, columns)]
         if work_count or 'work_read' in (snapshot.document or {}):
             head[0] = _cut(head[0] + ' · %d Works' % work_count, columns)
         head[2] = _cut(head[2] + '; ' + work_views.availability(snapshot.document or {}), columns)
@@ -458,12 +459,12 @@ def frame(state, snapshot, now, wall_now, rows, columns):
 class Session:
     """The pure parts joined to the bounded reader. Still no terminal."""
 
-    def __init__(self, source, *, clock=time.monotonic, wall=time.time, interval=INTERVAL_SECONDS, project=None):
+    def __init__(self, source, *, clock=time.monotonic, wall=time.time, interval=INTERVAL_SECONDS, project=None, archive="visible"):
         self.interval = job_viewer.checked_interval(interval)
         self.viewer = job_viewer.JobViewer(source, clock=clock, wall=wall, interval=self.interval,
                                            sleeper=lambda seconds: None)
         self.clock, self.wall = clock, wall
-        self.state = State(project=project)
+        self.state = State(project=project, archive=archive)
         self.read_at = None
         self.rows = None            # the height last painted, so keys can move within a tall phase
 
@@ -475,11 +476,11 @@ class Session:
         """One read of the snapshot. Never an act."""
         self.viewer.refresh()
         self.read_at = self.clock()
-        self.state = settle(self.state, view_of(self.snapshot, self.state.project))
+        self.state = settle(self.state, view_of(self.snapshot, self.state.project, self.state.archive))
 
     def filter(self, project):
         project_views.select(self.snapshot.document or {}, project)
-        view = view_of(self.snapshot, project)
+        view = view_of(self.snapshot, project, self.state.archive)
         state = dataclasses.replace(self.state, project=project, job_top=0)
         if state.job_id not in view.ids():
             state = dataclasses.replace(state, job_id=None, job_at=0, screen=LIST, stage_id=None)
@@ -489,7 +490,11 @@ class Session:
         return self.read_at is None or self.clock() - self.read_at >= self.interval
 
     def key(self, name, *, page=10):
-        if name == "filter":
+        if name == "archive-filter":
+            archive = job_archive.MODES[(job_archive.MODES.index(self.state.archive) + 1) % len(job_archive.MODES)]
+            self.state = dataclasses.replace(self.state, archive=archive, job_id=None, job_at=0, job_top=0, stage_id=None, screen=LIST)
+            self.state = settle(self.state, view_of(self.snapshot, self.state.project, archive))
+        elif name == "filter":
             doc = self.snapshot.document or {}
             choices = [None, "unassigned"] + project_views.project_ids(doc)
             current = choices.index(self.state.project) if self.state.project in choices else -1
@@ -497,7 +502,7 @@ class Session:
         elif name == "read":
             self.read()
         elif name is not None:
-            self.state = step(self.state, name, view_of(self.snapshot, self.state.project), page=page, rows=self.rows)
+            self.state = step(self.state, name, view_of(self.snapshot, self.state.project, self.state.archive), page=page, rows=self.rows)
         return self.state
 
     def frame(self, rows, columns):
@@ -519,7 +524,7 @@ def source_from(place):
     return read
 
 
-_NAMED = {"p": "filter", "k": "up", "j": "down", "g": "home", "G": "end", "n": "next", "r": "read",
+_NAMED = {"a": "archive-filter", "p": "filter", "k": "up", "j": "down", "g": "home", "G": "end", "n": "next", "r": "read",
           "q": "quit", "\n": "open", "\r": "open", "l": "open", "h": "back",
           "\x1b": "back", "\x7f": "back", "\x08": "back", "\x03": "quit"}
 
@@ -544,11 +549,11 @@ class _Signalled(Exception):
         self.number = number
 
 
-def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None):
+def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None, archive="visible"):
     """The curses loop: read keys, call the pure parts, paint. Returns the exit code."""
     import curses
 
-    session = Session(source_from(place) if source is None else source, interval=interval, project=project)
+    session = Session(source_from(place) if source is None else source, interval=interval, project=project, archive=archive)
 
     def signalled(number, _frame):
         raise _Signalled(number)
@@ -619,6 +624,7 @@ def main(argv=None, *, stream=None, source=None):
     parser.add_argument("--interval", type=float, default=INTERVAL_SECONDS,
                         help="seconds between reads of the snapshot")
     project_views.arguments(parser)
+    job_archive.arguments(parser)
     taken = parser.parse_args(argv)
     if taken.status is None and source is None:
         parser.error("--status is required without an instance read source")
@@ -632,10 +638,15 @@ def main(argv=None, *, stream=None, source=None):
         print("refused: the TUI needs a terminal on standard input and output; "
               "use `monitor` for a plain-text view", file=stream)
         return 2
+    filters = {}
+    if taken.project:
+        filters["project"] = taken.project
+    if taken.archive != "visible":
+        filters["archive"] = taken.archive
     try:
         if source is None:
-            return run(taken.status, interval=interval, **({"project": taken.project} if taken.project else {}))
-        return run(taken.status, interval=interval, source=source, **({"project": taken.project} if taken.project else {}))
+            return run(taken.status, interval=interval, **filters)
+        return run(taken.status, interval=interval, source=source, **filters)
     except Exception as failure:                    # noqa: BLE001 -- reported after the terminal is restored
         print("error: " + type(failure).__name__ + ": " + str(failure), file=stream)
         return 1

@@ -1450,6 +1450,9 @@ def _producers_of(configuration, *, worker_id=None):
 
 def main(argv, *, clock=None, stream=None):
     import argparse
+    if argv and argv[0] in ("archive-job", "restore-job"):
+        from tools import job_archive_command
+        return job_archive_command.main(argv, clock=clock, stream=stream)
     if argv and argv[0] == "start-work":
         from tools import start_work
         return start_work.main(argv[1:], clock=clock, stream=stream)
@@ -1508,7 +1511,7 @@ def main(argv, *, clock=None, stream=None):
         description="Submit Jobs to the v12 Job manager, read its status, or "
                     "run its control loop. Instance-addressed commands: "
                     "reassign-worker, settle-attempt, settlement-preview, settle-stopped, settlement-status, settlement-remove, "
-                    "create --mode manual, add-phase, start-phase, finish-phase, close-job, "
+                    "create --mode manual, add-phase, start-phase, finish-phase, close-job, archive-job, restore-job, "
                     "design-proposal, approve-design, "
                     "cancel-job, cancel-status, recovery-item, "
                     "recovery-decide, publication-inspect, "

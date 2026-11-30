@@ -513,7 +513,7 @@ def materialized(store, stages=None):
     from .publication_execution import execution_gate as publication_gate
     from .retained_recovery import execution_gate
 
-    from . import creation, project_views, manual, main_thread, owner_phase_start, owner_settlement
+    from . import creation, project_views, manual, main_thread, owner_phase_start, owner_settlement, job_archive
     with store.read_snapshot():
         manual_jobs = manual.snapshot_in(store._connection, store._now())
         selections = {phase["execution_job_id"]: dict(job_id=job["job_id"], phase=phase["phase"], state=phase["state"],
@@ -635,7 +635,7 @@ def materialized(store, stages=None):
         grouped = {job["job_id"]: [] for job in jobs}
         for stage in rows:
             grouped.setdefault(stage["job_id"], []).append(stage)
-        return {"jobs": jobs, "stages": rows, "owned": owned, "manual_jobs": manual_jobs,
+        return {"archives": job_archive.states(store), "jobs": jobs, "stages": rows, "owned": owned, "manual_jobs": manual_jobs,
                 "project_bindings": {job["job_id"]: project_views.binding(store, job["job_id"]) for job in jobs},
                 "display_names": {job["job_id"]: creation.display_name_of(store, job["job_id"]) for job in jobs},
                 "stages_by_job": grouped,
@@ -1160,6 +1160,11 @@ def status(store, operations, *, observed_at):
         from . import manual_status
         jobs = manual_status.combine(jobs, snapshot["manual_jobs"])
         version = documents.MANUAL_STATUS_SCHEMA
+    for job in jobs:
+        receipt = snapshot["archives"].get(job["job_id"])
+        job["archived"] = bool(receipt and receipt["archived"])
+        if receipt:
+            job["archive_receipt"] = receipt
     return documents.status(
         schema=version, observed_at=observed_at,
         incarnation=store.incarnation,

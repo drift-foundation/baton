@@ -382,3 +382,22 @@ Press `p` to cycle the same project filters interactively, including All project
 `--all-projects` starts with the combined list. Unassigned means a confirmed
 missing association. An unavailable Authority or older snapshot is reported as
 backlog unavailable. Viewing, filtering and refresh do not nominate or dispatch.
+
+Archive one closed or retired Job, using its UUID and a unique request identity:
+
+```sh
+baton-v12-stack manager archive-job --instance /path/instance.json --job JOB_UUID --operation ARCHIVE_REQUEST_ID
+baton-v12-stack manager restore-job --instance /path/instance.json --job JOB_UUID --operation RESTORE_REQUEST_ID
+```
+
+These commands authenticate the installed owner account. Retain each operation
+identity for retries; use a new identity for a later archive or restore decision.
+Archiving changes visibility only. It preserves execution state, terminal
+disposition, receipts and history. Restoration does not resume execution.
+
+`status`, `monitor` and `tui` hide archived Jobs by default and keep unarchived
+terminal Jobs visible. Add `--archive archived` or `--archive all` to find them;
+the TUI's `a` key cycles these filters without writing. Parked Works remain
+visible under the same project filters. `view --job JOB_UUID` still reads an
+archived Job directly. The underlying durable status API retains all Jobs and
+publishes their `archived` flag and latest `archive_receipt`.

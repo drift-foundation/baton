@@ -456,6 +456,7 @@ PARALLEL_MODULES = ("tests.job_manager.test_accepted_offer_retirement",
     # a pseudo-terminal this module allocates itself; case-owned temporary
     # files, no engine, provider, network or shared resource.
     "tests.tools.test_job_tui",
+    "tests.tools.test_terminal_job_archive",
     "tests.tools.test_live_ab",
     "tests.tools.test_managed_integration",
     "tests.tools.test_managed_preparation",
@@ -712,6 +713,7 @@ CONSUMED_INPUTS = (
      "consumers": ("tests.manager.verification_fixtures and the manifest, workspace, secrets, image, "
                    "container, output, driver, stage-execution, review-driver and next-run cases",
                    "tests.tools.test_parked_work_nomination (via the installed creation and startup fixtures)",
+                   "tests.tools.test_terminal_job_archive (via the installed creation fixture)",
                    "tests.tools.test_sticky_worker_assignment (via the composed creation and correction fixtures)")},
     {"path": _WORKER_CONTRACT + "/finding-worker-control-api-manifests/schema/worker-control-1.0.schema.json",
      "consumers": ("tests.manager.test_frozen",)},

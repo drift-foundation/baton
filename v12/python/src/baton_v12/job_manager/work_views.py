@@ -33,7 +33,7 @@ def join(document, snapshot, projects, teams):
 
 
 def backlog(document):
-    jobs = {job['job_id'] for job in document.get('jobs', [])}
+    jobs = set(document.get('known_job_ids', [])) | {job['job_id'] for job in document.get('jobs', [])}
     return [work for work in document.get('works', []) if work.get('job_id') not in jobs
             and (work.get('phase') == 'parked' or work.get('job_id'))]
 
