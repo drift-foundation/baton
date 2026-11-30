@@ -748,3 +748,13 @@ CREATE TABLE IF NOT EXISTS work_capture (
     receipt TEXT NOT NULL
 );
 """
+
+# One permanent first-start winner per captured Work.
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS work_job_selection (
+    work_id TEXT PRIMARY KEY REFERENCES work_capture(work_id),
+    job_id TEXT NOT NULL UNIQUE,
+    receipt TEXT NOT NULL,
+    activation TEXT
+);
+"""

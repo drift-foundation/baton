@@ -442,7 +442,7 @@ def _unknown(document):
     for index, job in enumerate(document.get("jobs") or []):
         if type(job) is dict:
             found += ["jobs[%d].%s" % (index, name) for name in job
-                      if name not in _JOB]
+                      if name not in _JOB and name != "work_selection"]
     supplied = document.get("receipt_participants")
     if type(supplied) is dict:
         found += ["receipt_participants." + name for name in supplied
@@ -760,7 +760,7 @@ def variant(document):
     # one-Job document derives its single binding and can name no other. So
     # such a deployment is the multi-Job document from the start, rather than
     # one that would have to change shape at its first recovery.
-    if by_role.get(PUBLICATION_ROLE):
+    if by_role.get(PUBLICATION_ROLE) or any("work_selection" in job for job in jobs_of(document)):
         one_each = False
     # AN INSTANCE THAT BINDS NOTHING IS THE MULTI-JOB DOCUMENT WITH AN EMPTY
     # BINDING LIST. `/1` DERIVES its single binding from its own global Work,
@@ -828,7 +828,8 @@ def configuration(document, principals=None):
              "review_work_id": job["work_id"],
              "line_declared_base": job["line_declared_base"],
              "canonical_target_id": job["canonical_target_id"],
-             "source_worker_id": job["source_worker_id"]} for job in jobs]
+             "source_worker_id": job["source_worker_id"],
+             **({"work_selection": job["work_selection"]} if "work_selection" in job else {})} for job in jobs]
     # W321608: THE INSTANCE'S SOURCE SELECTION STAYS IN THE INSTALL DOCUMENT.
     # The emitted `/2` configuration carries a base only inside its Job
     # bindings; a never-bound instance's base is read from `install-inputs

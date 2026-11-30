@@ -1,0 +1,33 @@
+"""Read captured Work and its nomination without mutation."""
+import argparse
+import json
+from datetime import datetime, timezone
+
+
+def main(argv):
+    """Installed read-only capture/selection recovery view; no backlog polling."""
+    from baton_v12.authority import Authority
+    from baton_v12.job_manager import JobStore, creation, creation_requests
+    from tools import instance
+    parser = argparse.ArgumentParser(prog="work show")
+    parser.add_argument("--instance", required=True)
+    parser.add_argument("--work", required=True)
+    args = parser.parse_args(argv)
+    selected = instance.read(args.instance)
+    instance.verify(selected)
+    places = instance.layout(selected["destination"])
+    with Authority.open_readonly(places["authority_store"], expected_authority_uuid=selected["authority_uuid"]) as authority:
+        result = dict(work=authority.project_work(args.work), capture=authority.work_capture(args.work),
+                      nomination=authority.work_selection(args.work))
+    nomination = result["nomination"]
+    if nomination is not None:
+        job_id = nomination["selection"]["job_id"]
+        with JobStore.open_readonly(selected["job_store"], authority_uuid=selected["authority_uuid"],
+                                   incarnation="work-show", clock=lambda: datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")) as jobs:
+            result["retained_request"] = creation_requests.retained_request(jobs, job_id)
+            created = creation.created_job_of(jobs, job_id)
+            result["admission"] = "accepted" if created is not None and created["state"] == "created" else "nominated-admission-incomplete"
+    else:
+        result["admission"] = "not-selected"
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0

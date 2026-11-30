@@ -178,3 +178,17 @@ def settle(store, held, state, answer):
 
     return store.transact(f"{ANSWER_KIND}:{named}:{attempt}:{state}", ANSWER_KIND,
                           job_signature(ANSWER_KIND, {"request_id": named, "attempt": attempt, "state": state}), perform)
+
+
+def retained_request(store, job_id):
+    """Read the original operands for recovery without requeueing or acting."""
+    with store.read_snapshot():
+        row = _row(store._connection, job_id)
+        if row is None:
+            return None
+        document = json.loads(row["document"])
+        request = document["request"]
+        intent = creation.intent_of(request)
+        if intent["request_digest"] != row["request_digest"] or intent["job_id"] != job_id:
+            _refuse("retained request identity disagrees with its journal")
+        return dict(request=request, place=document["place"], status=_snapshot(row))

@@ -48,3 +48,45 @@ Unfinished old requests cannot admit new unbound Jobs.
 
 This slice adds no parked-Work start, project view/filter, transfer, catalog
 stewardship policy, worker creation surface or live migration.
+
+## Starting captured parked Work
+
+`manager start-work` nominates one existing captured Work for an ordinary automatic
+Job. Capture continues to use `Authority.capture_work`; this slice adds no capture
+CLI or TUI backlog. Use the installed owner account and the installed instance
+selector file:
+
+```text
+baton-v12-stack manager start-work --instance /absolute/instance.json --work FULL-WORK-ID \
+  --task "Implementation name" --work-scope v12 --test-scope v12/python/tests \
+  --acceptance "Observable result" --request-file /owner-storage/start.json
+baton-v12-stack work show --instance /absolute/instance.json --work FULL-WORK-ID
+```
+
+The original captured objective supplies the statement. There is no statement
+replacement, project reassignment, relabelling, or MANUAL mode on this operation.
+An optional `--project` only asserts equality with the captured project. Existing
+template, verification, worker-selection, limit and wait operands remain available.
+The owner chooses the executable scope and acceptance; both implementation and
+independent review receive the original Work, project and team identities.
+
+Reuse the request file and identical operands after a timeout, lost reply or
+restart. The file retains the random Job UUID and complete original capture and
+request. A serving manager consumes the same durable queue as direct admission;
+`--no-wait` returns pending without cancelling it. Exact replay returns the full
+original creation receipt. A second UUID cannot nominate the same Work again.
+
+`work show` is read-only. It returns capture, selection, activation, admission
+state and the retained request for recovery, including the original Job UUID.
+`nominated-admission-incomplete` is a retained selection awaiting completion,
+not an executable backlog item. Eligibility or permission problems hold that
+selection; no timeout silently withdraws it. Authority and Job-store reads are
+separate snapshots, so a concurrent admission may briefly show incomplete.
+
+The deterministic joined proof is `tests.tools.test_parked_work_nomination`
+(`tools-pure`). It covers two captured Works, idle scheduling, installed owner
+selection, all durable admission cuts, concurrent exact requests, conflicting
+intent, a running-runtime restart and one implementation followed by independent
+review. It uses real stores and scheduler with scripted provider/engine fixtures;
+it does not certify live provider or Docker behavior. Related affected logical
+groups are `authority` and `job_manager`.

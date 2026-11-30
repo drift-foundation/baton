@@ -845,6 +845,17 @@ def _create(taken, clock, stream):
     from baton_v12.worker_manager import workspaces
 
     request = _creation_request(taken)
+    if taken.command == "start-work":
+        from baton_v12.authority import Authority
+        if not taken.work:
+            raise ContractRefusal("refused", "precondition", "start-work requires --work")
+        with Authority.open_readonly(taken.authority, expected_authority_uuid=taken.authority_uuid) as authority:
+            capture = authority.work_capture(taken.work)
+        if capture is None or (taken.project is not None and taken.project != capture["project_uuid"]):
+            raise ContractRefusal("refused", "precondition", "start-work requires the captured project")
+        request.update(schema=creation.START_REQUEST_SCHEMA, capture=capture, project_uuid=capture["project_uuid"])
+    elif taken.work is not None:
+        raise ContractRefusal("refused", "precondition", "existing Work requires start-work")
     place = {"instance": os.path.realpath(str(taken.instance)),
              "authority": os.path.realpath(str(taken.authority)),
              "route": taken.route}
@@ -1433,6 +1444,9 @@ def _producers_of(configuration, *, worker_id=None):
 
 def main(argv, *, clock=None, stream=None):
     import argparse
+    if argv and argv[0] == "start-work":
+        from tools import start_work
+        return start_work.main(argv[1:], clock=clock, stream=stream)
     if argv and argv[0] == "settle-attempt":
         from tools import owner_settlement
         return owner_settlement.main(argv[1:], clock=clock, stream=stream)
@@ -1565,8 +1579,9 @@ def main(argv, *, clock=None, stream=None):
     # installed. An operand for any of them would be this command asking an
     # operator to configure the pool from a Job.
     creating = commands.add_parser(
-        "create",
+        "create", aliases=["start-work"],
         help="create one ordinary Job from a versioned template")
+    creating.add_argument("--work", help="captured Work selected by start-work")
     creating.add_argument("--instance", required=True,
                           help="the deployment's state root, whose installed "
                                "workers supply this Job's Work, input "

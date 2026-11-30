@@ -99,7 +99,7 @@ def _refuse(message, *, category="integrity", code="schema"):
 SELECTION_MEMBERS = ("job_id", "work_id", "statement", "acceptance", "scope",
                      "template_version")
 # And the one a selection MAY carry: the request's own verification argv.
-SELECTION_OPTIONAL = ("verification",)
+SELECTION_OPTIONAL = ("verification", "project_uuid", "team_uuid")
 # And the ones the CALLER supplies: `work_id` is the deployment's own answer
 # and `creation_ports` adds it, so a creation never has to read the
 # configuration twice to compose one task.
@@ -190,6 +190,11 @@ def instructions_for(selection):
     lines.append("")
     lines.append(f"Template: {held['template_version']}")
     lines.append(f"Work: {held['work_id']}")
+    if "project_uuid" in selection or "team_uuid" in selection:
+        from baton_v12.job_manager.creation import ordinary_uuid
+        for member, title in (("project_uuid", "Project"), ("team_uuid", "Owning team")):
+            ordinary_uuid(selection.get(member), what=title)
+            lines.append(f"{title}: {selection[member]}")
     rendered = "\n".join(lines) + "\n"
     if len(rendered.encode("utf-8")) > MAX_INSTRUCTIONS:
         _refuse(f"this task's composed instructions are "

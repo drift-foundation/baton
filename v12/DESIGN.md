@@ -322,6 +322,38 @@ CLI, scheduler, read model, TUI and field migration remain later slices. Existin
 ordinary creation and historical Work/project reads and receipts retain their
 meaning and bytes.
 
+### Parked Work nomination — owner selection 2026-11-30
+
+The selected nomination slice of [PARKED-WORK-PLAN](PARKED-WORK-PLAN.md)
+supersedes the capture-only deferral above for `manager start-work`. The
+installed authenticated owner MAY select one captured, project-bound parked
+Work by its full identity and supply ordinary automatic template operands.
+The original Work, project, owning team, immutable objective revision and labels
+MUST be preserved. Implementation and independent review receive that Work and
+project; nomination MUST NOT generate a replacement Work. Direct ordinary
+creation retains its existing behavior and historical receipts.
+
+The client MUST retain the Job UUID, full Authority/capture association and
+executable operands before dispatch. Direct and queued requests use the same
+instance ownership, permission checks and admission composition. The Job store
+reserves identity and retains the resolved inputs before Authority elects one
+permanent first-start winner. Selection leaves Work parked until its inert
+binding is published and validated. Authority activation queues that exact Work;
+the manager journals activation before submission. Incomplete selection or
+activation authorizes no scheduler reservation, offer or launch. Generic Job
+submission and phase Start MUST NOT bypass this selection.
+
+Exact replay, concurrent clients and restart MUST converge on the original
+complete receipt, one Job and one submission, without another implementation
+launch. A different UUID for the selected Work or conflicting intent under the
+same UUID MUST refuse. Pending admission retains its identity and resolved
+inputs; changed eligibility, permission or source holds it without expiry,
+reparking or replacement. Capture and selection alone start no execution budget;
+the ordinary accepted-creation and stage-admission clock origins remain in force.
+Ordinary independent review, correction and explicit supported recovery keep
+the original line. Withdrawal, later nomination epochs, MANUAL expansion,
+backlog/TUI views, live providers and deployment remain outside this slice.
+
 ## 4. Database use and authoritative facts
 
 **DB-1. No external I/O while holding a database lock or transaction.** A transaction

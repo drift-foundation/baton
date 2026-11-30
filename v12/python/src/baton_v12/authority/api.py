@@ -149,6 +149,18 @@ class Authority:
                                     source=source, display_name=display_name, objective=objective,
                                     operation_id=operation_id, labels=labels)
 
+    def reserve_work_job(self, owner, **operands):
+        from . import nomination
+        return nomination.reserve_work_job(self._core, owner, **operands)
+
+    def activate_work_job(self, owner, selection):
+        from . import nomination
+        return nomination.activate_work_job(self._core, owner, selection)
+
+    def work_selection(self, work_id):
+        from . import nomination
+        return nomination.work_selection(self._core, work_id)
+
     def work_capture(self, work_id):
         from . import capture
         return capture.work_capture(self._core, work_id)

@@ -1858,6 +1858,10 @@ class Core:
 
         def body():
             work = self._work(work_id)
+            from .nomination import work_selection
+            selection = work_selection(self, work_id)
+            if work["phase"] == "parked" or (selection is not None and selection["activation"] is None):
+                raise Refusal("parked Work requires owner nomination, not Start phase")
             decision = self._require_capability(actor, "start-phase", "start-phase", scope=work["scope"])
             if work["status"] != "open" or work["gate"] is not None:
                 raise Refusal("Start requires open ungated Work")
@@ -2809,6 +2813,10 @@ class Core:
             # only in the Work's own scope was refused, and a
             # deployment-scoped grant closed a Work in another scope.
             work = self._work(work_id)
+            from .nomination import work_selection
+            selection = work_selection(self, work_id)
+            if selection is not None and selection["activation"] is None:
+                raise Refusal("pending nomination cannot be closed or withdrawn")
             decision = self._require_capability(actor, "close", "close",
                                                 scope=work["scope"])
             if work["status"] != "open":

@@ -156,12 +156,16 @@ class DeploymentDerivation:
         from baton_v12.job_manager import creation
         from tools import job_task
 
+        if type(selection) is not dict:
+            job_task.instructions_for(selection)
+        selection = dict(selection)
+        nominated_work = selection.pop("nominated_work", None)
         # THE COMPOSER OWNS THE SELECTION FIRST, so a selection missing a
         # member is refused in its words before a Job id is read out of it.
         job_task.instructions_for(
             dict(selection, work_id=answer["work_id"])
             if type(selection) is dict else selection)
-        work_id = creation.generated_work_id(
+        work_id = nominated_work or creation.generated_work_id(
             self.configuration().get("authority_uuid"), selection["job_id"])
         return dict(answer, work_id=work_id,
                     **self._for_task(lanes, selection, work_id))
@@ -314,12 +318,12 @@ class NewJobBinding(DeploymentBinding):
     instance.
     """
 
-    def create_binding(self, job_id, *, work_id, template_version, implementation_worker=None):
+    def create_binding(self, job_id, *, work_id, template_version, implementation_worker=None, work_selection=None):
         with self._publishing():
             return self._create(job_id, work_id=work_id,
-                                template_version=template_version, implementation_worker=implementation_worker)
+                                template_version=template_version, implementation_worker=implementation_worker, work_selection=work_selection)
 
-    def _create(self, job_id, *, work_id, template_version, implementation_worker=None):
+    def _create(self, job_id, *, work_id, template_version, implementation_worker=None, work_selection=None):
         import sys
 
         from tools import bootstrap
@@ -353,6 +357,8 @@ class NewJobBinding(DeploymentBinding):
             fresh = [one for one in jobs if one.get("job_id") == job_id][0]
             if implementation_worker is not None and fresh.get("source_worker_id") != implementation_worker:
                 raise BindingRefusal(f"installed Job {job_id!r} names another implementation worker")
+            if fresh.get("work_selection") != work_selection:
+                raise BindingRefusal("installed nomination differs from its durable selection")
             if fresh.get("work_id") != work_id:
                 raise BindingRefusal(
                     f"this instance's install document already names Job "
@@ -363,6 +369,8 @@ class NewJobBinding(DeploymentBinding):
             document = dict(document,
                             jobs=jobs + [self._entry(document, jobs, job_id,
                                                      work_id, implementation_worker)])
+        if work_selection is not None:
+            document = dict(document, jobs=[dict(one, work_selection=work_selection) if one["job_id"] == job_id else one for one in document["jobs"]])
         # THE INPUT FILE FIRST, which is the inherited recovery story: an
         # input naming a Job the configuration does not yet bind is the
         # harmless direction, and `prepare` is what makes it real.
@@ -570,6 +578,23 @@ class ProjectAdmission:
         except Refusal as exc:
             raise ContractRefusal("refused", "precondition", str(exc)) from exc
 
+    def validate_capture(self, capture):
+        if (capture.get("authority_uuid") != self.authority.authority_uuid
+                or self.authority.work_capture(capture["work_id"]) != capture):
+            raise ContractRefusal("refused", "precondition", "start-work requires the original captured Work")
+        self.validate(capture["project_uuid"])
+
+    def activate(self, selection):
+        from baton_v12.authority import Refusal
+        try:
+            receipt = self.authority.activate_work_job(self.owner, selection)
+            work = self.authority.project_work(selection["work_id"])
+            if work["status"] != "open" or work["phase"] != "queued" or work["handler"] is not None or work["gate"] is not None:
+                raise Refusal("nominated Work changed before submission; admission held")
+            return receipt
+        except Refusal as exc:
+            raise ContractRefusal("refused", "precondition", str(exc)) from exc
+
     def bind(self, operands):
         from baton_v12.authority import Refusal
         from baton_v12.job_manager import creation
@@ -578,6 +603,10 @@ class ProjectAdmission:
             auth = self.authorization
             if auth._producers and not any(self.authority.handles_route(auth._route, p) for p in auth._producers):
                 raise Refusal(f"route {auth._route!r} resolves to none of this deployment's configured implementation workers ({', '.join(auth._producers)})")
+            if "capture" in operands:
+                return self.authority.reserve_work_job(self.owner, capture=operands["capture"],
+                    source=self.source, job_id=operands["job_id"], request_digest=operands["request_digest"],
+                    route=auth._route, producers=auth._producers)
             return self.authority.create_project_work(
                 self.owner, project_uuid=operands["project_uuid"], source=self.source,
                 job_id=operands["job_id"], work_id=operands["work_id"],

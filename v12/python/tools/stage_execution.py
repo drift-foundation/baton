@@ -934,7 +934,7 @@ def _held_bindings(given):
                 f"bind is one it cannot serve")
     held, seen = [], set()
     for one in bindings:
-        binding = _document(one, "a configured Job binding", _BINDING_MEMBERS)
+        binding = _document(one, "a configured Job binding", _BINDING_MEMBERS, optional=("work_selection",))
         job_id = _text(binding["job_id"], "a bound Job identity")
         if job_id in seen:
             _refuse(f"two bindings are configured for Job {job_id!r}; a Job "
@@ -954,6 +954,8 @@ def _held_bindings(given):
                     f"reviews {binding['review_work_id']!r}; one development "
                     f"line carries one Work, so those stages could never be "
                     f"attached", category="refused", code="precondition")
+        if "work_selection" in binding:
+            _nominated_binding(binding, given.get("authority_uuid"))
         seen.add(job_id)
         held.append(binding)
     return held
@@ -6319,6 +6321,17 @@ def _manifest_for_work(manifest, work_id):
     return job_task.manifest_on_work(manifest, work_id)
 
 
+def _nominated_binding(binding, authority_uuid):
+    receipt = binding.get("work_selection")
+    if receipt is None:
+        return False
+    if (type(receipt) is not dict or receipt.get("schema") != "baton.v12.project-work-job-binding/1"
+            or receipt.get("authority_uuid") != authority_uuid or receipt.get("job_id") != binding.get("job_id")
+            or receipt.get("work_id") != binding.get("job_work_id") or receipt.get("selection_epoch") != 1):
+        _refuse("nominated deployment binding disagrees with Authority selection")
+    return True
+
+
 def _created_works(given):
     """The Works generated for the Jobs this deployment binds. W386365.
 
@@ -6334,8 +6347,8 @@ def _created_works(given):
 
     return frozenset(
         one["job_work_id"] for one in given.get("job_bindings") or []
-        if one.get("job_id") is not None and one["job_work_id"]
-        == creation.generated_work_id(authority_uuid, one["job_id"]))
+        if one.get("job_id") is not None and (one["job_work_id"]
+        == creation.generated_work_id(authority_uuid, one["job_id"]) or _nominated_binding(one, authority_uuid)))
 
 
 def _on_created_work(given, held, binding):
@@ -6722,6 +6735,14 @@ def _job_eligibility(composed):
     def eligibility(stage):
         deployment = composed.deployment
         _binding, compatible = _job_workers(deployment, stage)
+        captured = composed.authority.work_capture(_binding["job_work_id"])
+        if captured is not None:
+            from baton_v12.job_manager import creation
+            selected = composed.authority.work_selection(_binding["job_work_id"])
+            if (selected is None or selected["activation"] is None
+                    or creation.job_work_of(composed.pooled.store, stage["job_id"]) != _binding["job_work_id"]
+                    or ("work_selection" in _binding and selected["selection"] != _binding["work_selection"])):
+                _refuse("nominated Work admission incomplete or unrelated Job", category="refused", code="precondition")
         keeping = {one["worker_id"] for one in compatible}
         return {"worker_ids": sorted(
             one["worker_id"] for one in deployment.given["workers"]

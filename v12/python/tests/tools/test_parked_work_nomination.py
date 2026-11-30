@@ -1,0 +1,275 @@
+"""Joined nomination evidence with real stores and deterministic runtime fixtures.
+
+No live provider or Docker calls. Capture receipts come from Authority; faults
+interrupt real owner operations rather than inventing successful receipts.
+"""
+import io
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+from uuid import uuid4
+
+from baton_v12.authority import Authority, Refusal
+from baton_v12.contracts import ContractRefusal
+from baton_v12.job_manager import creation, submission
+from baton_v12.worker_manager import ControlStore
+from tools import instance, job_manager, project_catalog, work_command
+from tools.creation_ports import ProjectAdmission
+from tests.tools import test_connected_creation
+
+
+class NominationCase(test_connected_creation.ConnectedCreationCase):
+    def setUp(self):
+        super().setUp()
+        self.installed(jobs=[], line_declared_base="a" * 40, canonical_target_id="target-1")
+        self.capture_pair()
+
+    def capture_pair(self):
+        self.selector = instance.layout(self.state)['instance']
+        self.owner = project_catalog._authenticate(instance.read(self.selector), self.selector)
+        self.source = next(w['deployment']['nominated_source'] for w in self.configuration()['workers'] if w['role'] == 'implementation')
+        with Authority.open(self.owned['authority_store']) as authority:
+            self.captures = [authority.capture_work(self.owner, project_uuid=self.creation_project,
+                source=self.source, display_name=name, objective='Implement objective ' + name,
+                labels=['backlog'], operation_id=str(uuid4())) for name in ('A', 'B')]
+        self.job = str(uuid4())
+        self.request_file = str(Path(self.root, 'nomination.json'))
+
+    def start_argv(self, **changes):
+        options = dict(work=self.captures[1]['work_id'], task='Selected B', job_id=self.job,
+                       request_file=self.request_file, work_scope='v12', acceptance='Original Work is independently reviewed')
+        options.update(changes)
+        argv = ['start-work', '--instance', self.selector]
+        for key, value in options.items():
+            argv += ['--' + key.replace('_', '-'), str(value)]
+        return argv
+
+    def start(self, **changes):
+        out = io.StringIO()
+        self.assertEqual(job_manager.main(self.start_argv(**changes), stream=out), 0)
+        return json.loads(out.getvalue())
+
+    def parked(self, index):
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            capture = self.captures[index]
+            self.assertEqual(authority.work_capture(capture['work_id']), capture)
+            self.assertEqual(authority.work_project(capture['work_id']), capture)
+            self.assertEqual(authority.project_work(capture['work_id'])['phase'], 'parked')
+            self.assertIsNone(authority.work_selection(capture['work_id']))
+
+    def test_selected_identity_and_ordinary_creation_and_capture_controls(self):
+        self.parked(0)
+        self.parked(1)
+        store, _ = self.rows()
+        self.assertEqual(submission.job_rows(store), [])
+        receipt = self.start()
+        self.assertEqual(receipt, self.start())
+        self.assertEqual(receipt['work_id'], self.captures[1]['work_id'])
+        self.assertEqual(creation.job_work_of(store, self.job), receipt['work_id'])
+        self.assertEqual(receipt['project_binding']['project_uuid'], self.creation_project)
+        self.assertEqual({s['work_id'] for s in submission.stages_of(store, self.job)}, {receipt['work_id']})
+        self.parked(0)
+        with Authority.open(self.owned['authority_store']) as authority:
+            capture = self.captures[0]
+            self.assertEqual(authority.capture_work(self.owner, project_uuid=self.creation_project, source=self.source,
+                display_name='A', objective='Implement objective A', labels=['backlog'], operation_id=capture['operation_id']), capture)
+            with self.assertRaises(Refusal):
+                authority.capture_work(self.owner, project_uuid=self.creation_project, source=self.source,
+                    display_name='Changed', objective='Implement objective A', labels=['backlog'], operation_id=capture['operation_id'])
+        direct = self.answered(task='Direct remains supported')
+        self.assertEqual(direct['work_id'], creation.generated_work_id(self.owned['authority_uuid'], direct['job_id']))
+        self.assertEqual(direct, self.answered(task='Direct remains supported'))
+
+    def test_selection_cut_restart_replays_original_snapshot_and_receipt(self):
+        bind = ProjectAdmission.bind
+        def interrupt(port, operands):
+            bind(port, operands)
+            raise RuntimeError('selection committed; simulated interruption')
+        with mock.patch.object(ProjectAdmission, 'bind', interrupt), self.assertRaisesRegex(RuntimeError, 'interruption'):
+            self.start()
+        store, _ = self.rows()
+        self.assertEqual(submission.job_rows(store), [])
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            selected = authority.work_selection(self.captures[1]['work_id'])
+            self.assertEqual(selected['selection']['job_id'], self.job)
+            self.assertIsNone(selected['activation'])
+            self.assertEqual(authority.project_work(self.captures[1]['work_id'])['phase'], 'parked')
+        with Authority.open(self.owned['authority_store']) as authority:
+            with self.assertRaisesRegex(Refusal, 'pending nomination'):
+                authority.session('baton.slaw').close(dict(work_id=self.captures[1]['work_id'], operation_id='close-pending', outcome='success',
+                    rationale='must not withdraw selection'))
+            with self.assertRaisesRegex(Refusal, 'nomination'):
+                authority.session('baton.slaw').start_phase(dict(work_id=self.captures[1]['work_id'], operation_id='phase-pending',
+                    to_route='impl', expect=None))
+        import contextlib
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(work_command.main(['show', '--instance', self.selector, '--work', self.captures[1]['work_id']]), 0)
+        shown = json.loads(output.getvalue())
+        self.assertEqual(shown['admission'], 'nominated-admission-incomplete')
+        self.assertEqual(shown['retained_request']['request']['task']['job_id'], self.job)
+        # Generic submission cannot bypass incomplete admission even with its exact document.
+        with self.assertRaisesRegex(ContractRefusal, 'incomplete'):
+            submission.submit(store, creation.resolution_of(store, self.job)['submission'])
+        taken = SimpleNamespace(authority_uuid=self.owned['authority_uuid'], store=self.owned['job_store'], control=self.owned['control_store'])
+        with ControlStore.open_readonly(self.owned['control_store'], incarnation='restarted-manager', clock=job_manager._utc_clock()) as control:
+            with mock.patch('tools.creation_ports.DeploymentDerivation.derived', side_effect=AssertionError('must reuse retained resolution')):
+                self.assertIsNotNone(job_manager._answer_requests(taken, store, control))
+        receipt = self.start()
+        child = subprocess.run([sys.executable, '-m', 'tools.job_manager', *self.start_argv()],
+            cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=45)
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(json.loads(child.stdout), receipt)
+        self.assertEqual(len(submission.job_rows(store)), 1)
+        self.assertEqual(len(submission.submission_rows(store)), 1)
+        self.parked(0)
+
+    def test_concurrent_exact_selection_and_conflicting_intent(self):
+        children = [subprocess.Popen([sys.executable, '-m', 'tools.job_manager', *self.start_argv()],
+            cwd=Path(__file__).resolve().parents[2], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+        answers = []
+        try:
+            for child in children:
+                out, err = child.communicate(timeout=45)
+                self.assertEqual(child.returncode, 0, err)
+                answers.append(json.loads(out))
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+        self.assertEqual(*answers)
+        with self.assertRaises(ContractRefusal):
+            self.start(task='Conflicting')
+        with self.assertRaisesRegex(ContractRefusal, 'already selected'):
+            self.start(job_id=str(uuid4()), request_file=str(Path(self.root, 'conflict.json')))
+        store, _ = self.rows()
+        self.assertEqual(len(submission.job_rows(store)), 1)
+        self.assertEqual(len(submission.submission_rows(store)), 1)
+        self.parked(0)
+
+    def test_remaining_admission_cuts_preserve_one_selection(self):
+        for cut in ('reservation', 'binding', 'activation', 'submission'):
+            with self.subTest(cut=cut):
+                self.job = str(uuid4())
+                self.request_file = str(Path(self.root, cut + '.json'))
+                with Authority.open(self.owned['authority_store']) as authority:
+                    self.captures[1] = authority.capture_work(self.owner, project_uuid=self.creation_project,
+                        source=self.source, display_name=cut, objective='Recover ' + cut,
+                        operation_id=str(uuid4()))
+                if cut == 'reservation':
+                    target, name = creation, '_reserved'
+                elif cut == 'binding':
+                    target, name = creation, '_bound'
+                elif cut == 'activation':
+                    target, name = Authority, 'activate_work_job'
+                else:
+                    target, name = submission, 'submit'
+                original = getattr(target, name)
+                def interrupt(*args, **kwargs):
+                    original(*args, **kwargs)
+                    raise RuntimeError('simulated interruption')
+                with mock.patch.object(target, name, interrupt), self.assertRaises(RuntimeError):
+                    self.start()
+                with mock.patch('tools.creation_ports.DeploymentDerivation.derived', side_effect=AssertionError('resolution changed')):
+                    receipt = self.start()
+                self.assertEqual(receipt, self.start())
+                self.assertEqual(receipt['work_id'], self.captures[1]['work_id'])
+                store, _ = self.rows()
+                self.assertEqual(len(submission.stages_of(store, self.job)), 2)
+                with Authority.open_readonly(self.owned['authority_store']) as authority:
+                    self.assertEqual(authority.work_selection(receipt['work_id'])['selection'], receipt['project_binding'])
+                self.parked(0)
+
+    def test_owner_gate_and_project_override_and_objective_are_preserved(self):
+        with mock.patch('tools.manual_job.os.getuid', return_value=os.getuid()+1), self.assertRaises((ContractRefusal, Refusal)):
+            self.start()
+        with self.assertRaises(ContractRefusal):
+            self.start(project=str(uuid4()))
+        with self.assertRaises(ContractRefusal):
+            self.start(statement='Changed objective')
+        self.parked(0)
+        self.parked(1)
+
+
+from tests.tools import test_connected_startup
+
+
+class JoinedNomination(test_connected_startup.ConnectedStartupCase):
+    capture_pair = NominationCase.capture_pair
+    start_argv = NominationCase.start_argv
+    start = NominationCase.start
+    parked = NominationCase.parked
+
+    def test_restart_selection_runs_one_implementation_then_independent_review(self):
+        from baton_v12.worker_manager import review_cycles
+        from baton_v12.job_manager import scheduler
+        held = self.deployment()
+        self.capture_pair()
+        self.ticked(held, rounds=3)
+        self.parked(0)
+        self.parked(1)
+        self.assertEqual(submission.job_rows(held['jobs']), [])
+        self.assertEqual(self.engine.starts, [])
+        # Commit selection but interrupt before binding/activation/submission.
+        bind = ProjectAdmission.bind
+        def interrupt(port, operands):
+            bind(port, operands)
+            raise RuntimeError('simulated stop after durable selection')
+        with mock.patch.object(ProjectAdmission, 'bind', interrupt), self.assertRaises(RuntimeError):
+            self.start()
+        self.ticked(held, rounds=3)
+        self.assertEqual(self.engine.starts, [])
+        held['composed'].close()
+        held['composed'] = None
+        taken = SimpleNamespace(authority_uuid=self.owned['authority_uuid'], store=self.owned['job_store'], control=self.owned['control_store'])
+        self.assertIsNotNone(job_manager._answer_requests(taken, held['jobs'], held['control']))
+        receipt = self.start()
+        self.adopted(held)
+        stage = self.driven(held, self.job)
+        implementation = stage['attempt_id']
+        work = self.captures[1]['work_id']
+        self.assertEqual(stage['work_id'], work)
+        self.assertNotEqual(work, creation.generated_work_id(self.owned['authority_uuid'], self.job))
+        task = self.delivered_task(held, implementation)
+        self.assertIn('Implement objective B', task)
+        self.assertIn(self.creation_project, task)
+        self.assertIn(work, task)
+        running = dict(held)  # The simulated container keeps its original mounted delivery.
+        # Restart with the original runtime still running; fresh client replays
+        # the receipt, and ordinary reconciliation must not launch another turn.
+        self.adopted(held)
+        child = subprocess.run([sys.executable, '-m', 'tools.job_manager', *self.start_argv()],
+            cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=45)
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(json.loads(child.stdout), receipt)
+        self.ticked(held, rounds=3)
+        self.assertEqual(len(self.engine.starts), 1)
+        # Use the recovered role preparation, then the ordinary result intake.
+        self.assertEqual(self.turn(running, 'implementation', implementation, self.job), 0)
+        self.assertEqual(len(self.produced), 1)
+        review = self.driven(held, self.job, kind='review')
+        reviewer = self.worker_of(held['composed'], 'review')
+        attachment = review_cycles.review_for_attempt(held['control'], attempt_id=review['attempt_id'],
+            generation=reviewer.stage.deployment.generation_of(review['attempt_id']))
+        checkpoint = review_cycles.checkpoint_of(held['control'], attachment['checkpoint_id'])
+        self.assertEqual(review['work_id'], work)
+        self.assertIn(self.creation_project, self.delivered_task(held, review['attempt_id']))
+        self.assertIn(work, self.delivered_task(held, review['attempt_id']))
+        self.assertEqual(creation.project_binding_of(held['jobs'], self.job)['project_uuid'], self.creation_project)
+        self._judging = self.reviewing_agent(checkpoint['evidence'], verdict='accepted')
+        self.assertEqual(self.turn(held, 'review', review['attempt_id'], self.job), 0)
+        self.driven(held, self.job, kind='review', want='completed')
+        self.assertEqual(len(self.engine.starts), 2)
+        self.assertEqual(len(self.produced), 1)
+        allocations = scheduler.allocation_rows(held['jobs'])
+        self.assertEqual(len(allocations), 2)
+        self.assertEqual({a['stage_id'] for a in allocations}, {self.job + '/implementation', self.job + '/review'})
+        self.assertEqual(len({a['canonical_principal'] for a in allocations}), 2)
+        self.assertEqual(len(submission.job_rows(held['jobs'])), 1)
+        self.assertEqual(len(submission.submission_rows(held['jobs'])), 1)
+        self.parked(0)

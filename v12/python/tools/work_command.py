@@ -298,6 +298,9 @@ VERBS = {"label-work": lambda taken: _mutate(taken, adding=True),
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "show":
+        from tools import work_show
+        return work_show.main(argv[1:])
     parser = argparse.ArgumentParser(
         prog="baton-v12-stack work",
         description="This deployment's Work labels: plain cross-cutting "
@@ -369,6 +372,7 @@ def main(argv=None):
         return _refused(str(refusal))
     except OSError as failure:
         return _refused(f"{type(failure).__name__}: {failure}")
+
 
 
 if __name__ == "__main__":                                  # pragma: no cover

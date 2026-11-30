@@ -467,6 +467,8 @@ def reserve(store, stage, *, excluded=None):
                                "episode": stage["episode"]})
 
     def perform(connection):
+        from .creation import require_nomination_admission
+        require_nomination_admission(connection, stage["job_id"])
         # W383215: THE WRITE-SIDE ADMISSION FENCE. The reservation is the
         # reserve-before-offer write, so a cancelled Job refused here issues
         # no offer whatever a projection taken a moment earlier owed.

@@ -67,6 +67,8 @@ def _submit_owned(store, owned, *, manual_execution=None):
         from . import manual
         for job in owned["jobs"]:
             job_id = job["job_id"]
+            from .creation import require_nomination_admission
+            require_nomination_admission(connection, job_id)
             if manual_execution is None:
                 manual.refuse_reserved(connection, job_id, submission_id)
             else:
