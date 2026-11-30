@@ -987,6 +987,25 @@ Status, monitor and TUI show NOT INTEGRATED with the candidate and reason, also
 with every service stopped. The accepted review, its verdict and the candidate
 stay readable; no stage, attempt, line, custody or verdict changes.
 
+**REV-9.** Owner ruling 2026-11-30 (VCS-independent ordinary Job integration):
+`record-integration` and DONE remain the owner operation and resulting status.
+The Job manager binds the current exact accepted verdict/candidate to a selected
+opaque target identity/revision and proof issued by its configured trusted adapter.
+Caller-asserted proof is not evidence. Repository object syntax, commands,
+ancestry and delta semantics belong inside that adapter. Existing Git exact-tree
+receipts, CLI usage, old data and exact retries remain compatible. A native
+non-Git proof can use opaque references without introducing a production backend.
+
+For Git advanced-target proof, retained trusted evidence establishes immutable
+reviewed base/candidate, possibly in a different repository. The selected branch
+must list the named target revision. The adapter verifies unchanged preimages
+for every touched path, exact additions/removals/modes/content and preservation
+of all unrelated target content by comparing the reconstructed complete result
+to the actual target. Unsupported or ambiguous histories refuse without a receipt.
+The operation never mutates the target repository or performs merge automation.
+One final disposition, owner authentication and byte-identical replay after restart
+continue to apply.
+
 ## 12. Failure, cancellation and recovery
 
 **REC-1.** Keep workflow, runtime, permission, provider invocation, artifact,

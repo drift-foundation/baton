@@ -63,7 +63,7 @@ def _job_headline(job, phases):
         # M386422: DONE comes only from the owner's recorded integration of
         # this Job's accepted candidate; the phase evidence and the verdict
         # stay readable beside it.
-        return DONE, ("Integrated as " + _status_text(integrated["target"]["commit"]) + " from accepted candidate "
+        return DONE, ("Integrated as " + _status_text(integrated["target"].get("revision", integrated["target"].get("commit"))) + " from accepted candidate "
                       + _status_text(integrated["candidate"]["head_object"]) + "; recorded by "
                       + _status_text(integrated["recorded_by"]["participant"]) + " at " + _status_text(integrated["recorded_at"]) + ".")
     declined = integration_declined(job)
@@ -199,7 +199,7 @@ def integration_receipt(job):
     if type(receipt) is not dict or receipt.get("job_id") != job.get("job_id"):
         return None
     target, candidate, actor = (_mapping(receipt.get(name)) for name in ("target", "candidate", "recorded_by"))
-    if not all(type(value) is str and value for value in (target.get("commit"), candidate.get("head_object"),
+    if not all(type(value) is str and value for value in (target.get("revision", target.get("commit")), candidate.get("head_object"),
                                                          actor.get("participant"), receipt.get("recorded_at"))):
         return None
     return receipt

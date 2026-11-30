@@ -1,0 +1,49 @@
+{
+ "head": "519db52337bae3b46a9a274b896d249af4474b86",
+ "scope": [
+  "v12/"
+ ],
+ "changed": [
+  {
+   "status": "??",
+   "path": "v12/python/src/baton_v12/integration/ordinary_proof.py",
+   "sha256": "093ae32f10a5eeee7916c3c03e97b81403e681c59c20a630aea9f2020680ae1a"
+  },
+  {
+   "status": "M",
+   "path": "v12/DESIGN.md",
+   "sha256": "0aaf2fbf02f02c5eeb176bf3fd805a0f8640854aeb0a0a275ab2b8aa7c49d740"
+  },
+  {
+   "status": "M",
+   "path": "v12/python/src/baton_v12/job_manager/job_integration.py",
+   "sha256": "928dbe181e689e1fce9af9bfa65a747554e31407d881c0dcc7d5fe195fe28566"
+  },
+  {
+   "status": "M",
+   "path": "v12/python/tests/job_manager/test_job_integration.py",
+   "sha256": "2d9342bd8daeebbdc01ac7e451c027c7b64f807df88f87c98a21cda5d73295f1"
+  },
+  {
+   "status": "M",
+   "path": "v12/python/tests/tools/test_owner_phase_start.py",
+   "sha256": "c1eb7852541e26d5ee3e418b4b5ec7a6e0d83a9ce345bf867225df3159c21c55"
+  },
+  {
+   "status": "M",
+   "path": "v12/python/tools/job_integration_command.py",
+   "sha256": "9059615629dd415ee9d46d8187b972e891e838d2f6755cd09278eccd4a45cf7a"
+  },
+  {
+   "status": "M",
+   "path": "v12/python/tools/job_observation.py",
+   "sha256": "3a0cdd9e7c6fe123d5b1f574083f10ec3acff8a50338dd0c5225252983026f3e"
+  }
+ ],
+ "changed_count": 7,
+ "inputs": [],
+ "consumed": [],
+ "consumed_count": 0,
+ "content_digest": "ce6214d899b66320585a6bcd7a68ad3d46da40d1c085cd3541d5e8aabc23a051",
+ "boundary": "HEAD plus the SHA-256 of every modified, added, deleted, renamed or untracked file under the scope, plus the SHA-256 of every non-ignored file of each declared consumed input whether changed or not; gitignored paths excluded; other paths outside the scope excluded; an absent declared input refuses"
+}

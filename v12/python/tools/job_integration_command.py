@@ -6,6 +6,12 @@ for an ordinary Job. W385263; W386746.
     manager decline-integration --instance <instance.json> --job <job_id>
         --candidate <accepted head commit> --reason <the owner's reason>
 
+Add --reference refs/heads/<branch> to verify the exact reviewed delta against
+an advanced target, using the accepted checkpoint's retained source repository.
+The branch must list --commit. This read-only proof rejects changed preimages,
+extra edits, lost intervening content and ambiguous histories. Omitting
+--reference preserves the existing exact-tree operation.
+
 W386746 (owner ruling 2026-11-28): decline-integration records that the Job's
 accepted candidate will NOT be integrated. It is final for the Job, bound to the
 Job, that candidate and the reason; an identical retry prints the original
@@ -46,23 +52,28 @@ def main(argv, *, clock=None, stream=None):
     parser.add_argument("--candidate", required=True, help="the accepted candidate's head commit, in full")
     parser.add_argument("--commit", help="record-integration: the existing target commit the candidate was integrated as")
     parser.add_argument("--repository", help="record-integration: absolute path of the target repository holding that commit")
+    parser.add_argument("--reference", help="record-integration: selected full branch ref for retained delta proof")
     parser.add_argument("--reason", help="decline-integration: the owner's reason, kept exactly")
     args = parser.parse_args(argv)
     if args.command == "record-integration" and (args.commit is None or args.repository is None or args.reason is not None):
         parser.error("record-integration takes --commit and --repository, and no --reason")
-    if args.command == "decline-integration" and (args.reason is None or args.commit is not None or args.repository is not None):
+    if args.command == "decline-integration" and (args.reason is None or args.commit is not None or args.repository is not None or args.reference is not None):
         parser.error("decline-integration takes --reason, and no --commit or --repository")
     selector = instance.read(args.instance)
     instance.verify(selector)
     actor = _owner_actor(selector, args.instance)
     target = job_integration.target_commit(args.repository, args.commit) if args.command == "record-integration" else None
+    if args.reference is not None:
+        target = {"repository": args.repository, "reference": args.reference, "revision": target["commit"]}
     clock = clock or _utc_clock()
     with JobStore.open(selector["job_store"], authority_uuid=selector["authority_uuid"],
                        incarnation="owner-integration", clock=clock) as store, \
             ControlStore.open_readonly(selector["control_store"], incarnation="owner-integration", clock=clock) as control:
         if args.command == "record-integration":
+            from baton_v12.integration.ordinary_proof import GitProofAdapter
             answer = job_integration.record(store, args.job, candidate=args.candidate, target=target, actor=actor,
-                                            operations=_ReadOnly(control), control=control)
+                                            operations=_ReadOnly(control), control=control,
+                                            adapter=GitProofAdapter(control, repository=args.repository))
         else:
             answer = job_integration.decline(store, args.job, candidate=args.candidate, reason=args.reason, actor=actor,
                                              operations=_ReadOnly(control), control=control)

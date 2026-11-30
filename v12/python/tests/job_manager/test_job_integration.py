@@ -43,6 +43,17 @@ PHASES = [{"stage_id": "job-a/implementation", "state": "completed", "attempt_id
           {"stage_id": "job-a/review", "state": "completed", "attempt_id": "attempt-review"}]
 
 
+class ExactTreeTestAdapter:
+    """Deterministic trusted capability for journal-only tests, not user proof."""
+    name = "test-exact-tree/1"
+
+    def prove(self, accepted, target):
+        if target["tree"] != accepted["tree_object"]:
+            raise ContractRefusal("refused", "precondition", "exact-tree integrations only")
+        return {"adapter": self.name, "verdict_id": accepted["verdict_id"],
+                "candidate": accepted["head_object"], "target": target, "evidence": "simulation"}
+
+
 class TheOwnerRecordsTheIntegrationOfItsAcceptedCandidate(JobManagerCase):
     def setUp(self):
         super().setUp()
@@ -54,7 +65,7 @@ class TheOwnerRecordsTheIntegrationOfItsAcceptedCandidate(JobManagerCase):
         with mock.patch.object(job_integration, "accepted_candidate",
                                return_value=(PHASES, accepted if accepted is not None else verdict())):
             return job_integration.record(self.jobs, "job-a", candidate=candidate, target={"commit": commit, "tree": tree},
-                                          actor=ACTOR, operations=Unobserved(), control=None)
+                                          actor=ACTOR, operations=Unobserved(), control=None, adapter=ExactTreeTestAdapter())
 
     def journal(self):
         return self.jobs._connection.execute("SELECT count(*) FROM operations WHERE kind=?",
@@ -63,11 +74,11 @@ class TheOwnerRecordsTheIntegrationOfItsAcceptedCandidate(JobManagerCase):
     def test_unfinished_phases_are_refused_by_the_real_precondition_and_record_nothing(self):
         with self.assertRaises(ContractRefusal) as refused:
             job_integration.record(self.jobs, "job-a", candidate=HEAD, target={"commit": "6540775d5f29bea86f71756486c092be9d0a3ccd", "tree": TREE},
-                                   actor=ACTOR, operations=Unobserved(), control=None)
+                                   actor=ACTOR, operations=Unobserved(), control=None, adapter=ExactTreeTestAdapter())
         self.assertIn("have not finished", str(refused.exception))
         with self.assertRaises(ContractRefusal) as unknown:
             job_integration.record(self.jobs, "job-z", candidate=HEAD, target={"commit": "6540775d5f29bea86f71756486c092be9d0a3ccd", "tree": TREE},
-                                   actor=ACTOR, operations=Unobserved(), control=None)
+                                   actor=ACTOR, operations=Unobserved(), control=None, adapter=ExactTreeTestAdapter())
         self.assertIn("no ordinary Job job-z", str(unknown.exception))
         self.assertEqual(self.journal(), 0)
         self.assertIsNone(job_integration.receipt_of(self.jobs, "job-a"))
@@ -138,7 +149,7 @@ class TheOwnerDeclinesTheIntegrationOfItsAcceptedCandidate(JobManagerCase):
     def record(self, store=None, commit=COMMIT):
         with mock.patch.object(job_integration, "accepted_candidate", return_value=(PHASES, verdict())):
             return job_integration.record(store or self.jobs, "job-a", candidate=HEAD, target={"commit": commit, "tree": TREE},
-                                          actor=ACTOR, operations=Unobserved(), control=None)
+                                          actor=ACTOR, operations=Unobserved(), control=None, adapter=ExactTreeTestAdapter())
 
     def journal(self, store=None):
         return (store or self.jobs)._connection.execute(
@@ -212,7 +223,7 @@ class TheOwnerDeclinesTheIntegrationOfItsAcceptedCandidate(JobManagerCase):
                     try:
                         if name == "record":
                             answers[name] = job_integration.record(store, "job-a", candidate=HEAD, target={"commit": COMMIT, "tree": TREE},
-                                                                   actor=ACTOR, operations=Unobserved(), control=None)
+                                                                   actor=ACTOR, operations=Unobserved(), control=None, adapter=ExactTreeTestAdapter())
                         else:
                             answers[name] = job_integration.decline(store, "job-a", candidate=HEAD,
                                                                     reason=REASON if name == "decline" else "another reason",
@@ -341,6 +352,251 @@ class TheTargetCommitMustExist(unittest.TestCase):
                                    (self.repository, "--all")):
             with self.subTest(repository=repository, commit=commit), self.assertRaises(ContractRefusal):
                 job_integration.target_commit(repository, commit)
+
+
+class OpaqueAdapter:
+    name = "deterministic-non-git/1"
+
+    def prove(self, accepted, target):
+        if target != {"identity": "opaque:target", "revision": "revision:after"}:
+            raise ContractRefusal("refused", "precondition", "unknown simulated target")
+        return {"adapter": self.name, "verdict_id": accepted["verdict_id"],
+                "candidate": accepted["head_object"], "target": target, "evidence": {"opaque": "proof:delta/applied"}}
+
+
+class NativeIntegrationProof(JobManagerCase):
+    """Real Git reads and owner CLI; simulated accepted-candidate/control readers.
+
+    Repositories, index, dirty worktree, mode changes, binary blobs and deletion
+    are real. The fake control readers supply only retained checkpoint identity.
+    """
+    def setUp(self):
+        super().setUp()
+        from pathlib import Path
+        from baton_v12.checkpoint_profiles import GIT_PROFILE
+        from baton_v12.contracts import digest
+        from baton_v12.integration.ordinary_proof import GitProofAdapter
+        self.room = tempfile.TemporaryDirectory(prefix="ordinary-proof-")
+        self.addCleanup(self.room.cleanup)
+        self.source = Path(self.room.name) / "source"
+        self.target = Path(self.room.name) / "target"
+        self.source.mkdir()
+        self.env = {"PATH": os.environ["PATH"], "HOME": self.room.name, "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                    "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+        self.git(self.source, "init", "-q", "-b", "main")
+        for path, data in {"edit": b"base\x00data", "delete": b"remove me", "mode": b"#!/bin/sh\n", "stable": b"unchanged"}.items():
+            (self.source / path).write_bytes(data)
+        self.base = self.commit(self.source)
+        self.git(self.source, "clone", "-q", str(self.source), str(self.target))
+        (self.source / "edit").write_bytes(b"reviewed\x00bytes\xff")
+        (self.source / "delete").unlink()
+        (self.source / "mode").chmod(0o755)
+        (self.source / "added").write_bytes(b"new\n")
+        self.head = self.commit(self.source)
+        self.git(self.source, "update-ref", "refs/checkpoints/reviewed", self.head)
+        self.tree = self.git(self.source, "rev-parse", "HEAD^{tree}")
+        self.accepted = verdict(base_object=self.base, head_object=self.head, tree_object=self.tree)
+        paths = ["added", "delete", "edit", "mode"]
+        self.evidence = {"base": self.base, "head": self.head, "tree": self.tree, "paths": paths,
+                         "path_set_digest": digest(paths), "profile": GIT_PROFILE, "reference": "refs/checkpoints/reviewed"}
+        self.eligible = {"line_id": "line-a", "checkpoint_id": "checkpoint-a", "verdict_id": "verdict-a",
+                         "checkpoint_digest": "sha256:retained", "evidence": self.evidence}
+        (self.target / "unrelated").write_bytes(b"intervening edit")
+        self.prior = self.commit(self.target)
+        self.apply()
+        self.revision = self.commit(self.target)
+        self.jobs = self.store()
+        self.addCleanup(self.jobs.close)
+        submit(self.jobs, submission())
+        self.adapter = GitProofAdapter(None, repository=str(self.target))
+        from baton_v12.worker_manager import review_cycles
+        for patch in (mock.patch.object(job_integration, "accepted_candidate", side_effect=lambda *a: (PHASES, dict(self.accepted))),
+                      mock.patch.object(review_cycles, "integration_checkpoint", side_effect=lambda *a: self.eligible),
+                      mock.patch.object(review_cycles, "line_of", return_value={"line_path": str(self.source)})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def git(self, repo, *args):
+        return subprocess.run(["git", "-C", str(repo), *args], env=self.env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self, repo):
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-qm", "fixture")
+        return self.git(repo, "rev-parse", "HEAD")
+
+    def apply(self):
+        for name in ("edit", "mode", "added"):
+            (self.target / name).write_bytes((self.source / name).read_bytes())
+        (self.target / "mode").chmod(0o755)
+        (self.target / "delete").unlink()
+
+    def selected(self):
+        return {"repository": str(self.target), "reference": "refs/heads/main", "revision": self.revision}
+
+    def record(self, **kwargs):
+        args = dict(candidate=self.head, target=self.selected(), actor=ACTOR, operations=Unobserved(),
+                    control=None, adapter=self.adapter)
+        args.update(kwargs)
+        return job_integration.record(self.jobs, "job-a", **args)
+
+    def snapshot(self):
+        import hashlib
+        return {str(path.relative_to(self.target)): (path.stat().st_mode, hashlib.sha256(path.read_bytes()).hexdigest())
+                for path in self.target.rglob("*") if path.is_file()}
+
+    def test_owner_cli_advanced_other_repository_readonly_and_restart_replay(self):
+        import contextlib
+        import io
+        import json
+        from tools import job_integration_command, manual_job
+        from baton_v12.worker_manager import ControlStore
+        # Dirty index and worktree must be irrelevant and byte-identical afterwards.
+        (self.target / "stable").write_bytes(b"staged unrelated data")
+        self.git(self.target, "add", "stable")
+        (self.target / "stable").write_bytes(b"unstaged unrelated data")
+        before = self.snapshot()
+        selector = {"job_store": self.job_path, "authority_uuid": UUID, "control_store": "simulation"}
+        argv = ["record-integration", "--instance", "/simulation.json", "--job", "job-a", "--candidate", self.head,
+                "--repository", str(self.target), "--commit", self.revision, "--reference", "refs/heads/main"]
+        self.jobs.close()
+        with mock.patch.object(job_integration_command.instance, "read", return_value=selector), \
+                mock.patch.object(job_integration_command.instance, "verify"), \
+                mock.patch.object(manual_job, "_owner_actor", return_value=ACTOR), \
+                mock.patch.object(ControlStore, "open_readonly", side_effect=lambda *a, **kw: contextlib.nullcontext(None)):
+            first, replay = io.StringIO(), io.StringIO()
+            job_integration_command.main(argv, clock=self.clock, stream=first)
+            # A retry replays without asking the adapter to reconstruct evidence.
+            with mock.patch.object(type(self.adapter), "prove", side_effect=AssertionError("replayed")):
+                job_integration_command.main(argv, clock=self.clock, stream=replay)
+            self.assertEqual(first.getvalue(), replay.getvalue())
+        receipt = json.loads(first.getvalue())
+        self.assertEqual(receipt["proof"]["evidence"]["method"], "reviewed-delta")
+        self.assertEqual(receipt["proof"]["verdict_id"], "verdict-a")
+        self.assertEqual(receipt["target"], self.selected())
+        self.assertEqual(self.snapshot(), before)
+        self.jobs = self.store(incarnation="reopened")
+        self.addCleanup(self.jobs.close)
+        document = status(self.jobs, Unobserved(), observed_at=NOW)
+        job = next(row for row in document["jobs"] if row["job_id"] == "job-a")
+        self.assertEqual(job_observation.job_view(document, job)["headline"], "DONE")
+        with self.assertRaises(ContractRefusal):
+            self.record(target={**self.selected(), "reference": "refs/heads/other"})
+        with self.assertRaises(ContractRefusal):
+            job_integration.decline(self.jobs, "job-a", candidate=self.head, reason="no", actor=ACTOR, operations=Unobserved(), control=None)
+
+    def test_preimage_changed_before_application_refuses(self):
+        self.git(self.target, "reset", "--hard", self.prior)
+        (self.target / "edit").write_bytes(b"other author")
+        self.commit(self.target)
+        self.apply()
+        self.revision = self.commit(self.target)
+        with self.assertRaisesRegex(ContractRefusal, "preimage"):
+            self.record()
+        self.assertIsNone(job_integration.receipt_of(self.jobs, "job-a"))
+
+    def test_complete_result_rejects_dropped_extra_content_mode_and_deletion(self):
+        for defect in ("drop", "extra", "mode", "delete", "data"):
+            with self.subTest(defect=defect):
+                self.git(self.target, "reset", "--hard", self.prior)
+                self.apply()
+                if defect == "drop":
+                    (self.target / "unrelated").unlink()
+                elif defect == "extra":
+                    (self.target / "extra").write_bytes(b"not reviewed")
+                elif defect == "mode":
+                    (self.target / "mode").chmod(0o644)
+                elif defect == "delete":
+                    (self.target / "delete").write_bytes(b"remove me")
+                else:
+                    (self.target / "edit").write_bytes(b"wrong data")
+                self.revision = self.commit(self.target)
+                with self.assertRaises(ContractRefusal):
+                    self.record()
+                self.assertIsNone(job_integration.receipt_of(self.jobs, "job-a"))
+
+    def test_wrong_target_verdict_fabrication_and_missing_evidence_refuse(self):
+        for target in ({**self.selected(), "reference": "refs/heads/absent"},
+                       {**self.selected(), "repository": str(self.source)},
+                       {**self.selected(), "proof": {"asserted": True}}):
+            with self.subTest(target=target), self.assertRaises(ContractRefusal):
+                self.record(target=target)
+        with self.assertRaises(ContractRefusal):
+            self.record(adapter=None)
+        self.eligible["verdict_id"] = "wrong"
+        with self.assertRaises(ContractRefusal):
+            self.record()
+        self.eligible["verdict_id"] = "verdict-a"
+        self.git(self.source, "update-ref", "-d", "refs/checkpoints/reviewed")
+        with self.assertRaises(ContractRefusal):
+            self.record()
+        self.assertIsNone(job_integration.receipt_of(self.jobs, "job-a"))
+
+    def test_merge_application_is_unsupported(self):
+        tree = self.git(self.target, "rev-parse", "HEAD^{tree}")
+        merge = self.git(self.target, "commit-tree", tree, "-p", self.prior, "-p", self.base, "-m", "ambiguous")
+        self.git(self.target, "update-ref", "refs/heads/main", merge)
+        self.revision = merge
+        with self.assertRaisesRegex(ContractRefusal, "parent"):
+            self.record()
+
+    def test_old_exact_tree_git_path_still_works(self):
+        from baton_v12.integration.ordinary_proof import GitProofAdapter
+        receipt = self.record(target={"commit": self.head, "tree": self.tree},
+                              adapter=GitProofAdapter(None, repository=str(self.source)))
+        self.assertEqual(receipt["target"], {"commit": self.head, "tree": self.tree})
+        self.assertEqual(receipt["proof"]["evidence"]["method"], "exact-tree")
+
+    def test_adapter_answer_must_bind_the_current_verdict_candidate_and_target(self):
+        for member, value in (("verdict_id", "another-verdict"), ("candidate", "another-candidate"),
+                              ("target", {"revision": "elsewhere"}), ("adapter", "unconfigured")):
+            with self.subTest(member=member):
+                answer = {"adapter": self.adapter.name, "verdict_id": "verdict-a", "candidate": self.head,
+                          "target": self.selected(), "evidence": "simulated malformed adapter answer"}
+                answer[member] = value
+                with mock.patch.object(self.adapter, "prove", return_value=answer), self.assertRaises(ContractRefusal):
+                    self.record()
+        self.assertIsNone(job_integration.receipt_of(self.jobs, "job-a"))
+
+    def test_historical_receipt_replays_without_a_new_proof_or_byte_changes(self):
+        from baton_v12.job_manager.store import job_signature
+        target = {"commit": self.head, "tree": self.tree}
+        operation = job_integration.operation_of("job-a")
+        signature = job_signature(job_integration.KIND, {"job_id": "job-a", "candidate": self.head, "commit": self.head})
+        old = {"job_id": "job-a", "action": "record-integration", "operation_id": operation,
+               "recorded_at": NOW, "recorded_by": ACTOR, "candidate": self.accepted, "target": target, "phases": PHASES}
+        self.jobs.transact(operation, job_integration.KIND, signature, lambda connection: old)
+        self.jobs.close()
+        self.jobs = self.store(incarnation="historical-restart")
+        self.addCleanup(self.jobs.close)
+        self.assertEqual(self.record(target=target, adapter=None), old)
+        self.assertNotIn("proof", job_integration.receipt_of(self.jobs, "job-a"))
+
+    def test_owner_cli_authentication_failure_records_nothing(self):
+        from tools import job_integration_command, manual_job
+        argv = ["record-integration", "--instance", "/simulation.json", "--job", "job-a", "--candidate", self.head,
+                "--repository", str(self.target), "--commit", self.revision, "--reference", "refs/heads/main"]
+        with mock.patch.object(job_integration_command.instance, "read", return_value={}), \
+                mock.patch.object(job_integration_command.instance, "verify"), \
+                mock.patch.object(manual_job, "_owner_actor", side_effect=ContractRefusal("refused", "precondition", "not owner")), \
+                mock.patch.object(type(self.adapter), "prove", side_effect=AssertionError("unauthenticated proof")):
+            with self.assertRaisesRegex(ContractRefusal, "not owner"):
+                job_integration_command.main(argv)
+        self.assertIsNone(job_integration.receipt_of(self.jobs, "job-a"))
+
+    def test_opaque_references_use_the_generic_decision_path(self):
+        self.accepted.update(base_object="base:opaque", head_object="candidate:opaque", tree_object="content:opaque")
+        selected = {"identity": "opaque:target", "revision": "revision:after"}
+        receipt = self.record(candidate="candidate:opaque", target=selected, adapter=OpaqueAdapter())
+        self.assertEqual(receipt["proof"]["evidence"], {"opaque": "proof:delta/applied"})
+        self.assertEqual(receipt["candidate"]["base_object"], "base:opaque")
+        self.jobs.close()
+        self.jobs = self.store(incarnation="opaque-restart")
+        self.addCleanup(self.jobs.close)
+        self.assertEqual(self.record(candidate="candidate:opaque", target=selected, adapter=OpaqueAdapter()), receipt)
+        document = status(self.jobs, Unobserved(), observed_at=NOW)
+        self.assertEqual(job_observation.job_view(document, document["jobs"][0])["headline"], "DONE")
 
 
 if __name__ == "__main__":

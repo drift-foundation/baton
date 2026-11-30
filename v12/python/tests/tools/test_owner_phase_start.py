@@ -833,6 +833,9 @@ class OwnerPhaseStart(native.HandoffJobCase):
         args = dict(candidate=verdict['head_object'],
                     target={'commit': verdict['head_object'], 'tree': verdict['tree_object']},
                     actor={'participant': native.OWNER, 'principal': 'owner'}, operations=self.ops, control=self.control)
+        from baton_v12.integration.ordinary_proof import GitProofAdapter
+        from baton_v12.worker_manager import review_cycles
+        args['adapter'] = GitProofAdapter(self.control, repository=review_cycles.line_of(self.control, verdict['line_id'])['line_path'])
         receipt = job_integration.record(self.job, 'job-a', **args)
         with self.assertRaisesRegex(ContractRefusal, 'final owner integration disposition'):
             self.select('review', 'after-integration')
@@ -904,11 +907,15 @@ class OwnerPhaseStart(native.HandoffJobCase):
                 calls.append(value)
                 self.select('review', 'wins-integration-race')
             return value
+        from baton_v12.integration.ordinary_proof import GitProofAdapter
+        from baton_v12.worker_manager import review_cycles
+        repository = review_cycles.line_of(self.control, verdict['line_id'])['line_path']
         with mock.patch.object(job_integration, 'accepted_candidate', side_effect=racing):
             with self.assertRaises(ContractRefusal):
                 job_integration.record(self.job, 'job-a', candidate=verdict['head_object'],
                     target={'commit': verdict['head_object'], 'tree': verdict['tree_object']},
-                    actor={'participant': native.OWNER, 'principal': 'owner'}, operations=self.ops, control=self.control)
+                    actor={'participant': native.OWNER, 'principal': 'owner'}, operations=self.ops, control=self.control,
+                    adapter=GitProofAdapter(self.control, repository=repository))
         self.assertIsNone(job_integration.receipt_of(self.job, 'job-a'))
 
     def test_committed_owner_disposition_wins_race_and_replays_unchanged(self):

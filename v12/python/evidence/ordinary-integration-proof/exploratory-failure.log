@@ -1,0 +1,72 @@
+ERROR: test_project_binding_failure_preserves_approval_and_recovers_original_job (tests.tools.test_owner_phase_start.InstalledFieldShape.test_project_binding_failure_preserves_approval_and_recovers_original_job)
+Real creation, publication decision, rejected project binding and Start.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/output/v12/python/tools/instance.py", line 241, in read
+    document = json.loads(place.read_bytes())
+                          ~~~~~~~~~~~~~~~~^^
+  File "/usr/lib/python3.13/pathlib/_abc.py", line 625, in read_bytes
+    with self.open(mode='rb') as f:
+         ~~~~~~~~~^^^^^^^^^^^
+  File "/usr/lib/python3.13/pathlib/_local.py", line 539, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/scratch/v12-w71917-plc2foxd/publication-instance/instance.json'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/output/v12/python/tests/tools/test_owner_phase_start.py", line 810, in test_project_binding_failure_preserves_approval_and_recovers_original_job
+    job_id = case.failed_at_publication()
+  File "/output/v12/python/tests/job_manager/test_publication_recovery_execution.py", line 6118, in failed_at_publication
+    job_id = self.created()
+  File "/usr/lib/python3.13/unittest/mock.py", line 1169, in __call__
+    return self._mock_call(*args, **kwargs)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/unittest/mock.py", line 1173, in _mock_call
+    return self._execute_mock_call(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/unittest/mock.py", line 1234, in _execute_mock_call
+    result = effect(*args, **kwargs)
+  File "/output/v12/python/tests/tools/test_owner_phase_start.py", line 808, in create
+    return created()
+  File "/output/v12/python/tests/job_manager/test_publication_recovery_execution.py", line 6054, in created
+    code, answer = self.cli(
+                   ~~~~~~~~^
+        "--store", self.places["job_store"], "--incarnation", "cli-1",
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    ...<6 lines>...
+        "--acceptance", "The harness passes.",
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        "--work-scope", "harness.py", clocked=False)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/unittest/mock.py", line 1169, in __call__
+    return self._mock_call(*args, **kwargs)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/unittest/mock.py", line 1173, in _mock_call
+    return self._execute_mock_call(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/unittest/mock.py", line 1234, in _execute_mock_call
+    result = effect(*args, **kwargs)
+  File "/output/v12/python/tests/tools/test_owner_phase_start.py", line 806, in selected
+    return cli(*args, **kw)
+  File "/output/v12/python/tests/job_manager/test_publication_recovery_execution.py", line 6033, in cli
+    code = job_manager.main(list(argv), stream=said, **named)
+  File "/output/v12/python/tools/job_manager.py", line 1737, in main
+    return taken.run(taken, clock or _utc_clock(), stream if stream is not None else sys.stdout)
+           ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/output/v12/python/tools/job_manager.py", line 873, in _create
+    project_catalog._authenticate(instance.read(selector_path), selector_path)
+                                  ~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+  File "/output/v12/python/tools/instance.py", line 243, in read
+    raise InstanceRefusal(
+        "there is no instance at " + str(place) + ". `just bootstrap "
+        "<inputs.json> <destination>` prepares one and writes it there.")
+tools.instance.InstanceRefusal: there is no instance at /scratch/v12-w71917-plc2foxd/publication-instance/instance.json. `just bootstrap <inputs.json> <destination>` prepares one and writes it there.
+
+----------------------------------------------------------------------
+Ran 176 tests in 84.876s
+
+FAILED (errors=1)
+error: Recipe `test-one` failed with exit code 1
+error: Recipe `test-one` failed on line 22 with exit code 1
