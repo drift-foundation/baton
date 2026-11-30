@@ -105,9 +105,17 @@ class DeploymentDerivation:
         """
         held = self.held()
         producer = None
+        choices = {}
+        diversity = None
         if isinstance(selection, dict):
             selection = dict(selection)
             producer = selection.pop("implementation_worker", None)
+            choices = selection.pop("eligible_profiles", {})
+            diversity = selection.pop("provider_diversity", None)
+            if type(choices) is not dict or set(choices) - {"implementation", "review"}:
+                raise BindingRefusal("eligible_profiles must map implementation/review to installed profile names")
+            if diversity not in (None, "preferred", "required"):
+                raise BindingRefusal("provider_diversity must be preferred or required")
         lanes = {}
         for kind in self._kinds:
             found = [one for one in held["workers"]
@@ -129,13 +137,20 @@ class DeploymentDerivation:
                     f"with a {kind} stage that no worker can serve would "
                     f"never run. Install one before creating a Job that owes "
                     f"that stage")
+            if kind in choices:
+                names = choices[kind]
+                if type(names) is not list or not names or any(type(name) is not str for name in names) or len(set(names)) != len(names):
+                    raise BindingRefusal("eligible profile names must be a nonempty unique list")
+                found = [one for one in found if one["deployment"]["profile_name"] in names]
+                if set(names) != {one["deployment"]["profile_name"] for one in found}:
+                    raise BindingRefusal("requested profile is not installed for this role")
             lanes[kind] = found
         answer = {"work_id": self._agreed(lanes, self._work_of, "the Work"),
                   "input_digest": self._agreed(lanes, self._input_of,
                                                "the submitted input"),
                   "policy_digest": self._agreed(lanes, self._policy_of,
                                                 "the submitted policy"),
-                  "profiles": {kind: self._profile(kind, found)
+                  "profiles": {kind: self._profile_choices(kind, found, choices, diversity)
                                for kind, found in lanes.items()},
                   # W385331 C1: WHAT EACH LANE ACTUALLY DECLARES, the
                   # installed manifest's own outputs per worker, so the Job
@@ -274,6 +289,17 @@ class DeploymentDerivation:
                 + f". A Job carries one {what} and this port will not choose "
                 f"one of them for it")
         return next(iter(seen))
+
+    def _profile_choices(self, kind, found, choices, diversity):
+        if kind not in choices:
+            answer = self._profile(kind, found)
+        else:
+            profiles = sorted({(one["deployment"]["profile_name"], one["deployment"]["profile_digest"]) for one in found})
+            entries = [dict(profile_name=name, profile_digest=value) for name, value in profiles]
+            answer = dict(entries[0], eligible_profiles=entries)
+        if kind == "review" and diversity is not None:
+            answer["provider_diversity"] = diversity
+        return answer
 
     def _profile(self, kind, found):
         named = {(one["deployment"]["profile_name"],

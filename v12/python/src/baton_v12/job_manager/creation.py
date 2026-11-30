@@ -490,7 +490,7 @@ def _asked(request):
         required=("schema", "task", "source_selection", "scope",
                   "acceptance"),
         optional=("template", "overrides", "control", "verification",
-                  "labels", "implementation_worker", "work_route", "project_uuid", "capture"))
+                  "labels", "implementation_worker", "work_route", "project_uuid", "capture", "eligible_profiles", "provider_diversity"))
     if taken["schema"] not in (templates.REQUEST_SCHEMA, PROJECT_REQUEST_SCHEMA, START_REQUEST_SCHEMA):
         _refuse(f"an ordinary Job creation request is "
                 f"{name_value(templates.REQUEST_SCHEMA)}, the resolver's own "
@@ -725,6 +725,9 @@ def _resolved(asked, derivation, held=None):
         selection["team_uuid"] = asked["request"]["capture"]["team_uuid"]
     if "implementation_worker" in asked["request"]:
         selection["implementation_worker"] = asked["request"]["implementation_worker"]
+    for key in ("eligible_profiles", "provider_diversity"):
+        if key in asked["request"]:
+            selection[key] = asked["request"][key]
     if asked.get("verification") is not None:
         selection["verification"] = list(asked["verification"])
     derived = (_derived(derivation, selection=selection) if held is None
@@ -735,6 +738,8 @@ def _resolved(asked, derivation, held=None):
     request.pop("capture", None)
     del request["source_selection"]
     request.pop("implementation_worker", None)
+    request.pop("eligible_profiles", None)
+    request.pop("provider_diversity", None)
     request.pop("work_route", None)
     # THE VERIFICATION IS THE TASK'S, NOT THE RESOLUTION'S: it reached the
     # worker through the composed task bytes above and is inside the Job's
@@ -792,7 +797,7 @@ def _derived(derivation, selection=None):
     for kind in profiles:
         one = boundaries.document(profiles[kind],
                                   f"the derived {kind} runtime profile",
-                                  required=PROFILE_MEMBERS)
+                                  required=PROFILE_MEMBERS, optional=("eligible_profiles", "provider_diversity"))
         for member in PROFILE_MEMBERS:
             boundaries.text(one[member], f"a derived {member}")
     if present:

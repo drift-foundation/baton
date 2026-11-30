@@ -863,8 +863,9 @@ def _configuration(configuration):
 
 def _profile(kind, entry):
     taken = boundaries.document(entry, f"the {kind} runtime profile",
-                                required=PROFILE_MEMBERS)
-    return {"profile_name": boundaries.text(taken["profile_name"],
+                                required=PROFILE_MEMBERS, optional=("eligible_profiles", "provider_diversity"))
+    from .profile_choices import own as choices
+    return {**choices(taken), "profile_name": boundaries.text(taken["profile_name"],
                                             "a requested profile name"),
             "profile_digest": boundaries.text(taken["profile_digest"],
                                               "a requested profile digest")}
@@ -1074,6 +1075,7 @@ def _stages(definition, task, profiles):
                     f"cannot supply one and a Job must not invent one")
         profile = profiles[kind]
         held.append({
+            **{key: profile[key] for key in ("eligible_profiles", "provider_diversity") if key in profile},
             "role": role["role"],
             "kind": kind,
             "stage_id": documents.stage_id(job_id, kind),
@@ -1115,7 +1117,7 @@ def _submission(definition, task, source, scope, stages, overrides,
              # whole selected scope here was exactly that grant.
              "test_scope": list(scope["tests"]),
              "terminal_policy": definition["terminal_policy"],
-             "stages": [{"kind": stage["kind"], "work_id": stage["work_id"],
+             "stages": [{**{key: stage[key] for key in ("eligible_profiles", "provider_diversity") if key in stage}, "kind": stage["kind"], "work_id": stage["work_id"],
                          "profile_name": stage["profile_name"],
                          "profile_digest": stage["profile_digest"],
                          "depends_on": [dict(gate)
@@ -1273,7 +1275,7 @@ def owned_resolution(resolution):
                 f"{documents.MAX_STAGES}")
     for one in stages:
         stage = boundaries.document(one, "a resolved stage",
-                                    required=RESOLVED_STAGE_MEMBERS)
+                                    required=RESOLVED_STAGE_MEMBERS, optional=("eligible_profiles", "provider_diversity"))
         if stage["kind"] not in documents.STAGE_KINDS:
             _refuse(f"a resolved stage's kind is one of "
                     f"{', '.join(documents.STAGE_KINDS)}; this is "
@@ -1477,7 +1479,7 @@ def _configuration_of(resolution):
     return {"schema": CONFIGURATION_SCHEMA,
             "default_template": resolution["template"]["version"],
             "profiles": {stage["kind"]:
-                         {"profile_name": stage["profile_name"],
+                         {**{key: stage[key] for key in ("eligible_profiles", "provider_diversity") if key in stage}, "profile_name": stage["profile_name"],
                           "profile_digest": stage["profile_digest"]}
                          for stage in resolution["stages"]}}
 

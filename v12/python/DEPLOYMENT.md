@@ -2114,3 +2114,43 @@ Settlement neither cancels the Job nor starts/reopens a phase. If another attemp
 is wanted, issue a separate deliberate `manager start-phase` after settlement;
 that operation retains its own admission, custody and authority checks. The older
 `settle-stopped` and `settlement-remove` commands retain their existing contracts.
+
+### Job role assignment (SCH-3a)
+
+Ordinary `manager create` and `manager start-work` accept repeated
+`--implementation-profile NAME` and `--review-profile NAME` operands. Names must
+be installed for that role. The admission freezes their exact profile digests;
+when omitted, the existing single-profile requirement is unchanged. Use
+`--provider-diversity preferred|required` to state the review requirement.
+Different subscriptions to one provider do not satisfy `required`. Preference
+ranks available cross-provider reviewers first, then permits same-provider
+independent reviewers. Exact profile, principal and context restrictions still
+apply. Pool separation labels never grant a fallback.
+
+The first allocation binds a worker to the Job and role. Corrections and manager
+restarts keep that binding and wait when its worker is occupied or unavailable.
+New assignments choose the least recently assigned eligible available worker,
+with never-assigned workers first and stable worker ID breaking timestamp ties.
+Continuation does not advance that timestamp. Worker/principal capacity remains
+exclusive; subscription references are not capacity slots.
+
+The authenticated installing owner can change one role after the old role's
+allocations have settled:
+
+```sh
+baton-v12-stack manager reassign-worker --instance /absolute/instance.json \
+  --job JOB_UUID --role review --expected-worker OLD_WORKER \
+  --worker NEW_WORKER --operation UNIQUE_OPERATION_ID
+```
+
+Retain these operands before dispatch. Exact retries authenticate again and
+return the original receipt; changed operands refuse. The expected old worker
+fences stale decisions. Live or recovery-required reservations refuse the act.
+The target must satisfy the frozen profile and hard independence requirements.
+Reassignment changes no source, Work, other role, prior attempt or retained
+context. Context restoration still validates producer, principal, profile and
+exclusive use through the existing context owner.
+
+Ordinary project admission and its explicit source-worker binding remain in
+force. Decoupling project source selection from the configured source worker is
+a separate follow-up, not an implicit effect of role reassignment.

@@ -103,7 +103,7 @@ def check_authority(value, *, what):
 # constraint is the only thing that moves -- which is why `REBUILT_OBJECTS`
 # names them and `store._created_name` is told, instead of this step
 # pretending to be a create.
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 # W197661 review 2026-09-18T02-59-56Z [R2]: `deferrals` was in `SCHEMA` and in
 # the migration and NOT here, and `JobStore`'s required-table validation reads
@@ -115,7 +115,7 @@ TABLES = ("meta", "operations", "submissions", "jobs",
           "receipts", "deferrals", "fresh_attempts", "template_jobs",
           "pool_generations",
           "pool_workers", "stage_allocations", "worker_affinity",
-          "manual_jobs", "manual_phases", "creation_requests")
+          "manual_jobs", "manual_phases", "creation_requests", "role_assignments", "assignment_history")
 
 OPERATION_STATES = ("committed", "refused")
 
@@ -1624,3 +1624,24 @@ AFFINITY_COLUMNS = {
     "development_line": Column("text"), "lane": Column("text"),
     "worker_id": Column("identity"), "recorded_at": Column("instant"),
 }
+
+# SCH-3a: Job/role identity is distinct from execution capacity and context.
+_ASSIGNMENTS = """
+CREATE TABLE role_assignments (
+  job_id TEXT NOT NULL REFERENCES jobs(job_id),
+  role TEXT NOT NULL,
+  worker_id TEXT NOT NULL,
+  participant TEXT NOT NULL,
+  canonical_principal TEXT NOT NULL,
+  PRIMARY KEY (job_id, role)
+);
+CREATE TABLE assignment_history (
+  sequence INTEGER PRIMARY KEY,
+  job_id TEXT NOT NULL REFERENCES jobs(job_id),
+  role TEXT NOT NULL,
+  worker_id TEXT NOT NULL,
+  assigned_at TEXT NOT NULL
+);
+"""
+SCHEMA += _ASSIGNMENTS
+MIGRATIONS[14] = _ASSIGNMENTS

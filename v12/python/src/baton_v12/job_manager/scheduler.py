@@ -12,7 +12,7 @@ from ..contracts import ContractRefusal, canonical_text, digest
 from ..contracts.errors import name_value
 from ..worker_manager import boundaries
 from .store import job_signature
-from . import cancellation, documents, job_control
+from . import cancellation, documents, job_control, profile_choices
 
 __all__ = ["ALLOCATION_STATES", "INTEGRATION_COMPLETED", "LANES", "POOL_SCHEMA",
            "ORDINARY_POOL_SCHEMA", "POOL_SCHEMAS", "ORDINARY_LANES",
@@ -103,7 +103,7 @@ def own_pool(document):
     owned = []
     for entry in workers:
         worker = boundaries.document(entry, "a configured worker",
-                                     required=WORKER_MEMBERS)
+                                     required=WORKER_MEMBERS, optional=("provider",))
         worker_id = boundaries.identity(worker["worker_id"], "a worker id")
         lane = worker["lane"]
         if lane not in admitted_lanes:
@@ -138,7 +138,7 @@ def own_pool(document):
                 _refuse(f"worker {name_value(worker_id)} repeats eligible kind "
                         f"{name_value(kind)}")
             allowed.append(kind)
-        owned.append({"worker_id": worker_id, "lane": lane,
+        owned.append({**({"provider": boundaries.text(worker["provider"], "worker provider")} if "provider" in worker else {}), "worker_id": worker_id, "lane": lane,
                       "participant": participant,
                       "profile_name": profile_name,
                       "profile_digest": profile_digest,
@@ -197,6 +197,8 @@ def active_pool_document(store):
 
 def effective_stage(stage, pool, allocation=None):
     """An explicitly upgraded stage keeps the profile of every already reserved attempt."""
+    if allocation is not None and "eligible_profiles" in stage:
+        return profile_choices.selected(stage, dict(profile_name=allocation["worker_profile_name"], profile_digest=allocation["worker_profile_digest"]))
     change = pool.get("stage_image_upgrades", {}).get(stage["stage_id"])
     if not change or (stage["kind"], stage["profile_name"], stage["profile_digest"]) != (
             change["kind"], change["original_name"], change["original_digest"]):
@@ -488,16 +490,20 @@ def reserve(store, stage, *, excluded=None):
         generation = generation["generation"]
         lane = _lane(stage["kind"])
         workers = [dict(row) for row in connection.execute(
-            "SELECT * FROM pool_workers WHERE generation = ? AND lane = ? "
-            "AND profile_name = ? AND profile_digest = ? ORDER BY worker_id",
-            (generation, lane, stage["profile_name"], stage["profile_digest"]))
-            if stage["kind"] in json.loads(row["eligible_kinds"])]
+            "SELECT * FROM pool_workers WHERE generation = ? AND lane = ? ORDER BY worker_id",
+            (generation, lane))
+            if stage["kind"] in json.loads(row["eligible_kinds"])
+            and profile_choices.matches(stage, row["profile_name"], row["profile_digest"])]
         excluded_workers, excluded_participants, excluded_principals = \
             _exclusions(connection, stage, excluded)
         eligible = [worker for worker in workers
                     if worker["worker_id"] not in excluded_workers
                     and worker["participant"] not in excluded_participants
                     and worker["canonical_principal"] not in excluded_principals]
+        ranks, hard_excluded = provider_ranking(store, stage, workers)
+        eligible = [worker for worker in eligible if worker["worker_id"] not in hard_excluded]
+        if not eligible and (role_assignment(store, stage["job_id"], stage["kind"]) or stage.get("provider_diversity") == "required"):
+            raise ContractRefusal("refused", "precondition", "bound worker or required independent provider unavailable")
         if not eligible:
             raise ContractRefusal(
                 "policy", "profile-uncertified",
@@ -520,15 +526,26 @@ def reserve(store, stage, *, excluded=None):
                 f"stage {name_value(stage['stage_id'])} has eligible {lane} "
                 f"workers but every effective worker/principal capacity is "
                 f"reserved or recovery-required")
-        affinity = connection.execute(
-            "SELECT worker_id FROM worker_affinity WHERE development_line = ? "
-            "AND lane = ?", (stage["work_id"], lane)).fetchone()
-        preferred = affinity["worker_id"] if affinity is not None else None
-        selected = next((worker for worker in available
-                         if worker["worker_id"] == preferred), available[0])
-        outcome = ("initial" if preferred is None else
-                   ("preferred" if selected["worker_id"] == preferred
-                    else "fallback"))
+        binding = role_assignment(store, stage["job_id"], stage["kind"])
+        preferred = binding["worker_id"] if binding else None
+        if binding:
+            available = [worker for worker in available if all(worker[key] == binding[key]
+                         for key in ("worker_id", "participant", "canonical_principal"))]
+            if not available:
+                raise ContractRefusal("refused", "precondition", "bound worker unavailable; wait or explicitly reassign this Job role")
+        else:
+            last = {row["worker_id"]: row["last_assigned"] for row in connection.execute(
+                "SELECT worker_id, MAX(assigned_at) AS last_assigned FROM assignment_history GROUP BY worker_id")}
+            # Historical stores have no assignment_history rows. Their first
+            # allocation per Job role remains an assignment, never "unused".
+            for row in connection.execute(
+                    "SELECT a.worker_id, MAX(a.reserved_at) AS last_assigned FROM stage_allocations a "
+                    "WHERE a.rowid IN (SELECT MIN(a0.rowid) FROM stage_allocations a0 JOIN stages s USING(stage_id) GROUP BY s.job_id, s.kind) GROUP BY a.worker_id"):
+                last[row["worker_id"]] = max(last.get(row["worker_id"], ""), row["last_assigned"])
+            available.sort(key=lambda worker: (ranks.get(worker["worker_id"], 0),
+                           last.get(worker["worker_id"], ""), worker["worker_id"]))
+        selected = available[0]
+        outcome = "preferred" if binding else "initial"
         reserved_at = store._now()
         connection.execute(
             "INSERT INTO stage_allocations (assignment_id, stage_id, episode, "
@@ -538,11 +555,8 @@ def reserve(store, stage, *, excluded=None):
             (assignment_id, stage["stage_id"], stage["episode"], generation,
              selected["worker_id"], lane, selected["participant"],
              selected["canonical_principal"], preferred, outcome, reserved_at))
-        if affinity is None:
-            connection.execute(
-                "INSERT INTO worker_affinity (development_line, lane, worker_id, "
-                "recorded_at) VALUES (?, ?, ?, ?)",
-                (stage["work_id"], lane, selected["worker_id"], reserved_at))
+        if binding is None:
+            bind_role(connection, stage, selected, reserved_at)
         return allocation_of(store, assignment_id)
 
     return store.transact(operation_id, "allocation.reserve", signature,
@@ -1032,6 +1046,7 @@ class PooledManagerOperations:
                     "erase the reserve-before-offer and participant binding",
                     durable=True)
             return intent
+        intent = stage_intent(effective_stage(stage, active_pool_document(self.store), allocation), publication_recovery.stage_job(self.store, stage, job))
         intent["participant"] = allocation["participant"]
         return intent
 
@@ -1058,7 +1073,7 @@ class PooledManagerOperations:
         worker = self.workers[(allocation["generation"],
                                allocation["worker_id"])]
         try:
-            return worker.admit(stage, job)
+            return worker.admit(effective_stage(stage, active_pool_document(self.store), allocation), job)
         except ContractRefusal as refusal:
             if refusal.durable and not self._offer_exists(stage):
                 # DURABLE IS NOT "NO OFFER EXISTS", which is W71877's review
@@ -1156,3 +1171,70 @@ class PooledManagerOperations:
             close = getattr(worker, "close", None)
             if close is not None:
                 close()
+
+
+def role_assignment(store, job_id, role):
+    row = store._connection.execute("SELECT * FROM role_assignments WHERE job_id=? AND role=?", (job_id, role)).fetchone()
+    if row is not None:
+        return dict(row)
+    # Preserve existing executions on upgrade rather than electing a successor.
+    row = store._connection.execute("SELECT a.worker_id, a.participant, a.canonical_principal FROM stage_allocations a JOIN stages s USING (stage_id) WHERE s.job_id=? AND s.kind=? ORDER BY a.rowid LIMIT 1", (job_id, role)).fetchone()
+    return dict(row, job_id=job_id, role=role) if row else None
+
+
+def bind_role(connection, stage, worker, now):
+    connection.execute("INSERT INTO role_assignments (job_id, role, worker_id, participant, canonical_principal) VALUES (?, ?, ?, ?, ?) ON CONFLICT(job_id, role) DO UPDATE SET worker_id=excluded.worker_id, participant=excluded.participant, canonical_principal=excluded.canonical_principal",
+                       (stage["job_id"], stage["kind"], worker["worker_id"], worker["participant"], worker["canonical_principal"]))
+    connection.execute("INSERT INTO assignment_history (job_id, role, worker_id, assigned_at) VALUES (?, ?, ?, ?)",
+                       (stage["job_id"], stage["kind"], worker["worker_id"], now))
+
+
+def reassign(store, *, operation_id, job_id, role, worker_id, expected_worker_id, actor, excluded=None, expected_generation=None):
+    """Trusted owner-command leaf. Caller authenticates installed owner before replay."""
+    operands = dict(job_id=job_id, role=role, worker_id=worker_id, expected_worker_id=expected_worker_id, actor=actor)
+    for key, value in operands.items():
+        if key != "actor":
+            boundaries.text(value, key)
+    boundaries.document(actor, "authenticated owner", required=("participant", "principal", "uid", "authority_uuid"))
+    def perform(connection):
+        from .submission import stages_of
+        if expected_generation is not None and active_generation(store)["generation"] != expected_generation:
+            raise ContractRefusal("refused", "precondition", "pool changed during reassignment; revalidate target eligibility")
+        stages = [s for s in stages_of(store, job_id) if s["kind"] == role]
+        if len(stages) != 1:
+            _refuse("reassignment requires one declared Job role")
+        stage = stages[0]
+        binding = role_assignment(store, job_id, role)
+        if binding is None or binding["worker_id"] != expected_worker_id:
+            _refuse("reassignment does not match the current bound worker")
+        live = connection.execute("SELECT 1 FROM stage_allocations a JOIN stages s USING (stage_id) WHERE s.job_id=? AND s.kind=? AND a.allocation_state!='released'", (job_id, role)).fetchone()
+        if live:
+            _refuse("reassignment requires safe settlement of the old offer or execution")
+        workers = [w for w in pool_workers(store) if w["worker_id"] == worker_id and role in json.loads(w["eligible_kinds"])
+                   and profile_choices.matches(stage, w["profile_name"], w["profile_digest"])]
+        ids, participants, principals = _exclusions(connection, stage, excluded)
+        _, hard_excluded = provider_ranking(store, stage, workers)
+        ids.update(hard_excluded)
+        if len(workers) != 1 or workers[0]["worker_id"] in ids or workers[0]["participant"] in participants or workers[0]["canonical_principal"] in principals:
+            _refuse("reassignment target violates eligibility or hard independence")
+        if any(binding[key] != workers[0][key] for key in ("worker_id", "participant", "canonical_principal")):
+            bind_role(connection, stage, workers[0], store._now())
+        return dict(operands, operation_id=operation_id)
+    return store.transact("role.reassign:" + operation_id, "role.reassign", job_signature("role.reassign", operands), perform)
+
+
+def provider_ranking(store, stage, workers):
+    if stage["kind"] != "review":
+        return {}, set()
+    producers = set()
+    jobs = [stage["job_id"]]
+    prior = _prior_producer_job(store._connection, stage["job_id"])
+    if prior:
+        jobs.append(prior)
+    for job in jobs:
+        for row in store._connection.execute("SELECT a.worker_id, g.document FROM stage_allocations a JOIN stages s USING(stage_id) JOIN pool_generations g USING(generation) WHERE s.job_id=? AND s.kind='implementation' ORDER BY a.rowid DESC LIMIT 1", (job,)):
+            worker = next(w for w in json.loads(row["document"])["workers"] if w["worker_id"] == row["worker_id"])
+            producers.add(worker.get("provider"))
+    pool = {w["worker_id"]: w for w in active_pool_document(store).get("workers", [])}
+    ranks = {w["worker_id"]: (0 if producers and None not in producers and pool[w["worker_id"]].get("provider") is not None and pool[w["worker_id"]]["provider"] not in producers else 1) for w in workers}
+    return ranks, ({key for key, rank in ranks.items() if rank} if stage.get("provider_diversity") == "required" else set())

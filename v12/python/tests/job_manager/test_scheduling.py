@@ -107,7 +107,7 @@ class PoolDocuments(PoolCase):
         # W197661: and `deferrals` is the 6 -> 7 step's, on the same rule.
         # W358969: and `fresh_attempts` is the 7 -> 8 step's.
         # W361912: and `template_jobs` is the 8 -> 9 step's, same rule again.
-        for table in ("creation_requests", "manual_phases", "manual_jobs", "template_jobs", "fresh_attempts", "deferrals",
+        for table in ("role_assignments", "assignment_history", "design_continuations", "creation_requests", "manual_phases", "manual_jobs", "template_jobs", "fresh_attempts", "deferrals",
                       "integration_capacity_members",
                       "integration_capacity_roots",
                       "job_execution_limits", "worker_affinity",
@@ -216,23 +216,20 @@ class Capacity(PoolCase):
 
 class SelectionAndSettlement(PoolCase):
 
-    def test_affinity_is_soft_and_fallback_does_not_rewrite_it(self):
+    def test_distinct_jobs_on_one_work_have_independent_first_assignments(self):
         self.activate()
-        first, blocker, fallback = self.attempts([
+        first, second, third = self.attempts([
             job("first", stages=[stage("implementation", "work:line")]),
-            job("blocker", stages=[stage("implementation", "work:block")]),
-            job("fallback", stages=[stage("implementation", "work:line")])])
+            job("second", stages=[stage("implementation", "work:line")]),
+            job("third", stages=[stage("implementation", "work:line")])])
         original = reserve(self.jobs, first)
         scheduler.release(self.jobs, first["attempt_id"], "completed")
-        occupied = reserve(self.jobs, blocker)
-        self.assertEqual(occupied["worker_id"], original["worker_id"])
-        selected = reserve(self.jobs, fallback)
-        self.assertEqual(selected["selection_outcome"], "fallback")
-        self.assertEqual(selected["preferred_worker_id"], original["worker_id"])
-        affinity = self.jobs._connection.execute(
-            "SELECT worker_id FROM worker_affinity WHERE development_line = ?",
-            ("work:line",)).fetchone()[0]
-        self.assertEqual(affinity, original["worker_id"])
+        occupied = reserve(self.jobs, second)
+        self.assertNotEqual(occupied["worker_id"], original["worker_id"])
+        selected = reserve(self.jobs, third)
+        self.assertEqual(selected["selection_outcome"], "initial")
+        self.assertIsNone(selected["preferred_worker_id"])
+        self.assertEqual(scheduler.role_assignment(self.jobs, "first", "implementation")["worker_id"], original["worker_id"])
 
     def test_an_abandoned_offer_releases_only_its_allocation(self):
         self.activate()
@@ -452,7 +449,7 @@ class TheMigrationProvesTheSchemaItMigratesFrom(PoolCase):
             # object schema 3 never had.
             # W358969: and the 7 -> 8 step's, once more.
             # W361912: and the 8 -> 9 step's, once more again.
-            for table in ("creation_requests", "manual_phases", "manual_jobs", "template_jobs", "fresh_attempts", "deferrals",
+            for table in ("role_assignments", "assignment_history", "design_continuations", "creation_requests", "manual_phases", "manual_jobs", "template_jobs", "fresh_attempts", "deferrals",
                           "integration_capacity_members",
                           "integration_capacity_roots",
                           "job_execution_limits", "worker_affinity",

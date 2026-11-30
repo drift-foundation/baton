@@ -489,14 +489,23 @@ def jobs_of(store, submission_id):
 
 
 def stage_rows(store):
-    return [boundaries.row(record, "a persisted stage", schema.STAGE_COLUMNS)
+    return [_stage_record(store, record)
             for record in store._connection.execute(
                 "SELECT * FROM stages ORDER BY job_id, ordinal").fetchall()]
 
 
 def stages_of(store, job_id):
     boundaries.identity(job_id, "a Job id")
-    return [boundaries.row(record, "a persisted stage", schema.STAGE_COLUMNS)
+    return [_stage_record(store, record)
             for record in store._connection.execute(
                 "SELECT * FROM stages WHERE job_id = ? ORDER BY ordinal",
                 (job_id,)).fetchall()]
+
+
+def _stage_record(store, record):
+    stage = boundaries.row(record, "a persisted stage", schema.STAGE_COLUMNS)
+    row = store._connection.execute("SELECT document FROM submissions JOIN jobs USING (submission_id) WHERE jobs.job_id=?", (stage["job_id"],)).fetchone()
+    document = json.loads(row["document"])
+    original = next((s for j in document.get("jobs", []) if j["job_id"] == stage["job_id"] for s in j["stages"] if s["kind"] == stage["kind"]), {})
+    from .profile_choices import own
+    return dict(stage, **own(original))

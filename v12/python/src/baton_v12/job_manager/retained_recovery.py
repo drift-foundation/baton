@@ -1686,7 +1686,7 @@ def _composed(prior, decision, *, job_id, submission_id):
              "policy_digest": prior["entry"]["policy_digest"],
              "test_scope": list(prior["entry"]["test_scope"]),
              "terminal_policy": prior["entry"]["terminal_policy"],
-             "stages": [{"kind": REVIEW_STAGE, "work_id": prior["work_id"],
+             "stages": [{**{key: prior["review"][key] for key in ("eligible_profiles", "provider_diversity") if key in prior["review"]}, "kind": REVIEW_STAGE, "work_id": prior["work_id"],
                          "profile_name": prior["review"]["profile_name"],
                          "profile_digest": prior["review"]["profile_digest"],
                          "depends_on": []}],

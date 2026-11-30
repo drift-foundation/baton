@@ -6541,6 +6541,9 @@ def _disagreements(given, stage, job, binding, template_version=None):
     then refuse. `template_version` adds the one declared-contract operand a
     handoff-capable Job carries (W385331 C1).
     """
+    from baton_v12.job_manager import profile_choices
+    if "eligible_profiles" in stage and profile_choices.matches(stage, given["profile_name"], given["profile_digest"]):
+        stage = profile_choices.selected(stage, given)
     manifest = given["input_manifest"]
     declared = _declared_contract_disagreement(manifest, template_version)
     named = {"the stage kind": (given["launch_role"], stage.get("kind")),
@@ -7618,7 +7621,7 @@ def _pool(given, resolved):
     workers = []
     for one in given["workers"]:
         deployment = one["deployment"]
-        workers.append({"worker_id": one["worker_id"],
+        workers.append({**({"provider": deployment["provider_contract"]["selection"]["provider"]} if deployment.get("provider_contract") else {}), "worker_id": one["worker_id"],
                         # W385695: AND A PUBLICATION WORKER IS IN THE
                         # PUBLICATION LANE, explicitly. It fell through to
                         # `implementation` here, which is the one mapping

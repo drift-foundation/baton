@@ -610,11 +610,13 @@ def _generation_shape(job_id, owned, schema):
 
 def _stage(job_id, entry, schema=SUBMISSION_SCHEMA):
     taken = boundaries.document(entry, f"a stage of Job {job_id}",
-                                required=STAGE_MEMBERS)
+                                required=STAGE_MEMBERS, optional=("eligible_profiles", "provider_diversity"))
     if taken["kind"] not in STAGE_KINDS:
         _refuse(f"a stage kind is one of {', '.join(STAGE_KINDS)}; this is "
                 f"{name_value(taken['kind'])}")
     kind = taken["kind"]
+    if "provider_diversity" in taken and kind != "review":
+        _refuse("provider diversity is a review requirement")
     work_id = boundaries.text(taken["work_id"], f"the Work {kind} stage names")
     profile_name = boundaries.text(taken["profile_name"],
                                    "a requested profile name")
@@ -625,7 +627,8 @@ def _stage(job_id, entry, schema=SUBMISSION_SCHEMA):
     gates = [_dependency(job_id, kind, one) for one in depends]
     _unique([stage_id(one["job_id"], one["kind"]) for one in gates],
             "dependency", f"Job {job_id}'s {kind} stage")
-    return {"kind": kind, "work_id": work_id, "profile_name": profile_name,
+    from .profile_choices import own as choices
+    return {**choices(taken), "kind": kind, "work_id": work_id, "profile_name": profile_name,
             "profile_digest": profile_digest, "depends_on": gates}
 
 

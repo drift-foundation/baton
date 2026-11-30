@@ -1077,6 +1077,12 @@ def _creation_request(taken):
         request["work_route"] = taken.route
     if getattr(taken, "implementation_worker", None) is not None:
         request["implementation_worker"] = taken.implementation_worker
+    for role in ("implementation", "review"):
+        names = getattr(taken, role + "_profile", None)
+        if names:
+            request.setdefault("eligible_profiles", {})[role] = names
+    if getattr(taken, "provider_diversity", None) is not None:
+        request["provider_diversity"] = taken.provider_diversity
     if taken.template is not None:
         request["template"] = taken.template
     if taken.job_id is not None:
@@ -1447,6 +1453,9 @@ def main(argv, *, clock=None, stream=None):
     if argv and argv[0] == "start-work":
         from tools import start_work
         return start_work.main(argv[1:], clock=clock, stream=stream)
+    if argv and argv[0] == "reassign-worker":
+        from tools import worker_assignment
+        return worker_assignment.main(argv[1:], clock=clock, stream=stream)
     if argv and argv[0] == "settle-attempt":
         from tools import owner_settlement
         return owner_settlement.main(argv[1:], clock=clock, stream=stream)
@@ -1498,7 +1507,7 @@ def main(argv, *, clock=None, stream=None):
         prog="job_manager",
         description="Submit Jobs to the v12 Job manager, read its status, or "
                     "run its control loop. Instance-addressed commands: "
-                    "settle-attempt, settlement-preview, settle-stopped, settlement-status, settlement-remove, "
+                    "reassign-worker, settle-attempt, settlement-preview, settle-stopped, settlement-status, settlement-remove, "
                     "create --mode manual, add-phase, start-phase, finish-phase, close-job, "
                     "design-proposal, approve-design, "
                     "cancel-job, cancel-status, recovery-item, "
@@ -1600,6 +1609,9 @@ def main(argv, *, clock=None, stream=None):
                                "it does not exist")
     creating.add_argument("--task", required=True,
                           help="required nonblank display name; duplicate names are allowed")
+    creating.add_argument("--implementation-profile", action="append", help="eligible installed implementation profile; repeat for alternatives")
+    creating.add_argument("--review-profile", action="append", help="eligible installed review profile; repeat for alternatives")
+    creating.add_argument("--provider-diversity", choices=("preferred", "required"))
     creating.add_argument("--implementation-worker", help="bind this Job to this installed implementation worker ID")
     creating.add_argument("--statement", required=True,
                           help="the task as stated. Preserved in the "

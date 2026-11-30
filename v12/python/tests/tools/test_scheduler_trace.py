@@ -419,25 +419,13 @@ class TheRetainedContractMismatchesAreRecordedAsGaps(TraceCase):
         self.assertEqual(artifact["gaps"], [gap])
         self.assertEqual(scheduler_trace.validate(artifact), [])
 
-    def test_affinity_fallback_is_soft_and_is_recorded_as_a_gap(self):
-        """MISMATCH 1. `reserve` falls back to another compatible worker when
-        the preferred one is occupied, rather than requiring an explicit
-        fallback decision. This records that as an unresolved composed scenario
-        instead of asserting either behaviour as certified."""
-        trace = self.driven(["job-c/implementation", "job-d/implementation"],
-                            ticks=1)
+    def test_distinct_jobs_receive_independent_initial_assignments(self):
+        """SCH-3a binds a Job role; sharing a Work does not transfer it."""
+        trace = self.driven(["job-c/implementation", "job-d/implementation"], ticks=1)
         held = [one["worker_id"] for one in trace.records
                 if one["act"] == "reserve" and one["outcome"] == "performed"]
         self.assertEqual(len(set(held)), 2)
-        gap = trace.gap(
-            name="explicit-fallback",
-            reason="scheduler.reserve implements soft affinity and records "
-                   "selection_outcome=fallback automatically when the "
-                   "preferred worker is occupied",
-            observed=f"a second compatible worker was chosen: {held}",
-            required="an explicit fallback decision rather than automatic "
-                     "selection")
-        self.assertEqual(trace.artifact(SOURCES)["gaps"], [gap])
+        self.assertEqual(trace.artifact(SOURCES)["gaps"], [])
 
     def test_authority_teams_and_repository_bindings_are_not_established(self):
         """R1: THE LABELS THIS FOUNDATION MAY NOT CLAIM, recorded as a gap.
@@ -487,7 +475,7 @@ class TheRetainedContractMismatchesAreRecordedAsGaps(TraceCase):
                    "correction",
             observed="unit-level pool reservation only",
             required="separate observations of emergency pool activation, "
-                     "automatic worker fallback and fresh provider-session "
+                     "authenticated worker reassignment and fresh provider-session "
                      "creation")
         self.assertEqual(trace.artifact(SOURCES)["gaps"], [gap])
 
@@ -4178,30 +4166,11 @@ class TheComposedOwnersSupplyAuthorizedTransitions(unittest.TestCase):
                              "one integrator; scripted engine seam only",
                   "bindings": bindings})
 
-        # THE RETAINED EXPLICIT-FALLBACK REQUIREMENT, OBSERVED IN A COMPOSED RUN
-        # FOR THE FIRST TIME -- and still recorded as a GAP, not as a pass.
-        deployment = self.case.deployment_of(held.composed)
+        # Integration is a different role, so its first assignment does not
+        # inherit implementation's worker or describe a substitution.
         allocation = self.integration_allocation(held)
-        self.assertEqual(allocation["selection_outcome"], "fallback")
-        self.assertNotEqual(allocation["preferred_worker_id"],
-                            allocation["worker_id"])
-        fallback = trace.gap(
-            name="explicit-fallback-observed-in-a-composed-run",
-            reason="the retained requirement is that a fallback away from an "
-                   "occupied preferred worker be EXPLICIT; the composed "
-                   "integration allocation records selection_outcome "
-                   "'fallback' with a preferred_worker_id this deployment did "
-                   "not use, and nothing asked for or authorized that "
-                   "substitution",
-            observed=f"job-a/integration is held by "
-                     f"{allocation['worker_id']!r} while the allocation names "
-                     f"preferred worker {allocation['preferred_worker_id']!r} "
-                     f"and selection outcome "
-                     f"{allocation['selection_outcome']!r}",
-            required="an explicit fallback decision with its own authority, "
-                     "rather than an automatic substitution recorded after the "
-                     "fact. UNCHANGED AND STILL OPEN: this claim only moves the "
-                     "observation from the unit pool to a composed run")
+        self.assertEqual(allocation["selection_outcome"], "initial")
+        self.assertIsNone(allocation["preferred_worker_id"])
         # JOB A REACHES ITS TERMINAL COMPLETION, through the fixture's OWN
         # integrator turn. Review 2026-09-13T00:09:15Z: my claim that this
         # boundary is left to an injected port was STALE -- `integrating` uses
@@ -4303,7 +4272,7 @@ class TheComposedOwnersSupplyAuthorizedTransitions(unittest.TestCase):
                      "all three stages. This gap records only that THIS "
                      "contention scenario configures no judges")
         artifact = trace.artifact(SOURCES)
-        self.assertEqual(artifact["gaps"], [fallback, terminal])
+        self.assertEqual(artifact["gaps"], [terminal])
         self.assertEqual(scheduler_trace.validate(artifact), [])
 
         # AND THE REQUIREMENT BITES ON THIS REAL ARTIFACT. Offline edits of a
