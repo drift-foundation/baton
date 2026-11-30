@@ -833,7 +833,7 @@ CONTRACTS = {
                       "attempt_id", "episodes", "corrections", "allocation",
                       "allocations", "gates", "receipts", "deferral",
                       "runtime", "exchange", "artifacts"),
-                     ("owner_starts", "owner_start_pending", "inbox_delivery", "attempt_diagnostics", "diagnostic_degradation", "selected_at", "settled_at", "result", "execution_job_id", "execution_cancellation", "review_verdict", "removal")),
+                     ("settlement", "owner_starts", "owner_start_pending", "inbox_delivery", "attempt_diagnostics", "diagnostic_degradation", "selected_at", "settled_at", "result", "execution_job_id", "execution_cancellation", "review_verdict", "removal")),
     # W386766 added the OPTIONAL `removal` member: a settlement removal of the stage's attempt (`reason`) and the
     # terminal facts retained before its exchange was removed (`terminal`, `null` when none was recorded).
     # W385263 added the OPTIONAL `review_verdict` member on a review stage: the

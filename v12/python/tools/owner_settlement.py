@@ -33,8 +33,7 @@ def _perform(selector_path, operands, *, clock, expected_actor=None):
         opened.enter_context(ownership.held())
         opened.enter_context(ownership.invocation('owner-settlement'))
         binding = stopped_settlement._binding(selected, configuration)
-        from baton_v12.job_manager.store import job_signature
-        found, result = jobs.replay(owner.identity(operands), job_signature(owner.KIND, dict(operands=operands, actor=actor, binding=binding)), kind=owner.KIND)
+        found, result = owner.replay(jobs, operands, actor, binding)
         if found:
             owner.answer_request(jobs, request, {'receipt': result})
             return result
@@ -71,7 +70,11 @@ def settle(selector_path, *, job_id, phase, attempt_id, operation_id, clock):
                 if 'refusal' in answer:
                     refusal = answer['refusal']
                     raise ContractRefusal(refusal['category'], refusal['code'], refusal['message'])
-                return answer['receipt']
+                binding = stopped_settlement._binding(selected, stopped_settlement._document(selected['deployment']))
+                found, receipt = owner.replay(jobs, operands, actor, binding)
+                if not found or receipt != answer['receipt']:
+                    owner.refuse('settlement answer has no matching committed receipt')
+                return receipt
             if time.monotonic() >= until:
                 return dict(state='pending', request_id=request['request_id'], job_id=job_id,
                             message='Retry identical operands for the serving manager settlement receipt.')

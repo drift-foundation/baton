@@ -157,6 +157,59 @@ class OwnerPhaseStart(native.HandoffJobCase):
                 '--job', 'job-a', '--phase', phase, '--attempt', attempt, '--operation', operation]), 0)
         return json.loads(output.getvalue())
 
+    def test_upgrade_after_owner_settlement_and_replay_on_new_runtime(self):
+        from copy import deepcopy
+        from baton_v12.job_manager import owner_settlement
+        from tools import job_status, runtime_upgrade
+        from tests.tools.test_runtime_upgrade import said
+
+        attempt = self.stopped_field()
+        selector = self.places['instance']
+        distro = Path(self.root) / 'new-runtime'
+        distro.mkdir()
+        (distro / 'baton-v12-stack').write_text('successor fixture runtime')
+        def upgrade():
+            return runtime_upgrade.upgrade(selector, str(distro), stream=io.StringIO(), identity_of=said)
+        with self.assertRaisesRegex(runtime_upgrade.UpgradeRefusal, 'review is answering'):
+            upgrade()
+        receipt = self.settle_exact(attempt)
+        def review():
+            status = job_status.read(instance.settings(instance.read(selector)))
+            return next(stage for job in status['jobs'] for stage in job['stages'] if stage['stage_id'] == receipt['stage_id'])
+        stage = review()
+        self.assertEqual(stage['settlement']['operation_id'], receipt['operation_id'])
+        self.assertTrue(runtime_upgrade._execution_ended(stage))
+        for path, value in (
+                (('settlement',), None), (('settlement', 'attempt_id'), 'other'),
+                (('settlement', 'episode'), 99), (('settlement', 'generation'), 99),
+                (('settlement', 'worker_id'), 'other'), (('runtime', 'execution_runtime'), 'running'),
+                (('attempt_diagnostics', 'token', 'returned', 'value'), False),
+                (('attempt_diagnostics', 'token', 'returned', 'known'), False),
+                (('allocation', 'allocation_state'), 'reserved')):
+            with self.subTest(path=path):
+                changed = deepcopy(stage)
+                row = changed
+                for key in path[:-1]:
+                    row = row[key]
+                row[path[-1]] = value
+                self.assertFalse(runtime_upgrade._execution_ended(changed))
+        self.assertEqual(upgrade(), 0)
+        self.assertNotEqual(instance.read(selector)['runtime']['digest'], receipt['binding']['runtime_digest'])
+        self.assertEqual(self.settle_exact(attempt), receipt)
+        self.assertEqual(review()['state'], 'answering')
+        self.assertEqual(review()['review_verdict'], stage['review_verdict'])
+        for operand in ('phase', 'attempt_id'):
+            with self.subTest(operand=operand), self.assertRaises(ContractRefusal) as clash:
+                owner_settlement.replay(self.job, dict(receipt['operands'], **{operand: 'other'}), receipt['actor'], receipt['binding'])
+            self.assertEqual(clash.exception.code, 'operation-collision')
+        with self.assertRaises(ContractRefusal) as clash:
+            owner_settlement.replay(self.job, receipt['operands'], dict(receipt['actor'], participant='other'), receipt['binding'])
+        self.assertEqual(clash.exception.code, 'operation-collision')
+        for binding in ('deployment_digest', 'authority_uuid', 'control_store', 'job_store', 'instance'):
+            with self.subTest(binding=binding), self.assertRaises(ContractRefusal) as clash:
+                owner_settlement.replay(self.job, receipt['operands'], receipt['actor'], dict(receipt['binding'], **{binding: 'different'}))
+            self.assertEqual(clash.exception.code, 'operation-collision')
+
     def test_standalone_settlement_missing_report_before_expiry_and_replay(self):
         from baton_v12.job_manager import scheduler, submission
         from baton_v12.worker_manager import attempts, frozen_output_of, intake, tokens

@@ -14,6 +14,40 @@ def identity(operands):
     return KIND + ':' + digest(dict(job_id=operands['job_id'], operation=operands['operation_id']))[7:]
 
 
+def replay(store, operands, actor, binding):
+    operation = identity(operands)
+    recorded = store.operation_record(operation)
+    if recorded and recorded['kind'] == KIND and recorded['state'] == 'committed':
+        # Runtime digest identifies the build that performed the original act.
+        # Authenticate the caller and check every other installation operand.
+        original = json.loads(recorded['result'])
+        binding = dict(binding, runtime_digest=original['binding']['runtime_digest'])
+    signature = job_signature(KIND, dict(operands=operands, actor=actor, binding=binding))
+    return store.replay(operation, signature, kind=KIND)
+
+
+def cessation_proofs(store):
+    """Summarize only committed settlement receipts within the status read snapshot."""
+    # The primary-key prefix bounds this status read even on a large journal.
+    rows = store._connection.execute("SELECT result FROM operations WHERE operation_id GLOB ? AND kind=? AND state='committed'",
+                                     (KIND + ':*', KIND))
+    proofs = {}
+    for row in rows:
+        result = json.loads(row['result'])
+        cleanup = result['cleanup']
+        allocation = result['allocation']
+        token = cleanup['token']
+        attempt = result['attempt_id']
+        if (cleanup['attempt_id'] == allocation['assignment_id'] == attempt
+                and cleanup['state'] == 'absent' and cleanup['cleanup'] == 'retained'
+                and cleanup['runtime_id'] == token['container'] and allocation['allocation_state'] == 'released'
+                and allocation['stage_id'] == result['stage_id'] and allocation['episode'] == result['episode']):
+            proof = {key: result[key] for key in ('operation_id', 'job_id', 'work_id', 'stage_id', 'episode', 'attempt_id')}
+            proofs[attempt] = dict(proof, runtime_id=cleanup['runtime_id'], worker_id=allocation['worker_id'],
+                                   domain=token['domain'], generation=token['generation'])
+    return proofs
+
+
 def enqueue(store, instance, operands, actor):
     request = dict(request_id=identity(operands) + ':request', instance=str(instance), operands=operands, actor=actor)
     original = store.transact(request['request_id'], QUEUE, job_signature(QUEUE, request), lambda _: request)
@@ -64,7 +98,7 @@ def settle(store, control, operations, operands, actor, binding):
     operation = identity(operands)
     given = dict(operands=operands, actor=actor, binding=binding)
     signature = job_signature(KIND, given)
-    found, result = store.replay(operation, signature, kind=KIND)
+    found, result = replay(store, operands, actor, binding)
     if found:
         return result
     stage, allocation = select(store, operands)

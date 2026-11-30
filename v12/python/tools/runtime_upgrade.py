@@ -155,9 +155,7 @@ def _execution_ended(stage):
         return False
     if runtime.get("execution_runtime") != "destroyed" or known(execution, "execution_runtime") != "destroyed":
         return False
-    if known(execution, "runtime_id") != runtime_id or known(cause, "runtime_id") != runtime_id:
-        return False
-    if known(cause, "outcome") != "ceased-absent" or known(cause, "cessation") != "absent":
+    if known(execution, "runtime_id") != runtime_id:
         return False
     if known(diagnostic, "completion") is not True:
         return False
@@ -176,7 +174,23 @@ def _execution_ended(stage):
     for row in allocations:
         if type(row) is not dict or (row.get("allocation_state") in scheduler.LIVE_STATES and row.get("assignment_id") != attempt):
             return False
-    return True
+    if (known(cause, "runtime_id") == runtime_id and known(cause, "outcome") == "ceased-absent"
+            and known(cause, "cessation") == "absent"):
+        return True
+
+    # Settlement proves absence and writer exclusion without changing the phase ending.
+    proof = mapping(stage.get("settlement"))
+    return (proof.get("runtime_id") == runtime_id
+            and all(stage.get(key) is not None and proof.get(key) == stage[key]
+                    for key in ("job_id", "work_id", "stage_id", "episode", "attempt_id"))
+            and allocation.get("allocation_state") == "released"
+            and allocation.get("worker_id") == proof.get("worker_id")
+            and known(execution, "cleanup") == "retained"
+            and known(token, "returned") is True and known(token, "activating") is False
+            and known(token, "container") == runtime_id
+            and proof.get("domain") is not None and proof["domain"] == known(diagnostic, "domain")
+            and proof.get("generation") is not None and proof["generation"] == known(diagnostic, "generation")
+            and all(row.get("allocation_state") == "released" for row in allocations))
 
 
 def _quiet(document, reader, *, worker_id=None):
