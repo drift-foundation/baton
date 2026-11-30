@@ -1,0 +1,17 @@
+{
+  "python": "Python 3.13.5",
+  "validator": "4.26.0",
+  "git": "git version 2.47.3",
+  "platform": "Linux-6.17.0-41-generic-x86_64-with-glibc2.41",
+  "uid": 1000,
+  "cpu_count": 32,
+  "TMPDIR": "/scratch",
+  "BATON_V12_VENV": "/scratch/venv",
+  "groups": [
+    "tools-pure",
+    "manager-pure",
+    "job_manager"
+  ],
+  "accounting": "Focused test-one runs: independent unittest collection compared with verbose test-start IDs and successful runner totals; not full-group accounting.",
+  "live_engine_or_provider": false
+}

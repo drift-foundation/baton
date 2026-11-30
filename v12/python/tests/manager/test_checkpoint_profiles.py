@@ -538,8 +538,13 @@ class TheSupplementDeliversABaseTheSourceDoesNotHold(unittest.TestCase):
             handle.write("not a reference at all\n")
         profile = GitCheckpointProfile(self.runner, supplement=self.target)
         with self.assertRaises(ProfileRefusal) as caught:
-            profile.materialize(self.source, self.line, self.advanced)
+            profile._present(self.line, self.advanced)
         self.assertIn("object-presence query failed", str(caught.exception))
+        # Materialization now rejects this corrupt checkout at its earlier
+        # source ownership check, still before any detach or fetch.
+        with self.assertRaises(ProfileRefusal) as caught:
+            profile.materialize(self.source, self.line, self.advanced)
+        self.assertIn("workspace source ownership failed", str(caught.exception))
         self.assertNotIn("neither", str(caught.exception))
         self.assertEqual(self.supplement_fetches(), [])
 

@@ -47,6 +47,7 @@ import re
 import stat
 from types import SimpleNamespace
 
+from baton_v12.worker_manager import source_boundary
 from baton_v12 import checkpoint_profiles
 from baton_v12.authority import MAX_SAFE_INTEGER, Authority, Refusal
 from baton_v12.contracts import ContractRefusal, digest, job_input_identity
@@ -934,7 +935,7 @@ def _held_bindings(given):
                 f"bind is one it cannot serve")
     held, seen = [], set()
     for one in bindings:
-        binding = _document(one, "a configured Job binding", _BINDING_MEMBERS, optional=("work_selection",))
+        binding = _document(one, "a configured Job binding", _BINDING_MEMBERS, optional=("work_selection", "project_source"))
         job_id = _text(binding["job_id"], "a bound Job identity")
         if job_id in seen:
             _refuse(f"two bindings are configured for Job {job_id!r}; a Job "
@@ -954,6 +955,13 @@ def _held_bindings(given):
                     f"reviews {binding['review_work_id']!r}; one development "
                     f"line carries one Work, so those stages could never be "
                     f"attached", category="refused", code="precondition")
+        if "project_source" in binding:
+            source = _document(binding["project_source"], "a Job project source", ("project_uuid", "source", "revision"))
+            from baton_v12.job_manager.creation import ordinary_uuid
+            ordinary_uuid(source["project_uuid"], what="project UUID")
+            if source["revision"] != binding["line_declared_base"]:
+                _refuse("project source revision differs from Job starting revision")
+            source_boundary.nominate_source(source["source"])
         if "work_selection" in binding:
             _nominated_binding(binding, given.get("authority_uuid"))
         seen.add(job_id)
@@ -4515,11 +4523,16 @@ class StageDeployment:
     def source_for(self, job_id):
         """The nominated source this Job's line is materialized from.
 
-        NAMED BY WORKER IDENTITY AND READ FROM THAT WORKER'S OWN HELD
-        DEPLOYMENT, so the nomination is the one `single_worker`'s validator
-        already proved rather than a second copy of those rules here.
+        New admissions retain a project source independent of worker capacity.
+        Legacy Jobs keep the worker-derived source they originally selected.
         """
+        from baton_v12.job_manager import creation
         binding = self.binding_for(job_id)
+        source = creation.project_source_of(self.jobs, job_id)
+        if source != binding.get("project_source"):
+            _refuse("workspace project source differs from retained Job admission")
+        if source is not None:
+            return source_boundary.nominate_source(source["source"])
         for one in self.given["workers"]:
             if one["worker_id"] == binding["source_worker_id"]:
                 return one["deployment"]["source_nomination"]
@@ -6449,6 +6462,9 @@ def _served_deployment(given, worker, binding, job_task=None):
     fact rather than a second copy of it.
     """
     held = worker["deployment"]
+    if "project_source" in binding:
+        source = binding["project_source"]["source"]
+        held = dict(held, nominated_source=source, source_nomination=source_boundary.nominate_source(source))
     # W363066: THIS JOB'S OWN TASK, FOR EVERY ROLE THAT RUNS IT.
     #
     # The finding this closes is that a created Job executed the task the

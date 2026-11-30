@@ -326,6 +326,12 @@ class GitCheckpointProfile:
         elif not os.path.isdir(repository) or os.path.islink(repository):
             raise ProfileRefusal(
                 "the private line repository is not a directory of its own")
+        # A matching commit is not project ownership. Recovery may reuse only
+        # a checkout acquired from this nominated source, before any checkout
+        # or fetch can modify it.
+        origin = self._run(("git", "-C", repository, "remote", "get-url", "origin"), "workspace source ownership").strip()
+        if origin != source:
+            raise ProfileRefusal("private workspace belongs to another project source")
         # Also run on recovery. A process may have completed the clone and
         # stopped before detaching its worktree to the declared base; the one
         # existing checkout is resumed, never cloned or copied again.

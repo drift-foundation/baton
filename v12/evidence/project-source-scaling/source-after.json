@@ -1,0 +1,64 @@
+{
+ "boundary": "HEAD plus the SHA-256 of every modified, added, deleted, renamed or untracked file under the scope, plus the SHA-256 of every non-ignored file of each declared consumed input whether changed or not; gitignored paths excluded; other paths outside the scope excluded; an absent declared input refuses",
+ "changed": [
+  {
+   "path": "v12/python/tests/tools/test_project_source_scaling.py",
+   "sha256": "853af069811ee11457540c6e9439e8fbaab5e59198fa236cac4faefb445278e4",
+   "status": "??"
+  },
+  {
+   "path": "v12/python/DEPLOYMENT.md",
+   "sha256": "a8fa177fd7caa0b7babba70906a31e1d4a358c3d321454ee3a7f17973c39ab84",
+   "status": "M"
+  },
+  {
+   "path": "v12/python/src/baton_v12/checkpoint_profiles.py",
+   "sha256": "b2a7c5b8ed0f4da636ddbc143f56393506be17902fc1ccfc2c1aa249796a84c1",
+   "status": "M"
+  },
+  {
+   "path": "v12/python/src/baton_v12/job_manager/creation.py",
+   "sha256": "21492dd5437465c110bb1662f98258e8b04f4975e2eb4fcf3b33b6e539838c1d",
+   "status": "M"
+  },
+  {
+   "path": "v12/python/tests/manager/test_checkpoint_profiles.py",
+   "sha256": "ce60e56c7e0227b9bc997f2f22dbbee89d66056639be2f4dc6453ab94d2019a5",
+   "status": "M"
+  },
+  {
+   "path": "v12/python/tests/tools/test_connected_creation.py",
+   "sha256": "a25d32f23595ebb08694cca41e14cc62a23d99d2d000b9d2e5b923ea22294255",
+   "status": "M"
+  },
+  {
+   "path": "v12/python/tools/bootstrap.py",
+   "sha256": "b304efd5a3de8cc8b212b695ba71655e993430c0f57cb8d2eab9b60caee5bfa4",
+   "status": "M"
+  },
+  {
+   "path": "v12/python/tools/creation_ports.py",
+   "sha256": "5e861464964030e80ced314ab5e36fc474922c5bf1bde57c3e890658bda2af7e",
+   "status": "M"
+  },
+  {
+   "path": "v12/python/tools/parallel_test.py",
+   "sha256": "a9d07cc8103273ea1cdf567ce3fad51913ddf85bef9a5e5cfa26c1223a6c5543",
+   "status": "M"
+  },
+  {
+   "path": "v12/python/tools/stage_execution.py",
+   "sha256": "2644bf7a8d68bfa8c448ced411a0f5226b3edad40b977e03883a0c1e615ac600",
+   "status": "M"
+  }
+ ],
+ "changed_count": 10,
+ "consumed": [],
+ "consumed_count": 0,
+ "content_digest": "030ada941e15fb29a40d2502e27fefcbf8b8360161889d674582bc6c67635458",
+ "head": "f778a3d855bccfed8ca7ef5f7cc32c5060266d63",
+ "inputs": [],
+ "scope": [
+  "v12"
+ ]
+}

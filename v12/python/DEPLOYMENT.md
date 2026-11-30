@@ -2151,6 +2151,18 @@ Reassignment changes no source, Work, other role, prior attempt or retained
 context. Context restoration still validates producer, principal, profile and
 exclusive use through the existing context owner.
 
-Ordinary project admission and its explicit source-worker binding remain in
-force. Decoupling project source selection from the configured source worker is
-a separate follow-up, not an implicit effect of role reassignment.
+New ordinary Jobs and parked-Work nominations retain the registered project's
+source and the installed starting revision in their admission snapshot. The
+starting revision comes from explicit `line_declared_base`, or the single
+unambiguous installed Job base when that default is absent. It is frozen before
+Work creation/selection and reused on interrupted admission. Moving the source's
+HEAD or expanding the worker pool does not change that revision.
+
+`--implementation-worker` selects execution capacity and sticky assignment; its
+folder need not be registered as another project source. Additional workers still
+need qualified profiles, distinct principals and the applicable Authority route.
+Job creation preserves capacity added through `pool admit`. Each Work receives its
+own persistent workspace from the frozen project source. A reused Git checkout
+must have that exact source as its origin, even when another project contains the
+same commit. Existing Jobs and historical receipts retain their original source
+semantics; pool expansion does not reassign them or move their contexts.

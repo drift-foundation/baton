@@ -1652,7 +1652,10 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         code, which is this CLI's shape for every command -- see `refused` on
         the base case.
         """
-        with self.assertRaises(ContractRefusal) as caught:
+        # Keep label recovery tests at the binding cut explicitly. New
+        # project-source bindings now support the first Job of an empty
+        # instance; its former accidental /1 binding failure is not a fixture.
+        with mock.patch("tools.creation_ports.NewJobBinding.create_binding", return_value=None), self.assertRaises(ContractRefusal) as caught:
             job_manager.main(argv, stream=io.StringIO())
         return caught.exception
 
@@ -1697,11 +1700,9 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         it -- and it is created carrying the normalized labels, in the act
         that made it.
 
-        THIS FIXTURE'S CREATION THEN STOPS AT ITS BINDING, because an install
-        with no Job emits no `job_bindings` for `prepare` to publish into.
-        That is a property of a Job-less install and not of this option: what
-        it demonstrates is the thing `_incomplete` promises, since the Work
-        and its labels are what the creation had already published.
+        The fixture injects a missing binding answer after real Authority
+        creation, preserving the incomplete-admission and label-recovery cut
+        independently of whether this is the instance's first Job.
         """
         self.installed(jobs=[], line_declared_base="a" * 40,
                        canonical_target_id="target-1")

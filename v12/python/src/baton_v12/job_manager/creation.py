@@ -95,7 +95,7 @@ from .schema import check_authority
 from .store import job_signature
 
 __all__ = ["generated_work_id", "intent_of", "job_work_of", "project_binding_of",
-           "recorded_creation",
+           "recorded_creation", "project_source_of",
            "ACQUIRE_KIND", "CREATE_KIND", "DERIVATION_MEMBERS",
            "INSTALLED_SOURCE", "INTENT_KIND", "PROFILE_MEMBERS",
            "create_operation_id", "create_template_job", "created_job_of",
@@ -104,6 +104,7 @@ __all__ = ["generated_work_id", "intent_of", "job_work_of", "project_binding_of"
 
 START_REQUEST_SCHEMA = "baton.v12.start-work-request/1"
 START_SNAPSHOT = "template_job.start-snapshot"
+SOURCE_SNAPSHOT = "template_job.source-snapshot"
 ACTIVATE_KIND = "template_job.work-activate"
 
 PROJECT_REQUEST_SCHEMA = "baton.v12.project-job-request/1"
@@ -241,12 +242,15 @@ def create_template_job(store, operations, *, request, derivation,
         nomination = asked["request"].get("capture")
         if nomination is not None:
             project_admission.validate_capture(nomination)
-        snapshot = store.operation_record(f"{START_SNAPSHOT}:{asked['job_id']}") if nomination is not None else None
+        snapshot_kind = START_SNAPSHOT if nomination is not None else SOURCE_SNAPSHOT
+        snapshot = store.operation_record(f"{snapshot_kind}:{asked['job_id']}")
         if snapshot is not None:
-            found, value = store.replay(f"{START_SNAPSHOT}:{asked['job_id']}", job_signature(START_SNAPSHOT, operands), kind=START_SNAPSHOT)
+            found, value = store.replay(f"{snapshot_kind}:{asked['job_id']}", job_signature(snapshot_kind, operands), kind=snapshot_kind)
             derived, resolution = json.loads(value["derived"]), templates.owned_resolution(json.loads(value["resolution"]))
         else:
             derived, resolution = _resolved(asked, derivation)
+            if hasattr(binding, "source_binding"):
+                derived["project_source"] = binding.source_binding(asked["request"]["project_uuid"], project_admission.source)
         if nomination is not None and resolution["task"]["work_id"] != nomination["work_id"]:
             _refuse("nomination derivation changed the captured Work")
         project_admission.validate(asked["request"]["project_uuid"])
@@ -270,6 +274,8 @@ def create_template_job(store, operations, *, request, derivation,
                     labels=asked["labels"],
                     resolution_digest=templates.resolution_digest(resolution))
         held["project_uuid"] = asked["request"]["project_uuid"]
+        if "project_source" in derived:
+            held["project_source"] = derived["project_source"]
         if nomination is not None:
             held["capture"] = nomination
         if "implementation_worker" in asked["request"]:
@@ -388,6 +394,8 @@ def _owned(store, *, resolution, operands, derived, authorization,
     #    the binding is inert until the Job exists.
     project_binding = project_admission.bind(operands)
     _record_project_binding(store, operands, project_binding)
+    if "project_source" in operands and any(operands["project_source"][key] != project_binding[key] for key in ("project_uuid", "source")):
+        _refuse("retained project source differs from Authority binding")
     if "capture" in operands:
         operands = dict(operands, work_selection=project_binding)
         authorized = {"state": "nominated", "work_id": operands["work_id"]}
@@ -1260,6 +1268,8 @@ def _bound(binding, operands, *, resolution):
     selected = operands.get("implementation_worker")
     existing = binding.binding_of(job_id)
     if existing is not None:
+        if existing.get("project_source") != operands.get("project_source"):
+            raise _incomplete("deployment project source differs from retained admission", reserved=job_id)
         if existing.get("work_selection") != operands.get("work_selection"):
             raise _incomplete("deployment nomination differs from its durable selection", reserved=job_id)
         if selected is not None and existing.get("source_worker_id") != selected:
@@ -1283,7 +1293,8 @@ def _bound(binding, operands, *, resolution):
         job_id, work_id=operands["work_id"],
         template_version=operands["template_version"],
         **({"implementation_worker": selected} if selected is not None else {}),
-        **({"work_selection": operands["work_selection"]} if "work_selection" in operands else {}))
+        **({"work_selection": operands["work_selection"]} if "work_selection" in operands else {}),
+        **({"project_source": operands["project_source"]} if "project_source" in operands else {}))
     if published is None:
         raise _incomplete(f"this deployment reported no binding for Job "
                           f"{name_value(job_id)} after publishing one",
@@ -1417,9 +1428,10 @@ def _reserved(store, operands, resolution, document, derived):
                     f"{name_value(won[0] if won is not None else None)}; one "
                     f"submission identity names one creation",
                     category="refused", code="precondition", durable=True)
-        if "capture" in operands:
-            store.journal_within(connection, f"{START_SNAPSHOT}:{operands['job_id']}", START_SNAPSHOT,
-                                 job_signature(START_SNAPSHOT, _intent_of(operands)),
+        if "capture" in operands or "project_source" in derived:
+            kind = START_SNAPSHOT if "capture" in operands else SOURCE_SNAPSHOT
+            store.journal_within(connection, f"{kind}:{operands['job_id']}", kind,
+                                 job_signature(kind, _intent_of(operands)),
                                  dict(derived=json.dumps(derived), resolution=json.dumps(resolution)))
         return _intent(operands, state="intended")
 
@@ -1737,6 +1749,25 @@ def resolution_of(store, job_id):
                 f"{name_value(held['resolution_digest'])}; a row and the "
                 f"identity it is filed under cannot disagree")
     return resolution
+
+
+def project_source_of(store, job_id):
+    """The frozen project input; legacy Jobs have no inferred association."""
+    snapshots = [store.operation_record(f"{kind}:{job_id}") for kind in (SOURCE_SNAPSHOT, START_SNAPSHOT)]
+    snapshots = [row for row in snapshots if row is not None]
+    if not snapshots:
+        return None
+    if len(snapshots) != 1 or snapshots[0]["state"] != "committed":
+        _refuse("the Job source admission snapshot is inconsistent")
+    derived = json.loads(json.loads(snapshots[0]["result"])["derived"])
+    source = derived.get("project_source")
+    if source is None:  # Earlier nominated Jobs retain their original meaning.
+        return None
+    boundaries.document(source, "a retained Job project source", required=("project_uuid", "source", "revision"))
+    receipt = project_binding_of(store, job_id)
+    if receipt is None or any(receipt[key] != source[key] for key in ("project_uuid", "source")):
+        _refuse("the Job source admission differs from its project binding")
+    return source
 
 
 def project_binding_of(store, job_id):

@@ -344,12 +344,12 @@ class NewJobBinding(DeploymentBinding):
     instance.
     """
 
-    def create_binding(self, job_id, *, work_id, template_version, implementation_worker=None, work_selection=None):
+    def create_binding(self, job_id, *, work_id, template_version, implementation_worker=None, work_selection=None, project_source=None):
         with self._publishing():
             return self._create(job_id, work_id=work_id,
-                                template_version=template_version, implementation_worker=implementation_worker, work_selection=work_selection)
+                                template_version=template_version, implementation_worker=implementation_worker, work_selection=work_selection, project_source=project_source)
 
-    def _create(self, job_id, *, work_id, template_version, implementation_worker=None, work_selection=None):
+    def _create(self, job_id, *, work_id, template_version, implementation_worker=None, work_selection=None, project_source=None):
         import sys
 
         from tools import bootstrap
@@ -358,10 +358,18 @@ class NewJobBinding(DeploymentBinding):
         # may have published exactly this.
         existing = self.binding_of(job_id)
         if existing is not None:
+            if existing.get("project_source") != project_source:
+                raise BindingRefusal("Job project source differs from retained binding")
             if implementation_worker is not None and existing["source_worker_id"] != implementation_worker:
                 raise BindingRefusal(f"Job {job_id!r} is already bound to another implementation worker")
             return existing
         document = self._install()
+        # Pool admission publishes capacity independently of install inputs.
+        # Preserve its current workers and generation when adding a Job.
+        configured = self._configuration()
+        document = dict(document, pool_generation=configured["pool_generation"], workers=[
+            dict(worker_id=one["worker_id"], role=one["role"], participant=one["deployment"]["participant"], deployment=one["deployment"])
+            for one in configured["workers"]])
         jobs = [dict(one) for one in self._install_jobs(document)]
         named = {one.get("job_id") for one in jobs}
         bound = {one.get("job_id") for one in
@@ -383,6 +391,8 @@ class NewJobBinding(DeploymentBinding):
             fresh = [one for one in jobs if one.get("job_id") == job_id][0]
             if implementation_worker is not None and fresh.get("source_worker_id") != implementation_worker:
                 raise BindingRefusal(f"installed Job {job_id!r} names another implementation worker")
+            if fresh.get("project_source") != project_source:
+                raise BindingRefusal("installed Job project source differs from retained admission")
             if fresh.get("work_selection") != work_selection:
                 raise BindingRefusal("installed nomination differs from its durable selection")
             if fresh.get("work_id") != work_id:
@@ -395,6 +405,9 @@ class NewJobBinding(DeploymentBinding):
             document = dict(document,
                             jobs=jobs + [self._entry(document, jobs, job_id,
                                                      work_id, implementation_worker)])
+        if project_source is not None:
+            document = dict(document, jobs=[dict(one, project_source=project_source,
+                line_declared_base=project_source["revision"]) if one["job_id"] == job_id else one for one in document["jobs"]])
         if work_selection is not None:
             document = dict(document, jobs=[dict(one, work_selection=work_selection) if one["job_id"] == job_id else one for one in document["jobs"]])
         # THE INPUT FILE FIRST, which is the inherited recovery story: an
@@ -405,6 +418,17 @@ class NewJobBinding(DeploymentBinding):
                           stream=self._stream if self._stream is not None
                           else sys.stdout)
         return self.binding_of(job_id)
+
+    def source_binding(self, project_uuid, source):
+        """Freeze project input independently of the selected execution worker."""
+        document = self._install()
+        revision = document.get("line_declared_base")
+        if not revision:
+            bases = {one["line_declared_base"] for one in self._install_jobs(document)}
+            if len(bases) != 1:
+                raise BindingRefusal("select an explicit installed starting revision for the new Job")
+            revision = next(iter(bases))
+        return dict(project_uuid=project_uuid, source=source, revision=revision)
 
     def _entry(self, document, jobs, job_id, work_id, implementation_worker=None):
         """One `bootstrap._JOB` entry, every member DERIVED from the instance.
@@ -588,12 +612,8 @@ class ProjectAdmission:
             selector = instance.read(path)
             instance.verify(selector)
             self.owner = project_catalog._authenticate(selector, path)
-            workers = configuration["workers"]
-            producer = request.get("implementation_worker")
-            selected = [w for w in workers if w["role"] == "implementation" and
-                        (producer is None or w["worker_id"] == producer)]
-            sources = {w["deployment"].get("nominated_source") for w in selected}
-            self.source = next(iter(sources)) if len(sources) == 1 else None
+            project = self.authority.catalog_project(request["project_uuid"])
+            self.source = project["source"]
         except Refusal as exc:
             raise ContractRefusal("refused", "precondition", str(exc)) from exc
 

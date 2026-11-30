@@ -442,7 +442,7 @@ def _unknown(document):
     for index, job in enumerate(document.get("jobs") or []):
         if type(job) is dict:
             found += ["jobs[%d].%s" % (index, name) for name in job
-                      if name not in _JOB and name != "work_selection"]
+                      if name not in _JOB and name not in ("work_selection", "project_source")]
     supplied = document.get("receipt_participants")
     if type(supplied) is dict:
         found += ["receipt_participants." + name for name in supplied
@@ -760,7 +760,7 @@ def variant(document):
     # one-Job document derives its single binding and can name no other. So
     # such a deployment is the multi-Job document from the start, rather than
     # one that would have to change shape at its first recovery.
-    if by_role.get(PUBLICATION_ROLE) or any("work_selection" in job for job in jobs_of(document)):
+    if by_role.get(PUBLICATION_ROLE) or any("work_selection" in job or "project_source" in job for job in jobs_of(document)):
         one_each = False
     # AN INSTANCE THAT BINDS NOTHING IS THE MULTI-JOB DOCUMENT WITH AN EMPTY
     # BINDING LIST. `/1` DERIVES its single binding from its own global Work,
@@ -829,6 +829,7 @@ def configuration(document, principals=None):
              "line_declared_base": job["line_declared_base"],
              "canonical_target_id": job["canonical_target_id"],
              "source_worker_id": job["source_worker_id"],
+             **({"project_source": job["project_source"]} if "project_source" in job else {}),
              **({"work_selection": job["work_selection"]} if "work_selection" in job else {})} for job in jobs]
     # W321608: THE INSTANCE'S SOURCE SELECTION STAYS IN THE INSTALL DOCUMENT.
     # The emitted `/2` configuration carries a base only inside its Job
@@ -1111,7 +1112,8 @@ def record_of(document):
                 "work_id": job["work_id"],
                 "line_declared_base": job["line_declared_base"],
                 "canonical_target_id": job["canonical_target_id"],
-                "source_worker_id": job["source_worker_id"]}
+                "source_worker_id": job["source_worker_id"],
+                **({"project_source": job["project_source"]} if "project_source" in job else {})}
                 for job in jobs_of(document)}}
 
 
@@ -1262,6 +1264,8 @@ def _drifted(places, held):
             return ("the configuration at " + str(place) + " binds "
                     + named + "job_work_id " + repr(binding["job_work_id"])
                     + " and its record says " + repr(previous["work_id"]))
+        if binding.get("project_source") != previous.get("project_source"):
+            return "the configured project source differs from its retained binding"
         for member in ("line_declared_base", "canonical_target_id",
                        "source_worker_id"):
             if binding[member] != previous[member]:
@@ -1341,7 +1345,7 @@ def conflicts(places, record):
         # iterating what was found meant an empty binding compared nothing and
         # authorized everything. `_malformed_record` has already refused a
         # record that does not carry all four.
-        for member in _BINDING:
+        for member in (*_BINDING, "project_source"):
             if record["bindings"][job_id].get(member) != binding.get(member):
                 found.append("job %r is already bound with %s %r and this "
                              "document names %r"

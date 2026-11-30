@@ -1,0 +1,14 @@
+{
+  "command": [
+    "just",
+    "test-one",
+    "tests.manager.test_checkpoint_profiles",
+    "tests.tools.test_connected_creation",
+    "tests.tools.test_parallel_runner",
+    "tests.job_manager.test_creation",
+    "tests.tools.test_bootstrap.RepeatingIt",
+    "tests.tools.test_pool.AValidWorkerIsAdmitted"
+  ],
+  "returncode": 0,
+  "seconds": 29.738107130979188
+}
