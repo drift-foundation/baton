@@ -1,5 +1,6 @@
 """Simulated engine/provider; real admission, worker, freeze and ending owners."""
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1531,6 +1532,9 @@ class CodexToClaude(SelectedBase):
                 manifest.update(runtime_profile_digest=digest(profile), worker_image_digest=profile["image_digest"])
                 del manifest["manifest_digest"]
                 manifest["manifest_digest"] = digest(manifest)
+            if role != "implementation" and value["deployment"].get("verifier_layout") is not None:
+                # As in the field: each worker delivers its own layout from its own launch home.
+                value["deployment"]["launch_home"] = value["deployment"]["launch_home"] + "-" + role
             return value
         self.enterContext(mock.patch.object(self, "worker", side_effect=distinct_images))
         review = self.worker("review")["deployment"]
@@ -1631,6 +1635,103 @@ class CodexToClaude(SelectedBase):
 
     def test_recovery_required_allocation_refuses_upgrade(self):
         self.check_allocated_upgrade(recovery=True)
+
+    # W386447 M386505: a worker's delivered verifier layout names its image, profile and adapter, and the manager
+    # adopts an existing one only byte-for-byte. Delivered layouts, stop, both switches, then the start composition.
+    def delivered_layout_instance(self):
+        from baton_v12.worker_manager import source_boundary
+        self.config["verifier_layout"] = source_boundary.image_layout_marker()
+        places, selector, document = self.image_upgrade_instance()
+        held = self.implemented()
+        layouts = {one["worker_id"]: Path(os.path.realpath(one["deployment"]["launch_home"])) / "verifier-layout" / "verifier-layout.json"
+                   for one in document["workers"]}
+        self.assertEqual(len(set(layouts.values())), len(document["workers"]), layouts)
+        for one in document["workers"]:
+            self.assertEqual(json.loads(layouts[one["worker_id"]].read_bytes())["image_digest"], one["deployment"]["image_digest"])
+        prior = self.assert_recorded(held.control, held.attempt_id, "implementation")
+        allocation = __import__("baton_v12.job_manager.scheduler", fromlist=["x"]).allocation_of(held.job, held.attempt_id)
+        held.composed.close()
+        return places, document, held, layouts, prior, allocation
+
+    def switch(self, places, provider, **patches):
+        import io
+        from tools import pool, worker_image_upgrade
+        current = json.loads(Path(places["deployment"]).read_bytes())
+        argv, scripted, target, _ = self.image_upgrade_engine(places, current, provider)
+        stream = io.StringIO()
+        with mock.patch.object(worker_image_upgrade.installed_worker, "_docker", side_effect=scripted):
+            code = pool.main(argv, stream=stream)
+        return code, stream.getvalue(), argv, scripted, target
+
+    def serve(self, held, places):
+        from tools import stage_execution
+        deployed = json.loads(Path(places["deployment"]).read_bytes())
+        serving = stage_execution.operations_from(deployed, held.job, held.control, engine_run=self.engine,
+            credential_provider=lambda *_: self.secret, clock=lambda: fixtures.NOW, checkout=self.checkout)
+        self.addCleanup(serving.close)
+        return deployed
+
+    def assert_new_layouts_and_prior_evidence(self, held, places, layouts, prior, allocation):
+        from baton_v12.job_manager import scheduler
+        deployed = self.serve(held, places)
+        for one in deployed["workers"]:
+            delivered = json.loads(layouts[one["worker_id"]].read_bytes())
+            self.assertEqual([delivered[k] for k in ("image_digest", "profile_digest", "adapter_digest")],
+                             [one["deployment"][k] for k in ("image_digest", "profile_digest", "adapter_digest")])
+        self.assertEqual(model_attribution.assessment_of(held.control, held.attempt_id), prior)
+        self.assertEqual(scheduler.allocation_of(held.job, held.attempt_id), allocation)
+
+    def test_both_switched_workers_start_with_their_new_verifier_layouts(self):
+        from tools import worker_image_upgrade
+        places, document, held, layouts, prior, allocation = self.delivered_layout_instance()
+        old = {one["worker_id"]: layouts[one["worker_id"]].read_bytes() for one in document["workers"]}
+        for provider in ("claude", "codex"):
+            code, output, *_ = self.switch(places, provider)
+            self.assertEqual(code, 0, output)
+            self.assertIn("retired    the verifier layout delivered for", output)
+        self.assertEqual(layouts["integration-worker"].read_bytes(), old.pop("integration-worker"))  # not switched
+        for worker_id, raw in old.items():
+            self.assertFalse(layouts[worker_id].exists())
+            kept = layouts[worker_id].parent.parent / worker_image_upgrade.LAYOUT_RETIRED / (hashlib.sha256(raw).hexdigest() + ".json")
+            self.assertEqual(kept.read_bytes(), raw)
+        self.assertEqual(len(list(Path(self.root).glob("worker-image-*.json"))), 2)
+        self.assert_new_layouts_and_prior_evidence(held, places, layouts, prior, allocation)
+
+    def test_completed_switches_with_stale_layouts_recover_by_retrying_the_same_command(self):
+        from baton_v12.contracts import ContractRefusal
+        from tools import worker_image_upgrade
+        places, document, held, layouts, prior, allocation = self.delivered_layout_instance()
+        argvs = {}
+        # The M386505 field state: both switches completed by code that left the delivered layouts in place.
+        with mock.patch.object(worker_image_upgrade, "retire_stale_layout", return_value=None):
+            for provider in ("claude", "codex"):
+                code, output, argv, scripted, _ = self.switch(places, provider)
+                self.assertEqual(code, 0, output)
+                argvs[provider] = (argv, scripted)
+        receipts = {path.name: path.read_bytes() for path in Path(self.root).glob("worker-image-*.json")}
+        self.assertEqual(len(receipts), 2)
+        with self.assertRaisesRegex(ContractRefusal, "a different verifier-layout selection is already delivered"):
+            self.serve(held, places)
+        import io
+        from tools import pool
+        def recover(provider, expected, **patches):
+            argv, scripted = argvs[provider]
+            stream = io.StringIO()
+            with mock.patch.object(worker_image_upgrade.installed_worker, "_docker", side_effect=AssertionError("no engine in recovery")):
+                code = pool.main(argv, stream=stream)
+            self.assertEqual(code, expected, stream.getvalue())
+            return stream.getvalue()
+        # An interrupted recovery changes nothing and is retried by the same command.
+        stale = layouts["review-worker"].read_bytes()
+        with mock.patch.object(worker_image_upgrade.os, "rename", side_effect=OSError("cut before the retirement")):
+            self.assertIn("cut before the retirement", recover("claude", 2))
+        self.assertEqual(layouts["review-worker"].read_bytes(), stale)
+        self.assertIn("recovered  review-worker", recover("claude", 0))
+        self.assertIn("unchanged", recover("claude", 0))
+        self.assertIn("recovered  ", recover("codex", 0))
+        self.assertEqual({path.name: path.read_bytes() for path in Path(self.root).glob("worker-image-*.json")}, receipts)
+        self.assertFalse((Path(self.root) / worker_image_upgrade.INTENT).exists())
+        self.assert_new_layouts_and_prior_evidence(held, places, layouts, prior, allocation)
 
     def test_wrong_cli_version_refuses_before_publication_for_each_provider(self):
         import io

@@ -2,8 +2,10 @@
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import stat
 
 from baton_v12 import provider_policy
 from baton_v12.contracts import ContractRefusal, digest
@@ -114,6 +116,94 @@ def prepare(document, inputs, status, selected):
     return new_inputs, after
 
 
+LAYOUT_RETIRED = "verifier-layout.retired"
+
+
+def _layout_place(deployment):
+    """The worker's delivered verifier-layout document, or None when this deployment delivers none."""
+    from baton_v12.worker_manager import source_boundary
+    if deployment.get("verifier_layout") is None or not deployment.get("launch_home"):
+        return None
+    return os.path.join(os.path.realpath(deployment["launch_home"]), "verifier-layout", source_boundary.LAYOUT_NAME)
+
+
+def _read_layout(place):
+    try:
+        handle = os.open(place, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as failure:
+        raise pool.PoolRefusal(f"the delivered verifier layout at {place} cannot be opened ({type(failure).__name__})")
+    try:
+        if not stat.S_ISREG(os.fstat(handle).st_mode):
+            raise pool.PoolRefusal(f"the delivered verifier layout at {place} is not an ordinary file")
+        raw = os.read(handle, 1 << 20)
+    finally:
+        os.close(handle)
+    return raw
+
+
+def stale_layout(deployment, from_image):
+    """(place, bytes) of a delivered layout composed for `from_image`, None when absent or already current.
+
+    A document naming neither the replaced image nor this worker's configured identity is refused: it is not one
+    this upgrade made stale, so retiring it would discard evidence of some other selection.
+    """
+    place = _layout_place(deployment)
+    raw = None if place is None else _read_layout(place)
+    if raw is None:
+        return None
+    try:
+        held = json.loads(raw)
+    except ValueError as failure:
+        raise pool.PoolRefusal(f"the delivered verifier layout at {place} is not JSON") from failure
+    current = tuple(deployment.get(key) for key in ("image_digest", "profile_digest", "adapter_digest"))
+    if tuple(held.get(key) for key in ("image_digest", "profile_digest", "adapter_digest")) == current:
+        return None
+    if held.get("image_digest") != from_image:
+        raise pool.PoolRefusal(f"the delivered verifier layout at {place} names {held.get('image_digest')}, neither "
+                               f"the replaced image {from_image} nor this worker's configured identity")
+    return place, raw
+
+
+def retire_stale_layout(deployment, from_image):
+    """Move a stale delivered layout aside under its content digest; idempotent, None when nothing is stale."""
+    found = stale_layout(deployment, from_image)
+    if found is None:
+        return None
+    place, raw = found
+    retired = os.path.join(os.path.dirname(os.path.dirname(place)), LAYOUT_RETIRED)
+    os.makedirs(retired, mode=0o700, exist_ok=True)
+    target = os.path.join(retired, hashlib.sha256(raw).hexdigest() + ".json")
+    if os.path.lexists(target):
+        if _read_layout(target) != raw:
+            raise pool.PoolRefusal(f"{target} exists with other bytes; nothing was retired")
+        os.unlink(place)   # the same bytes are already retained
+    else:
+        os.rename(place, target)
+    for directory in (os.path.dirname(place), retired):
+        handle = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(handle)
+        finally:
+            os.close(handle)
+    return target
+
+
+def completed_receipt(root, selected):
+    """The one receipt recording this exact switch (the source path aside), or a refusal."""
+    wanted = {k: v for k, v in selected.items() if k != "source"}
+    found = []
+    for path in sorted(Path(root).glob("worker-image-[0-9a-f]*.json")):
+        recorded = json.loads(path.read_bytes()).get("selection", {})
+        if {k: recorded.get(k) for k in wanted} == wanted:
+            found.append(path)
+    if len(found) != 1:
+        raise pool.PoolRefusal(f"expected one receipt for {wanted['worker']} {wanted['from_image']} -> {wanted['image']}, "
+                               f"found {len(found)}; nothing was retired")
+    return found[0]
+
+
 def run(args, stream):
     try:
         upgrade(args, stream)
@@ -163,6 +253,13 @@ def upgrade(args, stream):
                     raise pool.PoolRefusal("the installation inputs and active deployment disagree on the selected image")
                 if worker["deployment"].get("provider_contract", {}).get("selection", {}).get("cli_build") != args.cli_build:
                     raise pool.PoolRefusal("the configured image has another CLI build")
+                # W386447 M386505 RECOVERY: a switch that completed before stale layouts were retired.
+                if stale_layout(worker["deployment"], args.from_image) is not None:
+                    receipt = completed_receipt(root, selected)
+                    retired = retire_stale_layout(worker["deployment"], args.from_image)
+                    print(f"recovered  {args.worker_id}: retired the verifier layout delivered for {args.from_image} "
+                          f"to {retired}; receipt {receipt} unchanged", file=stream)
+                    return
                 print("unchanged  worker already configured for selected image and CLI build", file=stream)
                 return
             new_inputs, new_deployment = prepare(deployment, inputs, status, selected)
@@ -177,6 +274,12 @@ def upgrade(args, stream):
         for path, current, new in zip(places, (inputs, deployment), intent["after"], strict=True):
             if current != new:
                 instance.publish(path, new)
+        # The manager adopts a delivered verifier layout only if it is byte-identical to the one it composes, and
+        # that document names the image, profile and adapter. Retire the old image's document, after the
+        # configuration names the new image and before the receipt, so the next start delivers the new one.
+        retired = retire_stale_layout(worker_in(intent["after"][1], args.worker_id)["deployment"], args.from_image)
+        if retired is not None:
+            print(f"retired    the verifier layout delivered for {args.from_image} to {retired}", file=stream)
         receipt = root / ("worker-image-" + file_identity(intent) + ".json")
         evidence = {key: intent[key] for key in ("selection", "qualification", "before")}
         evidence["after"] = [file_identity(one) for one in intent["after"]]

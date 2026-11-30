@@ -1353,6 +1353,15 @@ If publication is interrupted, retry the same command. An unresolved intent
 holds startup. An upgrade that cannot distinguish which of several workers
 owns an open stage's original profile reports that ambiguity.
 
+The worker's delivered verifier layout names its image, profile and adapter,
+and the manager adopts an existing one only if it matches byte for byte. The
+command therefore moves the old image's layout aside, to
+`<launch home>/verifier-layout.retired/<sha256>.json`, and the next start
+delivers the new one. A layout naming any other image is refused. A switch that
+completed before this retirement existed is recovered the same way: rerun the
+same command. It finds the recorded receipt, leaves the receipt and the
+configuration untouched, and retires only the stale layout.
+
 An observed CLI version qualifies the build identity. A Claude build still
 needs a qualified contributor evidence source for its turn to pass attribution.
 
