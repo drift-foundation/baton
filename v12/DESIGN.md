@@ -1106,9 +1106,13 @@ non-Git proof can use opaque references without introducing a production backend
 
 For Git advanced-target proof, retained trusted evidence establishes immutable
 reviewed base/candidate, possibly in a different repository. The selected branch
-must list the named target revision. The adapter verifies unchanged preimages
-for every touched path, exact additions/removals/modes/content and preservation
-of all unrelated target content by comparing the reconstructed complete result
+must list the named target revision. Owner-approved correction 2026-12-01:
+whole-file preimages may differ only for regular text files with unchanged mode
+and type, where every exact reviewed change has uniquely located unchanged
+context and intervening edits are provably disjoint. Overlap, missing or ambiguous
+context and drifted binary/mode/type preimages MUST refuse. Otherwise the adapter
+verifies unchanged whole-file preimages, exact additions/removals/modes/content
+and preservation of all unrelated target content by comparing the reconstructed complete result
 to the actual target. Unsupported or ambiguous histories refuse without a receipt.
 The operation never mutates the target repository or performs merge automation.
 One final disposition, owner authentication and byte-identical replay after restart

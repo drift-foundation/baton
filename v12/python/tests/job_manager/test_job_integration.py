@@ -446,7 +446,103 @@ class NativeIntegrationProof(JobManagerCase):
         return {str(path.relative_to(self.target)): (path.stat().st_mode, hashlib.sha256(path.read_bytes()).hexdigest())
                 for path in self.target.rglob("*") if path.is_file()}
 
+    def text_case(self, defect=None):
+        """Two touched text files, separate evidence/target repositories.
+
+        Shifted hunks, insertion/deletion, CRLF and a missing final newline
+        exercise bytes rather than a whole-file overwrite or a text-mode read.
+        """
+        from baton_v12.contracts import digest
+        if not hasattr(self, "text_fixture_base"):
+            self.text_fixture_base = self.base
+        self.git(self.source, "reset", "--hard", self.text_fixture_base)
+        original = b"".join((f"unique line {i}\r\n".encode() for i in range(60))) + b"last line"
+        if defect == "ambiguous":
+            original = original + b"\n" + original
+        for name in ("text-one", "text-two"):
+            (self.source / name).write_bytes(original)
+        self.base = self.commit(self.source)
+        reviewed = original.replace(b"unique line 25\r\n", b"reviewed replacement\r\n", 1)
+        reviewed = reviewed.replace(b"unique line 45\r\n", b"reviewed insertion\r\nunique line 45\r\n", 1)
+        reviewed = reviewed.replace(b"unique line 46\r\n", b"", 1)
+        for name in ("text-one", "text-two"):
+            (self.source / name).write_bytes(reviewed)
+        self.head = self.commit(self.source)
+        self.tree = self.git(self.source, "rev-parse", "HEAD^{tree}")
+        self.git(self.source, "update-ref", "refs/checkpoints/reviewed", self.head)
+        self.accepted.update(base_object=self.base, head_object=self.head, tree_object=self.tree)
+        paths = ["text-one", "text-two"]
+        self.evidence.update(base=self.base, head=self.head, tree=self.tree, paths=paths, path_set_digest=digest(paths))
+        self.git(self.target, "fetch", "-q", str(self.source), self.base)
+        self.git(self.target, "reset", "--hard", self.base)
+        advanced = original.replace(b"unique line 3\r\n", b"intervening A\r\nintervening B\r\n", 1)
+        advanced = advanced.replace(b"unique line 8\r\n", b"", 1)
+        if defect in ("overlap", "context"):
+            line = 25 if defect == "overlap" else 24
+            advanced = advanced.replace(f"unique line {line}\r\n".encode(), b"intervening conflict\r\n", 1)
+        elif defect == "duplicated":
+            advanced += b"\n" + original
+        elif defect == "missing-context":
+            advanced = advanced.replace(b"unique line 24\r\n", b"", 1)
+        elif defect == "binary":
+            advanced += b"\0binary"
+        elif defect == "non-utf8":
+            advanced += b"\xff"
+        for name in paths:
+            (self.target / name).write_bytes(advanced)
+        if defect == "mode":
+            (self.target / "text-one").chmod(0o755)
+        elif defect == "type":
+            (self.target / "text-one").unlink()
+            (self.target / "text-one").symlink_to("text-two")
+        self.prior = self.commit(self.target)
+        result = advanced.replace(b"unique line 25\r\n", b"reviewed replacement\r\n", 1)
+        result = result.replace(b"unique line 45\r\n", b"reviewed insertion\r\nunique line 45\r\n", 1)
+        result = result.replace(b"unique line 46\r\n", b"", 1)
+        if defect == "overlap":
+            result = result.replace(b"intervening conflict\r\n", b"reviewed replacement\r\n", 1)
+        for name in paths:
+            if (self.target / name).is_symlink():
+                (self.target / name).unlink()
+            (self.target / name).write_bytes(result)
+            (self.target / name).chmod(0o644)
+        if defect == "extra":
+            (self.target / "extra").write_bytes(b"unreviewed")
+        elif defect == "lost":
+            (self.target / "text-two").write_bytes(reviewed)
+        self.revision = self.commit(self.target)
+
+    def test_disjoint_text_owner_cli_readonly_restart_and_exact_replay(self):
+        self.text_case()
+        self.owner_cli_readonly_restart_and_exact_replay()
+
+    def test_disjoint_text_refuses_unprovable_or_inexact_applications(self):
+        for defect in ("overlap", "context", "ambiguous", "duplicated", "missing-context", "binary", "non-utf8", "mode", "type", "extra", "lost"):
+            with self.subTest(defect=defect):
+                self.text_case(defect)
+                before = self.snapshot()
+                with self.assertRaises(ContractRefusal):
+                    self.record()
+                self.assertEqual(self.snapshot(), before)
+                self.assertIsNone(job_integration.receipt_of(self.jobs, "job-a"))
+
+    def test_disjoint_text_refuses_unsupported_intervening_history(self):
+        self.text_case()
+        tree = self.git(self.target, "rev-parse", self.prior + "^{tree}")
+        merge = self.git(self.target, "commit-tree", tree, "-p", self.prior, "-p", self.base, "-m", "intervening merge")
+        result_tree = self.git(self.target, "rev-parse", self.revision + "^{tree}")
+        self.revision = self.git(self.target, "commit-tree", result_tree, "-p", merge, "-m", "application")
+        self.git(self.target, "update-ref", "refs/heads/main", self.revision)
+        before = self.snapshot()
+        with self.assertRaisesRegex(ContractRefusal, "intervening history"):
+            self.record()
+        self.assertEqual(self.snapshot(), before)
+        self.assertIsNone(job_integration.receipt_of(self.jobs, "job-a"))
+
     def test_owner_cli_advanced_other_repository_readonly_and_restart_replay(self):
+        self.owner_cli_readonly_restart_and_exact_replay()
+
+    def owner_cli_readonly_restart_and_exact_replay(self):
         import contextlib
         import io
         import json

@@ -3,6 +3,8 @@
 The composition supplies this capability, never an owner-supplied proof document.
 Only a single-parent application is supported; merges refuse without a receipt.
 """
+import difflib
+import hashlib
 import os
 import re
 import subprocess
@@ -106,7 +108,8 @@ class GitProofAdapter:
         expected = dict(prior)
         for path in touched:
             if prior.get(path) != before.get(path):
-                _refuse("changed preimage on reviewed path " + path)
+                expected[path] = _disjoint_text(source, repository, before.get(path), after.get(path), prior.get(path), path)
+                continue
             if path in after:
                 expected[path] = after[path]
             else:
@@ -118,6 +121,64 @@ class GitProofAdapter:
                 "candidate": verdict["head_object"], "target": dict(target),
                 "evidence": {"method": method, "base": base["commit"], "candidate_tree": candidate["tree"],
                              "target_tree": held["tree"], "parent": parent, "checkpoint_digest": eligible["checkpoint_digest"]}}
+
+
+def _disjoint_text(source, repository, before, after, prior, path):
+    """Reconstruct exact context-anchored edits, without Git apply or writes.
+
+    Three lines of context are retained around each reviewed change (or all
+    available lines at an edge). Each whole preimage must occur exactly once
+    in both inputs and survive in an equal block of the intervening delta.
+    This deliberately refuses edits to that context, even if a merge could
+    resolve them. Byte lines preserve CRLF and missing final newlines.
+    """
+    def refuse():
+        _refuse("changed preimage cannot prove disjoint text on reviewed path " + path)
+
+    if not before or not after or not prior or before[0] not in ("100644", "100755") or not before[0] == after[0] == prior[0]:
+        refuse()
+    blobs = (_raw(source, "blob", before[1]), _raw(source, "blob", after[1]), _raw(repository, "blob", prior[1]))
+    for blob in blobs:
+        if b"\0" in blob:
+            refuse()
+        try:
+            blob.decode("utf-8")
+        except UnicodeDecodeError:
+            refuse()
+    # Split only on LF: Python splitlines also treats CR and other bytes as
+    # boundaries, which would change the meaning of a Git text line.
+    def lines(blob):
+        pieces = blob.split(b"\n")
+        return [piece + b"\n" for piece in pieces[:-1]] + ([pieces[-1]] if pieces[-1] else [])
+
+    base, reviewed, advanced = map(lines, blobs)
+    equal = difflib.SequenceMatcher(None, base, advanced, autojunk=False).get_matching_blocks()
+    edits = []
+    for group in difflib.SequenceMatcher(None, base, reviewed, autojunk=False).get_grouped_opcodes(3):
+        start, end = group[0][1], group[-1][2]
+        fragment = base[start:end]
+        if not fragment or not any(tag == "equal" and a < b for tag, a, b, _, _ in group):
+            refuse()
+        def locations(haystack):
+            return [i for i in range(len(haystack) - len(fragment) + 1) if haystack[i:i + len(fragment)] == fragment]
+        original, located = locations(base), locations(advanced)
+        if original != [start] or len(located) != 1:
+            refuse()
+        at = located[0]
+        if not any(a <= start and end <= a + size and at == b + start - a for a, b, size in equal):
+            refuse()
+        edits.append((at, at + len(fragment), reviewed[group[0][3]:group[-1][4]]))
+    result, cursor = [], 0
+    for start, end, replacement in edits:
+        if start < cursor:
+            refuse()
+        result.extend(advanced[cursor:start])
+        result.extend(replacement)
+        cursor = end
+    result.extend(advanced[cursor:])
+    data = b"".join(result)
+    oid = hashlib.new("sha1" if len(prior[1]) == 40 else "sha256", b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+    return prior[0], oid
 
 
 def _raw(repository, kind, oid):

@@ -8,7 +8,7 @@ for an ordinary Job. W385263; W386746.
 
 Add --reference refs/heads/<branch> to verify the exact reviewed delta against
 an advanced target, using the accepted checkpoint's retained source repository.
-The branch must list --commit. This read-only proof rejects changed preimages,
+The branch must list --commit. This read-only proof rejects unprovable preimage drift,
 extra edits, lost intervening content and ambiguous histories. Omitting
 --reference preserves the existing exact-tree operation.
 
