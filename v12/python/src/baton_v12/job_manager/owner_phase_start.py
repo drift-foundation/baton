@@ -31,6 +31,11 @@ def for_attempt(store, job_id, attempt_id):
     return next((one for one in selections(store, job_id) if one['attempt_id'] == attempt_id), None)
 
 
+def current_episode(store, stage_id):
+    history = episodes.episodes_of(store, stage_id)
+    return history[-1] if history else None
+
+
 def request(store, authority, job_id, phase, *, operation_id, actor, body=None, candidate=None, evidence=()):
     """Reserve a deliberate selection once; replay precedes admission guards."""
     actor = main_thread._actor(store, authority, actor)
@@ -74,7 +79,7 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
                 refuse('a publication recovery already admitted a successor')
         advances = [row for row in rows if row['stage_id'] == stage['stage_id'] or
                     stage['kind'] == 'implementation' and row['kind'] == 'review']
-        prior = {row['stage_id']: episodes.live_of(store, row['stage_id']) for row in advances}
+        prior = {row['stage_id']: current_episode(store, row['stage_id']) for row in advances}
         if any(value is None for value in prior.values()):
             refuse('Start requires reconciled current episodes')
         number = prior[stage['stage_id']]['episode'] + 1
@@ -119,7 +124,7 @@ def admit(store, custody, authority, selection):
         now = store._now()
         job_control.refuse_closed(connection, selection['job_id'], 'owner Start', now=now, stage_id=selection['stage_id'])
         for stage_id, prior in selection['prior'].items():
-            current = episodes.live_of(store, stage_id)
+            current = current_episode(store, stage_id)
             if current != prior:
                 refuse('the selected episode changed before Start admission')
             episodes._unheld(store, current, 'selected')

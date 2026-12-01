@@ -1277,10 +1277,10 @@ def _serve(taken, clock, stream):
                 if taken.once:
                     return _emit(reconcile(store, operations, now=clock()),
                                  stream)
-                from baton_v12.job_manager import creation_requests, owner_phase_start, owner_settlement
+                from baton_v12.job_manager import creation_requests, owner_phase_start, owner_settlement, manual_takeover
 
                 def asked():
-                    return creation_requests.has_pending(store) or bool(owner_phase_start.queued(store)) or bool(owner_settlement.queued(store))
+                    return bool(manual_takeover.queued(store)) or creation_requests.has_pending(store) or bool(owner_phase_start.queued(store)) or bool(owner_settlement.queued(store))
 
                 class Asked(Exception):
                     """A creation request arrived while the loop waited."""
@@ -1324,6 +1324,8 @@ def _serve(taken, clock, stream):
                     # W386365: THE SOLE MANAGER PERFORMS WHAT WAS ASKED OF
                     # ITS INSTANCE, between two runs of the loop and never
                     # inside a sweep.
+                    from tools import manual_takeover as takeover_command
+                    takeover_command.answer_requests(store, control, clock=clock)
                     from tools import owner_phase_start as start_command
                     start_command.answer_requests(store, control, clock=clock)
                     from tools import owner_settlement as settlement_command
@@ -1459,6 +1461,9 @@ def main(argv, *, clock=None, stream=None):
     if argv and argv[0] == "reassign-worker":
         from tools import worker_assignment
         return worker_assignment.main(argv[1:], clock=clock, stream=stream)
+    if argv and argv[0] == "take-manual-control":
+        from tools import manual_takeover
+        return manual_takeover.main(argv[1:], clock=clock, stream=stream)
     if argv and argv[0] == "settle-attempt":
         from tools import owner_settlement
         return owner_settlement.main(argv[1:], clock=clock, stream=stream)

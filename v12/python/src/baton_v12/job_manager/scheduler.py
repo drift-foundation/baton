@@ -469,6 +469,8 @@ def reserve(store, stage, *, excluded=None):
                                "episode": stage["episode"]})
 
     def perform(connection):
+        from . import manual_takeover
+        manual_takeover.require_start(store, stage)
         from .creation import require_nomination_admission
         require_nomination_admission(connection, stage["job_id"])
         # W383215: THE WRITE-SIDE ADMISSION FENCE. The reservation is the

@@ -273,6 +273,8 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
             lines.append("  " + observed["headline_reason"])
         lines.append("  Job age " + job_observation.job_age(job, observed_at))
         lines.append("  " + observed["summary"])
+        if job.get("control_mode"):
+            lines.append("  Control: " + job["control_mode"])
         for one in observed["phases"]:
             # THE LABEL IS PART OF THE VALUE, because which label is honest
             # depends on whether the invocation recorded an ending and a fixed

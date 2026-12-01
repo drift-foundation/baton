@@ -301,6 +301,7 @@ PARALLEL_MODULES = ("tests.job_manager.test_accepted_offer_retirement",
                     # worker children, each inside its own temporary root.
                     "tests.tools.test_native_handoffs",
                     "tests.tools.test_owner_phase_start",
+                    "tests.tools.test_manual_takeover",
                     "tests.tools.test_job_main_thread",
                     "tests.tools.test_design_approval",
                     "tests.tools.test_worker_inbox",

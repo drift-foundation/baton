@@ -2166,3 +2166,37 @@ own persistent workspace from the frozen project source. A reused Git checkout
 must have that exact source as its origin, even when another project contains the
 same commit. Existing Jobs and historical receipts retain their original source
 semantics; pool expansion does not reassign them or move their contexts.
+
+
+## Take manual control of an ordinary Job
+
+Use the installed owner account and its canonical instance selector:
+
+```sh
+baton-v12-stack manager take-manual-control --instance /path/to/instance.json --job JOB_UUID --operation TAKEOVER_ID
+baton-v12-stack manager start-phase --instance /path/to/instance.json --job JOB_UUID --phase implementation --operation START_ID --body "Optional instructions"
+baton-v12-stack manager start-phase --instance /path/to/instance.json --job JOB_UUID --phase review --operation REVIEW_ID
+```
+
+Retain each operation ID for retries. The command authenticates the installing
+account and requires its configured owner's `start-phase` capability in the Work
+scope. When a manager serves, it processes the request between sweeps. A pending
+response is not acknowledgment: retry the same operands for the durable receipt.
+After acknowledgment, automatic phase admission is fenced. The receipt's
+`in_flight` list identifies already allocated/admitted attempts allowed to finish;
+these attempts may still be preparing, running or settling. No successor inherits
+that permission. `control_mode` and the takeover receipt remain visible with the
+manager stopped, and the text viewer displays the control mode.
+
+Explicit Start selects only the named phase, using the existing custody,
+independence, dependency and execution-limit checks. Starting implementation does
+not automatically start its downstream review after takeover. Takeover preserves
+the ordinary Job UUID, Work, history, failure evidence and all review requirements.
+It is also available for an ended failed Job, but does not erase cancellation,
+expiry, final integration disposition or unsafe runtime holds. Start can recover
+an ended phase without replacing its historical ending.
+
+Takeover is not closure. Explicit early closure with an owner comment belongs to
+the separate dependent closure Work; the research-only `close-job` command does
+not close an ordinary Job. The takeover receipt is the durable prerequisite that
+that Work can consume, while preserving any original failure.

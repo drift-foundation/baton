@@ -513,7 +513,7 @@ def materialized(store, stages=None):
     from .publication_execution import execution_gate as publication_gate
     from .retained_recovery import execution_gate
 
-    from . import creation, project_views, manual, main_thread, owner_phase_start, owner_settlement, job_archive
+    from . import creation, project_views, manual, main_thread, owner_phase_start, owner_settlement, job_archive, manual_takeover
     with store.read_snapshot():
         manual_jobs = manual.snapshot_in(store._connection, store._now())
         selections = {phase["execution_job_id"]: dict(job_id=job["job_id"], phase=phase["phase"], state=phase["state"],
@@ -535,6 +535,8 @@ def materialized(store, stages=None):
             allocation = scheduler.allocation_of(store, live["attempt_id"]) if live is not None else None
             stage = scheduler.effective_stage(stage, pool, allocation)
             owned[stage_id] = {
+                "takeover_allowed": manual_takeover.allowed(store, stage["job_id"], live["attempt_id"] if live else None),
+                "manual_takeover": manual_takeover.receipt_of(store, stage["job_id"]),
                 "owner_start_pending": owner_phase_start.pending(store, stage["job_id"]),
                 "settlement": settlements.get(live["attempt_id"]) if live else None,
                 "owner_starts": owner_phase_start.selections(store, stage["job_id"]),
@@ -635,7 +637,8 @@ def materialized(store, stages=None):
         grouped = {job["job_id"]: [] for job in jobs}
         for stage in rows:
             grouped.setdefault(stage["job_id"], []).append(stage)
-        return {"archives": job_archive.states(store), "jobs": jobs, "stages": rows, "owned": owned, "manual_jobs": manual_jobs,
+        return {"takeovers": {job["job_id"]: manual_takeover.receipt_of(store, job["job_id"]) for job in jobs},
+                "archives": job_archive.states(store), "jobs": jobs, "stages": rows, "owned": owned, "manual_jobs": manual_jobs,
                 "project_bindings": {job["job_id"]: project_views.binding(store, job["job_id"]) for job in jobs},
                 "display_names": {job["job_id"]: creation.display_name_of(store, job["job_id"]) for job in jobs},
                 "stages_by_job": grouped,
@@ -812,6 +815,8 @@ def gates_of(stage, held):
     gates = [] if recovery is None else [recovery]
     if entry.get("owner_start_pending"):
         gates.append(documents.dependency_gate(stage_id=stage["stage_id"], state="owner-start-pending", open=False))
+    if not entry.get("takeover_allowed", True):
+        gates.append(documents.dependency_gate(stage_id=stage["stage_id"], state="manual-control", open=False))
     publication = entry.get("publication_gate")
     if publication is not None:
         gates.append(publication)
@@ -882,7 +887,7 @@ def control_closed(evaluation, stage_id):
 
 
 def _owed(entry):
-    if entry.get("owner_start_pending"):
+    if entry.get("owner_start_pending") or not entry.get("takeover_allowed", True):
         return None
     selection = entry.get("manual_phase")
     if selection and (selection["state"] != "selected" or selection["expired"] or selection["timing"] != "trusted"):
@@ -1144,6 +1149,10 @@ def status(store, operations, *, observed_at):
             **_integration_of(store, job["job_id"])))
     from . import design_approval
     for job in jobs:
+        takeover = snapshot["takeovers"].get(job["job_id"])
+        job["control_mode"] = "MANUAL" if takeover else "AUTOMATIC"
+        if takeover:
+            job["manual_takeover"] = takeover
         if design_approval.selected(store, job['job_id']):
             state = design_approval.continuation(store, job['job_id'])
             verdicts = [stage.get('review_verdict') for stage in job['stages'] if stage['kind'] == 'review']

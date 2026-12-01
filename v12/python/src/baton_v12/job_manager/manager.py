@@ -923,7 +923,7 @@ def _replace(store, operations):
     held = projection.stage_states(store, operations)
     for stage_id in sorted(held):
         entry = held[stage_id]
-        if not projection.replaceable(entry):
+        if entry.get("manual_takeover") or not projection.replaceable(entry):
             continue
         # W383215: A CANCELLED JOB'S STAGE IS NOT REPLACED. `open_next`
         # refuses this under its own lock too; skipping here keeps the
@@ -1359,6 +1359,8 @@ def _delegate(store, operations, owed, stage, job):
     performed = False
     if record is None:
         try:
+            from . import manual_takeover
+            manual_takeover.require_start(store, stage)
             _perform(operations, owed["act"], stage, job)
         except ContractRefusal as refusal:
             # AN ORDINARY REFUSAL IS AN ANSWER, NOT A FAILURE. `submit_claim`
