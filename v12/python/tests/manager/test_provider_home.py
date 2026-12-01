@@ -740,3 +740,105 @@ class FailedInitializationOwnerCommand(unittest.TestCase):
         self.assertEqual(code,1)
         self.assertEqual(refused,dict(state='held',reason='credential-recovery-preconditions-unproved'))
         self.assertEqual(json.loads((self.state/'credential.json').read_text()),self.original)
+
+
+class ClaudeConsumerMount(unittest.TestCase):
+    """Dummy files and simulated mount facts; no kernel/engine enforcement claim."""
+    def setUp(self):
+        from baton_v12.provider_policy import home
+        self.policy = home
+        self.temp = tempfile.TemporaryDirectory(dir=disk_backed_root())
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name, "home")
+        self.home.mkdir(mode=0o700)
+        self.slot = Path(self.temp.name, "claude")
+        self.slot.write_bytes(b"dummy first login")
+        self.relative = ".claude/.credentials.json"
+        self.target = self.home / self.relative
+
+    def prepare(self):
+        return self.policy.mountpoint(str(self.home), self.relative, str(self.slot), reconcile=True)
+
+    def validate(self):
+        return self.policy.prepare(str(self.home), credential_path=self.relative,
+                                   delivered=str(self.slot), mode="mounted-readonly")
+
+    def mounted(self):
+        self.target.unlink()
+        os.link(self.slot, self.target)
+        return {str(self.home): {"rw"}, str(self.target.parent): {"rw"},
+                str(self.target): {"ro"}, str(self.slot): {"ro"}}
+
+    def test_legacy_link_and_regular_file_reconcile_without_reading_secrets(self):
+        self.target.parent.mkdir(mode=0o700)
+        self.target.symlink_to(self.slot)
+        marker = self.target.parent / "session"
+        marker.write_bytes(b"retained context")
+        for legacy in ("link", "regular"):
+            with self.subTest(legacy=legacy):
+                if legacy == "regular":
+                    self.target.write_bytes(b"stale private login")
+                self.prepare()
+                self.assertFalse(self.target.is_symlink())
+                self.assertEqual(self.target.read_bytes(), b"")
+                self.assertEqual(self.slot.read_bytes(), b"dummy first login")
+                self.assertEqual(marker.read_bytes(), b"retained context")
+
+    def test_unexpected_leaf_and_parent_links_and_special_files_refuse(self):
+        from baton_v12.provider_policy import PolicyRefusal
+        self.target.parent.mkdir(mode=0o700)
+        self.target.symlink_to("unexpected")
+        with self.assertRaises(PolicyRefusal): self.prepare()
+        self.target.unlink()
+        os.mkfifo(self.target)
+        with self.assertRaises(PolicyRefusal): self.prepare()
+        self.target.unlink()
+        self.target.parent.rmdir()
+        self.target.parent.symlink_to(self.temp.name)
+        with self.assertRaises(OSError): self.prepare()
+        self.assertEqual(self.slot.read_bytes(), b"dummy first login")
+
+    def test_two_rotated_deliveries_preserve_session_and_writable_adjacent_state(self):
+        self.prepare()
+        marker = self.target.parent / "session"
+        marker.write_bytes(b"retained context")
+        for value in (b"dummy first login", b"dummy rotated login"):
+            self.slot.unlink()
+            self.slot.write_bytes(value)
+            self.prepare()
+            with mock.patch.object(self.policy, "_mount_options", return_value=self.mounted()):
+                self.assertEqual(self.validate(), str(self.home))
+                self.assertEqual(self.target.read_bytes(), value)
+                self.assertEqual(marker.read_bytes(), b"retained context")
+                (self.target.parent / "adjacent").write_bytes(b"writable")
+        self.assertEqual((self.target.parent / "adjacent").read_bytes(), b"writable")
+
+    def test_missing_writable_and_replaced_mounts_refuse_before_managed_writes(self):
+        from baton_v12.provider_policy import PolicyRefusal
+        self.prepare()
+        facts = self.mounted()
+        for point in facts:
+            invalid = {"ro"} if point in (str(self.home), str(self.target.parent)) else {"rw"}
+            for mode in (None, invalid):
+                changed = dict(facts)
+                if mode is None: changed.pop(point)
+                else: changed[point] = mode
+                with self.subTest(point=point, mode=mode), mock.patch.object(self.policy, "_mount_options", return_value=changed):
+                    with self.assertRaises(PolicyRefusal): self.validate()
+        self.target.unlink()
+        self.target.write_bytes(b"replaced credential")
+        with mock.patch.object(self.policy, "_mount_options", return_value=facts):
+            with self.assertRaises(PolicyRefusal): self.validate()
+        self.target.unlink()
+        self.target.symlink_to(self.slot)
+        with mock.patch.object(self.policy, "_mount_options", return_value=facts):
+            with self.assertRaises(PolicyRefusal): self.validate()
+
+    def test_old_adapter_contract_refuses_explicitly(self):
+        from baton_v12 import provider_policy as policy
+        from tests.manager import provider_fixtures
+        selected, unused = provider_fixtures.identities()
+        adapter = policy.adapter(selected, network="none")
+        adapter["credential"]["mode"] = "delivered"
+        with self.assertRaisesRegex(policy.PolicyRefusal, "incompatible Claude manager/image"):
+            policy.validate_adapter(adapter, selected, adapter_digest=policy.digest(adapter), tool_policy_digest=policy.digest(policy.POLICY))

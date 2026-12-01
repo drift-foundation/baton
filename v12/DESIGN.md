@@ -1308,6 +1308,19 @@ provider credential file read-only for one container. Never mount the containing
 host state directory or bake credentials into an image. Teardown removes exposure,
 not the provider-owned host cache.
 
+Owner ruling 2026-12-01 (Claude credential binding): every fresh or resumed
+Claude implementation/review attempt MUST receive the currently selected source
+read-only at the exact provider consumer path. Host login/refresh ownership
+remains on the host; retained context and writable adjacent session state survive.
+Under exclusive home custody, preparation MUST reconcile the legacy correct slot
+symlink or stale regular credential leaf without following unexpected components
+or reading/logging stale secrets. The consumer file and its parent state directory
+MUST be mount-protected against replacement. Before provider invocation the adapter
+MUST validate the read-only delivered source and consumer mounts and their common
+file identity. Incompatible old manager/image pairs MUST refuse explicitly, never
+fall back to a writable credential. This supersedes Claude's legacy symlink
+realization; Codex's selected seeded-retained behavior below is unchanged.
+
 For a selected seeded-retained provider credential, configure the source once.
 The host manager MUST automatically initialize each Job/worker home once, retain
 provider-refreshed credentials across restart without reading the original

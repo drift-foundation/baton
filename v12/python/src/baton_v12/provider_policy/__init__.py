@@ -33,7 +33,7 @@ REALIZATIONS = {
         "tool_permission": ["--dangerously-skip-permissions"],
         "provider_sandbox": "container",
         "user_configuration": "private-home-managed-worker-instructions",
-        "credentials": {"mode": "delivered", "path": ".claude/.credentials.json"},
+        "credentials": {"mode": "mounted-readonly", "path": ".claude/.credentials.json"},
         "environment": ENVIRONMENT,
         "ephemera": "fresh-scratch-roots",
         "model_substitution": {"selector_argument": "--model", "fallback": None},
@@ -294,6 +294,8 @@ def validate_adapter(document, selected, *, adapter_digest, tool_policy_digest):
         raise PolicyRefusal("adapter identity disagrees")
     if document.get("implements_tool_policy") != tool_policy_digest:
         raise PolicyRefusal("adapter implements a different Job tool policy")
+    if selected.get("provider") == "claude" and document.get("credential") != REALIZATIONS["claude"]["credentials"]:
+        raise PolicyRefusal("incompatible Claude manager/image credential contract; mounted-readonly delivery required")
     expected = adapter(selected, network=document.get("network"), research=document.get("research") is True)
     if document != expected:
         raise PolicyRefusal("adapter is not this build's selected realization")

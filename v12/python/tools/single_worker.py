@@ -2183,6 +2183,13 @@ class _SingleWorker:
                     if isinstance(failure, (ValueError, OSError)) and not isinstance(failure, SourceRefusal):
                         _refuse("credential recovery required: retained credential initialization failed")
                     raise
+            if contract is not None and contract["adapter"]["credential"]["mode"] == "mounted-readonly":
+                from baton_v12.provider_policy.home import mountpoint
+                mount = self._provider_mount(launched)
+                home, unused, writable = mount.boundary()
+                mountpoint(home, contract["adapter"]["credential"]["path"],
+                           "/run/baton/credentials/claude", reconcile=True)
+                mount.boundary()
             return (self.credential_home.materialize(
                 given["credential_resolution"], attempt_id=attempt_id,
                 workspace_group=self.group,

@@ -427,6 +427,96 @@ class ARealDaemonNeverHoldsTheBearer(ContainerCase):
         self.assertFalse(os.path.lexists(delivery.root))
         self.assertFalse(live_secret(BEARER))
 
+    def test_claude_rotated_consumer_mount_denies_writes_and_replacement(self):
+        """Engine checkpoint: dummy credentials, production mount composition.
+
+        No provider is invoked. This case is not part of worker verification;
+        it requires a separately selected manager-engine run.
+        """
+        from pathlib import Path
+        from baton_v12 import provider_policy
+        from baton_v12.provider_policy.home import mountpoint
+        from baton_v12.worker_manager import provider_home
+        from . import provider_fixtures
+
+        root = Path(self.home_place, "provider-homes")
+        identity = dict(authority_uuid="engine-fixture", job_id="same-job", worker_id="claude-worker")
+        selected, value = provider_fixtures.identities()
+        contract = {"selection": selected, "adapter": value["adapter"], "runtime_profile": value["runtime_profile"]}
+        rule = contract["adapter"]
+        previous = None
+        for number in (1, 2):
+            attempt = "consumer-attempt-" + str(number)
+            state = provider_home.acquire(str(root), **identity, attempt_id=attempt,
+                previous_runtime=lambda holder: previous)
+            home = Path(state["home"])
+            target = home / ".claude/.credentials.json"
+            if number == 1:
+                target.parent.mkdir(mode=0o700)
+                target.symlink_to("/run/baton/credentials/claude")
+            else:
+                # A regular stale leaf from an old image is also reconciled.
+                target.write_bytes(b"stale dummy credential")
+            mountpoint(str(home), rule["credential"]["path"], "/run/baton/credentials/claude", reconcile=True)
+            slot = Path(self.home_place, "dummy-slot-" + str(number), "claude")
+            slot.parent.mkdir()
+            slot.write_bytes(("dummy-rotation-" + str(number)).encode())
+            delivery = provider_policy.delivery(contract, adapter_digest=provider_policy.digest(rule),
+                profile_digest=provider_policy.digest(contract["runtime_profile"]),
+                tool_policy_digest=provider_policy.digest(provider_policy.POLICY), **identity, attempt_id=attempt)
+            mount = provider_home.HomeMount(str(root), **identity, attempt_id=attempt)
+            vector = oci.run_vector(ENGINE, image_digest=self.digest, labels=dict(LABELS),
+                assignment_roots={"inputs": self.inputs, "workspace": self.workspace}, posture="execution",
+                workspace_group=self.group, credentials_delivered=[(str(slot), "/run/baton/credentials/claude")],
+                provider_home_delivered=mount, provider_selection=delivery, name="baton-consumer-" + os.path.basename(self.home_place) + "-" + str(number))
+            # Keep every composed isolation/mount flag; replace only the image
+            # entrypoint with a bounded probe and await its real process exit.
+            vector.remove("--detach")
+            package = Path(__file__).resolve().parents[2] / "src/baton_v12/provider_policy"
+            vector[-1:-1] = ["--mount", f"type=bind,source={package},target=/probe/provider_policy,readonly=true", "--entrypoint", "python3"]
+            probe = """
+import errno, os, sys
+from pathlib import Path
+sys.path.insert(0, '/probe')
+from provider_policy.home import validate_readonly_mount
+home = Path('/run/baton/provider-home')
+target = home / '.claude/.credentials.json'
+slot = Path('/run/baton/credentials/claude')
+validate_readonly_mount(str(home), '.claude/.credentials.json', str(slot))
+assert target.read_bytes() == slot.read_bytes()
+number = int(sys.argv[1])
+assert target.read_bytes() == ('dummy-rotation-' + str(number)).encode()
+marker = target.parent / 'session'
+if number == 2:
+    assert marker.read_bytes() == b'preserved context'
+marker.write_bytes(b'preserved context')
+replacement = target.parent / 'replacement'
+replacement.write_bytes(b'dummy replacement')
+for action in (lambda: target.write_bytes(b'forbidden'), lambda: target.unlink(),
+               lambda: os.replace(replacement, target),
+               lambda: os.rename(target.parent, home / 'moved-state')):
+    try:
+        action()
+    except OSError as failure:
+        assert failure.errno in (errno.EROFS, errno.EBUSY, errno.EACCES, errno.EPERM)
+    else:
+        raise AssertionError('credential mutation or replacement was permitted')
+assert target.read_bytes() == slot.read_bytes()
+"""
+            answer = self.spawn(vector + ["-c", probe, str(number)])
+            self.assertEqual(answer["status"], 0, answer["stderr"])
+            name = vector[vector.index("--name") + 1]
+            observed = self.inspected(name)
+            self.assertFalse(observed["State"]["Running"])
+            self.assertEqual(observed["State"]["ExitCode"], 0)
+            removed = subprocess.run([ENGINE, "rm", name], capture_output=True, timeout=120)
+            self.assertEqual(removed.returncode, 0)
+            absent = subprocess.run([ENGINE, "container", "inspect", name], capture_output=True, timeout=120)
+            self.assertNotEqual(absent.returncode, 0)
+            previous = dict(attempt_id=attempt, runtime="destroyed", cleanup="complete",
+                            observed_at="2026-12-01T00:00:00Z", last_activity_at="2026-12-01T00:00:00Z")
+            self.assertEqual(slot.read_bytes(), ("dummy-rotation-" + str(number)).encode())
+
     def test_nothing_this_module_made_survives_it(self):
         """Track this run's names; historical matching containers are not ours."""
         _home, delivery = self.delivered()

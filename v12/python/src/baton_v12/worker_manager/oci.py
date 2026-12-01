@@ -1344,7 +1344,7 @@ def run_vector(engine, *, image_digest, labels, assignment_roots, posture,
                layout_delivered=None,
                exchange_delivered=None, source_delivered=None,
                logs_delivered=None, scratch_delivered=None,
-               integration_delivered=None, context_delivered=None, provider_home_delivered=None,
+               integration_delivered=None, context_delivered=None, provider_home_delivered=None, provider_selection=None,
                name, workspace_group=None, network=NETWORK_NONE,
                interactive=False, activation=ACTIVATE_IMMEDIATELY):
     """The closed argv that STARTS one runtime, restrictions and all.
@@ -1829,6 +1829,30 @@ def run_vector(engine, *, image_digest, labels, assignment_roots, posture,
                     or (other_target is not None and (_within(target, other_target) or _within(other_target, target)))):
                 _denied("provider home overlaps another mount family")
         argv += ["--mount", f"type=bind,source={source},target={target},readonly=false"]
+        selection = provider_selection
+        if selection is None or selection["home_identity"] != provider_home_delivered.identity or selection["attempt_id"] != provider_home_delivered.attempt_id:
+            _denied("provider home requires its bound launch selection")
+        rule = selection["contract"]["adapter"]
+        from .. import provider_policy
+        try:
+            provider_policy.validate_adapter(rule, selection["contract"]["selection"],
+                adapter_digest=selection["adapter_digest"], tool_policy_digest=selection["tool_policy_digest"])
+        except ValueError:
+            _denied("provider credential delivery requires a compatible manager/image contract")
+        if rule["credential"]["mode"] == "mounted-readonly":
+            from ..provider_policy.home import mountpoint
+            slots = dict((destination, origin) for origin, destination in _credential_mounts(credentials_delivered))
+            credential_source = slots.get("/run/baton/credentials/claude")
+            if credential_source is None:
+                _denied("Claude consumer mount has no delivered source")
+            try:
+                consumer = mountpoint(source, rule["credential"]["path"], "/run/baton/credentials/claude")
+            except (ValueError, OSError):
+                _denied("Claude credential consumer mountpoint is unprepared")
+            # Mount the state directory too: it cannot be renamed to bypass
+            # the protected credential leaf, while adjacent state stays writable.
+            argv += ["--mount", f"type=bind,source={os.path.dirname(consumer)},target={target}/.claude,readonly=false"]
+            argv += ["--mount", f"type=bind,source={credential_source},target={target}/.claude/.credentials.json,readonly=true"]
     # THE IMAGE, LAST and by digest. Every flag precedes it, so nothing a
     # caller supplies can be read as an argument to the engine itself.
     argv.append(image_digest)
@@ -2411,6 +2435,7 @@ class OciAdapter:
         self.layout_delivery = layout_delivery
         self.provider_home_delivery = provider_home_delivery
         selected = launch.payload_of(launch_delivery.document).get("provider_selection") if launch_delivery else None
+        self.claude_consumer_mount = selected is not None and selected["contract"]["adapter"]["credential"]["mode"] == "mounted-readonly"
         self.codex_image_receipt = selected is not None and selected["contract"]["selection"]["provider"] == "codex"
         if (provider_home_delivery is None) != (selected is None):
             _denied("provider selection and home mount must both be present")
@@ -2864,6 +2889,7 @@ class OciAdapter:
                 integration_delivered=self.integration_delivery,
                 context_delivered=self.context_delivery,
                 provider_home_delivered=self.provider_home_delivery,
+                provider_selection=launch.payload_of(self.launch_delivery.document).get("provider_selection") if self.launch_delivery else None,
                 name=_runtime_name(taken["operation_id"]),
                 workspace_group=self.workspace_group,
                 network=self.network, interactive=self.interactive,
@@ -4569,7 +4595,14 @@ class OciAdapter:
             try:
                 expected = self.provider_home_delivery.boundary()
                 selected = [one for one in (mounts or ()) if _within(one["target"], expected[1]) or _within(expected[1], one["target"])]
-                if mounts is None or selected != [{"source": expected[0], "target": expected[1], "writable": True}]:
+                required = [{"source": expected[0], "target": expected[1], "writable": True}]
+                if self.claude_consumer_mount:
+                    slots = [one for one in (mounts or ()) if one["target"] == "/run/baton/credentials/claude" and not one["writable"]]
+                    if len(slots) != 1:
+                        raise ValueError("Claude delivered source mount mismatch")
+                    required += [{"source": expected[0] + "/.claude", "target": expected[1] + "/.claude", "writable": True},
+                                 {"source": slots[0]["source"], "target": expected[1] + "/.claude/.credentials.json", "writable": False}]
+                if mounts is None or sorted(selected, key=lambda one: one["target"]) != sorted(required, key=lambda one: one["target"]):
                     raise ValueError("provider home mount mismatch")
             except (ValueError, OSError):
                 return {"state": "uncertain", "why": "provider home mount is not proved", "mounts": mounts, "candidates": ({"runtime_id": runtime_id, **found},)}

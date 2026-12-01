@@ -24,9 +24,17 @@ class SelectedBase(existing.ComposedOneJobCase):
     """Selected-provider composition and helpers; no test of its own."""
     def setUp(self):
         super().setUp()
+        # The native worker running this suite may itself have a mounted inbox.
+        # Unit fixtures must not consume that ambient Job or append its prompt.
+        import worker_inbox
+        inbox = mock.patch.object(worker_inbox, "available", return_value=False)
+        inbox.start()
+        self.addCleanup(inbox.stop)
         selected, value = fake.identities()
         profile = dict(value["runtime_profile"], image_digest=self.config["image_digest"], network=self.config["network"])
         adapter = policy.adapter(selected, network=self.config["network"])
+        self.config["credential_slots"] = ["claude"]
+        self.config["credential_profile"] = {"claude": self.config["credential_profile"]["api"]}
         self.config.update(schema=single_worker.PROVIDER_CONFIG_SCHEMA, provider_context=None, verifier_layout=None,
             provider_contract={"selection": selected, "runtime_profile": profile, "adapter": adapter},
             provider_home_root=os.path.join(os.path.dirname(self.config["workspace_storage"]), "job-work"),
@@ -93,15 +101,38 @@ class SelectedBase(existing.ComposedOneJobCase):
         delivered = self.provider_delivery_for(role, attempt_id)
         mounted = str(provider_home.location(self.config["provider_home_root"], delivered["home_identity"]) / "home")
         actual_check, actual_prepare = home.checked_home, home.prepare
+        def simulated_prepare(path, **kw):
+            translated = translate(path)
+            if kw["mode"] == "mounted-readonly":
+                # Simulate the two binds with a hardlink and a mount table.
+                # This is NOT engine enforcement evidence.
+                source = self.credential_source_for(attempt_id)
+                Path(kw["delivered"]).write_bytes(source.read_bytes())
+                target = Path(translated, kw["credential_path"])
+                target.unlink(missing_ok=True)
+                os.link(kw["delivered"], target)
+                facts = {translated: {"rw"}, str(target.parent): {"rw"},
+                         str(target): {"ro"}, kw["delivered"]: {"ro"}}
+                with mock.patch.object(home, "_mount_options", return_value=facts):
+                    return actual_prepare(translated, **kw)
+            return actual_prepare(translated, **kw)
         def translate(path):
             self.assertEqual(path, policy.HOME)
             return mounted
         # Only mount translation is simulated. Real no-follow home checks,
         # credential preparation and the manager's real typed mount still run.
         with mock.patch.object(home, "checked_home", side_effect=lambda path: actual_check(translate(path))), \
-             mock.patch.object(home, "prepare", side_effect=lambda path, **kw: actual_prepare(translate(path), **kw)), \
+             mock.patch.object(home, "prepare", side_effect=simulated_prepare), \
              mock.patch.dict(os.environ, {"BATON_ATTEMPT_LOG_ROOM": os.path.join(self.config["launch_home"], launch.LOG_DIRECTORY, attempt_id)}):
             return super().turn(control, role, attempt_id, roots, **operands)
+
+    def credential_source_for(self, attempt):
+        for argv in self.engine.starts:
+            if any("attempt_id=" + attempt in part for part in argv):
+                for part in argv:
+                    if "target=/run/baton/credentials/claude," in part:
+                        return Path(dict(item.split("=", 1) for item in part.split(","))["source"])
+        self.fail("no production credential mount for attempt")
 
     def started(self):
         job, control, composed = self.serving()
@@ -147,14 +178,9 @@ class SelectedBase(existing.ComposedOneJobCase):
         return label
 
     def fixed_slot(self, home):
-        """SIMULATED: a container has one fixed credential slot path; this
-        harness gives each attempt its own directory. Later turns are handed
-        the first attempt's slot path so the retained reference is the same
-        reference, as it is in a container. Nothing else changes."""
-        import provider_policy.home as worker_home
-        actual_prepare = worker_home.prepare
-        slot = os.readlink(home / ".claude/.credentials.json")
-        return mock.patch.object(worker_home, "prepare", side_effect=lambda path, **kw: actual_prepare(path, **dict(kw, delivered=slot)))
+        # Each attempt now receives its current delivery at the consumer path.
+        from contextlib import nullcontext
+        return nullcontext()
 
     def assert_recorded(self, control, attempt, role):
         account = model_attribution.assessment_of(control, attempt)
@@ -167,6 +193,50 @@ class SelectedBase(existing.ComposedOneJobCase):
 
 
 class SelectedCase(SelectedBase):
+    def test_rotated_current_credential_on_same_job_home_and_review_launch(self):
+        """Production composition with simulated engine/provider, no engine proof."""
+        held = self.reviewed("changes-requested")
+        first = model_attribution.selection_of(held.control, held.attempt_id)["delivery"]
+        home = provider_home.location(self.config["provider_home_root"], first["home_identity"]) / "home"
+        credential = home / ".claude/.credentials.json"
+        self.assertEqual(credential.read_bytes(), self.secret.encode())
+        # Emulate the stale regular leaf left by the older image, without
+        # writing through the harness's simulated mount hardlink.
+        credential.unlink()
+        credential.write_bytes(b"stale dummy login from previous attempt")
+        (home / ".claude/session").write_bytes(b"retained session")
+        self.secret = "rotated-dummy-credential"
+        self.drive(held.job, held.composed, "implementation", "waiting", ticks=12)
+        worker = self.worker_of(held.composed, "implementation")
+        second = next(one for one in worker.stage._prepared if one != held.attempt_id)
+        self.assertEqual(credential.read_bytes(), b"")
+        self.assertEqual(self.turn(held.control, "implementation", second,
+                                  self.mounted(held.composed, "implementation", second),
+                                  edits={"harness.py": "print('corrected')\n"}), 0)
+        later = model_attribution.selection_of(held.control, second)["delivery"]
+        self.assertEqual(later["home_identity"], first["home_identity"])
+        self.assertEqual(credential.read_bytes(), b"rotated-dummy-credential")
+        self.assertEqual((home / ".claude/session").read_bytes(), b"retained session")
+        (home / ".claude/adjacent").write_bytes(b"writable state")
+        for attempt in (held.attempt_id, held.review, second):
+            vector = next(argv for argv in self.engine.starts if any("attempt_id=" + attempt in word for word in argv))
+            mounts = [dict(item.split("=", 1) for item in word.split(",")) for word in vector if word.startswith("type=bind,")]
+            by_target = {one["target"]: one for one in mounts}
+            slot = by_target["/run/baton/credentials/claude"]
+            consumer = by_target[policy.HOME + "/.claude/.credentials.json"]
+            self.assertEqual(consumer["source"], slot["source"])
+            self.assertEqual((slot["readonly"], consumer["readonly"]), ("true", "true"))
+            self.assertEqual(by_target[policy.HOME + "/.claude"]["readonly"], "false")
+        self.assertNotEqual(self.credential_source_for(held.attempt_id), self.credential_source_for(second))
+
+    def test_unproved_consumer_mount_refuses_before_provider_start(self):
+        import provider_policy.home as home
+        from provider_policy import PolicyRefusal
+        job, control, composed, attempt = self.started()
+        with mock.patch.object(home, "validate_readonly_mount", side_effect=PolicyRefusal("missing read-only consumer mount")):
+            self.turn(control, "implementation", attempt, self.mounted(composed, "implementation", attempt))
+        self.assertEqual(self.invocations, [])
+
     def test_13_positive_implementation_binds_frozen_result_and_checkpoint(self):
         held = self.implemented()
         account = model_attribution.assessment_of(held.control, held.attempt_id)
@@ -296,8 +366,8 @@ class SelectedCase(SelectedBase):
         held = self.implemented()
         selected = model_attribution.selection_of(held.control, held.attempt_id)
         home = provider_home.location(self.config["provider_home_root"], selected["delivery"]["home_identity"]) / "home"
-        self.assertTrue((home / ".claude/.credentials.json").is_symlink())
-        self.assertEqual(os.readlink(home / ".claude/.credentials.json"), str(Path(self.root, "credential-" + held.attempt_id[:12], "claude")))
+        self.assertFalse((home / ".claude/.credentials.json").is_symlink())
+        self.assertEqual((home / ".claude/.credentials.json").stat().st_ino, Path(self.root, "credential-" + held.attempt_id[:12], "claude").stat().st_ino)
         for artifact in intake_receipt_of(held.control, held.attempt_id)["artifacts"]:
             root = Path(artifact["custody_locator"].removeprefix("file://"))
             for path in root.rglob("*"):
@@ -527,7 +597,7 @@ class SelectedCase(SelectedBase):
                 profile = dict(given["provider_contract"]["runtime_profile"], provider="codex")
                 adapter = policy.adapter(selected, network=given["network"])
                 given.update(provider_contract={"selection": selected, "runtime_profile": profile, "adapter": adapter},
-                    credential_slots=["codex"], credential_profile={"codex": given["credential_profile"]["api"]},
+                    credential_slots=["codex"], credential_profile={"codex": given["credential_profile"]["claude"]},
                     profile_digest=digest(profile), profile_name="simulated-codex-profile", adapter_digest=digest(adapter))
                 self.submission["jobs"][0]["stages"][0]["profile_name"] = "simulated-codex-profile"
                 manifest = copy.deepcopy(given["input_manifest"])
@@ -555,7 +625,7 @@ class SelectedCase(SelectedBase):
         realization = copy.deepcopy(policy.REALIZATIONS["claude"])
         realization["credentials"]["mode"] = "seeded-retained"
         self.config["credential_slots"] = ["claude"]
-        self.config["credential_profile"] = {"claude": self.config["credential_profile"]["api"]}
+        self.config["credential_profile"] = {"claude": self.config["credential_profile"]["claude"]}
         seen_credentials = []
         original_provider = self.provider
         def factory(**operands):
@@ -604,7 +674,7 @@ class SelectedCase(SelectedBase):
         realization = copy.deepcopy(policy.REALIZATIONS["claude"])
         realization["credentials"]["mode"] = "seeded-retained"
         self.config["credential_slots"] = ["claude"]
-        self.config["credential_profile"] = {"claude": self.config["credential_profile"]["api"]}
+        self.config["credential_profile"] = {"claude": self.config["credential_profile"]["claude"]}
         with mock.patch.dict(policy.REALIZATIONS, {"claude": realization}), mock.patch.dict(worker_policy.REALIZATIONS, {"claude": realization}):
             adapter = policy.adapter(self.config["provider_contract"]["selection"], network=self.config["network"])
             self.config["provider_contract"]["adapter"] = adapter
@@ -912,7 +982,7 @@ class SelectedCase(SelectedBase):
         realization = copy.deepcopy(policy.REALIZATIONS["claude"])
         realization["credentials"]["mode"] = "seeded-retained"
         self.config["credential_slots"] = ["claude"]
-        self.config["credential_profile"] = {"claude": self.config["credential_profile"]["api"]}
+        self.config["credential_profile"] = {"claude": self.config["credential_profile"]["claude"]}
         with mock.patch.dict(policy.REALIZATIONS, {"claude": realization}):
             adapter = policy.adapter(self.config["provider_contract"]["selection"], network=self.config["network"])
             self.config["provider_contract"]["adapter"] = adapter
@@ -1240,7 +1310,7 @@ class CodexToClaude(SelectedBase):
             deployment = value["deployment"]
             deployment.update(provider_contract=copy.deepcopy(self.codex_contract),
                 profile_digest=self.codex_profile, adapter_digest=digest(self.codex_contract["adapter"]),
-                profile_name="synthetic-codex", credential_slots=["codex"], credential_profile={"codex": deployment["credential_profile"]["api"]})
+                profile_name="synthetic-codex", credential_slots=["codex"], credential_profile={"codex": deployment["credential_profile"]["claude"]})
             manifest = deployment["input_manifest"]
             manifest["runtime_profile_digest"] = self.codex_profile
             manifest.pop("manifest_digest"); manifest["manifest_digest"] = digest(manifest)

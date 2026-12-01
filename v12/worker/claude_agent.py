@@ -1992,7 +1992,7 @@ class ClaudeAgent:
                 raise ValueError("selected provider and running adapter disagree")
             return selected
         except (ImportError, ValueError, TypeError, KeyError) as failure:
-            raise TaskRefusal("the delivered provider selection is unproved") from failure
+            raise TaskRefusal("the delivered provider selection is unproved or the manager/image contract is incompatible") from failure
 
     def _retained_home(self):
         selected = self._provider_selection()
@@ -5501,9 +5501,13 @@ class ClaudeAgent:
         return credential_slot(selected["contract"]["selection"]["provider"])
 
     def _prepared_home(self, scratch):
-        """A private HOME whose credential path POINTS AT the mounted slot.
+        """Validate selected consumer mounts, or prepare the legacy scratch HOME.
 
-        THE BEARER IS NEVER READ. `os.symlink` writes a path, not bytes; this
+        Selected Claude homes require the current read-only credential at the
+        provider's exact path and a matching delivered slot. The manager prepares
+        these mounts; this worker never repairs them. Codex retains its seed rule.
+
+        In the legacy scratch-only path, THE BEARER IS NEVER READ. `os.symlink` writes a path, not bytes; this
         program never opens the target, and nothing about it reaches argv, the
         environment, the result or the evidence. What it buys is that a
         provider whose root filesystem is read-only can still write beside its

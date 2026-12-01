@@ -146,6 +146,96 @@ def _record_seed(fd, parts, state):
             pass
 
 
+def mountpoint(path, credential_path, delivered, *, reconcile=False):
+    """Host-only preparation under exclusive HomeMount custody; no secret reads.
+
+    Replace only the credential leaf, never follow it. The empty inode prevents
+    stale secrets being exposed if a mount is absent. Provider state stays put.
+    """
+    parts = _parts(credential_path)
+    fd = _open_home(path)
+    try:
+        parent = _parent(fd, parts, create=reconcile)
+        try:
+            leaf = parts[-1]
+            try:
+                state = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                state = None
+            if state is not None:
+                correct_link = stat.S_ISLNK(state.st_mode) and os.readlink(leaf, dir_fd=parent) == delivered
+                if not (correct_link or stat.S_ISREG(state.st_mode)):
+                    raise PolicyRefusal("credential mountpoint has an unexpected type or link")
+                if not reconcile and (not stat.S_ISREG(state.st_mode) or state.st_size != 0 or state.st_nlink != 1):
+                    raise PolicyRefusal("credential mountpoint is not prepared")
+            elif not reconcile:
+                raise PolicyRefusal("credential mountpoint is absent")
+            if reconcile:
+                temporary = ".credential-mount-" + uuid.uuid4().hex
+                entry = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+                try:
+                    os.fsync(entry)
+                    os.rename(temporary, leaf, src_dir_fd=parent, dst_dir_fd=parent)
+                    os.fsync(parent)
+                finally:
+                    os.close(entry)
+                    try:
+                        os.unlink(temporary, dir_fd=parent)
+                    except FileNotFoundError:
+                        pass
+        finally:
+            os.close(parent)
+    finally:
+        os.close(fd)
+    return os.path.join(path, credential_path)
+
+
+def _file_identity(path):
+    # Walk every component without following links, including the source slot.
+    parts = PurePosixPath(path).parts
+    if not os.path.isabs(path) or os.path.normpath(path) != path:
+        raise PolicyRefusal("credential mount path is not canonical")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[1:-1]:
+            below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = below
+        info = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_SUBSCRIPTION_BYTES:
+            raise PolicyRefusal("credential mount is not a bounded regular file")
+        return info.st_dev, info.st_ino
+    finally:
+        os.close(fd)
+
+
+def _mount_options():
+    result = {}
+    with open("/proc/self/mountinfo", encoding="utf-8") as stream:
+        for line in stream:
+            fields = line.split()
+            point = fields[4]
+            for escaped, literal in ((r"\040", " "), (r"\011", "\t"), (r"\012", "\n"), (r"\134", "\\")):
+                point = point.replace(escaped, literal)
+            result[point] = set(fields[5].split(","))
+    return result
+
+
+def validate_readonly_mount(path, credential_path, delivered):
+    """Bind consumer to delivered inode and kernel read-only file mounts.
+
+    The state directory must itself be mounted: otherwise renaming it could
+    move the protected leaf away and replace the provider's consumption path.
+    """
+    target = os.path.join(path, credential_path)
+    facts = _mount_options()
+    if (any("ro" not in facts.get(one, set()) for one in (target, delivered))
+            or any("rw" not in facts.get(one, set()) for one in (path, os.path.dirname(target)))
+            or _file_identity(target) != _file_identity(delivered)
+            or not os.access(target, os.R_OK)):
+        raise PolicyRefusal("Claude credential requires matching read-only source and consumer mounts; incompatible manager/image or missing delivery")
+
+
 def prepare(path, *, credential_path, delivered, mode, managed=(), provider_paths=()):
     """Prepare one already held home using exact adapter-owned paths.
 
@@ -153,7 +243,7 @@ def prepare(path, *, credential_path, delivered, mode, managed=(), provider_path
     never opened, compared or replaced, including when the delivery changes.
     """
     parts = _parts(credential_path)
-    if mode not in ("delivered", "seeded-retained"):
+    if mode not in ("delivered", "seeded-retained", "mounted-readonly"):
         raise PolicyRefusal("unsupported provider credential mode")
     if any(_overlap(name, CREDENTIAL_STATE) for name in (credential_path, *provider_paths)):
         raise PolicyRefusal("provider path collides with lifecycle metadata")
@@ -175,7 +265,9 @@ def prepare(path, *, credential_path, delivered, mode, managed=(), provider_path
                 state = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
             except FileNotFoundError:
                 state = None
-            if mode == "delivered":
+            if mode == "mounted-readonly":
+                validate_readonly_mount(path, credential_path, delivered)
+            elif mode == "delivered":
                 if not os.path.isabs(delivered) or not os.access(delivered, os.R_OK):
                     raise PolicyRefusal("delivered credential is absent or unreadable")
                 if state is None:
