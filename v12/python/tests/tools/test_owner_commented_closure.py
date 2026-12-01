@@ -1,0 +1,219 @@
+"""Real stores/CLI/scheduling, with deterministic simulated engine and provider.
+
+The field UUID is a disposable fixture, not an operation on the field instance.
+"""
+import io
+import json
+import unittest
+from unittest import mock
+
+from baton_v12.authority import Authority
+from baton_v12.contracts import ContractRefusal
+from baton_v12.job_manager import JobStore, episodes, job_control, manual_takeover, owner_closure, owner_phase_start, projection, scheduler, sweep
+from baton_v12.worker_manager import attempts, frozen_output_of
+from tests.job_manager import fixtures
+from tests.tools import test_owner_phase_start as fixture
+from tools import instance, job_manager, job_observation, job_viewer
+from tools.manual_job import _owner_actor
+
+JOB = 'befab126-82c4-4869-a981-c8bf0d3f7703'
+COMMENT = '  Candidate landed via independent offline review in 46689432.\nClose the failed execution.  '
+
+
+class OwnerCommentedClosure(unittest.TestCase):
+    def setUp(self):
+        self.c = fixture.OwnerPhaseStart()
+        self.c.JOB_ID = JOB
+        self.addCleanup(self.c.doCleanups)
+        self.c.setUp()
+        with Authority.open(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
+            authority.grant_capability('baton.slaw', 'close', scope=authority.project_work(self.c.work)['scope'])
+        self.actor = _owner_actor(instance.read(self.c.places['instance']), self.c.places['instance'])
+
+    def command(self, verb, *args):
+        out = io.StringIO()
+        self.assertEqual(job_manager.main([verb, '--instance', self.c.places['instance'], '--job', JOB, *args],
+                                         clock=lambda: fixtures.NOW, stream=out), 0)
+        return json.loads(out.getvalue())
+
+    def take(self):
+        return self.command('take-manual-control', '--operation', 'take')
+
+    def close(self, comment=COMMENT, operation='close'):
+        return self.command('close-job', '--operation', operation, '--comment', comment)
+
+    def status(self):
+        return projection.status(self.c.job, self.c.ops, observed_at=fixtures.NOW)
+
+    def failed(self):
+        c = self.c
+        c.reconnect()
+        c.drive(c.job, c.ops, 'implementation', 'waiting')
+        attempt = c.only_attempt(c.ops, 'implementation')
+        self.assertEqual(c.turn(c.control, 'implementation', attempt, c.mounted(c.ops, 'implementation', attempt), status=1), 0)
+        c.drive(c.job, c.ops, 'implementation', 'exceptional')
+        for _ in range(3):
+            sweep(c.job, c.ops, now=fixtures.NOW)
+        c.ops.close()
+        return attempt
+
+    def test_field_failure_replay_restart_archive_restore_and_detail(self):
+        c = self.c
+        attempt = self.failed()
+        before = self.status()['jobs'][0]['stages']
+        frozen = frozen_output_of(c.control, attempt)
+        history = episodes.episodes_of(c.job, JOB + '/implementation')
+        receipts = list(c.job._connection.execute('SELECT * FROM operations ORDER BY rowid'))
+        with self.assertRaisesRegex(ContractRefusal, 'take-manual-control'):
+            self.close()
+        self.assertEqual(list(c.job._connection.execute('SELECT * FROM operations ORDER BY rowid')), receipts)
+        takeover = self.take()
+        receipt = self.close()
+        self.assertEqual(receipt['comment'], COMMENT)
+        self.assertEqual(receipt['recorded_by'], self.actor)
+        self.assertEqual(receipt['work_id'], c.work)
+        self.assertEqual(receipt['recorded_at'], fixtures.NOW)
+        self.assertEqual(self.close(), receipt)
+        for comment, operation in [('different', 'close'), (COMMENT, 'another')]:
+            with self.assertRaises(ContractRefusal):
+                self.close(comment, operation)
+        with JobStore.open(c.job_path, authority_uuid=c.config['authority_uuid'], incarnation='restart', clock=lambda: fixtures.NOW) as restarted:
+            self.assertEqual(owner_closure.receipt_in(restarted._connection, JOB), receipt)
+        c.reconnect()
+        for _ in range(3):
+            sweep(c.job, c.ops, now=fixtures.NOW)
+        self.assertEqual(len(c.engine.starts), 1)
+        c.ops.close()
+        with self.assertRaisesRegex(ContractRefusal, 'owner closed'):
+            c.select(operation='after-close')
+        document = self.status()
+        job = document['jobs'][0]
+        for old, new in zip(before, job['stages']):
+            for key in old.keys() - {'gates'}:
+                self.assertEqual(new[key], old[key], key)
+        self.assertEqual(job['manual_takeover'], takeover)
+        self.assertEqual(episodes.episodes_of(c.job, JOB + '/implementation'), history)
+        self.assertEqual(frozen_output_of(c.control, attempt), frozen)
+        self.assertEqual(frozen['disposition'], 'unable')
+        self.assertEqual(job_observation.job_view(document, job)['headline'], 'FAILED')
+        out = io.StringIO()
+        job_viewer.main(['--job', JOB], source=lambda: document, stream=out)
+        for text in ('CLOSED', 'FAILED', '46689432', 'baton.slaw'):
+            self.assertIn(text, out.getvalue())
+        self.assertFalse(job['archived'])
+        self.command('archive-job', '--operation', 'archive')
+        self.assertTrue(self.status()['jobs'][0]['archived'])
+        self.command('restore-job', '--operation', 'restore')
+        self.assertFalse(self.status()['jobs'][0]['archived'])
+        self.assertEqual(self.close(), receipt)
+        self.assertEqual(self.status()['jobs'][0]['stages'], job['stages'])
+        for old in receipts:
+            self.assertEqual(c.job._connection.execute('SELECT * FROM operations WHERE operation_id=?', (old['operation_id'],)).fetchone(), old)
+
+    def test_running_and_pending_cleanup_refuse_without_receipt(self):
+        c = self.c
+        c.reconnect()
+        c.drive(c.job, c.ops, 'implementation', 'waiting')
+        attempt = c.only_attempt(c.ops, 'implementation')
+        self.take()
+        with self.assertRaisesRegex(ContractRefusal, 'active execution|cleanup'):
+            self.close()
+        self.assertIsNone(owner_closure.receipt_in(c.job._connection, JOB))
+        c.engine.stopped = True
+        c.worker_of(c.ops, 'implementation').refresh_runtime(dict(episodes.live_of(c.job, JOB + '/implementation'), job_id=JOB, stage_id=JOB + '/implementation', kind='implementation'))
+        runtime = attempts.attempt_runtime_of(c.control, attempt)
+        self.assertEqual(runtime['execution_runtime'], 'quiescent')
+        self.assertNotIn(runtime['cleanup'], ('complete', 'retained'))
+        with self.assertRaisesRegex(ContractRefusal, 'cleanup'):
+            self.close()
+        self.assertIsNone(owner_closure.receipt_in(c.job._connection, JOB))
+
+    def test_blank_unauthenticated_and_missing_capability_refuse(self):
+        self.take()
+        for comment in ('', ' \n\t'):
+            with self.assertRaisesRegex(ContractRefusal, 'nonblank'):
+                self.close(comment)
+        with mock.patch('tools.manual_job.os.geteuid', return_value=-1):
+            with self.assertRaises(ContractRefusal):
+                self.close()
+        c = self.c
+        with Authority.open(c.authority_path, expected_authority_uuid=c.config['authority_uuid']) as authority:
+            authority.revoke_capability(self.actor['participant'], 'close', scope=authority.project_work(c.work)['scope'])
+        with self.assertRaisesRegex(ContractRefusal, 'close authority'):
+            self.close()
+        self.assertIsNone(owner_closure.receipt_in(c.job._connection, JOB))
+
+    def test_start_wins_transaction_race(self):
+        c = self.c
+        self.take()
+        # Start's reservation commits after closure's observation, before its
+        # transaction. The real pending intent must make closure fail closed.
+        original = c.job.transact
+        with Authority.open(c.authority_path, expected_authority_uuid=c.config['authority_uuid']) as authority:
+            def race(operation, kind, signature, perform):
+                if kind == owner_closure.KIND:
+                    owner_phase_start.request(c.job, authority, JOB, 'implementation', operation_id='start-race', actor=self.actor)
+                return original(operation, kind, signature, perform)
+            with mock.patch.object(c.job, 'transact', side_effect=race):
+                with self.assertRaisesRegex(ContractRefusal, 'Start is pending'):
+                    owner_closure.close(c.job, authority, c.control, JOB, operation_id='close', comment=COMMENT, actor=self.actor)
+        self.assertIsNone(owner_closure.receipt_in(c.job._connection, JOB))
+
+    def test_closed_job_refuses_stale_reservation_and_start_after_restart(self):
+        c = self.c
+        self.take()
+        c.select()
+        c.reconnect()
+        held = projection.stage_states(c.job, c.ops)
+        stale = held[JOB + '/implementation']['attempt']
+        self.assertTrue(manual_takeover.allowed(c.job, JOB, stale['attempt_id']))
+        self.assertTrue(projection.owed_acts(c.job, c.ops, held))
+        c.ops.close()
+        receipt = self.close()
+        self.assertEqual(job_control.closed_of(c.job, JOB)['cause'], 'owner-closed')
+        with self.assertRaises(ContractRefusal):
+            scheduler.reserve(c.job, stale)
+        with self.assertRaisesRegex(ContractRefusal, 'owner closed'):
+            c.select(operation='after-close')
+        c.reconnect()
+        for _ in range(3):
+            sweep(c.job, c.ops, now=fixtures.NOW)
+        self.assertEqual(len(c.engine.starts), 0)
+        self.assertEqual(self.close(), receipt)
+
+    def test_reservation_wins_race_with_closure(self):
+        c = self.c
+        self.take()
+        c.select()
+        c.reconnect()
+        stage = projection.stage_states(c.job, c.ops)[JOB + '/implementation']['attempt']
+        original = c.job.transact
+        def race(operation, kind, signature, perform):
+            if kind == owner_closure.KIND:
+                scheduler.reserve(c.job, stage)
+            return original(operation, kind, signature, perform)
+        with Authority.open(c.authority_path, expected_authority_uuid=c.config['authority_uuid']) as authority:
+            with mock.patch.object(c.job, 'transact', side_effect=race):
+                with self.assertRaisesRegex(ContractRefusal, 'active execution|cleanup'):
+                    owner_closure.close(c.job, authority, c.control, JOB, operation_id='close', comment=COMMENT, actor=self.actor)
+        self.assertIsNone(owner_closure.receipt_in(c.job._connection, JOB))
+        self.assertEqual(scheduler.allocation_of(c.job, stage['attempt_id'])['allocation_state'], 'reserved')
+
+    def test_concurrent_exact_cli_replays_share_one_receipt(self):
+        import subprocess
+        import sys
+        self.take()
+        code = 'from tools import job_manager; from tests.job_manager import fixtures; import sys; raise SystemExit(job_manager.main(sys.argv[1:], clock=lambda: fixtures.NOW))'
+        args = [sys.executable, '-B', '-c', code, 'close-job', '--instance', self.c.places['instance'],
+                '--job', JOB, '--operation', 'close', '--comment', COMMENT]
+        children = [subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+        for child in children:
+            self.addCleanup(lambda child=child: child.poll() is None and child.kill())
+        answers = []
+        for child in children:
+            out, err = child.communicate(timeout=30)
+            self.assertEqual(child.returncode, 0, err)
+            answers.append(json.loads(out))
+        self.assertEqual(answers[0], answers[1])
+        self.assertEqual(self.close(), answers[0])
+        self.assertEqual(self.c.job._connection.execute('SELECT count(*) FROM operations WHERE kind=?', (owner_closure.KIND,)).fetchone()[0], 1)

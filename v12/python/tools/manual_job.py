@@ -104,6 +104,9 @@ def main(argv, *, clock=None, stream=None):
             sub.add_argument("--job", required=True)
         if command in ("add-phase", "start-phase", "finish-phase"):
             sub.add_argument("--phase", required=True)
+        if command == "close-job":
+            sub.add_argument("--comment", help="exact nonblank owner comment for ordinary Job closure")
+            sub.add_argument("--operation", help="request identity retained for exact retries")
         if command == "finish-phase":
             sub.add_argument("--outcome", required=True, choices=["success", "failure"])
         if command in ("create", "add-phase"):
@@ -135,6 +138,17 @@ def main(argv, *, clock=None, stream=None):
             from baton_v12.job_manager import manual_decision
             answer = manual_decision.finish(store, args.job, args.phase, args.outcome, actor=actor)
         else:
-            answer = manual.close_job(store, args.job)
+            if store._connection.execute("SELECT 1 FROM manual_jobs WHERE job_id=?", (args.job,)).fetchone():
+                if args.comment is not None or args.operation is not None:
+                    raise ContractRefusal("refused", "precondition", "MANUAL container closure does not take ordinary closure operands")
+                answer = manual.close_job(store, args.job)
+            else:
+                from baton_v12.authority import Authority
+                from baton_v12.worker_manager import ControlStore
+                from baton_v12.job_manager import owner_closure
+                actor = _owner_actor(selector, args.instance)
+                with Authority.open_readonly(instance.layout(selector["destination"])["authority_store"], expected_authority_uuid=selector["authority_uuid"]) as authority, \
+                        ControlStore.open_readonly(selector["control_store"], incarnation="owner-closure", clock=clock or _utc_clock()) as control:
+                    answer = owner_closure.close(store, authority, control, args.job, operation_id=args.operation, comment=args.comment, actor=actor)
     print(json.dumps(answer, sort_keys=True), file=stream or sys.stdout)
     return 0

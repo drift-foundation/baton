@@ -513,7 +513,7 @@ def materialized(store, stages=None):
     from .publication_execution import execution_gate as publication_gate
     from .retained_recovery import execution_gate
 
-    from . import creation, project_views, manual, main_thread, owner_phase_start, owner_settlement, job_archive, manual_takeover
+    from . import creation, project_views, manual, main_thread, owner_phase_start, owner_settlement, job_archive, manual_takeover, owner_closure
     with store.read_snapshot():
         manual_jobs = manual.snapshot_in(store._connection, store._now())
         selections = {phase["execution_job_id"]: dict(job_id=job["job_id"], phase=phase["phase"], state=phase["state"],
@@ -637,7 +637,8 @@ def materialized(store, stages=None):
         grouped = {job["job_id"]: [] for job in jobs}
         for stage in rows:
             grouped.setdefault(stage["job_id"], []).append(stage)
-        return {"takeovers": {job["job_id"]: manual_takeover.receipt_of(store, job["job_id"]) for job in jobs},
+        return {"closures": {job["job_id"]: owner_closure.receipt_in(store._connection, job["job_id"]) for job in jobs},
+                "takeovers": {job["job_id"]: manual_takeover.receipt_of(store, job["job_id"]) for job in jobs},
                 "archives": job_archive.states(store), "jobs": jobs, "stages": rows, "owned": owned, "manual_jobs": manual_jobs,
                 "project_bindings": {job["job_id"]: project_views.binding(store, job["job_id"]) for job in jobs},
                 "display_names": {job["job_id"]: creation.display_name_of(store, job["job_id"]) for job in jobs},
@@ -1151,6 +1152,9 @@ def status(store, operations, *, observed_at):
     for job in jobs:
         takeover = snapshot["takeovers"].get(job["job_id"])
         job["control_mode"] = "MANUAL" if takeover else "AUTOMATIC"
+        closure = snapshot["closures"].get(job["job_id"])
+        if closure:
+            job.update(lifecycle="closed", closed_at=closure["recorded_at"], owner_closure=closure)
         if takeover:
             job["manual_takeover"] = takeover
         if design_approval.selected(store, job['job_id']):

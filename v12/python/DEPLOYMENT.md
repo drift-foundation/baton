@@ -2196,7 +2196,31 @@ It is also available for an ended failed Job, but does not erase cancellation,
 expiry, final integration disposition or unsafe runtime holds. Start can recover
 an ended phase without replacing its historical ending.
 
-Takeover is not closure. Explicit early closure with an owner comment belongs to
-the separate dependent closure Work; the research-only `close-job` command does
-not close an ordinary Job. The takeover receipt is the durable prerequisite that
-that Work can consume, while preserving any original failure.
+Takeover is not closure. After execution and runtime cleanup have ended, the
+installed owner can explicitly close an ordinary Job under manual control:
+
+```sh
+baton-v12-stack manager close-job --instance /path/to/instance.json --job JOB_UUID --operation CLOSE_ID --comment "Candidate landed via independent offline review."
+```
+
+The owner needs `close` capability in the Work scope. Direct early closure on an
+automatic Job refuses without taking control implicitly. Running attempts,
+outstanding allocations, pending phase starts and unresolved runtime cleanup
+refuse closure. A failed implementation with an unstarted review can be closed
+once these obligations have settled. Closure adds an owner, timestamp and exact
+nonblank comment; it does not replace phase results, evidence or receipts.
+Retain the operation ID and exact comment for replay, including after restart;
+changed operands or a second closure request refuse. Future dispatch and phase
+starts remain fenced after restart. Job details show closure alongside the
+original execution outcome (including FAILED), rather than reporting success.
+
+Archive and restore remain separate visibility actions:
+
+```sh
+baton-v12-stack manager archive-job --instance /path/to/instance.json --job JOB_UUID --operation ARCHIVE_ID
+baton-v12-stack manager restore-job --instance /path/to/instance.json --job JOB_UUID --operation RESTORE_ID
+```
+
+Restore makes the closed Job visible again; it does not reopen execution. Existing
+research-only MANUAL containers keep their `close-job --instance ... --job ...`
+command without the ordinary closure operands.

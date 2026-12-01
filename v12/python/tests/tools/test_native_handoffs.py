@@ -84,6 +84,7 @@ class HandoffJobCase(composed.ComposedOneJobCase):
 
     # THE OPERATOR'S SELECTION, as the bootstrap input spells it. `None` is
     # a deployment that selected no routing at all.
+    JOB_ID = "job-a"
     ROUTING = {"reviewer": REVIEWER, "decision_recipient": OWNER}
 
     def bootstrap_document(self):
@@ -110,7 +111,7 @@ class HandoffJobCase(composed.ComposedOneJobCase):
             "receipt_participants": dict(
                 verification="baton.verifier", review="baton.approver-review",
                 approval="baton.approver"),
-            "jobs": [{"job_id": "job-a", "work_id": self.work,
+            "jobs": [{"job_id": self.JOB_ID, "work_id": self.work,
                       "line_declared_base": self.base,
                       "canonical_target_id": self.base,
                       "source_worker_id": "impl-a"}]}
@@ -139,15 +140,15 @@ class HandoffJobCase(composed.ComposedOneJobCase):
         self.config["input_manifest"] = manifest
         self.manifest = manifest
         job = fixtures.job(
-            "job-a", input_digest=job_input_identity(manifest),
+            self.JOB_ID, input_digest=job_input_identity(manifest),
             policy_digest=fixtures.POLICY_DIGEST,
             stages=[
                 fixtures.stage("implementation", self.work),
                 fixtures.stage("review", self.work,
-                               depends_on=[{"job_id": "job-a",
+                               depends_on=[{"job_id": self.JOB_ID,
                                             "kind": "implementation"}]),
                 fixtures.stage("integration", self.work,
-                               depends_on=[{"job_id": "job-a",
+                               depends_on=[{"job_id": self.JOB_ID,
                                             "kind": "review"}])])
         job["control"] = {"profile": job_control.NATIVE_HANDOFF_PROFILE}
         self.submission = dict(fixtures.submission(jobs=[job]),
@@ -183,7 +184,7 @@ class HandoffJobCase(composed.ComposedOneJobCase):
             "submission_signature, intended_at, created_at, incarnation, "
             "holder) VALUES (?, ?, ?, ?, 'created', ?, ?, ?, ?, NULL, "
             "?, ?, ?, 'stage-composed', NULL)",
-            ("job-a", self.work, self.submission["submission_id"], version,
+            (self.JOB_ID, self.work, self.submission["submission_id"], version,
              json.dumps(request), digest(request), digest({"v": version}),
              json.dumps({"template": version}), json.dumps({"kind": "submit"}),
              fixtures.NOW, fixtures.NOW))

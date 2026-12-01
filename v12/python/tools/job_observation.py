@@ -38,6 +38,8 @@ def _status_text(value):
 
 
 def lifecycle_problem(job):
+    if job.get("owner_closure") and job.get("control_mode") == "MANUAL" and job.get("lifecycle") == "closed":
+        return None
     if "mode" not in job and "lifecycle" not in job:
         return None
     if job.get("mode") != "MANUAL" or job.get("lifecycle") not in ("open", "closed"):
@@ -1222,6 +1224,12 @@ def job_view(document, job, *, labels=None):
         if job.get("closed_at"):
             summary += "; closed at " + _status_text(job["closed_at"])
         label = "MANUAL OPEN   " if job.get("lifecycle") == "open" else "MANUAL · "
+    closure = job.get("owner_closure")
+    if closure:
+        label = "MANUAL · CLOSED · "
+        reason = ("Owner closure by " + _status_text(closure["recorded_by"]["participant"]) + " at "
+                  + _status_text(closure["recorded_at"]) + "; comment: " + json.dumps(closure["comment"], ensure_ascii=True)
+                  + ("; " + reason if reason else ""))
     return {**{key: _status_text(value) for key, value in _mapping(labels).items()}, "headline": headline, "labelled_headline": label + headline + (" · ARCHIVED" if job.get("archived") else ""), "headline_reason": reason, "phases": phases, "open_admitted": count,
             "review_verdict": review_verdict(job), "integration": integration_receipt(job),
             "integration_declined": integration_declined(job),

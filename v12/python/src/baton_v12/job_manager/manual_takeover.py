@@ -14,6 +14,9 @@ def receipt_of(store, job_id):
 
 
 def allowed(store, job_id, attempt_id):
+    from . import owner_closure
+    if owner_closure.receipt_in(store._connection, job_id) is not None:
+        return False
     receipt = receipt_of(store, job_id)
     if receipt is None:
         return True

@@ -707,6 +707,10 @@ def closed_of(store, job_id, now=None, *, stage_id=None, any_stage=False):
     """Why this Job admits nothing more for one question, or None. A read."""
     from . import cancellation
 
+    from . import owner_closure
+    closure = owner_closure.receipt_in(store._connection, job_id)
+    if closure is not None:
+        return {'cause': 'owner-closed', 'closure': closure}
     now = store._now() if now is None else now
     fence = cancellation.fenced(store._connection, job_id)
     if fence is not None:
@@ -728,6 +732,8 @@ def closed_of(store, job_id, now=None, *, stage_id=None, any_stage=False):
 
 def closed_message(closed, what):
     """One sentence saying why `what` is not admitted, from `closed_of`."""
+    if closed["cause"] == "owner-closed":
+        return f"the owner closed this Job; {what} is not admitted"
     if closed["cause"] == "manual-selection":
         return f"MANUAL phase is {closed['state']}; {what} requires an outstanding selection"
     if closed["cause"] == "fenced":
@@ -755,6 +761,9 @@ def refuse_closed(connection, job_id, what, *, now, stage_id=None,
     """
     from . import cancellation
 
+    from . import owner_closure
+    if owner_closure.receipt_in(connection, job_id) is not None:
+        _refuse(f'the owner closed this Job; {what} is not admitted', category='refused', code='precondition')
     cancellation.refuse_fenced(connection, job_id, what)
     from . import manual_execution
     owner_fence = manual_execution.closed(connection, job_id, now)

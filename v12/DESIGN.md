@@ -944,6 +944,17 @@ selected early-closure Work depends on takeover and provides explicit closure
 with an owner comment. Existing ordinary execution limits and safety gates still
 apply; takeover does not convert the Job into a research-only MANUAL container.
 
+**Ordinary Job owner closure (owner selection 2026-12-01).** Early closure
+requires an explicit existing manual takeover; direct closure of an automatic
+Job refuses without effects. The authenticated owner may close the same Job UUID
+and Work with a nonblank comment once execution and runtime cleanup have ended,
+including failed implementation with review never started. Persist the exact
+comment, owner and timestamp separately from original outcomes and receipts.
+Exact replay returns that receipt; conflicting reuse refuses. Closure fences
+future dispatch and owner phase starts across restart and scheduling races.
+Show closure alongside execution history and make it eligible for the separate
+archive/restore visibility actions. Existing MANUAL Jobs retain their lifecycle.
+
 **SCH-2n. Owner approval of a reviewed design.** Select the design-to-code workflow by frozen template version at Job creation. It carries design, independent design review, owner approval, code implementation and independent code review with correction. Existing ordinary template versions retain their bytes and outcomes. Only an opted-in Job with a matching accepted design verdict shows “Awaiting design approval” and the reviewed revision.
 
 Through v12, show the proposed implementation assignment and accept approval from the authenticated owner. Bind the Job and its Work, design checkpoint, head and tree, exact accepted independent verdict ID for that design, owner identity, implementation work scope, test scope and verification, and the ID and content digest of each active owner ruling. Commit the receipt and one pending continuation together in a single Job Store transaction. The decision identity is the Job and the continuation’s approval epoch, which starts at zero. The rest of the binding is the decision’s content. Only an authenticated owner request reaches the lookup, which runs in this order. An existing decision under that identity with identical content returns its original receipt and leaves launch eligibility unchanged, even after its epoch is superseded. Different content under an existing identity refuses and names the recorded decision. With no decision recorded under that identity, a stale or unknown epoch refuses. Otherwise refuse a stale design revision, a foreign or unaccepted verdict, or a ruling digest that is no longer current; else commit, rechecking the epoch inside the transaction. No refusal changes a receipt, the epoch or eligibility.

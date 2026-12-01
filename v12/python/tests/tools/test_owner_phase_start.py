@@ -52,7 +52,7 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.enterContext(mock.patch.object(type(self.engine), '__call__', engine_run))
 
     def select(self, phase='implementation', operation='first', body=None, evidence=()):
-        args = ['start-phase', '--instance', self.places['instance'], '--job', 'job-a', '--phase', phase, '--operation', operation]
+        args = ['start-phase', '--instance', self.places['instance'], '--job', self.JOB_ID, '--phase', phase, '--operation', operation]
         if body is not None:
             args += ['--body', body]
         for reference in evidence:
@@ -154,7 +154,7 @@ class OwnerPhaseStart(native.HandoffJobCase):
         output = io.StringIO()
         with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), redirect_stdout(output):
             self.assertEqual(stack_command.main(['manager', 'settle-attempt', '--instance', self.places['instance'],
-                '--job', 'job-a', '--phase', phase, '--attempt', attempt, '--operation', operation]), 0)
+                '--job', self.JOB_ID, '--phase', phase, '--attempt', attempt, '--operation', operation]), 0)
         return json.loads(output.getvalue())
 
     def test_upgrade_after_owner_settlement_and_replay_on_new_runtime(self):
