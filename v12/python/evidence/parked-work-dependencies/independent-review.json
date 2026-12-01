@@ -1,0 +1,27 @@
+{
+  "kind": "independent-static-code-review",
+  "reviewer": "/root/dependency_review",
+  "canonical_baton_verdict": false,
+  "outcome": "No remaining code blocker found",
+  "runtime_tests_independently_executed": false,
+  "paths_reviewed": 28,
+  "content_digest": "5e2323214d6ba7134ee7cc381f6ffa948570f38dc4ddef1868c0912b8f09af9d",
+  "digest_algorithm": "SHA256(sorted repository-relative path + NUL + file bytes + NUL for the 28 changed/new code, test and documentation paths; generated evidence excluded)",
+  "resolved_findings": [
+    "MANUAL parent traversal and finality",
+    "integrated DONE retains original classification",
+    "unsuccessful disposition history remains visible",
+    "typed nominated removal capability",
+    "removed-edge replay after nomination/allocation",
+    "unavailable removal affects only its dependent",
+    "generic Job alias admission fencing",
+    "generic recovery after transient Authority unavailability",
+    "fail before cross-store I/O under a Job transaction",
+    "cross-path UUID request binding and definitive collision recovery",
+    "caller observation clock propagated to read-only Authority snapshot"
+  ],
+  "limitations": [
+    "Static review is separate from the configured native reviewer verdict and owner acceptance.",
+    "Runtime results below were executed by the implementation worker."
+  ]
+}

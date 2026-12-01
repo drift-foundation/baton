@@ -513,7 +513,7 @@ def materialized(store, stages=None):
     from .publication_execution import execution_gate as publication_gate
     from .retained_recovery import execution_gate
 
-    from . import creation, project_views, manual, main_thread, owner_phase_start, owner_settlement, job_archive, manual_takeover, owner_closure
+    from . import creation, project_views, manual, main_thread, owner_phase_start, owner_settlement, job_archive, manual_takeover, owner_closure, work_dependencies, successful_done
     with store.read_snapshot():
         manual_jobs = manual.snapshot_in(store._connection, store._now())
         selections = {phase["execution_job_id"]: dict(job_id=job["job_id"], phase=phase["phase"], state=phase["state"],
@@ -628,7 +628,9 @@ def materialized(store, stages=None):
                     scheduler.allocation_refusal_of(store, live["attempt_id"])
                     if live is not None else None),
                 "allocations": scheduler.allocation_rows(store, stage_id),
-                "allocation": allocation}
+                "allocation": allocation,
+                "work_dependency_gate": work_dependencies.gate(store, stage["job_id"]),
+                "successful_done": successful_done.receipt_of(store, stage["job_id"])}
         # THE JOBS AND THEIR STAGES, GROUPED FROM THE ONE ROW SET the states
         # are derived from. `stages_of` would be a second read at a second
         # moment, and that second moment is the defect: `stage_rows` orders by
@@ -818,6 +820,11 @@ def gates_of(stage, held):
         gates.append(documents.dependency_gate(stage_id=stage["stage_id"], state="owner-start-pending", open=False))
     if not entry.get("takeover_allowed", True):
         gates.append(documents.dependency_gate(stage_id=stage["stage_id"], state="manual-control", open=False))
+    dependency = entry.get("work_dependency_gate")
+    if dependency is not None:
+        gates.append(documents.dependency_gate(stage_id=stage["stage_id"], state=dependency["state"], open=dependency["open"]))
+    if entry.get("successful_done"):
+        gates.append(documents.dependency_gate(stage_id=stage["stage_id"], state="DONE", open=False))
     publication = entry.get("publication_gate")
     if publication is not None:
         gates.append(publication)
@@ -888,6 +895,8 @@ def control_closed(evaluation, stage_id):
 
 
 def _owed(entry):
+    if entry.get("successful_done"):
+        return None
     if entry.get("owner_start_pending") or not entry.get("takeover_allowed", True):
         return None
     selection = entry.get("manual_phase")
@@ -1152,6 +1161,8 @@ def status(store, operations, *, observed_at):
     for job in jobs:
         takeover = snapshot["takeovers"].get(job["job_id"])
         job["control_mode"] = "MANUAL" if takeover else "AUTOMATIC"
+        from . import work_dependencies
+        job["work_dependencies"] = work_dependencies.gate(store, job["job_id"])
         closure = snapshot["closures"].get(job["job_id"])
         if closure:
             job.update(lifecycle="closed", closed_at=closure["recorded_at"], owner_closure=closure)
@@ -1205,12 +1216,14 @@ def _job_limits(snapshot, job_id):
 def _integration_of(store, job_id):
     """`{"integration": receipt}` or `{"integration_declined": receipt}` when the
     owner recorded that disposition (W386746: at most one), else nothing."""
-    from . import job_integration
+    from . import job_integration, successful_done
+    marked = successful_done.owner_receipt(store._connection, job_id)
+    result = {"successful_done": dict(kind="owner-marked", receipt=marked)} if marked else {}
     receipt = job_integration.receipt_of(store, job_id)
     if receipt is not None:
-        return {"integration": receipt}
+        return dict(result, integration=receipt)
     declined = job_integration.declined_of(store, job_id)
-    return {} if declined is None else {"integration_declined": declined}
+    return result if declined is None else dict(result, integration_declined=declined)
 
 
 def _with_review_verdict(stage, operations):

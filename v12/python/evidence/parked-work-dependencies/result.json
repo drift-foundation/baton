@@ -1,0 +1,45 @@
+{
+  "outcome": "implemented; ready for configured independent review",
+  "base_head": "6dcf1ca8ddaf9627bc74a4adb687cf7f57858142",
+  "approved_design": "v12/PARKED-WORK-DEPENDENCIES.md at 6dcf1ca8",
+  "owner_rulings": [
+    "main.ruling:50cf27eeeb77eb7e018f17cd44be12407d40ccd85d72c698a11eae71fd16cc07",
+    "main.ruling:f34835f63e7740be6687452903c9cc49acbdf6d192d8e20f6a747b7af97e49af"
+  ],
+  "groups": [
+    "authority",
+    "job_manager",
+    "tools-pure"
+  ],
+  "collected": 520,
+  "executed": 520,
+  "passed": 520,
+  "failures": 0,
+  "errors": 0,
+  "skips": 0,
+  "unrun": 0,
+  "duplicates": 0,
+  "measured_final_seconds": 119.71897125500254,
+  "source_drift": false,
+  "test_entry": "just test-one (prepared interpreter)",
+  "joined_module": "tests.tools.test_parked_work_dependencies",
+  "joined_tests": 28,
+  "evidence": "Log/header, separately collected IDs and outcome ledger, before/after content-bound source identities retained together. Evidence files were added after verification; tested code bytes were unchanged.",
+  "corrections": [
+    {
+      "path": "v12/python/tests/job_manager/test_job_control.py",
+      "reason": "Historical schema-11 fixture still contained schema-14/15 additive tables. Remove those tables before migration, preserving all original settlement/replay assertions.",
+      "earlier_result": "331 executed, 330 passed, one fixture setup error; targeted correction passed."
+    },
+    {
+      "path": "v12/python/src/baton_v12/job_manager/project_views.py",
+      "reason": "Propagate the caller-injected clock to the read-only Authority snapshot. The first 520-test run exposed mismatched wall-clock timestamps; the final same selection passed."
+    }
+  ],
+  "boundaries": [
+    "Deterministic provider/engine simulations; no live model, Docker deployment, full suite or protected Git mutation.",
+    "Independent static review is not a canonical Baton verdict.",
+    "Earlier exploratory runs are not represented as full acceptance; total exploratory wall time was not reconstructed."
+  ],
+  "inbox_last_sequence": 263
+}

@@ -298,6 +298,9 @@ VERBS = {"label-work": lambda taken: _mutate(taken, adding=True),
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in ("prerequisite", "prerequisites", "dependents"):
+        from tools import prerequisite_command
+        return prerequisite_command.main(argv)
     if argv and argv[0] == "show":
         from tools import work_show
         return work_show.main(argv[1:])

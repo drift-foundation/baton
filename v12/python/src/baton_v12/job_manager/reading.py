@@ -11,7 +11,10 @@ def read_status(job_store, *, authority_uuid, incarnation, clock, control_store=
     from . import project_views
     document = _read_status(job_store, authority_uuid=authority_uuid, incarnation=incarnation, clock=clock,
                             control_store=control_store, observation_factory=observation_factory)
-    return document if authority_store is None else project_views.catalog(document, authority_store, authority_uuid)
+    if authority_store is None:
+        return document
+    with JobStore.open_readonly(job_store, authority_uuid=authority_uuid, incarnation=incarnation, clock=clock) as jobs:
+        return project_views.catalog(document, authority_store, authority_uuid, jobs)
 
 
 def _read_status(job_store, *, authority_uuid, incarnation, clock, control_store=None, observation_factory=None):

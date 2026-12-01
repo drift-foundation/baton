@@ -8027,7 +8027,7 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
             # which for an idle pool is nobody. The configured workers' own
             # principals were still proved above by `_resolved`.
             resolved_principals={} if idle else resolved,
-            independence=_job_eligibility(composed))
+            independence=_job_eligibility(composed), authority=composed.authority)
         return composed
     except BaseException:
         composed.release()

@@ -1,0 +1,450 @@
+{
+  "head": "6dcf1ca8ddaf9627bc74a4adb687cf7f57858142",
+  "scope": [
+    "v12"
+  ],
+  "changed": [
+    {
+      "status": "??",
+      "path": "v12/python/src/baton_v12/authority/prerequisites.py",
+      "sha256": "bcf3a047e81d2a644a66ba54436ad50ce5d224bd147097619746eb372277cfb3"
+    },
+    {
+      "status": "??",
+      "path": "v12/python/src/baton_v12/job_manager/successful_done.py",
+      "sha256": "3504c8b52911e74a6278fe56612aebbce924e3e6c47911da801911b9e7845ff7"
+    },
+    {
+      "status": "??",
+      "path": "v12/python/src/baton_v12/job_manager/work_dependencies.py",
+      "sha256": "db053decdc4eeb69ca36e3c6c00d0420a183078ac6b7f43201f69352d3cbbb35"
+    },
+    {
+      "status": "??",
+      "path": "v12/python/tests/tools/test_parked_work_dependencies.py",
+      "sha256": "6f245db44a252f432fb94dc10088e6c2666f94e0e37648fdd7392e23811d4a05"
+    },
+    {
+      "status": "??",
+      "path": "v12/python/tools/prerequisite_command.py",
+      "sha256": "e72846e718871a71d790f27bed1ad02c768becf7802a7ae98382479c33bd3d6a"
+    },
+    {
+      "status": "M",
+      "path": "v12/DESIGN.md",
+      "sha256": "9a80745a814316ec8a4ed264df92247ab290a00336b79b626f1d027ff6403159"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/DEPLOYMENT.md",
+      "sha256": "74f50e4f2a9ce8f95b249c105c505deb2a67cc9ffa43101468cae01f012a569e"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/src/baton_v12/authority/api.py",
+      "sha256": "9cd50d731f9920a84078dc80e10b53504ab2e78c73edc7513ffb279cf17667d0"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/src/baton_v12/authority/nomination.py",
+      "sha256": "345405196498fc412c0c88148868e04572ec4e7e0dafb54fddf51111c6cf0225"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/src/baton_v12/authority/schema.py",
+      "sha256": "abe0704b0c1a70617a897660cb7d43ffd826755b100b8d9c0a587e9662a735d5"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/src/baton_v12/job_manager/documents.py",
+      "sha256": "4f7d1fca67663afb6be28c55688a396672ddf99d46bbb699c3d98c1d04fa96a2"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/src/baton_v12/job_manager/job_control.py",
+      "sha256": "b952417b99bffd7fa8f5e2007090485f7372c14b3d646f53ce2a93da4477905b"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/src/baton_v12/job_manager/job_integration.py",
+      "sha256": "86824da111aa166f1685e5914e86de2a6d9ac32be5533c91676d702429aa1bf1"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/src/baton_v12/job_manager/manager.py",
+      "sha256": "2922a67ef76edac98c7f2883a93a41f8f34452ec1c47515f3bdbdccc2376ece7"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/src/baton_v12/job_manager/manual.py",
+      "sha256": "2a08fba29c77bef42cba8254b896f6cfdf5611d8cd6c07c6c2d78678e991ee6c"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/src/baton_v12/job_manager/manual_status.py",
+      "sha256": "51e7aea00bdeda66472b9ee30b9bf60580a9d02ddad0aeb30a8ddeb796335164"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/src/baton_v12/job_manager/project_views.py",
+      "sha256": "21d03899fed8a2aa1232baf4b892fee8af5494803359d31fe2073563a9cef5ba"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/src/baton_v12/job_manager/projection.py",
+      "sha256": "aa680788829fd34817864c4e6b6728d22548a115d0b4c2ae73950413a466d650"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/src/baton_v12/job_manager/reading.py",
+      "sha256": "5cddad8481c2bd0ac64b65dccdbce8eea6a8c0e5f66c8484255c9e3dedef938f"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/src/baton_v12/job_manager/scheduler.py",
+      "sha256": "8a7e7981fd5b488633c975e9e40936989be0cbdba594ed22c758d9ac70d0713a"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/src/baton_v12/job_manager/work_views.py",
+      "sha256": "a5d92dc0066721ff0221fe4a38bf904ba2625fceedbe3168dad9a37b9632ac78"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/tests/job_manager/test_job_control.py",
+      "sha256": "1ccbbfbd02681f495fecfd0e43938451001978c8f61c53ebe05f99aed8561587"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/tools/job_manager.py",
+      "sha256": "f68bcd4668779b98ab0030cd289888341042c505c74922ebc7600eb2960e2212"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/tools/job_observation.py",
+      "sha256": "9e161621dab010433471457455d1c0e9b320b490ef01e27003bd64d8c12d3866"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/tools/parallel_test.py",
+      "sha256": "b8693452231d40013a16eb120ac766b04fbca02a738fa0b68dbd27b7986538df"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/tools/stage_execution.py",
+      "sha256": "6c218bb8b852f59f340abb50e626904afc9bec3b9bd1a9f857bd6bde5f45c400"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/tools/work_command.py",
+      "sha256": "a71022d36a182afa1d5d7d73a8d7e2fe62547d24156944df7dfce58744381363"
+    },
+    {
+      "status": "M",
+      "path": "v12/python/tools/work_show.py",
+      "sha256": "b5b2dc01d4a5e6852b9025a9f2dac407190570979e1cc11c0e5bfd1dd45ed337"
+    }
+  ],
+  "changed_count": 28,
+  "inputs": [
+    "AGENTS.md",
+    "docs/V12-WORKER-INSTRUCTIONS.md",
+    "work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-assignment-state-machine/evidence/test_assignment_state_model.py",
+    "work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-team-hierarchy-shared-approvers/evidence/stage-1-contract-385615/stage1-analysis-1.json",
+    "work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-team-hierarchy-shared-approvers/evidence/stage-1-contract-385615/stage1-verification-review-1.json",
+    "work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-worker-contract/findings/finding-acp-agent-boundary/schema/agent-session-1.0.schema.json",
+    "work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-worker-contract/findings/finding-worker-control-api-manifests/evidence/vectors.json",
+    "work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-worker-contract/findings/finding-worker-control-api-manifests/schema/worker-control-1.0.schema.json",
+    "work/records/2026/08/finding-v12-local-oci-negative-race-endings/findings/finding-v12-runtime-deadline-cleanup/engine-gate.py",
+    "work/records/2026/09/finding-v12-deterministic-scheduler-stress/trace-160959-composed.json",
+    "work/records/2026/09/finding-v12-single-implementation-proof/baseline.py",
+    "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/bootstrap_inputs.json",
+    "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/context",
+    "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/install_inputs.json",
+    "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/task.json",
+    "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/CAPTURED-records.json",
+    "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/CAPTURED-terminal.json",
+    "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/EXPECTED.json",
+    "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/build/fixture.iid",
+    "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/compose_lifecycle.py",
+    "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context",
+    "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/verify_lifecycle.py",
+    "work/records/2026/10/finding-v12-workflow-fragility-assessment/findings/finding-template-adapter-admission-plan/CAPABILITY.synthetic.json",
+    "work/records/2026/10/finding-v12-workflow-fragility-assessment/findings/finding-template-adapter-admission-plan/ROLE-CONTRACT.proposed.json"
+  ],
+  "consumed": [
+    {
+      "input": "AGENTS.md",
+      "git": "tracked",
+      "path": "AGENTS.md",
+      "sha256": "e9e3416d7a6c3dca4206c2379f6031fef79a92926a05ad64781e86c6d6aa8421"
+    },
+    {
+      "input": "docs/V12-WORKER-INSTRUCTIONS.md",
+      "git": "tracked",
+      "path": "docs/V12-WORKER-INSTRUCTIONS.md",
+      "sha256": "c35a4201d2004425a5a8d642af76b86a5ced30a76d8578b63686a1acf1778823"
+    },
+    {
+      "input": "work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-assignment-state-machine/evidence/test_assignment_state_model.py",
+      "git": "tracked",
+      "path": "work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-assignment-state-machine/evidence/test_assignment_state_model.py",
+      "sha256": "2542b6fe1f1202204c37e1cbccda952709209e821878a6b47fa86c8f334884e8"
+    },
+    {
+      "input": "work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-team-hierarchy-shared-approvers/evidence/stage-1-contract-385615/stage1-analysis-1.json",
+      "git": "tracked",
+      "path": "work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-team-hierarchy-shared-approvers/evidence/stage-1-contract-385615/stage1-analysis-1.json",
+      "sha256": "a4be8b48e098efc47f770a8b7f941b80eadd22b23c48eebf67863d3a4dc824ab"
+    },
+    {
+      "input": "work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-team-hierarchy-shared-approvers/evidence/stage-1-contract-385615/stage1-verification-review-1.json",
+      "git": "tracked",
+      "path": "work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-team-hierarchy-shared-approvers/evidence/stage-1-contract-385615/stage1-verification-review-1.json",
+      "sha256": "5a6a420e416caab0942f9709939ae01f1f2d9dabbd13e09ff3b03ea08d2932fb"
+    },
+    {
+      "input": "work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-worker-contract/findings/finding-acp-agent-boundary/schema/agent-session-1.0.schema.json",
+      "git": "tracked",
+      "path": "work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-worker-contract/findings/finding-acp-agent-boundary/schema/agent-session-1.0.schema.json",
+      "sha256": "22e6e61c8fbe4b4312b0bc5e33e5be23dff7ba944e213a2855106dc06b55202c"
+    },
+    {
+      "input": "work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-worker-contract/findings/finding-worker-control-api-manifests/evidence/vectors.json",
+      "git": "tracked",
+      "path": "work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-worker-contract/findings/finding-worker-control-api-manifests/evidence/vectors.json",
+      "sha256": "fcc19dbdf021246c61d516987e5672c93053ab57a2e151af6bb66b6e6c6a9903"
+    },
+    {
+      "input": "work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-worker-contract/findings/finding-worker-control-api-manifests/schema/worker-control-1.0.schema.json",
+      "git": "tracked",
+      "path": "work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-worker-contract/findings/finding-worker-control-api-manifests/schema/worker-control-1.0.schema.json",
+      "sha256": "22caa60ae0aab610d93d9c676925b52c49a893352b2f8a72b03bee7a6a3301bc"
+    },
+    {
+      "input": "work/records/2026/08/finding-v12-local-oci-negative-race-endings/findings/finding-v12-runtime-deadline-cleanup/engine-gate.py",
+      "git": "tracked",
+      "path": "work/records/2026/08/finding-v12-local-oci-negative-race-endings/findings/finding-v12-runtime-deadline-cleanup/engine-gate.py",
+      "sha256": "980911451d33acfae889a09c4ec519b355267e6466b0138e60575587bfb77a8e"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-deterministic-scheduler-stress/trace-160959-composed.json",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-deterministic-scheduler-stress/trace-160959-composed.json",
+      "sha256": "5a3ead46c46b5586cbd3a74d7454b402fd04dfbe34414e33a061ac9e90fb9303"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-single-implementation-proof/baseline.py",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-single-implementation-proof/baseline.py",
+      "sha256": "8e5987f56f8d5329c33a8e73f9df56f13213e134f2dade8180afabf80723efe9"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/bootstrap_inputs.json",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/bootstrap_inputs.json",
+      "sha256": "45fb54e87ba44655212810d4e41544f7a66fcf696d526ed56dba25a9c4627a31"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/context/Dockerfile.fixture",
+      "sha256": "bf5dfe7085d0c38fecfcf9e1e61de30497485fe6f5aad1b9270b33c0bd8b7348"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/context/python/src/baton_v12/source_profiles/__init__.py",
+      "sha256": "c16e597fa779e585cb33723d39ee648770cdd4c7b29e841cbcc2ce76ccaefdad"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/context/python/src/baton_v12/source_profiles/checkout.py",
+      "sha256": "037f197ad2cfc3dd9c373bcddf447adaa62160a74f7e5d1b4af0a783e73185c7"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/context/worker/attempt_log_format.py",
+      "sha256": "b138410504336969eebdb05ebcd544b9eed896c4e1c293a633f6cf4ab4e45f42"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/context/worker/baton_worker.py",
+      "sha256": "198a6fe96f93c27f539cfcfeee0206643048d3045fc94f3701603c36a749192f"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/context/worker/proposing_agent.py",
+      "sha256": "a532009efcbbc135c3aa707c03fd99ab280b196ce749e3c5936ae7531b9f78dd"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/context/worker/proposing_entry.py",
+      "sha256": "0af0a7ad36e5d26c6c1b13b6f1537fcfc67cfd76c820c3eb81228b3fc5b19760"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/context/worker/worker-control-1.0.schema.json",
+      "sha256": "22caa60ae0aab610d93d9c676925b52c49a893352b2f8a72b03bee7a6a3301bc"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/install_inputs.json",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/install_inputs.json",
+      "sha256": "9faea351b19e6940d7148bd560d04608ba8119e9ec3f755d56ecd49d0196b54d"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/task.json",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-200564/task.json",
+      "sha256": "303eb9107d1494deb5cb42c7f8eff7fb370254a0d90f856e90c012b90c2e7134"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/CAPTURED-records.json",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/CAPTURED-records.json",
+      "sha256": "f06f382418f526bc7afaf675a449d7bcfc1f284a1be17e439c3cd97cb92b97c4"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/CAPTURED-terminal.json",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/CAPTURED-terminal.json",
+      "sha256": "7c4a3114af403e6e45b3ebf101d63d78d3e3b54600aa27acd42084adf0c81ad8"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/EXPECTED.json",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/EXPECTED.json",
+      "sha256": "fbde136dece3b907c49626a1c5bf6e103fef0e8b50b6daad51b94f627164fff1"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/build/fixture.iid",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/build/fixture.iid",
+      "sha256": "7a2efacb941b183574edeebbe7c2515d90c589bebce6f47b84b25746b932142e"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/compose_lifecycle.py",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/compose_lifecycle.py",
+      "sha256": "dfcccb586bd6b3f9fa88edd781cad65af87407cf310620d4545abba210b9353b"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context/Dockerfile.fixture",
+      "sha256": "636bec58cef2e3397254de5e952797354dc2f4ac596bc05e0d39e3ba571cd0b1"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context/python/src/baton_v12/source_profiles/__init__.py",
+      "sha256": "c16e597fa779e585cb33723d39ee648770cdd4c7b29e841cbcc2ce76ccaefdad"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context/python/src/baton_v12/source_profiles/checkout.py",
+      "sha256": "037f197ad2cfc3dd9c373bcddf447adaa62160a74f7e5d1b4af0a783e73185c7"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context/worker/attempt_log_format.py",
+      "sha256": "8c701e1c2438189677dd653363c0f0616743f91818688d6cd035e7dc385fb68b"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context/worker/baton_worker.py",
+      "sha256": "56cdee824193834e9f1e8e974259575219a9223aa9b4f1946c99099b35c5cd34"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context/worker/claude_agent.py",
+      "sha256": "cb380fd9931a60a74d27efd974a716f79df39a4c8aaba54628dc99821eb0c092"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context/worker/fixture_entry.py",
+      "sha256": "b3b2e731c42deea6f2122d68a31d00691521b8297e18edf4d635ab909363de5f"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context/worker/importing_agent.py",
+      "sha256": "6e01c65b2e485a94e332af51df8e16676325d333cb5b2912638836aebf34da17"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context/worker/importing_entry.py",
+      "sha256": "c9001be6fa7dedc51f72fd8c52b5d95e119629ac6c1282155f1d2041ca93e7f1"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context/worker/integration_contract.py",
+      "sha256": "12f3beec00a1d98f8828bb9a18a6565fa2fe8c49eb056846fe4c118ba4e1fc0d"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context/worker/integration_entry.py",
+      "sha256": "edc9379e965c795d2edc8bb6a31eee82b3fef4186992d15e6c1ee86e76befd9e"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context/worker/integration_workload.py",
+      "sha256": "001896a4f3a9b20199ccbaf2e89183f0cf650d295b09e8e64263caca5cd0a64a"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context/worker/proposing_agent.py",
+      "sha256": "a532009efcbbc135c3aa707c03fd99ab280b196ce749e3c5936ae7531b9f78dd"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context/worker/proposing_entry.py",
+      "sha256": "0af0a7ad36e5d26c6c1b13b6f1537fcfc67cfd76c820c3eb81228b3fc5b19760"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/context/worker/worker-control-1.0.schema.json",
+      "sha256": "22caa60ae0aab610d93d9c676925b52c49a893352b2f8a72b03bee7a6a3301bc"
+    },
+    {
+      "input": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/verify_lifecycle.py",
+      "git": "tracked",
+      "path": "work/records/2026/09/finding-v12-worker-launch-version-mismatch/instance-201492/verify_lifecycle.py",
+      "sha256": "d73337d3bc7cb632788aef0a6a50baf932d3fb40cf1aa98ef2a6276f660ede46"
+    },
+    {
+      "input": "work/records/2026/10/finding-v12-workflow-fragility-assessment/findings/finding-template-adapter-admission-plan/CAPABILITY.synthetic.json",
+      "git": "tracked",
+      "path": "work/records/2026/10/finding-v12-workflow-fragility-assessment/findings/finding-template-adapter-admission-plan/CAPABILITY.synthetic.json",
+      "sha256": "3ac58bc32180c4362cd005664a7de4b8ae00c18081a787de406f04e439226b1d"
+    },
+    {
+      "input": "work/records/2026/10/finding-v12-workflow-fragility-assessment/findings/finding-template-adapter-admission-plan/ROLE-CONTRACT.proposed.json",
+      "git": "tracked",
+      "path": "work/records/2026/10/finding-v12-workflow-fragility-assessment/findings/finding-template-adapter-admission-plan/ROLE-CONTRACT.proposed.json",
+      "sha256": "1c0809092a5798bbff6e2b0425a5cbdcb363cbdc8d2c72e78ff9d18ad56a557c"
+    }
+  ],
+  "consumed_count": 45,
+  "content_digest": "c3d324176c9c47e4ea47be384dcb6a73704a560503d1663ef10d3c49372adb99",
+  "boundary": "HEAD plus the SHA-256 of every modified, added, deleted, renamed or untracked file under the scope, plus the SHA-256 of every non-ignored file of each declared consumed input whether changed or not; gitignored paths excluded; other paths outside the scope excluded; an absent declared input refuses"
+}

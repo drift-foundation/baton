@@ -50,6 +50,8 @@ def lifecycle_problem(job):
 
 
 def _job_headline(job, phases):
+    if job.get("successful_done"):
+        return "DONE", "owner marked successful"
     stages = _rows(job.get("stages"))
     states = [phase["state"] for phase in phases]
     manual_open = job.get("mode") == "MANUAL" and job.get("lifecycle") == "open"
@@ -105,6 +107,10 @@ def _job_headline(job, phases):
             return "FAILED", ("Cancellation also recorded: " + _status_text(held.get("trigger")) + "; shutdown "
                               + _status_text(held.get("shutdown")) + ".")
         return "FAILED", ""
+    dependencies = job.get("work_dependencies")
+    if dependencies and not dependencies["open"] and not job.get("cancellation"):
+        observation = dependencies.get("observation") or {}
+        return "BLOCKED", dependencies["state"] + "; observed " + str(observation.get("observed_at", "unknown"))
     questions = _rows(job.get("owner_questions"))
     if questions:
         pending = [one for one in questions if one.get("state") == "open"]

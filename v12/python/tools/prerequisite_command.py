@@ -1,0 +1,57 @@
+"""Installed owner prerequisite and successful-DONE commands.
+
+Generate and retain a UUIDv4 request before dispatch. Retry the same operands and
+request after interruption. Reads neither nominate nor schedule Work.
+"""
+import argparse
+import json
+import sys
+from baton_v12.authority import Authority
+from baton_v12.job_manager import JobStore, successful_done, work_dependencies
+from baton_v12.worker_manager import ControlStore
+from tools import instance, project_catalog, manual_job
+
+
+def main(argv, *, stream=None):
+    from tools.job_manager import _utc_clock
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    prerequisite = commands.add_parser('prerequisite').add_subparsers(dest='action', required=True)
+    add = prerequisite.add_parser('add')
+    remove = prerequisite.add_parser('remove')
+    read = commands.add_parser('prerequisites')
+    inverse = commands.add_parser('dependents')
+    done = commands.add_parser('mark-done')
+    for command in (add, remove, read, inverse, done):
+        command.add_argument('--instance', required=True)
+    for command in (add, remove, done):
+        command.add_argument('--request', required=True, help='retained UUIDv4 operation identity')
+    for command in (add, read, inverse):
+        command.add_argument('--work', required=True)
+    add.add_argument('--requires', required=True)
+    remove.add_argument('--edge', required=True)
+    done.add_argument('--job', required=True)
+    done.add_argument('--reason', required=True)
+    args = parser.parse_args(argv)
+    selector = instance.read(args.instance)
+    instance.verify(selector)
+    places = instance.layout(selector['destination'])
+    reading = args.command in ('prerequisites', 'dependents')
+    owner = None if reading else project_catalog._authenticate(selector, args.instance)
+    authority_open = Authority.open_readonly if reading else Authority.open
+    jobs_open = JobStore.open_readonly if reading else JobStore.open
+    with authority_open(places['authority_store'], expected_authority_uuid=selector['authority_uuid']) as authority:
+        if args.command == 'prerequisite' and args.action == 'add':
+            result = authority.add_prerequisite(owner, work_id=args.work, requires=args.requires, operation_id=args.request)
+        else:
+            with jobs_open(selector['job_store'], authority_uuid=selector['authority_uuid'], incarnation='owner-prerequisites', clock=_utc_clock()) as store:
+                if reading:
+                    result = authority.dependents(args.work) if args.command == 'dependents' else work_dependencies.evaluate(store, authority, args.work)
+                elif args.command == 'mark-done':
+                    actor = manual_job._owner_actor(selector, args.instance)
+                    with ControlStore.open_readonly(selector['control_store'], incarnation='owner-done', clock=_utc_clock()) as control:
+                        result = successful_done.mark(store, authority, control, args.job, operation_id=args.request, reason=args.reason, actor=actor)
+                else:
+                    result = work_dependencies.remove(store, authority, owner, edge_id=args.edge, operation_id=args.request)
+    print(json.dumps(result, sort_keys=True), file=stream or sys.stdout)
+    return 0

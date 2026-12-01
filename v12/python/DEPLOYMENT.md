@@ -2224,3 +2224,38 @@ baton-v12-stack manager restore-job --instance /path/to/instance.json --job JOB_
 Restore makes the closed Job visible again; it does not reopen execution. Existing
 research-only MANUAL containers keep their `close-job --instance ... --job ...`
 command without the ordinary closure operands.
+
+### Prerequisites between captured Works
+
+Ordering and nomination are separate. Use full Work identities in the same
+Authority and project. Retain a fresh UUIDv4 request and its operands before
+invoking a mutation; retry with exactly those operands after an interrupted reply.
+
+```text
+baton-v12-stack work prerequisite add --instance I --work B --requires A --request UUID
+baton-v12-stack work prerequisites --instance I --work B
+baton-v12-stack work dependents --instance I --work A
+baton-v12-stack work prerequisite remove --instance I --edge EDGE_UUID --request UUID
+baton-v12-stack manager mark-done --instance I --job JOB_UUID --request UUID --reason "Successful owner disposition"
+```
+
+Add edges before nominating B with `manager start-work`. Every remaining
+prerequisite must have a selected, fully admitted Job with canonical successful
+DONE. Accepted review, manual closure, cancellation, archive and failure alone
+are insufficient. A blocked nominated Job consumes no worker allocation. The
+manager discovers completion and removal on subsequent scans and resumes its
+normal scheduling. An unselected Work stays parked.
+
+Remove an edge while B is parked or nominated and waiting, before its first
+allocation. Removal preserves history and changes neither A nor A's other
+dependents. An interrupted nominated removal retains an admission fence and is
+resumed by the manager; an interrupted nomination must first resume its retained
+`start-work` request. Request identity collisions refuse without changing edges.
+
+`mark-done` is an explicit successful owner disposition of an existing Job,
+including a MANUAL Job. It requires settled execution, cleanup and selections;
+it cannot mark an unselected Work or manufacture a Job. It preserves unsuccessful
+execution and disposition history and fences future Start/allocation on that Job.
+It does not assert integration or independent review occurred. Existing canonical
+integration DONE remains authoritative. Status reads show prerequisite evidence,
+removal history and observation time; reading status never nominates or schedules.

@@ -59,6 +59,8 @@ def reserve_work_job(core, owner, *, capture, source, job_id, request_digest, ro
                        objective=capture['objective'], capture_digest=_capture_digest(capture),
                        selection_epoch=1, request_digest=request_digest, operation_id=operation,
                        route=route, actor=actor, at=at)
+        from .prerequisites import graph
+        receipt['prerequisites'] = dict(schema='baton.v12.work-ordering/1', revision=graph(core, work_id)['revision'])
         core._store.run('INSERT INTO work_job_selection VALUES (?, ?, ?, NULL)', work_id, job_id, json.dumps(receipt, sort_keys=True))
         return receipt
     return core._store.replay(operation, signature_of('work-job-select', operands), act, at=at)

@@ -473,6 +473,8 @@ def reserve(store, stage, *, excluded=None):
         manual_takeover.require_start(store, stage)
         from .creation import require_nomination_admission
         require_nomination_admission(connection, stage["job_id"])
+        from .work_dependencies import require_ready
+        require_ready(store, stage["job_id"])
         # W383215: THE WRITE-SIDE ADMISSION FENCE. The reservation is the
         # reserve-before-offer write, so a cancelled Job refused here issues
         # no offer whatever a projection taken a moment earlier owed.
@@ -794,7 +796,7 @@ class PooledManagerOperations:
     canonical = True
 
     def __init__(self, store, workers, *, resolved_principals,
-                 independence=None):
+                 independence=None, authority=None):
         """Attach to every worker this store still needs, and prove each one.
 
         `resolved_principals` IS REQUIRED AND COVERS LIVE PRIOR GENERATIONS,
@@ -813,6 +815,7 @@ class PooledManagerOperations:
         happens to compare.
         """
         self.store = store
+        self.dependency_authority = authority
         if type(workers) is not dict:
             _refuse("pooled operations need worker operations keyed by "
                     "(generation, worker id)")
@@ -1053,6 +1056,10 @@ class PooledManagerOperations:
         return intent
 
     def admit(self, stage, job):
+        from . import work_dependencies
+        if self.dependency_authority is not None:
+            work_dependencies.refresh(self.store, self.dependency_authority)
+        work_dependencies.require_ready(self.store, stage["job_id"])
         # W385625: A RECOVERY STAGE IS ADMITTED ONLY THROUGH ITS OWN OPEN
         # GATE. The gate exists for every Job admitted under the retained-
         # recovery profile, and what decides is whether it is OPEN -- the

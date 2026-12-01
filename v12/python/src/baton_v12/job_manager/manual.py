@@ -67,6 +67,9 @@ def _act(store, name, job_id, phase, facts, apply):
 
 
 def _open(connection, job_id):
+    from .successful_done import owner_receipt
+    if owner_receipt(connection, job_id):
+        _refuse("the owner marked this MANUAL Job DONE")
     row = connection.execute("SELECT * FROM manual_jobs WHERE job_id=?", (job_id,)).fetchone()
     if row is None:
         _refuse("unknown MANUAL Job")
@@ -288,7 +291,8 @@ def snapshot_in(connection, now):
         document = json.loads(job["document"])
         rows = _phase_rows(connection, job["job_id"])
         phases = [_phase_snapshot(row) for row in rows]
-        result.append(dict(job_id=job["job_id"], mode="manual", lifecycle="closed" if job["closed_at"] else "open",
+        from .successful_done import owner_receipt
+        result.append(dict(successful_done=owner_receipt(connection, job["job_id"]), job_id=job["job_id"], mode="manual", lifecycle="closed" if job["closed_at"] else "open",
                            created_at=job["created_at"], closed_at=job["closed_at"], document=document, phases=phases,
                            budget=_budget(document["wall_seconds"], rows, now, watermark)))
     return result

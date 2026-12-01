@@ -758,3 +758,15 @@ CREATE TABLE IF NOT EXISTS work_job_selection (
     activation TEXT
 );
 """
+
+# Ordering edges retain removals; existing capture and selection receipts stay intact.
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS work_prerequisite (
+    edge_id TEXT PRIMARY KEY,
+    dependent TEXT NOT NULL REFERENCES work_capture(work_id),
+    prerequisite TEXT NOT NULL REFERENCES work_capture(work_id),
+    receipt TEXT NOT NULL,
+    removal TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS work_prerequisite_active ON work_prerequisite(dependent, prerequisite) WHERE removal IS NULL;
+"""

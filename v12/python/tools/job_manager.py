@@ -1478,6 +1478,9 @@ def main(argv, *, clock=None, stream=None):
     if argv and argv[0] in ("design-proposal", "approve-design"):
         from tools import design_approval_command
         return design_approval_command.main(argv, clock=clock, stream=stream)
+    if argv and argv[0] == "mark-done":
+        from tools import prerequisite_command
+        return prerequisite_command.main(argv, stream=stream)
     if argv and (argv[0] in ("add-phase", "start-phase", "finish-phase", "close-job")
                  or argv[0] == "create" and any(word == "--mode" or word.startswith("--mode=") for word in argv[1:])):
         from tools import manual_job

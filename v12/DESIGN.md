@@ -353,6 +353,35 @@ Ordinary independent review, correction and explicit supported recovery keep
 the original line. Withdrawal, later nomination epochs, MANUAL expansion,
 backlog/TUI views, live providers and deployment remain outside this slice.
 
+### Captured Work prerequisites — owner selection 2026-12-01
+
+The accepted [dependency design](PARKED-WORK-DEPENDENCIES.md) selects durable
+same-Authority, same-project captured Work ordering. B requires A means B MUST
+wait until A's selected fully admitted Job has successful canonical DONE, backed
+by its integration receipt or explicit authenticated owner successful disposition.
+Every remaining prerequisite MUST satisfy this condition. Review acceptance,
+phase completion, failure, cancellation, archive and closure comments alone do
+not satisfy it. Owner marking retains the entire original execution history,
+requires settled runtime and cleanup, and fences further execution. It does not
+fabricate integration or review evidence.
+
+Edges MAY be added only while B is parked and unselected. Graph mutation and
+nomination serialize in Authority; self and transitive cycles MUST refuse.
+The owner MAY remove an exact edge while B is parked or nominated but before
+its first allocation. A durable removal intent serializes with allocation;
+restart resumes that same intent and retains removal history. Removing B→A
+changes neither A nor other dependents. Removed edges are not blockers.
+
+Nomination remains separate. Unselected Work stays parked even when all edges
+are satisfied or removed. Nominated blocked Work reserves no worker, role,
+offer or runtime. Level-triggered evaluation reads durable selections and DONE
+facts outside write transactions and retains observation provenance. Projection
+and allocation both gate on readiness; missing new-feature coverage fails closed.
+Historical bindings retain explicit no-edge compatibility. Existing cancellation,
+deadline, stage and review gates still apply. Races and replay MUST converge on
+one initial execution, and read-only status MUST never schedule or mutate Work.
+Ordering supplies no source, artifact, integration or input binding.
+
 ## 4. Database use and authoritative facts
 
 **DB-1. No external I/O while holding a database lock or transaction.** A transaction

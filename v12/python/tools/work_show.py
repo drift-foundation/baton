@@ -18,7 +18,7 @@ def main(argv):
     places = instance.layout(selected["destination"])
     with Authority.open_readonly(places["authority_store"], expected_authority_uuid=selected["authority_uuid"]) as authority:
         result = dict(work=authority.project_work(args.work), capture=authority.work_capture(args.work),
-                      nomination=authority.work_selection(args.work))
+                      nomination=authority.work_selection(args.work), prerequisites=authority.prerequisites(args.work))
     nomination = result["nomination"]
     if nomination is not None:
         job_id = nomination["selection"]["job_id"]

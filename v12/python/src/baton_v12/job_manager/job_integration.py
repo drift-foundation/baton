@@ -110,6 +110,9 @@ def record(store, job_id, *, candidate, target, actor, operations, control, adap
     proof = json.loads(json.dumps(proof))
 
     def perform(connection):
+        from .successful_done import owner_receipt
+        if owner_receipt(connection, job_id):
+            _refuse("Job is already owner-marked DONE")
         _recheck_current(store, job_id, phase_identity)
         now = store._now()
         if job_control.advance_watermark(connection, now) > now:
@@ -178,6 +181,9 @@ def decline(store, job_id, *, candidate, reason, actor, operations, control):
         _refuse(f"candidate {candidate} is not Job {job_id}'s accepted candidate {verdict['head_object']}")
 
     def perform(connection):
+        from .successful_done import owner_receipt
+        if owner_receipt(connection, job_id):
+            _refuse("Job is already owner-marked DONE")
         _recheck_current(store, job_id, phase_identity)
         now = store._now()
         if job_control.advance_watermark(connection, now) > now:

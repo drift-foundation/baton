@@ -41,14 +41,19 @@ def binding(store, job_id):
                 receipt=receipt, names_source="admission receipt")
 
 
-def catalog(document, path, authority_uuid):
+def catalog(document, path, authority_uuid, jobs=None):
     """Enrich names and include empty projects, without changing admission facts."""
     from baton_v12.authority import Authority, Refusal
     import sqlite3
     result = dict(document)
     try:
-        with Authority.open_readonly(path, expected_authority_uuid=authority_uuid) as authority:
+        with Authority.open_readonly(path, expected_authority_uuid=authority_uuid, clock=jobs._now if jobs is not None else None) as authority:
             work_snapshot = authority.work_snapshot()
+            if jobs is not None:
+                from . import work_dependencies
+                for work in work_snapshot["works"]:
+                    if work.get("capture"):
+                        work["dependency_view"] = work_dependencies.evaluate(jobs, authority, work["work_id"])
             projects = authority.catalog_projects()
             teams = {row["team_uuid"]: row["display_name"] for row in authority.catalog_teams()}
         from . import work_views

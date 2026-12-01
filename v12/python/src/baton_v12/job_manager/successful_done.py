@@ -1,0 +1,70 @@
+"""Successful Job completion is a durable owner fact, never a display string."""
+import json
+from ..worker_manager import attempts, boundaries
+from . import creation, episodes, job_integration, main_thread, projection, scheduler, submission
+from .store import job_signature
+
+KIND = 'owner.mark-done'
+
+
+def owner_receipt(connection, job_id):
+    return next((value for row in connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (KIND,))
+                 for value in [json.loads(row[0])] if value['job_id'] == job_id and value.get('outcome') == 'success'), None)
+
+
+def receipt_of(store, job_id):
+    integrated = job_integration.receipt_of(store, job_id)
+    if integrated:
+        return dict(kind='integration', receipt=integrated)
+    marked = owner_receipt(store._connection, job_id)
+    return dict(kind='owner-marked', receipt=marked) if marked else None
+
+
+def mark(store, authority, control, job_id, *, operation_id, reason, actor):
+    projection._observing_outside_a_boundary(store, "owner successful DONE")
+    boundaries.identity(job_id, "Job identity")
+    creation.ordinary_uuid(operation_id)
+    reason = job_integration._reason(reason)
+    actor = main_thread._actor(store, authority, actor)
+    manual_job = store._connection.execute('SELECT * FROM manual_jobs WHERE job_id=?', (job_id,)).fetchone()
+    def manual_phases():
+        return [dict(row) for row in store._connection.execute('SELECT * FROM manual_phases WHERE job_id=? ORDER BY phase', (job_id,))]
+    phases = manual_phases() if manual_job else []
+    executions = [phase['execution_job_id'] for phase in phases] if manual_job else [job_id]
+    rows = [row for execution in executions for row in submission.stages_of(store, execution)]
+    works = {row['work_id'] for row in rows}
+    if not manual_job and len(works) != 1:
+        main_thread._refuse('mark-done requires a fully admitted Job with one Work; nominate the Work first')
+    work_id = next(iter(works)) if len(works) == 1 else None
+    if any(not authority.holds_capability(actor['participant'], 'close', scope=authority.project_work(work)['scope']) for work in works):
+        main_thread._refuse('mark-done requires installed owner close authority')
+    creation.require_nomination_admission(store._connection, job_id)
+    operands = dict(job_id=job_id, work_id=work_id, authority_uuid=store.authority_uuid,
+                    operation_id=operation_id, reason=reason, actor=actor, outcome='success')
+    signature = job_signature(KIND, operands)
+    found, value = store.replay(operation_id, signature, kind=KIND)
+    if found:
+        return value
+    identity = {execution: job_integration._phase_identity(store, execution) for execution in executions}
+    for row in rows:
+        for episode in episodes.episodes_of(store, row['stage_id']):
+            runtime = attempts.attempt_runtime_of(control, episode['attempt_id'])
+            if runtime is not None:
+                if runtime['execution_runtime'] not in ('not-started', 'quiescent', 'destroyed') or runtime['cleanup'] not in ('complete', 'retained'):
+                    main_thread._refuse('mark-done requires settled runtime and cleanup')
+            elif 'admit' in projection.receipts_of(store, row['stage_id'], episode['episode']):
+                main_thread._refuse('mark-done lacks settled runtime evidence')
+    def perform(connection):
+        integrated = job_integration.receipt_of(store, job_id)
+        if integrated:
+            return integrated
+        if owner_receipt(connection, job_id):
+            main_thread._refuse('Job already owner-marked DONE; replay its original request')
+        for execution, held_identity in identity.items():
+            job_integration._recheck_current(store, execution, held_identity)
+        if manual_job and (manual_phases() != phases or any(phase['selected_at'] and not phase['settled_at'] for phase in phases)):
+            main_thread._refuse('mark-done requires unchanged settled MANUAL selections')
+        if any(a['allocation_state'] != 'released' for row in rows for a in scheduler.allocation_rows(store, row['stage_id'])):
+            main_thread._refuse('mark-done requires settled allocations')
+        return dict(operands, work_ids=sorted(works), recorded_at=store._now())
+    return store.transact(operation_id, KIND, signature, perform)

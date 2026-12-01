@@ -48,7 +48,12 @@ def availability(document):
 def view(document, work):
     labels = project_views.labels(dict(document, jobs=document.get('works', [])), dict(work, job_id=work['work_id']))
     state = 'NOMINATED — admission incomplete / join pending' if work.get('job_id') else str(work.get('phase', 'unknown')).upper()
-    details = ['Authority: ' + work['authority_uuid'], 'Work: ' + work['work_id'],
+    dependencies = work.get('dependency_view')
+    if dependencies is not None:
+        state += ' — ' + (('prerequisites complete; not nominated' if not work.get('job_id') else 'prerequisites complete') if dependencies['ready'] else dependencies['reason'])
+    elif work.get('prerequisites', {}).get('edges'):
+        state += ' — prerequisite observation unavailable'
+    details = ['Prerequisites: ' + str(dependencies or work.get('prerequisites')), 'Authority: ' + work['authority_uuid'], 'Work: ' + work['work_id'],
                'Project: ' + str((work.get('project_binding') or {}).get('project_id')),
                'Team: ' + str((work.get('project_binding') or {}).get('team_id')),
                'Objective: ' + str(work.get('objective') or 'unknown'),

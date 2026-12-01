@@ -132,6 +132,10 @@ def sweep(store, operations, *, now, recovered=None, attach=False):
     episode, including an admission whose receipt was lost.
     """
     boundaries.instant(now, "the sweep's instant")
+    from . import work_dependencies
+    dependency_authority = getattr(operations, "dependency_authority", None)
+    if dependency_authority is not None:
+        work_dependencies.refresh(store, dependency_authority)
     manual_execution.prepare(store, operations, now)
     observed = _observe(store, operations, attach=True, admitted_only=not attach)
     scheduler.reconcile_allocations(store)

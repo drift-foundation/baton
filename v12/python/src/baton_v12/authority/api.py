@@ -157,6 +157,26 @@ class Authority:
         from . import nomination
         return nomination.activate_work_job(self._core, owner, selection)
 
+    def add_prerequisite(self, owner, **operands):
+        from . import prerequisites
+        return prerequisites.add(self._core, owner, **operands)
+
+    def remove_prerequisite(self, owner, **operands):
+        from . import prerequisites
+        return prerequisites.remove(self._core, owner, **operands)
+
+    def prerequisite_edge(self, edge_id):
+        from . import prerequisites
+        return prerequisites.edge(self._core, edge_id)
+
+    def dependents(self, work_id):
+        from . import prerequisites
+        return prerequisites.dependents(self._core, work_id)
+
+    def prerequisites(self, work_id):
+        from . import prerequisites
+        return prerequisites.graph(self._core, work_id)
+
     def work_selection(self, work_id):
         from . import nomination
         return nomination.work_selection(self._core, work_id)
@@ -166,7 +186,7 @@ class Authority:
         def read():
             return dict(authority_uuid=self.authority_uuid, observed_at=self._core._now(), works=[
                 dict(self.project_work(work_id), capture=self.work_capture(work_id),
-                     nomination=self.work_selection(work_id))
+                     nomination=self.work_selection(work_id), prerequisites=self.prerequisites(work_id))
                 for work_id in self.works_with_labels()])
         return self._core._store.read_snapshot(read)
 
