@@ -265,6 +265,94 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.assertEqual(scheduler.allocation_of(self.job, episode['attempt_id']), reserved)
 
 
+
+    def next_job_review(self):
+        from baton_v12.contracts import job_input_identity
+        from baton_v12.job_manager import creation, sweep
+        from baton_v12.worker_manager import attempts
+
+        work = creation.generated_work_id(self.config['authority_uuid'], 'job-b')
+        with Authority.open(self.authority_path) as authority:
+            authority.create_work(work, fixtures.ROUTE, contract='v12-assignment-1', operation_id='create-second-work')
+
+        config = self.composed_document(line_declared_base=self.base)
+        config['schema'] = stage_execution.MULTI_CONFIG_SCHEMA
+        config['job_bindings'] = [
+            dict(job_id=job_id, job_work_id=work_id, review_work_id=work_id, line_declared_base=self.base,
+                 canonical_target_id='target-' + job_id, source_worker_id='implementation-worker')
+            for job_id, work_id in [('job-a', self.work), ('job-b', work)]]
+        for row in config['workers']:
+            worker = row['deployment']
+            worker['input_manifest'] = stage_execution._manifest_for_work(worker['input_manifest'], work)
+        manifest = stage_execution._manifest_for_work(self.manifest, work)
+        job = fixtures.job('job-b', input_digest=job_input_identity(manifest), policy_digest=fixtures.POLICY_DIGEST,
+            stages=[fixtures.stage('implementation', work),
+                    fixtures.stage('review', work, depends_on=[{'job_id': 'job-b', 'kind': 'implementation'}])])
+        job['control'] = self.submission['jobs'][0]['control']
+        submission = dict(fixtures.submission('second-submission', jobs=[job]), schema=self.submission['schema'])
+        submit(self.job, submission)
+        with mock.patch.object(self, 'JOB_ID', 'job-b'), mock.patch.object(self, 'work', work), mock.patch.object(self, 'submission', submission):
+            self.template_job(self.job)
+        ops = stage_execution.operations_from(config, self.job, self.control, engine_run=self.engine,
+            credential_provider=lambda *_: self.secret, clock=lambda: fixtures.NOW, checkout=self.checkout)
+        self.addCleanup(ops.close)
+        self._composed = ops
+        def running(kind):
+            attempt = episodes.live_of(self.job, 'job-b/' + kind)['attempt_id']
+            for _ in range(14):
+                sweep(self.job, ops, now=fixtures.NOW)
+                runtime = attempts.attempt_runtime_of(self.control, attempt)
+                if runtime and runtime['execution_runtime'] == 'running':
+                    # Allow the manager to publish the command to the worker.
+                    sweep(self.job, ops, now=fixtures.NOW)
+                    return attempt
+            self.fail(f'Job B {kind} did not start')
+        implementation = running('implementation')
+        self.assertEqual(self.turn(self.control, 'implementation', implementation, self.mounted(ops, 'implementation', implementation),
+                                   edits={'harness.py': "print('B candidate')\n"}), 0)
+        running('review')
+        return work
+
+    def test_settlement_admits_second_job_on_same_reviewer(self):
+        attempt = self.stopped_field()
+        receipt = self.settle_exact(attempt)
+        second_work = self.next_job_review()
+        with Authority.open(self.authority_path) as authority:
+            self.assertIsNone(authority.assignment_of(self.work))
+            second = authority.assignment_of(second_work)
+            self.assertEqual(second['participant'], native.REVIEWER)
+            self.assertEqual(self.settle_exact(attempt), receipt)
+            self.assertEqual(authority.assignment_of(second_work), second)
+
+    def test_new_settlement_recovers_claim_left_by_older_receipt(self):
+        attempt = self.stopped_field()
+        with mock.patch.object(stage_execution.StageExecution, 'release_settled_assignment', return_value=None):
+            original = self.settle_exact(attempt)
+        with Authority.open(self.authority_path) as authority:
+            self.assertIsNotNone(authority.assignment_of(self.work))
+            repaired = self.settle_exact(attempt, operation='reconcile-old-settlement')
+            self.assertIsNone(authority.assignment_of(self.work))
+        second_work = self.next_job_review()
+        with Authority.open(self.authority_path) as authority:
+            second = authority.assignment_of(second_work)
+            self.assertEqual(second['participant'], native.REVIEWER)
+            self.assertEqual(self.settle_exact(attempt), original)
+            self.assertEqual(self.settle_exact(attempt, operation='reconcile-old-settlement'), repaired)
+            self.assertEqual(authority.assignment_of(second_work), second)
+
+    def test_settlement_interrupted_after_authority_release_resumes(self):
+        from baton_v12.job_manager import scheduler
+        attempt = self.stopped_field()
+        with mock.patch.object(scheduler, 'release_settled', side_effect=RuntimeError('simulated interruption')):
+            with self.assertRaisesRegex(RuntimeError, 'simulated interruption'):
+                self.settle_exact(attempt)
+        with Authority.open(self.authority_path) as authority:
+            self.assertIsNone(authority.assignment_of(self.work))
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'reserved')
+        receipt = self.settle_exact(attempt)
+        self.assertEqual(receipt['allocation']['allocation_state'], 'released')
+        self.assertEqual(self.settle_exact(attempt), receipt)
+
     def test_standalone_implementation_settlement(self):
         from baton_v12.job_manager import scheduler
         attempt = self.stopped_field('implementation')

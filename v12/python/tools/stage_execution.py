@@ -5622,6 +5622,15 @@ class StageExecution:
                     code="capability")
         return fence(stage, reason=reason)
 
+    def release_settled_assignment(self, worker_id, assignment, operation):
+        worker = next((item for item in self.configuration["workers"] if item["worker_id"] == worker_id), None)
+        if worker is None or worker["deployment"]["participant"] != assignment["participant"]:
+            _refuse("settled attempt participant differs from its allocated worker", category="refused", code="precondition")
+        work = assignment["work_ref"]["work_id"]
+        if self.authority.assignment_of(work) == assignment:
+            operands = {"expect": assignment, "operation_id": operation}
+            _authority_read("settled assignment release", lambda: self.authority.session(assignment["participant"]).end(operands))
+
     def settle_ended_attempt(self, *, stage, retire_stopped=False):
         recorded = allocation_of(self.pooled.store, stage["attempt_id"])
         if recorded is None or any(stage[key] != recorded[key] for key in ("stage_id", "episode")) or stage["kind"] != recorded["lane"]:

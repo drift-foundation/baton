@@ -115,6 +115,13 @@ def settle(store, control, operations, operands, actor, binding):
     if current['allocation_state'] == 'recovery-required':
         refuse('settlement cannot discharge a recovery-required allocation')
     review_cycles.end_retained_review(control, attempt_id=stage['attempt_id'])
+    assignment = runtime['assignment']
+    expected = attempts.assignment_of(control, stage['attempt_id'])
+    if (expected is None or assignment['work_ref'] != {'authority_uuid': expected['authority_uuid'], 'work_id': stage['work_id']}
+            or expected['work_id'] != stage['work_id'] or assignment['participant'] != expected['participant']
+            or assignment['generation'] != expected['generation']):
+        refuse('settled runtime and admitted assignment disagree')
+    operations.release_settled_assignment(current['worker_id'], assignment, operation + ':authority-release')
     scheduler.release_settled(store, stage['attempt_id'], 'cleanup-retained')
     result = dict(given, operation_id=operation, job_id=stage['job_id'], work_id=stage['work_id'],
                   stage_id=stage['stage_id'], episode=stage['episode'], attempt_id=stage['attempt_id'],
