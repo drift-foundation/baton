@@ -29,20 +29,38 @@ def pending(store, job_id):
     return [one for one in _records(store, REMOVE, job_id) if one['request_id'] not in completed]
 
 
+def _latest(store, kind, job_id, accept=lambda value: True):
+    # Newest first and lazily: the current answer is the last one recorded, so
+    # an aged history behind it is never decoded. Close the statement whether
+    # or not it reached the end.
+    cursor = store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid DESC", (kind,))
+    try:
+        for row in cursor:
+            value = json.loads(row[0])
+            if value['job_id'] == job_id and accept(value):
+                return value
+    finally:
+        cursor.close()
+    return None
+
+
 def observation(store, job_id):
-    rows = _records(store, OBSERVE, job_id)
-    return rows[-1] if rows else None
+    return _latest(store, OBSERVE, job_id)
+
+
+def _required(store, job_id, held):
+    binding = creation.project_binding_of(store, job_id)
+    return (binding is not None and 'prerequisites' in binding) or held is not None
 
 
 def required(store, job_id):
-    binding = creation.project_binding_of(store, job_id)
-    return (binding is not None and 'prerequisites' in binding) or observation(store, job_id) is not None
+    return _required(store, job_id, observation(store, job_id))
 
 
 def gate(store, job_id):
-    if not required(store, job_id):
-        return None  # Explicit legacy binding: additions were never supported.
     held = observation(store, job_id)
+    if not _required(store, job_id, held):
+        return None  # Explicit legacy binding: additions were never supported.
     mutating = pending(store, job_id)
     ready = bool(held and held['ready'] and not mutating)
     return dict(open=ready, state='removal pending' if mutating else 'prerequisites complete' if ready else 'prerequisites unobserved' if held is None else held['reason'],
@@ -115,9 +133,16 @@ def refresh(store, authority):
                     raise ValueError('dependent nomination unavailable')
                 value = evaluate(store, authority, binding['work_id'])
         except (OSError, ValueError, ContractRefusal, Refusal, sqlite3.Error) as exc:
-            last = next((one for one in reversed(_records(store, OBSERVE, job_id)) if 'graph' in one), None)
+            last = _latest(store, OBSERVE, job_id, lambda one: 'graph' in one)
             value = dict(ready=False, reason='prerequisite evidence unavailable: ' + str(exc), last_evidence=last)
-        value.update(job_id=job_id, observed_at=store._now())
+        value.update(job_id=job_id)
+        # Journal CHANGES only. An identical observation adds no evidence; its
+        # `observed_at` is when these facts were first recorded. Admission
+        # still refreshes and rechecks immediately before allocating.
+        held = observation(store, job_id)
+        if held is not None and {k: v for k, v in held.items() if k != 'observed_at'} == json.loads(json.dumps(value)):
+            continue
+        value.update(observed_at=store._now())
         operation = str(uuid4())
         store.transact(operation, OBSERVE, job_signature(OBSERVE, value), lambda connection: value)
 
