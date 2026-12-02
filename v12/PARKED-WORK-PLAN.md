@@ -411,3 +411,17 @@ ownership and runtime recovery seams. Verify exactly this one regular file is th
 candidate, no product/schema/tests/configuration changed, and no invented dynamic
 proof or owner acceptance. Owner review selects feature implementation separately.
 Leave this file uncommitted for the adapter.
+
+## Follow-up scheduling ruling (2026-11-30)
+
+When nominated Jobs compete for the same available worker, dispatch the
+highest-priority eligible Job first. At equal priority, use FIFO in the order
+the Jobs became ready for that worker. A Job enters that order once its phase
+prerequisites are satisfied, even if the worker is still busy. Parked Work
+remains outside the dispatch queue until nominated. Jobs with separate
+available workers may proceed concurrently.
+
+Acceptance example: hold the coder busy, make A ready, then make B ready at
+the same priority. Restart the manager and release the coder. A must get the
+first reservation and B the next. If A was parked earlier but became ready
+after B because of a dependency, B must get the first reservation.
