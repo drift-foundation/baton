@@ -1001,6 +1001,8 @@ and two independent reviewer lanes. Smaller pools are valid configurations but
 do not prove that target. Contention on one resource serializes that resource;
 independent Jobs may share an immutable base and run concurrently.
 
+Owner selection, 2026-12-02 UTC. The Baton-v12 project pool target is nine distinct workers. Each of the codex-default, codex-pushcoin and Claude subscriptions backs one designer, one implementer and one reviewer per project. Design phases select from designers. Each worker has its own ID, context and serial execution capacity. Independent workers may execute concurrently on the same subscription. Smaller configured pools remain supported. [Decision record](../work/records/2026/12/finding-v12-nine-project-workers-79800f5a/FINDING.md).
+
 **SCH-3a. First assignment and continuity (owner 2026-11-30).** At first assignment for a Job role, consider available project workers satisfying the Job’s allowed profiles and all hard independence requirements. For review, prefer a provider different from the implementer’s. Distinct subscriptions to the same provider count as one provider for this comparison. If only same-provider reviewers are available, select one when the Job permits it. A hard cross-provider requirement waits for a qualifying reviewer. Within the highest eligible rank, select the worker least recently given a new assignment, considering never-assigned workers first. Break an exact tie by ascending stable worker ID. Continuing an existing assignment does not count as a new assignment.
 
 
