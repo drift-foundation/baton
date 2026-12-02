@@ -249,7 +249,7 @@ SOURCE_LIMIT_SCOPE = "per-invocation"
 # `PRIVATE-CANARY-354007` there and the report echoed it verbatim. The producer
 # never writes such a thing: `execution_limits` owns exactly `job` and
 # `compatibility` as origins, two settings, one units string, one scope string
-# and two generations.
+# and versioned generations.
 #
 # So every newly projected closed member is checked against its owner's values
 # BEFORE being forwarded, and an unsupported value is a BOUNDED UNKNOWN THAT
@@ -259,7 +259,7 @@ SOURCE_LIMIT_ORIGINS = ("compatibility", "job")
 # Bounded for the same reason, one member beyond the four the review named: an
 # unowned generation reported as known provenance is the same false claim even
 # though an integer cannot carry text.
-SOURCE_LIMIT_GENERATIONS = (0, 1)
+SOURCE_LIMIT_GENERATIONS = (0, 1, 2)
 
 # WHAT A JOB STATES ABOUT ITS LIMITS, beside the per-boundary resolution below.
 # `requested` is what the Job ASKED FOR and is deliberately separate from the

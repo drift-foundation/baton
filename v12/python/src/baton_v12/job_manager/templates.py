@@ -795,7 +795,7 @@ def resolve(request, *, configuration=None):
         # `submission_for_admission` below: a consumer cannot take the
         # document out of a resolution this build would no longer produce.
         "execution_limits": execution_limits.resolved(
-            overrides.get("execution_limits"),
+            execution_limits.admission_requested(overrides.get("execution_limits"), control),
             execution_limits.CURRENT_GENERATION),
         "submission": submission,
     }

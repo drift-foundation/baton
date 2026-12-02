@@ -767,6 +767,13 @@ class TheApprovalNowReachesARealAdmission(PublicationExecutionCase):
         self.assertGreaterEqual(self.jobs.schema_version,
                                 publication_recovery.RECOVERY_STORE_GENERATION)
         self.assertEqual(answer["job_id"], self.recovery_job_id)
+        # Read the admitted limits, not only the recovery policy's stated bounds.
+        self.assertEqual(submission.execution_limits_of(self.jobs, self.recovery_job_id)["compatibility_generation"], 2)
+        self.assertEqual({boundary: submission.boundary_seconds(self.jobs, self.recovery_job_id, boundary)
+                          for boundary in ("provider_turn", "ordinary_verification", "integration_verification", "host_verification")},
+                         {"provider_turn": 3600, "ordinary_verification": 900,
+                          "integration_verification": 1800, "host_verification": 300})
+
         self.assertEqual(answer["work_id"], WORK_A)
         self.assertEqual(answer["work"], {"work_id": WORK_A,
                                           "disposition": "reused",

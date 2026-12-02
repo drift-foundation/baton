@@ -257,7 +257,8 @@ def _job(connection, store, submission_id, ordinal, job):
     # of a Job's admitted configuration as an override is. A Job with no row
     # would have nothing pinning its 3600, and a later default change would
     # reinterpret it -- which is the exact defect the probe demonstrated.
-    requested = job.get(documents.JOB_LIMIT_MEMBER) or {}
+    requested = execution_limits.admission_requested(
+        job.get(documents.JOB_LIMIT_MEMBER), job.get(documents.JOB_CONTROL_MEMBER))
     connection.execute(
         "INSERT INTO job_execution_limits (job_id, requested, "
         "compatibility_generation) VALUES (?, ?, ?)",

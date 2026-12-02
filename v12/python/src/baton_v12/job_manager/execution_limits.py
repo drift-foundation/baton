@@ -168,6 +168,24 @@ def owned_execution_limits(value):
     return held
 
 
+def admission_requested(requested, control=None, *, generation=None):
+    """Materialize the selected profile's provider pin for new admissions.
+
+    The original submission/creation operands remain unchanged for replay.
+    The limits row and launch carrier hold the Job's selected settings, including
+    its immutable profile selection. Historical generations retain their exact
+    requested settings and resolution bytes. Verification defaults stay separate.
+    """
+    held = dict(owned_execution_limits(requested) or {})
+    generation = owned_generation(CURRENT_GENERATION if generation is None else generation)
+    if generation >= 2 and control is not None and "provider_turn_seconds" not in held:
+        from . import job_control
+        pinned = job_control.resolved(control["profile"])["provider_turn_seconds"]
+        if pinned != boundary_default("provider_turn", generation):
+            held["provider_turn_seconds"] = pinned
+    return held
+
+
 def owned_generation(value):
     """One compatibility generation this build knows, proved."""
     if type(value) is not int or type(value) is bool \

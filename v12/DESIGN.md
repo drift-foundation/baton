@@ -1475,7 +1475,7 @@ Do not impose a universal five-minute total-working-time limit.
 
 Owner ruling 2026-12-02 (Work f86a9f41-W110529270421642282022911999812729168220):
 new Jobs omitting `provider_turn_seconds` MUST pin compatibility generation 2,
-whose default is 7200 seconds for each provider invocation. Admission, status,
+whose unpinned default is 7200 seconds for each provider invocation. Admission, status,
 launch delivery and the actual provider runner MUST agree on that effective
 value. Generations 0 and 1 remain frozen at 3600 seconds; existing Jobs, reopen
 and exact submission replay retain their admitted generation and explicit
@@ -1491,6 +1491,18 @@ limits. Opt-in `job_control.PROFILES`, including `native-handoff/1` and
 `native-handoff-heavy/1`, retain their explicit provider, stage and Job limits;
 profile selection is distinct from omission of a Job provider limit. This ruling
 selects no field deployment.
+
+Owner clarification 2026-12-02 (W154601309775194903127514179320037994051),
+option B: for generation 2, an omitted provider-turn setting resolves from the
+immutable selected control profile when present, otherwise to 7200 seconds.
+Admission materializes that profile pin in the stored execution settings and
+launch carrier, while preserving the original creation/submission operands for
+exact replay. A matching explicit setting is accepted; a conflicting explicit
+setting is refused. No immutable profile revision changes. Historical generations
+retain their exact stored settings, resolution bytes and replay behavior.
+Verification-command defaults and overrides, stage deadlines and overall Job
+limits remain separate and unchanged.
+
 
 **LIM-2.** Offer expiry, claim settlement, resource-token expiry, provider timeout,
 test timeout, engine-client timeout, heartbeat freshness and OCI capacity are

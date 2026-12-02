@@ -1090,8 +1090,8 @@ class TheHeavyNativeProfile(ControlCase):
         self.assertEqual(job_control.continuation_allowance("native-handoff/1"), 1)
         self.assertEqual(job_control.continuation_allowance("documentation/1"), 0)
 
-    def test_missing_or_mismatched_override_refuses_before_admission(self):
-        for limits in (None, {"provider_turn_seconds": 3600},
+    def test_mismatched_override_refuses_before_admission(self):
+        for limits in ({"provider_turn_seconds": 3600},
                        {"provider_turn_seconds": 7200, "verification_command_seconds": 901}):
             with self.subTest(limits=limits), self.assertRaises(ContractRefusal):
                 self.submit(controlled(profile="native-handoff-heavy/1", limits=limits))
@@ -1197,6 +1197,99 @@ class TheHeavyNativeProfile(ControlCase):
                         getattr(case, method)()
                 finally:
                     case.doCleanups()
+
+
+class ProfileAdmissionRegression(unittest.TestCase):
+    """Normal creation, durable readback and delivery; no provider or engine."""
+
+    def case(self):
+        from tests.job_manager import test_creation as c
+        case = c.CreationCase("setUp")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        return case
+
+    def test_normal_creation_omitted_and_matching_settings(self):
+        from tests.job_manager import test_creation as c
+        from baton_v12.job_manager import submission, execution_limits
+        from baton_v12.worker_manager import launch
+        from tests.tools import test_execution_limits as worker
+        for profile, seconds in ((None, 7200), ("native-handoff/1", 3600),
+                                 ("documentation/1", 3600), ("native-handoff-heavy/1", 7200)):
+            for explicit in (False, True):
+                with self.subTest(profile=profile, explicit=explicit):
+                    case = self.case()
+                    options = {} if profile is None else {"control": {"profile": profile}}
+                    if explicit:
+                        options["overrides"] = {"execution_limits": {"provider_turn_seconds": seconds}}
+                    request = c.request(**options)
+                    first = case.created(request=request)
+                    job_id = first["job_id"]
+                    self.assertEqual(case.created(request=request), first)
+                    stored = submission.execution_limits_of(case.jobs, job_id)
+                    self.assertEqual(stored["compatibility_generation"], 2)
+                    context = submission.job_execution_context(case.jobs, job_id, attempt_id="probe",
+                        runtime_input_digest=c.INPUT, runtime_policy_digest=c.POLICY)
+                    expected = {"provider_turn": seconds, "ordinary_verification": 900,
+                                "integration_verification": 1800, "host_verification": 300}
+                    self.assertEqual({k: v["seconds"] for k, v in context["execution_limits"]["boundaries"].items()}, expected)
+                    self.assertEqual(context["execution_limits"], execution_limits.resolved(stored["requested"], 2))
+                    if profile:
+                        control = job_control.control_of(case.jobs, job_id)
+                        self.assertEqual(control["resolved"], job_control.resolved(profile))
+                    delivery = launch.launch_document(session="probe", contract="probe", role="implementation", job_execution=context)
+                    seen = worker.baton_worker.launched(delivery, place="/run/baton/launch.json")
+                    adapter = worker.TheAdapterHandsTheCommandWhatWasConfigured()
+                    agent, captured = adapter.production(seen)
+                    agent._provider({"verification": ["fake"]}, "/unused", "/unused", {}, prompt="deterministic")
+                    agent._verify({"verification": ["fake"]}, "/unused", {}, ())
+                    self.assertEqual(captured, [seconds, 900])
+                    # A resealed inconsistent ceiling is still refused by the launch owner.
+                    context["execution_limits"]["boundaries"]["provider_turn"]["seconds"] += 1
+                    context["execution_limits_digest"] = submission._sealed(context["execution_limits"])
+                    with self.assertRaises(ContractRefusal):
+                        launch.launch_document(session="bad", contract="probe", role="implementation", job_execution=context)
+
+    def test_explicit_conflicts_and_recovery_profiles_refuse_normal_creation(self):
+        from tests.job_manager import test_creation as c
+        for profile in job_control.PROFILES:
+            with self.subTest(profile=profile):
+                case = self.case()
+                if profile in job_control.RECOVERY_PROFILES:
+                    with self.assertRaisesRegex(ContractRefusal, "requires"):
+                        case.created(request=c.request(control={"profile": profile}))
+                else:
+                    for setting in ("provider_turn_seconds", "verification_command_seconds"):
+                        with self.assertRaises(ContractRefusal):
+                            case.created(request=c.request(control={"profile": profile}, overrides={
+                                "execution_limits": {setting: job_control.PROFILES[profile][setting] + 1}}))
+                self.assertEqual(case.rows(), [])
+
+    def test_historical_creation_replay_keeps_exact_receipt_and_resolution(self):
+        from tests.job_manager import test_creation as c
+        from baton_v12.job_manager import execution_limits, creation, submission
+        for generation in (0, 1, 2):
+            for profile in (None, "native-handoff/1", "native-handoff-heavy/1"):
+                with self.subTest(generation=generation, profile=profile):
+                    case = self.case()
+                    options = {} if profile is None else {"control": {"profile": profile}}
+                    # Values admitted by the historical implementation, including
+                    # generation 2's omitted heavy profile and explicit 3600 pin.
+                    if profile and (profile.endswith("heavy/1") or generation == 2):
+                        options["overrides"] = {"execution_limits": {
+                            "provider_turn_seconds": job_control.PROFILES[profile]["provider_turn_seconds"]}}
+                    if generation == 2 and profile == "native-handoff-heavy/1":
+                        options.pop("overrides")
+                    request = c.request(**options)
+                    with mock.patch.object(execution_limits, "CURRENT_GENERATION", generation):
+                        first = case.created(request=request)
+                    before = creation.resolution_of(case.jobs, first["job_id"])
+                    settings = submission.execution_limits_of(case.jobs, first["job_id"])
+                    case.jobs.close()
+                    case.jobs = case.store("reopened")
+                    self.assertEqual(case.created(request=request), first)
+                    self.assertEqual(creation.resolution_of(case.jobs, first["job_id"]), before)
+                    self.assertEqual(submission.execution_limits_of(case.jobs, first["job_id"]), settings)
 
 
 class ManualSelectionAndBudget(JobManagerCase):

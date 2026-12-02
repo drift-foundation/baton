@@ -1066,7 +1066,7 @@ class TheGenerationAgreement(CreationCase):
         held = self.created()
         reported = (held["execution_limits"]["boundaries"]
                     ["provider_turn"]["seconds"])
-        self.assertEqual(reported, 3600)
+        self.assertEqual(reported, 7200)
         self.assertEqual(boundary_seconds(self.jobs, JOB, "provider_turn"),
                          reported)
         self.assertEqual(

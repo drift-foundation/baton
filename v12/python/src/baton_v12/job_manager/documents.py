@@ -525,7 +525,9 @@ def _job(entry, schema=SUBMISSION_SCHEMA):
             taken[JOB_CONTROL_MEMBER])
         job_control.agreeing(held[JOB_CONTROL_MEMBER],
                              execution_limits.resolved(
-                                 held.get(JOB_LIMIT_MEMBER)))
+                                 execution_limits.admission_requested(
+                                     held.get(JOB_LIMIT_MEMBER), held[JOB_CONTROL_MEMBER]),
+                                 execution_limits.CURRENT_GENERATION))
     return held
 
 
