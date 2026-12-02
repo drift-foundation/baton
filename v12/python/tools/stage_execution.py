@@ -4924,31 +4924,69 @@ class StageDeployment:
                 stream.flush()
                 os.fsync(stream.fileno())
         source = os.path.join(home, "source")
-        if not os.path.lexists(source):
-            origin = (_managed_repository if _managed_repository is not None
-                      else reconciliation.result_of(self.integration, result_id)["workspace"]["path"])
-            cloned = _git_run(tuple(clone_vector(origin, source)))
-            if cloned["returncode"] != 0:
-                _refuse("the derived judgment snapshot could not be cloned",
-                        category="refused", code="precondition")
-            imported = _git_run(tuple(git_profile.import_vector(source, origin, subject["candidate"])))
+        origin = (_managed_repository if _managed_repository is not None
+                  else reconciliation.result_of(self.integration, result_id)["workspace"]["path"])
+        pending = os.path.join(home, "source-preparing")
+
+        def owned(repository):
+            # Check ownership before fetch/checkout, including on every replay.
+            # Gitfiles and shared metadata are not private snapshots.
+            metadata = os.path.join(repository, ".git")
+            if (not os.path.isdir(repository) or os.path.islink(repository)
+                    or not os.path.isdir(metadata) or os.path.islink(metadata)
+                    or os.path.lexists(os.path.join(metadata, "commondir"))
+                    or os.path.lexists(os.path.join(metadata, "objects", "info", "alternates"))):
+                _refuse("the judgment snapshot must be its own directory and repository")
+            observed = _git_run(("git", "-C", repository, "remote", "get-url", "--all", "origin"))
+            if observed["returncode"] != 0 or observed["stdout"].splitlines() != [origin]:
+                _refuse("the judgment snapshot belongs to another or ambiguous source")
+            clean = _git_run(("git", "-C", repository, "status", "--porcelain", "--untracked-files=all"))
+            if clean["returncode"] != 0 or clean["stdout"]:
+                _refuse("the retained judgment snapshot is not clean")
+
+        preparing = not os.path.lexists(source)
+        if not preparing:
+            owned(source)
+            if os.path.lexists(pending):
+                _refuse("the judgment snapshot has ambiguous preparation state")
+            # Recover the old path's clone with an unborn HEAD, but never
+            # reinterpret an arbitrary HEAD query failure as an empty clone.
+            head = _git_run(("git", "-C", source, "rev-parse", "--verify", "HEAD"))
+            if head["returncode"] != 0:
+                symbolic = _git_run(("git", "-C", source, "symbolic-ref", "-q", "HEAD"))
+                refs = _git_run(("git", "-C", source, "show-ref", "--verify", "--quiet", symbolic["stdout"].strip()))
+                index = _git_run(("git", "-C", source, "ls-files", "--stage"))
+                if (symbolic["returncode"] != 0 or not symbolic["stdout"].strip().startswith("refs/heads/")
+                        or refs["returncode"] != 1 or index["returncode"] != 0 or index["stdout"]):
+                    _refuse("the judgment snapshot HEAD is unresolved and ambiguous")
+                preparing = True
+                pending = source
+        if preparing:
+            if not os.path.lexists(pending):
+                cloned = _git_run(tuple(clone_vector(origin, pending)))
+                if cloned["returncode"] != 0:
+                    _refuse("the derived judgment snapshot could not be cloned",
+                            category="refused", code="precondition")
+            owned(pending)
+            imported = _git_run(tuple(git_profile.import_vector(pending, origin, subject["candidate"])))
             if imported["returncode"] != 0:
                 _refuse("the derived judgment snapshot could not import its candidate",
                         category="refused", code="precondition")
             try:
-                self.profile.materialize(source, source, subject["candidate"])
+                self.profile.materialize(origin, pending, subject["candidate"])
             except checkpoint_profiles.ProfileRefusal as failure:
                 _refuse(f"the derived judgment snapshot could not be materialized: {failure}",
                         category="refused", code="precondition")
-        if not os.path.isdir(source) or os.path.islink(source):
-            _refuse("the judgment snapshot must be its own directory")
+        repository = pending if preparing else source
         for expression, expected in (("HEAD", subject["candidate"]), ("HEAD^{tree}", subject["tree"])):
-            observed = _git_run(("git", "-C", source, "rev-parse", "--verify", expression))
+            observed = _git_run(("git", "-C", repository, "rev-parse", "--verify", expression))
             if observed["returncode"] != 0 or observed["stdout"].strip() != expected:
                 _refuse("the retained judgment snapshot is not the derived candidate")
-        clean = _git_run(("git", "-C", source, "status", "--porcelain", "--untracked-files=all"))
-        if clean["returncode"] != 0 or clean["stdout"]:
-            _refuse("the retained judgment snapshot is not clean")
+        owned(repository)
+        # Publish only the checked snapshot. An interrupted preparation stays
+        # distinct from the immutable checkout subsequently consumed by judges.
+        if preparing and pending != source:
+            os.rename(pending, source)
         answers = {}
         for kind, one in configured.items():
             key = (result_id, kind)

@@ -4530,3 +4530,175 @@ class TheJobOwnerAnswersOneBoundaryWithoutADelivery(
 
 if __name__ == "__main__":                 # pragma: no cover
     unittest.main()
+
+
+class TheDerivedJudgmentSnapshotRecovers(unittest.TestCase):
+    """Real manager traversal with deterministic workers and real Git snapshots."""
+
+    def setUp(self):
+        from tests.tools import test_stage_execution
+        self.case = test_stage_execution.TwoBoundJobsTraverseServingAndCorrection(
+            "test_two_accepted_jobs_share_one_integrator_one_at_a_time")
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+
+    def interrupted(self, cut):
+        from unittest.mock import patch
+        from tools import stage_execution
+
+        class Interrupted(BaseException):
+            pass
+
+        held = self.case.integrating(result_judgment_workers=self.case.judgment_workers())
+        run = stage_execution._git_run
+        seen = {}
+
+        def interrupt(argv):
+            answer = run(argv)
+            if answer["returncode"] == 0 and any("source-preparing" in str(one) for one in argv):
+                if argv[1] == "clone":
+                    seen.update(origin=argv[-2], pending=argv[-1])
+                if ((cut == "clone" and argv[1] == "clone")
+                        or (cut == "import" and "fetch" in argv)):
+                    raise Interrupted()
+            return answer
+
+        with patch.object(stage_execution, "_git_run", interrupt), self.assertRaises(Interrupted):
+            for _ in range(20):
+                self.case.tick(held)
+        self.assertEqual(self.case.deployment_of(held.composed).judges, {})
+        return held, seen
+
+    def restart(self, held):
+        from unittest.mock import patch
+        engine = self.case.engine
+        held.composed.close()
+        held.job.close()
+        held.control.close()
+        with patch.object(type(self.case), "quiescing", return_value=engine):
+            job, control, composed = self.case.serving_two(
+                **self.case.traversing(result_judgment_workers=self.case.judgment_workers()))
+        self.addCleanup(composed.close)
+        return SimpleNamespace(job=job, control=control, composed=composed)
+
+    def converged(self, held, origin):
+        deployment = self.case.deployment_of(held.composed)
+        for _ in range(14):
+            self.case.tick(held)
+            if len(deployment.judges) == 3:
+                break
+        self.assertEqual(len(deployment.judges), 3)
+        result_id = next(iter(deployment.judges))[0]
+        subject = deployment.judgment_subject(result_id)
+        from baton_v12.contracts import digest
+        source = os.path.join(deployment.given["state_root"], "result-judgments", digest(result_id)[7:], "source")
+        for arguments, expected in ((["remote", "get-url", "origin"], origin),
+                                    (["rev-parse", "HEAD"], subject["candidate"]),
+                                    (["rev-parse", "HEAD^{tree}"], subject["tree"]),
+                                    (["status", "--porcelain", "--untracked-files=all"], "")):
+            self.assertEqual(subprocess.check_output(["git", "-C", source, *arguments], text=True).strip(), expected)
+        return deployment, result_id, source
+
+    def test_restart_after_clone_converges(self):
+        held, seen = self.interrupted("clone")
+        self.converged(self.restart(held), seen["origin"])
+
+    def test_restart_after_candidate_import_converges(self):
+        held, seen = self.interrupted("import")
+        self.converged(self.restart(held), seen["origin"])
+
+    def test_legacy_partial_snapshot_converges(self):
+        held, seen = self.interrupted("clone")
+        source = os.path.join(os.path.dirname(seen["pending"]), "source")
+        os.rename(seen["pending"], source)
+        # The historical failure leaves the origin's unborn HEAD unresolved.
+        self.assertNotEqual(subprocess.run(["git", "-C", source, "rev-parse", "--verify", "HEAD"], capture_output=True).returncode, 0)
+        self.converged(self.restart(held), seen["origin"])
+
+    def test_foreign_partial_origin_is_not_repaired(self):
+        held, seen = self.interrupted("clone")
+        subprocess.check_call(["git", "-C", seen["pending"], "remote", "set-url", "origin", seen["origin"] + "-foreign"])
+        held = self.restart(held)
+        for _ in range(3):
+            self.case.tick(held)
+        self.assertEqual(self.case.deployment_of(held.composed).judges, {})
+        self.assertEqual(subprocess.check_output(["git", "-C", seen["pending"], "remote", "get-url", "origin"], text=True).strip(), seen["origin"] + "-foreign")
+
+    def test_dirty_partial_snapshot_is_preserved(self):
+        held, seen = self.interrupted("clone")
+        dirty = os.path.join(seen["pending"], "unclaimed")
+        with open(dirty, "w") as stream:
+            stream.write("preserve this")
+        held = self.restart(held)
+        for _ in range(3):
+            self.case.tick(held)
+        self.assertEqual(self.case.deployment_of(held.composed).judges, {})
+        with open(dirty) as stream:
+            self.assertEqual(stream.read(), "preserve this")
+
+    def test_published_snapshot_rechecks_origin_head_tree_and_cleanliness(self):
+        from unittest.mock import patch
+        from baton_v12.contracts import ContractRefusal
+        held, seen = self.interrupted("import")
+        deployment, result_id, source = self.converged(held, seen["origin"])
+        from tools import stage_execution
+        original = deployment.judgment_subject(result_id)
+        run = stage_execution._git_run
+        for expression in ("HEAD", "HEAD^{tree}"):
+            def wrong(argv):
+                answer = run(argv)
+                if tuple(argv) == ("git", "-C", source, "rev-parse", "--verify", expression):
+                    return dict(answer, stdout="0" * 40 + "\n")
+                return answer
+            with self.subTest(expression=expression), patch.object(stage_execution, "_git_run", wrong):
+                with self.assertRaisesRegex(ContractRefusal, "not the derived candidate"):
+                    deployment.judge_result(result_id)
+        subprocess.check_call(["git", "-C", source, "checkout", "--detach", original["source_base"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with self.assertRaisesRegex(ContractRefusal, "not the derived candidate"):
+            deployment.judge_result(result_id)
+        subprocess.check_call(["git", "-C", source, "checkout", "--detach", original["candidate"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.check_call(["git", "-C", source, "remote", "set-url", "origin", seen["origin"] + "-foreign"])
+        with self.assertRaisesRegex(ContractRefusal, "source"):
+            deployment.judge_result(result_id)
+        subprocess.check_call(["git", "-C", source, "remote", "set-url", "origin", seen["origin"]])
+        with open(os.path.join(source, "unclaimed"), "w") as stream:
+            stream.write("preserve")
+        with self.assertRaisesRegex(ContractRefusal, "not clean"):
+            deployment.judge_result(result_id)
+
+    def test_conflicting_preparation_is_ambiguous(self):
+        from baton_v12.contracts import ContractRefusal
+        held, seen = self.interrupted("import")
+        deployment, result_id, source = self.converged(held, seen["origin"])
+        os.mkdir(seen["pending"])
+        with self.assertRaisesRegex(ContractRefusal, "ambiguous preparation"):
+            deployment.judge_result(result_id)
+        self.assertTrue(os.path.isdir(source))
+
+    def test_partial_snapshot_symlink_is_refused(self):
+        held, seen = self.interrupted("clone")
+        saved = seen["pending"] + "-saved"
+        os.rename(seen["pending"], saved)
+        os.symlink(saved, seen["pending"])
+        held = self.restart(held)
+        for _ in range(3):
+            self.case.tick(held)
+        self.assertEqual(self.case.deployment_of(held.composed).judges, {})
+        self.assertTrue(os.path.islink(seen["pending"]))
+
+    def test_fresh_snapshot_has_the_nominated_origin_and_exact_clean_candidate(self):
+        held, _deployment, _result_id, result = self.case.pending_judgments()
+        self.converged(held, result["workspace"]["path"])
+
+    def test_broken_head_is_not_treated_as_an_unborn_clone(self):
+        held, seen = self.interrupted("clone")
+        source = os.path.join(os.path.dirname(seen["pending"]), "source")
+        os.rename(seen["pending"], source)
+        with open(os.path.join(source, ".git", "HEAD"), "w") as stream:
+            stream.write("0" * 40 + "\n")
+        held = self.restart(held)
+        for _ in range(3):
+            self.case.tick(held)
+        self.assertEqual(self.case.deployment_of(held.composed).judges, {})
+        with open(os.path.join(source, ".git", "HEAD")) as stream:
+            self.assertEqual(stream.read(), "0" * 40 + "\n")
