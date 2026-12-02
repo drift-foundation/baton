@@ -290,6 +290,68 @@ class TheContainerEntryReadsTheThirdVersion(unittest.TestCase):
         self.assertIn("missing job_execution", self.refused(held))
 
 
+class AdmittedDefaultsReachTheProvider(job_fixtures.JobManagerCase):
+    """Deterministic production chain; only the provider subprocess is fake."""
+
+    def check_admission(self, generation, requested, expected):
+        from unittest.mock import patch
+        from baton_v12.job_manager import submit, projection
+
+        store = self.store()
+        document = job_fixtures.submission()
+        document["schema"] = "baton.v12.job-submission/2"
+        if requested is not None:
+            document["jobs"][0]["execution_limits"] = requested
+        # Simulate admission by the historical build, without editing stored rows.
+        with patch.object(limits, "CURRENT_GENERATION", generation):
+            receipt = submit(store, document)
+        store.close()
+        store = self.store(incarnation="reopened")
+        self.assertEqual(submit(store, document), receipt)
+        status = projection.status(store, self.operations(),
+                                   observed_at=job_fixtures.NOW)
+        entry = next(one for one in status["jobs"] if one["job_id"] == "job-a")
+        configuration = entry["execution_limits"]
+        self.assertEqual(configuration["compatibility_generation"], generation)
+        self.assertEqual(configuration["requested"], requested or {})
+        self.assertEqual(configuration["boundaries"]["provider_turn"]["seconds"], expected)
+        self.assertEqual(
+            {name: value["seconds"] for name, value in configuration["boundaries"].items()
+             if name != "provider_turn"},
+            {"ordinary_verification": 900, "integration_verification": 1800,
+             "host_verification": 300})
+        context = submission.job_execution_context(
+            store, "job-a", attempt_id="attempt-1",
+            runtime_input_digest="sha256:" + "9" * 64,
+            runtime_policy_digest="sha256:" + "2" * 64)
+        self.assertEqual(context["execution_limits"], configuration)
+        seen = baton_worker.launched(launch.launch_document(
+            session="s", contract="c", role="implementation",
+            job_execution=context), place="/run/baton/launch.json")
+        captured = []
+
+        def runner(argv, **options):
+            captured.append(options["timeout"])
+            return SimpleNamespace(returncode=0)
+
+        agent = claude_agent.ClaudeAgent(run=runner)
+        agent._revalidated_environment = lambda scratch, env: env
+        agent._seen = seen
+        agent._provider({}, "/unused-candidate", "/unused-scratch", {},
+                        prompt="deterministic timeout selection")
+        self.assertEqual(captured, [expected])
+
+    def test_new_omitted_limit_reaches_status_and_runner_after_reopen(self):
+        self.assertEqual(limits.CURRENT_GENERATION, 2)
+        self.check_admission(2, None, 7200)
+
+    def test_generation_one_replay_keeps_3600_after_reopen(self):
+        self.check_admission(1, None, 3600)
+
+    def test_explicit_override_reaches_status_and_runner_after_reopen(self):
+        self.check_admission(2, {"provider_turn_seconds": 1234}, 1234)
+
+
 class TheAdapterHandsTheCommandWhatWasConfigured(unittest.TestCase):
     """The end of the chain, and the reason the Work exists: a configured
     60 seconds is what the provider turn and the verification command GET."""
@@ -318,22 +380,22 @@ class TheAdapterHandsTheCommandWhatWasConfigured(unittest.TestCase):
         self.assertEqual(
             held._bound(held._seen, "provider_turn",
                         claude_agent.PROVIDER_SECONDS),
-            claude_agent.PROVIDER_SECONDS)
+            7200)
 
     def test_a_job_that_configured_nothing_gets_its_runners_defaults(self):
         held = self.agent(baton_worker.launched(
             delivery(), place="/run/baton/launch.json"))
         self.assertEqual(
             held._bound(held._seen, "provider_turn",
-                        claude_agent.PROVIDER_SECONDS), 3600)
+                        claude_agent.PROVIDER_SECONDS), 7200)
         self.assertEqual(
             held._bound(held._seen, "ordinary_verification",
                         claude_agent.VERIFICATION_SECONDS), 900)
 
     def test_a_launch_with_no_job_behind_it_keeps_the_module_default(self):
         """The default is for a delivery carrying no Job context at all -- a
-        `/1` or `/2` launch. A Job that configured nothing resolves to the same
-        numbers at its own owner and delivers them explicitly."""
+        `/1` or `/2` launch. A newly admitted Job instead delivers its generation-2
+        default explicitly; this fallback does not govern that path."""
         for seen in (None, {}, launch.launch_document(
                 session="s", contract="c", role="implementation")):
             with self.subTest(seen=type(seen).__name__):
@@ -381,7 +443,7 @@ class TheAdapterHandsTheCommandWhatWasConfigured(unittest.TestCase):
                   "verification_command_seconds": 45}, (60, 45)),
                 ({"provider_turn_seconds": 17,
                   "verification_command_seconds": 23}, (17, 23)),
-                ({}, (3600, 900))):
+                ({}, (7200, 900))):
             seen = baton_worker.launched(delivery(**requested),
                                          place="/run/baton/launch.json")
             for mode in ("success", "timeout", "start-error"):
@@ -913,7 +975,7 @@ class TheDirectIntegrationCarriesItsJobsOwnCeiling(unittest.TestCase):
             contract="baton.worker-control/1",
             role=self.fixture_module.LAUNCH_ROLE).document
         self.assertEqual(self._provider_seconds(document),
-                         [limits.boundary_default("provider_turn")])
+                         [3600])
 
     def test_a_configured_provider_turn_succeeds_and_imports(self):
         """The configured SUCCESS, over the real composition. A Job-bound

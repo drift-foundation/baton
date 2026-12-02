@@ -436,8 +436,11 @@ class TheFrozenCommandRefusesTruthfully(PackagedCreationCase):
         carries it into the Job's own boundary rather than leaving the
         compatibility default in place.
         """
-        self.packaged_install()
+        self.packaged_install(owner_participant="baton.slaw")
+        self.command = Path(self.state) / "distro" / "baton-v12-stack"
+        self.register_creation_project()
         held = self.packaged_answer("pkg-limits", "A bounded packaged task.",
+                                    "--project", self.creation_project,
                                     "--provider-turn-seconds", "120")
         self.assertEqual(held["overrides"],
                          {"execution_limits": {"provider_turn_seconds": 120}})
@@ -446,7 +449,7 @@ class TheFrozenCommandRefusesTruthfully(PackagedCreationCase):
         turn = limits["boundaries"]["provider_turn"]
         self.assertEqual(turn["seconds"], 120)
         self.assertEqual(turn["origin"], "job")
-        self.assertEqual(turn["default_seconds"], 3600)
+        self.assertEqual(turn["default_seconds"], 7200)
         # EVERY OTHER BOUNDARY IS STILL THE DEPLOYMENT'S OWN.
         for name in ("host_verification", "integration_verification",
                      "ordinary_verification"):

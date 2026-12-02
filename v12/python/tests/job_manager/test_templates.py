@@ -384,7 +384,7 @@ class TheOverrides(ResolverCase):
         held = self.resolved()
         self.assertEqual(held["overrides"], {})
         boundaries = held["execution_limits"]["boundaries"]
-        self.assertEqual(boundaries["provider_turn"]["seconds"], 3600)
+        self.assertEqual(boundaries["provider_turn"]["seconds"], 7200)
         self.assertEqual(boundaries["ordinary_verification"]["seconds"], 900)
         for one in boundaries.values():
             self.assertEqual(one["origin"], execution_limits.COMPATIBILITY)
@@ -957,7 +957,7 @@ class TheConsumerBoundary(JobManagerCase):
                           "compatibility_generation":
                               execution_limits.CURRENT_GENERATION})
         self.assertEqual(boundary_seconds(self.jobs, JOB, "provider_turn"),
-                         3600)
+                         7200)
 
     def test_an_exact_resubmission_of_one_resolution_replays(self):
         """IDEMPOTENCE IS THE SUBMISSION'S AND IS NOT RE-EARNED HERE.
@@ -1284,6 +1284,10 @@ class TheConsumptionContract(JobManagerCase):
     def setUp(self):
         super().setUp()
         self.jobs = self.store()
+        from unittest.mock import patch
+        historical = patch.object(execution_limits, "CURRENT_GENERATION", 1)
+        historical.start()
+        self.addCleanup(historical.stop)
 
     def resolved(self, **named):
         return resolve(request(**named), configuration=configuration())

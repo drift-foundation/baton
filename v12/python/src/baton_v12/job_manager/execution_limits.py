@@ -19,7 +19,8 @@ WHY THE DEFAULTS ARE FOUR NUMBERS AND NOT ONE. The deployed runners already
 carry different ceilings for different boundaries, each chosen for its own
 reason, and inventing one number to replace all four would be this Work
 changing behaviour nobody asked it to change. So an omitted setting resolves to
-the boundary's OWN existing default, and only an explicit Job setting moves it.
+the boundary's own pinned default. The 2026-12-02 ruling adds generation 2
+for new Jobs; explicit settings override that generation's defaults.
 
 ONE EXPLICIT VERIFICATION SETTING REACHES ALL THREE VERIFICATION BOUNDARIES,
 which is the owner's "Job-wide overrides initially". A Job that wants the
@@ -46,7 +47,7 @@ __all__ = ["BOUNDARIES", "CHECKOUT_SECONDS", "CHECKOUT_STEPS",
 LIMIT_MEMBERS = ("provider_turn_seconds", "verification_command_seconds")
 
 # Every ceiling this build hands to a command, and the runner default each one
-# keeps when the Job says nothing. These four are the CURRENT deployed values,
+# keeps when the Job says nothing. These are the historical generation 0/1 values,
 # read from their owners rather than chosen here:
 #
 #   `v12/worker/claude_agent.py`        one provider invocation   3600
@@ -89,6 +90,10 @@ GENERATIONS = {
         "integration_verification": 1800, "host_verification": 300},
     1: {"provider_turn": 3600, "ordinary_verification": 900,
         "integration_verification": 1800, "host_verification": 300},
+    # Owner ruling 2026-12-02: new admissions allow two hours per provider
+    # invocation. Historical generations and verification ceilings stay frozen.
+    2: {"provider_turn": 7200, "ordinary_verification": 900,
+        "integration_verification": 1800, "host_verification": 300},
 }
 
 # Which generation Jobs admitted before this feature belong to, and which one
@@ -96,7 +101,7 @@ GENERATIONS = {
 # CURRENT; it never edits an existing entry, because an edited entry is exactly
 # the reinterpretation this structure exists to prevent.
 LEGACY_GENERATION = 0
-CURRENT_GENERATION = 1
+CURRENT_GENERATION = 2
 
 # Where an effective value came from, as a closed vocabulary of two. A reader
 # that cannot tell a Job's own choice from a preserved default cannot tell

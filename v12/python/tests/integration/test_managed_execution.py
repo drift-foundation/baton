@@ -452,12 +452,12 @@ class TheLimitsAreTheJobsOwnAnswer(unittest.TestCase):
                     held = limits(generation=generation)
                     pinned = execution_limits.GENERATIONS[generation][
                         "provider_turn"]
-                    self.assertNotEqual(pinned, 7200)
+                    wrong_seconds = pinned + 1
                     if mutated in ("seconds", "both"):
-                        held["boundaries"]["provider_turn"]["seconds"] = 7200
+                        held["boundaries"]["provider_turn"]["seconds"] = wrong_seconds
                     if mutated in ("default_seconds", "both"):
                         held["boundaries"]["provider_turn"][
-                            "default_seconds"] = 7200
+                            "default_seconds"] = wrong_seconds
                     with self.assertRaises(ContractRefusal) as caught:
                         self.task(execution_limits=held)
                     self.assertIn(f"the provider_turn boundary's {mutated}"

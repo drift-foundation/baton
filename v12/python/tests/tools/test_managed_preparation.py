@@ -440,7 +440,7 @@ class OnePreparationRunsThroughTheOrdinaryWorker(unittest.TestCase):
     def test_the_command_bound_comes_from_the_launch_and_is_not_invented(self):
         self.assertEqual(entry._bound(self.limits), 300)
         self.assertEqual({name: held["seconds"] for name, held in self.limits["boundaries"].items()},
-                         {"provider_turn": 3600, "ordinary_verification": 900,
+                         {"provider_turn": 7200, "ordinary_verification": 900,
                           "integration_verification": 1800, "host_verification": 300})
         with self.assertRaises(task.PreparationRefusal) as caught:
             entry._bound(dict(self.limits, boundaries={}))
@@ -451,7 +451,7 @@ class OnePreparationRunsThroughTheOrdinaryWorker(unittest.TestCase):
         owned = execution_limits.resolved({"verification_command_seconds": 77},
                                           execution_limits.CURRENT_GENERATION)
         self.assertEqual(entry._bound(owned), 77)
-        self.assertEqual(owned["boundaries"]["provider_turn"]["seconds"], 3600)
+        self.assertEqual(owned["boundaries"]["provider_turn"]["seconds"], 7200)
 
     def test_the_worker_holds_no_manager_or_target_capability(self):
         """The derivation happens here, which makes "what else can it reach"

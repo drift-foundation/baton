@@ -1463,6 +1463,25 @@ Use Job-wide overrides initially and preserve the selected versioned runner
 defaults when omitted. Corrections/restarts keep their original resolved settings.
 Do not impose a universal five-minute total-working-time limit.
 
+Owner ruling 2026-12-02 (Work f86a9f41-W110529270421642282022911999812729168220):
+new Jobs omitting `provider_turn_seconds` MUST pin compatibility generation 2,
+whose default is 7200 seconds for each provider invocation. Admission, status,
+launch delivery and the actual provider runner MUST agree on that effective
+value. Generations 0 and 1 remain frozen at 3600 seconds; existing Jobs, reopen
+and exact submission replay retain their admitted generation and explicit
+settings. Explicit Job overrides remain authoritative. Verification defaults
+(900 ordinary, 1800 integration, 300 host seconds) and stage/overall Job ceilings
+are separate and unchanged. This supersedes the previous default for new
+admissions only, not historical records or explicitly selected control profiles.
+
+The context-free worker fallback (`claude_agent.PROVIDER_SECONDS`, also inherited
+by the Codex adapter) remains 3600 seconds for legacy launches without Job
+context. It is not the default for newly admitted Jobs: those carry their resolved
+limits. Opt-in `job_control.PROFILES`, including `native-handoff/1` and
+`native-handoff-heavy/1`, retain their explicit provider, stage and Job limits;
+profile selection is distinct from omission of a Job provider limit. This ruling
+selects no field deployment.
+
 **LIM-2.** Offer expiry, claim settlement, resource-token expiry, provider timeout,
 test timeout, engine-client timeout, heartbeat freshness and OCI capacity are
 different mechanisms. Expiring any budget does not prove process death or release

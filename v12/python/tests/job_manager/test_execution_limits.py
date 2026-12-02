@@ -46,7 +46,7 @@ class TheSettingsAreOwnedBeforeAnythingIsStored(unittest.TestCase):
         self.assertEqual(
             {name: one["seconds"]
              for name, one in held["boundaries"].items()},
-            {"provider_turn": 3600, "ordinary_verification": 900,
+            {"provider_turn": 7200, "ordinary_verification": 900,
              "integration_verification": 1800, "host_verification": 300})
         self.assertEqual({one["origin"] for one in held["boundaries"].values()},
                          {limits.COMPATIBILITY})
@@ -64,7 +64,7 @@ class TheSettingsAreOwnedBeforeAnythingIsStored(unittest.TestCase):
         # AND THE DEFAULT IS STILL VISIBLE BESIDE THE OVERRIDE, so a reader can
         # see what was moved rather than only where it landed.
         self.assertEqual(
-            held["boundaries"]["provider_turn"]["default_seconds"], 3600)
+            held["boundaries"]["provider_turn"]["default_seconds"], 7200)
 
     def test_one_verification_setting_reaches_all_three_boundaries(self):
         """Job-wide overrides, which is what the owner selected. A Job that
@@ -78,7 +78,7 @@ class TheSettingsAreOwnedBeforeAnythingIsStored(unittest.TestCase):
                 self.assertEqual(held["boundaries"][boundary]["origin"],
                                  limits.JOB)
         # AND THE PROVIDER TURN IS UNTOUCHED BY IT.
-        self.assertEqual(held["boundaries"]["provider_turn"]["seconds"], 3600)
+        self.assertEqual(held["boundaries"]["provider_turn"]["seconds"], 7200)
         self.assertEqual(held["boundaries"]["provider_turn"]["origin"],
                          limits.COMPATIBILITY)
 
@@ -265,7 +265,7 @@ class TheStoreKeepsWhatTheJobAskedFor(JobManagerCase):
         self.assertEqual(
             {name: one["seconds"]
              for name, one in held["boundaries"].items()},
-            {"provider_turn": 3600, "ordinary_verification": 900,
+            {"provider_turn": 7200, "ordinary_verification": 900,
              "integration_verification": 1800, "host_verification": 300})
 
     def test_the_public_status_reports_requested_and_effective_values(self):
@@ -283,7 +283,7 @@ class TheStoreKeepsWhatTheJobAskedFor(JobManagerCase):
         self.assertEqual(
             answer["boundaries"]["ordinary_verification"]["seconds"], 120)
         self.assertEqual(answer["boundaries"]["provider_turn"]["seconds"],
-                         3600)
+                         7200)
         self.assertEqual(answer["boundaries"]["provider_turn"]["origin"],
                          "compatibility")
 
@@ -401,6 +401,13 @@ class ANewDefaultCannotReinterpretAnAdmittedJob(JobManagerCase):
     existed, while its identical submission still replayed.
     """
 
+    def setUp(self):
+        super().setUp()
+        from unittest.mock import patch
+        held = patch.object(limits, "CURRENT_GENERATION", 1)
+        held.start()
+        self.addCleanup(held.stop)
+
     def store(self):
         held = JobStore.open(self.job_path, authority_uuid=UUID,
                              incarnation="jobs-1", clock=self.clock)
@@ -507,42 +514,18 @@ class TheMigrationLeavesOldJobsMeaningExactlyWhatTheyMeant(JobManagerCase):
     its Jobs configured nothing, and an empty table is precisely that."""
 
     def schema_four(self):
-        """A store built at the previous version, without this build's table.
+        """An empty store using the retained schema-4 DDL, not current tables.
 
-        Built from THIS build's own DDL less the object the 4 -> 5 step
-        creates, so the fixture cannot drift from the schema it claims to be.
+        Deriving this from current DDL accidentally installs later tables and
+        then fails their migrations. The populated golden replay stays separate.
         """
-        from baton_v12.job_manager.store import _statements
-
+        with sqlite3.connect(self.GOLDEN) as golden:
+            statements = [row[0] for row in golden.execute(
+                "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL "
+                "ORDER BY rowid")]
         connection = sqlite3.connect(self.job_path, isolation_level=None)
         try:
-            # A STATEMENT CARRIES ITS OWN LEADING COMMENTS, so the verb is
-            # not always the first word. The table this build's 4 -> 5 step
-            # creates is named, and everything else is installed unchanged.
-            for statement in _statements(schema.SCHEMA):
-                if any(created in statement for created in (
-                        # W197661: the 6 -> 7 step's table too. A fixture
-                        # impersonating schema 4 must not install a relation
-                        # added two steps later, or the migration it is about
-                        # fails on an object that is already there.
-                        # W358969: and the 7 -> 8 step's, for the same
-                        # reason once more.
-                        # W361912: and the 8 -> 9 step's relation and its
-                        # two indexes, on the same rule.
-                        "CREATE TABLE template_jobs",
-                        "CREATE UNIQUE INDEX template_jobs_one_submission",
-                        "CREATE INDEX template_jobs_by_state",
-                        "CREATE TABLE fresh_attempts",
-                        # AND ITS INDEX: a relation and its index are one
-                        # step's output, and installing the second without
-                        # the first is a statement about nothing.
-                        "CREATE UNIQUE INDEX fresh_attempts_one_successor",
-                        "CREATE TABLE deferrals",
-                        "CREATE TABLE job_execution_limits",
-                        "CREATE TABLE integration_capacity_roots",
-                        "CREATE TABLE integration_capacity_members",
-                        "CREATE UNIQUE INDEX capacity_one_active_member")):
-                    continue
+            for statement in statements:
                 connection.execute(statement)
             connection.execute(
                 "INSERT INTO meta (key, value) VALUES ('store_kind', ?)",
@@ -581,7 +564,7 @@ class TheMigrationLeavesOldJobsMeaningExactlyWhatTheyMeant(JobManagerCase):
         self.assertEqual(
             limits.resolved(admitted["requested"],
                             admitted["compatibility_generation"])
-            ["boundaries"]["provider_turn"]["seconds"], 3600)
+            ["boundaries"]["provider_turn"]["seconds"], 7200)
 
     # R6, review 2026-09-13T01:36:01Z: RELATIVE TO THIS TEST, not out of the
     # Python tree into the research record. The migration regression is part of
