@@ -121,6 +121,7 @@ PARALLEL_MODULES = ("tests.job_manager.test_accepted_offer_retirement",
                     "tests.tools.test_project_source_scaling",
     "tests.tools.test_parked_work_nomination",
     "tests.tools.test_parked_work_dependencies",
+    "tests.tools.test_dependency_observation_growth",
     "tests.tools.test_sticky_worker_assignment",
                     "tests.authority.test_session",
                     # W29400's Work-label authority model. PARALLEL: every

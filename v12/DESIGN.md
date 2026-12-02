@@ -391,6 +391,16 @@ deadline, stage and review gates still apply. Races and replay MUST converge on
 one initial execution, and read-only status MUST never schedule or mutate Work.
 Ordering supplies no source, artifact, integration or input binding.
 
+Dependency observations MUST journal changes to the current facts only. An
+unchanged evaluation MUST NOT append an observation or refresh its `observed_at`:
+that timestamp means when the current facts were first recorded, not the latest
+poll time. A transition from A to B and back to A MUST record both changes.
+Unavailable evidence and recovery MUST remain observable transitions. Current
+gate reads MUST avoid repeatedly decoding historical observations on aged stores,
+while preserving that history without schema changes or store cleanup. Pending
+removal fences, restart recovery and the fresh allocation-time dependency recheck
+MUST remain in force; a retained observation is not a substitute for that recheck.
+
 ## 4. Database use and authoritative facts
 
 **DB-1. No external I/O while holding a database lock or transaction.** A transaction
