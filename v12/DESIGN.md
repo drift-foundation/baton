@@ -244,6 +244,15 @@ record and candidate binding, without promoting its evidence strength. All other
 acceptance, independent review and runtime qualification requirements remain.
 See the [owner ruling and amendment plan](../work/records/2026/11/finding-v12-native-provider-selection/evidence/attribution-amendment-386131/AMENDMENT.md).
 
+Native worker instruction delivery MUST explicitly identify the execution as a
+Baton native worker and name its assigned role, with that context bound to the
+execution contract and visible in the instructions delivered to the agent.
+Docker placement, current directory and source-file prose alone do not select
+this context. A worker may read repository AGENTS.md; delivered applicability
+must distinguish host-only coordination procedures from applicable project
+coding/testing guidance. This label does not grant authority or relax task or
+protected-main boundaries. See the [instruction-context ruling](../work/records/2026/11/finding-host-worker-instruction-separation/FINDING.md).
+
 **ID-5.** Principals are distinct from team-scoped role bindings. Capacity and
 review independence resolve actual principals rather than counting aliases as
 different workers. Organizational hierarchy does not imply shared repositories,
@@ -1145,6 +1154,16 @@ The operation never mutates the target repository or performs merge automation.
 One final disposition, owner authentication and byte-identical replay after restart
 continue to apply.
 
+### Carrying reviewed work to a newer base (owner ruling 2026-12-01)
+
+**CARRY-1, CARRY-2.** Development-line bases are immutable. Only the authenticated owner may select a successor Work and Job on an exact upstream revision. A worker may request a carry. The predecessor retains its line, custody, checkpoints and verdicts.
+
+**CARRY-3, CARRY-4.** Carry only a frozen checkpoint with exact base, head and tree, while the predecessor has no running attempt. The successor starts at the selected upstream revision. Its first commit contains the carried change with recorded provenance. Final review covers the entire delta above that upstream base.
+
+**CARRY-7.** Reuse of an approval or verdict requires byte identity of the carried material it certified and a recorded justification. A doc-only design always qualifies. Changed material requires fresh approval or review.
+
+**CARRY-9.** Bind a stable owner operation ID to the actor, predecessor Job, Work, line and checkpoint, successor base, delta and bundle digests, port outcome and approval reuse. Exact replay returns the original receipt, conflicting reuse refuses, and recovery converges on one successor. [Owner carry decision](../work/records/2026/12/finding-v12-work-carry-over/FINDING.md).
+
 ## 12. Failure, cancellation and recovery
 
 **REC-1.** Keep workflow, runtime, permission, provider invocation, artifact,
@@ -1177,6 +1196,12 @@ session re-prompt. Fresh recovery remains supported alongside context reuse.
 intake, retention, authorized routing and cleanup. Their exact ordering follows
 the selected normal or cancellation contract. A partial ending cannot manufacture
 a passed review or erase an allocation. Each substep has its own stable replay.
+
+Owner decision 2026-11-26 (W386413): each Job has a durable default thread named main, with stable identity and implicit selection in ordinary clients. Notes carry no scheduling effect. An owner reply identifies one open request, its Job, phase and checkpoint. Clients can record and read the reply with instance services stopped. The manager reconciles that answer once across retries and restarts, delivering it to the requesting phase; other requests remain open. Status exposes outstanding owner questions, and clients use the same library API. [Decision and field case](../work/records/2026/11/finding-v12-job-main-thread/FINDING.md).
+
+Owner amendment 2026-11-26 (M386423, worker inbox): a native worker of either provider reads its own Job's main thread through one provider-independent, Job-scoped read interface backed by the shared library API. Phase start delivers the relevant main-thread entries and the last sequence delivered. During the same turn the worker can fetch entries after a sequence without a restart, and its delivered instructions tell it to check before handing off a candidate or verdict. Entries posted later remain available to the next attempt. The interface never exposes another Job's thread, Authority or control-plane state. The last sequence fetched by each attempt is recorded and shown in status and TUI as delivery evidence only; it implies neither comprehension nor action. Notes keep no scheduling effect; targeted owner answers keep the W386413 semantics. [Ruling](../work/records/2026/11/finding-v12-job-main-thread/FINDING.md).
+
+Owner amendment 2026-11-26 (M386442, inbox publication order): inbox sequences follow first-publication order within each Job. Gaps are valid; a store-wide counter is fine. Once sequence N is visible, no entry for that Job may later become visible at or below N. Retries reuse the original sequence. Each attempt fetches its own Job after its cursor. Keep existing main-thread display order. [Ruling](../work/records/2026/11/finding-v12-job-main-thread/FINDING.md).
 
 Owner amendment 2026-11-27 (W386530, standing rulings): a Job-scoped owner ruling stays available to every later implementation and review attempt of that Job until the owner supersedes it. Resuming a held attempt is a separate matter: only a targeted owner answer to the matching request, phase and checkpoint can do that. A standing ruling never resumes or releases anything by itself. Supersession is explicit. An owner ruling may name one or more earlier owner rulings of the same Job, each by its stable message ID. The named rulings stay readable as history and are marked superseded. Every other standing ruling stays active. A replacement should state the full rule that now applies. If active rulings conflict and no explicit replacement exists, the attempt asks the owner. Supersession alone has no scheduling effect. The owner can publish a standalone ruling or explicitly designate a targeted answer as standing. [Ruling](../work/records/2026/11/finding-v12-job-main-thread/findings/finding-v12-owner-decision-continuity/FINDING.md).
 
@@ -1603,6 +1628,41 @@ the published document only, takes every word from the read model, and performs
 no act; leaving it does not affect execution. Decision:
 [read-only operator TUI](../work/records/2026/11/finding-v12-readonly-operator-tui/FINDING.md).
 
+Owner revision 2026-11-26 (W321608) supersedes the periodic file as the normal client interface selected by W385263 and W386308. The shared read model still owns interpretation and freshness, including the 15-second staleness threshold. Observation remains read-only. Retire the periodic publisher only after accounting for its remaining consumers and service readiness checks. The shared library MUST expose durable Job state through a read-only API with all instance services stopped. CLI and TUI query that API for normal operation. A caller may serialize the same read as versioned JSON on demand or replay a retained export. Reads must preserve original observation times, report unknown live activity honestly, and never start services or execute work. The acceptance case includes a newly queued Job and prior results with no published status file. [Owner ruling and adoption plan](../work/records/2026/10/finding-v12-development-coordination-pilot/FINDING.md).
+
+Owner clarification (W385263): operator surfaces MUST distinguish a
+planned phase from an admitted attempt. An identity that exists only
+because a phase was planned MUST NOT be presented as an attempt or as
+execution. A phase's plan position is reported from the plan and its gates
+and is independent of execution evidence.
+
+Admission is reported only from recorded evidence of an admission act.
+Where the reader's evidence is insufficient the answer is `unknown`;
+absence of evidence MUST NOT be reported as never admitted or never
+started, and a reported state alone MUST NOT stand in for that evidence.
+
+Every fact reported about an attempt MUST be bound to that exact attempt
+by recorded evidence. Surfaces keep these facts distinct and report each
+only from its own evidence: a runtime was recorded; a command was
+accepted; execution started; a provider invocation started. An attempt
+MUST NOT be described as started or running before its execution start is
+attributably recorded; a recorded runtime or an accepted command is not
+execution start. Provider start is reported only where a provider
+invocation is recorded. Phases that execute without a provider are
+reported from their own execution evidence, and the absence of provider
+evidence MUST NOT be reported as execution not having started. Observed
+activity and recorded output are observations and MUST NOT by themselves
+be presented as proof that a model ran.
+
+A requested or ordered stop is reported as stopping. An attempt is
+reported as stopped only when its cessation is positively recorded. An
+attempt fenced before its execution began is reported as cancelled before
+start, which describes that attempt and not the cancellation of its Job.
+An exceptional execution ending without such evidence is reported as
+failed, with its recorded reason.
+
+Decision record: [W385263 A1 approval](../work/records/2026/11/finding-v12-shared-work-liveness/FINDING.md).
+
 **OBS-3.** Failures have a bounded typed cause, exact attempt/operation, originating
 component, observed time and safe diagnostic locator. Missing authority, engine
 unavailability, malformed worker output, provider failure and genuine code defects
@@ -1642,9 +1702,33 @@ order. ADMITTED applies when admission is the furthest confirmed progress.
 BLOCKED requires a closed dependency path from each unfinished phase to a named
 external dependency. Each phase retains its own position,
 dependency and attempt cessation evidence. A stopped attempt alone does not
-imply a pending owner decision. All phases done without a recorded Job outcome
-is UNKNOWN unless finalization is explicitly underway. Snapshot freshness
-qualifies the entire observation (W385263).
+imply a pending owner decision. When every phase of an ordinary Job is done, the
+headline is ALL PHASES COMPLETE (owner 2026-11-26, W385263). It replaces the
+earlier UNKNOWN for that case. When a durable review verdict is bound to this
+Job's own review attempt and to the candidate checkpoint the review examined,
+which is still its line's current checkpoint, show the verdict beside it, for
+example ALL PHASES COMPLETE · REVIEW ACCEPTED. A missing, ambiguous or unreadable
+verdict, or one for another attempt or checkpoint, shows no verdict and never
+yields REVIEW ACCEPTED. The [M386422 headline ruling](../work/records/2026/11/finding-v12-shared-work-liveness/FINDING.md) (owner 2026-11-26) adds two headlines
+for an ordinary implementation and review delivery:
+- READY FOR INTEGRATION applies when all required phases have finished, the
+  exact current candidate is retained and importable (the line's
+  integration-eligible accepted checkpoint), its matching verdict is accepted,
+  no blocking hold remains, and no integration disposition has been recorded.
+  ALL PHASES COMPLETE stays the fallback when only
+  completion is established.
+- DONE applies once the owner records integration of the Job's accepted
+  candidate through the shared API or CLI (`manager record-integration`).
+  REV-9 defines the adapter proof for the selected target revision. An exact
+  retry returns the original receipt. The recorded disposition replaces READY
+  FOR INTEGRATION with DONE for an integration receipt or NOT INTEGRATED for
+  a decline. REV-8 governs conflicting dispositions.
+  The verdict and phase evidence stay readable.
+
+Neither headline is produced by phase completion alone. MANUAL Jobs keep their
+owner-close rules (SCH-2m). Status, monitor and TUI read the verdict and the
+receipt through the one shared read API, also with services stopped. Snapshot
+freshness qualifies the entire observation (W385263).
 
 A review held for no usable report MUST expose the worker's closed observation
 (missing, empty, malformed, unclassified, usable or not-read), read only from
@@ -1663,6 +1747,8 @@ Job headline (owner ruling M386301, 2026-11-25).
 workspace/context/custody and source checkouts. Select explicit absolute config
 and storage roots and exact authority identity. Do not derive live deployment
 paths from a guessed source-tree location or rewrite old deployments in place.
+
+Every Baton development worker image, including Codex, Claude and future specialized workers such as Drift, supplies Python with working venv and pip bootstrap and a pinned just executable usable by the non-root worker. Project dependencies come from the selected checkout. [Worker image baseline ruling](../work/records/2026/11/finding-v12-approved-design-continuation/FINDING.md).
 
 **DEP-2.** Pin coherent host package, worker image, adapter, profile and contract
 versions. Image records include upstream base digest, architecture, OS/runtime,

@@ -58,3 +58,15 @@ Reconciled against HEAD 6a5cae1f: ordinary creation now binds a client-retained 
 ## 2026-11-28 · Owner clarification after M386882
 
 Slawomir directed that invalidation follow the recorded replacement chain from each ruling bound by R0. In the A0 → B1 → A2 case, each replacement event advances the epoch once, even though A2 restores A0's text. Replaying either event leaves the epoch unchanged. A delayed epoch-1 approval is refused at epoch 2, and replaying R0 returns its receipt and keeps dispatch held. This supersedes the "ruling bound by the latest approval" test in the option-A text. C found that test cannot reach epoch 2, because A2's direct target is B1, which R0 never bound (review-2026-11-28T17-52-52Z.md). See evidence/approval-replay-rule/m386882-correction/DESIGN.patch.
+
+## 2026-11-28 · M386890 · native implementation selection
+
+Slawomir selected implementation and independent review through an ordinary v12 Job on a0930310 and explicitly authorized baton.prompt to author and rehearse its launch packet offline without a v11 claim. This exception ends with packet delivery. Field build, installation and dispatch are separate selections.
+
+### Owner ruling · M386895 development tool baseline, E386897
+
+Every Baton development worker image must include Python with working venv and pip bootstrap and a pinned just executable usable by the non-root worker. This applies to Codex, Claude and future specialized development workers including Drift. Project dependencies are installed from the selected checkout. Qualify as the runtime user by creating a disposable venv from a just recipe and running its python -m pip, then running just setup and a representative just test-one on the pinned source. The live Job remains held pending owner selection.
+
+### 2026-11-28 · Owner direction for future worker image selection
+
+Slawomir approved readable Docker tags that can include versions of major components, including a Drift compiler and framework. An image may have multiple tags. Record exact component versions as image labels. At Job admission, show the selected tag and pin its resolved digest for each selected worker image. Attempts record the digest actually used. Moving a tag affects future selections only. Switching a held Job requires an explicit owner decision. Component-version search and an environment catalog can wait. This direction applies to future image-selection work; the current SCH-2n Job continues under its existing scope.
