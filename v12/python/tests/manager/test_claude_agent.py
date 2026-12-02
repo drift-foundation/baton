@@ -69,6 +69,47 @@ TASK = {"schema": "baton.dogfood-task/2",
         "declared_base": None}
 
 
+class TheHandoffResponseRemainsValidated(unittest.TestCase):
+    def setUp(self):
+        room = tempfile.TemporaryDirectory()
+        self.addCleanup(room.cleanup)
+        self.room = room.name
+        self.destination = pathlib.Path(self.room) / "response.json"
+        self.answer = {"disposition": "answer", "body": "Use the narrow scope.",
+                       "rationale": "The task selects it.", "escalation": None}
+
+    def test_missing_response_is_absent(self):
+        self.assertIsNone(claude_agent._response_report(self.room))
+
+    def test_valid_response_is_collected(self):
+        self.destination.write_text(json.dumps(self.answer))
+        self.assertEqual(claude_agent._response_report(self.room), self.answer)
+
+    def test_malformed_response_is_refused(self):
+        for body in ("{", '{}', json.dumps(dict(self.answer, extra=True)),
+                     json.dumps(dict(self.answer, disposition="accepted")),
+                     json.dumps(dict(self.answer, escalation={})),
+                     '{"body":"one","body":"two"}'):
+            with self.subTest(body=body):
+                self.destination.write_text(body)
+                with self.assertRaises(TaskRefusal):
+                    claude_agent._response_report(self.room)
+
+    def test_response_text_limits_are_enforced(self):
+        for member, limit in (("body", claude_agent.MAX_HANDOFF_BODY),
+                              ("rationale", claude_agent.MAX_HANDOFF_RATIONALE)):
+            with self.subTest(member=member):
+                self.destination.write_text(json.dumps(
+                    dict(self.answer, **{member: "x" * (limit + 1)})))
+                with self.assertRaises(TaskRefusal):
+                    claude_agent._response_report(self.room)
+
+    def test_oversized_response_is_not_collected(self):
+        self.destination.write_text(json.dumps(self.answer).ljust(
+            claude_agent.MAX_REPORT_BYTES + 1))
+        self.assertIsNone(claude_agent._response_report(self.room))
+
+
 class TheContextEnvironmentRemainsPrivate(unittest.TestCase):
     def setUp(self):
         from tests.manager.test_claude_context import ServingContextCase
@@ -754,7 +795,10 @@ class TheProviderArgvAndEnvironmentAreClosed(AdapterCase):
         self.assertEqual(argv.count("--dangerously-skip-permissions"), 1)
 
     def test_the_prompt_carries_the_task_and_names_nothing_protocol(self):
-        argv, _options = self.spoken()
+        # This legacy invocation has no inbox; do not inherit the native
+        # worker's own inbox when the suite runs inside a Job.
+        with mock.patch("worker_inbox.available", return_value=False):
+            argv, _options = self.spoken()
         prompt = argv[-1]
         self.assertIn(TASK["instructions"], prompt)
         self.assertIn("python3 harness.py", prompt)

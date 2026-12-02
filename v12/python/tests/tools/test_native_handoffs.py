@@ -36,6 +36,7 @@ import copy
 import io
 import json
 import os
+import re
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -192,7 +193,7 @@ class HandoffJobCase(composed.ComposedOneJobCase):
 
     # -- the provider seam, recording what it was asked ----------------------
 
-    def provider(self, edits=None, status=0):
+    def provider(self, edits=None, status=0, response=None):
         import claude_agent
 
         run = super().provider(edits, status)
@@ -200,6 +201,19 @@ class HandoffJobCase(composed.ComposedOneJobCase):
         def recording(argv, **options):
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
                 self.prompts.append(argv[-1])
+                if response is not None:
+                    # Follow the delivered instruction, with no fallback to
+                    # cwd or the declared output root. These differ in a real
+                    # review invocation, which made a bare filename ambiguous.
+                    match = re.search(r"Write your decision to (.+?) as a JSON",
+                                      argv[-1])
+                    self.assertIsNotNone(match)
+                    destination = match.group(1)
+                    self.assertTrue(os.path.isabs(destination), destination)
+                    self.assertNotEqual(options["cwd"], claude_agent.OUTPUT_ROOT)
+                    self.assertEqual(destination, os.path.join(
+                        options["cwd"], "response.json"))
+                    self.write(destination, json.dumps(response))
             return run(argv, **options)
 
         return recording
@@ -270,7 +284,7 @@ class HandoffJobCase(composed.ComposedOneJobCase):
         self.assertEqual(
             self.turn(held.control, "review", attempt,
                       self.mounted(held.composed, "review", attempt),
-                      edits={"response.json": json.dumps(response)}), 0)
+                      response=response), 0)
         held.review = attempt
         return held
 

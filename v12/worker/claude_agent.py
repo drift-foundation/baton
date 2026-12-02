@@ -2903,7 +2903,7 @@ class ClaudeAgent:
         provider = self._provider(
             task, room, scratch, environments["provider"],
             prompt=(_response_prompt(task, source, response_context,
-                                     RESPONSE_REPORT)
+                                     os.path.abspath(os.path.join(room, RESPONSE_REPORT)))
                     if response_context is not None
                     else _review_prompt(task, source, os.path.abspath(os.path.join(room, REVIEW_REPORT)),
                                         checked)),
