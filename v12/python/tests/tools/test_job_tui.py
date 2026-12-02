@@ -23,6 +23,7 @@ import sys
 import tempfile
 import termios
 import time
+import threading
 import unittest
 from pathlib import Path
 
@@ -101,6 +102,18 @@ class Fed:
         return self.next
 
 
+def read(session):
+    """Complete a requested refresh deterministically for synchronous view cases."""
+    if session._reader is not None:
+        session._reader.join(5)
+        if not session.poll():
+            raise AssertionError("refresh did not complete")
+    session.read()
+    session._reader.join(5)
+    if not session.poll():
+        raise AssertionError("refresh did not complete")
+
+
 class Case(unittest.TestCase):
     def session(self, first=None):
         self.clocks = Clocks()
@@ -117,6 +130,160 @@ class Case(unittest.TestCase):
         painted = self.painted(session, rows, columns)
         self.assertIsNotNone(painted.selected, painted.lines)
         return painted.lines[painted.selected]
+
+
+class BackgroundRefresh(Case):
+    def blocked(self, session, replacement):
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+
+        def source():
+            calls.append(threading.get_ident())
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("test did not release reader")
+            return replacement
+
+        session.viewer._source = source
+        self.addCleanup(release.set)
+        return entered, release, calls
+
+    def finish(self, session, release):
+        release.set()
+        session._reader.join(5)
+        self.assertFalse(session._reader.is_alive())
+        self.assertTrue(session.poll())
+
+    def test_blocked_read_keeps_navigation_single_flight_and_identity_on_completion(self):
+        session = self.session(document(held_job("a"), held_job("b")))
+        read(session)
+        old = session.snapshot
+        changed = held_job("b")
+        changed["stages"].reverse()
+        entered, release, calls = self.blocked(session, document(changed, held_job("a")))
+        self.assertTrue(session.read())
+        self.assertTrue(entered.wait(5))
+        try:
+            session.key("down")
+            session.key("open")
+            session.key("down")
+            self.assertEqual((session.state.job_id, session.state.stage_id), ("b", "b/review"))
+            for _ in range(10):
+                session.key("read")
+                self.assertFalse(session.read())
+                self.assertFalse(session.due())
+                self.assertFalse(session.poll())
+                self.assertIs(session.snapshot, old)
+                self.assertIn("b", self.text(session))
+            self.clocks.advance(16)
+            self.assertIn("STALE", self.text(session))
+            self.assertEqual(len(calls), 1)
+            self.assertNotEqual(calls[0], threading.get_ident())
+        finally:
+            self.finish(session, release)
+        self.assertIsNot(session.snapshot, old)
+        self.assertEqual((session.state.job_id, session.state.stage_id), ("b", "b/review"))
+        self.assertEqual((session.state.job_at, session.state.stage_at), (0, 0))
+        self.assertFalse(session.due())
+        self.clocks.advance(5)
+        self.assertTrue(session.due())
+
+    def test_model_preparation_is_background_and_atomic_even_on_failure(self):
+        from unittest import mock
+        session = self.session(document(held_job("a"), held_job("b")))
+        read(session)
+        old = session.snapshot
+        self.fed.next = document(held_job("new"))
+        entered, release = threading.Event(), threading.Event()
+        ui = threading.get_ident()
+
+        def build(*args):
+            self.assertNotEqual(threading.get_ident(), ui)
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("test did not release builder")
+            raise ValueError("broken display model")
+
+        with mock.patch.object(job_tui, "view_of", side_effect=build):
+            session.read()
+            self.assertTrue(entered.wait(5))
+            try:
+                self.assertIs(session.snapshot, old)
+                session.key("down")
+                self.assertEqual(session.state.job_id, "b")
+                self.assertIn("b", self.text(session))
+                session.key("archive-filter")
+                session.key("filter")
+                session.filter(None)
+                session.key("archive-filter")
+            finally:
+                self.finish(session, release)
+            self.assertIs(session.snapshot.document, old.document)
+            self.assertEqual(session.snapshot.received_at, old.received_at)
+            self.assertFalse(session.snapshot.connected)
+            self.assertIn("DISCONNECTED", self.text(session))
+            self.assertIn("broken display model", session.snapshot.failure)
+        read(session)
+        self.assertTrue(session.snapshot.connected)
+        self.assertEqual(session.view.ids(), ["new"])
+
+    def test_successful_read_rebuilds_a_reused_source_mapping(self):
+        doc = document(held_job("a"))
+        session = self.session(doc)
+        read(session)
+        doc["jobs"] = [held_job("b")]
+        self.assertEqual(session.snapshot.jobs()[0]["job_id"], "a")
+        read(session)
+        self.assertEqual(session.view.ids(), ["b"])
+
+    def test_curses_loop_navigates_and_quits_before_reader_is_released(self):
+        import curses
+        from unittest import mock
+        from contextlib import ExitStack
+        session = self.session(document(held_job("a"), held_job("b")))
+        read(session)
+        entered, release, calls = self.blocked(session, document(held_job("new")))
+        self.clocks.advance(5)
+        ui = threading.get_ident()
+        keys = iter((ord("j"), ord("l"), ord("j"), ord("r"), ord("r"), ord("q")))
+        painted = []
+
+        def on_ui(*args):
+            self.assertEqual(threading.get_ident(), ui)
+
+        def getch():
+            on_ui()
+            self.assertTrue(entered.wait(5))
+            self.assertFalse(release.is_set())
+            return next(keys)
+
+        screen = mock.Mock()
+        for name in ("keypad", "timeout", "erase", "refresh"):
+            getattr(screen, name).side_effect = on_ui
+        screen.getmaxyx.side_effect = lambda: (on_ui() or (24, 100))
+        screen.getch.side_effect = getch
+        screen.addnstr.side_effect = lambda *args: (on_ui(), painted.append(args[2]))
+        try:
+            with ExitStack() as patches:
+                patches.enter_context(mock.patch.object(job_tui, "Session", return_value=session))
+                patches.enter_context(mock.patch.object(curses, "initscr", side_effect=lambda: (on_ui() or screen)))
+                for name in ("noecho", "cbreak", "curs_set", "nocbreak", "echo", "endwin"):
+                    patches.enter_context(mock.patch.object(curses, name, side_effect=on_ui))
+                self.assertEqual(job_tui.run("unused"), 0)
+                curses.endwin.assert_called_once()
+            self.assertTrue(session.state.quit)
+            self.assertEqual((session.state.job_id, session.state.stage_id), ("b", "b/review"))
+            self.assertTrue(session._reader.is_alive())
+            self.assertTrue(session._reader.daemon)
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(any("b" in line for line in painted))
+            self.assertFalse(session.read())
+            old = session.snapshot
+        finally:
+            release.set()
+            session._reader.join(5)
+        self.assertFalse(session.poll())
+        self.assertIs(session.snapshot, old)
 
 
 class PhaseRowWording(Case):
@@ -159,7 +326,7 @@ class RecordedNames(creation_tests.CreationCase, Case):
             self.assertTrue(stack.publish_once(self.root, settings, runner=manager_status))
         publish(doc)
         session = job_tui.Session(lambda: stack.snapshot_path(self.root).read_bytes(), clock=lambda: 100.0, wall=lambda: EPOCH)
-        session.read()
+        read(session)
         ordered = [job["job_id"] for job in doc["jobs"]]
         lines = self.painted(session).lines
         for index, job_id in enumerate(ordered):
@@ -179,12 +346,12 @@ class RecordedNames(creation_tests.CreationCase, Case):
             session.key("back")
         doc["jobs"].reverse()
         publish(doc)
-        session.read()
+        read(session)
         self.assertEqual(session.state.job_id, ordered[-1])
         self.assertEqual(self.painted(session).selected, 3)
         session.key("open")
         self.assertIn(ordered[-1][:8], self.painted(session).lines[0])
-        session.read()
+        read(session)
         self.assertEqual(session.state.job_id, ordered[-1])
         self.assertEqual(self.jobs._connection.total_changes, changes)
 
@@ -195,7 +362,7 @@ class TheList(Case):
             with self.subTest(name=name):
                 job = dict(queued_job("legacy-job"), display_name=name)
                 session = self.session(document(job))
-                session.read()
+                read(session)
                 self.assertTrue(self.selected_line(session).startswith("> Unnamed (legacy-job) "))
 
     def test_names_preserve_status_and_supplied_spacing(self):
@@ -205,7 +372,7 @@ class TheList(Case):
                     job["display_name"] = name
                     doc = document(job)
                     session = self.session(doc)
-                    session.read()
+                    read(session)
                     row = self.selected_line(session, columns=60)
                     self.assertTrue(row.endswith(seen(doc, job["job_id"])["labelled_headline"]))
                     if len(name) < 20:
@@ -214,7 +381,7 @@ class TheList(Case):
     def test_case_01_one_row_per_job_with_headline_reason_and_counts(self):
         doc = document(running_job("job-run"), held_job("job-held"), queued_job("job-wait"))
         session = self.session(doc)
-        session.read()
+        read(session)
         lines = self.painted(session).lines
         headlines = {job_id: seen(doc, job_id) for job_id in ("job-run", "job-held", "job-wait")}
         self.assertEqual(sum(view["headline"] == job_tui.DECISION_NEEDED for view in headlines.values()), 1)
@@ -232,7 +399,7 @@ class TheList(Case):
         view = seen(doc, "job-w385263-a1")
         self.assertEqual(view["headline"], "DECISION NEEDED")
         session = self.session(doc)
-        session.read()
+        read(session)
         listed = self.painted(session, columns=120).lines
         self.assertIn(view["labelled_headline"], listed[3])
         self.assertEqual(listed[4].strip(), view["headline_reason"])
@@ -259,13 +426,13 @@ class TheList(Case):
         after = document(queued_job("job-a"), held_job("job-b"))
         self.assertNotEqual(seen(before, "job-b")["headline"], job_tui.DECISION_NEEDED)
         session = self.session(before)
-        session.read()
+        read(session)
         session.key("down")
         self.assertEqual(session.state.job_id, "job-b")
         first = self.painted(session)
         self.assertIn("0 need a decision", first.lines[0])
         self.fed.next = after
-        session.read()
+        read(session)
         second = self.painted(session)
         self.assertEqual(session.state.job_id, "job-b")
         self.assertEqual(second.selected, first.selected)
@@ -275,14 +442,14 @@ class TheList(Case):
 
     def test_case_04_the_selection_follows_its_job_through_insertion_and_reordering(self):
         session = self.session(document(queued_job("job-a"), queued_job("job-b"), queued_job("job-c")))
-        session.read()
+        read(session)
         session.key("down")
         self.assertEqual(session.state.job_id, "job-b")
         for jobs in ((queued_job("job-new"), queued_job("job-a"), queued_job("job-b"), queued_job("job-c")),
                      (queued_job("job-c"), queued_job("job-b"), queued_job("job-new"), queued_job("job-a")),
                      tuple(queued_job("job-%02d" % index) for index in range(30)) + (queued_job("job-b"),)):
             self.fed.next = document(*jobs)
-            session.read()
+            read(session)
             self.assertEqual(session.state.job_id, "job-b")
             line = self.selected_line(session, rows=10)
             self.assertTrue(line.startswith("> job-b "), line)
@@ -290,10 +457,10 @@ class TheList(Case):
     def test_case_05_a_vanished_job_is_one_line_and_never_stale_content(self):
         first = document(queued_job("job-a"), held_job("job-b"), queued_job("job-c"))
         session = self.session(first)
-        session.read()
+        read(session)
         session.key("down")
         self.fed.next = document(queued_job("job-a"), queued_job("job-c"))
-        session.read()
+        read(session)
         self.assertEqual(session.state.job_id, "job-b")
         text = self.text(session)
         self.assertEqual(self.selected_line(session), "> job-b" + job_tui.ABSENT)
@@ -311,10 +478,10 @@ class TheList(Case):
         self.assertNotIn("job-b", self.text(session))
         # and upward from the vanished row selects the neighbour above
         session = self.session(first)
-        session.read()
+        read(session)
         session.key("down")
         self.fed.next = document(queued_job("job-a"), queued_job("job-c"))
-        session.read()
+        read(session)
         session.key("up")
         self.assertEqual(session.state.job_id, "job-a")
 
@@ -323,7 +490,7 @@ class TheDetail(Case):
     def test_case_06_the_selected_phase_is_kept_and_a_vanished_one_is_one_line(self):
         job = held_job("job-a")
         session = self.session(document(job))
-        session.read()
+        read(session)
         session.key("open")
         session.key("down")
         self.assertEqual(session.state.stage_id, "job-a/review")
@@ -334,14 +501,14 @@ class TheDetail(Case):
         changed["stages"][1]["state"] = "queued"
         after = document(changed)
         self.fed.next = after
-        session.read()
+        read(session)
         self.assertEqual(session.state.stage_id, "job-a/review")
         review = seen(after, "job-a")["phases"][1]
         self.assertEqual(self.selected_line(session, columns=160), "> " + review["role"].ljust(15) + " " + review["row_position"])
         gone = held_job("job-a")
         gone["stages"] = gone["stages"][:1]
         self.fed.next = document(gone)
-        session.read()
+        read(session)
         self.assertEqual(session.state.stage_id, "job-a/review")
         self.assertEqual(self.selected_line(session), "> job-a/review" + job_tui.ABSENT)
         self.assertNotIn(review["row_position"], self.text(session, columns=160))
@@ -374,7 +541,7 @@ class TheDetailOfALongPhase(Case):
         self.guide = self.view["phases"][0]
         self.block = job_tui._phase_block(self.guide, True, 80, label="guide · research", label_width=19)  # as painted at 80 columns
         self.session = self.session(self.doc)
-        self.session.read()
+        read(self.session)
         self.session.key("open")
 
     def shown(self, rows=8, columns=80):
@@ -405,7 +572,7 @@ class TheDetailOfALongPhase(Case):
         self.assertIn(attribution, self.shown().lines)                            # and the very last line is on screen now
         # a refresh in the middle of it keeps both the phase and the place
         self.fed.next = copy.deepcopy(self.doc)
-        self.session.read()
+        read(self.session)
         self.assertEqual((self.session.state.stage_id, self.session.state.stage_line), ("field-survey/guide", hidden))
         self.assertIn(attribution, self.shown().lines)
         # only now does ↓ leave the phase
@@ -453,7 +620,7 @@ class PhaseNames(Case):
     def detail(self, job):
         doc = document(job, schema=stack.MANUAL_STATUS_SCHEMA)
         session = self.session(doc)
-        session.read()
+        read(session)
         session.key("open")
         return session, seen(doc, job["job_id"])["phases"]
 
@@ -486,7 +653,7 @@ class PhaseNames(Case):
         third = dict(job["stages"][0], stage_id="field-survey/extra")
         job["stages"] = [job["stages"][1], third, job["stages"][0]]
         self.fed.next = document(job, schema=stack.MANUAL_STATUS_SCHEMA)
-        session.read()
+        read(session)
         self.assertEqual(session.state.stage_id, "field-survey/overview")
         self.assertEqual(session.state.stage_at, 0)
         self.assertEqual(self.selected_line(session, rows=50), "> overview · research " + phases[1]["row_position"])
@@ -554,7 +721,7 @@ class PhaseNames(Case):
         session, _ = self.detail(job)
         job["stages"] = job["stages"][1:]
         self.fed.next = document(job, schema=stack.MANUAL_STATUS_SCHEMA)
-        session.read()
+        read(session)
         self.assertEqual(session.state.stage_id, "field-survey/guide")
         self.assertEqual(self.selected_line(session), "> field-survey/guide — not in the current snapshot")
 
@@ -570,20 +737,20 @@ class PhaseNames(Case):
         for phase in job["stages"]:
             phase["stage_id"] = "field-survey/research"
         self.fed.next = document(job, schema=stack.MANUAL_STATUS_SCHEMA)
-        session.read()
+        read(session)
         self.assertEqual(self.painted(session).lines, before)
 
 
 class Freshness(Case):
     def test_case_07_stale_at_fifteen_seconds_on_both_screens_and_fresh_again(self):
         session = self.session(document(held_job("job-a")))
-        session.read()
+        read(session)
         for screen in ("list", "detail"):
             if screen == "detail":
                 session.key("open")
             self.clocks.now, self.clocks.wall = 100.0, EPOCH + 14
             self.fed.next = document(held_job("job-a"))
-            session.read()
+            read(session)
             self.assertNotIn("STALE", self.text(session))
             self.assertIn("observed " + NOW + " (14s old)", self.painted(session).lines[1])
             self.clocks.wall = EPOCH + 15
@@ -592,11 +759,11 @@ class Freshness(Case):
             later = (datetime.datetime.fromtimestamp(EPOCH + 15, datetime.timezone.utc)
                      .isoformat(timespec="milliseconds").replace("+00:00", "Z"))
             self.fed.next = document(held_job("job-a"), observed_at=later)
-            session.read()
+            read(session)
             self.assertNotIn("STALE", self.text(session))
         # Reading the same old observation again does not make it fresh.
         self.clocks.wall = EPOCH + 600
-        session.read()
+        read(session)
         self.assertIn("!! STALE", self.painted(session).lines[1])
         self.assertEqual(job_observation.STALE_SECONDS, 15.0)
 
@@ -612,11 +779,11 @@ class Freshness(Case):
         for failure in failures:
             with self.subTest(failure=repr(failure)[:40]):
                 session = self.session(good)
-                session.read()
+                read(session)
                 kept = self.painted(session).lines[3:6]
                 self.clocks.advance(7)
                 self.fed.next = failure
-                session.read()
+                read(session)
                 painted = self.painted(session, columns=260)
                 self.assertEqual(painted.lines[1], "!! DISCONNECTED last read 7s ago; observed " + NOW + "; "
                                  + str(session.snapshot.failure))
@@ -628,7 +795,7 @@ class Freshness(Case):
                 session.key("open")
                 self.assertTrue(self.painted(session).lines[1].startswith("!! DISCONNECTED "))
                 self.fed.next = good
-                session.read()
+                read(session)
                 self.assertNotIn("DISCONNECTED", self.text(session))
 
     def test_case_09_no_status_file_at_start_says_not_read_yet_and_stays_up(self):
@@ -637,7 +804,7 @@ class Freshness(Case):
         self.assertEqual(first.lines[1], "not read yet")
         self.assertIn("0 Jobs · 0 need a decision", first.lines[0])
         self.assertIn("no snapshot has been read", "\n".join(first.lines))
-        session.read()
+        read(session)
         said = self.painted(session).lines[1]
         self.assertTrue(said.startswith("not read yet"), said)
         self.assertIn("FileNotFoundError", said)
@@ -645,7 +812,7 @@ class Freshness(Case):
             session.key(key)
         self.assertFalse(session.state.quit)
         self.fed.next = document(held_job("job-a"))
-        session.read()
+        read(session)
         self.assertIn("job-a", self.text(session))
 
 
@@ -653,7 +820,7 @@ class Keys(Case):
     def test_case_10_every_key_at_the_top_middle_and_bottom_and_unknown_keys(self):
         jobs = [queued_job("job-a"), held_job("job-b"), queued_job("job-c"), held_job("job-d"), queued_job("job-e")]
         session = self.session(document(*jobs))
-        session.read()
+        read(session)
         self.assertEqual(session.state.job_id, "job-a")
         moves = (("up", "job-a"), ("down", "job-b"), ("down", "job-c"), ("end", "job-e"), ("down", "job-e"),
                  ("up", "job-d"), ("home", "job-a"), ("pgdn", "job-e"), ("pgup", "job-a"))
@@ -680,15 +847,17 @@ class Keys(Case):
         self.assertEqual((session.state.screen, session.state.job_id), ("list", "job-b"))
         reads = self.fed.reads
         session.key("read")
+        session._reader.join(5)
+        self.assertTrue(session.poll())
         self.assertEqual(self.fed.reads, reads + 1)
         # n with one, and with none
         one = self.session(document(queued_job("job-a"), held_job("job-b")))
-        one.read()
+        read(one)
         for _ in range(2):
             one.key("next")
             self.assertEqual(one.state.job_id, "job-b")
         none = self.session(document(queued_job("job-a"), queued_job("job-b")))
-        none.read()
+        read(none)
         self.assertEqual(none.key("next").job_id, "job-a")
         self.assertTrue(session.key("quit").quit)
         # the terminal's key codes
@@ -705,7 +874,7 @@ class Keys(Case):
         long_reason = held_job("job-" + "x" * 70)
         jobs = [queued_job("job-%02d" % index) for index in range(40)] + [long_reason]
         session = self.session(document(*jobs))
-        session.read()
+        read(session)
         for _ in range(25):
             session.key("down")
         self.assertEqual(session.state.job_id, "job-25")
@@ -850,10 +1019,13 @@ class ItOnlyReads(Case):
                 session = job_tui.Session(job_tui.source_from(status), clock=lambda: clocks.now, wall=lambda: clocks.wall)
                 for key in ("read", "down", "open", "down", "read", "back", "next", "up", "read"):
                     session.key(key)
+                    if key == "read":
+                        session._reader.join(5)
+                        self.assertTrue(session.poll())
                     session.frame(24, 100)
                     clocks.advance(6)
                     if session.due():
-                        session.read()
+                        read(session)
                 return session
 
             whole_session()                     # once unobserved, so lazy imports are not mistaken for reads
@@ -891,7 +1063,7 @@ class WhatItIsBuiltOn(Case):
         closed["stages"][0].update(kind="research", selected_at=None)
         doc = document(opened, closed, schema=stack.MANUAL_STATUS_SCHEMA)
         session = self.session(doc)
-        session.read()
+        read(session)
         text = self.text(session, columns=120)
         for job_id in ("study-open", "study-closed"):
             view = seen(doc, job_id)
@@ -933,7 +1105,7 @@ class WhatItIsBuiltOn(Case):
         review = seen(doc, "job-a")["phases"][1]
         self.assertEqual(review["reason"], "Review held: review report missing")
         session = self.session(doc)
-        session.read()
+        read(session)
         session.key("open")
         session.key("down")
         lines = self.painted(session, columns=120).lines
@@ -949,7 +1121,7 @@ class ProjectFilters(Case):
         doc = document(unknown, legacy)
         doc["project_catalog"] = dict(state="available", projects=[dict(project_uuid="empty")])
         session = self.session(doc)
-        session.read()
+        read(session)
         self.assertIn("1 Job(s) have unavailable bindings", self.text(session, columns=160))
         session.key("filter")
         self.assertEqual(session.state.project, "unassigned")
@@ -968,13 +1140,13 @@ class ProjectFilters(Case):
         job = dict(queued_job("known"), project_binding=dict(schema=project_views.SCHEMA, state="unassigned", project_id=None))
         good = document(job)
         session = self.session(good)
-        session.read()
+        read(session)
         for invalid in ([], "unassigned", dict(schema="future", state="unassigned"),
                         dict(schema=project_views.SCHEMA, state="unassigned", project_id="p"),
                         dict(schema=project_views.SCHEMA, state="bound", project_id=["p"])):
             with self.subTest(binding=invalid):
                 self.fed.next = document(dict(job, project_binding=invalid))
-                session.read()
+                read(session)
                 self.assertEqual(session.snapshot.document, good)
                 self.assertFalse(session.snapshot.connected)
                 self.assertEqual(session.state.job_id, "known")
@@ -993,7 +1165,7 @@ class ProjectFilters(Case):
         doc = document(*jobs)
         doc["project_catalog"] = dict(state="available", projects=[dict(project_uuid=key) for key in ("project-a", "project-b", "empty")])
         session = self.session(doc)
-        session.read()
+        read(session)
         session.key("down")
         self.assertEqual(session.state.job_id, second)
         session.filter("project-a")
@@ -1082,12 +1254,12 @@ class ParkedVisibility(test_connected_creation.ConnectedCreationCase):
         fed = Fed(doc)
         for project, expected in ((None, ids), (self.creation_project, ids), ('unassigned', [])):
             session = job_tui.Session(fed, project=project)
-            session.read()
+            read(session)
             self.assertEqual(job_tui.view_of(session.snapshot, project).ids(), expected)
             session.filter(None)
             self.assertEqual(job_tui.view_of(session.snapshot).ids(), ids)
         session = job_tui.Session(fed)
-        session.read()
+        read(session)
         text = '\n'.join(session.frame(24, 160).lines)
         self.assertIn('PARKED', text)
         for work in doc['works']:
@@ -1116,12 +1288,12 @@ class ParkedVisibility(test_connected_creation.ConnectedCreationCase):
         with mock.patch.object(ProjectAdmission, 'bind', interrupt), self.assertRaises(RuntimeError):
             self.start()
         fed.next = self.snapshot_document()
-        session.read()
+        read(session)
         self.assertEqual(session.state.job_id, target)
         self.assertIn('admission incomplete', '\n'.join(session.frame(24, 200).lines))
         self.start()
         fed.next = self.snapshot_document()
-        session.read()
+        read(session)
         self.assertEqual(session.state.job_id, self.job)
         self.assertEqual(session.state.screen, 'detail')
         session.key('back')
@@ -1139,14 +1311,17 @@ class ParkedVisibility(test_connected_creation.ConnectedCreationCase):
         for _ in range(2):
             doc = self.snapshot_document()
             session = job_tui.Session(lambda: doc, project=self.creation_project)
-            session.read()
+            read(session)
             for key in ('filter', 'filter', 'open', 'down', 'back', 'read'):
                 session.key(key)
+                if key == 'read':
+                    session._reader.join(5)
+                    self.assertTrue(session.poll())
                 session.frame(8, 60)
         self.assertEqual(before, [path.read_bytes() for path in paths])
         missing = project_views.catalog(doc, str(Path(self.root, 'absent.sqlite3')), self.owned['authority_uuid'])
         session = job_tui.Session(lambda: missing)
-        session.read()
+        read(session)
         self.assertIn('Backlog unavailable', '\n'.join(session.frame(24, 300).lines))
 
 
@@ -1160,11 +1335,11 @@ class WorkIdentity(Case):
         doc = dict(document(queued_job('same-work')), works=works,
                    work_read=dict(schema=work_views.SCHEMA, state='available', observed_at=NOW))
         session = self.session(doc)
-        session.read()
+        read(session)
         session.key('end')
         self.assertEqual(session.state.job_id, ('authority-b', 'same-work'))
         self.fed.next = dict(doc, works=list(reversed(works)))
-        session.read()
+        read(session)
         self.assertEqual(session.state.job_id, ('authority-b', 'same-work'))
         self.assertEqual(len(job_tui.view_of(session.snapshot).ids()), 3)
         session.key('open')
@@ -1174,11 +1349,11 @@ class WorkIdentity(Case):
                 self.assertEqual(job_tui.main(['--status', 'snapshot'] + args), 0)
                 self.assertEqual(run.call_args.kwargs.get('project'), expected)
         self.fed.next = document()
-        session.read()
+        read(session)
         session.key('back')
         self.assertIn('Backlog unavailable', self.text(session, columns=200))
         self.fed.next = dict(doc, works=[None])
-        session.read()
+        read(session)
         self.assertFalse(session.snapshot.connected)
 
 

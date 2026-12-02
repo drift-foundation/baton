@@ -14,8 +14,9 @@ re-derived here, and a value the read model gives as `unknown` is shown as
 
 THE TERMINAL IS THE THIN PART. `settle`, `step` and `frame` are pure: a state
 value, a key name and a snapshot go in; a state value and text lines come out.
-`Session` joins them to the viewer. `run` is the only code that touches
-`curses`, and all it does is read keys, call those and paint.
+`Session` prepares complete views on one background reader and adopts them on
+the UI thread. `run` alone touches `curses`; navigation and painting use the
+last complete view even while the next read is blocked.
 
 SELECTION IS AN IDENTITY, NEVER A ROW NUMBER: a `job_id` in the list and a
 `stage_id` in the detail. A selected Job or phase that is not in the current
@@ -23,10 +24,13 @@ snapshot is shown as one line saying so, and stays selected until the operator
 moves; old content is never shown as current.
 """
 import argparse
+import copy
 import dataclasses
 import os
+import queue
 import signal
 import sys
+import threading
 import time
 
 from tools import job_observation, job_viewer
@@ -371,12 +375,13 @@ def _phase_block(phase, chosen, columns, *, label=None, label_width=15):
     return block
 
 
-def frame(state, snapshot, now, wall_now, rows, columns):
+def frame(state, snapshot, now, wall_now, rows, columns, *, view=None):
     """The whole screen as text. Pure: the same inputs paint the same lines."""
     if rows < MIN_ROWS or columns < MIN_COLUMNS:
         said = _cut("terminal too small: needs %dx%d" % (MIN_COLUMNS, MIN_ROWS), max(1, columns))
         return Frame(tuple([said] + [""] * max(0, rows - 1))[:max(1, rows)], None, state)
-    view = view_of(snapshot, state.project, state.archive)
+    if view is None:
+        view = view_of(snapshot, state.project, state.archive)
     state = settle(state, view)
     said = banner(snapshot, now, wall_now)
     if view.failure:
@@ -456,8 +461,54 @@ def frame(state, snapshot, now, wall_now, rows, columns):
     return Frame(tuple(lines[:rows]), (len(head) + at if at is not None else None), state)
 
 
+@dataclasses.dataclass(frozen=True)
+class _Display:
+    snapshot: object
+    views: dict
+
+    def view(self, project, archive):
+        if self.snapshot.document is None:
+            return View()
+        found = self.views.get((project, archive))
+        if found is not None:
+            return found
+        # A selected project can disappear between snapshots. Preserve the
+        # existing explicit filter error, without rebuilding the read model.
+        try:
+            project_views.select(self.snapshot.document or {}, project)
+        except ValueError as exc:
+            return View(failure=str(exc))
+        return View()
+
+
+def _refresh(viewer, previous, results):
+    """Worker-owned reading and complete display preparation; no UI state."""
+    snapshot = viewer.refresh()
+    try:
+        if not snapshot.connected:
+            views = previous.views
+        else:
+            # Parsed-mapping sources may reuse their dictionaries on later reads.
+            # Own the published bytes so those reads cannot mutate the UI view.
+            snapshot = copy.deepcopy(snapshot)
+            viewer.snapshot = snapshot
+            projects = [None, "unassigned"] + project_views.project_ids(snapshot.document or {})
+            views = {(project, archive): view_of(snapshot, project, archive)
+                     for project in projects for archive in job_archive.MODES}
+        display = _Display(snapshot, views)
+    except Exception as exc:
+        # A model-building failure must not publish a partially usable reading.
+        old = previous.snapshot
+        snapshot = job_viewer.Snapshot(old.document, received_at=old.received_at,
+                                      connected=False, failure=type(exc).__name__ + ": " + str(exc),
+                                      published_at=old.published_at)
+        viewer.snapshot = snapshot
+        display = _Display(snapshot, previous.views)
+    results.put(display)
+
+
 class Session:
-    """The pure parts joined to the bounded reader. Still no terminal."""
+    """UI-owned navigation and completed displays, with one background read."""
 
     def __init__(self, source, *, clock=time.monotonic, wall=time.time, interval=INTERVAL_SECONDS, project=None, archive="visible"):
         self.interval = job_viewer.checked_interval(interval)
@@ -466,34 +517,61 @@ class Session:
         self.clock, self.wall = clock, wall
         self.state = State(project=project, archive=archive)
         self.read_at = None
+        self._display = _Display(self.viewer.snapshot, {})
+        self._results = queue.SimpleQueue()
+        self._reader = None
+        self._closed = False
         self.rows = None            # the height last painted, so keys can move within a tall phase
 
     @property
     def snapshot(self):
-        return self.viewer.snapshot
+        return self._display.snapshot
+
+    @property
+    def view(self):
+        return self._display.view(self.state.project, self.state.archive)
 
     def read(self):
-        """One read of the snapshot. Never an act."""
-        self.viewer.refresh()
+        """Request a refresh; overlapping requests coalesce into the active read."""
+        if self._closed or self.state.quit or self._reader is not None:
+            return False
+        # A blocked read must not keep the terminal process alive on quit.
+        # The daemon owns only its reader and result queue, never curses/state.
+        self._reader = threading.Thread(target=_refresh, args=(self.viewer, self._display, self._results),
+                                        name="job-tui-refresh", daemon=True)
+        self._reader.start()
+        return True
+
+    def poll(self):
+        """Adopt a complete result on the UI thread, preserving current identities."""
+        if self._closed or self._reader is None or self._reader.is_alive():
+            return False
+        self._display = self._results.get_nowait()
+        self._reader = None
         self.read_at = self.clock()
-        self.state = settle(self.state, view_of(self.snapshot, self.state.project, self.state.archive))
+        self.state = settle(self.state, self.view)
+        return True
+
+    def close(self):
+        """Stop accepting results without waiting for a possibly blocked reader."""
+        self._closed = True
 
     def filter(self, project):
         project_views.select(self.snapshot.document or {}, project)
-        view = view_of(self.snapshot, project, self.state.archive)
+        view = self._display.view(project, self.state.archive)
         state = dataclasses.replace(self.state, project=project, job_top=0)
         if state.job_id not in view.ids():
             state = dataclasses.replace(state, job_id=None, job_at=0, screen=LIST, stage_id=None)
         self.state = settle(state, view)
 
     def due(self):
-        return self.read_at is None or self.clock() - self.read_at >= self.interval
+        return not self._closed and self._reader is None and (self.read_at is None or self.clock() - self.read_at >= self.interval)
 
     def key(self, name, *, page=10):
         if name == "archive-filter":
             archive = job_archive.MODES[(job_archive.MODES.index(self.state.archive) + 1) % len(job_archive.MODES)]
             self.state = dataclasses.replace(self.state, archive=archive, job_id=None, job_at=0, job_top=0, stage_id=None, screen=LIST)
-            self.state = settle(self.state, view_of(self.snapshot, self.state.project, archive))
+            self.state = settle(self.state, self.view)
         elif name == "filter":
             doc = self.snapshot.document or {}
             choices = [None, "unassigned"] + project_views.project_ids(doc)
@@ -502,11 +580,11 @@ class Session:
         elif name == "read":
             self.read()
         elif name is not None:
-            self.state = step(self.state, name, view_of(self.snapshot, self.state.project, self.state.archive), page=page, rows=self.rows)
+            self.state = step(self.state, name, self.view, page=page, rows=self.rows)
         return self.state
 
     def frame(self, rows, columns):
-        painted = frame(self.state, self.snapshot, self.clock(), self.wall(), rows, columns)
+        painted = frame(self.state, self.snapshot, self.clock(), self.wall(), rows, columns, view=self.view)
         self.state, self.rows = painted.state, rows
         return painted
 
@@ -573,6 +651,7 @@ def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None, archive=
         screen.timeout(200)
         shown = None
         while not session.state.quit:
+            session.poll()
             if session.due():
                 session.read()
             rows, columns = screen.getmaxyx()
@@ -600,6 +679,7 @@ def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None, archive=
     except _Signalled as ended:
         return 128 + ended.number
     finally:
+        session.close()
         # THE TERMINAL IS RESTORED ON EVERY WAY OUT, before anything is said.
         if screen is not None:
             try:
