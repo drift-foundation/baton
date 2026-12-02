@@ -442,7 +442,7 @@ def _unknown(document):
     for index, job in enumerate(document.get("jobs") or []):
         if type(job) is dict:
             found += ["jobs[%d].%s" % (index, name) for name in job
-                      if name not in _JOB and name not in ("work_selection", "project_source")]
+                      if name not in _JOB and name not in ("work_selection", "project_source", "project_pool")]
     supplied = document.get("receipt_participants")
     if type(supplied) is dict:
         found += ["receipt_participants." + name for name in supplied
@@ -829,6 +829,7 @@ def configuration(document, principals=None):
              "line_declared_base": job["line_declared_base"],
              "canonical_target_id": job["canonical_target_id"],
              "source_worker_id": job["source_worker_id"],
+             **({"project_pool": job["project_pool"]} if "project_pool" in job else {}),
              **({"project_source": job["project_source"]} if "project_source" in job else {}),
              **({"work_selection": job["work_selection"]} if "work_selection" in job else {})} for job in jobs]
     # W321608: THE INSTANCE'S SOURCE SELECTION STAYS IN THE INSTALL DOCUMENT.
@@ -866,7 +867,7 @@ def capacity(document):
             "workers_by_role": {role: sorted(by_role.get(role, []))
                                 for role in ROLES},
             "jobs": len(jobs),
-            "job_affinity": {job["job_id"]: job["source_worker_id"]
+            "job_affinity": {job["job_id"]: (None if job.get("project_pool") else job["source_worker_id"])
                              for job in jobs},
             "targets": sorted({job["canonical_target_id"] for job in jobs}),
             "note": ("this instance binds no Job and configures no execution "
@@ -878,7 +879,7 @@ def capacity(document):
                      "this instance configures a pool and binds no Job; a "
                      "Work, a declared base and a canonical target are "
                      "supplied when a Job is created" if not jobs else
-                     "each Job is bound to one producer, one Work, one declared "
+                     "each Job binds a project pool or pinned producer, one Work, one declared "
                      "base and one canonical target; Jobs sharing a canonical "
                      "target are serialized at integration by the accepted "
                      "composition, so this is configured capacity rather than "
@@ -1113,6 +1114,7 @@ def record_of(document):
                 "line_declared_base": job["line_declared_base"],
                 "canonical_target_id": job["canonical_target_id"],
                 "source_worker_id": job["source_worker_id"],
+                **({"project_pool": job["project_pool"]} if "project_pool" in job else {}),
                 **({"project_source": job["project_source"]} if "project_source" in job else {})}
                 for job in jobs_of(document)}}
 
@@ -1264,6 +1266,8 @@ def _drifted(places, held):
             return ("the configuration at " + str(place) + " binds "
                     + named + "job_work_id " + repr(binding["job_work_id"])
                     + " and its record says " + repr(previous["work_id"]))
+        if binding.get("project_pool", False) != previous.get("project_pool", False):
+            return "the configured execution selection differs from its retained binding"
         if binding.get("project_source") != previous.get("project_source"):
             return "the configured project source differs from its retained binding"
         for member in ("line_declared_base", "canonical_target_id",
@@ -1345,7 +1349,7 @@ def conflicts(places, record):
         # iterating what was found meant an empty binding compared nothing and
         # authorized everything. `_malformed_record` has already refused a
         # record that does not carry all four.
-        for member in (*_BINDING, "project_source"):
+        for member in (*_BINDING, "project_source", "project_pool"):
             if record["bindings"][job_id].get(member) != binding.get(member):
                 found.append("job %r is already bound with %s %r and this "
                              "document names %r"

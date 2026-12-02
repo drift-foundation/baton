@@ -1,0 +1,14 @@
+{
+  "head": "81f018fd19abfcd9a16454ee44f5542ff09c47e7",
+  "files": {
+    "v12/DESIGN.md": "08f71b0401a1096f36442d2afe92d1a8c80d4a40079cdaa19371eddbe48a4b0b",
+    "v12/python/src/baton_v12/job_manager/creation.py": "7d598c7beb23a4125184d1e6c9062284292aeb929c13ae18345a32d0bdcf9bc3",
+    "v12/python/tests/tools/test_creation_while_serving.py": "65463e8ec4d00a5787f062469bd1cc641b3d9da6b92dad8f92a18e70754c5c8d",
+    "v12/python/tests/tools/test_project_source_scaling.py": "9c5ac3acf087c00d16a0359e079642440efc5708b45081003548cf466f2e209f",
+    "v12/python/tests/tools/test_sticky_worker_assignment.py": "f2b7c89d5301e73215b2adc4bb0a52b505194d1249233e56d867aa39d55c1304",
+    "v12/python/tools/bootstrap.py": "a7a37ff4663140075a2b19bc3cc9f1507a486969f942162b83d18c01055ad08b",
+    "v12/python/tools/creation_ports.py": "13c9705ebd689ccab25a99eec02d7b4ecff6c22634fb0552d4aa8fd7b5768ea9",
+    "v12/python/tools/stage_execution.py": "fb7b43459369782f1e0bfa359e9f4ebb322019eea747a4920cdaa9c3a6930b49",
+    "v12/python/tools/worker_assignment.py": "e8bc01bd2ca7a97cbc8ed7f52934b25394241ecd7d0a64d9dcacc727413148cb"
+  }
+}

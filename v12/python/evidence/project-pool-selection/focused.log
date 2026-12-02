@@ -1,0 +1,886 @@
+Deterministic providers/engine; real private Git fixtures. No live qualification.
+Groups: tools-pure, job_manager. Selection: ["just", "test-one", "tests.tools.test_sticky_worker_assignment", "tests.tools.test_project_source_scaling"]
+Interpreter: Python 3.13.5
+test_authenticated_owner_reassigns_only_review_and_replays_after_restart (tests.tools.test_sticky_worker_assignment.Admission.test_authenticated_owner_reassigns_only_review_and_replays_after_restart) ... ok
+test_default_creation_freezes_all_distinct_eligible_profiles (tests.tools.test_sticky_worker_assignment.Admission.test_default_creation_freezes_all_distinct_eligible_profiles) ... ok
+test_direct_mixed_creation_exact_replay_and_frozen_profiles (tests.tools.test_sticky_worker_assignment.Admission.test_direct_mixed_creation_exact_replay_and_frozen_profiles) ... ok
+test_serving_mixed_creation_replay_has_one_submission (tests.tools.test_sticky_worker_assignment.Admission.test_serving_mixed_creation_replay_has_one_submission) ... serving initialization complete: incarnation='manager-1' operations='tests.tools.test_creation_while_serving:factory'
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route impl           -> baton.impl-b
+route rview          -> baton.review-b
+work  0000000a-W84148320932592725023207152517348602691 already exists; left alone
+grant 0000000a-W84148320932592725023207152517348602691 approve/review/verify/integrate in its own scope
+owner 0000000a-W84148320932592725023207152517348602691 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa established from line_declared_base
+configuration /scratch/v12-w71917-c6i_h565/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"6a6f622d-5365-4276-a96e-6720749a42c3": "impl-a"}, "jobs": 1, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "workers_by_role": {"implementation": ["impl-a", "impl-b"], "integration": [], "review": ["review-a", "review-b"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-c6i_h565/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-c6i_h565/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-c6i_h565/bootstrap-deployment/deployment.json"
+creation request creation-request-6c53c5658a276eb160f288ac52a4814c created Job '6a6f622d-5365-4276-a96e-6720749a42c3'
+serving initialization complete: incarnation='manager-1' operations='tests.tools.test_creation_while_serving:factory' (adopted a created Job)
+ok
+test_shared_subscription_allows_concurrent_distinct_workers (tests.tools.test_sticky_worker_assignment.Admission.test_shared_subscription_allows_concurrent_distinct_workers) ... serving initialization complete: incarnation='manager-1' operations='tests.tools.test_creation_while_serving:factory'
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route impl           -> baton.impl-b
+work  0000000a-W280011392207583394562700214163182166043 already exists; left alone
+grant 0000000a-W280011392207583394562700214163182166043 approve/review/verify/integrate in its own scope
+owner 0000000a-W280011392207583394562700214163182166043 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa established from line_declared_base
+configuration /scratch/v12-w71917-bvtx4ppd/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"6a6f622d-7368-4172-a564-2d61ecb4b34f": null}, "jobs": 1, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "workers_by_role": {"implementation": ["impl-a", "impl-b"], "integration": [], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-bvtx4ppd/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-bvtx4ppd/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-bvtx4ppd/bootstrap-deployment/deployment.json"
+creation request creation-request-984194665dca545b998c1aed74a7990f created Job '6a6f622d-7368-4172-a564-2d61ecb4b34f'
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route impl           -> baton.impl-b
+work  0000000a-W280011392207583394562700214163182166043 already exists; left alone
+grant 0000000a-W280011392207583394562700214163182166043 approve/review/verify/integrate in its own scope
+owner 0000000a-W280011392207583394562700214163182166043 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W320673900949285483973963993817090557635 already exists; left alone
+grant 0000000a-W320673900949285483973963993817090557635 approve/review/verify/integrate in its own scope
+owner 0000000a-W320673900949285483973963993817090557635 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-bvtx4ppd/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"6a6f622d-7368-4172-a564-2d61ecb4b34f": null, "6a6f622d-7368-4172-a564-2d626161af94": null}, "jobs": 2, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "workers_by_role": {"implementation": ["impl-a", "impl-b"], "integration": [], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-bvtx4ppd/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-bvtx4ppd/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-bvtx4ppd/bootstrap-deployment/deployment.json"
+creation request creation-request-aa115465cbddcb51719bd62ca0c5a2d5 created Job '6a6f622d-7368-4172-a564-2d626161af94'
+serving initialization complete: incarnation='manager-1' operations='tests.tools.test_creation_while_serving:factory' (adopted a created Job)
+ok
+test_busy_bound_coder_waits_across_restart_and_recovery (tests.tools.test_sticky_worker_assignment.Allocation.test_busy_bound_coder_waits_across_restart_and_recovery) ... ok
+test_concurrent_jobs_reserve_distinct_workers_once (tests.tools.test_sticky_worker_assignment.Allocation.test_concurrent_jobs_reserve_distinct_workers_once) ... ok
+test_continuation_keeps_original_age_with_distinct_timestamps (tests.tools.test_sticky_worker_assignment.Allocation.test_continuation_keeps_original_age_with_distinct_timestamps) ... ok
+test_diversity_preference_and_mandatory_wait (tests.tools.test_sticky_worker_assignment.Allocation.test_diversity_preference_and_mandatory_wait) ... ok
+test_preferred_provider_outranks_unused_same_provider (tests.tools.test_sticky_worker_assignment.Allocation.test_preferred_provider_outranks_unused_same_provider) ... ok
+test_reassignment_is_role_scoped_safe_and_replay_exact (tests.tools.test_sticky_worker_assignment.Allocation.test_reassignment_is_role_scoped_safe_and_replay_exact) ... ok
+test_rotation_ties_and_continuations_do_not_age_assignment (tests.tools.test_sticky_worker_assignment.Allocation.test_rotation_ties_and_continuations_do_not_age_assignment) ... ok
+test_soft_diversity_and_independent_same_provider (tests.tools.test_sticky_worker_assignment.Allocation.test_soft_diversity_and_independent_same_provider) ... ok
+test_review_correction_wait_restart_and_exact_execution_counts (tests.tools.test_sticky_worker_assignment.Correction.test_review_correction_wait_restart_and_exact_execution_counts) ... ok
+test_advanced_install_freezes_task_base_for_both_roles_and_restart (tests.tools.test_project_source_scaling.ProjectSourceScaling.test_advanced_install_freezes_task_base_for_both_roles_and_restart) ... Creation operands retained at /scratch/v12-w71917-ykbq847n/request-6f87619d-37bb-4905-b7e0-69003472a90a.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W295944497265433766644733288847565043438 already exists; left alone
+grant 0000000a-W295944497265433766644733288847565043438 approve/review/verify/integrate in its own scope
+owner 0000000a-W295944497265433766644733288847565043438 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-ykbq847n/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"dabb62b7-88a8-4710-b663-8eccdf571598": "impl-a", "job-a": "impl-a"}, "jobs": 2, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-ykbq847n/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-ykbq847n/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-ykbq847n/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-ykbq847n/request-da13d68d-1c71-40fa-8d0c-a5cf5101628b.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W295944497265433766644733288847565043438 already exists; left alone
+grant 0000000a-W295944497265433766644733288847565043438 approve/review/verify/integrate in its own scope
+owner 0000000a-W295944497265433766644733288847565043438 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W131569430116948374734541972698613111108 already exists; left alone
+grant 0000000a-W131569430116948374734541972698613111108 approve/review/verify/integrate in its own scope
+owner 0000000a-W131569430116948374734541972698613111108 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                8431f72de98bd7042d2cbe6763861cf506589ddb already established and NOT moved; this setup declares 8431f72de98bd7042d2cbe6763861cf506589ddb, e2fcdd49cf9a0283ce84d339df58e2f6fa72f2cc
+configuration /scratch/v12-w71917-ykbq847n/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"683ce56f-5b18-475f-9be7-87e62500248e": "impl-1", "dabb62b7-88a8-4710-b663-8eccdf571598": "impl-a", "job-a": "impl-a"}, "jobs": 3, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-ykbq847n/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-ykbq847n/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-ykbq847n/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-ykbq847n/request-4d2726bf-864f-4f36-bbc2-a1db4572bc17.json
+ok
+test_foreign_project_source_same_commit_refuses_before_workspace_reuse (tests.tools.test_project_source_scaling.ProjectSourceScaling.test_foreign_project_source_same_commit_refuses_before_workspace_reuse) ... Creation operands retained at /scratch/v12-w71917-pnmzw4sn/request-73677690-770a-4f59-bfec-768e6475757e.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W43907234780370946867467612745136318431 already exists; left alone
+grant 0000000a-W43907234780370946867467612745136318431 approve/review/verify/integrate in its own scope
+owner 0000000a-W43907234780370946867467612745136318431 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-pnmzw4sn/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"7b39bf13-66c8-4860-9bc8-fb67764ab5cd": "impl-1", "job-a": "impl-a"}, "jobs": 2, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-pnmzw4sn/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-pnmzw4sn/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-pnmzw4sn/bootstrap-deployment/deployment.json"
+ok
+test_historical_pool_ambiguity_keeps_source_worker_restriction (tests.tools.test_project_source_scaling.ProjectSourceScaling.test_historical_pool_ambiguity_keeps_source_worker_restriction) ... Creation operands retained at /scratch/v12-w71917-c26kipw7/request-6d533ee7-5421-4367-ae71-f083555424cb.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W140802697987317991229372386995159819823 already exists; left alone
+grant 0000000a-W140802697987317991229372386995159819823 approve/review/verify/integrate in its own scope
+owner 0000000a-W140802697987317991229372386995159819823 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-c26kipw7/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"55e313e8-7181-4ecc-9ef9-ba84518827ca": null, "job-a": "impl-a"}, "jobs": 2, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-c26kipw7/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-c26kipw7/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-c26kipw7/bootstrap-deployment/deployment.json"
+ok
+test_interrupted_admission_keeps_original_source_revision (tests.tools.test_project_source_scaling.ProjectSourceScaling.test_interrupted_admission_keeps_original_source_revision) ... Creation operands retained at /scratch/v12-w71917-7zd41nax/request-70be11b4-4b70-4937-b25d-1e048d319f7f.json
+Creation operands retained at /scratch/v12-w71917-7zd41nax/request-7e3193e7-b20b-4e4e-b906-60619c4946d4.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W144371996159711171378390566868483678449 already exists; left alone
+grant 0000000a-W144371996159711171378390566868483678449 approve/review/verify/integrate in its own scope
+owner 0000000a-W144371996159711171378390566868483678449 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-7zd41nax/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"b4604043-6605-4c7a-a2b9-4d8fc32a37c7": "impl-1", "job-a": "impl-a"}, "jobs": 2, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-7zd41nax/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-7zd41nax/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-7zd41nax/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-7zd41nax/request-49d1a7d2-4b80-44e5-873e-66d5679382e1.json
+ok
+test_owner_reassignment_changes_execution_but_not_pinned_project_input (tests.tools.test_project_source_scaling.ProjectSourceScaling.test_owner_reassignment_changes_execution_but_not_pinned_project_input) ... Creation operands retained at /scratch/v12-w71917-kk4fn1yv/request-159467d1-9dd3-4e75-adc1-98bc37ef745c.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W128450966285073356824737116123633335714 already exists; left alone
+grant 0000000a-W128450966285073356824737116123633335714 approve/review/verify/integrate in its own scope
+owner 0000000a-W128450966285073356824737116123633335714 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-kk4fn1yv/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"72dbd41d-0fad-432c-ac1b-48f3b0cf25e1": "impl-a", "job-a": "impl-a"}, "jobs": 2, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-kk4fn1yv/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-kk4fn1yv/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-kk4fn1yv/bootstrap-deployment/deployment.json"
+ok
+test_parked_work_selects_alternate_worker_and_replays_after_restart (tests.tools.test_project_source_scaling.ProjectSourceScaling.test_parked_work_selects_alternate_worker_and_replays_after_restart) ... Creation operands retained at /scratch/v12-w71917-y35n5wp9/nomination.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W262536846039305085389402380699393979610 already exists; left alone
+grant 0000000a-W262536846039305085389402380699393979610 approve/review/verify/integrate in its own scope
+owner 0000000a-W262536846039305085389402380699393979610 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-y35n5wp9/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"ba998ae9-046c-4d6a-a117-d2c12aeac5d9": "impl-1", "job-a": "impl-a"}, "jobs": 2, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-y35n5wp9/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-y35n5wp9/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-y35n5wp9/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-y35n5wp9/nomination.json
+ok
+test_two_to_ten_concurrent_workers_keep_project_revision_and_sticky_assignments (tests.tools.test_project_source_scaling.ProjectSourceScaling.test_two_to_ten_concurrent_workers_keep_project_revision_and_sticky_assignments) ... Creation operands retained at /scratch/v12-w71917-4ur8rq2c/request-dda096bc-7590-4ddd-a1de-922ba7c20ac2.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W333361864371893244275105067148769925982 already exists; left alone
+grant 0000000a-W333361864371893244275105067148769925982 approve/review/verify/integrate in its own scope
+owner 0000000a-W333361864371893244275105067148769925982 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"e1cd9302-9172-4802-a589-af27b3e2a619": "impl-a", "job-a": "impl-a"}, "jobs": 2, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-4ur8rq2c/request-1de50250-ec3a-4fcf-92fd-00e168d7f111.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W333361864371893244275105067148769925982 already exists; left alone
+grant 0000000a-W333361864371893244275105067148769925982 approve/review/verify/integrate in its own scope
+owner 0000000a-W333361864371893244275105067148769925982 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W26429920644830012225175862393081913873 already exists; left alone
+grant 0000000a-W26429920644830012225175862393081913873 approve/review/verify/integrate in its own scope
+owner 0000000a-W26429920644830012225175862393081913873 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"d4e88745-7fee-450c-8276-bb24e5acd78a": "impl-1", "e1cd9302-9172-4802-a589-af27b3e2a619": "impl-a", "job-a": "impl-a"}, "jobs": 3, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-4ur8rq2c/request-0091f2f3-bbe0-4342-8cfa-0cee5c929b4e.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+route impl           -> baton.impl-2
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W333361864371893244275105067148769925982 already exists; left alone
+grant 0000000a-W333361864371893244275105067148769925982 approve/review/verify/integrate in its own scope
+owner 0000000a-W333361864371893244275105067148769925982 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W26429920644830012225175862393081913873 already exists; left alone
+grant 0000000a-W26429920644830012225175862393081913873 approve/review/verify/integrate in its own scope
+owner 0000000a-W26429920644830012225175862393081913873 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W259337678199299942768910745427494317799 already exists; left alone
+grant 0000000a-W259337678199299942768910745427494317799 approve/review/verify/integrate in its own scope
+owner 0000000a-W259337678199299942768910745427494317799 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"d4e88745-7fee-450c-8276-bb24e5acd78a": "impl-1", "d6a9e67c-2d88-40a8-8e2c-cdfbc321f0bf": "impl-2", "e1cd9302-9172-4802-a589-af27b3e2a619": "impl-a", "job-a": "impl-a"}, "jobs": 4, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-2", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-4ur8rq2c/request-9e73a974-edb5-413b-9c1f-5f1fc1a8c0e7.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+route impl           -> baton.impl-2
+route impl           -> baton.impl-3
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W333361864371893244275105067148769925982 already exists; left alone
+grant 0000000a-W333361864371893244275105067148769925982 approve/review/verify/integrate in its own scope
+owner 0000000a-W333361864371893244275105067148769925982 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W26429920644830012225175862393081913873 already exists; left alone
+grant 0000000a-W26429920644830012225175862393081913873 approve/review/verify/integrate in its own scope
+owner 0000000a-W26429920644830012225175862393081913873 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W259337678199299942768910745427494317799 already exists; left alone
+grant 0000000a-W259337678199299942768910745427494317799 approve/review/verify/integrate in its own scope
+owner 0000000a-W259337678199299942768910745427494317799 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W316485059957941590686917180823537629069 already exists; left alone
+grant 0000000a-W316485059957941590686917180823537629069 approve/review/verify/integrate in its own scope
+owner 0000000a-W316485059957941590686917180823537629069 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"5285ca51-8d8e-48e2-8b32-ecc2658bbb62": "impl-3", "d4e88745-7fee-450c-8276-bb24e5acd78a": "impl-1", "d6a9e67c-2d88-40a8-8e2c-cdfbc321f0bf": "impl-2", "e1cd9302-9172-4802-a589-af27b3e2a619": "impl-a", "job-a": "impl-a"}, "jobs": 5, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-2", "impl-3", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-4ur8rq2c/request-232a79eb-7df0-4a73-8427-6f44ff1347b2.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+route impl           -> baton.impl-2
+route impl           -> baton.impl-3
+route impl           -> baton.impl-4
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W333361864371893244275105067148769925982 already exists; left alone
+grant 0000000a-W333361864371893244275105067148769925982 approve/review/verify/integrate in its own scope
+owner 0000000a-W333361864371893244275105067148769925982 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W26429920644830012225175862393081913873 already exists; left alone
+grant 0000000a-W26429920644830012225175862393081913873 approve/review/verify/integrate in its own scope
+owner 0000000a-W26429920644830012225175862393081913873 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W259337678199299942768910745427494317799 already exists; left alone
+grant 0000000a-W259337678199299942768910745427494317799 approve/review/verify/integrate in its own scope
+owner 0000000a-W259337678199299942768910745427494317799 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W316485059957941590686917180823537629069 already exists; left alone
+grant 0000000a-W316485059957941590686917180823537629069 approve/review/verify/integrate in its own scope
+owner 0000000a-W316485059957941590686917180823537629069 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W166624386017109895342262869905781241303 already exists; left alone
+grant 0000000a-W166624386017109895342262869905781241303 approve/review/verify/integrate in its own scope
+owner 0000000a-W166624386017109895342262869905781241303 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"4854c1f0-b339-4e0d-b939-99552ee1b506": "impl-4", "5285ca51-8d8e-48e2-8b32-ecc2658bbb62": "impl-3", "d4e88745-7fee-450c-8276-bb24e5acd78a": "impl-1", "d6a9e67c-2d88-40a8-8e2c-cdfbc321f0bf": "impl-2", "e1cd9302-9172-4802-a589-af27b3e2a619": "impl-a", "job-a": "impl-a"}, "jobs": 6, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-2", "impl-3", "impl-4", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-4ur8rq2c/request-64035783-5726-42d2-a7b0-0bc5ef5aa8f7.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+route impl           -> baton.impl-2
+route impl           -> baton.impl-3
+route impl           -> baton.impl-4
+route impl           -> baton.impl-5
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W333361864371893244275105067148769925982 already exists; left alone
+grant 0000000a-W333361864371893244275105067148769925982 approve/review/verify/integrate in its own scope
+owner 0000000a-W333361864371893244275105067148769925982 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W26429920644830012225175862393081913873 already exists; left alone
+grant 0000000a-W26429920644830012225175862393081913873 approve/review/verify/integrate in its own scope
+owner 0000000a-W26429920644830012225175862393081913873 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W259337678199299942768910745427494317799 already exists; left alone
+grant 0000000a-W259337678199299942768910745427494317799 approve/review/verify/integrate in its own scope
+owner 0000000a-W259337678199299942768910745427494317799 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W316485059957941590686917180823537629069 already exists; left alone
+grant 0000000a-W316485059957941590686917180823537629069 approve/review/verify/integrate in its own scope
+owner 0000000a-W316485059957941590686917180823537629069 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W166624386017109895342262869905781241303 already exists; left alone
+grant 0000000a-W166624386017109895342262869905781241303 approve/review/verify/integrate in its own scope
+owner 0000000a-W166624386017109895342262869905781241303 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W248448676115504817887212763532575828023 already exists; left alone
+grant 0000000a-W248448676115504817887212763532575828023 approve/review/verify/integrate in its own scope
+owner 0000000a-W248448676115504817887212763532575828023 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"4854c1f0-b339-4e0d-b939-99552ee1b506": "impl-4", "5285ca51-8d8e-48e2-8b32-ecc2658bbb62": "impl-3", "64e681e8-8e8f-42ce-83dd-ec04f1955cdf": "impl-5", "d4e88745-7fee-450c-8276-bb24e5acd78a": "impl-1", "d6a9e67c-2d88-40a8-8e2c-cdfbc321f0bf": "impl-2", "e1cd9302-9172-4802-a589-af27b3e2a619": "impl-a", "job-a": "impl-a"}, "jobs": 7, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-2", "impl-3", "impl-4", "impl-5", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-4ur8rq2c/request-55df613e-4386-46f8-9bd4-129cd39cedf3.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+route impl           -> baton.impl-2
+route impl           -> baton.impl-3
+route impl           -> baton.impl-4
+route impl           -> baton.impl-5
+route impl           -> baton.impl-6
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W333361864371893244275105067148769925982 already exists; left alone
+grant 0000000a-W333361864371893244275105067148769925982 approve/review/verify/integrate in its own scope
+owner 0000000a-W333361864371893244275105067148769925982 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W26429920644830012225175862393081913873 already exists; left alone
+grant 0000000a-W26429920644830012225175862393081913873 approve/review/verify/integrate in its own scope
+owner 0000000a-W26429920644830012225175862393081913873 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W259337678199299942768910745427494317799 already exists; left alone
+grant 0000000a-W259337678199299942768910745427494317799 approve/review/verify/integrate in its own scope
+owner 0000000a-W259337678199299942768910745427494317799 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W316485059957941590686917180823537629069 already exists; left alone
+grant 0000000a-W316485059957941590686917180823537629069 approve/review/verify/integrate in its own scope
+owner 0000000a-W316485059957941590686917180823537629069 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W166624386017109895342262869905781241303 already exists; left alone
+grant 0000000a-W166624386017109895342262869905781241303 approve/review/verify/integrate in its own scope
+owner 0000000a-W166624386017109895342262869905781241303 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W248448676115504817887212763532575828023 already exists; left alone
+grant 0000000a-W248448676115504817887212763532575828023 approve/review/verify/integrate in its own scope
+owner 0000000a-W248448676115504817887212763532575828023 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W335513687565777397525448478343599488056 already exists; left alone
+grant 0000000a-W335513687565777397525448478343599488056 approve/review/verify/integrate in its own scope
+owner 0000000a-W335513687565777397525448478343599488056 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"4854c1f0-b339-4e0d-b939-99552ee1b506": "impl-4", "5285ca51-8d8e-48e2-8b32-ecc2658bbb62": "impl-3", "64e681e8-8e8f-42ce-83dd-ec04f1955cdf": "impl-5", "a7805e99-9f08-4826-8928-94ae5edc9625": "impl-6", "d4e88745-7fee-450c-8276-bb24e5acd78a": "impl-1", "d6a9e67c-2d88-40a8-8e2c-cdfbc321f0bf": "impl-2", "e1cd9302-9172-4802-a589-af27b3e2a619": "impl-a", "job-a": "impl-a"}, "jobs": 8, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-2", "impl-3", "impl-4", "impl-5", "impl-6", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-4ur8rq2c/request-196a16ed-97b4-4f21-b09d-92b5dc686203.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+route impl           -> baton.impl-2
+route impl           -> baton.impl-3
+route impl           -> baton.impl-4
+route impl           -> baton.impl-5
+route impl           -> baton.impl-6
+route impl           -> baton.impl-7
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W333361864371893244275105067148769925982 already exists; left alone
+grant 0000000a-W333361864371893244275105067148769925982 approve/review/verify/integrate in its own scope
+owner 0000000a-W333361864371893244275105067148769925982 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W26429920644830012225175862393081913873 already exists; left alone
+grant 0000000a-W26429920644830012225175862393081913873 approve/review/verify/integrate in its own scope
+owner 0000000a-W26429920644830012225175862393081913873 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W259337678199299942768910745427494317799 already exists; left alone
+grant 0000000a-W259337678199299942768910745427494317799 approve/review/verify/integrate in its own scope
+owner 0000000a-W259337678199299942768910745427494317799 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W316485059957941590686917180823537629069 already exists; left alone
+grant 0000000a-W316485059957941590686917180823537629069 approve/review/verify/integrate in its own scope
+owner 0000000a-W316485059957941590686917180823537629069 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W166624386017109895342262869905781241303 already exists; left alone
+grant 0000000a-W166624386017109895342262869905781241303 approve/review/verify/integrate in its own scope
+owner 0000000a-W166624386017109895342262869905781241303 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W248448676115504817887212763532575828023 already exists; left alone
+grant 0000000a-W248448676115504817887212763532575828023 approve/review/verify/integrate in its own scope
+owner 0000000a-W248448676115504817887212763532575828023 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W335513687565777397525448478343599488056 already exists; left alone
+grant 0000000a-W335513687565777397525448478343599488056 approve/review/verify/integrate in its own scope
+owner 0000000a-W335513687565777397525448478343599488056 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W27195599148250086919209272622370924384 already exists; left alone
+grant 0000000a-W27195599148250086919209272622370924384 approve/review/verify/integrate in its own scope
+owner 0000000a-W27195599148250086919209272622370924384 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"4854c1f0-b339-4e0d-b939-99552ee1b506": "impl-4", "5285ca51-8d8e-48e2-8b32-ecc2658bbb62": "impl-3", "64e681e8-8e8f-42ce-83dd-ec04f1955cdf": "impl-5", "a7805e99-9f08-4826-8928-94ae5edc9625": "impl-6", "b6428061-5cd5-414c-8eee-000b1e63b288": "impl-7", "d4e88745-7fee-450c-8276-bb24e5acd78a": "impl-1", "d6a9e67c-2d88-40a8-8e2c-cdfbc321f0bf": "impl-2", "e1cd9302-9172-4802-a589-af27b3e2a619": "impl-a", "job-a": "impl-a"}, "jobs": 9, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-2", "impl-3", "impl-4", "impl-5", "impl-6", "impl-7", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-4ur8rq2c/request-ccd422d3-ac09-4ec8-9af7-4753ac289578.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+route impl           -> baton.impl-2
+route impl           -> baton.impl-3
+route impl           -> baton.impl-4
+route impl           -> baton.impl-5
+route impl           -> baton.impl-6
+route impl           -> baton.impl-7
+route impl           -> baton.impl-8
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W333361864371893244275105067148769925982 already exists; left alone
+grant 0000000a-W333361864371893244275105067148769925982 approve/review/verify/integrate in its own scope
+owner 0000000a-W333361864371893244275105067148769925982 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W26429920644830012225175862393081913873 already exists; left alone
+grant 0000000a-W26429920644830012225175862393081913873 approve/review/verify/integrate in its own scope
+owner 0000000a-W26429920644830012225175862393081913873 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W259337678199299942768910745427494317799 already exists; left alone
+grant 0000000a-W259337678199299942768910745427494317799 approve/review/verify/integrate in its own scope
+owner 0000000a-W259337678199299942768910745427494317799 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W316485059957941590686917180823537629069 already exists; left alone
+grant 0000000a-W316485059957941590686917180823537629069 approve/review/verify/integrate in its own scope
+owner 0000000a-W316485059957941590686917180823537629069 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W166624386017109895342262869905781241303 already exists; left alone
+grant 0000000a-W166624386017109895342262869905781241303 approve/review/verify/integrate in its own scope
+owner 0000000a-W166624386017109895342262869905781241303 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W248448676115504817887212763532575828023 already exists; left alone
+grant 0000000a-W248448676115504817887212763532575828023 approve/review/verify/integrate in its own scope
+owner 0000000a-W248448676115504817887212763532575828023 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W335513687565777397525448478343599488056 already exists; left alone
+grant 0000000a-W335513687565777397525448478343599488056 approve/review/verify/integrate in its own scope
+owner 0000000a-W335513687565777397525448478343599488056 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W27195599148250086919209272622370924384 already exists; left alone
+grant 0000000a-W27195599148250086919209272622370924384 approve/review/verify/integrate in its own scope
+owner 0000000a-W27195599148250086919209272622370924384 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W141057896247713397120369873644373341051 already exists; left alone
+grant 0000000a-W141057896247713397120369873644373341051 approve/review/verify/integrate in its own scope
+owner 0000000a-W141057896247713397120369873644373341051 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"4854c1f0-b339-4e0d-b939-99552ee1b506": "impl-4", "5285ca51-8d8e-48e2-8b32-ecc2658bbb62": "impl-3", "64e681e8-8e8f-42ce-83dd-ec04f1955cdf": "impl-5", "67848984-bba9-4745-ab1f-bc02ce1ea1f4": "impl-8", "a7805e99-9f08-4826-8928-94ae5edc9625": "impl-6", "b6428061-5cd5-414c-8eee-000b1e63b288": "impl-7", "d4e88745-7fee-450c-8276-bb24e5acd78a": "impl-1", "d6a9e67c-2d88-40a8-8e2c-cdfbc321f0bf": "impl-2", "e1cd9302-9172-4802-a589-af27b3e2a619": "impl-a", "job-a": "impl-a"}, "jobs": 10, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-2", "impl-3", "impl-4", "impl-5", "impl-6", "impl-7", "impl-8", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-4ur8rq2c/request-701eb3a7-bf7f-41c7-bb0a-883f4f8c5d88.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+route impl           -> baton.impl-2
+route impl           -> baton.impl-3
+route impl           -> baton.impl-4
+route impl           -> baton.impl-5
+route impl           -> baton.impl-6
+route impl           -> baton.impl-7
+route impl           -> baton.impl-8
+route impl           -> baton.impl-9
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W333361864371893244275105067148769925982 already exists; left alone
+grant 0000000a-W333361864371893244275105067148769925982 approve/review/verify/integrate in its own scope
+owner 0000000a-W333361864371893244275105067148769925982 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W26429920644830012225175862393081913873 already exists; left alone
+grant 0000000a-W26429920644830012225175862393081913873 approve/review/verify/integrate in its own scope
+owner 0000000a-W26429920644830012225175862393081913873 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W259337678199299942768910745427494317799 already exists; left alone
+grant 0000000a-W259337678199299942768910745427494317799 approve/review/verify/integrate in its own scope
+owner 0000000a-W259337678199299942768910745427494317799 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W316485059957941590686917180823537629069 already exists; left alone
+grant 0000000a-W316485059957941590686917180823537629069 approve/review/verify/integrate in its own scope
+owner 0000000a-W316485059957941590686917180823537629069 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W166624386017109895342262869905781241303 already exists; left alone
+grant 0000000a-W166624386017109895342262869905781241303 approve/review/verify/integrate in its own scope
+owner 0000000a-W166624386017109895342262869905781241303 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W248448676115504817887212763532575828023 already exists; left alone
+grant 0000000a-W248448676115504817887212763532575828023 approve/review/verify/integrate in its own scope
+owner 0000000a-W248448676115504817887212763532575828023 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W335513687565777397525448478343599488056 already exists; left alone
+grant 0000000a-W335513687565777397525448478343599488056 approve/review/verify/integrate in its own scope
+owner 0000000a-W335513687565777397525448478343599488056 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W27195599148250086919209272622370924384 already exists; left alone
+grant 0000000a-W27195599148250086919209272622370924384 approve/review/verify/integrate in its own scope
+owner 0000000a-W27195599148250086919209272622370924384 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W141057896247713397120369873644373341051 already exists; left alone
+grant 0000000a-W141057896247713397120369873644373341051 approve/review/verify/integrate in its own scope
+owner 0000000a-W141057896247713397120369873644373341051 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W87631722712093747173464250727242066692 already exists; left alone
+grant 0000000a-W87631722712093747173464250727242066692 approve/review/verify/integrate in its own scope
+owner 0000000a-W87631722712093747173464250727242066692 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"4854c1f0-b339-4e0d-b939-99552ee1b506": "impl-4", "5285ca51-8d8e-48e2-8b32-ecc2658bbb62": "impl-3", "64e681e8-8e8f-42ce-83dd-ec04f1955cdf": "impl-5", "67848984-bba9-4745-ab1f-bc02ce1ea1f4": "impl-8", "812fd428-1e25-4de3-a87b-d37e9a7ff2dd": "impl-9", "a7805e99-9f08-4826-8928-94ae5edc9625": "impl-6", "b6428061-5cd5-414c-8eee-000b1e63b288": "impl-7", "d4e88745-7fee-450c-8276-bb24e5acd78a": "impl-1", "d6a9e67c-2d88-40a8-8e2c-cdfbc321f0bf": "impl-2", "e1cd9302-9172-4802-a589-af27b3e2a619": "impl-a", "job-a": "impl-a"}, "jobs": 11, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-2", "impl-3", "impl-4", "impl-5", "impl-6", "impl-7", "impl-8", "impl-9", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-4ur8rq2c/request-f1c11d86-471b-44f7-a065-fcd5277a40ae.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+route impl           -> baton.impl-2
+route impl           -> baton.impl-3
+route impl           -> baton.impl-4
+route impl           -> baton.impl-5
+route impl           -> baton.impl-6
+route impl           -> baton.impl-7
+route impl           -> baton.impl-8
+route impl           -> baton.impl-9
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W333361864371893244275105067148769925982 already exists; left alone
+grant 0000000a-W333361864371893244275105067148769925982 approve/review/verify/integrate in its own scope
+owner 0000000a-W333361864371893244275105067148769925982 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W26429920644830012225175862393081913873 already exists; left alone
+grant 0000000a-W26429920644830012225175862393081913873 approve/review/verify/integrate in its own scope
+owner 0000000a-W26429920644830012225175862393081913873 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W259337678199299942768910745427494317799 already exists; left alone
+grant 0000000a-W259337678199299942768910745427494317799 approve/review/verify/integrate in its own scope
+owner 0000000a-W259337678199299942768910745427494317799 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W316485059957941590686917180823537629069 already exists; left alone
+grant 0000000a-W316485059957941590686917180823537629069 approve/review/verify/integrate in its own scope
+owner 0000000a-W316485059957941590686917180823537629069 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W166624386017109895342262869905781241303 already exists; left alone
+grant 0000000a-W166624386017109895342262869905781241303 approve/review/verify/integrate in its own scope
+owner 0000000a-W166624386017109895342262869905781241303 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W248448676115504817887212763532575828023 already exists; left alone
+grant 0000000a-W248448676115504817887212763532575828023 approve/review/verify/integrate in its own scope
+owner 0000000a-W248448676115504817887212763532575828023 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W335513687565777397525448478343599488056 already exists; left alone
+grant 0000000a-W335513687565777397525448478343599488056 approve/review/verify/integrate in its own scope
+owner 0000000a-W335513687565777397525448478343599488056 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W27195599148250086919209272622370924384 already exists; left alone
+grant 0000000a-W27195599148250086919209272622370924384 approve/review/verify/integrate in its own scope
+owner 0000000a-W27195599148250086919209272622370924384 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W141057896247713397120369873644373341051 already exists; left alone
+grant 0000000a-W141057896247713397120369873644373341051 approve/review/verify/integrate in its own scope
+owner 0000000a-W141057896247713397120369873644373341051 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W87631722712093747173464250727242066692 already exists; left alone
+grant 0000000a-W87631722712093747173464250727242066692 approve/review/verify/integrate in its own scope
+owner 0000000a-W87631722712093747173464250727242066692 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W52803050153395511412259799766370369012 already exists; left alone
+grant 0000000a-W52803050153395511412259799766370369012 approve/review/verify/integrate in its own scope
+owner 0000000a-W52803050153395511412259799766370369012 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"4854c1f0-b339-4e0d-b939-99552ee1b506": "impl-4", "5285ca51-8d8e-48e2-8b32-ecc2658bbb62": "impl-3", "565ba6b3-613e-415f-b55a-09da89e3cb22": "impl-a", "64e681e8-8e8f-42ce-83dd-ec04f1955cdf": "impl-5", "67848984-bba9-4745-ab1f-bc02ce1ea1f4": "impl-8", "812fd428-1e25-4de3-a87b-d37e9a7ff2dd": "impl-9", "a7805e99-9f08-4826-8928-94ae5edc9625": "impl-6", "b6428061-5cd5-414c-8eee-000b1e63b288": "impl-7", "d4e88745-7fee-450c-8276-bb24e5acd78a": "impl-1", "d6a9e67c-2d88-40a8-8e2c-cdfbc321f0bf": "impl-2", "e1cd9302-9172-4802-a589-af27b3e2a619": "impl-a", "job-a": "impl-a"}, "jobs": 12, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-2", "impl-3", "impl-4", "impl-5", "impl-6", "impl-7", "impl-8", "impl-9", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-4ur8rq2c/bootstrap-deployment/deployment.json"
+ok
+test_unpinned_direct_jobs_reserve_distinct_private_lines (tests.tools.test_project_source_scaling.ProjectSourceScaling.test_unpinned_direct_jobs_reserve_distinct_private_lines) ... Creation operands retained at /scratch/v12-w71917-bexdal3r/request-16c6fe95-cb91-44db-b742-389f0f0575ef.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W287963526075605820749661114640808144273 already exists; left alone
+grant 0000000a-W287963526075605820749661114640808144273 approve/review/verify/integrate in its own scope
+owner 0000000a-W287963526075605820749661114640808144273 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-bexdal3r/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"118820d5-eb9b-416f-9976-2e8cbf88842d": null, "job-a": "impl-a"}, "jobs": 2, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-bexdal3r/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-bexdal3r/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-bexdal3r/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-bexdal3r/request-cd944c96-58ba-43db-bcc9-0bf763a12013.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W287963526075605820749661114640808144273 already exists; left alone
+grant 0000000a-W287963526075605820749661114640808144273 approve/review/verify/integrate in its own scope
+owner 0000000a-W287963526075605820749661114640808144273 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W228528700919615903793797811907385116866 already exists; left alone
+grant 0000000a-W228528700919615903793797811907385116866 approve/review/verify/integrate in its own scope
+owner 0000000a-W228528700919615903793797811907385116866 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-bexdal3r/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"118820d5-eb9b-416f-9976-2e8cbf88842d": null, "fb6d35b3-b1c1-47c0-822f-948970c3d04b": null, "job-a": "impl-a"}, "jobs": 3, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-bexdal3r/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-bexdal3r/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-bexdal3r/bootstrap-deployment/deployment.json"
+ok
+test_unpinned_nomination_uses_idle_worker_then_waits_across_restart (tests.tools.test_project_source_scaling.ProjectSourceScaling.test_unpinned_nomination_uses_idle_worker_then_waits_across_restart) ... Creation operands retained at /scratch/v12-w71917-vjsc3nrl/request-c5b5d0ad-2fe0-4c8c-b5c9-be4dbb3de326.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W152014678454569059734798992365625724050 already exists; left alone
+grant 0000000a-W152014678454569059734798992365625724050 approve/review/verify/integrate in its own scope
+owner 0000000a-W152014678454569059734798992365625724050 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-vjsc3nrl/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"17a5c28b-957a-409d-8783-2ba281fc0265": "impl-a", "job-a": "impl-a"}, "jobs": 2, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-vjsc3nrl/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-vjsc3nrl/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-vjsc3nrl/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-vjsc3nrl/nomination.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W152014678454569059734798992365625724050 already exists; left alone
+grant 0000000a-W152014678454569059734798992365625724050 approve/review/verify/integrate in its own scope
+owner 0000000a-W152014678454569059734798992365625724050 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W74157636757386956878674652354746681319 already exists; left alone
+grant 0000000a-W74157636757386956878674652354746681319 approve/review/verify/integrate in its own scope
+owner 0000000a-W74157636757386956878674652354746681319 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-vjsc3nrl/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"17a5c28b-957a-409d-8783-2ba281fc0265": "impl-a", "c861a9e1-c9be-49c4-8a39-9704b90b4869": null, "job-a": "impl-a"}, "jobs": 3, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-vjsc3nrl/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-vjsc3nrl/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-vjsc3nrl/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-vjsc3nrl/request-31a8a333-591e-4815-90e4-f52ea3adc8be.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W152014678454569059734798992365625724050 already exists; left alone
+grant 0000000a-W152014678454569059734798992365625724050 approve/review/verify/integrate in its own scope
+owner 0000000a-W152014678454569059734798992365625724050 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W74157636757386956878674652354746681319 already exists; left alone
+grant 0000000a-W74157636757386956878674652354746681319 approve/review/verify/integrate in its own scope
+owner 0000000a-W74157636757386956878674652354746681319 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W244616899635252968483207090208691181452 already exists; left alone
+grant 0000000a-W244616899635252968483207090208691181452 approve/review/verify/integrate in its own scope
+owner 0000000a-W244616899635252968483207090208691181452 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-vjsc3nrl/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"17a5c28b-957a-409d-8783-2ba281fc0265": "impl-a", "b5d7437c-9b33-4752-8a35-3dd199179406": null, "c861a9e1-c9be-49c4-8a39-9704b90b4869": null, "job-a": "impl-a"}, "jobs": 4, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-vjsc3nrl/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-vjsc3nrl/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-vjsc3nrl/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-vjsc3nrl/request-17fe21d3-5b83-4617-b0d2-d43247132926.json
+authority 0000000a...    reused from this root's record
+route impl           -> baton.impl-a
+route rview          -> baton.reviewer
+route integration    -> baton.integrator
+route impl           -> baton.impl-1
+work  0000000a-W1    already exists; left alone
+grant 0000000a-W1    approve/review/verify/integrate in its own scope
+owner 0000000a-W1    approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W152014678454569059734798992365625724050 already exists; left alone
+grant 0000000a-W152014678454569059734798992365625724050 approve/review/verify/integrate in its own scope
+owner 0000000a-W152014678454569059734798992365625724050 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W74157636757386956878674652354746681319 already exists; left alone
+grant 0000000a-W74157636757386956878674652354746681319 approve/review/verify/integrate in its own scope
+owner 0000000a-W74157636757386956878674652354746681319 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W244616899635252968483207090208691181452 already exists; left alone
+grant 0000000a-W244616899635252968483207090208691181452 approve/review/verify/integrate in its own scope
+owner 0000000a-W244616899635252968483207090208691181452 approve/integrate/close/start-phase in its own scope; no verify or review grant
+work  0000000a-W195330363465031901608473977889008717420 already exists; left alone
+grant 0000000a-W195330363465031901608473977889008717420 approve/review/verify/integrate in its own scope
+owner 0000000a-W195330363465031901608473977889008717420 approve/integrate/close/start-phase in its own scope; no verify or review grant
+target                already established; left alone
+configuration /scratch/v12-w71917-vjsc3nrl/bootstrap-deployment/deployment.json
+capacity      {"job_affinity": {"17a5c28b-957a-409d-8783-2ba281fc0265": "impl-a", "b5d7437c-9b33-4752-8a35-3dd199179406": null, "c861a9e1-c9be-49c4-8a39-9704b90b4869": null, "d1102322-1639-4101-8e7a-b6a243d1bd73": "impl-a", "job-a": "impl-a"}, "jobs": 5, "note": "each Job binds a project pool or pinned producer, one Work, one declared base and one canonical target; Jobs sharing a canonical target are serialized at integration by the accepted composition, so this is configured capacity rather than a concurrency guarantee", "schema": "baton.v12.stage-execution-deployment/2", "targets": ["target-1"], "workers_by_role": {"implementation": ["impl-1", "impl-a"], "integration": ["integ-a"], "review": ["review-a"]}}
+no Job was submitted and nothing was executed
+
+Now export these and run `just start` from v12/:
+
+export BATON_V12_JOB_STORE="/scratch/v12-w71917-vjsc3nrl/bootstrap-deployment/db/jobs.sqlite3"
+export BATON_V12_CONTROL_STORE="/scratch/v12-w71917-vjsc3nrl/bootstrap-deployment/db/control.sqlite3"
+export BATON_V12_AUTHORITY_UUID="0000000a000000000000000000000000"
+export BATON_V12_STAGE_EXECUTION_CONFIG="/scratch/v12-w71917-vjsc3nrl/bootstrap-deployment/deployment.json"
+Creation operands retained at /scratch/v12-w71917-vjsc3nrl/nomination.json
+ok
+
+----------------------------------------------------------------------
+Ran 23 tests in 54.725s
+
+OK

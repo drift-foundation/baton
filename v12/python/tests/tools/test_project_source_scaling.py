@@ -199,6 +199,98 @@ class ProjectSourceScaling(test_connected_startup.ConnectedStartupCase):
         self.assertEqual(len({o['attempt_id'] for o in observations}), len(receipts))
         return observations
 
+    def test_unpinned_nomination_uses_idle_worker_then_waits_across_restart(self):
+        held = self.deployment()
+        first = self.create_on('impl-a')
+        initial = self.running(held, [first])[0]
+        self.capture_pair()
+        nominated = self.start()
+        observed = self.running(held, [first, nominated])
+        self.assertEqual(observed[0], initial)
+        self.assertEqual(observed[1]['worker_id'], 'impl-1')
+        self.assertEqual(observed[1]['work_id'], self.captures[1]['work_id'])
+        # This worker's installed source is an unrelated empty directory.
+        # It must execute the registered project, not substitute its checkout.
+        self.assertNotEqual(next(w['deployment']['nominated_source'] for w in
+            self.configuration()['workers'] if w['worker_id'] == 'impl-1'), self.source)
+        self.assertTrue(creation.project_pool_of(held['jobs'], nominated['job_id']))
+        before = copy.deepcopy(scheduler.allocation_rows(held['jobs']))
+        queued = self.answered(job_id=str(uuid4()), project=self.creation_project)
+        pinned = self.create_on('impl-a')
+        self.adopted(held)
+        self.ticked(held, rounds=3)
+        self.assertEqual(scheduler.allocation_rows(held['jobs']), before)
+        self.assertIsNone(scheduler.role_assignment(held['jobs'], queued['job_id'], 'implementation'))
+        self.assertFalse(creation.project_pool_of(held['jobs'], pinned['job_id']))
+        self.assertEqual(self.start(), nominated)
+        self.assertEqual(len(self.engine.starts), 2)
+        # Recovery-required capacity remains occupied after manager restart.
+        scheduler.require_recovery(held['jobs'], observed[1]['attempt_id'])
+        self.adopted(held)
+        self.ticked(held, rounds=2)
+        self.assertIsNone(scheduler.role_assignment(held['jobs'], queued['job_id'], 'implementation'))
+        self.assertEqual(len(self.engine.starts), 2)
+        for item in observed:
+            self.assertEqual(scheduler.role_assignment(held['jobs'], item['job_id'], 'implementation')['worker_id'], item['worker_id'])
+
+    def test_unpinned_direct_jobs_reserve_distinct_private_lines(self):
+        held = self.deployment()
+        receipts = [self.answered(job_id=str(uuid4()), project=self.creation_project) for _ in range(2)]
+        observed = self.running(held, receipts)
+        self.assertEqual({one['worker_id'] for one in observed}, {'impl-a', 'impl-1'})
+        self.assertEqual(len(self.engine.starts), 2)
+        assignments = copy.deepcopy(scheduler.allocation_rows(held['jobs']))
+        self.adopted(held)
+        self.ticked(held, rounds=2)
+        self.assertEqual(scheduler.allocation_rows(held['jobs']), assignments)
+        self.assertEqual(len(self.engine.starts), 2)
+        for item in observed:
+            self._turn_worker = item['worker_id']
+            self.assertEqual(self.turn(held, 'implementation', item['attempt_id'], item['job_id']), 0)
+        self.assertEqual(len(self.produced), 2)
+
+    def test_owner_reassignment_changes_execution_but_not_pinned_project_input(self):
+        from baton_v12.job_manager import episodes, submission
+        from tools import worker_assignment
+        held = self.deployment()
+        receipt = self.create_on('impl-a')
+        self.adopted(held)
+        job = receipt['job_id']
+        stage = next(s for s in submission.stages_of(held['jobs'], job) if s['kind'] == 'implementation')
+        attempt = episodes.attempting(stage, episodes.live_of(held['jobs'], stage['stage_id']))
+        allocation = scheduler.reserve(held['jobs'], attempt, excluded={'worker_ids': ['impl-1']})
+        scheduler.release(held['jobs'], allocation['assignment_id'], 'offer-settled-without-execution')
+        source = creation.project_source_of(held['jobs'], job)
+        worker_assignment.reassign(instance.layout(self.state)['instance'], job_id=job,
+            role='implementation', worker_id='impl-1', expected_worker_id='impl-a',
+            operation_id='owner-reassign-implementation', clock=lambda: '2026-09-02T00:00:00.000Z')
+        from tools import stage_execution
+        _, workers = stage_execution._job_workers(held['composed'].deployment, stage)
+        self.assertEqual([w['worker_id'] for w in workers], ['impl-1'])
+        self.assertEqual(creation.project_source_of(held['jobs'], job), source)
+        self.assertEqual(held['composed'].deployment.binding_for(job)['source_worker_id'], 'impl-a')
+
+    def test_historical_pool_ambiguity_keeps_source_worker_restriction(self):
+        from tools import stage_execution
+        held = self.deployment()
+        receipt = self.answered(job_id=str(uuid4()), project=self.creation_project)
+        self.adopted(held)
+        binding = held['composed'].deployment.binding_for(receipt['job_id'])
+        from baton_v12.job_manager import submission, native_handoffs
+        stage = next(s for s in submission.stages_of(held['jobs'], receipt['job_id']) if s['kind'] == 'implementation')
+        legacy = dict(binding)
+        legacy.pop('project_pool')
+        workers = stage_execution.servable_workers(held['composed'].deployment.given, legacy, stage,
+            submission.job_of(held['jobs'], receipt['job_id']), creation.job_task_of(held['jobs'], receipt['job_id']),
+            template_version=native_handoffs.template_of(held['jobs'], receipt['job_id']))
+        self.assertEqual([w['worker_id'] for w in workers], [binding['source_worker_id']])
+        # Removing or adding pool semantics in configuration cannot reinterpret
+        # the retained admission, even before a first allocation exists.
+        with mock.patch.object(held['composed'].deployment, 'binding_for', return_value=legacy):
+            with self.assertRaisesRegex(ContractRefusal, 'execution selection'):
+                stage_execution._job_workers(held['composed'].deployment, stage)
+        self.assertEqual(self.engine.starts, [])
+
     def test_two_to_ten_concurrent_workers_keep_project_revision_and_sticky_assignments(self):
         held = self.deployment()
         receipts = [self.create_on(w) for w in ('impl-a', 'impl-1')]

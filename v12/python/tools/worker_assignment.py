@@ -39,8 +39,12 @@ def reassign(selector_path, *, job_id, role, worker_id, expected_worker_id, oper
         binding = next((b for b in given["job_bindings"] if b["job_id"] in (None, job_id)), None)
         if binding is None:
             raise ContractRefusal("refused", "precondition", "reassignment Job has no installed binding")
+        if (creation.project_source_of(jobs, job_id) != binding.get("project_source")
+                or creation.project_pool_of(jobs, job_id) != binding.get("project_pool", False)):
+            raise ContractRefusal("refused", "precondition", "deployment differs from retained project admission")
         compatible = stage_execution.servable_workers(given, binding, stage, submission.job_of(jobs, job_id),
-            creation.job_task_of(jobs, job_id), template_version=native_handoffs.template_of(jobs, job_id))
+            creation.job_task_of(jobs, job_id), template_version=native_handoffs.template_of(jobs, job_id),
+            execution_worker=worker_id if binding.get("project_source") else None)
         keeping = {w['worker_id'] for w in compatible}
         excluded = {'worker_ids': [w['worker_id'] for w in given['workers'] if w['worker_id'] not in keeping]}
         return scheduler.reassign(jobs, **operands, excluded=excluded, expected_generation=generation["generation"])

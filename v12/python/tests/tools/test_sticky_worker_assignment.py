@@ -163,6 +163,15 @@ class Admission(serving.ServingCase):
     def options(self, profiles):
         return ['--implementation-worker', 'impl-a', '--review-profile', profiles[0], '--review-profile', profiles[1], '--provider-diversity', 'preferred']
 
+    def test_default_creation_freezes_all_distinct_eligible_profiles(self):
+        profiles = self.mixed_pool()
+        result = self.command('Pool profiles', 'Use the qualified project pool')
+        self.assertEqual(result.code, 0, result.err)
+        jobs, _ = self.rows()
+        review = next(s for s in submission.stages_of(jobs, result.said['job_id']) if s['kind'] == 'review')
+        self.assertEqual({p['profile_name'] for p in review['eligible_profiles']}, set(profiles))
+        self.assertEqual(self.command('Pool profiles', 'Use the qualified project pool').said, result.said)
+
     def test_direct_mixed_creation_exact_replay_and_frozen_profiles(self):
         profiles = self.mixed_pool()
         result = self.command('Mixed', 'Select a compatible reviewer', *self.options(profiles))
@@ -187,7 +196,7 @@ class Admission(serving.ServingCase):
         self.engine = serving.SERVING['engine'] = lifecycle._ConcurrentEngine()
         serving.SERVING['credential_provider'] = lambda provider, reference: b'synthetic-shared-subscription'
         def script():
-            commands = [('shared-' + suffix, 'Independent task ' + suffix, '--implementation-worker', 'impl-' + suffix) for suffix in ('a', 'b')]
+            commands = [('shared-' + suffix, 'Independent task ' + suffix) for suffix in ('a', 'b')]
             answers = self.together(*commands)
             for answer in answers:
                 self.assertEqual(answer.code, 0, answer.err)

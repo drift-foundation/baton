@@ -19,7 +19,7 @@ import json
 from pathlib import Path
 
 from baton_v12.contracts import ContractRefusal
-from baton_v12.contracts.errors import name_value, path_value
+from baton_v12.contracts.errors import name_value
 from baton_v12.contracts.manifest import job_input_identity
 
 from tools.fresh_attempt_ports import (BindingRefusal, DeploymentBinding,
@@ -124,13 +124,6 @@ class DeploymentDerivation:
                 found = [worker for worker in found if worker["worker_id"] == producer]
                 if not found:
                     raise BindingRefusal(f"no configured implementation worker named {producer!r}")
-            elif kind == "implementation" and selection is not None and len(found) > 1:
-                workers = sorted(worker["worker_id"] for worker in found)
-                choices = ", ".join(path_value(worker) for worker in workers[:3])
-                if len(workers) > 3:
-                    choices += f" and {len(workers) - 3} more"
-                raise ImplementationWorkerRequired(
-                    f"Choose an implementation worker ({choices}) with --implementation-worker WORKER_ID.")
             if not found:
                 raise BindingRefusal(
                     f"this instance configures no {kind!r} worker, and a Job "
@@ -213,9 +206,9 @@ class DeploymentDerivation:
         # composed pool; each stage is still served from its own worker's
         # held deployment (`_served_deployment`), and the Job records its
         # producer's, which is the one `_correspondent` compares against.
-        installed_manifest = json.loads(self._agreed(
-            {"implementation": lanes["implementation"]}, self._manifest_of,
-            "the producer's installed input manifest"))
+        # Job input identity and task bytes already agree across the lanes.
+        # Runtime/profile fields legitimately differ; each executor uses its own.
+        installed_manifest = json.loads(self._manifest_of(sorted(lanes["implementation"], key=lambda one: one["worker_id"])[0]))
         # THE WORK IS THIS PORT'S OWN ANSWER and is added here rather than
         # asked of the caller. A creation that had to learn the Work before it
         # could compose a selection would have to call this port twice --
@@ -291,10 +284,13 @@ class DeploymentDerivation:
         return next(iter(seen))
 
     def _profile_choices(self, kind, found, choices, diversity):
-        if kind not in choices:
+        profiles = sorted({(one["deployment"]["profile_name"], one["deployment"]["profile_digest"]) for one in found})
+        if len({name for name, value in profiles}) != len(profiles):
+            # A name with conflicting bytes is ambiguous, not another choice.
+            self._profile(kind, found)
+        if kind not in choices and len(profiles) == 1:
             answer = self._profile(kind, found)
         else:
-            profiles = sorted({(one["deployment"]["profile_name"], one["deployment"]["profile_digest"]) for one in found})
             entries = [dict(profile_name=name, profile_digest=value) for name, value in profiles]
             answer = dict(entries[0], eligible_profiles=entries)
         if kind == "review" and diversity is not None:
@@ -344,12 +340,12 @@ class NewJobBinding(DeploymentBinding):
     instance.
     """
 
-    def create_binding(self, job_id, *, work_id, template_version, implementation_worker=None, work_selection=None, project_source=None):
+    def create_binding(self, job_id, *, work_id, template_version, implementation_worker=None, work_selection=None, project_source=None, project_pool=False):
         with self._publishing():
             return self._create(job_id, work_id=work_id,
-                                template_version=template_version, implementation_worker=implementation_worker, work_selection=work_selection, project_source=project_source)
+                                template_version=template_version, implementation_worker=implementation_worker, work_selection=work_selection, project_source=project_source, project_pool=project_pool)
 
-    def _create(self, job_id, *, work_id, template_version, implementation_worker=None, work_selection=None, project_source=None):
+    def _create(self, job_id, *, work_id, template_version, implementation_worker=None, work_selection=None, project_source=None, project_pool=False):
         import sys
 
         from tools import bootstrap
@@ -358,6 +354,8 @@ class NewJobBinding(DeploymentBinding):
         # may have published exactly this.
         existing = self.binding_of(job_id)
         if existing is not None:
+            if existing.get("project_pool", False) != project_pool:
+                raise BindingRefusal("Job execution selection differs from retained binding")
             if existing.get("project_source") != project_source:
                 raise BindingRefusal("Job project source differs from retained binding")
             if implementation_worker is not None and existing["source_worker_id"] != implementation_worker:
@@ -389,6 +387,8 @@ class NewJobBinding(DeploymentBinding):
             # interrupted publication, finished by preparing the document it
             # already describes rather than by appending a second entry.
             fresh = [one for one in jobs if one.get("job_id") == job_id][0]
+            if fresh.get("project_pool", False) != project_pool:
+                raise BindingRefusal("installed Job execution selection differs from retained admission")
             if implementation_worker is not None and fresh.get("source_worker_id") != implementation_worker:
                 raise BindingRefusal(f"installed Job {job_id!r} names another implementation worker")
             if fresh.get("project_source") != project_source:
@@ -405,6 +405,8 @@ class NewJobBinding(DeploymentBinding):
             document = dict(document,
                             jobs=jobs + [self._entry(document, jobs, job_id,
                                                      work_id, implementation_worker)])
+        if project_pool:
+            document = dict(document, jobs=[dict(one, project_pool=True) if one["job_id"] == job_id else one for one in document["jobs"]])
         if project_source is not None:
             document = dict(document, jobs=[dict(one, project_source=project_source,
                 line_declared_base=project_source["revision"]) if one["job_id"] == job_id else one for one in document["jobs"]])
@@ -468,13 +470,10 @@ class NewJobBinding(DeploymentBinding):
 
     @staticmethod
     def _producer(document, jobs):
-        """Which installed worker is this Job's producer.
+        """Configuration anchor; execution selection is separately recorded.
 
-        `servable_workers` narrows the implementation lane to
-        `binding["source_worker_id"]` BY IDENTITY -- "a Job names its
-        producer, and another worker that merely agrees on every digest is
-        still some other Job's source" -- so this member decides whether the
-        created Job's implementation stage can be served at all.
+        Historical Jobs still use this identity as their execution restriction.
+        For new project-pool Jobs it only locates installed task/test settings.
         """
         for one in jobs:
             if one.get("source_worker_id") not in (None, ""):
@@ -483,13 +482,11 @@ class NewJobBinding(DeploymentBinding):
 
         found = [one for one in bootstrap.workers_of(document)
                  if one.get("role") == "implementation"]
-        if len(found) != 1:
-            raise BindingRefusal(
-                f"this instance's install document names {len(found)} "
-                f"implementation workers and a created Job names exactly one "
-                f"producer; the implementation lane is narrowed to that "
-                f"worker by identity, so this port will not choose which")
-        return found[0]["worker_id"]
+        if not found:
+            raise BindingRefusal("no configured implementation worker")
+        # Source/configuration anchor only. New unpinned project Jobs select
+        # execution capacity separately; old bindings retain their semantics.
+        return min(one["worker_id"] for one in found)
 
 
 def agreeing(named, supplied, what, identity):

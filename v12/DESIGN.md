@@ -1003,6 +1003,31 @@ independent Jobs may share an immutable base and run concurrently.
 
 **SCH-3a. First assignment and continuity (owner 2026-11-30).** At first assignment for a Job role, consider available project workers satisfying the Job’s allowed profiles and all hard independence requirements. For review, prefer a provider different from the implementer’s. Distinct subscriptions to the same provider count as one provider for this comparison. If only same-provider reviewers are available, select one when the Job permits it. A hard cross-provider requirement waits for a qualifying reviewer. Within the highest eligible rank, select the worker least recently given a new assignment, considering never-assigned workers first. Break an exact tie by ascending stable worker ID. Continuing an existing assignment does not count as a new assignment.
 
+
+Owner selection 2026-12-02: an unpinned Job MUST freeze its registered project
+source, starting revision and eligible role profiles independently of execution
+worker identity. Ordinary creation and parked-Work nomination MUST NOT require a
+worker name merely because several qualified workers exist. First dispatch MUST
+atomically reserve one available qualified project worker; all eligible workers
+busy means wait without taking an assignment. A worker's configured checkout is
+not the Job's input: delivery and private line materialization MUST use the exact
+frozen project source and revision, never an unrelated checkout with matching
+profile or commit bytes. Different workers may serve that input in distinct
+private workspaces. Keep hard independence, provider diversity, and recovery holds.
+Multiple distinct workers in a project may use the same provider or subscription;
+neither identity substitutes for worker ID. A sticky role retains that exact
+worker's context; sibling workers MUST NOT inherit or share it. Provider identity
+remains separate for diversity ranking.
+Explicit worker pins constrain first assignment. Authenticated owner reassignment
+after safe settlement changes execution selection without changing project input.
+
+Compatibility: existing sticky assignments remain authoritative. Existing queued
+Jobs with explicit worker pins retain those pins. Historical admissions without
+an explicit durable record of pool selection retain their original source-worker
+restriction; absence of a pin in ambiguous historical data MUST NOT be interpreted
+as permission to widen eligibility. Restart and exact creation retries reuse the
+recorded selection and frozen source, rather than deriving them from today's pool.
+
 Persist the chosen worker for that Job and role across handoffs, corrections and manager restarts. When the assigned worker is unavailable, the attempt waits until that worker is available or the authenticated owner explicitly reassigns the role. Execution capacity is serialized per worker. Independent workers may execute concurrently using the same subscription. Context restoration remains subject to CTX-2 and CTX-3.
 
 **SCH-4.** Dependencies name the stage they constrain: an outcome needed for all

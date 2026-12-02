@@ -935,7 +935,7 @@ def _held_bindings(given):
                 f"bind is one it cannot serve")
     held, seen = [], set()
     for one in bindings:
-        binding = _document(one, "a configured Job binding", _BINDING_MEMBERS, optional=("work_selection", "project_source"))
+        binding = _document(one, "a configured Job binding", _BINDING_MEMBERS, optional=("work_selection", "project_source", "project_pool"))
         job_id = _text(binding["job_id"], "a bound Job identity")
         if job_id in seen:
             _refuse(f"two bindings are configured for Job {job_id!r}; a Job "
@@ -955,6 +955,8 @@ def _held_bindings(given):
                     f"reviews {binding['review_work_id']!r}; one development "
                     f"line carries one Work, so those stages could never be "
                     f"attached", category="refused", code="precondition")
+        if "project_pool" in binding and (binding["project_pool"] is not True or "project_source" not in binding):
+            _refuse("project pool selection requires a frozen project source")
         if "project_source" in binding:
             source = _document(binding["project_source"], "a Job project source", ("project_uuid", "source", "revision"))
             from baton_v12.job_manager.creation import ordinary_uuid
@@ -4529,6 +4531,8 @@ class StageDeployment:
         from baton_v12.job_manager import creation
         binding = self.binding_for(job_id)
         source = creation.project_source_of(self.jobs, job_id)
+        if creation.project_pool_of(self.jobs, job_id) != binding.get("project_pool", False):
+            _refuse("workspace execution selection differs from retained Job admission")
         if source != binding.get("project_source"):
             _refuse("workspace project source differs from retained Job admission")
         if source is not None:
@@ -6645,6 +6649,11 @@ def _job_workers(deployment, stage, job=None):
             raise research.refusal("the selected research assignment has no compatible worker")
         return None, compatible
     binding = deployment.binding_for(stage["job_id"])
+    from baton_v12.job_manager import creation, scheduler
+    if (creation.project_source_of(deployment.jobs, stage["job_id"]) != binding.get("project_source")
+            or creation.project_pool_of(deployment.jobs, stage["job_id"]) != binding.get("project_pool", False)):
+        _refuse("deployment project source or execution selection differs from retained Job admission")
+    assigned = scheduler.role_assignment(deployment.jobs, stage["job_id"], stage["kind"])
     if job is None:
         job = job_of(deployment.jobs, stage["job_id"])
     if stage.get("kind") == PUBLICATION_ROLE:
@@ -6674,11 +6683,12 @@ def _job_workers(deployment, stage, job=None):
         # THE CREATED TEMPLATE, read from the Job store's own creation
         # record; `None` for a legacy or hand-submitted Job (W385331 C1).
         template_version=native_handoffs.template_of(deployment.jobs,
-                                                     stage["job_id"]))
+                                                     stage["job_id"]),
+        execution_worker=assigned["worker_id"] if assigned and binding.get("project_source") else None)
 
 
 def servable_workers(given, binding, stage, job, job_task=None,
-                     template_version=None):
+                     template_version=None, execution_worker=None):
     """The same rule, from DOCUMENTS alone. W358969.
 
     SPLIT OUT RATHER THAN COPIED, and the split is the point. A caller that
@@ -6714,10 +6724,12 @@ def servable_workers(given, binding, stage, job, job_task=None,
     compatible = [one for one in lane
                   if not _disagreements(served[one["worker_id"]], stage, job,
                                         binding, template_version)]
-    # THE IMPLEMENTATION KIND IS ALSO BOUND BY IDENTITY. A Job names its
-    # producer, and another worker that merely agrees on every digest is still
-    # some other Job's source.
-    if stage.get("kind") == "implementation":
+    # New project-pool Jobs separate input from first execution selection.
+    # Explicit pins and ambiguous historical bindings keep their restriction.
+    # A settled owner reassignment is authoritative for subsequent execution.
+    if stage.get("kind") == "implementation" and execution_worker is not None:
+        compatible = [one for one in compatible if one["worker_id"] == execution_worker]
+    elif stage.get("kind") == "implementation" and not binding.get("project_pool", False):
         compatible = [one for one in compatible
                       if one["worker_id"] == binding["source_worker_id"]]
     # AND THE INTEGRATION KIND IS SCOPED TO THE CONFIGURED ACTOR. One

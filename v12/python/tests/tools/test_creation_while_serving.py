@@ -284,21 +284,14 @@ class ServingCase(test_connected_creation.ConnectedCreationCase):
 class TwoJobsAreSubmittedToOneServingManager(ServingCase):
     """Contract cases 1 to 4, 7, 8, 10 and 15, in one served run."""
 
-    def test_omitted_worker_names_both_choices_and_creates_no_job(self):
+    def test_omitted_worker_creates_project_pool_job(self):
         self.pool(two_codex=True)
 
         def operator():
-            answer = self.command("missing-worker", "No worker selected.")
-            self.assertNotEqual(answer.code, 0)
-            self.assertIsNone(answer.said)
-            self.assertTrue(answer.err.splitlines()[0].startswith("Creation operands retained at "))
-            self.assertEqual(answer.err.splitlines()[1:], [
-                "refused: Choose an implementation worker ('impl-a', 'impl-b') with --implementation-worker WORKER_ID."])
-            held = self.recorded()
-            self.assertEqual(held.requests[fixture_job_id("job-missing-worker")]["state"], "refused")
-            self.assertNotIn(fixture_job_id("job-missing-worker"), held.jobs)
-            self.assertNotIn(fixture_job_id("job-missing-worker"), held.stages)
-            self.assertEqual(held.operations, [])
+            answer = self.command("pool-worker", "Use an available project worker.")
+            self.assertEqual(answer.code, 0, answer.err)
+            self.assertEqual(self.command("pool-worker", "Use an available project worker.").said, answer.said)
+            self.assertIn(answer.said['job_id'], self.recorded().jobs)
 
         self.serve(operator)
 
