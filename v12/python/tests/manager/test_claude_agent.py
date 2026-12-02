@@ -157,6 +157,11 @@ class AdapterCase(unittest.TestCase):
     """
 
     def setUp(self):
+        # A native test runner may have its own mounted Job inbox. These
+        # standalone adapter tasks have no inbox delivery; never consume the
+        # runner's instructions or make their prompts depend on that Job.
+        import worker_inbox
+        self.enterContext(mock.patch.object(worker_inbox, "available", return_value=False))
         home = tempfile.mkdtemp(prefix="v12-w39357-")
         self.addCleanup(shutil.rmtree, home, True)
         self.home = home
@@ -5501,3 +5506,167 @@ class ResearchFindings(LineCase):
         with self.assertRaisesRegex(TaskRefusal, "byte bound"):
             claude_agent._research_git(self.source, ["ls-tree", "HEAD"], 1, time.monotonic()+1)
         self.provider_call.assert_not_called()
+
+
+class ClaudeImplementationCapacity(unittest.TestCase):
+    """Disposable qualification; engine/provider observations are simulations.
+
+    Keep installed composition/dispatch, image-byte compatibility and actual
+    adapter execution separate so none is mistaken for field qualification.
+    Helpers are reached through modules, never rebound as collected classes.
+    """
+
+    def fixture(self, case):
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        return case
+
+    def test_composed_additional_claude_dispatch_preserves_existing_review(self):
+        import io
+        from baton_v12.authority import Authority
+        from baton_v12.worker_manager import launch, provider_home
+        from tests.tools import test_creation_while_serving as serving
+        from tests.tools import test_stage_execution as execution
+        from tools import pool
+
+        case = self.fixture(serving.ServingCase())
+        case.pool(two_codex=True)
+        before = case.configuration()
+        reviewer = next(w for w in before["workers"] if w["role"] == "review")
+        template = reviewer["deployment"]
+        selection = dict(worker_id="impl-claude", role="implementation", participant="baton.impl-claude",
+            image_reference="baton-v12-worker:test", image_digest=template["image_digest"], cli_build="2.1.247",
+            network=template["network"], credential_sources=template["credential_sources"],
+            credentials=["claude=operator-file:implementation-fixture"], workspace_group=template["workspace_group"],
+            task_document=template["task_document"],
+            record_path="work/records/2026/08/finding-v12-work-tags/findings/finding-v12-work-label-protocol-cli",
+            checkout=case.checkout, verifier_layout=template["verifier_layout"],
+            provider_selection=dict(provider="claude", requested_model="claude-fable-5",
+                                    reported_identity="claude-fable-5", cli_build="2.1.247"))
+        path = os.path.join(case.state, "deployment.json")
+        answer = pool.compose(path, into=os.path.join(case.root, "claude-worker.json"), stream=io.StringIO(), **selection)
+        self.assertEqual(case.configuration(), before)
+        worker = answer["worker"]
+        # The installer fixture uses synthetic Git trees. This is a separate
+        # disposable source, not a linked worktree or a field checkout proof.
+        shutil.copytree(template["nominated_source"], worker["deployment"]["nominated_source"])
+        with Authority.open(case.owned["authority_store"]) as authority:
+            authority.add_route_handler("impl", worker["participant"])
+        pool.admit(path, worker, stream=io.StringIO())
+        added = case.configuration()
+        self.assertEqual(added["workers"][:-1], before["workers"])
+        self.assertEqual(next(w for w in added["workers"] if w["role"] == "review"), reviewer)
+        deployments = [w["deployment"] for w in added["workers"]]
+        self.assertEqual(len({d["principal"] for d in deployments}), len(deployments))
+        self.assertEqual(len({os.path.realpath(d["nominated_source"]) for d in deployments}), len(deployments))
+        self.assertEqual(len({d["launch_home"] for d in deployments}), len(deployments))
+        case.register_creation_project()
+        engine = execution._ConcurrentEngine()
+        operands = ("claude-capacity", "Qualify the distinct Claude implementation worker.",
+                    "--implementation-worker", "impl-claude")
+        result = case.command(*operands)
+        self.assertEqual(result.code, 0, result.err)
+        self.assertEqual(result.said["binding"]["source_worker_id"], "impl-claude")
+        self.assertEqual(case.command(*operands).said, result.said)
+        # Ordinary direct creation followed by the composition and sweep used
+        # by serve. The credential seam supplies dummy text, never a login.
+        from baton_v12.job_manager import sweep
+        from baton_v12.worker_manager import ControlStore
+        from tools import stage_execution, job_manager
+        jobs, _ = case.rows()
+        with ControlStore.open(case.owned["control_store"], incarnation="qualification", clock=job_manager._utc_clock()) as control:
+            composed = stage_execution.operations_from(case.configuration(), jobs, control,
+                engine_run=engine, credential_provider=lambda provider, reference: "synthetic-login-only",
+                checkout=case.checkout, checkpoint_profile=serving.SERVING["profile"])
+            try:
+                reports = [sweep(jobs, composed, now=job_manager._utc_clock()()) for _ in range(5)]
+                self.assertEqual(len(engine.records), 1, reports)
+                record = next(iter(engine.records.values()))
+                mounts = {m["Destination"]: pathlib.Path(m["Source"]) for m in record["mounts"]}
+                home = mounts[provider_home.TARGET]
+                identity = json.loads((home.parent / "record.json").read_bytes())["identity"]
+                self.assertEqual(identity["worker_id"], "impl-claude")
+                self.assertEqual(identity["job_id"], result.said["job_id"])
+                delivered = launch.payload_of(json.loads(mounts[launch.LAUNCH_TARGET].read_bytes()))
+                self.assertEqual(delivered["role"], "implementation")
+                for configured in before["workers"]:
+                    other = provider_home.identity(identity["authority_uuid"], identity["job_id"], configured["worker_id"])
+                    other_home = provider_home.location(template["provider_home_root"], other) / "home"
+                    self.assertNotEqual(home, other_home)
+                    self.assertFalse(other_home.exists())
+            finally:
+                composed.close()
+        self.assertEqual(next(w for w in case.configuration()["workers"] if w["role"] == "review"), reviewer)
+        self.assertEqual(len(engine.starts), 1)
+
+    def test_claude_image_bytes_qualify_for_both_distinct_roles_and_drift_refuses(self):
+        import copy
+        from tests.tools import test_installed_worker as installed
+        case = self.fixture(installed.Fixture())
+        worker = copy.deepcopy(case.deployment["workers"][1])
+        worker.update(worker_id="impl-claude", role="implementation")
+        case.deployment["workers"].append(worker)
+        report = case.measure()
+        self.assertTrue(report["qualified"], report)
+        rows = {row["worker_id"]: row for row in report["workers"]}
+        self.assertEqual(rows["impl-claude"]["measured"], rows["review-claude"]["measured"])
+        self.assertEqual(rows["impl-claude"]["entrypoint"], ["python3", "/opt/baton/dogfood_entry.py"])
+        (case.tree(installed.REVIEW) / "claude_agent.py").write_text("# incompatible installed adapter\n")
+        changed = case.measure()
+        self.assertFalse(changed["qualified"])
+        self.assertFalse(next(row for row in changed["workers"] if row["worker_id"] == "impl-claude")["qualified"])
+        self.assertFalse(any(call[0] in ("start", "run", "exec") for call in case.calls()))
+
+    def test_real_claude_turn_and_independent_same_provider_review(self):
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import model_attribution, provider_home
+        from tests.tools import test_provider_selection as selected
+        case = self.fixture(selected.SelectedBase())
+        held = selected.SelectedCase.reviewed(case)
+        case.drive(held.job, held.composed, "review", "completed")
+        allocations = [scheduler.allocation_of(held.job, attempt) for attempt in (held.attempt_id, held.review)]
+        for field in ("assignment_id", "worker_id", "participant", "canonical_principal"):
+            self.assertNotEqual(allocations[0][field], allocations[1][field])
+        homes = []
+        for attempt, role in ((held.attempt_id, "implementation"), (held.review, "review")):
+            delivery = model_attribution.selection_of(held.control, attempt)["delivery"]
+            self.assertEqual(delivery["contract"]["selection"]["provider"], "claude")
+            case.assert_recorded(held.control, attempt, role)
+            homes.append(provider_home.location(case.config["provider_home_root"], delivery["home_identity"]))
+        self.assertNotEqual(*homes)
+        self.assertNotEqual(case.environments[0]["HOME"], case.environments[1]["HOME"])
+        self.assertEqual(len(case.turns()), 2)
+        self.assertIn("Assigned role: implementation", case.turns()[0][-1])
+        self.assertIn("Assigned role: review", case.turns()[1][-1])
+
+    def test_claude_producer_prefers_codex_review_and_can_use_independent_claude(self):
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import scheduler, submission
+        from tests.job_manager import fixtures, test_scheduling as scheduling
+        for diversity, busy in (("preferred", False), ("preferred", True), ("required", True)):
+            with self.subTest(diversity=diversity, busy=busy):
+                case = self.fixture(scheduling.PoolCase())
+                document = scheduling.pool()
+                for worker in document["workers"]:
+                    worker["provider"] = "codex" if worker["worker_id"] == "review-b" else "claude"
+                case.activate(document)
+                review = fixtures.stage("review", "work:one")
+                review["provider_diversity"] = diversity
+                submission.submit(case.jobs, fixtures.submission(jobs=[
+                    fixtures.job("one", stages=[fixtures.stage("implementation", "work:one"), review]),
+                    fixtures.job("busy", stages=[fixtures.stage("review", "work:busy")])]))
+                producer = scheduler.reserve(case.jobs, case.attempting(case.jobs, "one/implementation"))
+                stage = case.attempting(case.jobs, "one/review")
+                blocker = case.attempting(case.jobs, "busy/review")
+                if busy:
+                    scheduler.reserve(case.jobs, blocker, excluded={"worker_ids": ["review-a"]})
+                if diversity == "required":
+                    with self.assertRaises(ContractRefusal):
+                        scheduler.reserve(case.jobs, stage)
+                    scheduler.release(case.jobs, blocker["attempt_id"], "fixture-capacity-released")
+                    chosen = scheduler.reserve(case.jobs, stage)
+                    self.assertEqual(chosen["worker_id"], "review-b")
+                else:
+                    chosen = scheduler.reserve(case.jobs, stage)
+                    self.assertEqual(chosen["worker_id"], "review-a" if busy else "review-b")
+                self.assertNotEqual(chosen["canonical_principal"], producer["canonical_principal"])

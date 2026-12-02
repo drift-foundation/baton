@@ -672,7 +672,7 @@ CONSUMED_INPUTS = (
     # must equal byte for byte, and the host policy whose content must reach
     # no composed provider channel. Repository documents, not Work records.
     {"path": "docs/V12-WORKER-INSTRUCTIONS.md",
-     "consumers": ("tests.manager.test_provider_home", "tests.tools.test_provider_selection")},
+     "consumers": ("tests.manager.test_provider_home", "tests.tools.test_provider_selection", "tests.manager.test_claude_agent")},
     {"path": "AGENTS.md",
      "consumers": ("tests.tools.test_provider_selection",)},
     # import paths and executed programs
@@ -718,7 +718,8 @@ CONSUMED_INPUTS = (
                    "tests.tools.test_parked_work_nomination (via the installed creation and startup fixtures)",
                    "tests.tools.test_parked_work_dependencies (via the installed creation and startup fixtures)",
                    "tests.tools.test_terminal_job_archive (via the installed creation fixture)",
-                   "tests.tools.test_sticky_worker_assignment (via the composed creation and correction fixtures)")},
+                   "tests.tools.test_sticky_worker_assignment (via the composed creation and correction fixtures)",
+                   "tests.manager.test_claude_agent (via disposable pool and selected-provider fixtures)")},
     {"path": _WORKER_CONTRACT + "/finding-worker-control-api-manifests/schema/worker-control-1.0.schema.json",
      "consumers": ("tests.manager.test_frozen",)},
     {"path": _WORKER_CONTRACT + "/finding-acp-agent-boundary/schema/agent-session-1.0.schema.json",

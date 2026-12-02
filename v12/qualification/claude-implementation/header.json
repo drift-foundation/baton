@@ -1,0 +1,23 @@
+{
+  "commands": [
+    "cd v12; just setup",
+    "cd v12; just test-one tests.manager.test_claude_agent tests.manager.test_claude_context",
+    "cd v12; just test-one tests.tools.test_parallel_runner.TheRealRegistryDescribesTheRealTree tests.tools.test_parallel_runner.TheDeclaredInputsCoverWhatTheTestsRead"
+  ],
+  "engine": "simulated; no Docker daemon used",
+  "executable": "/scratch/venv/bin/python",
+  "groups": [
+    "manager-pure",
+    "tools-pure"
+  ],
+  "head": "81f018fd19abfcd9a16454ee44f5542ff09c47e7",
+  "jsonschema": "4.26.0",
+  "lock_sha256": "cc5be0b2eda9da024d481a8c6716ba09a59e4b71f2df8d6df46f984da4b21157",
+  "platform": "Linux-6.17.0-41-generic-x86_64-with-glibc2.41",
+  "provider": "deterministic fixtures; no live provider",
+  "python": "3.13.5 (main, Aug 10 2026, 12:06:59) [GCC 14.2.0]",
+  "source_snapshot": "Final Claude run: source.json/source-after.json are equal; source captured during run, code unchanged throughout. Registry and initial failed Claude run precede the inbox fixture correction and use initial.source.json. Documentation/evidence added after tests.",
+  "tmpdir": "/scratch",
+  "uid": 1000,
+  "venv": "/scratch/venv"
+}
