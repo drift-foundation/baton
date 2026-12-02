@@ -785,7 +785,7 @@ class ASettledRemovalIsOverAndNeverRedispatched(ExchangeCase):
                 held = self.acts.observations[STAGE]
                 held["runtime"] = dict(held["runtime"], execution_runtime=axis, cleanup=cleanup)
                 held["exchange"] = None
-                self.assertEqual(self.state()["state"], "starting")
+                self.assertEqual(self.state()["state"], "exceptional" if axis == "destroyed" else "starting")
                 self.assertNotIn("removal", self.state())
 
     def test_a_completed_attempt_keeps_completed(self):
@@ -793,3 +793,116 @@ class ASettledRemovalIsOverAndNeverRedispatched(ExchangeCase):
         self.acts.frozen(STAGE, "completed", execution_runtime="destroyed", cleanup="retained")
         self.acts.observations[STAGE]["exchange"] = None
         self.assertEqual(self.state()["state"], "completed")
+
+
+class EndedAttemptDispatchFence(ExchangeCase):
+    def test_stopped_pending_cleanup_never_dispatches_on_sweep_or_restart(self):
+        self.started()
+        held = self.acts.observations[STAGE]
+        before = len(self.spoke())
+        for axis in ("quiescent", "destroyed", "absent"):
+            for exchange in (None, {"state": "not-requested"}):
+                with self.subTest(axis=axis, exchange=exchange):
+                    held["runtime"].update(execution_runtime=axis, cleanup="pending")
+                    held["exchange"] = exchange
+                    self.assertEqual(self.state()["state"], "exceptional")
+                    sweep(self.jobs, self.acts, now=SOON)
+                    self.jobs.close()
+                    self.jobs = self.store(incarnation="restarted")
+                    reconcile(self.jobs, self.acts, now=SOON)
+                    self.assertEqual(len(self.spoke()), before)
+
+    def test_committed_intent_fences_before_axis_update_and_requires_both_identities(self):
+        self.started()
+        held = self.acts.observations[STAGE]
+        runtime = held["runtime"]
+        held["exchange"] = None
+        held["removal"] = dict(attempt_id=runtime["attempt_id"], runtime_id=runtime["runtime_id"],
+                               reason="settlement", removed=False)
+        before = len(self.spoke())
+        self.assertEqual(self.state()["state"], "exceptional")
+        reconcile(self.jobs, self.acts, now=SOON)
+        self.assertEqual(len(self.spoke()), before)
+        for member in ("attempt_id", "runtime_id"):
+            original = held["removal"][member]
+            held["removal"][member] = "some-other-identity"
+            self.assertEqual(self.state()["state"], "starting")
+            held["removal"][member] = original
+        held["runtime"]["attempt_id"] = "some-other-attempt"
+        held["runtime"]["execution_runtime"] = "destroyed"
+        self.assertEqual(self.state()["state"], "starting")
+
+    def test_missing_exchange_and_uncertainty_keep_existing_behavior(self):
+        self.started()
+        held = self.acts.observations[STAGE]
+        held["exchange"] = None
+        for axis, expected in (("running", "starting"), ("starting", "starting"), ("uncertain", "exceptional")):
+            held["runtime"]["execution_runtime"] = axis
+            self.assertEqual(self.state()["state"], expected)
+
+
+    def test_refusal_becomes_historical_only_after_cleanup_and_release_including_old_episode(self):
+        from baton_v12.job_manager import activate_pool, episodes, scheduler
+        from . import test_final_allocation_release as pool_fixture
+        self.acts.commands[STAGE] = ContractRefusal("refused", "precondition", "runtime cannot dispatch")
+        self.started()
+        attempt = self.attempting(self.jobs)
+        pool = pool_fixture.one_each()
+        activate_pool(self.jobs, pool, pool_fixture.principals(pool))
+        scheduler.reserve(self.jobs, attempt)
+        held = self.acts.observations[STAGE]
+        held["runtime"].update(execution_runtime="destroyed", cleanup="pending")
+        held["exchange"] = None
+        before = len(self.spoke())
+        sweep(self.jobs, self.acts, now=SOON)
+        self.assertEqual(scheduler.allocation_of(self.jobs, attempt["attempt_id"])["allocation_state"], "reserved")
+        self.assertTrue(self.state()["deferral"][0]["outstanding"])
+        held["runtime"]["cleanup"] = "retained"
+        self.assertTrue(self.state()["deferral"][0]["outstanding"])
+        sweep(self.jobs, self.acts, now=SOON)
+        self.assertEqual(scheduler.allocation_of(self.jobs, attempt["attempt_id"])["allocation_state"], "released")
+        self.assertFalse(self.state()["deferral"][0]["outstanding"])
+        self.assertEqual(len(self.spoke()), before)
+        original = self.state()["deferral"][0]
+        episodes.end_episode(self.jobs, episodes.live_of(self.jobs, STAGE), "cancelled", 2)
+        self.jobs.close()
+        self.jobs = self.store(incarnation="historical")
+        historical = self.state()["deferral"][0]
+        self.assertFalse(historical["outstanding"])
+        for key in ("message", "since", "observed", "attempt_id", "operation_id"):
+            self.assertEqual(historical[key], original[key])
+        # Even a released allocation cannot conceal unfinished cleanup.
+        held["runtime"]["cleanup"] = "pending"
+        self.assertTrue(self.state()["deferral"][0]["outstanding"])
+
+
+class SettlementIntentObservation(JobManagerCase):
+    def test_committed_intent_survives_restart_before_runtime_update(self):
+        from tests.manager import test_attempts as fixture
+        from baton_v12.worker_manager import ControlStore, request_runtime_start
+        from baton_v12.worker_manager import intake
+        from baton_v12.worker_manager.store import manager_signature
+        case = fixture.TheRuntimeIsStartedOnceAndReconciled()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        attempt = case.activated()
+        request_runtime_start(case.store, fixture.Adapter(), attempt_id=attempt)
+        operations = self.operations(control=case.store)
+        self.assertIsNone(operations._removal(attempt))
+        kind = "runtime.owner-start-retained.intent"
+        operands = dict(attempt_id=attempt, runtime_id="runtime-1", assignment=case.expect())
+        # Simulate the committed cut in settle_ended_attempt, with the old axis still running.
+        case.store.transact("runtime.owner-start-retained:" + attempt + ":intent", kind,
+                            manager_signature(kind, operands), lambda _: operands)
+        for restart in (False, True):
+            if restart:
+                case.store.close()
+                case.store = ControlStore.open(case.path, incarnation="restarted", clock=lambda: NOW)
+                self.addCleanup(case.store.close)
+                operations = self.operations(control=case.store)
+            found = operations._removal(attempt)
+            self.assertEqual(found["runtime_id"], "runtime-1")
+            self.assertEqual(found["attempt_id"], attempt)
+            self.assertEqual(found["execution_runtime"], "running")
+            self.assertFalse(found["removed"])
+            self.assertEqual(intake.settlement_intent_of(case.store, attempt_id=attempt)["reason"], "settlement")

@@ -6308,6 +6308,17 @@ def settle_ended_attempt(store, adapter, *, attempt_id, retire_stopped=False):
     return result
 
 
+def settlement_intent_of(store, *, attempt_id):
+    """Exact committed settlement intent, including the interval before axis update."""
+    kind = "runtime.owner-start-retained.intent"
+    row = attempts._require_attempt(store, attempt_id)
+    operands = {"attempt_id": attempt_id, "runtime_id": row["runtime_id"],
+                "assignment": attempts._fixed_assignment(row)}
+    found, result = store.replay("runtime.owner-start-retained:" + attempt_id + ":intent",
+                                 manager_signature(kind, operands), kind=kind)
+    return dict(result, reason="settlement") if found else None
+
+
 def owner_start_cleanup_of(store, *, attempt_id, retention_policy_digest=None):
     kind = "runtime.owner-start-retained"
     operation = {"operation_id": kind + ":" + attempt_id}

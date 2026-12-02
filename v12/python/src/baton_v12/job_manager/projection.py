@@ -343,6 +343,18 @@ _LIVE = "running"
 _REQUIRES_LIVE_RUNTIME = ("not-requested", "waiting", "working")
 
 
+def _dispatch_fenced(attempt, observed):
+    """REC-10: exact cessation or committed intent fences dispatch, not capacity."""
+    runtime = observed.get("runtime") or {}
+    if runtime.get("attempt_id") != attempt["attempt_id"] or runtime.get("runtime_id") is None:
+        return False
+    if runtime.get("execution_runtime") in ("quiescent", "destroyed", "absent"):
+        return True
+    removal = observed.get("removal") or {}
+    return (removal.get("attempt_id") == attempt["attempt_id"]
+            and removal.get("runtime_id") == runtime["runtime_id"])
+
+
 def _conversing(entry):
     """Which state a claimed stage with an ATTACHED RUNTIME is actually in.
 
@@ -372,16 +384,9 @@ def _conversing(entry):
     working, whatever its durable receipt says.
     """
     found = entry["observed"].get("exchange")
+    if _dispatch_fenced(entry["attempt"], entry["observed"]):
+        return "exceptional"
     if type(found) is not dict:
-        # W386766 (owner ruling 2026-11-28): ABSENCE MEANS `starting` ONLY WHILE THE RUNTIME CAN STILL BE
-        # COMING UP. A settlement removal destroys the runtime, settles cleanup and takes the exchange with it;
-        # that attempt is over, and reading it as a container still starting owed it a dispatch on every sweep.
-        # A destroyed runtime whose ending's cleanup is settled is therefore `exceptional` (which owes nothing);
-        # every other runtime value -- `running`, `starting`, an unsettled cleanup -- keeps `starting`.
-        runtime = entry["observed"].get("runtime")
-        if type(runtime) is dict and runtime.get("execution_runtime") == "destroyed" \
-                and runtime.get("cleanup") in _CLEANUP_SETTLED:
-            return "exceptional"
         return "starting"
     state = found.get("state")
     held = _EXCHANGE_STATES.get(state, "exceptional")
@@ -576,6 +581,8 @@ def materialized(store, stages=None):
                 #
                 # `_settled_acts` is what tells an outstanding reason from a
                 # retained one; see `deferral_of`.
+                "released_attempts": {one["attempt_id"] for one in episodes.episodes_of(store, stage_id)
+                                      if (scheduler.allocation_of(store, one["attempt_id"]) or {}).get("allocation_state") == "released"},
                 "deferral": deferral_of(store, stage_id,
                                         _settled_acts(store, stage_id, live)),
                 "receipts": (receipts_of(store, stage_id, live["episode"])
@@ -788,6 +795,21 @@ def stage_states(store, operations, stages=None, snapshot=None):
                 operations, owned["attempt"],
                 publication_recovery.stage_job(store, owned["stage"], owned["job"]))
                 if live is not None else delegation.unobserved()))
+        entry = held[stage_id]
+        for reason in entry.get("deferral") or []:
+            if reason["act"] != "dispatch" or reason["attempt_id"] not in owned["released_attempts"]:
+                continue
+            episode = next((one for one in owned["history"] if one["episode"] == reason["episode"]
+                            and one["attempt_id"] == reason["attempt_id"]), None)
+            if episode is None:
+                continue
+            attempt = episodes.attempting(owned["stage"], episode)
+            observed = (entry["observed"] if episode == live else delegation.observation_of(
+                operations, attempt, publication_recovery.stage_job(store, owned["stage"], owned["job"])))
+            runtime = observed.get("runtime") or {}
+            if _dispatch_fenced(attempt, observed) and runtime.get("cleanup") in ("complete", "retained"):
+                reason["outstanding"] = False
+                reason["why_retained"] = "dispatch ended; cleanup settled and allocation released; retained historical refusal"
         held[stage_id]["state"] = _observed_state(held[stage_id])
         if held[stage_id]["state"] is None and live is not None \
                 and owned["allocation_refusal"] is not None:

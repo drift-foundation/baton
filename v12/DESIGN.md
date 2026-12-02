@@ -1279,6 +1279,15 @@ it: runtime `destroyed` with its cleanup settled. A removal that has only been
 declared shows the recorded runtime and cleanup state, and the attempt's current
 fault and runtime evidence stay visible (owner follow-up 2026-11-28, M386780). [Ruling](../work/records/2026/11/finding-v12-settled-attempt-phase-state/FINDING.md).
 
+Owner amendment 2026-12-02: for the exact attempt and runtime ID, quiescent,
+destroyed or absent execution, or committed settlement/removal intent, fences
+dispatch as exceptional on ordinary sweeps and restart, including before the
+runtime state update. Missing exchange or uncertainty alone retains existing
+behavior; known outcomes and genuine startup remain unchanged. The reservation
+stays held until safe settlement. A dispatch refusal becomes historical only
+when cleanup is settled and its allocation released, including pre-amendment
+episodes; retain the refusal as history. The dispatch guard remains mandatory.
+
 ### Standalone owner settlement — owner selection 2026-11-30
 
 The authenticated installed owner may request `manager settle-attempt` for a

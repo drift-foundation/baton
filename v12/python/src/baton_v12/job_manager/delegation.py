@@ -1139,12 +1139,13 @@ class ManagerOperations:
         """
         from ..worker_manager import intake
         try:
-            declared = intake.abandonment_declared(self.control, attempt_id=attempt_id)
+            declared = (intake.abandonment_declared(self.control, attempt_id=attempt_id)
+                        or intake.settlement_intent_of(self.control, attempt_id=attempt_id))
             if declared is None:
                 return None
             runtime = attempt_runtime_of(self.control, attempt_id) or {}
             execution, cleanup = runtime.get("execution_runtime"), runtime.get("cleanup")
-            return {"attempt_id": attempt_id, "reason": declared["reason"],
+            return {"attempt_id": attempt_id, "runtime_id": declared["runtime_id"], "reason": declared["reason"],
                     "removed": execution == "destroyed" and cleanup in ("retained", "complete"),
                     "execution_runtime": execution, "cleanup": cleanup,
                     "terminal": intake.removal_terminal_of(self.control, attempt_id=attempt_id)}
