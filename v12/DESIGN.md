@@ -388,8 +388,10 @@ that timestamp means when the current facts were first recorded, not the latest
 poll time. A transition from A to B and back to A MUST record both changes.
 Unavailable evidence and recovery MUST remain observable transitions. Current
 gate reads MUST avoid repeatedly decoding historical observations on aged stores,
-while preserving that history without schema changes or store cleanup. Pending
-removal fences, restart recovery and the fresh allocation-time dependency recheck
+while preserving that history. The Job store indexes journal operations by kind
+and state. Moving from schema 15 to 16 adds only that index. The new runtime
+can observe a schema-15 store read-only before the first writable open migrates
+it. Pending removal fences, restart recovery and the fresh allocation-time dependency recheck
 MUST remain in force; a retained observation is not a substitute for that recheck.
 
 ## 4. Database use and authoritative facts

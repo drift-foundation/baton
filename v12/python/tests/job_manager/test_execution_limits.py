@@ -507,42 +507,18 @@ class TheMigrationLeavesOldJobsMeaningExactlyWhatTheyMeant(JobManagerCase):
     its Jobs configured nothing, and an empty table is precisely that."""
 
     def schema_four(self):
-        """A store built at the previous version, without this build's table.
+        """An empty store using the retained schema-4 DDL, not current tables.
 
-        Built from THIS build's own DDL less the object the 4 -> 5 step
-        creates, so the fixture cannot drift from the schema it claims to be.
+        Deriving this from current DDL accidentally installs later tables and
+        then fails their migrations. The populated golden replay stays separate.
         """
-        from baton_v12.job_manager.store import _statements
-
+        with sqlite3.connect(self.GOLDEN) as golden:
+            statements = [row[0] for row in golden.execute(
+                "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL "
+                "ORDER BY rowid")]
         connection = sqlite3.connect(self.job_path, isolation_level=None)
         try:
-            # A STATEMENT CARRIES ITS OWN LEADING COMMENTS, so the verb is
-            # not always the first word. The table this build's 4 -> 5 step
-            # creates is named, and everything else is installed unchanged.
-            for statement in _statements(schema.SCHEMA):
-                if any(created in statement for created in (
-                        # W197661: the 6 -> 7 step's table too. A fixture
-                        # impersonating schema 4 must not install a relation
-                        # added two steps later, or the migration it is about
-                        # fails on an object that is already there.
-                        # W358969: and the 7 -> 8 step's, for the same
-                        # reason once more.
-                        # W361912: and the 8 -> 9 step's relation and its
-                        # two indexes, on the same rule.
-                        "CREATE TABLE template_jobs",
-                        "CREATE UNIQUE INDEX template_jobs_one_submission",
-                        "CREATE INDEX template_jobs_by_state",
-                        "CREATE TABLE fresh_attempts",
-                        # AND ITS INDEX: a relation and its index are one
-                        # step's output, and installing the second without
-                        # the first is a statement about nothing.
-                        "CREATE UNIQUE INDEX fresh_attempts_one_successor",
-                        "CREATE TABLE deferrals",
-                        "CREATE TABLE job_execution_limits",
-                        "CREATE TABLE integration_capacity_roots",
-                        "CREATE TABLE integration_capacity_members",
-                        "CREATE UNIQUE INDEX capacity_one_active_member")):
-                    continue
+            for statement in statements:
                 connection.execute(statement)
             connection.execute(
                 "INSERT INTO meta (key, value) VALUES ('store_kind', ?)",

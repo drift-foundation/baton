@@ -1266,6 +1266,7 @@ class ManualSelectionAndBudget(JobManagerCase):
         connection = self.jobs._connection
         # Reconstruct schema 11, including removal of later additive tables.
         # Otherwise opening exercises duplicate CREATE, not legacy migration.
+        connection.execute("DROP INDEX operations_by_kind_state")
         for table in ("creation_requests", "design_continuations", "role_assignments", "assignment_history"):
             connection.execute("DROP TABLE " + table)
         connection.execute("ALTER TABLE manual_phases DROP COLUMN held_cause")
