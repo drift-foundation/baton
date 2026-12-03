@@ -1110,3 +1110,130 @@ class TheJobInputIdentityIsAClassification(unittest.TestCase):
 
         with self.assertRaises(ContractRefusal):
             manifest.job_input_identity(Sneaky(self.vector()))
+
+
+class SuccessfulSchemaReuse(unittest.TestCase):
+    """Only schema success is reusable; every caller still owns its checks."""
+
+    def setUp(self):
+        from unittest import mock
+        from baton_v12.contracts import validate
+        self.validation = validate
+        self.patch = mock.patch
+        validate._SCHEMA_SUCCESSES.clear()
+        self.addCleanup(validate._SCHEMA_SUCCESSES.clear)
+        self.calls = []
+        original = type(validate._WORKER_CONTROL).iter_errors
+        def counted(validator, value, *args, **kwargs):
+            if any(validator is held for held in validate._OWNED_VALIDATORS):
+                self.calls.append(validator)
+            return original(validator, value, *args, **kwargs)
+        patch = self.patch.object(type(validate._WORKER_CONTROL), 'iter_errors', counted)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def vector(self):
+        return TheJobInputIdentityIsAClassification().vector()
+
+    def test_cold_warm_and_independent_nested_returns(self):
+        value = self.vector()
+        first = check_manifest_structure(value, 'inputManifest')
+        second = check_manifest_structure(value, 'inputManifest')
+        self.assertEqual(len(self.calls), 1)
+        first['sources'][0]['name'] = 'changed'
+        second['outputs'].clear()
+        self.assertEqual(check_manifest_structure(value, 'inputManifest'), value)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_digest_is_checked_even_after_schema_success(self):
+        value = self.vector()
+        check_manifest_structure(value, 'inputManifest')
+        value['manifest_id'] += '-tampered'
+        # This body is schema-valid but keeps the OLD declared digest. Its
+        # schema success can be reused; the digest refusal must never be lost.
+        for _ in range(2):
+            with self.assertRaises(ContractRefusal) as caught:
+                check_manifest_structure(value, 'inputManifest')
+            self.assertEqual(caught.exception.code, 'digest')
+        self.assertEqual(len(self.calls), 2)
+        value['manifest_digest'] = digest({k: v for k, v in value.items() if k != 'manifest_digest'})
+        self.assertEqual(check_manifest_structure(value, 'inputManifest'), value)
+        self.assertEqual(len(self.calls), 3)
+
+    def test_semantics_and_live_secret_registry_are_not_cached(self):
+        from baton_v12.contracts import held_secret
+        value = self.vector()
+        check_manifest_structure(value, 'inputManifest')
+        with held_secret(value['manifest_id']):
+            with self.assertRaises(ContractRefusal) as caught:
+                check_manifest_structure(value, 'inputManifest')
+            self.assertEqual(caught.exception.code, 'secret-leak')
+        self.assertEqual(check_manifest_structure(value, 'inputManifest'), value)
+        self.assertEqual(len(self.calls), 1)
+        value['work_ref']['work_id'] = 'ffffffff-W99'
+        value['manifest_digest'] = digest({k: v for k, v in value.items() if k != 'manifest_digest'})
+        for _ in range(2):
+            with self.assertRaisesRegex(ContractRefusal, 'prefix'):
+                check_manifest_structure(value, 'inputManifest')
+        self.assertEqual(len(self.calls), 2)
+
+    def test_schema_definition_and_version_are_bound(self):
+        v = self.validation
+        validate_fragment('sha256:' + 'a' * 64, 'digest')
+        v.validate_agent_session_fragment('sha256:' + 'a' * 64, 'digest')
+        with self.assertRaises(ContractRefusal):
+            validate_fragment('sha256:' + 'a' * 64, 'timestamp')
+        self.assertEqual(len(self.calls), 3)
+        validator = v._FRAGMENTS['digest']
+        with self.patch.dict(validator.schema, {'$id': validator.schema['$id'] + '-revised'}):
+            validate_fragment('sha256:' + 'a' * 64, 'digest')
+            self.assertEqual(len(self.calls), 4)
+            # Same identity/version, different effective rule must miss too.
+            with self.patch.dict(validator.schema['$defs']['digest'], {'pattern': '^never$'}):
+                with self.assertRaises(ContractRefusal):
+                    validate_fragment('sha256:' + 'a' * 64, 'digest')
+        self.assertEqual(len(self.calls), 5)
+        validate_fragment('sha256:' + 'a' * 64, 'digest')
+        self.assertEqual(len(self.calls), 5)
+
+    def test_failures_keep_all_diagnostics_and_current_label(self):
+        v = self.validation
+        for label in ('first caller', 'second caller'):
+            with self.patch.object(v, '_SCHEMA_CACHE_LIMIT', 0):
+                with self.assertRaises(ContractRefusal) as uncached:
+                    validate_fragment({}, 'inputManifest', what=label)
+            with self.assertRaises(ContractRefusal) as cached:
+                validate_fragment({}, 'inputManifest', what=label)
+            self.assertEqual(cached.exception.message, uncached.exception.message)
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(len(v._SCHEMA_SUCCESSES), 0)
+
+    def test_lru_eviction_and_disabled_reuse(self):
+        v = self.validation
+        with self.patch.object(v, '_SCHEMA_CACHE_LIMIT', 2):
+            for char in 'abacba':
+                validate_fragment('sha256:' + char * 64, 'digest')
+                self.assertLessEqual(len(v._SCHEMA_SUCCESSES), 2)
+            self.assertEqual(len(self.calls), 5)
+            # Retained keys contain only identities and fixed-size hashes.
+            for key in v._SCHEMA_SUCCESSES:
+                self.assertEqual([len(part) for part in key[-2:]], [32, 32])
+            with self.patch.object(v, '_SCHEMA_CACHE_LIMIT', 0):
+                validate_fragment('sha256:' + 'a' * 64, 'digest')
+                validate_fragment('sha256:' + 'a' * 64, 'digest')
+            self.assertEqual(len(self.calls), 7)
+
+    def test_warm_cache_still_refuses_behavior_and_preserves_signed_json(self):
+        value = self.vector()
+        check_manifest_structure(value, 'inputManifest')
+        class Sneaky(dict):
+            def items(self):
+                raise AssertionError('caller behavior ran')
+        with self.assertRaises(ContractRefusal):
+            check_manifest_structure(Sneaky(value), 'inputManifest')
+        # The schema surface owns signed JSON, not canonical digest space.
+        for _ in range(2):
+            with self.assertRaises(ContractRefusal) as caught:
+                validate_fragment(-1, 'version', what='signed operand')
+            self.assertIn('does not satisfy the frozen schema', caught.exception.message)
+        self.assertEqual(len(self.calls), 3)
