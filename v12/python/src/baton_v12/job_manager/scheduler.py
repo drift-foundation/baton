@@ -451,6 +451,46 @@ def _prior_producer_job(connection, job_id):
     return prior_job_in(connection, job_id)
 
 
+PREDECESSOR_ATTEMPTS = "predecessor_attempts"
+
+
+def _still_planned(connection, store, stage, assignment_id):
+    """The view that found this stage eligible still names the current attempts.
+
+    Called inside the reservation transaction, after replay. The target stage
+    and every declared predecessor must still be answered by the exact
+    attempts the sweep planned from. A pair writer replaces the dependent
+    attempt, but a predecessor in another Job reopens without touching it.
+    The observations are preconditions and never enter the signature.
+    """
+    from .episodes import live_of
+
+    def refuse(message):
+        raise ContractRefusal("refused", "precondition", message)
+
+    current = live_of(store, stage["stage_id"])
+    if current is None or current["attempt_id"] != assignment_id:
+        refuse(f"worker reservation names a superseded attempt of stage "
+               f"{name_value(stage['stage_id'])}")
+    row = connection.execute("SELECT depends_on FROM stages WHERE stage_id = ?",
+                             (stage["stage_id"],)).fetchone()
+    declared = sorted({documents.stage_id(gate["job_id"], gate["kind"])
+                       for gate in json.loads(row["depends_on"])})
+    if not declared:
+        return
+    planned = stage.get(PREDECESSOR_ATTEMPTS)
+    if type(planned) is not dict or sorted(planned) != declared:
+        refuse(f"stage {name_value(stage['stage_id'])} has no exact "
+               f"predecessor attempts from the view that found it eligible")
+    for stage_id in declared:
+        live = live_of(store, stage_id)
+        if planned[stage_id] is None or live is None \
+                or live["attempt_id"] != planned[stage_id]:
+            refuse(f"predecessor {name_value(stage_id)} of stage "
+                   f"{name_value(stage['stage_id'])} changed after the "
+                   f"view that found it eligible")
+
+
 def reserve(store, stage, *, excluded=None):
     """Reserve one eligible worker before the offer side effect."""
     assignment_id = boundaries.identity(stage["attempt_id"],
@@ -469,6 +509,7 @@ def reserve(store, stage, *, excluded=None):
                                "episode": stage["episode"]})
 
     def perform(connection):
+        _still_planned(connection, store, stage, assignment_id)
         from . import manual_takeover
         manual_takeover.require_start(store, stage)
         from .creation import require_nomination_admission

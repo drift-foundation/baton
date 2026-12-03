@@ -191,7 +191,12 @@ def sweep(store, operations, *, now, recovered=None, attach=False):
         held = projection.stage_states(store, operations)
     for owed in projection.owed_acts(store, operations, held):
         entry = held[owed["stage_id"]]
-        acts.append(_delegate(store, operations, owed, entry["attempt"],
+        planned = entry["attempt"]
+        if owed["act"] == "admit":
+            # The reservation proves these predecessors under its lock.
+            planned = dict(planned, **{scheduler.PREDECESSOR_ATTEMPTS:
+                projection.predecessor_attempts(entry["stage"], held)})
+        acts.append(_delegate(store, operations, owed, planned,
                               submission.job_of(store,
                                                 entry["stage"]["job_id"])))
     observed += _observe(store, operations, attach=False)

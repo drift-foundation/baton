@@ -78,7 +78,7 @@ class Allocation(scheduling.PoolCase):
         scheduler.release(self.jobs, first['attempt_id'], 'completed')
         second = self.attempting(self.jobs, 'two/implementation')
         scheduler.reserve(self.jobs, second, excluded={'worker_ids': ['impl-b']})
-        correction = dict(first, episode=1, attempt_id='correction-1')
+        correction = fixtures.successor(self.jobs, first)
         before = scheduler.role_assignment(self.jobs, 'one', 'implementation')
         with self.assertRaisesRegex(ContractRefusal, 'bound worker'):
             scheduler.reserve(self.jobs, correction)
@@ -106,7 +106,7 @@ class Allocation(scheduling.PoolCase):
         with self.assertRaises(ContractRefusal):
             scheduler.reassign(self.jobs, **dict(operands, worker_id='impl-a'))
         self.assertEqual(scheduler.role_assignment(self.jobs, 'one', 'review'), before)
-        self.assertEqual(scheduler.reserve(self.jobs, dict(first, episode=1, attempt_id='reassigned-correction'))['worker_id'], 'impl-b')
+        self.assertEqual(scheduler.reserve(self.jobs, fixtures.successor(self.jobs, first))['worker_id'], 'impl-b')
 
     def test_continuation_keeps_original_age_with_distinct_timestamps(self):
         first, _ = self.prepare()
@@ -117,7 +117,7 @@ class Allocation(scheduling.PoolCase):
         scheduler.reserve(self.jobs, second)
         scheduler.release(self.jobs, second['attempt_id'], 'completed')
         self.instants.append(fixtures.LATER)
-        correction = dict(first, episode=1, attempt_id='continuation-age')
+        correction = fixtures.successor(self.jobs, first)
         scheduler.reserve(self.jobs, correction)
         scheduler.release(self.jobs, correction['attempt_id'], 'completed')
         third = self.attempting(self.jobs, 'three/implementation')
@@ -237,7 +237,7 @@ class Admission(serving.ServingCase):
         scheduler.activate_pool(jobs, stage_execution._pool(given, principals), principals)
         stages = {s['kind']: episodes.attempting(s, episodes.live_of(jobs, s['stage_id'])) for s in submission.stages_of(jobs, job_id)}
         scheduler.reserve(jobs, stages['implementation'], excluded={'worker_ids': ['impl-b']})
-        review = scheduler.reserve(jobs, stages['review'])
+        review = scheduler.reserve(jobs, fixtures.planned(jobs, stages['review']))
         self.assertEqual(review['worker_id'], 'review-a')
         producer = scheduler.role_assignment(jobs, job_id, 'implementation')
         selector = instance.layout(self.state)['instance']

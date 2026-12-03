@@ -386,3 +386,195 @@ class AnUnprovenEndingKeepsItsCapacity(FinalAllocationCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _OwnerPorts:
+    """SIMULATED Authority and custody answers for one owner Start.
+
+    The Job-store half of `owner_phase_start` is real: the request reservation
+    and the episode advance. Authority routing and custody preparation are the
+    other owners' commits; this answers that both exist, as they would after
+    the serving manager prepared the Start.
+    """
+
+    def __init__(self, authority_uuid):
+        self.authority_uuid = authority_uuid
+
+    def principal_of(self, participant):
+        return "principal:" + participant
+
+    def work_messages(self, work_id):
+        return []
+
+    def operation_result(self, operation_id):
+        return {"operation_id": operation_id}
+
+    def operation_record(self, operation_id):
+        return {"operation_id": operation_id, "state": "committed"}
+
+
+class _SettlesCurrentEpisode(_SettlesOnConclude):
+    """Observe and freeze the CURRENT episode, so a reopened stage can finish."""
+
+    def __init__(self, live):
+        super().__init__()
+        self._live = live
+        self.earlier = {}
+
+    def observe(self, stage):
+        if stage["attempt_id"] in self.earlier:
+            return self.earlier[stage["attempt_id"]]
+        return super().observe(stage)
+
+    def observed(self, stage_id, **members):
+        if members.get("claimed_by") is True:
+            members["claimed_by"] = self._live(stage_id)["offer_id"]
+        super().observed(stage_id, **members)
+
+    def frozen(self, stage_id, disposition, artifacts=None,
+               execution_runtime="ended", cleanup="complete"):
+        live = self._live(stage_id)
+        held = self.observations.get(stage_id) or {}
+        self.observed(stage_id, claimed_by=live["offer_id"], exchange=held.get("exchange"),
+                      runtime={"attempt_id": live["attempt_id"],
+                               "runtime_id": "runtime-" + live["attempt_id"],
+                               "execution_runtime": execution_runtime,
+                               "cleanup": cleanup, "assignment": None},
+                      output={"attempt_id": live["attempt_id"],
+                              "result_id": "result-" + live["attempt_id"],
+                              "disposition": disposition,
+                              "manifest_digest": "sha256:" + "c" * 64,
+                              "freeze_operation_id": "freeze:" + live["attempt_id"],
+                              "frozen_at": NOW,
+                              "artifacts": artifacts if artifacts is not None else []})
+
+
+class ACrossJobPredecessorReopensWhileTheDependantIsPlanned(FinalAllocationCase):
+    """Job B's review depends on Job A's implementation.
+
+    Owner Start on A replaces A's attempt and never touches B's, so the
+    reservation must prove the predecessor attempts the sweep planned from as
+    well as B's own. Both orders: A reopens before B reserves, and B reserves
+    before A reopens.
+    """
+
+    PRODUCER = "a/implementation"
+    DEPENDANT = "b/review"
+
+    def setUp(self):
+        super().setUp()
+        from baton_v12.job_manager.episodes import live_of
+        self.acts = _SettlesCurrentEpisode(lambda stage_id: live_of(self.jobs, stage_id))
+        submit(self.jobs, submission("sub-ab", jobs=[
+            job("a", stages=[stage("implementation", "work:a")]),
+            job("b", stages=[stage("review", "work:b", depends_on=[
+                {"job_id": "a", "kind": "implementation"}])])]))
+
+    def state(self, stage_id):
+        from baton_v12.job_manager.projection import stage_states
+        return stage_states(self.jobs, self.pooled())[stage_id]["state"]
+
+    def complete_producer(self):
+        self.acts.starts(self.PRODUCER, attaches=True)
+        for _ in range(4):                              # admit, claim, launch, dispatch
+            self.tick()
+        self.acts.commanded(self.PRODUCER, state="answered")
+        self.acts.settling(self.PRODUCER, "completed", "complete")
+        for _ in range(3):
+            if self.state(self.PRODUCER) == "completed" and self.state(self.DEPENDANT) == "queued":
+                break
+            self.tick()
+        self.assertEqual(self.state(self.PRODUCER), "completed")
+        self.assertEqual(self.state(self.DEPENDANT), "queued")
+
+    def reopen_producer(self, store, operation_id="reopen-a"):
+        from baton_v12.job_manager import owner_phase_start
+        ended = self.attempting(self.jobs, self.PRODUCER)["attempt_id"]
+        ports = _OwnerPorts(UUID)
+        actor = {"authority_uuid": UUID, "participant": "owner",
+                 "principal": "principal:owner", "uid": 1000}
+        selection = owner_phase_start.request(
+            store, ports, "a", "implementation", operation_id=operation_id,
+            actor=actor, body="Restart A's implementation.")
+        opened = owner_phase_start.admit(store, ports, ports, selection)
+        # The fake keys its answers by stage; the real Worker Manager answers
+        # per attempt, so the ended attempt keeps its observation and the
+        # fresh attempt starts unobserved.
+        self.acts.earlier[ended] = self.acts.observations[self.PRODUCER]
+        for held in (self.acts.observations, self.acts.endings,
+                     self.acts.settles, self.acts.commands):
+            held.pop(self.PRODUCER, None)
+        return opened
+
+    def planning(self, during):
+        """Run one tick, calling `during` when B's reservation is about to start."""
+        from unittest import mock
+        reserve, planned = scheduler.reserve, []
+
+        def racing(store, stage, **kwargs):
+            if stage["stage_id"] == self.DEPENDANT and not planned:
+                planned.append(dict(stage))
+                during()
+            return reserve(store, stage, **kwargs)
+        with mock.patch.object(scheduler, "reserve", racing):
+            report = self.tick()
+        self.assertEqual(len(planned), 1)
+        return planned[0], report
+
+    def test_a_reopened_predecessor_refuses_the_stale_admission(self):
+        self.complete_producer()
+        producer = self.attempting(self.jobs, self.PRODUCER)
+        dependant = self.attempting(self.jobs, self.DEPENDANT)
+        other = self.store(incarnation="jobs-owner")
+        planned, report = self.planning(lambda: self.reopen_producer(other))
+        self.assertEqual(planned[scheduler.PREDECESSOR_ATTEMPTS],
+                         {self.PRODUCER: producer["attempt_id"]})
+        self.assertNotEqual(self.attempting(self.jobs, self.PRODUCER)["attempt_id"],
+                            producer["attempt_id"])
+        # B keeps its attempt; no allocation, reservation receipt or offer.
+        self.assertEqual(self.attempting(self.jobs, self.DEPENDANT)["attempt_id"],
+                         dependant["attempt_id"])
+        self.assertIsNone(allocation_of(self.jobs, dependant["attempt_id"]))
+        self.assertIsNone(self.jobs.operation_record(
+            "allocation.reserve:" + dependant["attempt_id"]))
+        self.assertIsNone(self.acts.receipt_of(
+            self.acts.canonical_operation("admit", dependant["offer_id"])))
+        refused = [act for act in report["acts"] if act["stage_id"] == self.DEPENDANT]
+        self.assertEqual([(act["outcome"], act["detail"]["category"], act["detail"]["code"])
+                          for act in refused], [("deferred", "refused", "precondition")])
+        # The fresh view blocks B behind A's new attempt ...
+        self.assertEqual(self.state(self.DEPENDANT), "blocked")
+        # ... and once that attempt completes, a fresh sweep admits B.
+        self.complete_producer()
+        self.tick()
+        admitted = allocation_of(self.jobs, dependant["attempt_id"])
+        self.assertEqual(admitted["allocation_state"], "reserved")
+        self.assertIsNotNone(self.acts.receipt_of(
+            self.acts.canonical_operation("admit", dependant["offer_id"])))
+
+    def test_a_committed_reservation_replays_after_the_predecessor_reopens(self):
+        self.complete_producer()
+        planned, _ = self.planning(lambda: None)
+        allocated = allocation_of(self.jobs, planned["attempt_id"])
+        self.assertEqual(allocated["allocation_state"], "reserved")
+        self.reopen_producer(self.store(incarnation="jobs-owner"))
+        # A lost response is retried with the same stage. The fast path and
+        # the journal replay both return the original allocation, although
+        # the predecessor has changed since and the retry carries no pins.
+        self.assertEqual(scheduler.reserve(self.jobs, planned), allocated)
+        from unittest import mock
+        for retry in (planned, {key: value for key, value in planned.items()
+                                if key != scheduler.PREDECESSOR_ATTEMPTS}):
+            with mock.patch.object(scheduler, "allocation_of", lambda store, assignment_id: None):
+                self.assertEqual(scheduler.reserve(self.jobs, retry), allocated)
+        self.assertEqual([row["assignment_id"] for row in allocation_rows(self.jobs)
+                          if row["stage_id"] == self.DEPENDANT], [planned["attempt_id"]])
+
+    def test_a_dependant_without_planned_predecessors_is_refused(self):
+        self.complete_producer()
+        dependant = self.attempting(self.jobs, self.DEPENDANT)
+        with self.assertRaises(ContractRefusal) as caught:
+            scheduler.reserve(self.jobs, dependant)
+        self.assertEqual((caught.exception.category, caught.exception.code, caught.exception.durable),
+                         ("refused", "precondition", False))
+        self.assertIsNone(allocation_of(self.jobs, dependant["attempt_id"]))

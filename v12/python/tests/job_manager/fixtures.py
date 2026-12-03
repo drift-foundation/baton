@@ -143,6 +143,35 @@ def fake_claim_signature(work_id, participant):
     return f"claim-signature({work_id},{participant})"
 
 
+def planned(store, stage):
+    """One direct reservation, planned as a sweep plans it.
+
+    `scheduler.reserve` proves the exact predecessor attempts the eligible
+    view saw. A case that calls the scheduler boundary directly names the
+    current attempt of every declared predecessor.
+    """
+    import json
+
+    from baton_v12.job_manager import documents, episodes, scheduler
+
+    pins = {}
+    for gate in json.loads(stage["depends_on"]):
+        stage_id = documents.stage_id(gate["job_id"], gate["kind"])
+        live = episodes.live_of(store, stage_id)
+        pins[stage_id] = None if live is None else live["attempt_id"]
+    return dict(stage, **{scheduler.PREDECESSOR_ATTEMPTS: pins})
+
+
+def successor(store, stage):
+    """A real next episode of one stage, so its attempt is the live one."""
+    from baton_v12.job_manager import episodes, stage_rows
+
+    ended = episodes.end_episode(store, episodes.live_of(store, stage["stage_id"]), "expired", 1)
+    episodes.open_next(store, stage["stage_id"], ended)
+    row = next(one for one in stage_rows(store) if one["stage_id"] == stage["stage_id"])
+    return episodes.attempting(row, episodes.live_of(store, stage["stage_id"]))
+
+
 def stage(kind="implementation", work_id=WORK_A, depends_on=None,
           profile_name="reference", profile_digest=PROFILE):
     return {"kind": kind, "work_id": work_id, "profile_name": profile_name,

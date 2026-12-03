@@ -880,6 +880,20 @@ def gates_of(stage, held):
     return gates
 
 
+def predecessor_attempts(stage, held):
+    """The exact predecessor attempts this view decided eligibility from.
+
+    `scheduler.reserve` proves them again under its write lock. None marks a
+    predecessor with no current attempt, which the reservation refuses.
+    """
+    planned = {}
+    for gate in json.loads(stage["depends_on"]):
+        stage_id = documents.stage_id(gate["job_id"], gate["kind"])
+        attempt = (held.get(stage_id) or {}).get("attempt")
+        planned[stage_id] = None if attempt is None else attempt["attempt_id"]
+    return planned
+
+
 def owed_acts(store, operations, held=None):
     """Every act this control plane owes right now, in a stable order.
 

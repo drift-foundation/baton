@@ -523,6 +523,35 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.assertEqual((second['job_id'], second['work_id']), (selected['job_id'], selected['work_id']))
         self.assertEqual(self.select('review', 'missing-report-retry', body, refs), selected)
 
+    def test_predecessor_restart_during_reviewer_admission(self):
+        from baton_v12.job_manager import scheduler, sweep
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        producer = self.only_attempt(self.ops, 'implementation')
+        self.assertEqual(self.turn(self.control, 'implementation', producer,
+            self.mounted(self.ops, 'implementation', producer), edits={'harness.py': "print('candidate')\n"}), 0)
+        reserve = scheduler.reserve
+        intercepted = []
+        def racing(store, stage, **kwargs):
+            if stage['kind'] == 'review' and not intercepted:
+                intercepted.append(stage.copy())
+                self.assertIsNone(scheduler.allocation_of(store, stage['attempt_id']))
+                selected = self.select('implementation', 'race-predecessor')
+                self.assertNotEqual(selected['attempt_id'], producer)
+                print('RACE owner restart committed', selected['attempt_id'], 'stale reviewer', stage['attempt_id'], flush=True)
+            return reserve(store, stage, **kwargs)
+        with mock.patch.object(scheduler, 'reserve', racing):
+            for _ in range(12):
+                sweep(self.job, self.ops, now=fixtures.NOW)
+                if intercepted:
+                    break
+        self.assertTrue(intercepted)
+        old = intercepted[0]
+        print('RACE allocation', scheduler.allocation_of(self.job, old['attempt_id']),
+              'offer', self.ops.receipt_of(self.ops.canonical_operation('admit', old['offer_id'])), flush=True)
+        self.assertIsNone(scheduler.allocation_of(self.job, old['attempt_id']))
+        self.assertIsNone(self.ops.receipt_of(self.ops.canonical_operation('admit', old['offer_id'])))
+
     def test_ended_implementation_can_start_again(self):
         from baton_v12.job_manager import scheduler
         attempt = self.ended_answer('implementation')

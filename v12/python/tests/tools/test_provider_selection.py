@@ -1678,7 +1678,8 @@ class CodexToClaude(SelectedBase):
         stage, = [one for one in submission.stage_rows(held.job) if one["kind"] == "review"]
         live = episodes.live_of(held.job, stage["stage_id"])
         attempt = live["attempt_id"]
-        reserved = scheduler.reserve(held.job, episodes.attempting(stage, live))
+        from tests.job_manager.fixtures import planned
+        reserved = scheduler.reserve(held.job, planned(held.job, episodes.attempting(stage, live)))
         state = "reserved"
         if recovery:
             scheduler.require_recovery(held.job, attempt)
