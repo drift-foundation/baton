@@ -804,6 +804,18 @@ def stage_states(store, operations, stages=None, snapshot=None):
             if episode is None:
                 continue
             attempt = episodes.attempting(owned["stage"], episode)
+            if episode != live:
+                allocation = next((one for one in owned["allocations"]
+                                   if one["assignment_id"] == episode["attempt_id"]
+                                   and one["stage_id"] == stage_id and one["episode"] == episode["episode"]
+                                   and one["allocation_state"] == "released"), None)
+                if allocation is None:
+                    continue
+                # An upgraded stage describes today's profile. The earlier
+                # offer must instead match its own immutable pool generation;
+                # keep the ordinary offer/claim collision proof below intact.
+                attempt = dict(attempt, profile_name=allocation["worker_profile_name"],
+                               profile_digest=allocation["worker_profile_digest"])
             observed = (entry["observed"] if episode == live else delegation.observation_of(
                 operations, attempt, publication_recovery.stage_job(store, owned["stage"], owned["job"])))
             runtime = observed.get("runtime") or {}

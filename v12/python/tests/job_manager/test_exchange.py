@@ -795,6 +795,138 @@ class ASettledRemovalIsOverAndNeverRedispatched(ExchangeCase):
         self.assertEqual(self.state()["state"], "completed")
 
 
+    def historical_profile_fixture(self):
+        """Deterministic field shape: released review episodes 4/5, old dispatch refusal."""
+        import copy
+        from baton_v12.job_manager import activate_pool, episodes, scheduler, submission as submitted
+        from baton_v12.job_manager import delegation, manager
+        from . import test_final_allocation_release as pool_fixture
+        stage_id = "c340039e/review"
+        old_profile = "sha256:" + "7b2f1f49" * 8
+        new_profile = "sha256:" + "b3817e0f" * 8
+        submit(self.jobs, submission(submission_id="historical-review", jobs=[
+            job("c340039e", stages=[stage("review", profile_digest=old_profile)])]))
+        for _ in range(3):
+            live = episodes.live_of(self.jobs, stage_id)
+            episodes.end_episode(self.jobs, live, "cancelled", 2)
+            episodes.open_next(self.jobs, stage_id, episodes.episode_of(self.jobs, stage_id, live["episode"]))
+        pool = pool_fixture.one_each()
+        pool["workers"][1]["profile_digest"] = old_profile
+        activate_pool(self.jobs, pool, pool_fixture.principals(pool))
+        old = self.attempting(self.jobs, stage_id)
+        scheduler.reserve(self.jobs, old)
+        self.assertEqual(manager._defer(self.jobs, manager._owed_of(old, "dispatch"),
+                         dict(category="refused", code="precondition", message="runtime cannot dispatch")),
+                         {"recorded": True})
+        scheduler.release(self.jobs, old["attempt_id"], "cleanup-retained")
+        episodes.end_episode(self.jobs, episodes.live_of(self.jobs, stage_id), "cancelled", 2)
+        episodes.open_next(self.jobs, stage_id, episodes.episode_of(self.jobs, stage_id, 4))
+        pool = copy.deepcopy(pool)
+        pool["workers"][1]["profile_digest"] = new_profile
+        pool["stage_image_upgrades"] = {stage_id: dict(worker_id="review", kind="review",
+                                                       original_name="reference", original_digest=old_profile)}
+        activate_pool(self.jobs, pool, pool_fixture.principals(pool))
+        current = scheduler.effective_stage(self.attempting(self.jobs, stage_id), pool)
+        scheduler.reserve(self.jobs, current)
+        scheduler.release(self.jobs, current["attempt_id"], "cleanup-retained")
+        observations = {}
+        for attempt in (old, current):
+            self.acts.committed("admit", attempt["offer_id"], intent=delegation.stage_intent(
+                attempt, submitted.job_of(self.jobs, "c340039e")))
+            self.acts.observed(stage_id, claimed_by=attempt["offer_id"], runtime=dict(
+                attempt_id=attempt["attempt_id"], runtime_id="runtime-" + str(attempt["episode"]),
+                execution_runtime="destroyed", cleanup="retained", assignment=None),
+                output=dict(attempt_id=attempt["attempt_id"], result_id="result-" + str(attempt["episode"]),
+                            disposition="completed", artifacts=[]))
+            observations[attempt["attempt_id"]] = copy.deepcopy(self.acts.observations[stage_id])
+        original_observe = self.acts.observe
+        self.acts.observe = lambda attempt: observations.get(attempt["attempt_id"], original_observe(attempt))
+        return stage_id, old, current, observations
+
+    def test_released_history_uses_its_own_profile_on_status_and_upgrade_read(self):
+        import copy
+        import json
+        from pathlib import Path
+        from unittest import mock
+        from types import SimpleNamespace
+        from baton_v12.job_manager import delegation, scheduler
+        from tools import instance, job_status, runtime_upgrade
+        stage_id, old, current, observations = self.historical_profile_fixture()
+        # Canonical offer records are real; runtime observations simulate the stopped field attempts.
+        before = list(self.jobs._connection.iterdump())
+        calls = copy.deepcopy(self.acts.calls)
+        control = self.control()
+        for record in self.acts.journal.values():
+            control.transact(record["operation_id"], "offer.issue", record["signature"],
+                             lambda _, r=record: json.loads(r["result"]))
+        control_before = list(control._connection.iterdump())
+        config = Path(self.root) / "deployment.json"
+        config.write_text(json.dumps({"authority_store": None}))
+        document = dict(job_store=self.job_path, control_store=self.control_path,
+                        authority_uuid=UUID, deployment=str(config))
+        with mock.patch.object(delegation.ManagerOperations, "observe", side_effect=self.acts.observe), \
+                mock.patch("tools.stage_execution.observation_from", return_value=SimpleNamespace(observe_exchange=lambda _: None)):
+            readers = {"fixture": lambda: status(self.jobs, self.acts, observed_at=SOON),
+                       "status": lambda: job_status.read(instance.settings(document)),
+                       "upgrade": lambda: runtime_upgrade._quiet(document, job_status.read)}
+            for name, read in readers.items():
+                with self.subTest(reader=name):
+                    result = read()
+                    review = next(s for j in result["jobs"] for s in j["stages"] if s["stage_id"] == stage_id)
+                    self.assertEqual((review["episode"], review["attempt_id"], review["profile_digest"], review["state"]),
+                                     (5, current["attempt_id"], current["profile_digest"], "completed"))
+                    self.assertFalse(review["deferral"][0]["outstanding"])
+                    self.assertEqual(review["deferral"][0]["attempt_id"], old["attempt_id"])
+                    self.assertEqual(review["runtime"]["runtime_id"], observations[current["attempt_id"]]["runtime"]["runtime_id"])
+                    self.assertEqual(review["runtime"]["execution_runtime"], "destroyed")
+        self.assertEqual(list(self.jobs._connection.iterdump()), before)
+        self.assertEqual(list(control._connection.iterdump()), control_before)
+        self.assertEqual(self.acts.calls, calls)
+        self.assertTrue(all(a["allocation_state"] == "released" for a in scheduler.allocation_rows(self.jobs, stage_id)))
+
+    def test_historical_profile_does_not_hide_conflicting_offer_or_claim(self):
+        import json
+        stage_id, old, current, observations = self.historical_profile_fixture()
+        operation = self.acts.canonical_operation("admit", old["offer_id"])
+        record = self.acts.journal[operation]
+        original = record["signature"]
+        for member in ("profile_digest", "work_id", "runtime_attempt_id", "input_digest", "policy_digest", "offer_id"):
+            with self.subTest(member=member):
+                changed = json.loads(original)
+                changed["operands"][member] = "foreign"
+                record["signature"] = json.dumps(changed)
+                with self.assertRaises(ContractRefusal) as raised:
+                    self.state(stage_id)
+                self.assertEqual(raised.exception.code, "operation-collision")
+        record["signature"] = original
+        observations[old["attempt_id"]]["claimed_by"] = "foreign-offer"
+        with self.assertRaises(ContractRefusal) as raised:
+            self.state(stage_id)
+        self.assertEqual(raised.exception.code, "operation-collision")
+
+        observations[old["attempt_id"]]["claimed_by"] = old["offer_id"]
+        record["signature"] = "unreadable"
+        with self.assertRaises(ContractRefusal) as raised:
+            self.state(stage_id)
+        self.assertEqual(raised.exception.code, "schema")
+        record["signature"] = original
+        operation = self.acts.canonical_operation("admit", current["offer_id"])
+        changed = json.loads(self.acts.journal[operation]["signature"])
+        changed["operands"]["profile_digest"] = old["profile_digest"]
+        self.acts.journal[operation]["signature"] = json.dumps(changed)
+        with self.assertRaises(ContractRefusal) as raised:
+            self.state(stage_id)
+        self.assertEqual(raised.exception.code, "operation-collision")
+
+    def test_historical_uncertain_runtime_or_cleanup_keeps_refusal_outstanding(self):
+        stage_id, old, current, observations = self.historical_profile_fixture()
+        runtime = observations[old["attempt_id"]]["runtime"]
+        for axis, cleanup in (("destroyed", "pending"), ("uncertain", "retained"), ("running", "retained")):
+            with self.subTest(axis=axis, cleanup=cleanup):
+                runtime.update(execution_runtime=axis, cleanup=cleanup)
+                self.assertTrue(self.state(stage_id)["deferral"][0]["outstanding"])
+
+
 class EndedAttemptDispatchFence(ExchangeCase):
     def test_stopped_pending_cleanup_never_dispatches_on_sweep_or_restart(self):
         self.started()
