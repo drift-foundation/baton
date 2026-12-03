@@ -183,6 +183,82 @@ class ServingSweepsDoNotGrowObservations(nomination.JoinedNomination):
         self.assertLessEqual(largest["sweep_decodes"], smallest["sweep_decodes"] + 8)
         self.assertLess(largest["status_decodes"], 200)
 
+    def test_schema_reuse_in_aged_sweeps_and_fresh_observations(self):
+        from collections import Counter
+        from statistics import median
+        from baton_v12.contracts import validate
+        from baton_v12.job_manager import reconcile
+
+        held = self.two_gated_jobs()
+        self.seed_history(held["jobs"], 2500)
+        validate._SCHEMA_SUCCESSES.clear()
+        self.addCleanup(validate._SCHEMA_SUCCESSES.clear)
+        original = type(validate._WORKER_CONTROL).iter_errors
+        checks = Counter()
+        requests = Counter()
+        original_validate = validate._validate_with
+        def requested(validator, document, **kwargs):
+            requests[(validator.schema["$id"], validator.schema.get("$ref"),
+                      json.dumps(document, sort_keys=True))] += 1
+            return original_validate(validator, document, **kwargs)
+        def counted(validator, document, *args, **kwargs):
+            if any(validator is owned for owned in validate._OWNED_VALIDATORS):
+                checks[(validator.schema["$id"], validator.schema.get("$ref"),
+                        json.dumps(document, sort_keys=True))] += 1
+            return original(validator, document, *args, **kwargs)
+
+        results = {}
+        reports = {}
+        decisions = {}
+        for mode, limit in (("off", 0), ("cold", 1024), ("warm", 1024), ("eviction", 2)):
+            if mode != "warm":
+                validate._SCHEMA_SUCCESSES.clear()
+            checks.clear()
+            requests.clear()
+            elapsed, per_sweep, observed = [], [], []
+            with mock.patch.object(validate, "_SCHEMA_CACHE_LIMIT", limit), mock.patch.object(type(validate._WORKER_CONTROL), "iter_errors", counted), mock.patch.object(validate, "_validate_with", requested):
+                for _ in range(4):
+                    before = sum(checks.values())
+                    started = time.perf_counter()
+                    observed.append(sweep(held["jobs"], held["composed"], now=fixtures.NOW))
+                    elapsed.append(time.perf_counter() - started)
+                    per_sweep.append(sum(checks.values()) - before)
+                results[mode] = dict(validations=sum(checks.values()), per_sweep=per_sweep,
+                                     requests=sum(requests.values()), distinct_documents=len({key[2] for key in requests}),
+                                     schema_identities=sorted({str(key[:2]) for key in requests}),
+                                     median_seconds=round(median(elapsed), 6), retained=len(validate._SCHEMA_SUCCESSES))
+                checks.clear()
+                requests.clear()
+                started = time.perf_counter()
+                decisions[mode] = projected(held["jobs"], held["composed"], observed_at=fixtures.NOW)
+                results[mode]["status"] = dict(seconds=round(time.perf_counter() - started, 6),
+                                              validations=sum(checks.values()), requests=sum(requests.values()))
+            reports[mode] = observed
+        for mode in ("cold", "warm", "eviction"):
+            self.assertEqual(reports[mode], reports["off"])
+            self.assertEqual(decisions[mode], decisions["off"])
+            self.assertEqual(results[mode]["distinct_documents"], results["off"]["distinct_documents"])
+            self.assertEqual(results[mode]["schema_identities"], results["off"]["schema_identities"])
+        self.assertGreater(results["off"]["validations"], 0)
+        self.assertGreater(results["cold"]["per_sweep"][0], 0)
+        self.assertEqual(results["cold"]["per_sweep"][1:], [0, 0, 0])
+        self.assertEqual(results["warm"]["validations"], 0)
+        self.assertGreater(results["eviction"]["validations"], results["cold"]["validations"])
+        self.assertLessEqual(results["eviction"]["retained"], 2)
+        _measure("schema-reuse-aged-5000-observations", modes=results)
+
+        # A warm contract cache cannot stand in for a new engine observation.
+        # This is the fixture's fake runtime, changed at its normal boundary.
+        before = len(self.engine.vectors)
+        self.engine.stopped = True
+        reconcile(held["jobs"], held["composed"], now=fixtures.NOW)
+        after = projected(held["jobs"], held["composed"], observed_at=fixtures.NOW)
+        self.assertGreater(len(self.engine.vectors), before)
+        def states(report):
+            return [(job["job_id"], stage["kind"], stage["state"])
+                    for job in report["jobs"] for stage in job["stages"]]
+        self.assertNotEqual(states(after), states(decisions["warm"]))
+
     _hide_inherited(locals(), nomination.JoinedNomination)
 
 

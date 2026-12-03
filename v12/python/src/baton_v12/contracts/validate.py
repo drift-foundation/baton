@@ -27,7 +27,10 @@ built-ins: it is never the thing that decides whether a `__getitem__` override
 is admissible, because one cannot reach it.
 """
 
+from collections import OrderedDict
+import hashlib
 import json
+from threading import Lock
 
 import jsonschema
 
@@ -114,6 +117,25 @@ _AGENT_SESSION_FRAGMENTS = {
 _OWNED_VALIDATORS = (_WORKER_CONTROL, _AGENT_SESSION) + tuple(
     _FRAGMENTS[name] for name in DEFINITIONS) + tuple(
     _AGENT_SESSION_FRAGMENTS[name] for name in AGENT_SESSION_DEFINITIONS)
+
+# Process-local successful SCHEMA checks only. No documents, diagnostics,
+# digest claims, semantic results or external observations are retained.
+# Fixed-size hashes bound retention even for large documents. The validator
+# identity separates definitions and resolver instances; hashing its complete
+# effective schema (including $defs, $ref and version) prevents stale reuse if
+# a private schema is revised. Do not use the document's declared digest here.
+_SCHEMA_CACHE_LIMIT = 1024
+_SCHEMA_SUCCESSES = OrderedDict()
+_SCHEMA_CACHE_LOCK = Lock()
+
+
+def _schema_cache_key(validator, owned):
+    # `own` admits negative integers too, unlike the manifest canonicalizer.
+    # JSON preserves that space and distinguishes booleans from integers.
+    def fingerprint(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=True,
+                                         separators=(",", ":")).encode("ascii")).digest()
+    return (id(validator), type(validator), fingerprint(validator.schema), fingerprint(owned))
 
 
 def _path_of(error):
@@ -223,6 +245,11 @@ def _validate_with(validator, document, *, what="document"):
     """
     what = label_of(what)
     owned = own(document, what=what)
+    key = _schema_cache_key(validator, owned) if _SCHEMA_CACHE_LIMIT else None
+    with _SCHEMA_CACHE_LOCK:
+        if key is not None and key in _SCHEMA_SUCCESSES:
+            _SCHEMA_SUCCESSES.move_to_end(key)
+            return owned
     # `iter_errors` rather than `validate`: the first failure is rarely the
     # useful one, and a bounded SAMPLE plus a total says more than a single
     # arbitrary error while staying inside the message budget.
@@ -241,6 +268,12 @@ def _validate_with(validator, document, *, what="document"):
             "integrity", "schema",
             f"{what} does not satisfy the frozen schema: "
             f"{_sample_of_faults(failures, total)}")
+    with _SCHEMA_CACHE_LOCK:
+        if key is not None and _SCHEMA_CACHE_LIMIT:
+            _SCHEMA_SUCCESSES[key] = None
+            _SCHEMA_SUCCESSES.move_to_end(key)
+            while len(_SCHEMA_SUCCESSES) > _SCHEMA_CACHE_LIMIT:
+                _SCHEMA_SUCCESSES.popitem(last=False)
     return owned
 
 
