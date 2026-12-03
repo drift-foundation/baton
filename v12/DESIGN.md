@@ -389,9 +389,9 @@ poll time. A transition from A to B and back to A MUST record both changes.
 Unavailable evidence and recovery MUST remain observable transitions. Current
 gate reads MUST avoid repeatedly decoding historical observations on aged stores,
 while preserving that history. The Job store indexes journal operations by kind
-and state. Moving from schema 15 to 16 adds only that index. The new runtime
-can observe a schema-15 store read-only before the first writable open migrates
-it. Pending removal fences, restart recovery and the fresh allocation-time dependency recheck
+and state, and committed operations by kind and Job. Schema 17 differs from 16
+only by the per-Job index; a schema-16 store reaches 17 through the one-time
+converter described under DEP-3. Pending removal fences, restart recovery and the fresh allocation-time dependency recheck
 MUST remain in force; a retained observation is not a substitute for that recheck.
 
 ## 4. Database use and authoritative facts
@@ -1650,6 +1650,32 @@ selections rather than architectural constants in this specification.
 contracts. Refuse unsupported versions without silent repair. Preserve operation
 signatures, immutable evidence and original attempt identities across migration;
 an upgrade cannot turn an unresolved old runtime into free capacity.
+
+Owner policy 2026-12-03 (Job store): upgrades move forward. The serving engine
+(manager, status reads, publisher, TUI and owner commands) opens only the
+current Job store format. It refuses an older store unchanged and neither
+migrates on open nor reads older formats. For the immediately preceding format
+it names the converter; for an older one it says the converter requires that
+preceding format and to use the documented forward conversion for the store's
+own version. Moving a store to the next format is an explicit operator action.
+The existing build stops the instance and shows it settled in a complete status
+view. A one-time converter shipped with the new build then writes a separate
+store, created from the outset with the source's permission bits, owner, group
+and access ACL. Before cutover, the new engine validates it: its shape, every
+row with its rowid, receipt replay, indexed reads, its access, and a status
+equal to the settled read whose exact bytes the conversion accepted. A
+verification run first withdraws any earlier pass, durably, so a refusal or an
+interruption requires a new successful verification before cutover. Cutover
+atomically puts the validated store at the store's path and keeps the source as
+a record. An interruption during the
+upgrade is recovered by rerunning the same step. A stop before validation
+leaves the source authoritative and the partial output ineligible. A stop after
+validation leaves either the untouched source or the validated store at the
+path. Rollback after the upgrade is not supported: once the new engine accepts
+writes, the new format is authoritative. There is no downgrade command, reverse
+converter, dual writing or post-cutover restore. Historical formats and their
+converters are retained as release records. Other stores keep their own
+contracts.
 
 **DEP-4.** Rollout and authority cutover are explicit operational decisions.
 This v12 design neither prescribes the running v11 architecture nor authorizes

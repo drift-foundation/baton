@@ -29,7 +29,7 @@ import unittest
 
 from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import JobStore
-from baton_v12.job_manager import SCHEMA_VERSION, STORE_KIND, submission
+from baton_v12.job_manager import STORE_KIND, submission
 
 from .fixtures import UUID, JobManagerCase
 from .test_store import SCHEMA_1
@@ -198,24 +198,26 @@ class ItMIGRATESNothing(ReadOnlyCase):
     def test_a_VALID_OLD_SCHEMA_store_is_refused_WITHOUT_migration(self):
         """THE CASE THE INTERIM GUARD COULD NOT PASS. This store is a
         syntactically valid SQLite database with this build's own store kind
-        and a schema version `MIGRATIONS` has a path from -- so a file-header
-        check waves it through and `_adopt` carries it forward. A read-only
-        open must refuse it and leave every byte where it was."""
+        and an older schema version -- so a file-header check waves it
+        through. A read-only open must refuse it and leave every byte where it
+        was."""
         self.write_schema_1()
         before = self.bytes_of()
         why = self.refused()
-        self.assertIn("carries no migration", str(why))
+        self.assertIn("migrates nothing", str(why))
         self.assertEqual(self.bytes_of(), before,
                          "the read-only opener migrated the store")
 
-    def test_the_ORDINARY_opener_still_migrates_it(self):
-        """The shared validation must not have changed `open`'s behaviour, and
-        a refusal case that silently broke migration would look identical."""
+    def test_the_ORDINARY_opener_refuses_it_unchanged_too(self):
+        """Owner policy 2026-12-03: no opener migrates. The writable opener
+        refuses the same store, unchanged, and says what the converter requires."""
         self.write_schema_1()
-        store = self.store()
-        recorded = dict(store._connection.execute(
-            "SELECT key, value FROM meta").fetchall())
-        self.assertEqual(recorded["schema_version"], str(SCHEMA_VERSION))
+        before = self.bytes_of()
+        with self.assertRaises(ContractRefusal) as raised:
+            self.store()
+        self.assertIn("Its converter requires schema 16. Use the documented forward "
+                      "conversion for your source version.", str(raised.exception))
+        self.assertEqual(self.bytes_of(), before)
 
     def test_a_FUTURE_schema_store_is_refused(self):
         self.owned()
