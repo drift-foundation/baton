@@ -41,6 +41,35 @@ class Ownership(JobManagerCase):
         self.assertEqual(recorded["store_kind"], STORE_KIND)
         self.assertEqual(recorded["schema_version"], str(SCHEMA_VERSION))
 
+    def test_journal_index_on_fresh_migrated_and_reopened_stores(self):
+        query = "SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid DESC"
+        def plan(connection):
+            return [row[3] for row in connection.execute("EXPLAIN QUERY PLAN " + query, ("sample",))]
+        def operations(connection):
+            return [tuple(row) for row in connection.execute("SELECT rowid, * FROM operations ORDER BY rowid")]
+
+        store = self.store()
+        connection = store._connection
+        fresh_plan = plan(connection)
+        self.assertTrue(any("USING INDEX operations_by_kind_state" in line for line in fresh_plan))
+        self.assertFalse(any("TEMP B-TREE" in line for line in fresh_plan))
+        store.transact("sample-1", "sample", job_signature("sample", {}), lambda conn: {"job_id": "a"})
+        before = operations(connection)
+        # Reconstruct 15, whose rows and constraints are identical.
+        connection.execute("DROP INDEX operations_by_kind_state")
+        connection.execute("UPDATE meta SET value='15' WHERE key='schema_version'")
+        store.close()
+
+        with JobStore.open_readonly(self.job_path, authority_uuid=UUID, incarnation="preflight", clock=self.clock) as reader:
+            self.assertEqual(operations(reader._connection), before)
+            self.assertEqual(plan(reader._connection), ["SCAN operations"])
+        for incarnation in ("migrate", "reopen"):
+            with self.store(incarnation) as indexed:
+                self.assertEqual(operations(indexed._connection), before)
+                self.assertEqual(plan(indexed._connection), fresh_plan)
+                self.assertEqual(indexed._connection.execute(
+                    "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(SCHEMA_VERSION))
+
     def test_reopening_our_own_store_adds_nothing(self):
         self.store().close()
         with open(self.job_path, "rb") as handle:
@@ -717,6 +746,7 @@ class MigratingPinsTheAuthorityWithoutRenamingAnything(MigratingFromSchemaOne):
         # note again -- a fixture that impersonates schema 2 with today's
         # build has to subtract every relation added since, or the schema-3
         # check correctly reports an object schema 2 never had.
+        connection.execute("DROP INDEX operations_by_kind_state")
         connection.execute("DROP TABLE role_assignments")
         connection.execute("DROP TABLE assignment_history")
         connection.execute("DROP TABLE design_continuations")
@@ -946,6 +976,7 @@ class ManualJobsMigration(JobManagerCase):
         receipt = submit(store, submission())
         # Schema 10 is exactly the prior store without the two new empty relations.
         connection = store._connection
+        connection.execute("DROP INDEX operations_by_kind_state")
         connection.execute("DROP TABLE role_assignments")
         connection.execute("DROP TABLE assignment_history")
         connection.execute("DROP TABLE design_continuations")

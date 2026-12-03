@@ -103,7 +103,7 @@ def check_authority(value, *, what):
 # constraint is the only thing that moves -- which is why `REBUILT_OBJECTS`
 # names them and `store._created_name` is told, instead of this step
 # pretending to be a create.
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 # W197661 review 2026-09-18T02-59-56Z [R2]: `deferrals` was in `SCHEMA` and in
 # the migration and NOT here, and `JobStore`'s required-table validation reads
@@ -1645,3 +1645,7 @@ CREATE TABLE assignment_history (
 """
 SCHEMA += _ASSIGNMENTS
 MIGRATIONS[14] = _ASSIGNMENTS
+
+_OPERATIONS_BY_KIND_STATE = "CREATE INDEX operations_by_kind_state ON operations(kind, state);"
+SCHEMA += "\n" + _OPERATIONS_BY_KIND_STATE
+MIGRATIONS[15] = _OPERATIONS_BY_KIND_STATE

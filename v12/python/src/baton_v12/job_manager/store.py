@@ -373,7 +373,8 @@ class JobStore:
           written this build's whole schema into it; a reader that did so would
           manufacture the thing it claims to be reading.
 
-          NO MIGRATION. The recorded schema must be EXACTLY this build's.
+          NO MIGRATION. A schema-16 reader also accepts 15 because the only
+          difference is a query index. This permits the upgrade preflight.
           `_adopt` accepts every version `MIGRATIONS` has a path from and then
           carries the store forward, so calling it here would migrate a store
           somebody handed this reader -- which is why the nonmutating part was
@@ -436,7 +437,7 @@ class JobStore:
                     f"the database at {name_value(path)} is empty; a read-only "
                     f"Job store refuses it rather than initializing one")
             version = cls._recognized(connection, path)
-            if version != SCHEMA_VERSION:
+            if version != SCHEMA_VERSION and (version, SCHEMA_VERSION) != (15, 16):
                 raise ContractRefusal(
                     "refused", "precondition",
                     f"the Job store at {name_value(path)} is schema "

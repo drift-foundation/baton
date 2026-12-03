@@ -114,6 +114,7 @@ class PoolDocuments(PoolCase):
                       "stage_allocations", "pool_workers",
                       "pool_generations"):
             connection.execute(f"DROP TABLE {table}")
+        connection.execute("DROP INDEX operations_by_kind_state")
         connection.execute("UPDATE meta SET value = '3' WHERE key = ?",
                            ("schema_version",))
         connection.close()
@@ -456,6 +457,7 @@ class TheMigrationProvesTheSchemaItMigratesFrom(PoolCase):
                           "stage_allocations", "pool_workers",
                           "pool_generations"):
                 connection.execute(f"DROP TABLE {table}")
+            connection.execute("DROP INDEX operations_by_kind_state")
             for statement in spoil:
                 connection.execute(statement)
             connection.execute("UPDATE meta SET value = '3' WHERE key = ?",
