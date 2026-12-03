@@ -30,14 +30,13 @@ def pending(store, job_id):
 
 
 def _latest(store, kind, job_id, accept=lambda value: True):
-    # Newest first and lazily: the current answer is the last one recorded, so
-    # an aged history behind it is never decoded. Close the statement whether
-    # or not it reached the end.
-    cursor = store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid DESC", (kind,))
+    cursor = store._connection.execute(
+        "SELECT result FROM operations WHERE kind=? AND state='committed' "
+        "AND json_extract(result, '$.job_id')=? ORDER BY rowid DESC", (kind, job_id))
     try:
         for row in cursor:
             value = json.loads(row[0])
-            if value['job_id'] == job_id and accept(value):
+            if accept(value):
                 return value
     finally:
         cursor.close()
