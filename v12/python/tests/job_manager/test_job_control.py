@@ -1350,21 +1350,16 @@ class ManualSelectionAndBudget(JobManagerCase):
         self.assertEqual(retained["lifecycle"], "open")
         self.assertCountEqual([p["result"] for p in retained["phases"]], [{"findings": p} for p in ("routing","other","storage")])
 
-    def test_schema_eleven_phase_without_a_freeze_keeps_its_settlement_and_replay(self):
+    def test_a_phase_settled_before_freezes_keeps_its_settlement_and_replay(self):
         self.add("old")
         self.see(3)
         started = self.start("old")
         self.see(13)
         self.settle("old")
         connection = self.jobs._connection
-        # Reconstruct schema 11, including removal of later additive tables.
-        # Otherwise opening exercises duplicate CREATE, not legacy migration.
-        connection.execute("DROP INDEX operations_by_kind_state")
-        for table in ("creation_requests", "design_continuations", "role_assignments", "assignment_history"):
-            connection.execute("DROP TABLE " + table)
-        connection.execute("ALTER TABLE manual_phases DROP COLUMN held_cause")
-        connection.execute("ALTER TABLE manual_phases DROP COLUMN frozen")
-        connection.execute("UPDATE meta SET value='11' WHERE key='schema_version'")
+        # A phase settled at schema 11 carries no freeze: the 11 -> 12 step
+        # added both columns empty, and conversions carry rows unchanged.
+        connection.execute("UPDATE manual_phases SET frozen = NULL, held_cause = NULL")
         self.restart()
         migrated = self.see(700)
         self.assertEqual(self.start("old"), started)

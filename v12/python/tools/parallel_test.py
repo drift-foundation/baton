@@ -84,6 +84,10 @@ PARALLEL_MODULES = ("tests.job_manager.test_accepted_offer_retirement",
                     # network or serial resource.
                     "tests.tools.test_instance",
                     "tests.tools.test_runtime_upgrade",
+                    # The one-time Job store conversion (16 -> 17): a stand-in
+                    # runtime of ordinary files and real SQLite stores; no
+                    # Docker, engine, network or serial resource.
+                    "tests.tools.test_job_store_conversion",
                     # W386447. The installed worker code of configured images,
                     # read through a SCRIPTED engine executable; no real
                     # Docker, network or serial resource.

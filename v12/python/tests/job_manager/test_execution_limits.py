@@ -509,62 +509,16 @@ class ANewDefaultCannotReinterpretAnAdmittedJob(JobManagerCase):
         self.assertIn("cannot reproduce", caught.exception.message)
 
 
-class TheMigrationLeavesOldJobsMeaningExactlyWhatTheyMeant(JobManagerCase):
-    """A schema-4 store opened by this build gains the table and nothing else:
-    its Jobs configured nothing, and an empty table is precisely that."""
+class OldJobsKeepTheirMeaningInTheCurrentFormat(JobManagerCase):
+    """Jobs the OLD owner wrote at schema 4 still mean exactly what they meant.
 
-    def schema_four(self):
-        """An empty store using the retained schema-4 DDL, not current tables.
-
-        Deriving this from current DDL accidentally installs later tables and
-        then fails their migrations. The populated golden replay stays separate.
-        """
-        with sqlite3.connect(self.GOLDEN) as golden:
-            statements = [row[0] for row in golden.execute(
-                "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL "
-                "ORDER BY rowid")]
-        connection = sqlite3.connect(self.job_path, isolation_level=None)
-        try:
-            for statement in statements:
-                connection.execute(statement)
-            connection.execute(
-                "INSERT INTO meta (key, value) VALUES ('store_kind', ?)",
-                (schema.STORE_KIND,))
-            connection.execute(
-                "INSERT INTO meta (key, value) "
-                "VALUES ('schema_version', '4')")
-            connection.execute(
-                "INSERT INTO meta (key, value) "
-                "VALUES ('authority_uuid', ?)",
-                (UUID,))
-        finally:
-            connection.close()
-
-    def test_an_empty_schema_four_store_migrates(self):
-        """The NARROWER evidence this case actually supplies: the migration
-        runs and adds its table. It is not old-owner admission, which
-        `test_a_populated_legacy_store_keeps_its_jobs_original_meaning` proves
-        from a store the old owner really wrote."""
-        self.schema_four()
-        store = JobStore.open(self.job_path, authority_uuid=UUID,
-                              incarnation="jobs-1", clock=self.clock)
-        self.addCleanup(store.close)
-        self.assertEqual(
-            store._connection.execute(
-                "SELECT value FROM meta WHERE key = 'schema_version'"
-            ).fetchone()[0], str(schema.SCHEMA_VERSION))
-        # THE TABLE EXISTS AND IS EMPTY, which is what "these Jobs configured
-        # nothing" durably looks like.
-        self.assertEqual(
-            store._connection.execute(
-                "SELECT COUNT(*) FROM job_execution_limits").fetchone()[0], 0)
-        submit(store, submission())
-        admitted = rows.execution_limits_of(store, "job-a")
-        self.assertEqual(admitted["requested"], {})
-        self.assertEqual(
-            limits.resolved(admitted["requested"],
-                            admitted["compatibility_generation"])
-            ["boundaries"]["provider_turn"]["seconds"], 7200)
+    Until 2026-12-03 this build migrated the golden schema-4 store on open. The
+    serving engine now opens only its own format (owner policy: upgrades move
+    forward through an explicit converter, and every conversion carries rows
+    unchanged), so the golden store is refused as it stands and its ROWS are
+    carried into a current store unchanged, which is what a converted
+    instance holds.
+    """
 
     # R6, review 2026-09-13T01:36:01Z: RELATIVE TO THIS TEST, not out of the
     # Python tree into the research record. The migration regression is part of
@@ -597,22 +551,58 @@ class TheMigrationLeavesOldJobsMeaningExactlyWhatTheyMeant(JobManagerCase):
         os.chmod(self.job_path, 0o644)
 
     def beside(self):
-        """A plain reader, so the pre-upgrade state is read without opening the
-        store through the candidate -- which would migrate it."""
-        connection = sqlite3.connect(self.job_path)
+        """A plain reader of the golden store, without any engine."""
+        connection = sqlite3.connect(self.GOLDEN)
         connection.row_factory = sqlite3.Row
         self.addCleanup(connection.close)
         return connection
 
-    def test_a_populated_legacy_store_keeps_its_jobs_original_meaning(self):
-        """R4: a Job and a signed submission that EXISTED before the migration.
+    def carried_forward(self):
+        """A current store holding the golden store's rows, unchanged."""
+        self.store().close()
+        connection = sqlite3.connect("file:" + self.job_path, uri=True,
+                                     isolation_level=None)
+        try:
+            connection.execute("ATTACH DATABASE ? AS golden",
+                               ("file:" + self.GOLDEN + "?mode=ro",))
+            tables = [row[0] for row in connection.execute(
+                "SELECT name FROM golden.sqlite_master WHERE type = 'table' "
+                "AND name NOT LIKE 'sqlite_%' AND name != 'meta' "
+                "ORDER BY rowid")]
+            connection.execute("BEGIN")
+            for table in tables:
+                columns = [row[1] for row in connection.execute(
+                    f"PRAGMA golden.table_info({table})")]
+                listed = ", ".join(columns)
+                connection.execute(
+                    f"INSERT INTO main.{table} (rowid, {listed}) "
+                    f"SELECT rowid, {listed} FROM golden.{table} ORDER BY rowid")
+            connection.execute("COMMIT")
+            connection.execute("DETACH DATABASE golden")
+        finally:
+            connection.close()
 
-        Asserted before the upgrade: the old version, the absent table, the
-        Jobs, and the already-recorded submission operation. Asserted after: the
-        new version, the same Jobs, generation 0 defaults, and the old signed
-        operation replaying to the same outcome without being rewritten.
+    def test_a_populated_legacy_store_keeps_its_jobs_original_meaning(self):
+        """R4: a Job and a signed submission that EXISTED at schema 4.
+
+        Asserted of the golden store: the old version, the absent table, the
+        Jobs, and the already-recorded submission operation, and that neither
+        opener migrates it. Asserted of its rows in the current format: the
+        same Jobs, generation 0 defaults, and the old signed operation
+        replaying to the same outcome without being rewritten.
         """
         self.populated_legacy()
+        with open(self.job_path, "rb") as reading:
+            golden = reading.read()
+        for opener in (JobStore.open, JobStore.open_readonly):
+            with self.assertRaises(ContractRefusal) as raised:
+                opener(self.job_path, authority_uuid=UUID,
+                       incarnation="jobs-1", clock=self.clock)
+            self.assertIn("is schema '4', an older format",
+                          str(raised.exception))
+            with open(self.job_path, "rb") as reading:
+                self.assertEqual(reading.read(), golden)
+        os.unlink(self.job_path)
         before = self.beside()
         self.assertEqual(
             before.execute("SELECT value FROM meta WHERE key = ?",
@@ -633,6 +623,7 @@ class TheMigrationLeavesOldJobsMeaningExactlyWhatTheyMeant(JobManagerCase):
         self.assertEqual(sorted(outcome["jobs"]), ["job-a", "job-b"])
         self.assertIn("job-submission/1", outcome["signature"])
 
+        self.carried_forward()
         store = JobStore.open(self.job_path, authority_uuid=UUID,
                               incarnation="jobs-1", clock=self.clock)
         self.addCleanup(store.close)
@@ -678,16 +669,6 @@ class TheMigrationLeavesOldJobsMeaningExactlyWhatTheyMeant(JobManagerCase):
         self.assertEqual(
             store._connection.execute(
                 "SELECT COUNT(*) FROM job_execution_limits").fetchone()[0], 0)
-
-    def test_a_migrated_store_then_accepts_a_configured_job(self):
-        self.schema_four()
-        store = JobStore.open(self.job_path, authority_uuid=UUID,
-                              incarnation="jobs-1", clock=self.clock)
-        self.addCleanup(store.close)
-        submit(store, limited(provider_turn_seconds=75))
-        self.assertEqual(
-            rows.execution_limits_of(store, "job-a")["requested"],
-            {"provider_turn_seconds": 75})
 
 
 if __name__ == "__main__":                 # pragma: no cover

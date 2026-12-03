@@ -19,10 +19,7 @@ from unittest import mock
 import baton_v12.job_manager.store as store_module
 from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import (SCHEMA_VERSION, STORE_KIND, JobStore,
-                                   episodes,
-                                   episodes_of, job_signature, live_of,
-                                   owed_acts, stage_rows, status)
-from baton_v12.job_manager.episodes import identities
+                                   job_signature, work_dependencies)
 from baton_v12.worker_manager import ControlStore
 
 if __package__:
@@ -41,34 +38,127 @@ class Ownership(JobManagerCase):
         self.assertEqual(recorded["store_kind"], STORE_KIND)
         self.assertEqual(recorded["schema_version"], str(SCHEMA_VERSION))
 
-    def test_journal_index_on_fresh_migrated_and_reopened_stores(self):
+    def test_journal_index_on_fresh_and_reopened_stores(self):
         query = "SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid DESC"
         def plan(connection):
             return [row[3] for row in connection.execute("EXPLAIN QUERY PLAN " + query, ("sample",))]
+
+        store = self.store()
+        fresh_plan = plan(store._connection)
+        self.assertTrue(any("USING INDEX operations_by_kind_state" in line for line in fresh_plan))
+        self.assertFalse(any("TEMP B-TREE" in line for line in fresh_plan))
+        store.close()
+        with self.store("reopen") as reopened:
+            self.assertEqual(plan(reopened._connection), fresh_plan)
+
+    def test_per_job_observation_index_on_fresh_and_reopened_stores(self):
+        """Schema 17: `work_dependencies._latest` is answered from `operations_by_kind_job`."""
+        OBSERVE = work_dependencies.OBSERVE
+        executed = []
+        def latest(store, job_id, accept=lambda value: True):
+            store._connection.set_trace_callback(executed.append)
+            try:
+                return work_dependencies._latest(store, OBSERVE, job_id, accept)
+            finally:
+                store._connection.set_trace_callback(None)
+        QUERY = ("SELECT result FROM operations WHERE kind=? AND state='committed' "
+                 "AND json_extract(result, '$.job_id')=? ORDER BY rowid DESC")
+        def plan_of(connection, job_id):
+            return [row[3] for row in connection.execute("EXPLAIN QUERY PLAN " + QUERY, (OBSERVE, job_id))]
         def operations(connection):
             return [tuple(row) for row in connection.execute("SELECT rowid, * FROM operations ORDER BY rowid")]
+        def observe(store, operation_id, value):
+            return store.transact(operation_id, OBSERVE, job_signature(OBSERVE, value), lambda connection: value)
 
         store = self.store()
         connection = store._connection
-        fresh_plan = plan(connection)
-        self.assertTrue(any("USING INDEX operations_by_kind_state" in line for line in fresh_plan))
-        self.assertFalse(any("TEMP B-TREE" in line for line in fresh_plan))
-        store.transact("sample-1", "sample", job_signature("sample", {}), lambda conn: {"job_id": "a"})
+        # Job a: an older observation with evidence, a newer one without; Job b has none.
+        observe(store, "obs-1", {"job_id": "a", "ready": False, "graph": {"revision": 1}})
+        observe(store, "obs-2", {"job_id": "c", "ready": True, "graph": {"revision": 9}})
+        observe(store, "obs-3", {"job_id": "a", "ready": False, "reason": "evidence unavailable"})
+        store.transact("other-1", "sample", job_signature("sample", {}), lambda conn: {"job_id": "a"})
+        with self.assertRaises(ContractRefusal):
+            store.transact("obs-refused", OBSERVE, job_signature(OBSERVE, {"job_id": "a"}),
+                           lambda conn: (_ for _ in ()).throw(ContractRefusal("refused", "precondition", "durable refusal", durable=True)))
+
+        def answers(held):
+            executed.clear()
+            newest, qualifying, absent = latest(held, "a"), latest(held, "a", lambda value: "graph" in value), latest(held, "b")
+            # The statement planned below is the one production ran, as SQLite expanded it.
+            for job in ("a", "b"):
+                bound = QUERY.replace("kind=?", f"kind='{OBSERVE}'").replace("')=?", f"')='{job}'")
+                self.assertIn(bound, executed)
+            return newest, qualifying, absent
+        expected = ({"job_id": "a", "ready": False, "reason": "evidence unavailable"},
+                    {"job_id": "a", "ready": False, "graph": {"revision": 1}}, None)
+        self.assertEqual(answers(store), expected)
+        fresh = {job: plan_of(connection, job) for job in ("a", "b")}
+        for lines in fresh.values():
+            self.assertTrue(any("USING INDEX operations_by_kind_job" in line for line in lines), lines)
+            self.assertFalse(any("TEMP B-TREE" in line for line in lines), lines)
+        # The kind-only journal reads keep their schema-16 plan.
+        kind_only = [row[3] for row in connection.execute(
+            "EXPLAIN QUERY PLAN SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (OBSERVE,))]
+        self.assertTrue(any("USING INDEX operations_by_kind_state" in line for line in kind_only), kind_only)
         before = operations(connection)
-        # Reconstruct 15, whose rows and constraints are identical.
-        connection.execute("DROP INDEX operations_by_kind_state")
-        connection.execute("UPDATE meta SET value='15' WHERE key='schema_version'")
         store.close()
 
-        with JobStore.open_readonly(self.job_path, authority_uuid=UUID, incarnation="preflight", clock=self.clock) as reader:
-            self.assertEqual(operations(reader._connection), before)
-            self.assertEqual(plan(reader._connection), ["SCAN operations"])
-        for incarnation in ("migrate", "reopen"):
-            with self.store(incarnation) as indexed:
-                self.assertEqual(operations(indexed._connection), before)
-                self.assertEqual(plan(indexed._connection), fresh_plan)
-                self.assertEqual(indexed._connection.execute(
-                    "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(SCHEMA_VERSION))
+        with JobStore.open_readonly(self.job_path, authority_uuid=UUID, incarnation="reader", clock=self.clock) as reader:
+            self.assertEqual(answers(reader), expected)
+            self.assertEqual({job: plan_of(reader._connection, job) for job in ("a", "b")}, fresh)
+        with self.store("reopen") as indexed:
+            self.assertEqual(operations(indexed._connection), before)
+            self.assertEqual({job: plan_of(indexed._connection, job) for job in ("a", "b")}, fresh)
+            self.assertEqual(answers(indexed), expected)
+            # Receipt replay: exact retries return their original results and journal nothing.
+            self.assertEqual(observe(indexed, "obs-3", expected[0]), expected[0])
+            self.assertEqual(indexed.transact("other-1", "sample", job_signature("sample", {}),
+                                              lambda conn: self.fail("replay must not run")), {"job_id": "a"})
+            with self.assertRaises(ContractRefusal):
+                indexed.transact("obs-refused", OBSERVE, job_signature(OBSERVE, {"job_id": "a"}),
+                                 lambda conn: self.fail("a durable refusal replays"))
+            self.assertEqual(operations(indexed._connection), before)
+            # A new observation is the newest answer, through the index.
+            observe(indexed, "obs-4", {"job_id": "b", "ready": True, "graph": {"revision": 2}})
+            self.assertEqual(latest(indexed, "b"), {"job_id": "b", "ready": True, "graph": {"revision": 2}})
+            self.assertEqual(latest(indexed, "a"), expected[0])
+
+    def test_an_older_format_is_refused_by_both_openers_unchanged(self):
+        """Owner policy 2026-12-03: no opener migrates. Schema 16 names this build's converter; an older
+        store is told that converter requires 16, since its last-serving build may predate 16."""
+        store = self.store()
+        store.transact("sample-1", "sample", job_signature("sample", {}), lambda conn: {"job_id": "a"})
+        connection = store._connection
+        # Schema 16 is exactly this store without the per-Job index; 15 also lacks the kind index.
+        connection.execute("DROP INDEX operations_by_kind_job")
+        connection.execute("UPDATE meta SET value='16' WHERE key='schema_version'")
+        store.close()
+        for version in ("16", "15"):
+            if version == "15":
+                beside = sqlite3.connect(self.job_path, isolation_level=None)
+                beside.execute("DROP INDEX operations_by_kind_state")
+                beside.execute("UPDATE meta SET value='15' WHERE key='schema_version'")
+                beside.close()
+            with open(self.job_path, "rb") as handle:
+                older = handle.read()
+            for opener in (JobStore.open, JobStore.open_readonly):
+                with self.subTest(version=version, opener=opener.__name__):
+                    with self.assertRaises(ContractRefusal) as raised:
+                        opener(self.job_path, authority_uuid=UUID, incarnation="newer", clock=self.clock)
+                    self.assertEqual((raised.exception.category, raised.exception.code),
+                                     ("refused", "precondition"))
+                    said = str(raised.exception)
+                    self.assertIn(f"is schema '{version}', an older format", said)
+                    self.assertIn(f"serves schema {SCHEMA_VERSION} only", said)
+                    if version == "16":
+                        self.assertIn("job-store --instance <instance.json> convert", said)
+                    else:
+                        self.assertIn("Its converter requires schema 16. Use the documented forward "
+                                      "conversion for your source version.", said)
+                        self.assertNotIn("job-store --instance", said)
+                    self.assertIn("Nothing was changed", said)
+                    with open(self.job_path, "rb") as handle:
+                        self.assertEqual(handle.read(), older)
 
     def test_reopening_our_own_store_adds_nothing(self):
         self.store().close()
@@ -518,14 +608,12 @@ CREATE TABLE receipts (
 """
 
 
-class MigratingFromSchemaOne(JobManagerCase):
-    """W73629 — a store written before episodes existed, carried forward WHOLE.
+class AStoreFromBeforeEpisodesIsNotMigratedOnOpen(JobManagerCase):
+    """W73629's schema-1 store, now under the owner's forward-only policy.
 
-    A persisted submission is a pipeline somebody is running, so the store is
-    migrated rather than refused. The obligation this fixes on the migration is
-    that it INVENTS NOTHING: every episode 1 asserts exactly what its schema-1
-    stage row already asserted, so the canonical operation identities a
-    migrated store reconciles against are the ones its receipts already name.
+    Until 2026-12-03 this store was migrated on open. The serving engine now
+    opens only its own format; an older store is refused unchanged and names
+    the converter, whatever its version.
     """
 
     def write_schema_1(self):
@@ -551,79 +639,21 @@ class MigratingFromSchemaOne(JobManagerCase):
             "'jobs-old')", (NOW,))
         connection.close()
 
-    def test_a_schema_one_store_opens_at_the_current_version(self):
+    def test_a_schema_one_store_is_refused_by_both_openers_unchanged(self):
         self.write_schema_1()
-        store = self.store()
-        recorded = dict(store._connection.execute(
-            "SELECT key, value FROM meta").fetchall())
-        self.assertEqual(recorded["schema_version"], str(SCHEMA_VERSION))
-        self.assertEqual(recorded["store_kind"], STORE_KIND)
+        with open(self.job_path, "rb") as handle:
+            before = handle.read()
+        for opener in (JobStore.open, JobStore.open_readonly):
+            with self.subTest(opener=opener.__name__):
+                with self.assertRaises(ContractRefusal) as raised:
+                    opener(self.job_path, authority_uuid=UUID, incarnation="jobs-1", clock=self.clock)
+                self.assertEqual((raised.exception.category, raised.exception.code), ("refused", "precondition"))
+                self.assertIn("is schema '1', an older format", str(raised.exception))
+                self.assertIn("Its converter requires schema 16. Use the documented forward conversion "
+                              "for your source version.", str(raised.exception))
+                with open(self.job_path, "rb") as handle:
+                    self.assertEqual(handle.read(), before)
 
-    def test_every_migrated_stage_keeps_the_identities_it_already_had(self):
-        self.write_schema_1()
-        store = self.store()
-        held = episodes_of(store, "job-a/implementation")
-        self.assertEqual(len(held), 1)
-        self.assertEqual(held[0]["episode"], 1)
-        # THE OLD ROW'S OWN IDENTITIES, not recomputed ones. The manager
-        # journal already holds `offer.issue:offer:job-a/implementation`, and
-        # an episode naming anything else would orphan that reconciliation.
-        self.assertEqual(held[0]["offer_id"], "offer:job-a/implementation")
-        self.assertEqual(held[0]["attempt_id"],
-                         "attempt:job-a/implementation")
-        self.assertIsNone(held[0]["ended_state"])
-        # The submission's own instant and incarnation, because that is when
-        # and by whom this episode was really opened.
-        self.assertEqual(held[0]["opened_at"], NOW)
-        self.assertEqual(held[0]["incarnation"], "jobs-old")
-        self.assertEqual(live_of(store, "job-a/implementation")["episode"], 1)
-
-    def test_the_migrated_receipt_belongs_to_episode_one(self):
-        self.write_schema_1()
-        store = self.store()
-        row = store._connection.execute(
-            "SELECT * FROM receipts").fetchone()
-        self.assertEqual(row["episode"], 1)
-        self.assertEqual(row["act"], "admit")
-        self.assertEqual(row["operation_id"],
-                         "offer.issue:offer:job-a/implementation")
-
-    def test_the_migrated_stage_row_drops_the_moved_columns(self):
-        self.write_schema_1()
-        store = self.store()
-        stage = stage_rows(store)[0]
-        self.assertEqual(stage["stage_id"], "job-a/implementation")
-        self.assertNotIn("offer_id", dict(stage))
-        self.assertNotIn("attempt_id", dict(stage))
-
-    def test_a_migrated_store_still_derives_and_projects(self):
-        """The pipeline survives the migration rather than merely the rows.
-
-        It had an `admit` receipt, so it is `offered` and owes its claim --
-        exactly what the same store answered before this build existed.
-        """
-        from baton_v12.job_manager import Unobserved
-
-        self.write_schema_1()
-        store = self.store()
-        acts = self.operations()
-        self.assertEqual([one["act"] for one in owed_acts(store, acts)],
-                         ["claim"])
-        held = status(store, Unobserved(),
-                      observed_at=NOW)["jobs"][0]["stages"][0]
-        self.assertEqual(held["state"], "offered")
-        self.assertEqual(held["episode"], 1)
-        self.assertEqual([one["episode"] for one in held["episodes"]], [1])
-
-    def test_reopening_a_migrated_store_migrates_nothing_further(self):
-        self.write_schema_1()
-        self.store().close()
-        again = self.store(incarnation="jobs-2")
-        self.assertEqual(len(episodes_of(again, "job-a/implementation")), 1)
-        self.assertEqual(
-            dict(again._connection.execute(
-                "SELECT key, value FROM meta").fetchall())["schema_version"],
-            str(SCHEMA_VERSION))
 
 class TheStoreIsBoundToOneAuthority(JobManagerCase):
     """W83781 — the namespace every episode identity is derived in.
@@ -702,248 +732,6 @@ class TheStoreIsBoundToOneAuthority(JobManagerCase):
         with self.assertRaises(ContractRefusal):
             check_authority(UUID.upper(), what="a binding")
 
-
-class MigratingPinsTheAuthorityWithoutRenamingAnything(MigratingFromSchemaOne):
-    """W83781 — the compatibility obligation the namespace inherits.
-
-    Episode identity is persisted EVIDENCE, not a value readers recompute.
-    Worker Manager journal keys and Job receipts already reference the exact
-    offer and attempt strings a store recorded, so a migration that renamed
-    one would orphan the reconciliation that names it. The namespace decides
-    what a NEW episode is called and nothing else.
-    """
-
-    OTHER = "1" * 31 + "b"
-
-    def opened(self, authority_uuid=UUID, incarnation="jobs-1"):
-        store = JobStore.open(self.job_path, authority_uuid=authority_uuid,
-                              incarnation=incarnation, clock=self.clock)
-        self.addCleanup(store.close)
-        return store
-
-    def bytes_of(self):
-        with open(self.job_path, "rb") as reading:
-            return reading.read()
-
-    def write_schema_2(self):
-        """A store at the version immediately before the binding existed."""
-        self.write_schema_1()
-        held = JobStore.open(self.job_path, authority_uuid=UUID,
-                             incarnation="jobs-2", clock=self.clock)
-        held.close()
-        connection = sqlite3.connect(self.job_path, isolation_level=None)
-        self.addCleanup(connection.close)
-        # W156162: AND THE TABLE THE 4 -> 5 STEP CREATES. This fixture builds a
-        # store with the CURRENT build and subtracts what came after the
-        # version it is impersonating, so every later migration's object has to
-        # be subtracted too -- otherwise a "schema 2" store carries an object
-        # schema 2 never had, and the schema-3 check correctly says so.
-        # W197661: AND THE TABLE THE 6 -> 7 STEP CREATES, for the same reason
-        # the note above gives. Each new relation added after the impersonated
-        # version has to be subtracted here too.
-        # W358969: AND THE TABLE THE 7 -> 8 STEP CREATES.
-        # W361912: AND THE TABLE THE 8 -> 9 STEP CREATES, which is the same
-        # note again -- a fixture that impersonates schema 2 with today's
-        # build has to subtract every relation added since, or the schema-3
-        # check correctly reports an object schema 2 never had.
-        connection.execute("DROP INDEX operations_by_kind_state")
-        connection.execute("DROP TABLE role_assignments")
-        connection.execute("DROP TABLE assignment_history")
-        connection.execute("DROP TABLE design_continuations")
-        connection.execute("DROP TABLE creation_requests")
-        connection.execute("DROP TABLE manual_phases")
-        connection.execute("DROP TABLE manual_jobs")
-        connection.execute("DROP TABLE template_jobs")
-        connection.execute("DROP TABLE fresh_attempts")
-        connection.execute("DROP TABLE deferrals")
-        connection.execute("DROP TABLE integration_capacity_members")
-        connection.execute("DROP TABLE integration_capacity_roots")
-        connection.execute("DROP TABLE job_execution_limits")
-        connection.execute("DROP TABLE worker_affinity")
-        connection.execute("DROP TABLE stage_allocations")
-        connection.execute("DROP TABLE pool_workers")
-        connection.execute("DROP TABLE pool_generations")
-        connection.execute("UPDATE meta SET value = '2' WHERE key = ?",
-                           ("schema_version",))
-        connection.execute("DELETE FROM meta WHERE key = 'authority_uuid'")
-        connection.close()
-
-    def test_a_schema_two_store_is_pinned_by_the_migration(self):
-        self.write_schema_2()
-        store = self.store()
-        recorded = dict(store._connection.execute(
-            "SELECT key, value FROM meta").fetchall())
-        self.assertEqual(recorded["schema_version"], str(SCHEMA_VERSION))
-        self.assertEqual(recorded["authority_uuid"], UUID)
-
-    def test_a_migrated_store_keeps_every_identity_and_receipt(self):
-        for write in (self.write_schema_1, self.write_schema_2):
-            with self.subTest(from_schema=write.__name__):
-                self.setUp()
-                write()
-                store = self.store()
-                held = episodes_of(store, "job-a/implementation")
-                self.assertEqual(
-                    (held[0]["offer_id"], held[0]["attempt_id"]),
-                    ("offer:job-a/implementation",
-                     "attempt:job-a/implementation"),
-                    "a migrated episode keeps the identity its journal names")
-                self.assertEqual(
-                    [row["operation_id"] for row in store._connection.execute(
-                        "SELECT operation_id FROM receipts")],
-                    ["offer.issue:offer:job-a/implementation"])
-
-    def test_the_namespace_applies_only_after_the_migration(self):
-        """An episode opened AFTER the pin is namespaced; episode 1 is not.
-
-        That asymmetry is the whole compatibility rule stated as one case: a
-        legacy episode keeps the name its journal already references, and the
-        replacement it is eventually given is derived in the Authority the
-        store is now bound to.
-        """
-        self.write_schema_2()
-        store = self.store()
-        held = episodes_of(store, "job-a/implementation")[0]
-        self.assertNotEqual(held["offer_id"],
-                            identities(UUID, "job-a/implementation", 1)[0])
-        # ENDED THROUGH ITS OWN OWNER, not by handing `open_next` a dict that
-        # merely says so: the partial unique index allows one live episode per
-        # stage, and it is right to refuse a replacement while the first one is
-        # still live.
-        ended = episodes.end_episode(store, held,
-                                     "abandoned-after-restart", 1)
-        fresh = episodes.open_next(store, "job-a/implementation", ended)
-        self.assertEqual(
-            (fresh["offer_id"], fresh["attempt_id"]),
-            identities(UUID, "job-a/implementation", 2))
-
-    def test_a_migration_under_another_authority_pins_that_one(self):
-        """The binding is the OPENER's, because a legacy store carries none.
-
-        There is nothing in a schema-1 or schema-2 store that says which
-        Authority it belonged to, so the migration cannot discover it and must
-        be told. What it must not do is guess one.
-        """
-        self.write_schema_2()
-        store = JobStore.open(self.job_path, authority_uuid=self.OTHER,
-                              incarnation="jobs-3", clock=self.clock)
-        self.addCleanup(store.close)
-        self.assertEqual(store.authority_uuid, self.OTHER)
-        store.close()
-        with self.assertRaises(ContractRefusal):
-            JobStore.open(self.job_path, authority_uuid=UUID,
-                          incarnation="jobs-4", clock=self.clock)
-    def test_a_failed_migration_rolls_the_uuid_and_the_version_back(self):
-        """W83781 review [P1]: the promised atomicity, exercised.
-
-        The finding requires a failed migration to roll the binding and the
-        version stamp back TOGETHER, so no store is ever left carrying one
-        without the other. That is a claim about the public open boundary, not
-        about how the transaction reads, so this fails the migration and then
-        asks what the store is.
-
-        WHERE THE FAILURE GOES IS THE WHOLE CASE. Review 2026-09-04T09-22-40Z
-        [P1]: this used to raise from `_statements`, which `_migrate` calls
-        BEFORE it has advanced the version or inserted the binding -- so it
-        proved only that an exception just after `BEGIN IMMEDIATE` changes
-        nothing, and would have passed an implementation that stamped either
-        value outside this transaction. The hook now raises only once BOTH
-        durable values are readable on the migration connection and the COMMIT
-        has not run, which is the only moment at which "they roll back
-        together" is a statement about anything.
-        """
-        from unittest import mock
-
-        self.write_schema_2()
-        before = self.bytes_of()
-        saw = []
-        real = JobStore._objects
-
-        def once_both_stamps_are_visible(connection):
-            recorded = dict(connection.execute(
-                "SELECT key, value FROM meta").fetchall())
-            if (recorded.get("schema_version") == str(SCHEMA_VERSION)
-                    and recorded.get("authority_uuid") == UUID):
-                saw.append(recorded)
-                raise RuntimeError("migration interrupted after both stamps")
-            return real(connection)
-
-        with mock.patch.object(JobStore, "_objects",
-                               staticmethod(once_both_stamps_are_visible)):
-            with self.assertRaises(RuntimeError):
-                JobStore.open(self.job_path, authority_uuid=UUID,
-                              incarnation="jobs-broken", clock=self.clock)
-        self.assertEqual(len(saw), 1,
-                         "the failure was injected once, inside the migration")
-        self.assertEqual(saw[0]["schema_version"], str(SCHEMA_VERSION))
-        self.assertEqual(saw[0]["authority_uuid"], UUID)
-        self.assertEqual(self.bytes_of(), before,
-                         "an interrupted migration leaves the store as found")
-        connection = sqlite3.connect(self.job_path, isolation_level=None)
-        self.addCleanup(connection.close)
-        recorded = dict(connection.execute(
-            "SELECT key, value FROM meta").fetchall())
-        self.assertEqual(recorded["schema_version"], "2",
-                         "the version stamp is not advanced")
-        self.assertNotIn("authority_uuid", recorded,
-                         "and no binding survives the rollback")
-        connection.close()
-        # AND THE STORE IS STILL MIGRATABLE, which is the half a rollback
-        # exists for: nothing about the failure poisoned it.
-        store = self.opened(incarnation="jobs-after")
-        self.assertEqual(store.authority_uuid, UUID)
-        self.assertEqual(
-            episodes_of(store, "job-a/implementation")[0]["offer_id"],
-            "offer:job-a/implementation")
-
-    def test_a_stale_opener_cannot_rebind_the_winners_authority(self):
-        """W83781 review [P0], deterministically.
-
-        Two openers both observe schema 2 before either holds the write lock.
-        The first migrates and records its Authority. The second then acquires
-        the lock still believing the store is at 2 -- and must not write: the
-        winner's episodes are in the winner's namespace, and rebinding would
-        derive every future episode in a namespace the existing rows were
-        never in.
-        """
-        self.write_schema_2()
-        first = sqlite3.connect(self.job_path, isolation_level=None)
-        self.addCleanup(first.close)
-        first.row_factory = sqlite3.Row
-        second = sqlite3.connect(self.job_path, isolation_level=None)
-        self.addCleanup(second.close)
-        second.row_factory = sqlite3.Row
-        # BOTH READ THE VERSION BEFORE EITHER MIGRATES, which is exactly the
-        # window `_adopt` opens between its own read and `_migrate`'s lock.
-        stale = JobStore._validate(
-            {row["key"]: row["value"] for row in
-             first.execute("SELECT key, value FROM meta")}, self.job_path)
-        self.assertEqual(stale, 2)
-        JobStore._migrate(first, stale, self.job_path, UUID)
-        # THE WINNER'S FINISHED STORE, BYTE FOR BYTE. Review
-        # 2026-09-04T09-22-40Z [P2]: the original P0 asked the loser to be
-        # unable to change the winner's UUID, version, identities OR BYTES,
-        # and only the first three were measured. The already-current store
-        # covered by the wrong-UUID open above is a different path -- it never
-        # enters the stale migration that caused the defect.
-        won = self.bytes_of()
-        JobStore._migrate(second, stale, self.job_path, self.OTHER)
-        self.assertEqual(self.bytes_of(), won,
-                         "the loser's migration writes nothing at all")
-        recorded = dict(second.execute(
-            "SELECT key, value FROM meta").fetchall())
-        self.assertEqual(recorded["authority_uuid"], UUID,
-                         "the loser does not replace the winner's binding")
-        self.assertEqual(recorded["schema_version"], str(SCHEMA_VERSION))
-        # AND THE LOSER IS THEN REFUSED AT THE BOUNDARY THAT DECIDES IT.
-        with self.assertRaises(ContractRefusal) as caught:
-            self.opened(authority_uuid=self.OTHER, incarnation="jobs-loser")
-        self.assertEqual(caught.exception.code, "precondition")
-        held = self.opened(incarnation="jobs-winner")
-        self.assertEqual(
-            episodes_of(held, "job-a/implementation")[0]["offer_id"],
-            "offer:job-a/implementation")
-
     def test_a_corrupt_binding_is_malformed_evidence_not_another_authority(
             self):
         """W83781 review [P2]: the store's own evidence, owned before use.
@@ -966,27 +754,3 @@ class MigratingPinsTheAuthorityWithoutRenamingAnything(MigratingFromSchemaOne):
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
-
-
-class ManualJobsMigration(JobManagerCase):
-    def test_schema_ten_jobs_survive_manual_tables_and_stay_automatic(self):
-        from baton_v12.job_manager import manual, submit
-        from tests.job_manager.fixtures import submission
-        store = self.store()
-        receipt = submit(store, submission())
-        # Schema 10 is exactly the prior store without the two new empty relations.
-        connection = store._connection
-        connection.execute("DROP INDEX operations_by_kind_state")
-        connection.execute("DROP TABLE role_assignments")
-        connection.execute("DROP TABLE assignment_history")
-        connection.execute("DROP TABLE design_continuations")
-        connection.execute("DROP TABLE creation_requests")
-        connection.execute("DROP TABLE manual_phases")
-        connection.execute("DROP TABLE manual_jobs")
-        connection.execute("UPDATE meta SET value='10' WHERE key='schema_version'")
-        store.close()
-        resumed = self.store("manual-migration")
-        self.assertEqual(submit(resumed, submission()), receipt)
-        self.assertEqual(manual.snapshot(resumed), [])
-        manual.create(resumed, "new-research", {"scope": ["docs"], "wall_seconds": 90})
-        self.assertEqual(manual.snapshot(resumed)[0]["lifecycle"], "open")

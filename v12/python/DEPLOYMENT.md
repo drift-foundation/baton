@@ -488,6 +488,53 @@ preparation failure. The stage is
 `exceptional` and is not asked again, with the host left exactly as the
 recovery left it for an operator to look at.
 
+### Converting the Job store forward (schema 16 to 17)
+
+A build serves exactly one Job store format and refuses an older store,
+unchanged, with a message that names the converter. A store moves forward once,
+while the instance is stopped, by the new build's `job-store` converter. There
+is no rollback after cutover: once the new manager writes, schema 17 is the
+store. `I` below is the instance's `instance.json` and `NEW` the built
+one-folder runtime.
+
+1. Stop, with the installed build: `baton-v12-stack stop --instance I`.
+2. Record the settled read, with the installed build:
+   `baton-v12-stack status --instance I --json --archive all > settled.json`.
+   The complete view is required: the default `--archive visible` and a
+   `--project` selection leave Jobs out, and convert refuses them.
+3. Convert: `NEW/baton-v12-stack job-store --instance I convert --settled-status settled.json`.
+   This writes `jobs.sqlite3.to-17` and its record beside the store; the store
+   itself is only read.
+4. Verify: `NEW/baton-v12-stack job-store --instance I verify`. The new engine
+   checks the converted file's shape, rows and rowids, receipts, indexed
+   dependency reads, and a status equal to `settled.json`.
+5. Cut over: `NEW/baton-v12-stack job-store --instance I cutover`. The
+   schema-16 file is kept as `jobs.sqlite3.schema-16` and the conversion is
+   recorded in `job-store-conversions.jsonl`.
+6. Install the runtime: `NEW/baton-v12-stack upgrade-runtime --instance I --distro NEW`.
+7. Start: `baton-v12-stack start --instance I`. The manager's first writable
+   open is normally the first write to the schema-17 store; an owner command
+   run with the new build after step 6 would be. From that write, schema 17 is
+   authoritative.
+8. Confirm: `baton-v12-stack status --instance I` and
+   `baton-v12-stack job-store --instance I show` (`"next": "none: the store is schema 17"`).
+
+Run steps 3 to 5 as the store's owner, the instance's service identity (or as
+root). The converted file is created with the source's permission bits, owner,
+group and POSIX access ACL, and `verify` and `cutover` refuse it otherwise.
+Other file attributes, such as an SELinux label, are assigned by the file
+system. If `settled.json` is replaced after step 3, `verify` refuses it; take a
+fresh complete read as in step 2 and rerun step 3 with it. The copy is kept when
+the store is unchanged. Every `verify` run first withdraws any earlier pass, so
+after a refused or interrupted `verify`, `cutover` refuses until `verify`
+succeeds again.
+
+If any step stops, run `NEW/baton-v12-stack job-store --instance I show`. It
+prints the step that continues the upgrade; rerun that step. A partial or
+unverified file is never at the store's path, and cutover refuses it. If the
+store changed after conversion, verify and cutover refuse, and the conversion
+starts again from step 2.
+
 ## Per-Job execution and verification ceilings (W156162)
 
 A Job may state how many **seconds** one provider turn and one verification

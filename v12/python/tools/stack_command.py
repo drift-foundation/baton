@@ -290,6 +290,10 @@ COMMANDS = {
     # W386447: THE OWNER-RUN IN-PLACE RUNTIME UPGRADE of a stopped instance,
     # run from the NEW runtime: `upgrade-runtime --instance X --distro D`.
     "upgrade-runtime": _stack("upgrade-runtime"),
+    # THE ONE-TIME JOB STORE CONVERSION (schema 16 -> 17) of a stopped
+    # instance, run from the NEW runtime before `upgrade-runtime`:
+    # `job-store --instance X convert|verify|cutover|show`.
+    "job-store": _stack("job-store"),
     "manager": _manager, "view": _view, "logs": _logs,
     # THE CANONICAL RECORD SURFACE. W321688; read-only verbs take a read-only
     # authority handle, so asking a serving deployment where a record lives

@@ -1529,6 +1529,17 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
     upgrading.add_argument("--distro", required=True,
                            help="the built one-folder runtime to install; run "
                                 "this command from that runtime")
+    converting = commands.add_parser(
+        "job-store",
+        help="convert a STOPPED instance's Job store forward, once, from "
+             "schema 16 to 17: convert, verify, cutover, show")
+    steps = converting.add_subparsers(dest="step", required=True)
+    step = steps.add_parser("convert")
+    step.add_argument("--settled-status", required=True,
+                      help="`status --json` written by the instance's current "
+                           "build after `stop`")
+    for name in ("verify", "cutover", "show"):
+        steps.add_parser(name)
     watching = commands.add_parser("monitor")
     watching.add_argument("--todo", action="store_true", help="show open MANUAL Jobs")
     watching.add_argument("--snapshot", action="store_true", help="explicitly replay the publisher file instead of the durable read")
@@ -1560,6 +1571,25 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
                                            stream=stream)
         except (runtime_upgrade.UpgradeRefusal, instances.InstanceRefusal,
                 StackRefusal) as refusal:
+            print("refused: " + str(refusal), file=stream)
+            return 2
+    if taken.command == "job-store":
+        # BEFORE `instance_settings`, for `upgrade-runtime`'s reason: the
+        # converter is the NEW build, run before that build is installed.
+        from baton_v12.contracts import ContractRefusal
+        from tools import instance as instances, job_store_conversion as conversion
+
+        if not taken.instance:
+            print("refused: `job-store` converts an instance's Job store, so it "
+                  "needs --instance", file=stream)
+            return 2
+        try:
+            if taken.step == "convert":
+                return conversion.convert(taken.instance, taken.settled_status,
+                                          stream=stream)
+            return getattr(conversion, taken.step)(taken.instance, stream=stream)
+        except (conversion.ConversionRefusal, instances.InstanceRefusal,
+                StackRefusal, ContractRefusal) as refusal:
             print("refused: " + str(refusal), file=stream)
             return 2
     try:

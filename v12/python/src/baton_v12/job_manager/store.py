@@ -39,8 +39,7 @@ from ..worker_manager import boundaries
 from ..worker_manager.store import (reading_refusal, revive_refusal,
                                     seal_refusal)
 from . import schema
-from .schema import (MIGRATIONS, SCHEMA, SCHEMA_VERSION, STORE_KIND,
-                     check_authority)
+from .schema import SCHEMA, SCHEMA_VERSION, STORE_KIND, check_authority
 
 __all__ = ["JobStore", "job_signature"]
 
@@ -101,49 +100,10 @@ def _definition(sql):
     # COMMENTS GO FIRST, and while the newlines are still there to end them.
     # SQLite stores the definition verbatim, so `SCHEMA`'s explanation of the
     # all-three-or-none ending CHECK is part of `episodes`' recorded text and
-    # `MIGRATIONS[1]`'s copy of the same table has no comment at all.
+    # a hand-written copy of the same table may have no comment at all.
     bare = _COMMENT.sub("", sql or "")
     spaced = _PUNCTUATION.sub(r" \1 ", bare.replace('"', ""))
     return " ".join(spaced.split())
-
-
-def _created_name(statement, *, rebuilt=None):
-    """The object one `CREATE` statement makes, or `None`.
-
-    Every step from 3 onward only creates, which is what lets the schema-3
-    expectation be a subtraction. A step that ALTERED an existing table would
-    make that subtraction wrong, so an unrecognised leading verb is refused
-    here rather than silently contributing nothing.
-
-    W385695 ADMITS ONE DECLARED EXCEPTION AND PROVES IT. A table `CHECK` is
-    not alterable in place, so widening the scheduler relations' lane
-    vocabulary means rebuilding them -- create beside, copy, drop, rename. The
-    subtraction stays correct exactly when every object such a step replaces
-    was ALREADY created by an earlier step, because then it is already in the
-    subtracted set and the step adds nothing to it. `rebuilt` is that
-    declaration, read from `schema.REBUILT_OBJECTS`, and the proof that it
-    holds is `_rebuild_is_subtractable` rather than this table's own word.
-    """
-    words = statement.split()
-    if not words:
-        return None
-    verb = words[0].upper()
-    if verb != "CREATE":
-        if rebuilt and verb in schema.REBUILD_VERBS:
-            # A DECLARED REBUILD'S OWN VERB, contributing no new name: the
-            # objects it puts back are the ones it replaced, and those are
-            # subtracted by the step that first created them.
-            return None
-        raise ContractRefusal(
-            "integrity", "schema",
-            f"a migration after schema 3 performs {name_value(words[0])}; "
-            f"this build derives schema 3 by subtracting what those steps "
-            f"CREATE, and a step that changes an existing object cannot be "
-            f"subtracted")
-    rest = [word for word in words[1:]
-            if word.upper() not in ("TABLE", "INDEX", "UNIQUE", "VIEW",
-                                    "TRIGGER", "IF", "NOT", "EXISTS")]
-    return rest[0].split("(")[0] if rest else None
 
 
 def _statements(script):
@@ -217,10 +177,9 @@ class JobStore:
 
         W385695: a BUILD's generation (`schema.SCHEMA_VERSION`) and a STORE's
         are different facts, and a capability that needs the newer shape needs
-        the second one. `open` already refuses a store this build cannot own,
-        so an opened handle answers a version `MIGRATIONS` has a path from --
-        which is exactly what a reader asking "is this store at 10 yet" wants
-        to hear, rather than this build's own number restated.
+        the second one. Both openers refuse every store that is not at exactly
+        this build's version, so an opened handle answers that version; it is
+        still read off the store rather than restated from the build.
         """
         row = self._connection.execute(
             "SELECT value FROM meta WHERE key = ?",
@@ -302,16 +261,12 @@ class JobStore:
         a foreign database, so the probe runs inside the taxonomy rather than
         in front of it.
         """
-        version = cls._recognized(connection, path)
-        # Schema 3 introduced the immutable Authority binding.  A schema-3
-        # store that has lost or changed it is malformed evidence and must be
-        # refused before the scheduler's 3 -> 4 migration changes anything.
-        if version >= 3:
-            cls._bound(connection, path, authority_uuid)
-        cls._migrate(connection, version, path, authority_uuid)
+        # NO MIGRATION ON OPEN. `_recognized` refuses every version but this
+        # build's own, so an older store is refused here unchanged and carried
+        # forward only by the explicit, stopped-instance converter.
+        cls._recognized(connection, path)
         cls._bound(connection, path, authority_uuid)
         connection.execute("PRAGMA foreign_keys = ON")
-
 
     @classmethod
     def _recognized(cls, connection, path):
@@ -321,8 +276,7 @@ class JobStore:
         W197661 review201931 asked for a read-only opener that shares
         validation "where sound without changing writable open behavior", and
         this is the part that is sound to share: it opens nothing, writes
-        nothing and migrates nothing. `_adopt` still does exactly what it did
-        -- it calls this and then goes on to bind and migrate.
+        nothing and migrates nothing. `_adopt` calls this and then binds.
 
         The mere NAME `meta` is not permission to read `key, value` out of it:
         a foreign database that happens to reuse a generic table name is still
@@ -373,12 +327,9 @@ class JobStore:
           written this build's whole schema into it; a reader that did so would
           manufacture the thing it claims to be reading.
 
-          NO MIGRATION. A schema-16 reader also accepts 15 because the only
-          difference is a query index. This permits the upgrade preflight.
-          `_adopt` accepts every version `MIGRATIONS` has a path from and then
-          carries the store forward, so calling it here would migrate a store
-          somebody handed this reader -- which is why the nonmutating part was
-          factored into `_recognized` and this calls that instead.
+          NO MIGRATION AND NO OLDER FORMAT. The recorded schema must be exactly
+          this build's, as for `open`. Reading an older store is the one-time
+          converter's job, not the serving engine's (owner policy 2026-12-03).
 
           NO WAL REQUEST. `PRAGMA journal_mode = WAL` is a write to a store
           this caller only reads.
@@ -436,15 +387,7 @@ class JobStore:
                     "refused", "precondition",
                     f"the database at {name_value(path)} is empty; a read-only "
                     f"Job store refuses it rather than initializing one")
-            version = cls._recognized(connection, path)
-            if version != SCHEMA_VERSION and (version, SCHEMA_VERSION) != (15, 16):
-                raise ContractRefusal(
-                    "refused", "precondition",
-                    f"the Job store at {name_value(path)} is schema "
-                    f"{name_value(version)} and this build is "
-                    f"{SCHEMA_VERSION}; a read-only open carries no migration "
-                    f"and will not change a store it was asked to read. "
-                    f"Nothing was changed")
+            cls._recognized(connection, path)
             cls._bound(connection, path, authority_uuid)
             connection.execute("PRAGMA foreign_keys = ON")
             store = cls(connection, authority_uuid=authority_uuid,
@@ -467,114 +410,6 @@ class JobStore:
                 # evidence's "OperationalError" had to be diagnosed by hand.
                 raise reading_refusal("the Job store", path, failure) from None
             raise
-
-    @classmethod
-    def _exactly_schema_three(cls, connection, path):
-        """Refuse a store whose objects are not the whole of schema 3.
-
-        DERIVED, NOT LISTED. The expected shape is this build's own v4 schema
-        minus exactly what the 3 -> 4 step creates, both read from
-        `schema.py`. A second hand-written list of schema-3 objects would be a
-        copy to drift from, and drift is the whole class of defect this check
-        exists for.
-
-        COMPARED BY THE WHOLE DEFINITION, which is a correction. The first
-        version of this check compared columns, foreign keys and index column
-        lists through pragmas, and W71877's second correction review showed
-        what that misses: an index recreated with the same name, uniqueness
-        and columns but the OPPOSITE partial predicate --
-        `WHERE ended_state IS NOT NULL` in place of `IS NULL` -- migrated
-        cleanly, and that predicate is the whole of what
-        `episodes_one_live_per_stage` enforces. Table `CHECK` constraints were
-        outside it for the same reason. Neither is expressible in a pragma, and
-        both are in `sqlite_schema.sql`, so the definition is what is compared.
-
-        TWO SPELLINGS OF ONE SCHEMA ARE STILL BOTH LEGITIMATE, and that is
-        what `_definition` exists for rather than a weaker comparison.
-        `MIGRATIONS[1]` builds `stages` and `receipts` as `stages_2` and
-        `receipts_2` and renames them, and SQLite rewrites the stored header as
-        `CREATE TABLE "stages"` -- quoted, where an install writes it bare.
-        The bodies are identical. So identifier quoting and whitespace are
-        normalised away and everything else -- every column, every constraint,
-        every predicate -- must match exactly.
-        """
-        expected = cls._schema_three_shape()
-        found = cls._schema_shape(connection)
-        missing = sorted(set(expected) - set(found))
-        added = sorted(set(found) - set(expected))
-        changed = sorted(name for name in set(expected) & set(found)
-                         if expected[name] != found[name])
-        if missing or added or changed:
-            raise ContractRefusal(
-                "integrity", "schema",
-                f"the Job store at {name_value(path)} says it is schema 3 and "
-                f"its objects are not schema 3's"
-                + (f"; missing {', '.join(missing)}" if missing else "")
-                + (f"; unexpected {', '.join(added)}" if added else "")
-                + (f"; changed {', '.join(changed)}" if changed else "")
-                + ". Nothing was changed")
-
-    @classmethod
-    def _schema_three_shape(cls):
-        """This build's v4 shape, less the objects 3 -> 4 creates.
-
-        Built in a THROWAWAY IN-MEMORY DATABASE rather than parsed out of the
-        DDL text: what a store must match is what SQLite makes of these
-        statements, and the only reader that agrees with SQLite is SQLite.
-        """
-        beside = sqlite3.connect(":memory:")
-        try:
-            beside.row_factory = sqlite3.Row
-            for statement in _statements(SCHEMA):
-                beside.execute(statement)
-            whole = cls._schema_shape(beside)
-        finally:
-            beside.close()
-        added = set()
-        # EVERY STEP AFTER 3, not only the 3 -> 4 one. W156162 added a 4 -> 5
-        # step, and subtracting only the first would have left this build's
-        # newest table in the shape a genuine schema-3 store is compared
-        # against -- so every schema-3 store would have refused to migrate,
-        # reported as missing an object it could not possibly have.
-        #
-        # W385695: AND THE STEPS ARE READ IN ORDER so a declared rebuild can
-        # be PROVED to replace only objects an earlier step already created.
-        # Nothing here trusts the declaration: a rebuild naming an object
-        # nobody created before it refuses, because subtracting it would be
-        # subtracting an object a real schema-3 store does have.
-        for at in sorted(one for one in MIGRATIONS if one >= 3):
-            rebuilt = schema.REBUILT_OBJECTS.get(at)
-            if rebuilt:
-                cls._rebuild_is_subtractable(at, rebuilt, added)
-            for statement in _statements(MIGRATIONS[at]):
-                name = _created_name(statement, rebuilt=rebuilt)
-                if name is not None and (not rebuilt or name not in rebuilt):
-                    added.add(name)
-        return {name: shape for name, shape in whole.items()
-                if name not in added}
-
-    @staticmethod
-    def _rebuild_is_subtractable(at, rebuilt, added):
-        """A declared rebuild replaces only already-created objects, or refuse.
-
-        THE ONE PROPERTY THAT KEEPS `_schema_three_shape` HONEST. A rebuild of
-        `pool_workers` is subtractable because the 3 -> 4 step created it: a
-        genuine schema-3 store has no such table either way. A rebuild of a
-        relation that EXISTED at schema 3 would be a different thing entirely
-        -- the expectation would have to carry its schema-3 shape, which this
-        build no longer holds -- and that is refused here rather than
-        discovered as a store that cannot migrate.
-        """
-        missing = sorted(one for one in rebuilt if one not in added)
-        if missing:
-            raise ContractRefusal(
-                "integrity", "schema",
-                f"the schema {at} -> {at + 1} step is declared to rebuild "
-                f"{', '.join(missing)}, which no earlier step creates; this "
-                f"build derives schema 3 by subtracting what the steps after "
-                f"3 create, and an object that predates them cannot be "
-                f"rebuilt without a second expectation for its older shape")
-        return rebuilt
 
     @staticmethod
     def _schema_shape(connection):
@@ -599,8 +434,8 @@ class JobStore:
         somebody else's pipeline, and adopting it would derive future episodes
         in a namespace the existing rows were never in.
 
-        THE REFUSAL CHANGES NOTHING. The migration above has already committed
-        or rolled back on its own, so a wrong UUID leaves the database exactly
+        THE REFUSAL CHANGES NOTHING. No opener writes before this check on an
+        existing store, so a wrong UUID leaves the database exactly
         as it was found -- which is what makes "refused untouched" a fact a
         reader can rely on rather than a hope.
         """
@@ -623,7 +458,7 @@ class JobStore:
             raise ContractRefusal(
                 "integrity", "schema",
                 f"the Job store at {name_value(path)} records no Authority "
-                f"binding; this build stamps one when it creates or migrates a "
+                f"binding; this build stamps one when it creates a "
                 f"store, so a store without one is state this build cannot "
                 f"account for. Nothing was changed")
         if recorded != authority_uuid:
@@ -636,29 +471,6 @@ class JobStore:
                 f"under another one would derive future episodes in a "
                 f"namespace its existing rows were never in. Nothing was "
                 f"changed")
-
-    @classmethod
-    def _recorded_version(cls, connection, path):
-        """The schema version this store is at RIGHT NOW, owned on the way in.
-
-        W83781 review [P0]. The version `_adopt` read is a fact about a moment
-        before any lock was held; this is the one a migration may act on.
-        """
-        row = connection.execute("SELECT value FROM meta WHERE key = ?",
-                                 (_META_SCHEMA_VERSION,)).fetchone()
-        recorded = None if row is None else boundaries.text(
-            row["value"], "a persisted meta value")
-        if recorded == str(SCHEMA_VERSION):
-            return SCHEMA_VERSION
-        for known in sorted(MIGRATIONS):
-            if recorded == str(known):
-                return known
-        raise ContractRefusal(
-            "integrity", "schema",
-            f"the Job store at {name_value(path)} is schema "
-            f"{name_value(recorded)} under the migration lock; this build is "
-            f"{SCHEMA_VERSION} and carries no migration from that version. "
-            f"Nothing was changed")
 
     @staticmethod
     def _path_of(connection):
@@ -741,132 +553,37 @@ class JobStore:
                 f"not a {STORE_KIND} store; this Job manager opens its own "
                 f"stores and adopts nothing. Nothing was changed")
         version = recorded.get(_META_SCHEMA_VERSION)
-        # A VERSION THIS BUILD HAS NO PATH FROM is still refused untouched.
-        # Migrating forward is not the same as guessing across versions: the
-        # step from each older shape to the next is written down in
-        # `MIGRATIONS`, and a version with no entry -- an unknown spelling, or
-        # a store written by a LATER build -- has no such statement and is not
-        # improvised one.
+        # EXACTLY THIS BUILD'S VERSION, and nothing is migrated on open (owner
+        # policy 2026-12-03: upgrades move forward through an explicit
+        # converter, and the serving engine supports the current format only).
         if version == str(SCHEMA_VERSION):
             return SCHEMA_VERSION
-        for known in sorted(MIGRATIONS):
-            if version == str(known):
-                return known
+        if version == str(SCHEMA_VERSION - 1):
+            raise ContractRefusal(
+                "refused", "precondition",
+                f"the Job store at {name_value(path)} is schema "
+                f"{name_value(version)}, an older format; this build serves "
+                f"schema {SCHEMA_VERSION} only and migrates nothing when it "
+                f"opens a store. Stop the instance and convert the store with "
+                f"this build's one-time converter: `baton-v12-stack job-store "
+                f"--instance <instance.json> convert`. Nothing was changed")
+        if type(version) is str and version.isdigit() \
+                and 0 < int(version) < SCHEMA_VERSION:
+            raise ContractRefusal(
+                "refused", "precondition",
+                f"the Job store at {name_value(path)} is schema "
+                f"{name_value(version)}, an older format; this build serves "
+                f"schema {SCHEMA_VERSION} only and migrates nothing when it "
+                f"opens a store. Its converter requires schema "
+                f"{SCHEMA_VERSION - 1}. Use the documented forward conversion "
+                f"for your source version. Nothing was changed")
+        # A LATER OR UNKNOWN VERSION is not guessed across either.
         raise ContractRefusal(
             "integrity", "schema",
             f"the Job store at {name_value(path)} is schema "
             f"{name_value(version)}; this build is {SCHEMA_VERSION}, carries "
             f"no migration from that version, and does not guess across "
             f"versions. Nothing was changed")
-
-    @classmethod
-    def _migrate(cls, connection, version, path, authority_uuid):
-        """Carry an older store forward, WHOLE, in one transaction.
-
-        A persisted submission is a pipeline somebody is running. Refusing it
-        because the next slice added a relation would be this build deciding
-        an operator's durable work is disposable, so each recorded step runs
-        in order and the version is stamped in the SAME transaction that
-        performed it. A step that fails rolls the whole thing back and leaves
-        a store at exactly the version it was opened at -- there is no half-
-        migrated shape for the next open to have to recognise.
-
-        `foreign_keys` stays OFF for the duration and is turned on by the
-        caller afterwards. The steps rebuild tables that others reference, and
-        SQLite would otherwise decide a mid-migration moment is a violation of
-        a constraint the finished shape satisfies.
-        """
-        if version == SCHEMA_VERSION:
-            return
-        connection.execute("BEGIN IMMEDIATE")
-        try:
-            # W83781 review 2026-09-04T09-07-42Z [P0]: THE VERSION IS RE-READ
-            # UNDER THE LOCK, because the one this was called with is a
-            # pre-lock observation.
-            #
-            # `_adopt` reads the version before this function asks for a write
-            # lock, so two openers can both see schema 2. The first migrates
-            # and records its Authority; the second then acquires the lock
-            # still believing the store is at 2, runs the step again, and
-            # rebinds. The winner's episodes stay in the winner's namespace
-            # while every future episode is derived in the loser's -- the
-            # cross-authority split this binding exists to prevent, produced
-            # by the binding's own migration.
-            #
-            # WHAT THE LOCK IS FOR is deciding from state nobody else can be
-            # changing. Everything below now derives from this read.
-            at = cls._recorded_version(connection, path)
-            if at == SCHEMA_VERSION:
-                # SOMEBODY ELSE FINISHED IT. There is nothing to migrate and
-                # nothing to write: the binding is already whatever the winner
-                # recorded, and `_bound` is what decides whether this opener
-                # may use it. A waiter that wrote here would be replacing an
-                # immutable value it did not establish.
-                connection.execute("COMMIT")
-                return
-            while at != SCHEMA_VERSION:
-                if at == 3:
-                    # W71877 review [P1]: THE WHOLE PRIOR SHAPE IS PROVED
-                    # BEFORE THE STEP THAT DEPENDS ON IT, under this same lock.
-                    #
-                    # The finished-shape check below asks only that the v4
-                    # TABLE NAMES exist afterwards. That says nothing about the
-                    # store this migration started from -- the reviewer stamped
-                    # a store as schema 3 with `episodes_one_live_per_stage`
-                    # removed and it opened as schema 4 with the missing index
-                    # still missing. A version stamp is a claim; the objects
-                    # are the evidence.
-                    cls._exactly_schema_three(connection, path)
-                for statement in _statements(MIGRATIONS[at]):
-                    connection.execute(statement)
-                at += 1
-                connection.execute(
-                    "UPDATE meta SET value = ? WHERE key = ?",
-                    (str(at), _META_SCHEMA_VERSION))
-                if at == 3:
-                    # W83781: THE BINDING IS STAMPED WITH THE VERSION THAT
-                    # REQUIRES IT, inside this same transaction. A failure
-                    # anywhere below rolls the UUID and the version stamp back
-                    # together, so there is no half-migrated store carrying one
-                    # without the other for the next open to have to recognise.
-                    #
-                    # AND NO EXISTING EPISODE IS TOUCHED. The namespace changes
-                    # what a NEW episode is called; every offer and attempt
-                    # already recorded stays exactly as it is, because Worker
-                    # Manager journal keys and Job receipts already reference
-                    # those strings and renaming one would orphan them.
-                    #
-                    # A PLAIN `INSERT`, NOT `INSERT OR REPLACE`. Review [P0]:
-                    # replacement semantics are wrong for a value that is
-                    # immutable once written -- the whole point of the binding
-                    # is that nothing rebinds it. If a row is somehow already
-                    # there the primary key refuses and this transaction rolls
-                    # back, which is the correct answer to "somebody else got
-                    # here first" and is the answer the re-read above already
-                    # gives on every ordinary path.
-                    connection.execute(
-                        "INSERT INTO meta (key, value) VALUES (?, ?)",
-                        (_META_AUTHORITY_UUID, authority_uuid))
-            # THE FINISHED SHAPE IS PROVED BEFORE THE COMMIT, not assumed from
-            # having run the statements. A migration that produced a store
-            # this build cannot own is a migration whose next act would be
-            # refused anyway, and refusing it here leaves the old store intact.
-            objects = set(cls._objects(connection))
-            missing = [table for table in schema.TABLES
-                       if table not in objects]
-            if missing:
-                raise ContractRefusal(
-                    "integrity", "schema",
-                    f"migrating the Job store at {name_value(path)} to schema "
-                    f"{SCHEMA_VERSION} left it without "
-                    f"{', '.join(missing)}; nothing was changed")
-            connection.execute("COMMIT")
-        except BaseException:
-            try:
-                connection.execute("ROLLBACK")
-            except BaseException:
-                pass
-            raise
 
     def close(self):
         self._connection.close()
