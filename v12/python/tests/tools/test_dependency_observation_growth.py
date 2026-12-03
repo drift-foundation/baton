@@ -25,7 +25,7 @@ from uuid import uuid4
 from baton_v12.authority import Authority
 from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import status as projected
-from baton_v12.job_manager import sweep, work_dependencies
+from baton_v12.job_manager import submission, sweep, work_dependencies
 from baton_v12.job_manager.store import job_signature
 from tests.job_manager import fixtures
 from tests.tools import test_parked_work_nomination as nomination
@@ -142,6 +142,22 @@ class ServingSweepsDoNotGrowObservations(nomination.JoinedNomination):
         with mock.patch.object(work_dependencies, "json", counter):
             call()
         return counter.decoded, round(time.monotonic() - started, 4)
+
+    def test_lookup_skips_other_jobs_even_when_this_job_has_no_observation(self):
+        store = self.two_gated_jobs()["jobs"]
+        self.seed_history(store, 1000)
+        history = _observations(store)
+        latest_a = next(value for value in reversed(history) if value["job_id"] == self.a)
+        self.assertEqual(history[-1]["job_id"], self.job)
+        missing = str(uuid4())
+        submission.submit(store, fixtures.submission(jobs=[fixtures.job(missing)]))
+        misses, miss_seconds = self.decoded(
+            lambda: self.assertIsNone(work_dependencies.gate(store, missing)))
+        hits, hit_seconds = self.decoded(
+            lambda: self.assertEqual(work_dependencies.observation(store, self.a), latest_a))
+        _measure("mixed-job-lookup", rows=len(history), miss_decodes=misses, hit_decodes=hits,
+                 miss_seconds=miss_seconds, hit_seconds=hit_seconds)
+        self.assertEqual((misses, hits), (0, 1))
 
     def test_current_gates_do_not_decode_the_observation_history(self):
         held = self.two_gated_jobs()
