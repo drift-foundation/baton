@@ -202,16 +202,27 @@ def enqueue(store, instance, operands):
 def request_answer(store, request):
     import json
     record = store.operation_record(request['request_id'] + ':answer')
-    return None if record is None else json.loads(record['result'])
+    if record is None:
+        return None
+    answer = json.loads(record['result'])
+    if 'receipt_operation' in answer:
+        found, receipt = store.replay(answer['receipt_operation'], answer['receipt_signature'], kind=KIND)
+        if not found:
+            refuse('queued Start answer has no matching admission receipt')
+        return {'receipt': receipt}
+    return answer
 
 
 def queued(store):
     import json
     rows = store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (QUEUE,))
     return [request for row in rows for request in [json.loads(row['result'])]
-            if request_answer(store, request) is None]
+            if store.operation_record(request['request_id'] + ':answer') is None]
 
 
 def answer_request(store, request, answer):
+    if 'receipt' in answer:
+        receipt = answer['receipt']
+        answer = dict(receipt_operation=receipt['operation_id'], receipt_signature=receipt['signature'])
     return store.transact(request['request_id'] + ':answer', ANSWER,
                           job_signature(ANSWER, request), lambda _: answer)

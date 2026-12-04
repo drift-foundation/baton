@@ -1656,6 +1656,15 @@ class FailedCodeRecovery(design_fixture.DesignApprovalCase):
                 self.assertEqual(stack_command.main(['manager', 'start-phase', '--instance', self.places['instance'],
                     '--job', self.job_id, '--phase', 'implementation', '--operation', 'resume-code']), 0)
             selected = json.loads(output.getvalue())
+        # A serving manager can restart after admission but before replying to the client.
+        from baton_v12.job_manager import owner_phase_start
+        from tools import owner_phase_start as cli
+        operands = dict(job_id=self.job_id, phase='implementation', operation_id='resume-code',
+                        body=None, candidate=None, evidence=[])
+        request = owner_phase_start.enqueue(held.job, self.places['instance'], operands)
+        cli.answer_requests(held.job, held.control, clock=lambda: fixtures.NOW)
+        self.assertEqual(owner_phase_start.request_answer(held.job, request), {'receipt': selected})
+        self.assertEqual(owner_phase_start.queued(held.job), [])
         self.assertEqual(selected['recovery_input']['authority_context']['design'], state)
         self.assertEqual(design_approval.continuation(held.job, self.job_id), state)
         self.assertEqual(review_cycles.verdict_of(held.control, receipt['design']['verdict_id']), verdict)
