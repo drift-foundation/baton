@@ -764,6 +764,40 @@ Private scratch is runtime capacity, not a third generic artifact role. Explicit
 credential, command-exchange and private-context deliveries have separate closed
 capabilities; they are not arbitrary extra mounts selected by agent input.
 
+### Uniform worker response — owner selection 2026-12-04
+
+Every provider role, phase, continuation, retry and outcome MUST receive the
+identical instruction: “Write your response to /baton/out/response.json. State
+the outcome in JSON. Put files in /baton/out/attachments/ and reference them by
+relative path. Do not embed file contents in JSON.” The response surface is
+distinct from the runner-authored completion envelope and the source workspace.
+The runtime MUST supply a private attempt-specific writable mount at `/baton/out`;
+retries MUST NOT inherit a prior response or attachments, even when they reuse
+the development line or provider context.
+
+One shared versioned definition MUST govern prompt rendering, provider adapters,
+collection and diagnostics. Readers MUST inspect the one declared response path,
+never search other filenames, source trees or provider transcripts for an answer.
+Missing, malformed, unsupported or oversized responses MUST produce actionable
+diagnostics naming that path and the failed requirement, with retained evidence.
+Referenced attachments MUST be canonical relative paths beneath `attachments/`,
+regular files reached without following symlinks, and subject to explicit entry,
+individual-byte and aggregate-byte limits. Collection MUST retain and bind the
+exact response and attachment bytes to their producing attempt before a typed
+outcome can be consumed. File contents belong in attachments, not JSON strings.
+
+Proposal, clarification/finding request, answer/escalation, review verdict,
+review uncertainty and unsuccessful outcomes remain distinct claims. The common
+surface grants no new authority: attribution, candidate binding, verification,
+writer cessation, custody and independent review remain required. Historical
+sealed results and their readers retain their original contracts and bytes;
+there is no automatic adoption or conversion of old files found elsewhere.
+Research receives one local submission tool in its otherwise tool-free provider profile. It may publish a bounded findings attachment or declare inability, using only the current attempt’s response directory. Source access remains read-only.
+
+MANUAL adoption of historical files remains separately parked. Rollout requires
+matching worker images and collector support; this selection does not authorize
+a live field deployment.
+
 **ART-2.** The host validates generic shape, containment, identity and integrity.
 It does not interpret payload instructions, run Git, clone source, choose a base,
 or understand artifact semantics. A source stager/worker/driver owns those tasks.

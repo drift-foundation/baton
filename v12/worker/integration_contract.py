@@ -316,6 +316,7 @@ ASSIGNMENT_MEMBERS = ("schema", "canonical_target_id", "entry_id", "lease_id",
                       "target_access")
 
 RESULT_SCHEMA = "baton.v12.integration-result/1"
+RESPONSE_RESULT_SCHEMA = "baton.v12.integration-result/2"
 RESULT_MEMBERS = ("schema", "attempt_id", "lease_id", "canonical_target_id",
                   "entry_id", "fence", "outcome", "detail")
 RESULT_OUTCOMES = ("integrated", "refused", "held")

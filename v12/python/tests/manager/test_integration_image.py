@@ -125,9 +125,11 @@ class TheRecipeSaysWhatItWasReviewedToSay(unittest.TestCase):
             # folded in -- the list is an assertion about what the recipe says,
             # and the recipe says this.
             "python/src/baton_v12/attempt_log_format.py",
+            "python/src/baton_v12/provider_policy",
             "python/src/baton_v12/source_profiles",
             # W321776: shared verification grammar, copied as a top-level module.
             "python/src/baton_v12/verification_context.py",
+            "python/src/baton_v12/worker_response.py",
             # W376586: the shared typed declaration refusal, which
             # `claude_agent` below imports at its top level. Review
             # 2026-10-28T20-07-16Z: this overlay copied the adapter without
@@ -139,7 +141,8 @@ class TheRecipeSaysWhatItWasReviewedToSay(unittest.TestCase):
             "worker/integration_contract.py",
             "worker/integration_entry.py",
             "worker/integration_workload.py",
-            "worker/worker-control-1.0.schema.json"])
+            "worker/worker-control-1.0.schema.json",
+            "worker/worker_inbox.py"])
         for one in targets:
             self.assertTrue(one.startswith("/opt/baton/"), one)
         # THE RULE THE REFERENCE AND DOGFOOD IMAGES BOTH KEEP: a worker that

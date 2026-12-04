@@ -142,6 +142,8 @@ class PackagedCreationCase(connected.ConnectedCreationCase):
                                incarnation="manager-1",
                                clock=lambda: "2026-09-02T00:00:00.000Z"):
             pass
+        self.command = Path(self.state) / "distro" / stack_command.COMMAND
+        self.register_creation_project()
         return done
 
     def packaged_argv(self, task=None, statement=None, *extra):
@@ -154,6 +156,7 @@ class PackagedCreationCase(connected.ConnectedCreationCase):
                 "--instance", self.state,
                 "--control", self.owned["control_store"],
                 "--authority", self.owned["authority_store"],
+                "--project", self.creation_project,
                 "--task", task or self.TASK,
                 "--job-id", fixture_job_id("job-" + (task or self.TASK)),
                 "--request-file", str(Path(self.root) / ("request-" + uuid.uuid4().hex + ".json")),
@@ -261,7 +264,7 @@ class TheFrozenCommandCreatesAnOrdinaryJob(PackagedCreationCase):
         self.packaged_install()
         held = self.packaged_answer()
         self.assertEqual(held["job_id"], self.JOB)
-        self.assertEqual(held["work_id"], self.work)
+        self.assertEqual(held["work_id"], held["work"]["projection"]["creation"]["work_id"])
         self.assertEqual(held["submission_id"], "sub-" + self.JOB)
         # THE SELECTED INTENT, carried back as the operator wrote it.
         self.assertEqual(held["task"]["statement"], self.STATEMENT)
@@ -271,7 +274,7 @@ class TheFrozenCommandCreatesAnOrdinaryJob(PackagedCreationCase):
         # and there is no operand in `packaged_argv` that could have.
         self.assertTrue(held["source"]["input_digest"].startswith("sha256:"))
         self.assertTrue(held["source"]["policy_digest"].startswith("sha256:"))
-        self.assertEqual(held["derivation"]["work_id"], self.work)
+        self.assertEqual(held["derivation"]["work_id"], held["work_id"])
         # AND EVERY RESOLVED STAGE HAS A CONFIGURED WORKER THAT CAN SERVE IT.
         self.assertEqual(held["servable"], {"implementation": ["impl-a"],
                                             "review": ["review-a"]})
@@ -312,7 +315,7 @@ class TheFrozenCommandCreatesAnOrdinaryJob(PackagedCreationCase):
         # additively into the install document a later binding derives from.
         bound = self.bindings()
         self.assertIn(self.JOB, bound)
-        self.assertEqual(bound[self.JOB]["job_work_id"], self.work)
+        self.assertEqual(bound[self.JOB]["job_work_id"], held["work_id"])
         self.assertEqual(bound[self.JOB]["source_worker_id"], "impl-a")
         self.assertEqual([one["job_id"]
                           for one in self.install_document()["jobs"]],
@@ -424,7 +427,7 @@ class TheFrozenCommandRefusesTruthfully(PackagedCreationCase):
         self.assertEqual(done.returncode, 2, done.stderr)
         self.assertIn("unrecognized arguments: --override", done.stderr)
         # AND THE SUBCOMMANDS IN THAT USAGE ARE THIS BUILD'S OWN.
-        self.assertIn("{submit,fresh-attempt,create,status,serve}",
+        self.assertIn("{submit,fresh-attempt,create,start-work,status,serve}",
                       done.stderr)
         self.nothing_was_created(fixture_job_id("job-pkg-override"))
 
@@ -438,9 +441,7 @@ class TheFrozenCommandRefusesTruthfully(PackagedCreationCase):
         """
         self.packaged_install(owner_participant="baton.slaw")
         self.command = Path(self.state) / "distro" / "baton-v12-stack"
-        self.register_creation_project()
         held = self.packaged_answer("pkg-limits", "A bounded packaged task.",
-                                    "--project", self.creation_project,
                                     "--provider-turn-seconds", "120")
         self.assertEqual(held["overrides"],
                          {"execution_limits": {"provider_turn_seconds": 120}})

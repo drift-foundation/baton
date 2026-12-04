@@ -1855,6 +1855,25 @@ def run_vector(engine, *, image_digest, labels, assignment_roots, posture,
             argv += ["--mount", f"type=bind,source={credential_source},target={target}/.claude/.credentials.json,readonly=true"]
     # THE IMAGE, LAST and by digest. Every flag precedes it, so nothing a
     # caller supplies can be read as an argument to the engine itself.
+    if launch_delivered is not None and workspace_group is not None:
+        from .. import worker_response
+        launch_file, _ = _launch_mount(launch_delivered)
+        launch_root = os.path.dirname(launch_file)
+        attempt = labels["runtime_attempt_id"]
+        if os.path.basename(launch_root) != attempt:
+            _denied("the response mount requires this attempt's launch delivery")
+        room = os.path.join(os.path.dirname(launch_root), "responses", attempt)
+        if integration_delivered is not None:
+            room = os.path.join(integration_delivered.delivery.root, "response")
+        if os.path.realpath(room) != room or not os.path.isdir(room):
+            _denied("the private response room is missing or indirect")
+        for option in argv:
+            if option.startswith("type=bind,"):
+                fields = dict(field.split("=", 1) for field in option.split(",") if "=" in field)
+                target = fields.get("target") or fields.get("destination")
+                if target and (target == worker_response.ROOT or _within(target, worker_response.ROOT) or _within(worker_response.ROOT, target)):
+                    _denied("another mount overlaps the private response room")
+        argv += ["--mount", f"type=bind,source={room},target={worker_response.ROOT},readonly=false"]
     argv.append(image_digest)
     # NO §13 SWEEP HERE ANY MORE, and its absence is the correction rather
     # than an omission. Review [P1]: this function swept the argv IT composed
@@ -4226,6 +4245,8 @@ class OciAdapter:
         return sealing.sealed_result(
             request, roots=self.assignment_roots,
             declared=self.declared_outputs, identity=self.identity,
+            response_room=(os.path.join(os.path.dirname(self.launch_delivery.root), "responses", request["attempt_id"])
+                           if self.launch_delivery is not None else None),
             custody=self._custody(request["attempt_id"]),
             input_manifest_digest=self.input_manifest_digest)
 

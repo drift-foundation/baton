@@ -155,6 +155,7 @@ import source_profiles as _profiles
 # agree about exactly. A second copy here would be a second decision-maker,
 # and the two holders' whole purpose is that their MEASUREMENTS can disagree
 # while their rules cannot.
+import worker_response
 import verification_context as _verification
 
 # W321776: THE DECLARED VERIFICATION CONTEXT, as a SECOND generation beside the
@@ -2311,10 +2312,32 @@ class ClaudeAgent:
         except UnicodeError:
             return None
 
+    def _provider_response(self, *outcomes):
+        try:
+            response, files = worker_response.collect(worker_response.ROOT, outcomes)
+        except worker_response.Refusal as error:
+            if error.files:
+                self._response_manifest = worker_response.manifest(error.files)
+            raise TaskRefusal(str(error)) from error
+        self._response_manifest = worker_response.manifest(files)
+        self._response_files = files
+        if response["outcome"] == "unable":
+            reason = response["body"]["reason"][:MAX_RECAP]
+            failure = worker_response.Refusal(f"provider declared unable: {reason}", "unable")
+            raise TaskRefusal(str(failure)) from failure
+        return response
+
+
     def work(self, seen, declared):
         self._attribution = None
         self._context_label = None  # set by `_provider` under a selection
+        self._response_manifest = None
         answer = self._work(seen, declared)
+        if self._response_manifest is not None:
+            for output in answer.get("outputs", []):
+                if output["status"] == "present":
+                    output["result_metadata"][worker_response.SCHEMA] = self._response_manifest
+                    break
         if self._attribution is not None:
             for output in answer.get("outputs", []):
                 if output.get("status") == "present":
@@ -2523,9 +2546,18 @@ class ClaudeAgent:
             # not have to pass final verification for somebody to ask a
             # question -- and it is only ever yielded on the prepared line,
             # because the retained head the question names is the line's.
-            requested = (_handoff_request(handoff_room)
-                         if handoff_room is not None and provider["ok"]
-                         else None)
+            requested = None
+            if provider["ok"]:
+                outcomes = ("proposal", "request") if handoff_room is not None else ("proposal",)
+                try:
+                    submission = self._provider_response(*outcomes)
+                    if submission["outcome"] == "request":
+                        requested = _request_body(json.dumps(submission["body"]).encode())
+                    elif submission["body"]:
+                        raise TaskRefusal(f"{worker_response.PATH}: proposal requires an empty body")
+                except TaskRefusal as failure:
+                    provider = {**provider, "ok": False, "failure_reason": UNCLASSIFIED,
+                                "why": (str(failure) if str(failure).startswith(worker_response.PATH) else f"{worker_response.PATH}: {failure}")[:MAX_RECAP]}
             if requested is not None and not line:
                 raise TaskRefusal(
                     "a native handoff request is yielded on the prepared "
@@ -2800,20 +2832,37 @@ class ClaudeAgent:
                 raise TaskRefusal("research source must contain UTF-8 text") from None
         if not all(any(name == path or name.startswith(path + "/") for name in files) for path in task["scope"]):
             raise TaskRefusal("a research scope path is missing from the pinned commit")
-        prompt = ("Answer this research assignment using only the supplied source. Return your findings as text."
+        prompt = (worker_response.instruction("research") + "Use mcp__baton__submit with findings or unable. "
+                  "It writes the response and findings attachment for you. Answer using only the supplied source."
                   + "\nAssignment: " + task["statement"] + "\nSource: " + json.dumps(files, ensure_ascii=False))
         if len(prompt.encode()) > 98304 or "\x00" in prompt:
             raise TaskRefusal("research input exceeds the prompt bound")
         scratch = self._scratch()
         room = self._new_directory(scratch, "research")
         provider = self._provider(task, room, scratch, self._child_environments(scratch)["provider"], prompt=prompt)
-        answer = provider.get("findings")
-        if not provider["ok"] or type(answer) is not str or not answer.strip() or len(answer.encode()) > 65536:
-            raise TaskRefusal("the research provider returned no bounded successful findings")
+        if not provider["ok"]:
+            raise TaskRefusal("research provider did not finish successfully")
+        try:
+            response = self._provider_response("research")
+            if response["body"] or response["attachments"] != ["attachments/report.txt"]:
+                raise TaskRefusal(f"{worker_response.PATH}: research requires one report.txt attachment")
+            answer = self._response_files["attachments/report.txt"]
+            try:
+                valid = len(answer) <= 65536 and answer.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                valid = False
+            if not valid:
+                raise TaskRefusal(f"{worker_response.PATH}: research requires bounded nonempty UTF-8 findings")
+        except TaskRefusal as failure:
+            # The required findings directory can be empty on an unable turn.
+            # The response receipt, when available, still travels to custody.
+            os.mkdir(os.path.join(OUTPUT_ROOT, "findings"), 0o700)
+            return {"disposition": "unable", "outputs": [{"name": "findings", "status": "present",
+                    "result_metadata": {}}], "recap": str(failure)[:MAX_RECAP]}
         output = os.path.join(OUTPUT_ROOT, "findings")
         os.mkdir(output, 0o700)
         with open(os.path.join(output, "report.txt"), "xb") as handle:
-            handle.write(answer.encode("utf-8"))
+            handle.write(answer)
         return {"disposition": "completed", "outputs": [{"name": "findings", "status": "present",
                                                           "result_metadata": {}}],
                 "recap": "Published the research findings."}
@@ -2912,9 +2961,9 @@ class ClaudeAgent:
         provider = self._provider(
             task, room, scratch, environments["provider"],
             prompt=(_response_prompt(task, source, response_context,
-                                     os.path.abspath(os.path.join(room, RESPONSE_REPORT)))
+                                     worker_response.PATH)
                     if response_context is not None
-                    else _review_prompt(task, source, os.path.abspath(os.path.join(room, REVIEW_REPORT)),
+                    else _review_prompt(task, source, worker_response.PATH,
                                         checked)),
             supervised=supervised)
         if supervised is not None:
@@ -2929,8 +2978,23 @@ class ClaudeAgent:
                 "unfinished": account["unfinished"],
                 "descendants_gone": account["descendants_gone"]
                 and account["provider"] is not None}
-        report, report_state = (_review_report_observation(room) if provider["ok"]
-                                else (None, "not-read"))
+        response = report = None
+        report_detail = None
+        report_state = "not-read"
+        if provider["ok"]:
+            try:
+                if response_context is not None:
+                    submitted = self._provider_response("reply")
+                    response = _reply_body(json.dumps(submitted["body"]).encode())
+                    report_state = "reply"
+                else:
+                    submitted = self._provider_response("review")
+                    report, report_state = _review_body(json.dumps(submitted["body"]).encode())
+                    if report is None:
+                        raise TaskRefusal(f"{worker_response.PATH}: invalid review body ({report_state})")
+            except TaskRefusal as failure:
+                report_detail = (str(failure) if str(failure).startswith(worker_response.PATH) else f"{worker_response.PATH}: {failure}")[:MAX_RECAP]
+                report_state = getattr(failure.__cause__, "state", "malformed")
         # AN ACCEPTANCE IS NOT PUBLISHED OVER A REQUIRED CHECK THAT DID NOT
         # PASS. The report is the provider's; whether the required command
         # passed is this adapter's own observation, and an `accepted` verdict
@@ -2961,9 +3025,6 @@ class ClaudeAgent:
         # report and a reply in one turn are surfaced as the two claims they
         # are, and the host holds on the ambiguity rather than this adapter
         # picking a half to believe.
-        response = (_response_report(room)
-                    if provider["ok"] and response_context is not None
-                    else None)
         # THE SOURCE IS RE-READ AFTER THE TURN, whatever the turn did.
         again = self._observed(source, task)
         if again != observed:
@@ -2975,6 +3036,7 @@ class ClaudeAgent:
                  json.dumps({"schema": REVIEW_LOG_SCHEMA,
                              "task_id": task["task_id"],
                              "report_state": report_state,
+                             **({"response_diagnostic": report_detail} if report_detail else {}),
                              "verdict": report["verdict"] if report else None,
                              "reviewed": observed,
                              "report_bytes": (len(report["findings"])
@@ -3009,9 +3071,9 @@ class ClaudeAgent:
                                  "status": "present", "result_metadata": {}}]
                             + unanswered + _absent(absent),
                     "recap": (f"unable: {withheld}" if withheld is not None
-                              else
-                              f"unable: the review produced no usable report "
-                              f"({provider.get('failure_reason') or 'absent'})"
+                              else report_detail if report_detail else
+                              f"unable: {worker_response.PATH} yielded no usable response "
+                              f"({provider.get('failure_reason') or report_state})"
                               )[:MAX_RECAP]}
         _made(findings)
         if response is not None:
@@ -4839,12 +4901,7 @@ class ClaudeAgent:
             self._context_receipt = self._context_result(contextual, status=status, record=record, partial=partial)
             if self._context_receipt["complete"] is not True:
                 return {"ok": False, "status": status, "failure_reason": PROVIDER_START_ERROR, **bound, "why": "provider context terminal identity is unproved"}
-        report = {}
-        if self._seen.get("role") == "research":
-            document = _provider_document(record, partial=partial) or {}
-            if document.get("type") == "result" and document.get("subtype") == "success" and document.get("is_error") is False:
-                report["findings"] = document.get("result")
-        return {**self.provider_terminal(status, record, partial=partial), **bound, **report,
+        return {**self.provider_terminal(status, record, partial=partial), **bound,
                 **({"attribution": self._attribution} if selected is not None else {})}
 
     def _context_bound(self):
@@ -6835,6 +6892,10 @@ def _handoff_request(room):
     raw = _read_bounded(room, HANDOFF_REQUEST, "the native handoff request")
     if raw is None:
         return None
+    return _request_body(raw)
+
+
+def _request_body(raw):
     document = _exactly_members(
         _handoff_json(raw, "the native handoff request"),
         HANDOFF_REQUEST_MEMBERS, "a native handoff request")
@@ -6871,6 +6932,10 @@ def _response_report(room):
     raw = _read_bounded(room, RESPONSE_REPORT, "the native handoff response")
     if raw is None:
         return None
+    return _reply_body(raw)
+
+
+def _reply_body(raw):
     document = _exactly_members(
         _handoff_json(raw, "the native handoff response"),
         HANDOFF_RESPONSE_MEMBERS, "a native handoff response")
@@ -6946,14 +7011,12 @@ def _handoff_prompt(task, context):
     the reply it resumes on. It learns nothing about the Authority, the
     message, the episode or the manager.
     """
-    opening = _prompt(task)
+    opening = _prompt(task).replace(worker_response.instruction("proposal"), worker_response.instruction("proposal", "request"))
     addendum = (
         f"\nIf, and only if, you cannot finish without a clarification that "
         f"stays within the stated scope, or you discover an in-scope finding "
         f"the reviewer must classify before you continue, stop and write "
-        f"exactly one JSON file at {HANDOFF_OUTPUT}/{HANDOFF_REQUEST} "
-        f"(relative to this directory; it is never part of the change) with "
-        f"exactly these members:\n"
+        f"outcome request at {worker_response.PATH}. Its body contains exactly these members:\n"
         f'  "kind": one of {", ".join(HANDOFF_REQUEST_KINDS)}\n'
         f'  "body": the question or the finding, within the stated scope\n'
         f'  "evidence": a list of {{"reference": <path in this tree>, '
@@ -7012,16 +7075,15 @@ def _response_prompt(task, source, context, report):
             f"THE {request['kind'].upper()}:\n{request['body']}\n"
             + (f"CITED EVIDENCE:\n{evidence}" if evidence else "")
             + f"\nDecide within the accepted scope of those requirements. "
-            f"This turn is not a technical review and must not write "
-            f"{REVIEW_REPORT}. Write your decision to {report} as a JSON "
-            f"object with exactly these four members:\n"
+            + worker_response.instruction("reply")
+            + "Use outcome reply with exactly these four body members:\n"
             f'  "disposition": one of {", ".join(HANDOFF_DISPOSITIONS)}\n'
             f'  "body": your answer, or what cannot be resolved\n'
             f'  "rationale": why, within the accepted scope\n'
             f'  "escalation": null for an answer; for an escalation an object '
             f'with "ambiguity", "options" (a non-empty list) and '
             f'"recommendation"\n'
-            f"Write nothing else to that path and write no other file.\n")
+            f"Reference any supporting files in attachments.\n")
 
 
 def _absent(declarations):
@@ -7073,6 +7135,10 @@ def _review_report_observation(room):
     raw, state = _read_bounded_observation(room, REVIEW_REPORT)
     if raw is None:
         return None, state
+    return _review_body(raw)
+
+
+def _review_body(raw):
     if not raw.strip():
         return None, "empty"
     try:
@@ -7348,7 +7414,7 @@ def _review_prompt(task, source, report, checked=None):
                     "record is mechanical evidence, not an independent verdict. Assess it alongside "
                     "the requirements and perform your independent investigation and checks; never "
                     "report this command as one you personally ran.\n" + managed.decode("utf-8") + "\n")
-    return (context + f"You are reviewing a change on a read-only source tree at "
+    return (context + worker_response.instruction("review") + f"You are reviewing a change on a read-only source tree at "
             f"{source}. Do not modify anything there, and do not attempt to "
             f"build, commit or edit it.\n\n"
             f"The change was made to satisfy these requirements:\n\n"
@@ -7360,18 +7426,18 @@ def _review_prompt(task, source, report, checked=None):
             f"but naming it is not evidence that it passed, and you must not "
             f"report it as passing unless you ran it yourself.\n\n"
             f"If you cannot substantiate a verdict, do not guess or choose a verdict merely to finish. "
-            f"Write uncertainty to {report} instead: a JSON object with schema "
+            f"Use outcome review. For uncertainty, its body is a JSON object with schema "
             f"{REVIEW_UNCERTAINTY_SCHEMA!r} and non-empty findings explaining the unresolved "
             f"question and relevant artifact/evidence locations (also recovery_digest when required above). "
             f"Do not include verdict in an uncertainty report. The manager preserves the exact "
             f"candidate and report and holds an owner item for the configured decision recipient; "
             f"there is no automatic retry or acceptance.\n\n"
-            f"Otherwise, when you have a substantiated verdict, write your decision to {report} as a JSON "
+            f"For a substantiated verdict use outcome review with body a JSON "
             f"object with exactly these {'four members (including recovery_digest above)' if context else 'three members'}:\n"
             f'  "schema": "{REVIEW_REPORT_SCHEMA}"\n'
             f'  "verdict": one of {", ".join(REVIEW_VERDICTS)}\n'
             f'  "findings": non-empty text explaining the verdict\n'
-            f"Write nothing else to that path and write no other file.\n")
+            f"Reference any supporting files in attachments.\n")
 
 
 def _one_declaration(declared):
@@ -7541,6 +7607,7 @@ def _prompt(task, feedback=None):
                f"When you are done, the following command will be run from "
                f"this directory and must pass:\n"
                f"  {' '.join(task['verification'])}\n")
+    opening += worker_response.instruction("proposal") + "For a finished proposal use an empty body.\n"
     if feedback is None:
         return opening
     if type(feedback) is not str or not feedback \

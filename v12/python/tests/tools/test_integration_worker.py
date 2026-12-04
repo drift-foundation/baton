@@ -691,6 +691,9 @@ class TheWholeIntegrationRunsThroughThisPort(PortCase):
 
         expected = integration_contract.read_bundle(
             bundle)["envelope"]["eligibility"]["expected_target_revision"]
+        room = os.path.join(delivery.root, "response")
+        self.enterContext(mock.patch.object(claude_agent.worker_response, "ROOT", room))
+        self.enterContext(mock.patch.object(claude_agent.worker_response, "PATH", os.path.join(room, "response.json")))
         return integration_entry.main(
             agent=claude_agent.ClaudeAgent(run=runner,
                                            home=self.place("agent-home")),
@@ -725,6 +728,7 @@ class TheWholeIntegrationRunsThroughThisPort(PortCase):
                               members["readonly"] == "false"))
         self.assertIn((runtime.ASSIGNMENT_TARGET, False), bound)
         self.assertIn((runtime.RESULT_TARGET, True), bound)
+        self.assertIn(("/baton/out", True), bound)
         self.assertIn((oci_delivery.TARGET_TARGET, True), bound)
         # THE BUNDLE THE RUNTIME READS EXISTS AND IS BOUND READ-ONLY.
         self.assertIn((source_boundary.SOURCE_TARGET, False), bound)

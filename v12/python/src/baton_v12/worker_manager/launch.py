@@ -56,6 +56,7 @@ import stat
 
 from ..contracts import ContractRefusal, check_no_durable_secret
 from ..contracts.errors import name_value
+from . import workspaces
 from . import attempt_logs
 from . import boundaries
 from . import exchange
@@ -782,6 +783,15 @@ def materialize(storage, *, attempt_id, session, contract, role,
                                           workspace_group)
         logs = _logs_materialized(os.path.realpath(home), attempt,
                                   workspace_group)
+        if workspace_group is not None:
+            parent = os.path.join(os.path.realpath(home), "responses")
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+            room = os.path.join(parent, attempt)
+            os.mkdir(room, 0o700)
+            workspaces.adopt_workspace_group({"workspace": room}, workspace_group.gid)
+            attachments = os.path.join(room, "attachments")
+            os.mkdir(attachments, 0o700)
+            workspaces.adopt_workspace_group({"workspace": attachments}, workspace_group.gid)
         # THE ROOT IS CLOSED LAST, AFTER EVERY ENTRY IT WILL EVER HOLD EXISTS.
         # `READ_ONLY_DIR` is what stops the container renaming or replacing
         # `command` and `events` themselves -- those are permissions of this

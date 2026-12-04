@@ -64,6 +64,10 @@ an ambiguity is surfaced for an operator, so an unanswered attempt is reported
 and left exactly where it was. W101493 owns what happens next.
 """
 
+import os
+
+from .. import worker_response
+from ..worker_manager.sealing import _response_evidence
 from ..contracts import ContractRefusal
 from ..contracts.errors import name_value
 from ..worker_manager import boundaries
@@ -413,6 +417,28 @@ def settle_observed(store, manager, delivery, assignment):
         # module's.
         return {"outcome": "running", "entry": entry_id,
                 "assignment": composed, "observed": seen}
+
+    if seen["state"] == "answered":
+        result = seen["result"]
+        room = os.path.join(delivery.root, "response")
+        if result["schema"] == runtime.RESPONSE_RESULT_SCHEMA or os.path.lexists(room):
+            witness = runtime.prior_runtime_witness(manager, composed["attempt_id"])
+            if witness["execution_runtime"] not in runtime.QUIESCENT_STATES:
+                return {"outcome": "running", "entry": entry_id, "assignment": composed, "observed": seen}
+            seen = runtime.observed_delivery(delivery, composed)
+            try:
+                if seen.get("result") != result or result["schema"] != runtime.RESPONSE_RESULT_SCHEMA:
+                    raise ValueError("integration result changed or lacks a response binding")
+                manifest = result["response_manifest"]
+                if manifest:
+                    _response_evidence(room, delivery.root, composed["attempt_id"],
+                                       {"integration": {worker_response.SCHEMA: manifest}},
+                                       require_integration=result["outcome"] == "integrated")
+                runtime.retain_response_result(delivery, result)
+            except (OSError, ContractRefusal, ValueError) as failure:
+                seen = {"state": "held", "result": None, "hold": runtime.hold_account(
+                    reason="result-unreadable", observed=str(failure),
+                    detail={"attempt_id": composed["attempt_id"]})}
 
     if seen["state"] == "held":
         # UNREADABLE OR FOREIGN RUNTIME MATERIAL. The target may hold base

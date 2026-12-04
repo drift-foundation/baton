@@ -199,6 +199,9 @@ class HandoffJobCase(composed.ComposedOneJobCase):
     def provider(self, edits=None, status=0, response=None):
         import claude_agent
 
+        edits = dict(edits or {})
+        if response is not None:
+            edits["response.json"] = json.dumps(response)
         run = super().provider(edits, status)
 
         def recording(argv, **options):
@@ -208,15 +211,7 @@ class HandoffJobCase(composed.ComposedOneJobCase):
                     # Follow the delivered instruction, with no fallback to
                     # cwd or the declared output root. These differ in a real
                     # review invocation, which made a bare filename ambiguous.
-                    match = re.search(r"Write your decision to (.+?) as a JSON",
-                                      argv[-1])
-                    self.assertIsNotNone(match)
-                    destination = match.group(1)
-                    self.assertTrue(os.path.isabs(destination), destination)
-                    self.assertNotEqual(options["cwd"], claude_agent.OUTPUT_ROOT)
-                    self.assertEqual(destination, os.path.join(
-                        options["cwd"], "response.json"))
-                    self.write(destination, json.dumps(response))
+                    self.assertIn(claude_agent.worker_response.INSTRUCTION, argv[-1])
             return run(argv, **options)
 
         return recording
@@ -926,3 +921,69 @@ class ARestartBetweenTheCutsDuplicatesNothing(HandoffJobCase):
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
+
+
+class ResponseCustody(unittest.TestCase):
+    def test_attachment_bytes_are_checked_again_at_freeze(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from baton_v12 import worker_response
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.worker_manager import sealing
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            channel = root / "out"
+            attachments = channel / "attachments"
+            attachments.mkdir(parents=True)
+            binary = attachments / "proof.bin"
+            binary.write_bytes(bytes(range(256)))
+            raw = json.dumps({"schema": worker_response.SCHEMA, "outcome": "reply",
+                              "body": {}, "attachments": ["attachments/proof.bin"]}).encode()
+            (channel / worker_response.NAME).write_bytes(raw)
+            _, files = worker_response.collect(channel, ("reply",))
+            metadata = {"reply": {worker_response.SCHEMA: worker_response.manifest(files)}}
+            custody = root / "custody" / "attempt-test"
+            retained = sealing._response_evidence(channel, custody, "attempt-test", metadata)
+            self.assertEqual([Path(one["artifact"]["locator"].removeprefix("file://")).read_bytes()
+                              for one in retained], [bytes(range(256)), raw])
+            binary.write_bytes(b"replaced")
+            with self.assertRaisesRegex(ContractRefusal, "changed before freeze"):
+                sealing._response_evidence(channel, custody, "attempt-test", metadata)
+
+    def test_malformed_response_bytes_survive_sealing(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from baton_v12 import worker_response
+        from baton_v12.worker_manager import sealing
+
+        with TemporaryDirectory() as directory:
+            room = Path(directory)
+            raw = b"broken JSON"
+            (room / "response.json").write_bytes(raw)
+            with self.assertRaises(worker_response.Refusal) as error:
+                worker_response.collect(room, ("review",))
+            metadata = {"logs": {worker_response.SCHEMA: worker_response.manifest(error.exception.files)}}
+            evidence = sealing._response_evidence(room, room / "custody", "review-attempt", metadata)
+            self.assertEqual(Path(evidence[0]["artifact"]["locator"].removeprefix("file://")).read_bytes(), raw)
+
+    def test_misplaced_response_and_unsafe_attachments_are_refused(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from baton_v12 import worker_response
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            response = {"schema": worker_response.SCHEMA, "outcome": "proposal",
+                        "body": {}, "attachments": []}
+            (root / "other.json").write_text(json.dumps(response))
+            with self.assertRaisesRegex(worker_response.Refusal, "response.json"):
+                worker_response.collect(root, ("proposal",))
+            attachments = root / "attachments"
+            attachments.mkdir()
+            (attachments / "link").symlink_to(root / "other.json")
+            for name in ["attachments/../other.json", "attachments/link", "/other.json", "attachments//x"]:
+                with self.subTest(path=name):
+                    (root / "response.json").write_text(json.dumps(dict(response, attachments=[name])))
+                    with self.assertRaises(worker_response.Refusal):
+                        worker_response.collect(root, ("proposal",))

@@ -87,6 +87,7 @@ import stat
 import subprocess
 
 import integration_contract as contract
+import worker_response
 
 
 # -- what a launch must be for this workload --------------------------------
@@ -1136,8 +1137,8 @@ def compose_prompt(*, instructions, bundle_root, target_root, report_place,
              f"path row declares.",
              f"The target is {target_root} and it is the only tree you may "
              f"change.",
-             f"Write your bounded {contract.REPORT_SCHEMA} report to "
-             f"{report_place} and write no other file outside the target.",
+             worker_response.instruction("integration"),
+             f"Use the bounded {contract.REPORT_SCHEMA} report as the body.",
              f"This integration is attempt {assignment['attempt_id']} of "
              f"target {assignment['canonical_target_id']}, entry "
              f"{assignment['entry_id']}, fence {assignment['fence']}.", "",
@@ -1221,28 +1222,17 @@ def compose_prompt(*, instructions, bundle_root, target_root, report_place,
 # -- the provider's report ---------------------------------------------------
 
 
-def _report(place, expected, rows):
+def _report(place, expected, rows, response_manifest):
     """The bounded report, read from private scratch and held to this turn."""
-    scratch, name = os.path.dirname(place), os.path.basename(place)
     try:
-        holder = os.open(scratch, _DIRECTORY)
-    except OSError:
-        _hold("report-missing", "this runtime's private scratch is gone")
-    try:
-        try:
-            os.stat(name, dir_fd=holder, follow_symlinks=False)
-        except OSError:
-            _hold("report-missing",
-                  "the provider turn ended without a report; an exit status "
-                  "alone says nothing about what a provider did")
-        try:
-            payload = _read_file(holder, name,
-                                 limit=contract.MAX_REPORT_BYTES,
-                                 what="the provider report")
-        except WorkloadRefusal as failed:
-            _hold("report-unreadable", str(failed))
-    finally:
-        os.close(holder)
+        document, files = worker_response.collect(os.path.dirname(place), ("integration",))
+        response_manifest.update(worker_response.manifest(files))
+    except worker_response.Refusal as failed:
+        response_manifest.update(worker_response.manifest(failed.files))
+        _hold("report-missing" if failed.state == "missing" else "report-unreadable", str(failed))
+    if document["outcome"] == "unable":
+        _hold("provider-failed", f"{worker_response.PATH}: provider declared unable: {document['body']['reason']}")
+    payload = json.dumps(document["body"]).encode()
     try:
         taken = contract.check_report(payload)
     except contract.BundleRefusal as failed:
@@ -1348,6 +1338,20 @@ def held_result(assignment, reason, observed, detail=None):
 
 def integrate(*, agent, assignment, launch, bundle_root, target_root, scratch,
               result_root=None, revision=None, verify=None):
+    response_manifest = {}
+    result = _integrate(agent=agent, assignment=assignment, launch=launch,
+                        bundle_root=bundle_root, target_root=target_root, scratch=scratch,
+                        result_root=result_root, revision=revision, verify=verify,
+                        response_manifest=response_manifest)
+    result.update(schema=contract.RESPONSE_RESULT_SCHEMA, response_manifest=response_manifest)
+    if len(result_payload(result)) > contract.MAX_RESULT_BYTES:
+        result = dict(held_result(assignment, "result-oversized", "the integration account exceeds the result size limit"),
+                      schema=contract.RESPONSE_RESULT_SCHEMA, response_manifest=response_manifest)
+    return result
+
+
+def _integrate(*, agent, assignment, launch, bundle_root, target_root, scratch,
+               result_root, revision, verify, response_manifest):
     """One integration, from an accepted bundle to one composed result.
 
     THE ORDER IS THE CONTRACT: correlate, preflight the whole path set, take
@@ -1401,7 +1405,7 @@ def integrate(*, agent, assignment, launch, bundle_root, target_root, scratch,
                 # delivery is more use to an operator than an exit status.
                 _refuse("target-unavailable", str(failed))
             witness = _repository_witness(holder)
-            report_place = _prepared_report(scratch)
+            report_place = os.path.join(worker_response.ROOT, worker_response.NAME)
             if result_root is not None \
                     and existing_result(result_root) is not None:
                 # THE WINDOW BETWEEN CORRELATION AND THE TURN, closed on the
@@ -1444,7 +1448,7 @@ def integrate(*, agent, assignment, launch, bundle_root, target_root, scratch,
                              {"assignment_digest":
                                   correlated["envelope"]["assignment_digest"],
                               "bundle_digest": correlated["bundle_digest"]},
-                             rows)
+                             rows, response_manifest)
             if _repository_witness(holder) != witness:
                 _hold("repository-mutated",
                       "the target's version-control metadata moved during "
@@ -1559,27 +1563,6 @@ def _integrated_result(assignment, imported, verification):
                        "and the account of it is above the delivery's bound",
                        {"path_count": len(imported),
                         "path_set_digest": canonical_digest(imported)})
-
-
-def _prepared_report(scratch):
-    """The private directory the provider's report is written into.
-
-    CREATED EXCLUSIVELY AND NEVER REPAIRED. An existing name is not this
-    runtime's merely because it has the desired spelling, and chmodding one
-    can follow a link somebody else planted.
-    """
-    if type(scratch) is not str or not scratch or not os.path.isabs(scratch):
-        raise WorkloadRefusal("a report is written into one absolute private "
-                              "directory")
-    made = os.path.join(scratch, "integration-report")
-    try:
-        os.mkdir(made, 0o700)
-    except FileExistsError:
-        raise WorkloadRefusal(f"the private report directory {made} already "
-                              f"exists; predictable runtime paths are created "
-                              f"exclusively and never repaired") from None
-    os.chmod(made, 0o700)
-    return os.path.join(made, contract.REPORT_DOCUMENT)
 
 
 # -- the delivery ------------------------------------------------------------

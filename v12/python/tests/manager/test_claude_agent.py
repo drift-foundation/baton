@@ -165,6 +165,11 @@ class AdapterCase(unittest.TestCase):
         home = tempfile.mkdtemp(prefix="v12-w39357-")
         self.addCleanup(shutil.rmtree, home, True)
         self.home = home
+        channel = claude_agent.worker_response
+        self.response_room = os.path.join(home, "response")
+        os.mkdir(self.response_room)
+        self.enterContext(mock.patch.object(channel, "ROOT", self.response_room))
+        self.enterContext(mock.patch.object(channel, "PATH", os.path.join(self.response_room, channel.NAME)))
         self.inputs = os.path.join(home, "input")
         self.outputs = os.path.join(home, "output")
         self.scratch = os.path.join(home, "scratch")
@@ -197,6 +202,10 @@ class AdapterCase(unittest.TestCase):
         os.makedirs(os.path.dirname(place), exist_ok=True)
         with open(place, "w", encoding="utf-8") as handle:
             handle.write(body)
+
+    def submit_proposal(self):
+        self.write(claude_agent.worker_response.PATH, json.dumps({
+            "schema": claude_agent.worker_response.SCHEMA, "outcome": "proposal", "body": {}, "attachments": []}))
 
     def task(self, document):
         place = os.path.join(self.inputs, claude_agent.TASK_DOCUMENT)
@@ -238,6 +247,8 @@ class AdapterCase(unittest.TestCase):
                     raise subprocess.TimeoutExpired(argv, 1)
                 if missing:
                     raise OSError("no such file")
+                self.write(claude_agent.worker_response.PATH, json.dumps({
+                    "schema": claude_agent.worker_response.SCHEMA, "outcome": "proposal", "body": {}, "attachments": []}))
                 for name, body in (edits or {}).items():
                     self.write(os.path.join(options["cwd"], name), body)
                 return subprocess.CompletedProcess(argv, status, None, None)
@@ -302,7 +313,8 @@ class ThePositiveTurnWritesTheDeclaredProposal(AdapterCase):
         self.assertEqual(answered["disposition"], "completed")
         self.assertEqual(answered["outputs"],
                          [{"name": "proposal", "status": "present",
-                           "result_metadata": {}}])
+                           "result_metadata": {claude_agent.worker_response.SCHEMA: claude_agent.worker_response.manifest({
+                               "response.json": pathlib.Path(claude_agent.worker_response.PATH).read_bytes()})}}])
         self.assertEqual(self.result()["disposition"], "candidate")
         self.assertEqual(self.result()["changed_paths"], ["harness.py"])
 
@@ -585,6 +597,7 @@ class NeitherChildLeavesEphemeraInTheCandidate(AdapterCase):
         def run(argv, **options):
             self.calls.append((list(argv), dict(options)))
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 candidate = options["cwd"]
                 self.write(os.path.join(candidate, "harness.py"),
                            "print('now covered')\n")
@@ -623,6 +636,7 @@ class NeitherChildLeavesEphemeraInTheCandidate(AdapterCase):
 
         def run(argv, **options):
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 self.write(os.path.join(options["cwd"], "harness.py"),
                            "print('now covered')\n")
                 return subprocess.CompletedProcess(argv, 0, None, None)
@@ -680,6 +694,7 @@ class NeitherChildLeavesEphemeraInTheCandidate(AdapterCase):
         def run(argv, **options):
             self.calls.append((list(argv), dict(options)))
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 self.write(os.path.join(options["cwd"], "harness.py"),
                            "print('now covered')\n")
                 return sub.CompletedProcess(argv, 0, None, None)
@@ -732,6 +747,7 @@ class TheProviderCreatesPrivateDirectories(AdapterCase):
         self.worked(edits={"harness.py": "print('now covered')\n"})
         for argv, held in self.calls:
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 continue
             with self.subTest(argv=argv[:2]):
                 self.assertIn(held.get("umask", -1), (-1, None))
@@ -894,6 +910,7 @@ class TheProviderArgvAndEnvironmentAreClosed(AdapterCase):
 
         def run(argv, **options):
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 # FSTAT'ED WHILE THE CHILD WOULD HOLD IT. The adapter closes
                 # both ends when the run returns, which is the behaviour a
                 # later case asserts, so the descriptor has to be examined
@@ -951,6 +968,7 @@ class NoChildStreamByteReachesTheProposal(AdapterCase):
 
         def run(argv, **options):
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 self.write(os.path.join(options["cwd"], "harness.py"),
                            "print('now covered')\n")
                 argv = [sys.executable, "-c", program % status]
@@ -1068,6 +1086,7 @@ class TheStructuredRecordIsMappedAndNeverPublished(AdapterCase):
 
         def run(argv, **options):
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 self.write(os.path.join(options["cwd"], "harness.py"),
                            "print('now covered')\n")
                 argv = [sys.executable, "-c", program, carried, str(chunks),
@@ -1115,6 +1134,7 @@ class TheStructuredRecordIsMappedAndNeverPublished(AdapterCase):
 
         def run(argv, **options):
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 self.write(os.path.join(options["cwd"], "harness.py"),
                            "print('now covered')\n")
                 argv = [sys.executable, "-c", program, carried, descendant,
@@ -1565,6 +1585,7 @@ class TheCredentialIsLinkedAndNeverRead(AdapterCase):
         a link can turn the fixed credential mount into an output source."""
         def run(argv, **options):
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 os.symlink(self.slot,
                            os.path.join(options["cwd"], "credential-copy"))
                 return subprocess.CompletedProcess(argv, 0, b"", b"")
@@ -1594,6 +1615,7 @@ class TheCredentialIsLinkedAndNeverRead(AdapterCase):
         def run(argv, **options):
             nested = os.path.join(options["cwd"], "nested")
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 self.write(os.path.join(nested, "claude"), "ordinary\n")
             else:
                 shutil.rmtree(nested)
@@ -1623,6 +1645,7 @@ class TheCredentialIsLinkedAndNeverRead(AdapterCase):
             nested = os.path.join(options["cwd"], "nested")
             target = os.path.join(nested, "claude")
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 self.write(target, "ordinary\n")
                 self.write(os.path.join(options["cwd"], "harness.py"),
                            "print('now covered')\n")
@@ -1655,6 +1678,7 @@ class TheCredentialIsLinkedAndNeverRead(AdapterCase):
 
         def run(argv, **options):
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 self.write(os.path.join(options["cwd"], "harness.py"),
                            "print('now covered')\n")
                 return subprocess.CompletedProcess(argv, 0, b"", b"")
@@ -1708,6 +1732,7 @@ class TheCredentialIsLinkedAndNeverRead(AdapterCase):
         """
         def run(argv, **options):
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 self.write(os.path.join(options["cwd"], "harness.py"),
                            "print('now covered')\n")
                 return subprocess.CompletedProcess(argv, 0, b"", b"")
@@ -1786,6 +1811,7 @@ class TheCheckedTreeIsProvedAtEveryComponent(AdapterCase):
         def run(argv, **options):
             nested = os.path.join(options["cwd"], "nested")
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 self.write(os.path.join(nested, "claude"), "ordinary\n")
             else:
                 shutil.rmtree(nested)
@@ -1811,6 +1837,7 @@ class TheMeasuredBytesAreWhatGetPublished(AdapterCase):
         `act` in the candidate."""
         def run(argv, **options):
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 self.write(os.path.join(options["cwd"], "harness.py"),
                            "print('now covered')\n")
             else:
@@ -2086,6 +2113,7 @@ class TheSourceCopyIsBoundedAndFollowsNoLink(AdapterCase):
 
         def run(argv, **options):
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 os.mkdir(os.path.join(options["cwd"], "one-more-entry"))
                 self.write(os.path.join(options["cwd"], "harness.py"),
                            "print('now covered')\n")
@@ -2297,7 +2325,7 @@ class TheRecipeIsInspectableWithoutADaemon(unittest.TestCase):
         because a name is what the allowlist checks and the IMPORT GRAPH is
         what the rule is actually about.
         """
-        allowed = ("python/src/baton_v12/provider_policy",
+        allowed = ("python/src/baton_v12/worker_response.py", "python/src/baton_v12/provider_policy",
                    "python/src/baton_v12/source_profiles",
                    "python/src/baton_v12/attempt_log_format.py",
                    # W321776: THE THIRD NAME, admitted on the same rule and
@@ -2681,6 +2709,7 @@ class TheCommittedChangeIsTheMeasuredChange(LineCase):
     def test_a_deletion_is_proved_by_absence_and_not_by_a_blob(self):
         def run(argv, **options):
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 os.unlink(os.path.join(options["cwd"], "preflight.py"))
                 self.write(os.path.join(options["cwd"], "harness.py"),
                            "print('now covered')\n")
@@ -2904,6 +2933,7 @@ class ThePreparedLineRefusesWhatItCannotAccountFor(LineCase):
     def test_a_provider_that_committed_refuses_rather_than_being_adopted(self):
         def run(argv, **options):
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 self.write(os.path.join(options["cwd"], "harness.py"),
                            "print('now covered')\n")
                 self.git("add", "--all")
@@ -2954,7 +2984,7 @@ class ThePreparedLineRefusesWhatItCannotAccountFor(LineCase):
         self.assertTrue(os.path.exists(self.proposal("objects.bundle")))
         second = self.worked(edits={})
         self.assertEqual(second["disposition"], "unable")
-        self.assertEqual(second["outputs"][0]["result_metadata"], {})
+        self.assertEqual(set(second["outputs"][0]["result_metadata"]), {claude_agent.worker_response.SCHEMA})
         self.assertIsNone(self.result()["head"])
         self.assertFalse(os.path.exists(self.proposal("objects.bundle")))
         self.assertEqual(sorted(os.listdir(self.proposal())),
@@ -2980,7 +3010,7 @@ class ThePreparedLineRefusesWhatItCannotAccountFor(LineCase):
     def test_an_unchanged_line_commits_nothing_and_claims_nothing(self):
         answered = self.worked(edits={})
         self.assertEqual(answered["disposition"], "unable")
-        self.assertEqual(answered["outputs"][0]["result_metadata"], {})
+        self.assertEqual(set(answered["outputs"][0]["result_metadata"]), {claude_agent.worker_response.SCHEMA})
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.base)
         self.assertEqual(self.result()["changed_paths"], [])
         self.assertIsNone(self.result()["head"])
@@ -3119,9 +3149,14 @@ class ReviewCase(AdapterCase):
             if missing:
                 raise OSError("no such file")
             if report is not None:
-                self.write(os.path.join(options["cwd"],
-                                        claude_agent.REVIEW_REPORT),
-                           self.report() if report is ... else report)
+                raw = self.report() if report is ... else report
+                try:
+                    document = json.loads(raw, object_pairs_hook=claude_agent._no_duplicates)
+                    raw = json.dumps({"schema": claude_agent.worker_response.SCHEMA, "outcome": "review",
+                                      "body": document, "attachments": []})
+                except (ValueError, RecursionError):
+                    pass
+                self.write(claude_agent.worker_response.PATH, raw)
             if after is not None:
                 after()
             return subprocess.CompletedProcess(argv, status, None, None)
@@ -3154,13 +3189,11 @@ import json, os, pathlib, runpy, sys
 os.chdir(sys.argv[1])
 runpy.run_path(sys.argv[2])
 prompt = sys.stdin.read()
-decision = prompt.split('write your decision to ', 1)[1].split(' as a JSON', 1)[0]
-uncertain = prompt.split('Write uncertainty to ', 1)[1].split(' instead:', 1)[0]
-assert decision == uncertain
-destination = uncertain if sys.argv[4] == 'uncertainty' else decision
-pathlib.Path(destination).write_text(sys.argv[3], encoding='utf-8')
+assert sys.argv[4] in prompt and "outcome review" in prompt
+pathlib.Path(sys.argv[4]).write_text(json.dumps({"schema":"baton.worker-response/1","outcome":"review",
+    "body":json.loads(sys.argv[3]),"attachments":[]}), encoding="utf-8")
 """, verification, os.path.join(self.source, "harness.py"),
-                 json.dumps(document), "uncertainty" if uncertainty else "verdict"],
+                 json.dumps(document), claude_agent.worker_response.PATH],
                 cwd=self.calls[-1][1]["cwd"], input=prompt,
                 capture_output=True, text=True, timeout=30)
             self.assertEqual(child.returncode, 0, child.stderr)
@@ -3192,9 +3225,9 @@ class TheReviewTurnAuthorsAVerdictItDidNotDecide(ReviewCase):
         self.assertEqual(self.claim(answer)["verdict"], document["verdict"])
         self.assertEqual(json.loads(self.read(self.findings(claude_agent.REVIEW_RESULT))), document)
         room = self.calls[-1][1]["cwd"]
-        destination = os.path.join(room, claude_agent.REVIEW_REPORT)
+        destination = claude_agent.worker_response.PATH
         self.assertTrue(os.path.isabs(destination))
-        self.assertEqual(json.loads(self.read(destination)), document)
+        self.assertEqual(json.loads(self.read(destination))["body"], document)
         self.assertEqual(json.loads(self.read(self.logs(claude_agent.REVIEW_LOG)))["report_state"], "usable")
 
     def test_a_valid_report_produces_findings_logs_and_one_claim(self):
@@ -3299,7 +3332,7 @@ class TheReviewTurnAuthorsAVerdictItDidNotDecide(ReviewCase):
         [(argv, _options)] = self.calls
         prompt = argv[-1]
         self.assertIn(self.source, prompt)
-        self.assertIn(claude_agent.REVIEW_REPORT, prompt)
+        self.assertIn(claude_agent.worker_response.PATH, prompt)
         for verdict in claude_agent.REVIEW_VERDICTS:
             self.assertIn(verdict, prompt)
         # THE VERIFICATION COMMAND IS NAMED AS A CLAIM RATHER THAN AS EVIDENCE.
@@ -3672,7 +3705,7 @@ class TheOrdinaryTestObservationIsTheActualOne(LineCase):
     def test_a_turn_that_published_nothing_carries_neither(self):
         """No candidate, so nothing for either document to be about."""
         answered = self.worked()
-        self.assertEqual(answered["outputs"][0]["result_metadata"], {})
+        self.assertEqual(set(answered["outputs"][0]["result_metadata"]), {claude_agent.worker_response.SCHEMA})
 
 
 def _diagnostic_record(**changes):
@@ -4075,6 +4108,7 @@ class TheNativeSessionActivityObservation(AdapterCase):
 
         def run(argv, **options):
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                self.submit_proposal()
                 # THE PROVIDER'S OWN HOME, as the adapter composed it.
                 state = os.path.join(options["env"]["HOME"],
                                      claude_agent.PROVIDER_HOME_STATE)
@@ -5314,7 +5348,7 @@ class ExplicitReviewUncertainty(ReviewCase):
         answer = self.reviewed(report=json.dumps({"schema": claude_agent.REVIEW_UNCERTAINTY_SCHEMA,
             "findings": "ambiguous", "verdict": "accepted"}))
         self.assertEqual(answer["disposition"], "unable")
-        self.assertTrue(all(not x["result_metadata"] for x in answer["outputs"]))
+        self.assertTrue(all(set(x["result_metadata"]) <= {claude_agent.worker_response.SCHEMA} for x in answer["outputs"]))
 
     def test_failed_provider_cannot_supply_uncertainty(self):
         answer = self.reviewed(status=1, report=json.dumps({"schema": claude_agent.REVIEW_UNCERTAINTY_SCHEMA,
@@ -5360,7 +5394,7 @@ class ReviewReportObservations(ReviewCase):
 
     def special(self, kind):
         def after():
-            place = os.path.join(self.calls[-1][1]["cwd"], claude_agent.REVIEW_REPORT)
+            place = claude_agent.worker_response.PATH
             target = place + ".valid"
             os.rename(place, target)
             if kind == "link":
@@ -5407,7 +5441,7 @@ class ReviewReportObservations(ReviewCase):
         # The required verification outcome is simulated; the review reads a
         # real valid report and writes its actual held log and absent claims.
         def provider(agent, task, room, *args, **kwargs):
-            self.write(os.path.join(room, claude_agent.REVIEW_REPORT), self.report())
+            self.write(claude_agent.worker_response.PATH, json.dumps({"schema": claude_agent.worker_response.SCHEMA, "outcome": "review", "attachments": [], "body": json.loads(self.report())}))
             return {"ok": True, "status": 0, "failure_reason": None, "seconds_bound": 30, "seconds_bound_source": "worker-default"}
         with mock.patch.object(claude_agent, "_reviewer_requirement", return_value={"command_seconds": 30}), \
              mock.patch.object(ClaudeAgent, "_reviewer_check", return_value={"outcome": "failed", "seconds_bound": 30, "descendants_gone": True}), \
@@ -5432,7 +5466,7 @@ class ReviewReportObservations(ReviewCase):
 
     def test_undecodable_bytes_and_stat_failure(self):
         def after():
-            path = pathlib.Path(self.calls[-1][1]["cwd"], claude_agent.REVIEW_REPORT)
+            path = pathlib.Path(claude_agent.worker_response.PATH)
             path.write_bytes(b"\xff")
         self.observed("malformed", after=after)
         with mock.patch.object(claude_agent.os, "stat", side_effect=PermissionError):
@@ -5453,7 +5487,12 @@ class ResearchFindings(LineCase):
                    "scope": ["harness.py"], "statement": "What does the harness print?"})
         self.selection = {"contract": {"adapter": {"research": True}}}
         self.agent = ClaudeAgent(run=self.runner(), home=self.scratch)
-        self.provider_call = mock.Mock(return_value={"ok": True, "findings": "It prints the staged harness."})
+        import research_submission
+        os.mkdir(os.path.join(self.response_room, "attachments"))
+        def deliver(*args, **kwargs):
+            research_submission.submit({"findings": "It prints the staged harness."})
+            return {"ok": True}
+        self.provider_call = mock.Mock(side_effect=deliver)
         for name, fn in (("_provider_selection", lambda: self.selection),
                          ("_scratch", lambda: self.scratch),
                          ("_child_environments", lambda _: {"provider": {}}),
@@ -5461,6 +5500,37 @@ class ResearchFindings(LineCase):
             patcher = mock.patch.object(self.agent, name, fn)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def test_submission_tool_lists_one_tool_and_refuses_untrusted_operands(self):
+        import io
+        import research_submission as server
+        def call(method, params):
+            message = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+            output = io.StringIO()
+            server.serve(io.BytesIO(json.dumps(message).encode() + b"\n"), output)
+            return json.loads(output.getvalue())["result"]
+        self.assertEqual([tool["name"] for tool in call("tools/list", {})["tools"]], ["submit"])
+        def submit(**arguments):
+            return call("tools/call", {"name": "submit", "arguments": arguments})
+        self.assertTrue(submit(findings="x", path="/tmp/other")["isError"])
+        self.assertTrue(submit(findings="x" * 65537)["isError"])
+        path = pathlib.Path(self.response_room, "attachments/report.txt")
+        path.symlink_to(pathlib.Path(self.response_room, "outside"))
+        self.assertTrue(submit(findings="first")["isError"])
+        self.assertFalse(pathlib.Path(self.response_room, "outside").exists())
+        path.unlink()
+        self.assertNotIn("isError", submit(findings="first"))
+        self.assertNotIn("isError", submit(findings="first"))
+        self.assertTrue(submit(findings="second")["isError"])
+        self.assertTrue(submit(unable="changed")["isError"])
+        self.assertEqual(path.read_text(), "first")
+
+    def test_submission_tool_can_declare_inability(self):
+        import research_submission as server
+        server.submit({"unable": "insufficient evidence"})
+        body = json.loads(pathlib.Path(self.response_room, "response.json").read_text())
+        self.assertEqual((body["outcome"], body["body"]), ("unable", {"reason": "insufficient evidence"}))
+        self.assertFalse(list(pathlib.Path(self.response_room, "attachments").iterdir()))
 
     def report(self):
         from baton_v12.job_manager import research
@@ -5478,10 +5548,12 @@ class ResearchFindings(LineCase):
         self.assertNotIn("preflight.py", prompt)
 
     def test_no_findings_refuses_publication(self):
-        self.provider_call.return_value = {"ok": True, "findings": ""}
-        with self.assertRaisesRegex(TaskRefusal, "no bounded successful findings"):
-            self.report()
-        self.assertFalse(pathlib.Path(self.outputs, "findings").exists())
+        self.provider_call.side_effect = None
+        self.provider_call.return_value = {"ok": True, "findings": "stdout cannot submit"}
+        result = self.report()
+        self.assertEqual(result["disposition"], "unable")
+        self.assertIn(claude_agent.worker_response.PATH, result["recap"])
+        self.assertFalse(pathlib.Path(self.outputs, "findings/report.txt").exists())
 
     def test_wrong_role_contract_refuses_before_invocation(self):
         self.selection["contract"]["adapter"] = {}

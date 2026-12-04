@@ -279,7 +279,9 @@ def adapter(selected, *, network, tool_policy=None, research=False):
             raise PolicyRefusal("research requires a Claude build with evidenced model participation")
         document["research"] = True
         document["context_label"] = _context_label(provider, research=True)
-        document["argv_policy"]["fixed"] += ["--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands"]
+        server = {"command": "/usr/bin/python3", "args": ["-Es", "/opt/baton/research_submission.py"]}
+        document["argv_policy"]["fixed"] += ["--tools", "", "--strict-mcp-config", "--mcp-config",
+            json.dumps({"mcpServers": {"baton": server}}, separators=(",", ":")), "--disable-slash-commands"]
     if "service_tier" in selected:
         # Present only when selected: the adapter digest of every existing
         # selection is unchanged, and a tiered one is a different identity.

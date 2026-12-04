@@ -1645,14 +1645,18 @@ def review_report_of(store, attempt_id):
         return _unknown("the historical review log does not establish an unusable report")
     if not isinstance(state, str) or state not in REPORT_STATES:
         return _unknown("the retained review log has no closed report observation")
-    if state in ("missing", "empty", "malformed", "unclassified") and not (
+    if state in ("missing", "empty", "malformed", "unclassified", "unable", "attachment-missing") and not (
             frozen["disposition"] == "unable"
             and type(provider.get("status")) is int and provider["status"] == 0
             and "failure_reason" in provider and provider["failure_reason"] is None
             and "verdict" in document and document["verdict"] is None
             and document.get("verdict_withheld") is None):
         return _unknown("the retained review log contradicts an unusable report hold")
-    return _known(state, "sealed review log: report_state")
+    answer = _known(state, "sealed review log: report_state")
+    detail = document.get("response_diagnostic")
+    if state in ("unable", "missing", "attachment-missing", "malformed", "empty", "unclassified") and isinstance(detail, str):
+        answer["diagnostic"] = "".join(ch if ch.isprintable() else " " for ch in detail[:FIELD_BOUND])
+    return answer
 
 
 def _worker_declaration(store, attempt_id):

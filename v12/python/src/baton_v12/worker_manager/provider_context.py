@@ -15,6 +15,7 @@ import uuid
 from ..contracts import ContractRefusal, canonical_text, check_no_durable_secret, digest, digest_of_bytes
 from ..job_manager import ending, episodes, submission
 from ..job_manager.store import job_signature
+from .. import worker_response
 from . import attempts, boundaries, intake, manifests, output, review_cycles
 from .store import manager_signature
 
@@ -1096,6 +1097,7 @@ def context_prompt(task, feedback=None):
                f"When you are done, the following command will be run from "
                f"this directory and must pass:\n"
                f"  {' '.join(task['verification'])}\n")
+    opening += worker_response.instruction("proposal") + "For a finished proposal use an empty body.\n"
     if feedback is None:
         return opening
     if type(feedback) is not str or not feedback \

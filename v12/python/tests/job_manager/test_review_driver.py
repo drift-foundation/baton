@@ -2282,13 +2282,16 @@ class TheReviewerDecidesAndTheManagerReadsThatDecision(ReviewResultCase):
             # THE DETERMINISTIC PROCESS SEAM. It writes a report exactly where
             # the prompt asks for one and nowhere else, which is all a model
             # does that matters to this channel.
-            self.write(os.path.join(options["cwd"],
-                                    claude_agent.REVIEW_REPORT),
-                       json.dumps({"schema": claude_agent.REVIEW_REPORT_SCHEMA,
-                                   "verdict": verdict,
-                                   "findings": "read the diff and the tests"}))
+            self.write(os.path.join(claude_agent.worker_response.ROOT, "response.json"),
+                       json.dumps({"schema": claude_agent.worker_response.SCHEMA, "outcome": "review",
+                                   "attachments": [], "body": {"schema": claude_agent.REVIEW_REPORT_SCHEMA,
+                                   "verdict": verdict, "findings": "read the diff and the tests"}}))
             return subprocess.CompletedProcess(argv, 0, None, None)
 
+        response_room = os.path.join(self.container, "responses", os.path.basename(os.path.dirname(self.review_output)))
+        os.makedirs(response_room, exist_ok=True)
+        previous_response_room = claude_agent.worker_response.ROOT
+        claude_agent.worker_response.ROOT = response_room
         held = (claude_agent.INPUT_ROOT, claude_agent.OUTPUT_ROOT,
                 claude_agent.CREDENTIAL_ROOT, baton_worker.OUTPUT_ROOT)
         claude_agent.INPUT_ROOT = os.path.join(self.container, "input")
@@ -2315,6 +2318,7 @@ class TheReviewerDecidesAndTheManagerReadsThatDecision(ReviewResultCase):
             measured = baton_worker.answered(self.DECLARED,
                                              answered["outputs"])
         finally:
+            claude_agent.worker_response.ROOT = previous_response_room
             (claude_agent.INPUT_ROOT, claude_agent.OUTPUT_ROOT,
              claude_agent.CREDENTIAL_ROOT, baton_worker.OUTPUT_ROOT) = held
         return answered, measured
@@ -2448,7 +2452,7 @@ class _ReviewFileCustodian(_ReviewRuntimeTransport, _ReviewCustodianTransport):
         self.seals.append(dict(operands))
         return sealed_result(operands, roots=self.roots, declared=self.declared,
                              identity={"policy_digest": self.policy}, custody=self.custody,
-                             input_manifest_digest=self.input_digest)
+                             input_manifest_digest=self.input_digest, response_room=getattr(self, "response_room", None))
 
     def collect(self, operands):
         from baton_v12.worker_manager.sealing import collected_result
@@ -2528,6 +2532,7 @@ class TheWorkerCompletionTraversesPublicCustody(ReviewResultCase):
         activate_assignment(self.control, port, attempt_id=attempt_id, expect=assignment)
         roots = assignment_workspace(self.group, self.storage, attempt_id)
         adapter = _ReviewFileCustodian("runtime-" + attempt_id, roots, declaration, POLICY)
+        adapter.response_room = os.path.join(self.container, "responses", attempt_id)
         return port, adapter, assignment
 
     def start_registered(self, attempt_id, adapter, assignment):

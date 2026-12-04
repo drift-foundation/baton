@@ -47,6 +47,9 @@ keep true.
 import json
 import os
 import stat
+from pathlib import Path
+from urllib.parse import quote
+from .. import worker_response
 
 from ..contracts import (ContractRefusal, check_manifest_structure,
                          check_no_durable_secret, digest, own)
@@ -707,8 +710,52 @@ def _answers_the_assignment(envelope, declared):
     return envelope
 
 
+def _response_evidence(room, custody, attempt, metadata, *, require_integration=False):
+    claims = [value[worker_response.SCHEMA] for value in metadata.values() if worker_response.SCHEMA in value]
+    if not claims:
+        return []
+    if len(claims) != 1 or room is None:
+        raise ContractRefusal("integrity", "schema", "worker response lacks one attempt binding")
+    try:
+        response, files = worker_response.collect(room, ("proposal", "request", "reply", "review", "research", "integration"))
+        if require_integration and response["outcome"] != "integration":
+            raise ContractRefusal("refused", "precondition", "the integrated result requires an integration response")
+    except worker_response.Refusal as failure:
+        if require_integration or not failure.files:
+            raise ContractRefusal("refused", "precondition", str(failure)) from failure
+        files = failure.files
+    measured = worker_response.manifest(files)
+    if measured != claims[0]:
+        raise ContractRefusal("refused", "precondition", "worker response changed before freeze")
+    evidence = []
+    # This namespace is manager-owned and never mounted. Content addressing
+    # lets an interrupted freeze reuse the same immutable file on retry.
+    root = Path(custody) / ".worker-response"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    import tempfile
+    for index, (name, content_hash) in enumerate(measured.items()):
+        place = root / content_hash[7:]
+        with tempfile.NamedTemporaryFile(dir=root, delete=False) as staged:
+            try:
+                staged.write(files[name])
+                staged.flush()
+                os.fsync(staged.fileno())
+                os.fchmod(staged.fileno(), 0o400)
+                os.replace(staged.name, place)
+            finally:
+                Path(staged.name).unlink(missing_ok=True)
+        evidence.append({"purpose": "manifest" if name == worker_response.NAME else "bundle",
+                         "artifact": {"artifact_id": f"{attempt}:response-{index}",
+                                      "media_type": "application/json" if name == worker_response.NAME else "application/octet-stream",
+                                      "bytes": len(files[name]), "content_digest": content_hash,
+                                      "locator": "file://" + quote(str(place))}})
+    with worker_response.opened(root, os.O_RDONLY | os.O_DIRECTORY) as directory:
+        os.fsync(directory)
+    return evidence
+
+
 def sealed_result(request, *, roots, declared, identity, custody,
-                  input_manifest_digest):
+                  input_manifest_digest, response_room=None):
     """The frozen result manifest, over the declared outputs only.
 
     THE MEASUREMENT IS TAKEN ONCE, and that is what removed the race rather
@@ -823,7 +870,7 @@ def sealed_result(request, *, roots, declared, identity, custody,
         "input_manifest_digest": input_manifest_digest,
         "policy_digest": identity["policy_digest"],
         "disposition": taken["disposition"],
-        "outputs": answered, "evidence": [],
+        "outputs": answered, "evidence": _response_evidence(response_room, custody, taken["attempt_id"], metadata),
         "freeze_operation": dict(taken["operation"]),
         "manager_observed_at": now,
     }

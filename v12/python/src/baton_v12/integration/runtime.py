@@ -122,7 +122,8 @@ ASSIGNMENT_MEMBERS = ("schema", "canonical_target_id", "entry_id", "lease_id",
 ACCESS_KINDS = ("writable",)
 
 RESULT_SCHEMA = "baton.v12.integration-result/1"
-RESULT_CONTRACTS = (RESULT_SCHEMA,)
+RESPONSE_RESULT_SCHEMA = "baton.v12.integration-result/2"
+RESULT_CONTRACTS = (RESULT_SCHEMA, RESPONSE_RESULT_SCHEMA)
 
 # THE RUNTIME'S CLAIM, IN THE COORDINATOR'S OWN WORDS. The three outcomes are
 # `entries.state`'s three terminal ones, deliberately spelled the same: a later
@@ -187,7 +188,7 @@ def _denied(message):
 
 def integration_profile(*, profile_kind, profile_version,
                         integrator_participant, instructions_digest,
-                        result_contract=RESULT_SCHEMA):
+                        result_contract=RESPONSE_RESULT_SCHEMA):
     """One deployment's trusted wiring for one target, authored here.
 
     REBUILT OVER `PROFILE_MEMBERS` RATHER THAN COPIED FROM A MAPPING, which is
@@ -429,9 +430,16 @@ def observed_result(assignment, value):
     verb rather than a translation.
     """
     composed = _owned_assignment(assignment)
+    bound = isinstance(value, dict) and value.get("schema") == RESPONSE_RESULT_SCHEMA
     result = boundaries.document(value, "an integration result",
-                                 required=RESULT_MEMBERS)
-    if result["schema"] != RESULT_SCHEMA:
+                                 required=RESULT_MEMBERS + (("response_manifest",) if bound else ()))
+    if bound:
+        manifest = result["response_manifest"]
+        if (type(manifest) is not dict
+                or result["outcome"] == "integrated" and "response.json" not in manifest
+                or manifest and not ("response.json" in manifest or set(manifest) == {"response.json.prefix"})):
+            _refuse("the integration result requires the measured response manifest")
+    if result["schema"] not in RESULT_CONTRACTS:
         _refuse(f"an integration result is {name_value(RESULT_SCHEMA)}; this "
                 f"is {name_value(result['schema'])}")
     for name in ("attempt_id", "lease_id", "canonical_target_id", "entry_id"):
@@ -693,6 +701,20 @@ def materialize_delivery(root, *, attempt_id, workspace_group):
                 f"no longer identifies the namespace just created; a "
                 f"replacement injected during creation is not a delivery")
     return delivery
+
+
+def prepare_response_room(delivery, workspace_group):
+    """The manager owns the parent. Only this attempt's container sees the writable child."""
+    gid = workspaces.check_workspace_group(_group(workspace_group))
+    root = _opened_root(delivery)
+    try:
+        room = _made_directory("response", workspaces.WORKSPACE_DIR, "integration response", within=root, gid=gid)
+        try:
+            os.close(_made_directory("attachments", workspaces.WORKSPACE_DIR, "integration attachments", within=room, gid=gid))
+        finally:
+            os.close(room)
+    finally:
+        os.close(root)
 
 
 def _established_ancestor(within):
@@ -1062,6 +1084,18 @@ def publish_assignment(delivery, assignment):
                 "assignment_digest": digest_of_bytes(payload)}
     finally:
         os.close(opened)
+
+
+def retain_response_result(delivery, result):
+    """Keep the result that names the retained blobs in the manager-only attempt root."""
+    root = _opened_root(delivery)
+    try:
+        name = "verified-response-result.json"
+        payload = _payload(result)
+        if not _publish_once(root, name, payload) and _read_bounded(root, name, what="the retained integration result") != payload:
+            _denied("this integration attempt already retained a different result")
+    finally:
+        os.close(root)
 
 
 def _publish_once(opened, name, payload):

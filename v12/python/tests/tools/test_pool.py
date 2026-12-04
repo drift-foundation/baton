@@ -1561,6 +1561,8 @@ class ExplicitProviderPolicy(ComposingCase):
         argv = provider_policy.argv(bound, selected, "inspect")
         self.assertEqual(argv[argv.index("--tools") + 1], "")
         self.assertIn("--strict-mcp-config", argv)
+        self.assertEqual(json.loads(argv[argv.index("--mcp-config") + 1]), {"mcpServers": {"baton": {
+            "command": "/usr/bin/python3", "args": ["-Es", "/opt/baton/research_submission.py"]}}})
         self.assertTrue(bound["participation_sources"])
         with self.assertRaises(ValueError):
             provider_policy.validate_execution(bound, "implementation")

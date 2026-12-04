@@ -789,6 +789,50 @@ class TheGrantIsProvedAgainRIGHTBeforeTheModelWrites(ExecutionCase):
                       caught.message)
 
 
+class ResponseCustodyAtSettlement(ExecutionCase):
+    def round_trip(self, mutation=None, outcome="integrated"):
+        from pathlib import Path
+        from baton_v12 import worker_response
+        port = self.model(outcome=outcome)
+        run = port.run
+        def publish(delivery, assignment):
+            runtime.prepare_response_room(delivery, self.group)
+            run(delivery, assignment)
+            self.room = Path(delivery.root)
+            raw = json.dumps({"schema": worker_response.SCHEMA, "outcome": "integration",
+                              "body": {}, "attachments": ["attachments/proof"]}).encode()
+            files = {"response.json": raw, "attachments/proof": b"evidence"}
+            for name, data in files.items():
+                (self.room / "response" / name).write_bytes(data)
+            result_file = Path(delivery.result_root, runtime.RESULT_DOCUMENT)
+            result = json.loads(result_file.read_bytes())
+            result.update(schema=runtime.RESPONSE_RESULT_SCHEMA, response_manifest=worker_response.manifest(files))
+            result_file.write_text(json.dumps(result))
+            if mutation == "replace":
+                (self.room / "response/response.json").write_text("{}")
+            if mutation == "delete":
+                (self.room / "response/attachments/proof").unlink()
+        port.run = publish
+        return self.integrate(port)
+
+    def test_matching_response_and_attachment_are_in_custody_before_settlement(self):
+        self.assertEqual(self.round_trip()["outcome"], "integrated")
+        retained = json.loads((self.room / "verified-response-result.json").read_bytes())
+        self.assertEqual(set(retained["response_manifest"]), {"response.json", "attachments/proof"})
+        self.assertEqual(len(list((self.room / ".worker-response").iterdir())), 2)
+
+    def test_changed_response_blocks_settlement(self):
+        self.assertEqual(self.round_trip("replace")["outcome"], "held")
+        self.assertEqual(lease_of(self.coordinator, "lease-1")["state"], "live")
+
+    def test_missing_attachment_blocks_settlement(self):
+        self.assertEqual(self.round_trip("delete")["outcome"], "held")
+
+    def test_held_result_also_retains_the_consumed_files(self):
+        self.assertEqual(self.round_trip(outcome="held")["outcome"], "held")
+        self.assertEqual(len(list((self.room / ".worker-response").iterdir())), 2)
+
+
 class TheModelSCLAIMEarnsExactlyOneVerb(ExecutionCase):
     """What the runtime boundary deliberately deferred: which coordinator verb
     a claim earns."""

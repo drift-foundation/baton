@@ -542,6 +542,7 @@ class IntegrationRuntimePort:
                     f"target access; this assignment carries "
                     f"{name_value(assignment.get('target_access'))}")
 
+        runtime.prepare_response_room(delivery, self.workspace_group)
         execution = self._job_execution(attempt_id)
         launched = launch_module.materialize(
             self._launch_home, attempt_id=attempt_id,

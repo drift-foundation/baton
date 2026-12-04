@@ -4628,8 +4628,20 @@ class ComposedOneJobCase(ServingCase):
                 return subprocess.run(list(argv), env=self.environment(),
                                       **options)
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                channel = claude_agent.worker_response
+                outcome, response_body = "proposal", {}
                 for name, body in (edits or {}).items():
-                    self.write(os.path.join(options["cwd"], name), body)
+                    if name == "handoff/request.json":
+                        outcome, response_body = "request", json.loads(body)
+                    elif name == "review-report.json":
+                        outcome, response_body = "review", json.loads(body)
+                    elif name == "response.json":
+                        outcome, response_body = "reply", json.loads(body)
+                    else:
+                        self.write(os.path.join(options["cwd"], name), body)
+                self.write(os.path.join(channel.ROOT, channel.NAME), json.dumps({
+                    "schema": channel.SCHEMA, "outcome": outcome,
+                    "body": response_body, "attachments": []}))
                 return subprocess.CompletedProcess(argv, status, None, None)
             return subprocess.run(list(argv), **options)
 
@@ -4672,6 +4684,8 @@ class ComposedOneJobCase(ServingCase):
             workspace_group=single_worker.configured_workspace_group(control))
         held = []
         for module, name, value in (
+                (claude_agent.worker_response, "ROOT", os.path.join(
+                    self.config["launch_home"], "responses", attempt_id)),
                 (baton_worker, "INPUT_ROOT", roots["inputs"]),
                 (baton_worker, "OUTPUT_ROOT", roots["workspace"]),
                 (claude_agent, "INPUT_ROOT", roots["inputs"]),
@@ -14463,6 +14477,7 @@ def _research_worker_exchange(mounts, phase, channel, contributor):
     from baton_v12.worker_manager import exchange, launch
     from tests.manager import provider_fixtures
 
+    claude_agent.worker_response.ROOT = mounts["/baton/out"]
     git = claude_agent._research_git
     def mounted_git(repository, args, limit, deadline):
         if repository != os.path.join(mounts["/input"], "source"):
@@ -14475,12 +14490,14 @@ def _research_worker_exchange(mounts, phase, channel, contributor):
         elif argv[0] == "claude":
             if "Summarize " + phase not in argv[-1] or "write one bounded proposal" not in argv[-1]:
                 raise ValueError("missing selected input or assignment in provider prompt")
-            if argv[argv.index("--tools")+1] != "" or json.loads(argv[argv.index("--mcp-config")+1]) != {"mcpServers": {}}:
+            if argv[argv.index("--tools")+1] != "" or json.loads(argv[argv.index("--mcp-config")+1]) != {"mcpServers": {"baton": {"command": "/usr/bin/python3", "args": ["-Es", "/opt/baton/research_submission.py"]}}}:
                 raise ValueError("unexpected tool authority")
             channel.send("entered")
             if not channel.poll(20) or channel.recv() != "finish":
                 raise RuntimeError("simulated research provider lacked its release")
-            os.write(options["stdout"], provider_fixtures.terminal(contributor, result="Findings for " + phase))
+            import research_submission
+            research_submission.submit({"findings": "Findings for " + phase})
+            os.write(options["stdout"], provider_fixtures.terminal(contributor, result="submitted"))
         else:
             raise ValueError("unexpected child")
         return subprocess.CompletedProcess(argv, 0)

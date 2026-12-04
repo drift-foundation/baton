@@ -1919,6 +1919,7 @@ class _OrdinaryAdmissionWorld:
         owner.DECLARED[0]["type"] = "git-change-proposal"
         owner.DECLARED[0]["constraints"]["allowed_media_types"] = ["application/octet-stream"]
         self.port, self.adapter, assignment = owner.registered("public-writer", lifecycle.WRITER, "public-writer-principal")
+        self.adapter.response_room = worker.response_room
         case.assertEqual(assignment, self.assignment)
         self.writer = lifecycle.review_driver.prepare_implementation(self.manager, line_id=self.line_id,
             attempt_id="public-writer", generation=1, worker_id="public-writer-worker", profile=owner.profile)

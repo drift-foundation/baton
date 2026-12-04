@@ -79,6 +79,7 @@ class ServingContextCase(ComposedOneJobCase):
         return job, control, composed
 
     def provider(self, edits=None, status=0):
+        import claude_agent
         original = super().provider(edits=edits, status=status)
         def run(argv, **options):
             if argv[0] != "claude" or "--model" not in argv:
@@ -87,7 +88,7 @@ class ServingContextCase(ComposedOneJobCase):
             # A real child reads/restores private bytes and records actual argv.
             script = '''import json,os,sys
 from pathlib import Path
-argv,edits,calls,override,status,state_path,fields=json.loads(sys.argv[1])
+argv,edits,calls,override,status,state_path,fields,response=json.loads(sys.argv[1])
 session=argv[-2]
 state=Path(os.environ["HOME"])/state_path.replace("{conversation_id}",session)
 previous=json.loads(state.read_text()) if state.exists() else None
@@ -98,12 +99,13 @@ for extra in ("memory",): (state.parent/extra).mkdir(exist_ok=True)
 for extra in ("backups","shell-snapshots","sessions","session-env"): (Path(os.environ["HOME"])/".claude"/extra).mkdir(parents=True,exist_ok=True)
 state.write_text(json.dumps({"session":session,"private":"PRIVATE-CONTEXT-MARKER","turn":1 if previous is None else previous["turn"]+1}))
 for name,body in edits.items(): Path(name).write_text(body)
+Path(response).write_text(json.dumps({"schema":"baton.worker-response/1","outcome":"proposal","body":{},"attachments":[]}))
 terminal=override if override is not None else json.dumps({"type":"result","subtype":"success","is_error":False,"session_id":session,**fields})
 with open(calls,"a") as f: f.write(json.dumps({"argv":argv,"restored":previous is not None,"terminal":terminal+"\\n"})+"\\n")
 print(terminal)
 sys.exit(status)
 '''
-            result = subprocess.run([sys.executable, "-c", script, json.dumps([argv, edits or {}, str(self.calls), self.model_output, status, self.state_path, self.terminal_fields])], **options)
+            result = subprocess.run([sys.executable, "-c", script, json.dumps([argv, edits or {}, str(self.calls), self.model_output, status, self.state_path, self.terminal_fields, os.path.join(claude_agent.worker_response.ROOT, "response.json")])], **options)
             self.provider_records.append(json.loads(self.calls.read_text().splitlines()[-1])["terminal"].encode())
             return result
         return run

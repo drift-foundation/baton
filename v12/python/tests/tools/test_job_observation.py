@@ -1377,13 +1377,29 @@ class ReviewReportVisibility(report_fixtures.SelectedBase):
                  "Review held: review report malformed", "Review held: no usable report")
 
     def provider(self, **kwargs):
-        original = super().provider(**kwargs)
+        import claude_agent
+        edits = dict(kwargs.get("edits") or {})
+        raw = edits.pop("review-report.json", None)
+        original = super().provider(**dict(kwargs, edits=edits))
         def run(argv, **options):
             answer = original(argv, **options)
-            if argv[0] == "claude" and argv != ["claude", "--version"] and getattr(self, "report_link", False):
-                target = Path(options["cwd"], "valid-report")
-                target.write_text(json.dumps(self.REPORT))
-                Path(options["cwd"], "review-report.json").symlink_to(target)
+            if argv[0] == "claude" and argv != ["claude", "--version"]:
+                channel = claude_agent.worker_response
+                place = Path(channel.ROOT, channel.NAME)
+                if not getattr(self, "observing_review", False):
+                    return answer
+                place.unlink(missing_ok=True)
+                if getattr(self, "report_link", False):
+                    target = Path(options["cwd"], "valid-report")
+                    target.write_text(json.dumps(self.REPORT))
+                    place.symlink_to(target)
+                elif raw is not None:
+                    try:
+                        report = json.loads(raw)
+                    except ValueError:
+                        place.write_text(raw)
+                    else:
+                        place.write_text(json.dumps({"schema":channel.SCHEMA, "outcome":"review", "body":report, "attachments":[]}))
             return answer
         return run
 
@@ -1393,6 +1409,7 @@ class ReviewReportVisibility(report_fixtures.SelectedBase):
         from tests.job_manager import fixtures
         import claude_agent
         held = self.implemented()
+        self.observing_review = True
         from baton_v12.authority import Authority
         from baton_v12.authority.messages import ROUTING_SCHEMA
         authority = Authority.open(self.authority_path, expected_authority_uuid=self.config["authority_uuid"])

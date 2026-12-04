@@ -49,6 +49,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 WORKER = pathlib.Path(__file__).resolve().parents[3] / "worker"
 if str(WORKER) not in sys.path:
@@ -290,8 +291,8 @@ def rows_and_facts(prompt):
             facts["bundle_digest"] = line.rsplit(" is ", 1)[1].rstrip(".")
         elif line.startswith("The assignment it answers is "):
             facts["assignment_digest"] = line.rsplit(" is ", 1)[1].rstrip(".")
-        elif line.startswith("Write your bounded "):
-            facts["report"] = line.split(" report to ", 1)[1].split(" and ")[0]
+        elif line.startswith("Write your response to "):
+            facts["report"] = line.split("response to ", 1)[1].split(". State", 1)[0]
         elif line[:2] == "  " and " " in line[2:]:
             # THE PROMPT CARRIES MORE INDENTED LINES THAN THE PATH TABLE now
             # that it names the accepted scope and the review's documents, so
@@ -379,7 +380,7 @@ def main():
         report.update({"phase": "preflight", "paths": [],
                        "verification": None})
     with open(facts["report"], "w", encoding="utf-8") as handle:
-        json.dump(report, handle)
+        json.dump({"schema": "baton.worker-response/1", "outcome": "integration", "body": report, "attachments": []}, handle)
     return 0
 
 
@@ -422,6 +423,11 @@ class WorldCase(unittest.TestCase):
         self.agent = claude_agent.ClaudeAgent(run=self.runner,
                                               home=self.place("agent"))
         self.scratch = self.place("scratch")
+        channel = claude_agent.worker_response
+        response_room = self.place("response")
+        self.enterContext(mock.patch.object(channel, "ROOT", response_room))
+        self.enterContext(mock.patch.object(channel, "PATH", os.path.join(response_room, channel.NAME)))
+
 
         self.assignment = self.producer.assignment
         self.launch = self.producer.launch
