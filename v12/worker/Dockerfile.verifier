@@ -1,0 +1,11 @@
+# Build context: v12/. VERIFIER_BASE must be a reviewed immutable toolchain
+# digest supplying Python >=3.13, venv/pip, Git, build tools and pinned just.
+# It must contain no provider installation, credentials or provider layout marker.
+# Offline wheels are a separately retained, hash-verified toolchain input.
+ARG VERIFIER_BASE
+FROM ${VERIFIER_BASE}
+COPY python/tools/environment.py /opt/baton/environment.py
+COPY worker/verifier_idle.py worker/verifier_prepare.py /opt/baton/
+USER 65532:65532
+ENV HOME=/home/verifier
+ENTRYPOINT ["/usr/bin/python3", "-I", "/opt/baton/verifier_idle.py"]

@@ -169,7 +169,8 @@ import verification_context as _verification
 # without it refuses too.
 CONTEXT_TASK_SCHEMA = _verification.TASK_SCHEMA
 CONTEXT_TASK_MEMBERS = TASK_MEMBERS + ("verification_context",)
-TASK_GENERATIONS = (TASK_SCHEMA, CONTEXT_TASK_SCHEMA)
+MANAGED_TASK_SCHEMA = _verification.MANAGED_TASK_SCHEMA
+TASK_GENERATIONS = (TASK_SCHEMA, CONTEXT_TASK_SCHEMA, MANAGED_TASK_SCHEMA)
 
 # WHERE THE SEAL IS, inside the read-only input mount. One document naming the
 # declared immutable set and the pinned candidate bytes, and one root holding
@@ -2414,7 +2415,10 @@ class ClaudeAgent:
         # rather than a model invocation spent against a context that could
         # never have been honoured.
         declared_context = _verification.generation(task) \
-            == CONTEXT_TASK_SCHEMA
+            in (CONTEXT_TASK_SCHEMA, MANAGED_TASK_SCHEMA)
+        managed_verification = task["schema"] == MANAGED_TASK_SCHEMA
+        if managed_verification and not line:
+            raise TaskRefusal("managed verification requires the prepared Git line source driver")
         sealed, held_context = None, None
         if declared_context:
             sealed, pinned = self._seal()
@@ -2527,7 +2531,7 @@ class ClaudeAgent:
                     "a native handoff request is yielded on the prepared "
                     "implementation line and this task names another "
                     "source profile")
-            if requested is not None:
+            if requested is not None or managed_verification:
                 verification = None
             elif not declared_context:
                 verification = (self._verify(
@@ -2573,6 +2577,8 @@ class ClaudeAgent:
                 _revalidated(candidate, written, measured, what=what,
                              skip=walk_skip)
             disposition, why = _disposition(provider, patch, verification)
+            if managed_verification and provider["ok"] and patch:
+                disposition, why = "candidate", "sealed input awaiting manager verification"
             if requested is not None:
                 # NOT A CANDIDATE AND NOT A FAILURE: the invocation finished
                 # and the stage did not. The word is the result record's own;
@@ -2615,9 +2621,14 @@ class ClaudeAgent:
                                            "argv": list(task["verification"])}
                                           if verification is not None
                                           else None)}
-                if declared_context:
+                if declared_context and not managed_verification:
                     record = _context_result(record, verification, observation,
                                              source_entries=None)
+                if managed_verification:
+                    record["schema"] = "baton.dogfood-proposal/4"
+                    record["candidate_changed"] = list(observation["changed"])
+                    record["candidate_removed"] = list(observation["removed"])
+                    record["verification"] = {"state": "pending", "argv": list(task["verification"])}
                 self._publish_line(proposal, candidate, plan["base"], head,
                                    verification, result=record)
             else:
@@ -2642,7 +2653,7 @@ class ClaudeAgent:
                                      {"status": verification["status"],
                                       "argv": list(task["verification"])}
                                      if verification is not None else None)}
-                if declared_context:
+                if declared_context and not managed_verification:
                     record = _context_result(record, verification, observation,
                                              source_entries=copied)
                 _publish(proposal, candidate, written, measured, patch,
@@ -2690,9 +2701,7 @@ class ClaudeAgent:
                              # candidate for either to be about.
                              "result_metadata": (
                                  {**_claim(plan["base"], head, recap),
-                                  **_ordinary_tests(task, task_bytes,
-                                                    verification,
-                                                    plan["base"], head)}
+                                  **(_pending_tests(task, task_bytes, plan["base"], head) if managed_verification else _ordinary_tests(task, task_bytes, verification, plan["base"], head))}
                                  if head is not None else {})}]
                            + handoff_answer + receipt_output + _absent(absent),
                 "recap": recap}
@@ -6456,6 +6465,14 @@ def _task_digest(raw):
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
+def _pending_tests(task, task_bytes, base, head):
+    """A new contract: pending is never a historical producer status zero."""
+    return {"baton.managed-verification-pending/1": {
+        "task_id": task["task_id"], "task_digest": _task_digest(task_bytes),
+        "argv": list(task["verification"]), "base": base, "head": head,
+        "state": "pending"}}
+
+
 def _ordinary_tests(task, task_bytes, verification, base, head):
     """The actual ordinary-test observation this turn produced.
 
@@ -7322,6 +7339,15 @@ def _review_prompt(task, source, report, checked=None):
                         f"{checked['seconds_bound']}-second bound: outcome {checked['outcome']}"
                         + (f", exit status {checked['status']}" if checked["status"] is not None else "")
                         + ". An accepted verdict is not published unless that outcome is passed.\n")
+    managed = _read_bounded(INPUT_ROOT, "managed-verification.json", "managed verification evidence")
+    if managed is not None:
+        document = json.loads(managed.decode("utf-8"))
+        if document.get("schema") != "baton.managed-review-input/1":
+            raise TaskRefusal("unsupported managed verification review input")
+        context += ("The manager separately verified the sealed candidate. The following immutable "
+                    "record is mechanical evidence, not an independent verdict. Assess it alongside "
+                    "the requirements and perform your independent investigation and checks; never "
+                    "report this command as one you personally ran.\n" + managed.decode("utf-8") + "\n")
     return (context + f"You are reviewing a change on a read-only source tree at "
             f"{source}. Do not modify anything there, and do not attempt to "
             f"build, commit or edit it.\n\n"
@@ -7417,7 +7443,7 @@ def _read_task(place=None):
             f"context does not agree with it ({refusal.cause}: "
             f"{refusal.detail})") from None
     members = (CONTEXT_TASK_MEMBERS
-               if generation == CONTEXT_TASK_SCHEMA else TASK_MEMBERS)
+               if generation in (CONTEXT_TASK_SCHEMA, MANAGED_TASK_SCHEMA) else TASK_MEMBERS)
     missing = sorted(one for one in members if one not in document)
     extra = sorted(one for one in document if one not in members)
     if missing or extra:

@@ -213,6 +213,7 @@ test-group GROUP JOBS='':
     cd "$(dirname "{{justfile()}}")"
     PREPARED="$(python3 -m tools.environment interpreter)"
     ARGS=(--group "{{GROUP}}" --account --keep-going)
+    if [[ -n "${BATON_V12_TEST_SUMMARY:-}" ]]; then ARGS+=(--summary "$BATON_V12_TEST_SUMMARY"); fi
     case "{{GROUP}}" in
         tools-packaged) export BATON_V12_STACK_PACKAGING_REQUIRED=1 ;;
         supervised) ARGS+=(--with-supervised) ;;

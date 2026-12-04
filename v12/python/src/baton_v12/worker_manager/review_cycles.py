@@ -2133,7 +2133,7 @@ def record_progress(store, *, writer_id, generation, sequence, document):
                           "review-line.progress", signature, act)
 
 
-def release_writer(store, *, writer_id, generation, port, reason):
+def release_writer(store, *, writer_id, generation, port, reason, managed_failure_digest=None):
     """End a writer that produced NO CANDIDATE, without asking for a review.
 
     W365075. `end_implementation` performed `freeze_checkpoint`
@@ -2211,8 +2211,16 @@ def release_writer(store, *, writer_id, generation, port, reason):
     # which is what this identity is for.
     operands = {"writer_id": writer_id, "generation": generation,
                 "line_id": line["line_id"], "reason": reason}
-    signature = manager_signature("review-line.release-writer", operands)
-    operation_id = "review-line.release-writer:" + writer_id
+    kind = "review-line.release-writer"
+    if managed_failure_digest is not None:
+        from . import private_verifier
+        binding = private_verifier.failure_of(store, writer["runtime_attempt_id"])
+        if binding is None or digest(binding) != managed_failure_digest:
+            raise ContractRefusal("integrity", "digest", "writer release requires its exact managed failure")
+        kind = "review-line.release-managed-failure/1"
+        operands["managed_failure_digest"] = managed_failure_digest
+    signature = manager_signature(kind, operands)
+    operation_id = kind + ":" + writer_id
     # THE REPLAY IS ASKED BEFORE ANY MUTABLE FACT IS PROVED, which is
     # `restore_abandoned_correction`'s own rule and the one this operation
     # needed too: a release that already committed must answer without
@@ -2221,7 +2229,7 @@ def release_writer(store, *, writer_id, generation, port, reason):
     # the exact attached runtime to be positively quiescent" -- measured by
     # `test_the_release_the_ending_performed_replays_its_own_answer`.
     found, result = store.replay(operation_id, signature,
-                                 kind="review-line.release-writer")
+                                 kind=kind)
     if found:
         return result
     # THE REFUSALS A ROUND WITH SOMETHING TO REVIEW MUST MEET BEFORE THE
@@ -2259,7 +2267,7 @@ def release_writer(store, *, writer_id, generation, port, reason):
     # so this fact cannot move under the fence below and no sealed result can
     # disagree with it. A `completed` round with nothing sealed yet is refused
     # here too, which is the interval the probe found.
-    if attempt["worker_disposition"] not in NO_CANDIDATE:
+    if attempt["worker_disposition"] not in NO_CANDIDATE and not (managed_failure_digest is not None and attempt["worker_disposition"] == "completed"):
         raise ContractRefusal(
             "refused", "precondition",
             f"attempt {name_value(writer['runtime_attempt_id'])} recorded "
@@ -2328,7 +2336,7 @@ def release_writer(store, *, writer_id, generation, port, reason):
                 "current_checkpoint_id": held["current_checkpoint_id"],
                 "released_at": now, "fence": fenced}
 
-    return store.transact(operation_id, "review-line.release-writer",
+    return store.transact(operation_id, kind,
                           signature, act)
 
 
@@ -2345,8 +2353,10 @@ def freeze_recovered_checkpoint(store, *, attempt_id, generation, profile, candi
     writer = writer_for_attempt(store, attempt_id=attempt_id, generation=generation)
     if writer is None:
         raise ContractRefusal("refused", "precondition", "retained recovery has no original writer")
-    released = _committed_act(store, "review-line.release-writer",
-                              "review-line.release-writer:" + writer["writer_id"], "the recovered writer")
+    from . import private_verifier
+    kind = ("review-line.release-managed-failure/1" if private_verifier.failure_of(store, attempt_id) is not None
+            else "review-line.release-writer")
+    released = _committed_act(store, kind, kind + ":" + writer["writer_id"], "the recovered writer")
     if released["writer_id"] != writer["writer_id"] or released["line_id"] != writer["line_id"]:
         raise ContractRefusal("integrity", "digest", "recovery release belongs to another writer")
     _committed_fence(store, released["fence"], "the recovered writer fence")

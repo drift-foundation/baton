@@ -987,7 +987,21 @@ def ordinary_test_evidence(manager, authority, *, line_id, proposal_id):
                 "input or policy identities")
     output = _one_output(result)
     claim = _claim_of(output)
-    observed = _observation_of(output)
+    from ..worker_manager import private_verifier
+    managed = None
+    if private_verifier.PENDING_NAMESPACE in output["result_metadata"]:
+        managed = private_verifier.producer_result(manager, producer)
+        observed = boundaries.document(output["result_metadata"][private_verifier.PENDING_NAMESPACE],
+            "pending producer verification", required=private_verifier.PENDING_MEMBERS)
+        wanted = managed["request"]
+        if (wanted["source"]["seal"] != frozen["manifest_digest"]
+                or wanted["identity"]["input_digest"] != result["input_manifest_digest"]
+                or wanted["identity"]["task_digest"] != observed["task_digest"]
+                or wanted["command"]["argv"] != observed["argv"]
+                or any(wanted["source"][k] != observed[k] for k in ("base", "head"))):
+            _refuse("managed verification does not bind this producer candidate")
+    else:
+        observed = _observation_of(output)
     for member in ("base", "head"):
         if observed[member] != claim[member]:
             _refuse(f"the ordinary-test observation says it ran over {member} "
@@ -1042,7 +1056,8 @@ def ordinary_test_evidence(manager, authority, *, line_id, proposal_id):
             "input_manifest_digest": result["input_manifest_digest"],
             "result_id": result["result_id"],
             "result_digest": frozen["manifest_digest"],
-            "observation": observed}
+            "observation": observed,
+            **({"managed_verification": managed} if managed is not None else {})}
 
 
 def _ordinary_tests_passed(evidence, requirements):
@@ -1075,6 +1090,14 @@ def _ordinary_tests_passed(evidence, requirements):
     if evidence["input_manifest_digest"] != held["input_manifest_digest"]:
         _refuse("the required tests were selected for another attempt's input "
                 "manifest", category="refused", code="precondition")
+    if "managed_verification" in evidence:
+        from ..worker_manager import private_verifier
+        managed = evidence["managed_verification"]
+        seen = managed["result"]
+        private_verifier.consume(managed["request"], seen,
+            runtime_id=seen["runtime"]["id"], generation=seen["runtime"]["generation"],
+            evidence_digest=seen["evidence"]["manifest_digest"])
+        return held
     if observed["status"] is None:
         _refuse(f"the required tests for task "
                 f"{name_value(held['task_id'])} did not run in this "

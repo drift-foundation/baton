@@ -177,7 +177,7 @@ _OPTIONAL_MEMBERS = ("stage_image_upgrades", "job_bindings", "integration_target
                      "integration_preparation",
                      "result_judgment_workers",
                      "analysis_worker", "recovery_verification",
-                     "correction_policy")
+                     "correction_policy", "private_verifier")
 
 # W385623 / DESIGN REC-8: THE DECLARED RETAINED-FAILURE ANALYSIS WORKER, and
 # it is OPTIONAL for `result_judgment_workers`' reason -- every accepted
@@ -698,6 +698,9 @@ def held_configuration(document, *, checkout=None):
                 provider_home.check_placement(one["provider_home_root"], excluded)
             except ValueError as failure:
                 _refuse(str(failure), category="refused", code="precondition")
+    if given.get("private_verifier") is not None:
+        from tools.private_verifier_storage import configured_factory
+        given["private_verifier"] = configured_factory(given["private_verifier"])
     if given.get("recovery_verification") is not None:
         from tools.recovery_execution import configured_verification
         given["recovery_verification"] = configured_verification(given["recovery_verification"])
@@ -1533,6 +1536,15 @@ class StageComposition:
         return {"argv": list(decision["expected"]["producer_argv"]),
                 "command_seconds": publication_recovery.SELECTED_REVIEW_COMMAND_SECONDS}
 
+    def managed_verification_document_for(self, stage):
+        if self.role != "review":
+            return None
+        from baton_v12.worker_manager import private_verifier
+        prepared = self._retained(stage)
+        attachment = review_cycles.review_of(self.deployment.control, prepared["attachment_id"])
+        document = private_verifier.review_input(self.deployment.control, attachment["checkpoint_id"])
+        return None if document is None else (json.dumps(document, sort_keys=True) + "\n").encode("utf-8")
+
     def recovery_document_for(self, stage):
         from baton_v12.job_manager import retained_verification
         if self.role != "review":
@@ -2033,7 +2045,8 @@ class StageComposition:
                 # opaque claim out of the frozen result and every other member
                 # from its manager/Authority owner, so anything supplied here
                 # would be the deployment asserting what the result proves.
-                proposal=None)
+                proposal=None,
+                verifier=getattr(deployment, "private_verifier", None))
         elif capable and (
                 native_handoffs.was_asked(deployment.control, attempt_id)
                 or native_handoffs.declares_response(
@@ -2109,7 +2122,7 @@ class StageComposition:
                 return answered
             if binding is None:
                 return dict(answered, outcome="held", reason="provider-context-binding-missing")
-            if context["disposition"] != "completed":
+            if context["disposition"] != "completed" or answered.get("managed_failure") is not None:
                 # THE CONTEXT USE IS HELD AND THE STAGE ENDING IS NOT.
                 # W239528. A generation whose provider turn did not complete
                 # cannot be accounted for, so it is never finalized -- that
@@ -2495,6 +2508,8 @@ class StageComposition:
         # `awaiting-answer`, which owes no admission and no claim, so moving
         # the route makes nothing eligible and leaves the Work where a later
         # authorized continuation would find it.
+        if answered.get("outcome") == "managed-verification-failed":
+            return self._claim_route(answered["attempt_id"])
         if answered.get("outcome") not in (
                 "correction", native_handoffs.ANSWERED_OUTCOME,
                 native_handoffs.ESCALATED_OUTCOME):
@@ -4414,8 +4429,9 @@ class StageDeployment:
 
     def __init__(self, given, *, control, jobs, authority, integration,
                  profile, sessions, verdict=None, engine_run=None,
-                 credential_provider=None, clock=None):
+                 credential_provider=None, clock=None, private_verifier=None):
         self.given = given
+        self.private_verifier = private_verifier
         # W103068: THE TWO CAPABILITIES AN INTEGRATION RUNTIME PORT IS
         # CONSTRUCTED WITH, retained because the port cannot be constructed
         # until a review has been accepted and this composition is the only
@@ -7895,6 +7911,11 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
             verdict=review_verdict,
             engine_run=single_worker.effective_engine_run(engine_run),
             credential_provider=integrator_provider, clock=clock)
+        verifier_ports = {}
+        if given.get("private_verifier") is not None:
+            from tools.private_verifier_storage import deployment_ports
+            verifier_ports = deployment_ports(given["private_verifier"], deployment=deployment)
+            deployment.private_verifier = verifier_ports["service"]
         composed.deployment = deployment
         for judges in (given.get("result_judgment_workers") or {}).values():
             for one in judges.values():
@@ -8076,6 +8097,8 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
                 dict(given["recovery_verification"],
                      instance=os.path.dirname(given["state_root"]),
                      control_handle=control_store,
+                     private_verifier=verifier_ports.get("service"),
+                     managed_request_for=verifier_ports.get("retained_request_for"),
                      clock=clock or getattr(control_store, "_now", None) or _now))
         composed.pooled = PooledManagerOperations(
             job_store,

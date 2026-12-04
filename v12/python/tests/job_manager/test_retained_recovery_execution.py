@@ -412,7 +412,7 @@ class TheApprovedContextIsADocumentAndItsDigestIsItsIdentity(
 
     def test_another_generation_of_the_schema_is_refused(self):
         held = context_of()
-        held["schema"] = "baton.v12.recovery-verification-context/2"
+        held["schema"] = "baton.v12.recovery-verification-context/99"
         with self.assertRaises(ContractRefusal) as caught:
             retained_verification.owned_context(held)
         self.assertEqual((caught.exception.category, caught.exception.code),
@@ -2797,3 +2797,156 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
 
     def test_restart_after_handoff_reaches_review_without_repeating_verification(self):
         self.connected_review(restart=True)
+
+
+class ManagedRetainedExecution(ExecutionCase):
+    """Real retained admission/account/handoff with simulated engine ports."""
+
+    def setUp(self):
+        super().setUp()
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from baton_v12.contracts import digest_of_bytes
+        from baton_v12.worker_manager import private_verifier
+        from tests.manager import test_private_verifier
+        self.wanted, self.seen = test_private_verifier.completed()
+        self.calls = []
+        self.interrupt = False
+        self.status = 0
+        self.context = dict(context_of(), schema="baton.v12.recovery-verification-context/2", working_directory=".", environment={},
+            runtime={"kind": "docker", "isolation": "private-verifier/1"},
+            tool={"kind": "oci-image", "selector": self.wanted["toolchain"]["image"]})
+        self.seam.context = self.context
+
+        def request_for(*, held, candidate, context, ceiling):
+            self.wanted["identity"].update(purpose="retained-recovery", job=held["job_id"],
+                attempt=held["verification_attempt_id"], operation=held["verification_attempt_id"],
+                producer_attempt=candidate["artifact_id"].removesuffix(":" + candidate["output"]))
+            self.wanted["source"].update(base=candidate["base"], head=candidate["head"],
+                manifest_digest=candidate["content_digest"], context_digest=retained_verification.context_digest(context))
+            self.wanted["command"]["argv"] = held["correction"]["argv"]
+            self.wanted["limits"]["command_seconds"] = ceiling
+            self.wanted["limits"]["decision_digest"] = digest({"decision_id": held["decision_id"], "correction": held["correction"]})
+            self.seen.update(request_digest=digest(self.wanted), exit_status=self.status,
+                             started_at=LATER, ended_at=LATER)
+            self.seen["runtime"]["operation"] = held["verification_attempt_id"]
+            for stream in ("stdout", "stderr"):
+                self.seen["evidence"][stream + "_digest"] = digest_of_bytes(b"")
+            return self.wanted
+
+        def launch(*args):
+            self.calls.append("launch")
+            if self.interrupt:
+                self.interrupt = False
+                raise RuntimeError("simulated lost launch reply")
+            return {"id": "runtime-fixture"}
+
+        def observe(*args):
+            self.calls.append("observe")
+            return self.seen
+
+        ports = SimpleNamespace(exclusive=lambda held: nullcontext(), reserve=lambda held: {"generation": 1},
+            permitted=lambda *args: True, settle=lambda *args: None, check_input=lambda *args: None,
+            check_result=lambda *args: "evidence-fixture", retain_result=lambda *args: None,
+            launch=launch, reconcile=lambda *args: {"id": "runtime-fixture"}, observe=observe)
+        self.service = private_verifier.Service(self.control, resources=ports, engine=ports, custody=ports)
+        self.seam.runner = recovery_execution.ManagedCommandRunner(stage_b.CURRENT["identity"],
+            service=self.service, request_for=request_for, streams=lambda *args: {"stdout": b"", "stderr": b""})
+
+    def test_managed_pass_and_replay_handoff_unchanged_candidate_once(self):
+        self.admitted()
+        material = self.materialize()
+        result = self.execute()
+        self.assertEqual(result["outcome"], "passed")
+        self.assertEqual(result["candidate"], material["candidate"])
+        handoff = self.hand_off()
+        self.assertEqual(self.execute(), result)
+        self.assertEqual(self.hand_off(), handoff)
+        self.assertEqual(self.calls, ["launch", "observe"])
+        self.assertEqual(len(self.ran.calls), 0)
+
+    def test_managed_failure_has_no_review_handoff(self):
+        self.status = 3
+        self.admitted()
+        self.materialize()
+        result = self.execute()
+        self.assertEqual(result["outcome"], "failed")
+        with self.assertRaises(ContractRefusal):
+            self.hand_off()
+        self.assertEqual(self.execute(), result)
+        self.assertEqual(self.calls, ["launch", "observe"])
+
+    def test_managed_interruption_resumes_original_operation(self):
+        self.admitted()
+        self.materialize()
+        self.interrupt = True
+        with self.assertRaises(RuntimeError):
+            self.execute()
+        result = self.execute()
+        self.assertEqual(result["outcome"], "passed")
+        self.hand_off()
+        self.assertEqual(self.calls, ["launch", "observe"])
+
+    def test_managed_mismatch_never_records_retained_success(self):
+        self.admitted()
+        self.materialize()
+        self.seen["seal"] = "foreign-seal"
+        with self.assertRaises(ContractRefusal):
+            self.execute()
+        with self.assertRaises(ContractRefusal):
+            self.hand_off()
+
+
+class ManagedFailureRetainedExecution(ManagedRetainedExecution):
+    """The same owner-selected recovery, starting from the new failure basis.
+
+    Producer/custody fixture rows follow this module's existing boundary;
+    verifier execution is simulated. Classification, owner decision, admission,
+    retained execution and handoff are the actual owners throughout.
+    """
+
+    def failed_attempt(self, number=1, *, attempt_id=None):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from baton_v12.worker_manager import private_verifier, review_cycles
+        from tests.manager import test_private_verifier
+        from tests.job_manager import test_review_driver as driver
+        attempt = attempt_id or f"writer-attempt-{number}"
+        self.attempt(attempt, number, driver.WRITER, f"writer-principal-{number}")
+        writer = review_cycles.grant_writer(self.control, line_id=self.line["line_id"], attempt_id=attempt,
+            generation=number, worker_id="managed-producer-fixture", profile=self.profile)
+        writer = review_cycles.writer_of(self.control, writer["writer_id"])
+        self.completed(attempt)
+        raw = json.loads(stage_a.worker_result())
+        raw.update(schema="baton.dogfood-proposal/4", disposition="completed", verification=None, exit_status=None,
+                   why="candidate completed; manager verification pending")
+        payload = json.dumps(raw).encode()
+        place, content = self._custody_tree(attempt, "proposal", payload)
+        argv = ["bash", "-c", "exec python3 -m unittest -v x\n"]
+        pending = {"state": "pending", "task_id": raw["task_id"], "task_digest": "sha256:" + "7" * 64,
+                   "argv": argv, "base": raw["base"], "head": raw["head"]}
+        metadata = {failure_analysis.CANDIDATE_CLAIM: {"base": raw["base"], "head": raw["head"],
+                    "transport": "bundle/candidate.bundle", "recap": "pending fixture"}, private_verifier.PENDING_NAMESPACE: pending}
+        output = self._output(attempt, "proposal", kind="git-change-proposal", content=content,
+                              metadata=metadata, locator="file://" + place)
+        kept, document = self._frozen(attempt, disposition="completed", outputs=[output], generation=number)
+        wanted, seen = test_private_verifier.completed()
+        wanted["identity"].update(producer_attempt=attempt, authority=self.AUTHORITY, work=WORK_A,
+            job="job-a", stage="job-a/implementation", generation=number, line=writer["line_id"],
+            checkpoint=writer["based_checkpoint_id"], task_digest=pending["task_digest"], input_digest=document["input_manifest_digest"])
+        wanted["source"].update(seal=kept, base=raw["base"], head=raw["head"], manifest_digest=content["tree_digest"])
+        wanted["command"]["argv"] = argv
+        seen.update(request_digest=digest(wanted), seal=kept, exit_status=7)
+        ports = SimpleNamespace(prepare_candidate=lambda *args: wanted, exclusive=lambda *args: nullcontext(),
+            reserve=lambda *args: {"generation": 1}, permitted=lambda *args: True, settle=lambda *args: None,
+            check_input=lambda *args: None, check_result=lambda *args: "evidence-fixture", retain_result=lambda *args: None,
+            launch=lambda *args: {"id": "runtime-fixture"}, observe=lambda *args: seen)
+        service = private_verifier.Service(self.control, resources=ports, engine=ports, custody=ports)
+        private_verifier.require_candidate(self.control, attempt, service)
+        binding = private_verifier.failure_of(self.control, attempt)
+        review_cycles.release_writer(self.control, writer_id=writer["writer_id"], generation=number,
+            port=self.port(driver.WRITER), reason="managed verifier failed", managed_failure_digest=digest(binding))
+        with self.assertRaises(ContractRefusal):
+            failure_analysis.classified_failure(self.control, attempt)
+        return {"attempt_id": attempt, "manifest": kept, "document": document, "custody": place,
+                "content": content, "result_id": document["result_id"], "payload": payload}

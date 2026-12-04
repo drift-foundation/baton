@@ -791,7 +791,7 @@ def analysis_input(classified, *, failure_key, job_id, stage_id, episode):
     boundaries.identity(stage_id, "a stage id")
     boundaries.generation(episode, "an episode number")
     return {
-        "schema": INPUT_SCHEMA,
+        "schema": classified.get("analysis_schema", INPUT_SCHEMA),
         "failure_key": failure_key,
         "selectors": {"authority_uuid": classified["authority_uuid"],
                       "work_id": classified["work_id"], "job_id": job_id,
@@ -1130,6 +1130,10 @@ def record_failure(store, *, classified, job_id, stage_id, episode):
                 f"names {name_value(classified['authority_uuid'])}; one "
                 f"store's records are one Authority's",
                 category="integrity", code="schema")
+    if classified.get("analysis_schema") == "baton.v12.managed-verifier-analysis-input/1":
+        identity = classified["verification"]["request"]["identity"]
+        if identity["job"] != job_id or identity["stage"] != stage_id:
+            _refuse("managed verifier failure belongs to another Job or stage", category="integrity", code="schema")
     key = failure_key(authority_uuid=classified["authority_uuid"],
                       work_id=classified["work_id"], job_id=job_id,
                       stage_id=stage_id, attempt_id=classified["attempt_id"],
@@ -1489,7 +1493,8 @@ def observe_terminal_failure(store, control, *, stage_id, episode, attempt_id,
     """
     held = check_analysis_declaration(declaration)
     stage = _stage_row(store, stage_id)
-    classified = classified_failure(control, attempt_id, declaration=held)
+    from .managed_verifier_failure import retained_classification
+    classified = retained_classification(control, attempt_id, declaration=held)
     _refuse_recursive(store, attempt_id)
     failure = record_failure(store, classified=classified,
                              job_id=stage["job_id"], stage_id=stage_id,
@@ -1711,7 +1716,8 @@ def deliver_analysis(store, control, *, key, destination, now=None):
                 f"execution to read a report from; its dispatch is "
                 f"{name_value(reconciled['state'])}",
                 category="ambiguous", code="operation")
-    current = classified_failure(control, failure["selectors"]["attempt_id"])
+    from .managed_verifier_failure import retained_classification
+    current = retained_classification(control, failure["selectors"]["attempt_id"])
     fixed = analysis_input(current, failure_key=key,
                            job_id=failure["job_id"],
                            stage_id=failure["stage_id"],
@@ -1959,6 +1965,9 @@ def triggered_ending(control, attempt_id):
     not recovery input." This function never makes that call quiet.
     """
     boundaries.identity(attempt_id, "a runtime attempt id")
+    from ..worker_manager import private_verifier
+    if private_verifier.failure_of(control, attempt_id) is not None:
+        return True
     composed = failure_cause.attempt_failure_cause_of(control, attempt_id)
     if composed is None:
         return False
@@ -2069,7 +2078,7 @@ def settled_trigger_endings(store):
                 continue
             intent = found["intent"]
             if intent["kind"] != TRIGGER_STAGE_KIND \
-                    or intent["disposition"] != TRIGGER_DISPOSITION:
+                    or intent["disposition"] not in (TRIGGER_DISPOSITION, "completed"):
                 continue
             held.append(intent)
     return held
@@ -2155,7 +2164,8 @@ def _fixed_input(store, control, key):
     rather than sent to an agent.
     """
     failure = failure_of(store, key)
-    current = classified_failure(control, failure["selectors"]["attempt_id"])
+    from .managed_verifier_failure import retained_classification
+    current = retained_classification(control, failure["selectors"]["attempt_id"])
     fixed = analysis_input(current, failure_key=key,
                            job_id=failure["job_id"],
                            stage_id=failure["stage_id"],

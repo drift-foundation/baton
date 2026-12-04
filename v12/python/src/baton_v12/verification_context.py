@@ -114,6 +114,7 @@ __all__ = ["ABSENT", "ANCESTRY_DETAIL", "BASE_SOURCE_DETAIL", "BYTES",
 # it.
 LEGACY_TASK_SCHEMA = "baton.dogfood-task/2"
 TASK_SCHEMA = "baton.dogfood-task/3"
+MANAGED_TASK_SCHEMA = "baton.dogfood-task/4"
 
 # The durable shapes. The context is its own document because it is the thing
 # both holders publish and a consumer compares; the proposal and the evidence
@@ -273,10 +274,10 @@ def generation(task):
         if carried:
             raise ContextRefusal(INVALID_LAYOUT, "verification_context")
         return LEGACY_TASK_SCHEMA
-    if schema == TASK_SCHEMA:
+    if schema in (TASK_SCHEMA, MANAGED_TASK_SCHEMA):
         if not carried:
             raise ContextRefusal(INVALID_LAYOUT, "verification_context")
-        return TASK_SCHEMA
+        return schema
     raise ContextRefusal(INVALID_LAYOUT, "schema")
 
 

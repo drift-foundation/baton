@@ -78,6 +78,10 @@ BATON_W32577_IMAGE_DIGEST=sha256:… just test-all /abs/path/evidence/test-all.l
 no registry check, useful while editing one module. `test-group` and `test-all`
 go through `tools/parallel_test.py` with `--account`.
 
+For a focused group's JSON ledger, set `BATON_V12_TEST_SUMMARY` to an external
+scratch path before `just test-group`. Retain its console log and source identity
+alongside that ledger; this optional destination does not change selection.
+
 With no LOG argument, version-level `just test` creates a unique log directory
 under disk-backed, ignored `work/scratch/test-all/`. It retains the full log,
 ledger and provenance there. Promote required acceptance evidence to the owning

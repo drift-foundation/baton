@@ -1298,7 +1298,10 @@ def _endings():
         recorded.append("publish")
         return seam.publish(**named)
 
-    with mock.patch.object(review_driver, "reconcile_runtime",
+    # This order-only fixture replaces freezing/intake with canned receipts.
+    # Real sealed-result verification is covered by the public custody cases.
+    with mock.patch("baton_v12.worker_manager.private_verifier.require_candidate", return_value=None), \
+            mock.patch.object(review_driver, "reconcile_runtime",
                            note("quiesce")), \
             mock.patch.object(review_driver, "observe", note("observe")), \
             mock.patch.object(review_driver, "request_freeze",
@@ -3528,7 +3531,7 @@ class TheImplementationResumeReadsRealCommittedCustody(ReviewResultCase):
 
     # -- the ordinary ending, actually performed -----------------------------
 
-    def implemented(self):
+    def implemented(self, managed_status=None, verifier=None):
         """One real implementation attempt, ended through the real driver."""
         port, adapter, assignment = self.registered(
             self.ATTEMPT, WRITER, "public-implementation-principal")
@@ -3537,8 +3540,19 @@ class TheImplementationResumeReadsRealCommittedCustody(ReviewResultCase):
             attempt_id=self.ATTEMPT, generation=1,
             worker_id="public-implementation-worker", profile=self.profile)
         self.started(self.ATTEMPT, adapter, assignment)
-        claim = {"base": PROPOSAL_BASE, "head": PROPOSAL_HEAD,
+        if managed_status is not None:
+            self.publisher = LinePublisher(self.observed["base"])
+            self.publication.publisher = self.publisher
+        claim = {"base": self.observed["base"] if managed_status is not None else PROPOSAL_BASE,
+                 "head": self.observed["head"] if managed_status is not None else PROPOSAL_HEAD,
                  "transport": PROPOSAL_TRANSPORT, "recap": "implemented"}
+        metadata = {integration_driver.CLAIM_NAMESPACE: dict(claim)}
+        if managed_status is not None:
+            from baton_v12.worker_manager import private_verifier
+            metadata[private_verifier.PENDING_NAMESPACE] = {
+                "task_id": "managed-task", "task_digest": "task-digest",
+                "argv": ["sh", "check.sh"], "base": claim["base"],
+                "head": claim["head"], "state": "pending"}
         with mock.patch.object(baton_worker, "OUTPUT_ROOT",
                                adapter.roots["workspace"]):
             for declaration in self.DECLARED:
@@ -3554,7 +3568,7 @@ class TheImplementationResumeReadsRealCommittedCustody(ReviewResultCase):
                 self.DECLARED,
                 [{"name": declaration["name"], "status": "present",
                   "result_metadata": (
-                      {integration_driver.CLAIM_NAMESPACE: dict(claim)}
+                      metadata
                       if declaration["name"] == "proposal" else {})}
                  for declaration in self.DECLARED])
             terminal = baton_worker.publish_completion(assignment, "completed",
@@ -3564,9 +3578,85 @@ class TheImplementationResumeReadsRealCommittedCustody(ReviewResultCase):
             attempt_id=self.ATTEMPT, disposition="completed",
             terminal=terminal, writer_id=writer["writer_id"], generation=1,
             profile=self.profile, retention_disposition="retain",
-            retention_policy_digest=self.POLICY, proposal=None)
+            retention_policy_digest=self.POLICY, proposal=None, verifier=verifier)
         return {"port": port, "adapter": adapter, "writer": writer,
                 "terminal": terminal, "ended": ended}
+
+    def managed_service(self, status):
+        from contextlib import nullcontext
+        from baton_v12.worker_manager import private_verifier
+        from tests.manager import test_private_verifier
+        wanted, seen = test_private_verifier.completed()
+        effects = []
+        service = None
+
+        def prepare(attempt, held):
+            from baton_v12.worker_manager import review_cycles
+            writer = review_cycles.writer_for_attempt(self.control, attempt_id=attempt, generation=1)
+            wanted["identity"].update(line=writer["line_id"], checkpoint=writer["based_checkpoint_id"])
+            wanted["identity"].update(producer_attempt=attempt, authority=self.AUTHORITY,
+                work=WORK_A, generation=1, task_digest="task-digest",
+                input_digest=held["manifest"]["input_manifest_digest"])
+            wanted["source"].update(seal=held["frozen"]["manifest_digest"], base=self.observed["base"], head=self.observed["head"], tree=self.observed["tree"])
+            seen.update(request_digest=digest(wanted), seal=wanted["source"]["seal"], exit_status=status)
+            return wanted
+
+        def launch(*args):
+            effects.append("launch")
+            return {"id": "runtime-fixture"}
+
+        ports = SimpleNamespace(prepare_candidate=prepare, exclusive=lambda held: nullcontext(),
+            reserve=lambda held: {"generation": 1}, permitted=lambda *args: True,
+            settle=lambda *args: effects.append("settle"), check_input=lambda *args: None,
+            check_result=lambda *args: "evidence-fixture", retain_result=lambda *args: None,
+            launch=launch, reconcile=lambda *args: {"id": "runtime-fixture"},
+            observe=lambda *args: copy.deepcopy(seen))
+        service = private_verifier.Service(self.control, resources=ports, engine=ports, custody=ports)
+        return service, effects
+
+    def test_managed_failure_releases_without_publication_and_replays_unchanged_producer(self):
+        from baton_v12.worker_manager import private_verifier
+        from baton_v12.job_manager import failure_analysis, managed_verifier_failure
+        service, effects = self.managed_service(7)
+        held = self.implemented(managed_status=7, verifier=service)
+        ended = held["ended"]
+        self.assertEqual(ended["disposition"], "completed")
+        self.assertEqual(ended["outcome"], private_verifier.FAILURE_OUTCOME)
+        self.assertIsNone(ended["published"])
+        self.assertIsNone(ended["checkpoint_id"])
+        self.assertIsNotNone(ended["released"])
+        self.assertEqual(self.publication.published, [])
+        binding = private_verifier.failure_of(self.control, self.ATTEMPT)
+        self.assertEqual(binding["producer"]["pending"]["state"], "pending")
+        self.assertEqual(binding["result"]["exit_status"], 7)
+        with self.assertRaises(ContractRefusal):
+            failure_analysis.classified_failure(self.control, self.ATTEMPT)
+        classified = managed_verifier_failure.classified(self.control, self.ATTEMPT)
+        self.assertEqual(classified["verification"]["status"], 7)
+        self.reopened()
+        self.assertEqual(self.resume(held), ended)
+        self.assertEqual(effects.count("launch"), 1)
+        from baton_v12.job_manager import projection
+        entry = {"stage": {"kind": "implementation"}, "episode": {"episode": 1}, "receipts": {},
+            "observed": {"output": {"disposition": "completed"}, "runtime": {"cleanup": "retained"}},
+            "ending": {"settlement": {"evidence": {"outcome": ended["outcome"]}}}}
+        self.assertEqual(projection._observed_state(entry), "exceptional")
+
+    def test_managed_pass_publishes_one_checkpoint_for_independent_review(self):
+        from baton_v12.worker_manager import private_verifier
+        service, effects = self.managed_service(0)
+        held = self.implemented(managed_status=0, verifier=service)
+        self.assertIsNotNone(held["ended"]["published"])
+        self.assertIsNotNone(held["ended"]["checkpoint_id"])
+        self.assertIsNone(private_verifier.failure_of(self.control, self.ATTEMPT))
+        self.assertEqual(private_verifier.producer_result(self.control, self.ATTEMPT)["result"]["exit_status"], 0)
+        delivered = private_verifier.review_input(self.control, held["ended"]["checkpoint_id"])
+        self.assertEqual(delivered["producer_attempt"], self.ATTEMPT)
+        self.assertEqual(delivered["verification"]["result"]["exit_status"], 0)
+        self.assertEqual(delivered["verification"]["request"]["source"]["tree"], self.observed["tree"])
+        self.reopened()
+        self.assertEqual(self.resume(held), held["ended"])
+        self.assertEqual(effects.count("launch"), 1)
 
     def reopened(self):
         """A control store handle that performed none of the ending above."""

@@ -1,0 +1,267 @@
+"""Real host composition and Git bytes; simulated Docker/quota/mount boundary.
+
+Producer-assignment and custody lookup owners are supplied fixture bindings;
+ordinary-ending tests exercise those real owners. No engine or image qualification is claimed. The quota/mount doubles deliberately
+stand at the deployment boundary that a disposable real engine must qualify.
+"""
+import copy
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from baton_v12.contracts import ContractRefusal, digest, digest_of_bytes
+from baton_v12.worker_manager import private_verifier, tokens
+from baton_v12.worker_manager.store import ControlStore
+from baton_v12.worker_manager.workspaces import directory_manifest
+from tests.manager import test_private_verifier
+from tools import private_verifier_storage, private_verifier_engine, private_verifier_resources
+
+
+class HostComposition(unittest.TestCase):
+    def setUp(self):
+        self.room = tempfile.TemporaryDirectory(prefix="managed-verifier-host-")
+        self.addCleanup(self.room.cleanup)
+        self.root = Path(self.room.name)
+        self.control = ControlStore.open(str(self.root / "control.sqlite3"), incarnation="fixture", clock=lambda: "2026-12-04T00:00:00.000Z")
+        self.addCleanup(self.control.close)
+        for name in ("repo", "proposal", "source", "evidence", "locks", "runtime"):
+            (self.root / name).mkdir(mode=0o700)
+        self.repo = self.root / "repo"
+        self.git("init", "-q")
+        self.git("config", "user.name", "Verifier fixture")
+        self.git("config", "user.email", "verifier-fixture@baton.invalid")
+        (self.repo / "old.txt").write_text("removed\n")
+        (self.repo / "v12/python").mkdir(parents=True)
+        (self.repo / "v12/python/requirements.lock").write_text("fixture lock\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        self.base = self.git("rev-parse", "HEAD").strip()
+        (self.repo / "old.txt").unlink()
+        (self.repo / "run.sh").write_text("#!/bin/sh\nexit 0\n")
+        (self.repo / "run.sh").chmod(0o755)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "candidate")
+        self.head = self.git("rev-parse", "HEAD").strip()
+        self.git("bundle", "create", str(self.root / "proposal/objects.bundle"), self.base + "..HEAD")
+        context = {"working_directory": "candidate", "candidate_destination": "candidate",
+            "candidate": {"profile": "git", "declared_base": self.base, "pins": []},
+            "import_roots": [], "required_paths": ["run.sh"], "inputs": []}
+        task = {"schema": "baton.dogfood-task/4", "task_id": "task", "instructions": "fixture",
+            "source_root": "/input/source", "source_profile": "git", "declared_base": self.base,
+            "verification": ["sh", "run.sh"], "verification_context": context}
+        task_bytes = json.dumps(task).encode()
+        (self.root / "proposal/result.json").write_text(json.dumps({"schema": "baton.dogfood-proposal/4",
+            "base": self.base, "head": self.head, "entry_head": self.base,
+            "candidate_changed": [{"path": "run.sh", "content_digest": digest_of_bytes((self.repo / "run.sh").read_bytes())}],
+            "candidate_removed": ["old.txt"]}))
+        measured = directory_manifest(str(self.root / "proposal"))
+        request, _ = test_private_verifier.completed()
+        request["identity"].update(producer_attempt="producer", task_digest=digest_of_bytes(task_bytes), input_digest="input")
+        request["source"].update(base=self.base, head=self.head)
+        request["command"].update(argv=["sh", "run.sh"], cwd="candidate", accounting_required=False)
+        request["limits"].update(stage_deadline=1796342700, job_deadline=1796342700, command_seconds=60,
+            preparation_seconds=60, lease_seconds=120, clock_origin="2026-12-04T00:00:00Z", output_bytes=4096)
+        self.admission = {"task_bytes": task_bytes, "request": request, "sealed": {}, "pinned": {},
+            "objects": str(self.repo / ".git"), "seal_root": str(self.root / "proposal")}
+        self.held = {"frozen": {"result_id": "result", "manifest_digest": "seal", "disposition": "completed"},
+            "manifest": {"input_manifest_digest": "input"},
+            "pending": {"task_id": "task", "task_digest": digest_of_bytes(task_bytes), "argv": ["sh", "run.sh"],
+                "base": self.base, "head": self.head, "state": "pending"},
+            "output": {"artifact": {"artifact_id": "producer:proposal", "content_digest": measured["tree_digest"], "locator": "fixture"},
+                "content_manifest": measured, "result_metadata": {"baton.git-proposal/1": {
+                    "base": self.base, "head": self.head, "transport": "objects.bundle", "recap": "fixture"}}}}
+        self.created, self.execs, self.stops = [], [], []
+        self.status = 0
+        self.lost = False
+        self.container = None
+        self.runtime_roots = {}
+        self.root_sets = {}
+        self.cancel_during_command = False
+        self.accounting = None
+        self.quota = request["limits"]["storage_bytes"]
+        self.service = private_verifier_storage.compose(self.control, source_root=str(self.root / "source"),
+            evidence_root=str(self.root / "evidence"), lock_root=str(self.root / "locks"),
+            admission_for=lambda attempt: copy.deepcopy(self.admission), admitted=lambda request: True,
+            provisioner=self, api=self, uid=65532, gid=65532)
+        self.service.engine.clock = lambda: 1796342401
+        self.addCleanup(mock.patch.stopall)
+        mock.patch("baton_v12.worker_manager.private_verifier.validate_producer").start()
+        mock.patch("baton_v12.job_manager.retained_verification._custody_place", return_value=(str(self.root / "proposal"), "fixture")).start()
+        mock.patch("tools.private_verifier_storage.os.statvfs", return_value=SimpleNamespace(f_flag=os.ST_NODEV | os.ST_NOSUID)).start()
+        mock.patch("tools.private_verifier_storage.source_boundary.check_disk_backed").start()
+
+    def git(self, *args):
+        result = subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def roots(self, request, *, uid, gid):
+        key = digest(request).split(":")[-1]
+        if key not in self.root_sets:
+            root = self.root / "runtime" / key
+            root.mkdir(mode=0o700)
+            self.root_sets[key] = {}
+            for name in ("input", "work", "scratch", "home", "evidence"):
+                path = root / name
+                path.mkdir(mode=0o700)
+                self.root_sets[key][name] = str(path)
+        self.runtime_roots = self.root_sets[key]
+        return self.runtime_roots
+
+    def prepare_source(self, request, root):
+        os.mkdir(root, 0o700)
+
+    def quota_bytes(self, request, roots):
+        return self.quota
+
+    def call(self, method, path, body=None, **kwargs):
+        if path.startswith("/containers/create"):
+            self.created.append(body)
+            self.container = {"Id": "container-" + str(len(self.created)), "Config": {"Labels": body["Labels"]}, "State": {"Running": False, "Status": "created", "ExitCode": 0}}
+            return {"Id": self.container["Id"]}
+        if path.startswith("/containers/") and path.endswith("/start"):
+            self.container["State"].update(Running=True, Status="running")
+            return {}
+        if "/stop?" in path:
+            self.stops.append(path)
+            self.container["State"].update(Running=False, Status="exited")
+            return {}
+        if path.startswith("/containers/") and path.endswith("/json"):
+            return copy.deepcopy(self.container)
+        if path.startswith("/containers/") and path.endswith("/exec"):
+            self.execs.append(body)
+            return {"Id": str(len(self.execs))}
+        if path.startswith("/exec/"):
+            return {"ContainerID": self.container["Id"], "Running": False, "ExitCode": 0 if int(path.split("/")[2]) % 2 else self.status}
+        self.fail("unexpected Docker operation " + path)
+
+    def start_exec(self, execution, *, timeout, sink):
+        sink(1, b"simulated child output\n")
+        if self.accounting is not None and int(execution) % 2 == 0:
+            (Path(self.runtime_roots["evidence"]) / "accounting.json").write_text(json.dumps(self.accounting))
+        if self.cancel_during_command and execution == "2":
+            self.cancel_during_command = False
+            request = self.service.custody.source._record("producer")["request"]
+            self.service.cancel(request)
+        if self.lost and execution == "2":
+            self.lost = False
+            raise ContractRefusal("ambiguous", "operation", "simulated lost stream")
+
+    def verify(self):
+        return self.service.verify_candidate(attempt_id="producer", held=self.held)
+
+    def test_joined_host_composition_preserves_deletion_mode_and_one_result(self):
+        answer = self.verify()
+        view = Path(self.runtime_roots["input"]) / "view/candidate"
+        self.assertFalse((view / "old.txt").exists())
+        self.assertTrue((view / "run.sh").stat().st_mode & 0o111)
+        self.assertEqual(answer["result"]["exit_status"], 0)
+        self.assertEqual(self.verify(), answer)
+        self.assertEqual(len(self.created), 1)
+        self.assertEqual(len(self.execs), 2)
+        lease = self.service.resources.lease(answer["request"])
+        self.assertTrue(tokens.token_of(self.control, lease["domain"], lease["generation"])["returned"])
+        targets = {m["Target"] for m in self.created[0]["HostConfig"]["Mounts"]}
+        self.assertEqual(targets, {"/input", "/work", "/scratch", "/home/verifier", "/evidence"})
+
+    def test_required_ledger_is_retained_and_missing_accounting_refuses(self):
+        from tools.parallel_test import account
+        self.admission["request"]["command"]["accounting_required"] = True
+        self.accounting = account(["fixture.test"], [{"label": "fixture", "executed": ["fixture.test"]}])
+        answer = self.verify()
+        self.assertEqual(answer["result"]["accounting"]["passed"], 1)
+        self.assertEqual(self.verify(), answer)
+        retained = Path(self.service.custody._evidence_root(answer["request"])) / "accounting.json"
+        retained.write_text("{}")
+        with self.assertRaises(ContractRefusal):
+            self.verify()
+
+    def test_required_missing_ledger_never_passes(self):
+        self.admission["request"]["command"]["accounting_required"] = True
+        with self.assertRaises(ContractRefusal):
+            self.verify()
+        self.assertEqual(len(self.execs), 2)
+
+    def test_explicit_deployment_factory_shares_the_service(self):
+        document = {"factory": "fixture:ports", "configuration": {"profile": "fixture"}}
+        build = mock.Mock(return_value={"service": self.service, "retained_request_for": lambda **kw: None})
+        with mock.patch("importlib.import_module", return_value=SimpleNamespace(ports=build)):
+            ports = private_verifier_storage.deployment_ports(document, deployment=self)
+        self.assertIs(ports["service"], self.service)
+        build.assert_called_once_with(configuration=document["configuration"], deployment=self)
+        with self.assertRaises(ContractRefusal):
+            private_verifier_storage.configured_factory(dict(document, unexpected=True))
+
+    def test_source_mode_drift_refuses_replay(self):
+        answer = self.verify()
+        source = self.service.custody.source.source(answer["request"])
+        (Path(source["view"]) / "candidate/run.sh").chmod(0o600)
+        with self.assertRaises(ContractRefusal):
+            self.verify()
+        self.assertEqual(len(self.created), 1)
+
+    def test_missing_enforced_quota_refuses_before_container(self):
+        self.quota = None
+        with self.assertRaises(ContractRefusal):
+            self.verify()
+        self.assertFalse(self.created)
+
+    def test_interrupted_exec_stops_and_cannot_pass_or_redispatch(self):
+        self.lost = True
+        with self.assertRaises(ContractRefusal):
+            self.verify()
+        with self.assertRaises(ContractRefusal):
+            self.verify()
+        self.assertEqual(len(self.execs), 2)
+        self.assertTrue(self.stops)
+
+    def test_cancel_during_command_fences_token_and_retains_cancelled_result(self):
+        self.cancel_during_command = True
+        with self.assertRaises(ContractRefusal):
+            self.verify()
+        request = self.service.custody.source._record("producer")["request"]
+        result = self.service._result(request)
+        self.assertTrue(result["cancelled"])
+        lease = self.service.resources.lease(request)
+        token = tokens.token_of(self.control, lease["domain"], lease["generation"])
+        self.assertIsNotNone(token["settlement_fence"])
+        self.assertTrue(token["returned"])
+        with self.assertRaises(ContractRefusal):
+            self.verify()
+        self.assertEqual(len(self.execs), 2)
+
+    def test_retained_adapter_uses_same_seal_and_fresh_engine_execution(self):
+        from tools.recovery_execution import ManagedCommandRunner
+        from baton_v12.job_manager.retained_verification import context_digest
+        self.status = 7
+        failed = self.verify()
+        original = copy.deepcopy(failed["request"])
+        context = {"schema": "baton.v12.recovery-verification-context/2", "working_directory": "candidate",
+            "environment": {}, "tool": {"kind": "oci-image", "selector": original["toolchain"]["image"]},
+            "runtime": {"kind": "docker", "isolation": "private-verifier/1"}}
+        held = {"job_id": "recovery-job", "verification_attempt_id": "recovery-attempt", "decision_id": "owner-decision",
+                "correction": {"argv": original["command"]["argv"], "context_digest": context_digest(context)}}
+        candidate = {"base": self.base, "head": self.head, "content_digest": original["source"]["manifest_digest"],
+                     "artifact_id": "producer:proposal", "output": "proposal"}
+        def request_for(**kwargs):
+            wanted = copy.deepcopy(original)
+            wanted["identity"].update(job="recovery-job", attempt="recovery-attempt", operation="recovery-operation", purpose="retained-recovery")
+            wanted["limits"]["decision_digest"] = digest({"decision_id": held["decision_id"], "correction": held["correction"]})
+            return wanted
+        runner = ManagedCommandRunner({}, service=self.service, request_for=request_for, streams=self.service.custody.read_streams)
+        self.status = 0
+        answer = runner.run_managed(held=held, candidate=candidate, context=context, ceiling=60)
+        self.assertEqual(answer["exit_status"], 0)
+        self.assertEqual(self.service._result(original)["exit_status"], 7)
+        self.assertEqual(len(self.created), 2)
+        self.assertEqual(len(self.execs), 4)
+        recovered = self.service._result(request_for())
+        self.assertNotEqual(recovered["runtime"]["id"], failed["result"]["runtime"]["id"])
+        self.assertEqual(recovered["seal"], failed["result"]["seal"])
+        self.assertEqual(runner.run_managed(held=held, candidate=candidate, context=context, ceiling=60), answer)
+        self.assertEqual(len(self.execs), 4)

@@ -47,6 +47,8 @@ import subprocess
 import time
 
 VCS = "git"
+COMMIT_NAME = "Baton reconciliation"
+COMMIT_EMAIL = "reconciliation@baton.invalid"
 
 # THE ORDINARY NAMESPACES, and nothing else. These are the worker contract\'s
 # own roots; this file introduces no second delivery mechanism.
@@ -522,7 +524,8 @@ def _derive_combined(repository, source, seconds):
         _refuse("the version-control tool answered no combined tree")
     tree = merged[0].strip()
     revision = _vcs_or_refuse(
-        ["-C", repository, "commit-tree", tree,
+        ["-c", "user.name=" + COMMIT_NAME, "-c", "user.email=" + COMMIT_EMAIL,
+         "-C", repository, "commit-tree", tree,
          "-p", source["target_revision"], "-p", source["candidate"],
          "-m", "derived preparation candidate"],
         repository, seconds, "record the combined content").strip()

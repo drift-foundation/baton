@@ -49,7 +49,7 @@ choosing something safe-looking. And it starts no runtime; it prepares what a
 runtime will mount and it ends what a runtime produced.
 """
 
-from ..contracts import ContractRefusal
+from ..contracts import ContractRefusal, digest
 from ..contracts.errors import name_value, sample_of
 from ..worker_manager import (attempts, authorize_cleanup, boundaries,
                               cleanup_of,
@@ -746,7 +746,7 @@ def end_implementation(control, port, adapter, publication, *, attempt_id,
                        disposition, terminal, writer_id, generation, profile,
                        retention_disposition, retention_policy_digest,
                        proposal, govern=None, handoff=None,
-                       handoff_capable=False):
+                       handoff_capable=False, verifier=None):
     """End one implementation attempt into an immutable, published checkpoint.
 
     THE ORDER, and every step of it is somebody else's operation:
@@ -918,8 +918,13 @@ def end_implementation(control, port, adapter, publication, *, attempt_id,
     # anything to publish is this one's, and `PUBLISHABLE` states it -- see the
     # note above. An `unable` or `cancelled` turn skips straight to eight and
     # nine, which are the acts that actually end an attempt.
-    published = None
+    from ..worker_manager import private_verifier
+    managed_failure = None
     if _publishable(disposition) and not yielding:
+        private_verifier.require_candidate(control, attempt_id, verifier)
+        managed_failure = private_verifier.failure_of(control, attempt_id)
+    published = None
+    if _publishable(disposition) and not yielding and managed_failure is None:
         published = publication.publish(
             attempt_id=attempt_id, result_id=frozen["result_id"],
             manifest_digest=frozen["manifest_digest"],
@@ -937,9 +942,11 @@ def end_implementation(control, port, adapter, publication, *, attempt_id,
     # REC-4/5/7 forbid. `release_writer` does what this step owes -- revoke
     # the quiescent writer and fence its assignment -- and leaves the line
     # where the last round that produced something left it.
+    from ..worker_manager import private_verifier
+    managed_failure = private_verifier.failure_of(control, attempt_id)
     released = None
     checkpoint = None
-    if _publishable(disposition):
+    if _publishable(disposition) and managed_failure is None:
         # A YIELDED CHECKPOINT IS FROZEN EXACTLY LIKE A SUBMITTED ONE, and that
         # is deliberate: it may contain unfinished edits or no edits at all, it
         # is RETAINED EVIDENCE rather than an acceptance proposal, and it does
@@ -952,7 +959,8 @@ def end_implementation(control, port, adapter, publication, *, attempt_id,
     else:
         released = review_cycles.release_writer(
             control, writer_id=writer_id, generation=generation, port=port,
-            reason=_NO_CANDIDATE)
+            reason=_NO_CANDIDATE,
+            managed_failure_digest=(None if managed_failure is None else digest(managed_failure)))
     # W275774: THE GOVERNANCE THIS DEPLOYMENT'S START RESERVED UNDER.
     #
     # A GOVERNED START WITH AN UNGOVERNED ENDING IS WORSE THAN NO GOVERNANCE,
@@ -982,6 +990,8 @@ def end_implementation(control, port, adapter, publication, *, attempt_id,
             "artifacts": sorted(one["artifact_id"] for one in held),
             "retention": decided["disposition"],
             "published": published,
+            **({"outcome": private_verifier.FAILURE_OUTCOME, "managed_failure": managed_failure}
+               if managed_failure is not None else {}),
             # W385331. `handoff` is what this invocation DECLARED ITSELF TO BE,
             # and `None` for a Job whose admitted template has no such
             # declaration; `requested` is the committed message a yield earned,
@@ -1360,9 +1370,12 @@ def _released_round(control, port, writer, *, generation, what):
     committed.
     """
     del what
+    from ..worker_manager import private_verifier
+    managed_failure = private_verifier.failure_of(control, writer["runtime_attempt_id"])
     return review_cycles.release_writer(
         control, writer_id=writer["writer_id"], generation=generation,
-        port=port, reason=_NO_CANDIDATE)
+        port=port, reason=_NO_CANDIDATE,
+        managed_failure_digest=(None if managed_failure is None else digest(managed_failure)))
 
 
 def _resumed_implementation(control, port, adapter, publication, *,
@@ -1422,9 +1435,11 @@ def _resumed_implementation(control, port, adapter, publication, *,
     # the live step eight decides it: a round with a candidate froze a
     # checkpoint and one without released its writer, and a resume proves
     # whichever of those happened.
+    from ..worker_manager import private_verifier
+    managed_failure = private_verifier.failure_of(control, attempt_id)
     released = None
     checkpoint = None
-    if _publishable(disposition):
+    if _publishable(disposition) and managed_failure is None:
         checkpoint = _frozen_checkpoint(control, port, writer,
                                         generation=generation,
                                         profile=profile, what=what)
@@ -1445,7 +1460,7 @@ def _resumed_implementation(control, port, adapter, publication, *,
     classified, yielding = _classified_handoff(control, attempt_id,
                                                disposition, handoff_capable)
     published = None
-    if _publishable(disposition) and not yielding:
+    if _publishable(disposition) and not yielding and managed_failure is None:
         published = _published(control, publication, attempt_id=attempt_id,
                                frozen=frozen,
                                assignment=_assignment_ref(fixed), what=what)
@@ -1464,6 +1479,8 @@ def _resumed_implementation(control, port, adapter, publication, *,
             "artifacts": sorted(one["artifact_id"] for one in held),
             "retention": decided["disposition"],
             "published": published,
+            **({"outcome": private_verifier.FAILURE_OUTCOME, "managed_failure": managed_failure}
+               if managed_failure is not None else {}),
             "handoff": classified,
             "requested": requested,
             **({"outcome": native_handoffs_yield_outcome()}
@@ -1555,9 +1572,11 @@ def _cleaning_implementation(control, port, adapter, publication, *,
     # the live step eight decides it: a round with a candidate froze a
     # checkpoint and one without released its writer, and a resume proves
     # whichever of those happened.
+    from ..worker_manager import private_verifier
+    managed_failure = private_verifier.failure_of(control, attempt_id)
     released = None
     checkpoint = None
-    if _publishable(disposition):
+    if _publishable(disposition) and managed_failure is None:
         checkpoint = _frozen_checkpoint(control, port, writer,
                                         generation=generation,
                                         profile=profile, what=what)
@@ -1571,7 +1590,7 @@ def _cleaning_implementation(control, port, adapter, publication, *,
     classified, yielding = _classified_handoff(control, attempt_id,
                                                disposition, handoff_capable)
     published = None
-    if _publishable(disposition) and not yielding:
+    if _publishable(disposition) and not yielding and managed_failure is None:
         published = _published(control, publication, attempt_id=attempt_id,
                                frozen=frozen,
                                assignment=_assignment_ref(fixed), what=what)
@@ -1595,6 +1614,8 @@ def _cleaning_implementation(control, port, adapter, publication, *,
             "artifacts": sorted(one["artifact_id"] for one in held),
             "retention": decided["disposition"],
             "published": published,
+            **({"outcome": private_verifier.FAILURE_OUTCOME, "managed_failure": managed_failure}
+               if managed_failure is not None else {}),
             "handoff": classified,
             "requested": requested,
             **({"outcome": native_handoffs_yield_outcome()}

@@ -1006,7 +1006,8 @@ def _evidence_now(store, control, key, failure):
     validation MUST be reported and is not recovery input."
     """
     try:
-        current = failure_analysis.classified_failure(
+        from .managed_verifier_failure import retained_classification
+        current = retained_classification(
             control, failure["selectors"]["attempt_id"])
         fixed = failure_analysis.analysis_input(
             current, failure_key=key, job_id=failure["job_id"],
@@ -1334,7 +1335,8 @@ def _candidate_now(store, control, key, *, expected):
     failure = failure_analysis.failure_of(store, key)
     if failure is None:
         _refuse(f"this store holds no retained failure {name_value(key)}")
-    current = failure_analysis.classified_failure(
+    from .managed_verifier_failure import retained_classification
+    current = retained_classification(
         control, failure["selectors"]["attempt_id"])["candidate"]
     for member in ("base", "head", "content_digest", "tree_digest",
                    "artifact_id"):

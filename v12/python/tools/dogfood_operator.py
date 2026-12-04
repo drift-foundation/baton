@@ -718,7 +718,7 @@ def held_task(document, *, what="the frozen task"):
             f"context does not agree with it ({refusal.cause}: "
             f"{refusal.detail})") from None
     members = (_CONTEXT_TASK_MEMBERS
-               if generation == _CONTEXT_TASK_SCHEMA else _TASK_MEMBERS)
+               if generation in (_CONTEXT_TASK_SCHEMA, verification_context.MANAGED_TASK_SCHEMA) else _TASK_MEMBERS)
     missing = sorted(one for one in members if one not in document)
     extra = sorted(one for one in document if one not in members)
     if missing or extra:
@@ -793,7 +793,7 @@ _TASK_MEMBERS = ("schema", "task_id", "instructions", "verification",
 # refused on the way in rather than at a failed provider attempt.
 _CONTEXT_TASK_SCHEMA = verification_context.TASK_SCHEMA
 _CONTEXT_TASK_MEMBERS = _TASK_MEMBERS + ("verification_context",)
-_TASK_GENERATIONS = (_TASK_SCHEMA, _CONTEXT_TASK_SCHEMA)
+_TASK_GENERATIONS = (_TASK_SCHEMA, _CONTEXT_TASK_SCHEMA, verification_context.MANAGED_TASK_SCHEMA)
 _TASK_ID = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\Z")
 
 

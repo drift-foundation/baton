@@ -241,14 +241,18 @@ def owned_context(document, *, what="an approved execution context"):
     and the digest the owner approved would be covering it.
     """
     taken = boundaries.document(document, what, required=CONTEXT_MEMBERS)
-    if taken["schema"] != CONTEXT_SCHEMA:
+    managed = taken["schema"] == "baton.v12.recovery-verification-context/2"
+    if taken["schema"] != CONTEXT_SCHEMA and not managed:
         _refuse(f"{what} is {name_value(CONTEXT_SCHEMA)}; this one is "
                 f"{name_value(taken['schema'])}. An unknown generation is "
                 f"refused rather than part-read",
                 category="refused", code="unsupported-version")
     place = taken["working_directory"]
     boundaries.text(place, f"{what}'s working directory")
-    if place not in WORKSPACE_ROOTS:
+    if managed:
+        from ..worker_manager import private_verifier
+        private_verifier._relative(place)
+    if not managed and place not in WORKSPACE_ROOTS:
         _refuse(f"{what} names working directory {name_value(place)} and a "
                 f"private verification workspace holds "
                 f"{', '.join(WORKSPACE_ROOTS)}; a context naming a host path "
@@ -264,7 +268,12 @@ def owned_context(document, *, what="an approved execution context"):
                                  (runtime, RUNTIME_MEMBERS, "runtime")):
         for member in members:
             boundaries.text(held[member], f"{what}'s {label} {member}")
-    return {"schema": CONTEXT_SCHEMA, "working_directory": place,
+    if managed and (runtime != {"kind": "docker", "isolation": "private-verifier/1"}
+            or tool["kind"] != "oci-image" or not tool["selector"].startswith("sha256:")
+            or len(tool["selector"]) != 71 or any(c not in "0123456789abcdef" for c in tool["selector"][7:])
+            or taken["environment"] != {}):
+        _refuse("managed recovery context requires a pinned Docker image and closed private environment")
+    return {"schema": taken["schema"], "working_directory": place,
             "environment": _environment(taken["environment"],
                                         f"{what}'s environment"),
             "tool": dict(tool), "runtime": dict(runtime)}
@@ -1180,6 +1189,8 @@ def execute(store, seam, *, decision_id, now=None):
     """
     taken = check_verification_seam(seam)
     _agreeing_instance(taken, what="this verification execution")
+    if taken["context"]["schema"] == "baton.v12.recovery-verification-context/2" and not getattr(taken["runner"], "managed_verifier", False):
+        _refuse("managed recovery context requires the managed verifier adapter")
     boundaries.identity(decision_id, "an owner decision id")
     held = _successor(store, decision_id)
     job_id = held["job_id"]
@@ -1222,7 +1233,7 @@ def execute(store, seam, *, decision_id, now=None):
         if recorded is not None:
             return _reconcile_account(store, taken, recorded)
         intended = execution_intent_of(store, job_id)
-        if intended is not None:
+        if intended is not None and not getattr(taken["runner"], "managed_verifier", False):
             # THE ONE UNCERTAIN WINDOW IN THIS SLICE, AND IT HOLDS. An intent
             # with no account means a process journalled that it was about to
             # run the approved command and never said what happened --
@@ -1246,7 +1257,7 @@ def execute(store, seam, *, decision_id, now=None):
                     f"{name_value(candidate['content_digest'])}; the command "
                     f"is not run against a workspace that changed under it",
                     category="integrity", code="digest")
-        intent = {
+        intent = intended or {
             "failure_key": held["failure_key"], "decision_id": decision_id,
             "job_id": job_id,
             "verification_attempt_id": held["verification_attempt_id"],
@@ -1268,11 +1279,18 @@ def execute(store, seam, *, decision_id, now=None):
         store.transact(intent_operation_id(job_id), INTENT_KIND,
                        job_signature(INTENT_KIND, operands),
                        lambda connection: intent)
-        answer = _ran(taken["runner"].run(
-            argv, cwd=os.path.join(root, context["working_directory"]),
-            environment=dict(context["environment"]),
-            timeout_seconds=ceiling),
-            what="the retained verification's own run")
+        if getattr(taken["runner"], "managed_verifier", False):
+            answer = _ran(taken["runner"].run_managed(held=held, candidate=candidate,
+                context=context, ceiling=ceiling), what="the managed retained verification")
+        else:
+            # A new manager-failure basis may never fall back to host execution.
+            from ..worker_manager import private_verifier
+            if private_verifier.failure_of(taken["control"], _producer(store, held)["attempt_id"]) is not None:
+                _refuse("managed failure recovery requires a managed verifier adapter")
+            answer = _ran(taken["runner"].run(
+                argv, cwd=os.path.join(root, context["working_directory"]),
+                environment=dict(context["environment"]), timeout_seconds=ceiling),
+                what="the retained verification's own run")
         return _accounted(store, taken, held=held, decision_id=decision_id,
                           candidate=candidate, root=root, context=context,
                           argv=argv, approved=approved, bounds=bounds,

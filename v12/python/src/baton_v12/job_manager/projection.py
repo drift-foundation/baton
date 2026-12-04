@@ -211,6 +211,9 @@ def _observed_state(entry):
     # a completed review, so its dependent's gate must not open on it.
     if entry.get("answer") is not None:
         return native_handoffs.ANSWERED_STATE
+    settled = (entry.get("ending") or {}).get("settlement")
+    if settled is not None and settled.get("evidence", {}).get("outcome") == "managed-verification-failed":
+        return "exceptional"
     frozen = observed.get("output")
     if type(frozen) is dict:
         disposition = frozen.get("disposition")

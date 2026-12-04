@@ -168,6 +168,69 @@ class CommandRunner:
                 "timed_out": timed_out}
 
 
+class ManagedCommandRunner:
+    """Retained adapter to the same journalled service as ordinary verification.
+
+    The deployment supplies the admitted request builder and durable evidence
+    reader. No command, subprocess or engine capability enters the producer.
+    An uncertain service resumes its original execution; it never uses run().
+    """
+    managed_verifier = True
+
+    def __init__(self, identity, *, service, request_for, streams):
+        self._identity, self.service = identity, service
+        self.request_for, self.streams = request_for, streams
+
+    def instance(self):
+        return self._identity
+
+    def run(self, *args, **kwargs):
+        _refuse("managed verification requires the retained admission, not a host command")
+
+    def run_managed(self, *, held, candidate, context, ceiling):
+        from baton_v12.contracts import digest
+        from baton_v12.worker_manager import private_verifier as contract
+        from baton_v12.worker_manager.store import manager_signature
+        wanted = contract.request(self.request_for(held=held, candidate=candidate, context=context, ceiling=ceiling))
+        identity, source = wanted["identity"], wanted["source"]
+        if (context["schema"] != "baton.v12.recovery-verification-context/2"
+                or context["runtime"] != {"kind": "docker", "isolation": "private-verifier/1"}
+                or context["tool"] != {"kind": "oci-image", "selector": wanted["toolchain"]["image"]}
+                or context["environment"] != {} or wanted["command"]["import_roots"] != []
+                or wanted["command"]["cwd"] != context["working_directory"]):
+            _refuse("managed recovery context requires the pinned image and closed private environment")
+        if (identity["purpose"] != "retained-recovery" or identity["job"] != held["job_id"]
+                or identity["attempt"] != held["verification_attempt_id"]
+                or identity["attempt"] == identity["producer_attempt"]
+                or candidate["artifact_id"] != identity["producer_attempt"] + ":" + candidate["output"]
+                or wanted["command"]["argv"] != held["correction"]["argv"]
+                or wanted["limits"]["decision_digest"] != digest({"decision_id": held["decision_id"], "correction": held["correction"]})
+                or any(source[k] != candidate[k] for k in ("base", "head"))
+                or source["manifest_digest"] != candidate["content_digest"]
+                or wanted["limits"]["command_seconds"] != ceiling):
+            _refuse("managed recovery request differs from its admitted candidate and command")
+        seen = self.service.advance(wanted)
+        lease, runtime = self.service._read(wanted, "lease"), self.service._read(wanted, "runtime")
+        evidence = self.service.custody.check_result(wanted, seen)
+        contract.validate_binding(wanted, seen, runtime_id=runtime["id"], generation=lease["generation"], evidence_digest=evidence)
+        # Historical retained accounting carries a known completed exit. It
+        # cannot represent interruption/unknown and must not manufacture one.
+        if not contract.completed_failure(seen):
+            self.service.review_handoff(wanted)
+        value = {"schema": "baton.managed-retained-verification/1", "request": wanted, "result": seen,
+                 "decision_id": held["decision_id"], "candidate": candidate}
+        kind = "private-verifier-retained/1"
+        self.service.store.transact(kind + ":" + held["verification_attempt_id"], kind,
+                                   manager_signature(kind, value), lambda connection: value)
+        streams = self.streams(wanted, seen)
+        from baton_v12.contracts import digest_of_bytes
+        if set(streams) != {"stdout", "stderr"} or any(type(streams[k]) is not bytes or digest_of_bytes(streams[k]) != seen["evidence"][k + "_digest"] for k in streams):
+            _refuse("managed recovery streams differ from retained verifier evidence")
+        return {"exit_status": seen["exit_status"], "signal": seen["signal"],
+                "stdout": streams["stdout"], "stderr": streams["stderr"],
+                "started_at": seen["started_at"], "ended_at": seen["ended_at"], "timed_out": False}
+
+
 class VerificationSeam:
     """The five members `check_verification_seam` proves, as one object.
 
@@ -247,11 +310,19 @@ def verification_seam(request):
     from tools.fresh_attempt_ports import instance_identity
 
     identity = instance_identity(request["instance"])
+    context = declared_context(request["context"])
+    runner = CommandRunner(identity, clock=request["clock"])
+    if context["schema"] == "baton.v12.recovery-verification-context/2":
+        service = request.get("private_verifier")
+        request_for = request.get("managed_request_for")
+        if service is None or not callable(request_for):
+            _refuse("managed recovery requires the configured private verifier and admitted request builder")
+        runner = ManagedCommandRunner(identity, service=service, request_for=request_for, streams=service.custody.read_streams)
     return VerificationSeam(
         control=request["control_handle"],
-        context=declared_context(request["context"]),
+        context=context,
         workspaces=workspaces_root(identity["root"]),
-        runner=CommandRunner(identity, clock=request["clock"]),
+        runner=runner,
         declaration=request["declaration"],
         destination=request["destination"])
 
