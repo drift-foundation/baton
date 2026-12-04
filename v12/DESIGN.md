@@ -2029,3 +2029,36 @@ Configured-model acceptance leaves actual contributors unknown. Existing Claude
 participation requirements and historical decisions retain their evidence basis.
 
 W386542 (2026-11-27), REC-6. An owner may explicitly select the exact answered implementation attempt, completion digest and candidate head for recovery on its original line. A destroyed runtime alone is insufficient. Establish exclusive writer cessation, exact reservation, generation, base checkpoint and unchanged measured output. Preserve the destroyed runtime observation. Reuse ordinary attribution, intake, publication, checkpoint and review. Interruption and replay must converge on one checkpoint and one review without another implementation turn. Uncertain evidence leaves the reservation held.
+
+### Same-Job failed implementation input — approved design cb715f3a
+
+An authenticated owner Start of implementation MAY recover the unique latest
+settled, sealed verification-failed producer pinned by that Start's prior episodes
+on the existing Job. This selects a fresh implementation attempt, not a successful
+publication or a verification-only successor. The complete contract and focused
+acceptance matrix are in [FAILED-IMPLEMENTATION-RECOVERY.md](FAILED-IMPLEMENTATION-RECOVERY.md).
+
+Recovery MUST bind current authority, scope, approved design/continuation and owner
+rulings, original producer attribution, actual failed verification, declared base,
+historical checkpoint, exact failed head/tree, immutable custody and positive
+settlement. The source profile MUST prove clean exact correspondence, ancestry and
+durable retention of both object graphs before writable reuse. Foreign, dirty,
+missing or uncertain evidence refuses; no reset, cleanup or replacement import is
+authorized. Filesystem and engine effects stay outside database transactions.
+
+The failed revision is a typed implementation input. The historical checkpoint,
+design approval, verdicts, receipts and original Start/refusal remain unchanged.
+Writer admission MUST consume only the binding for its exact successor; no general
+validation bypass is allowed. Review, design selection and integration MUST NOT
+inherit eligibility from either head. Corrected output must pass ordinary
+publication, verification, attribution and independent review on its own identity.
+
+Replay of an original pending/refused Start MUST preserve its operands and reserved
+successor, adding a separate recovery binding. Stable effect identities, exclusive
+custody and conditional commits MUST converge on one successor and launch across
+interruption and races. Current closure, cancellation, deadline, provider and final
+disposition gates apply before new effects and admission; committed replay remains
+readable. Existing clocks and correction counters do not reset. Historical evidence
+must survive any format change through explicit forward-only conversion, never a
+runtime legacy migration. General withdrawal/closure and live rollout remain
+separate work.

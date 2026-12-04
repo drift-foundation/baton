@@ -3123,6 +3123,18 @@ class _SingleWorker:
                                             attempt_id=attempt_id,
                                             reason=reason)
 
+    def recover_failed_input(self, *, stage, selection, failure, authorization, profile, retention_policy_digest):
+        from baton_v12.worker_manager import implementation_recovery
+        attempt = stage['attempt_id']
+        roots = workspaces.settlement_roots(self.control, attempt)
+        try:
+            adapter = self._retained_ending_adapter(stage, attempt, roots, self._adopted(stage))
+            return implementation_recovery.prepare(self.control, selection=selection, failure=failure,
+                authorization=authorization, profile=profile, adapter=adapter, retention_policy_digest=retention_policy_digest)
+        finally:
+            self._released()
+            workspaces.release_adopted_workspace(roots)
+
     def settle_ended_attempt(self, *, stage, retire_stopped=False):
         """Recover this worker's original mounts; preserve all exchange/output bytes."""
         attempt = stage["attempt_id"]
@@ -3953,6 +3965,9 @@ class _Operations(ManagerOperations):
 
     def settle_ended_attempt(self, *, stage, retire_stopped=False):
         return self._worker.settle_ended_attempt(stage=stage, retire_stopped=retire_stopped)
+
+    def recover_failed_input(self, **arguments):
+        return self._worker.recover_failed_input(**arguments)
 
     def cancel_attempt(self, *, attempt_id, reason):
         """W236087: the composed worker's own stop, reachable by its owner."""

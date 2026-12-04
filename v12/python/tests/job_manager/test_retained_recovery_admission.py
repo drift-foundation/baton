@@ -49,6 +49,7 @@ import os
 import pathlib
 import threading
 import unittest
+from unittest import mock
 
 from baton_v12.contracts import ContractRefusal, digest
 from baton_v12.job_manager import (JobStore, cancellation, failure_analysis,
@@ -475,6 +476,65 @@ class RecoveryCase(stage_a.AnalysisCase):
 
 class TheOwnerReadsTheItemAndTheApprovalAdmitsOneSuccessor(RecoveryCase):
     """The first usable result of 1-B, through the installed command."""
+
+    def request_same_job_start(self):
+        from baton_v12.job_manager import owner_phase_start
+        actor = dict(authority_uuid=self.AUTHORITY, participant=OWNER, principal=OWNER_PRINCIPAL, uid=os.getuid())
+        return owner_phase_start.request(self.jobs, self.authority, "job-a", "implementation",
+                                         operation_id="manual-recovery", actor=actor)
+
+    def complete_start(self, intent):
+        # Exercise the real admission transaction with prepared custody and routing ports.
+        from baton_v12.job_manager import owner_phase_start
+        control = mock.Mock()
+        control.operation_record.side_effect = lambda op: ({"state": "committed"}
+            if op == "review-line.owner-start:" + intent["operation_id"] else None)
+        with mock.patch.object(self.authority, "operation_result", return_value={"routed": True}):
+            return owner_phase_start.admit(self.jobs, control, self.authority, intent)
+
+    def test_completed_start_allows_recovery_of_its_later_failed_attempt(self):
+        opened = self.complete_start(self.request_same_job_start())
+        held = self.whole_path(attempt_id=opened["attempt_id"])
+        code, answer = self.decide(held["key"], self.read(held["key"]))
+        self.assertEqual(code, 0, answer)
+        self.assertTrue(answer["admitted"])
+
+    def test_completed_start_excludes_recovery_of_the_attempt_it_replaced(self):
+        start = self.request_same_job_start()
+        held = self.whole_path(attempt_id=start["prior"]["job-a/implementation"]["attempt_id"])
+        self.complete_start(start)
+        code, answer = self.decide(held["key"], self.read(held["key"]))
+        self.assertNotEqual(code, 0, answer)
+        self.assertEqual(self.journal(retained_recovery.DECISION_KIND), [])
+
+    def test_successor_for_a_different_producer_allows_new_start(self):
+        held = self.delivered()
+        code, answer = self.decide(held["key"], self.read(held["key"]))
+        self.assertEqual(code, 0, answer)
+        self.assertTrue(answer["admitted"])
+        start = self.request_same_job_start()
+        self.assertNotEqual(start["prior"]["job-a/implementation"]["attempt_id"], held["failed"]["attempt_id"])
+
+    def test_admitted_recovery_successor_excludes_same_job_start(self):
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import owner_phase_start
+        producer = owner_phase_start.current_episode(self.jobs, "job-a/implementation")
+        held = self.whole_path(attempt_id=producer["attempt_id"])
+        code, answer = self.decide(held["key"], self.read(held["key"]))
+        self.assertEqual(code, 0, answer)
+        self.assertTrue(answer["admitted"])
+        with self.assertRaisesRegex(ContractRefusal, "already reserved a successor"):
+            self.request_same_job_start()
+        self.assertEqual(owner_phase_start.pending(self.jobs, "job-a"), [])
+
+    def test_reserved_same_job_start_excludes_recovery_successor(self):
+        held = self.delivered()
+        read = self.read(held["key"])
+        self.request_same_job_start()
+        code, answer = self.decide(held["key"], read)
+        self.assertNotEqual(code, 0, answer)
+        self.assertEqual(self.journal(retained_recovery.SUCCESSOR_KIND), [])
+        self.assertEqual(self.journal(retained_recovery.SUCCESSOR_INTENT_KIND), [])
 
     def test_the_read_presents_every_fact_a_decision_must_bind(self):
         held = self.delivered()

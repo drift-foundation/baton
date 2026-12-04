@@ -128,6 +128,12 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
             live = [episodes.live_of(jobs, row['stage_id']) for row in rows]
             line = custody.inspect(control, authority_uuid=selected['authority_uuid'], work_id=stage['work_id'],
                                    attempt_ids=[one['attempt_id'] for one in live if one])
+            from baton_v12.worker_manager import implementation_recovery, frozen_output_of
+            recovered = implementation_recovery.current(control, line) if line is not None else None
+            if recovered is not None:
+                failed = frozen_output_of(control, recovered['attempt_id'])
+                if stage['kind'] != 'implementation' or failed is None or failed['disposition'] != 'unable':
+                    owner.refuse('the recovered input already belongs to its selected implementation successor')
             candidate, evidence = _inputs(candidate, evidence, line)
             profile = stage_execution._profile_of(configuration, None)
             if line is not None:
@@ -146,6 +152,14 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
                 custody.reviewable(control, line)
             selection = owner.request(jobs, authority, job_id, phase, operation_id=operation_id, actor=actor,
                                       body=body, candidate=candidate, evidence=evidence)
+        # Pending replay is still a new admission: current gates precede
+        # custody retention and Authority effects, not just episode insertion.
+        _settle_prior(configuration, jobs, control, rows, stage)
+        from baton_v12.job_manager import job_control, job_integration
+        job_control.refuse_closed(jobs._connection, job_id, 'owner Start', now=jobs._now(), stage_id=stage['stage_id'])
+        if job_integration.receipt_of(jobs, job_id) or job_integration.declined_of(jobs, job_id):
+            owner.refuse('Start cannot replace a final owner integration disposition')
+        recovery = _failed_input(configuration, jobs, control, authority, selection)
         # Use the declared outgoing implementation route for review. For
         # implementation reuse the original claim route, never an endpoint alias.
         implementation = next(row for row in rows if row['kind'] == 'implementation')
@@ -164,7 +178,7 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
         fixed = authority.assignment_of(stage['work_id'])
         custody.prove_assignment(control, fixed)
         custody.prepare(control, selection=selection, profile=stage_execution._profile_of(configuration, None),
-                        retention_policy_digest=configuration['retention_policy_digest'])
+                        retention_policy_digest=configuration['retention_policy_digest'], recovery=recovery)
         custody.discharge_review_gate(control, authority, selection, route, configuration['retention_policy_digest'],
             lambda participant: AuthorityPort(single_worker._AuthoritySession(authority.session(participant)), claim_signature))
         # Freeze the exact assignment operand before asking Authority, so a
@@ -176,6 +190,31 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
         authority.session(actor['participant']).start_phase({'work_id': stage['work_id'], 'operation_id': operation,
                                                            'to_route': route, 'expect': assigned['expect']})
         return owner.admit(jobs, control, authority, selection)
+
+
+def _failed_input(configuration, jobs, control, authority, selection):
+    from baton_v12.job_manager import failure_analysis
+    from baton_v12.worker_manager import failure_cause, frozen_output_of
+    if selection['stage_kind'] != 'implementation':
+        return None
+    prior = selection['prior'][selection['stage_id']]
+    original = prior['attempt_id']
+    frozen = frozen_output_of(control, original)
+    if frozen is None or frozen['disposition'] != 'unable':
+        return None
+    declaration = failure_cause.declaration_of(failure_cause.attempt_failure_cause_of(control, original))
+    if declaration is None or failure_cause.decode(declaration['declared_ending']) != (True, 'verification-failed'):
+        return None
+    failure = failure_analysis.classified_failure(control, original)
+    authorization = owner.recovery_authorization(jobs, authority, selection)
+    stage = next(row for row in submission.stages_of(jobs, selection['job_id']) if row['stage_id'] == selection['stage_id'])
+    operations = stopped_settlement._composed(configuration, jobs, control)
+    try:
+        return operations.recover_failed_input(stage=dict(stage, **prior), selection=selection, failure=failure,
+            authorization=authorization, profile=stage_execution._profile_of(configuration, None),
+            retention_policy_digest=configuration['retention_policy_digest'])
+    finally:
+        operations.close()
 
 
 def start(selector_path, *, job_id, phase, operation_id, body=None, candidate=None, evidence=(), clock):

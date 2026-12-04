@@ -152,6 +152,9 @@ class HandoffJobCase(composed.ComposedOneJobCase):
                                depends_on=[{"job_id": self.JOB_ID,
                                             "kind": "review"}])])
         job["control"] = {"profile": job_control.NATIVE_HANDOFF_PROFILE}
+        # This fixture selects the historical one-hour profile explicitly;
+        # current deployment defaults are independently versioned.
+        job['execution_limits'] = {'provider_turn_seconds': 3600}
         self.submission = dict(fixtures.submission(jobs=[job]),
                                schema=documents.SUBMISSION_CONTROL_SCHEMA)
         # THE CONFIGURED ROUTING AND THE EXPLICIT GRANT, composed by the

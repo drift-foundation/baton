@@ -289,6 +289,7 @@ class OwnerPhaseStart(native.HandoffJobCase):
             stages=[fixtures.stage('implementation', work),
                     fixtures.stage('review', work, depends_on=[{'job_id': 'job-b', 'kind': 'implementation'}])])
         job['control'] = self.submission['jobs'][0]['control']
+        job['execution_limits'] = self.submission['jobs'][0]['execution_limits']
         submission = dict(fixtures.submission('second-submission', jobs=[job]), schema=self.submission['schema'])
         submit(self.job, submission)
         with mock.patch.object(self, 'JOB_ID', 'job-b'), mock.patch.object(self, 'work', work), mock.patch.object(self, 'submission', submission):
@@ -1150,6 +1151,255 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.assertEqual(len(submission.job_rows(self.job)), 1)
         self.assertIsNone(frozen_output_of(self.control, original))
 
+    def failed_after_checkpoint(self):
+        from baton_v12.job_manager import sweep, scheduler
+        from baton_v12.worker_manager import attempts, review_cycles, frozen_output_of
+        old = self.completed_review('accepted')
+        selected = self.select(operation='second-producer')
+        self.engine.stopped = False
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        attempt = selected['attempt_id']
+        self.assertEqual(self.turn(self.control, 'implementation', attempt,
+            self.mounted(self.ops, 'implementation', attempt), edits={'harness.py': "raise SystemExit(7)\n"}), 0)
+        for _ in range(12):
+            sweep(self.job, self.ops, now=fixtures.NOW)
+        self.assertEqual(frozen_output_of(self.control, attempt)['disposition'], 'unable')
+        self.assertEqual(attempts.attempt_runtime_of(self.control, attempt)['execution_runtime'], 'destroyed')
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'released')
+        writer = review_cycles.writer_for_attempt(self.control, attempt_id=attempt,
+            generation=attempts.assignment_of(self.control, attempt)['generation'])
+        line = review_cycles.line_of(self.control, writer['line_id'])
+        self.ops.close()
+        return old, attempt, line
+
+    def test_failed_input_replays_original_refusal_and_preserves_both_heads(self):
+        from baton_v12.job_manager import owner_phase_start, job_integration
+        from baton_v12.worker_manager import review_cycles, implementation_recovery
+        from baton_v12.checkpoint_profiles import ProfileRefusal
+        from tools import owner_phase_start as cli
+        old, producer, line = self.failed_after_checkpoint()
+        checkpoint = review_cycles.checkpoint_of(self.control, old['checkpoint_id'])
+        verdict = review_cycles.verdict_of(self.control, old['verdict_id'])
+        profile = stage_execution._profile_of(self.composed_document(line_declared_base=self.base), None)
+        failed_head = profile.head_of(line['line_path'])
+        self.assertNotEqual(failed_head, checkpoint['evidence']['head'])
+        # Reproduce the predecessor refusal at the real checkpoint validator;
+        # only the new recovery composition is disabled for this first request.
+        with mock.patch.object(cli, '_failed_input', return_value=None):
+            with self.assertRaises(ProfileRefusal):
+                self.select(operation='recover-failure')
+        original = owner_phase_start.pending(self.job, self.JOB_ID)[0]
+        selected = self.select(operation='recover-failure')
+        recovered = selected['recovery_input']
+        self.assertEqual(selected['attempt_id'], original['attempt_id'])
+        self.assertEqual(recovered['failure']['attempt_id'], producer)
+        self.assertEqual(recovered['evidence']['head'], failed_head)
+        self.assertEqual(recovered['historical_checkpoint'], checkpoint)
+        self.assertEqual(recovered['failure']['verification']['status'], 7)
+        self.assertEqual(review_cycles.verdict_of(self.control, old['verdict_id']), verdict)
+        self.assertIsNone(review_cycles.integration_checkpoint(self.control, line['line_id']))
+        with self.assertRaises(ContractRefusal):
+            self.select('review', operation='premature-review')
+        self.assertEqual(self.select(operation='recover-failure'), selected)
+        self.engine.stopped = False
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        self.assertEqual(profile.head_of(line['line_path']), failed_head)
+        self.assertEqual(self.turn(self.control, 'implementation', selected['attempt_id'],
+            self.mounted(self.ops, 'implementation', selected['attempt_id']), edits={'harness.py': "print('corrected')\n"}), 0)
+        self.drive(self.job, self.ops, 'review', 'waiting')
+        self.finish_review(self.only_attempt(self.ops, 'review'), 'accepted')
+        current = review_cycles.integration_checkpoint(self.control, line['line_id'])
+        self.assertNotEqual(current['checkpoint_id'], old['checkpoint_id'])
+        profile.validate(line['line_path'], recovered['evidence'])
+        profile.validate(line['line_path'], checkpoint['evidence'])
+        self.assertEqual(review_cycles.verdict_of(self.control, old['verdict_id']), verdict)
+        self.assertEqual(implementation_recovery.of_operation(self.control, selected['operation_id']), recovered)
+        self.ops.close()
+        self.assertEqual(self.select(operation='recover-failure'), selected)
+
+    def test_failed_input_custody_refusals_leave_one_pending_intent_and_no_launch(self):
+        from baton_v12.job_manager import failure_analysis, owner_phase_start
+        from baton_v12.worker_manager import implementation_recovery, answered_recovery
+        from baton_v12.checkpoint_profiles import ProfileRefusal
+        old, producer, line = self.failed_after_checkpoint()
+        launches = len(self.engine.starts)
+        failure = failure_analysis.classified_failure(self.control, producer)
+        for key, value in [('authority_uuid', 'foreign'), ('work_id', 'foreign'), ('attempt_id', 'foreign'), ('generation', failure['generation'] + 1)]:
+            with self.subTest(foreign=key), mock.patch.object(failure_analysis, 'classified_failure', return_value=dict(failure, **{key: value})):
+                with self.assertRaises(ContractRefusal):
+                    self.select(operation='custody-negatives')
+        for name, body in [('scratch.txt', 'untracked'), ('harness.py', 'dirty')]:
+            path = Path(line['line_path'], name)
+            previous = path.read_bytes() if path.exists() else None
+            path.write_text(body)
+            try:
+                with self.subTest(dirty=name), self.assertRaises((ContractRefusal, ProfileRefusal)):
+                    self.select(operation='custody-negatives')
+            finally:
+                if previous is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(previous)
+        ignored = Path(line['line_path'], 'proposal', 'foreign.txt')
+        ignored.write_text('unsealed extra')
+        with self.assertRaises(ContractRefusal):
+            self.select(operation='custody-negatives')
+        ignored.unlink()
+        token = answered_recovery.unable_workspace_token(self.control, producer)
+        with mock.patch.object(answered_recovery, 'unable_workspace_token', return_value=dict(token, returned=False)):
+            with self.assertRaises(ContractRefusal):
+                self.select(operation='custody-negatives')
+        pending = owner_phase_start.pending(self.job, self.JOB_ID)
+        self.assertEqual(len(pending), 1)
+        self.assertIsNone(implementation_recovery.current(self.control, line))
+        self.assertEqual(len(self.engine.starts), launches)
+        result = self.select(operation='custody-negatives')
+        self.assertEqual(result['attempt_id'], pending[0]['attempt_id'])
+        self.assertEqual(len(self.engine.starts), launches)
+
+    def test_revoked_start_grant_after_routing_blocks_failed_input_admission(self):
+        from baton_v12.job_manager import owner_phase_start
+        self.failed_after_checkpoint()
+        admit = owner_phase_start.admit
+        def revoke_before_admission(store, custody, authority, selection):
+            authority.revoke_capability(native.OWNER, 'start-phase', scope=authority.project_work(self.work)['scope'])
+            return admit(store, custody, authority, selection)
+        launches = len(self.engine.starts)
+        with mock.patch.object(owner_phase_start, 'admit', side_effect=revoke_before_admission):
+            with self.assertRaisesRegex(ContractRefusal, 'authority'):
+                self.select(operation='revoked-after-route')
+        self.assertEqual(len(owner_phase_start.pending(self.job, self.JOB_ID)), 1)
+        self.assertEqual(len(self.engine.starts), launches)
+        with Authority.open(self.authority_path) as authority:
+            authority.grant_capability(native.OWNER, 'start-phase', scope=authority.project_work(self.work)['scope'])
+        receipt = self.select(operation='revoked-after-route')
+        self.assertEqual(self.select(operation='revoked-after-route'), receipt)
+
+    def test_failed_input_restart_cuts_converge_on_one_successor(self):
+        from baton_v12.job_manager import owner_phase_start
+        from baton_v12.worker_manager import implementation_recovery
+        from tools import owner_phase_start as cli
+        old, producer, line = self.failed_after_checkpoint()
+        original = cli.custody.prepare
+        with mock.patch.object(cli.custody, 'prepare', side_effect=RuntimeError('after retention')):
+            with self.assertRaises(RuntimeError):
+                self.select(operation='lost-reply')
+        pending = owner_phase_start.pending(self.job, self.JOB_ID)[0]
+        bound = implementation_recovery.of_operation(self.control, pending['operation_id'])
+        self.assertIsNotNone(bound)
+        def custody_cut(*args, **kwargs):
+            original(*args, **kwargs)
+            raise RuntimeError('after custody preparation')
+        with mock.patch.object(cli.custody, 'prepare', side_effect=custody_cut):
+            with self.assertRaises(RuntimeError):
+                self.select(operation='lost-reply')
+        with mock.patch.object(owner_phase_start, 'admit', side_effect=RuntimeError('after Authority routing')):
+            with self.assertRaises(RuntimeError):
+                self.select(operation='lost-reply')
+        original_admit = owner_phase_start.admit
+        def admission_cut(*args, **kwargs):
+            original_admit(*args, **kwargs)
+            raise RuntimeError('after admission')
+        with mock.patch.object(owner_phase_start, 'admit', side_effect=admission_cut):
+            with self.assertRaises(RuntimeError):
+                self.select(operation='lost-reply')
+        selected = self.select(operation='lost-reply')
+        self.assertEqual(selected['attempt_id'], pending['attempt_id'])
+        self.assertEqual(selected['recovery_input'], bound)
+        self.assertEqual(len(episodes.episodes_of(self.job, 'job-a/implementation')), 3)
+        self.assertEqual(len(episodes.episodes_of(self.job, 'job-a/review')), 3)
+        with self.assertRaises(ContractRefusal):
+            self.select(operation='lost-reply', body='changed')
+        self.engine.stopped = False
+        launches = len(self.engine.starts)
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        self.assertEqual(len(self.engine.starts), launches + 1)
+        self.ops.close()
+        self.assertEqual(self.select(operation='lost-reply'), selected)
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        self.assertEqual(len(self.engine.starts), launches + 1)
+
+    def test_failed_input_pending_expiry_and_cancellation_precede_retention(self):
+        from baton_v12.job_manager import cancellation, owner_phase_start
+        from baton_v12.worker_manager import implementation_recovery
+        from baton_v12.checkpoint_profiles import ProfileRefusal
+        from tools import owner_phase_start as cli
+        _, _, line = self.failed_after_checkpoint()
+        with mock.patch.object(cli, '_failed_input', return_value=None), self.assertRaises(ProfileRefusal):
+            self.select(operation='pending-failure')
+        launches = len(self.engine.starts)
+        with mock.patch.object(cli, '_failed_input', side_effect=AssertionError('expired input reached retention')):
+            with self.assertRaises(ContractRefusal):
+                cli.start(self.places['instance'], job_id=self.JOB_ID, phase='implementation', operation_id='pending-failure',
+                    clock=lambda: '2026-09-03T00:00:00.000Z')
+        cancellation.request(self.job, job_id=self.JOB_ID, reason='cancel pending recovery')
+        with mock.patch.object(cli, '_failed_input', side_effect=AssertionError('cancelled input reached retention')):
+            with self.assertRaises(ContractRefusal):
+                self.select(operation='pending-failure')
+        self.assertEqual(len(owner_phase_start.pending(self.job, self.JOB_ID)), 1)
+        self.assertIsNone(implementation_recovery.current(self.control, line))
+        self.assertEqual(len(self.engine.starts), launches)
+
+    def test_recovered_implementation_fails_again_without_inheriting_eligibility(self):
+        from baton_v12.job_manager import sweep, job_integration
+        from baton_v12.worker_manager import review_cycles
+        old, producer, line = self.failed_after_checkpoint()
+        first = self.select(operation='first-recovery')
+        self.engine.stopped = False
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        with self.assertRaises(ContractRefusal):
+            job_integration.accepted_candidate(self.job, self.JOB_ID, self.ops, self.control)
+        self.assertEqual(self.turn(self.control, 'implementation', first['attempt_id'],
+            self.mounted(self.ops, 'implementation', first['attempt_id']), edits={'harness.py': 'raise SystemExit(9)\n'}), 0)
+        for _ in range(12):
+            sweep(self.job, self.ops, now=fixtures.NOW)
+        self.assertIsNone(review_cycles.integration_checkpoint(self.control, line['line_id']))
+        self.ops.close()
+        with self.assertRaises(ContractRefusal):
+            self.select('review', 'failed-again-review')
+        second = self.select(operation='second-recovery')
+        self.assertEqual(second['recovery_input']['failure']['attempt_id'], first['attempt_id'])
+        self.assertEqual(second['recovery_input']['failure']['verification']['status'], 9)
+        self.assertEqual(first['recovery_input']['failure']['verification']['status'], 7)
+        self.assertEqual(second['recovery_input']['checkpoint_id'], old['checkpoint_id'])
+        profile = stage_execution._profile_of(self.composed_document(line_declared_base=self.base), None)
+        for record in (first['recovery_input'], second['recovery_input']):
+            profile.validate(line['line_path'], record['evidence'])
+        self.assertEqual(self.select(operation='first-recovery'), first)
+
+    def test_failed_input_equal_and_different_contenders_never_duplicate_admission(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from tools import owner_phase_start as cli
+        from baton_v12.worker_manager.workspaces import ManagerActive
+        _, _, line = self.failed_after_checkpoint()
+        def race(operations):
+            barrier = Barrier(2)
+            def invoke(operation):
+                barrier.wait(timeout=10)
+                try:
+                    return cli._start(self.places['instance'], job_id=self.JOB_ID, phase='implementation',
+                        operation_id=operation, clock=lambda: fixtures.NOW)
+                except (ManagerActive, ContractRefusal) as error:
+                    return type(error).__name__
+            with ThreadPoolExecutor(2) as pool:
+                return list(pool.map(invoke, operations))
+        results = race(['race-recovery', 'race-recovery'])
+        winner = next(value for value in results if isinstance(value, dict))
+        self.assertEqual(self.select(operation='race-recovery'), winner)
+        results = race(['race-recovery', 'different-recovery'])
+        # The original operation replays. The other cannot claim the typed
+        # input reserved for the first successor before it has produced output.
+        self.assertEqual(results[0], winner)
+        self.assertFalse(isinstance(results[1], dict))
+        self.assertEqual(len(episodes.episodes_of(self.job, 'job-a/implementation')), 3)
+        self.assertEqual(len(episodes.episodes_of(self.job, 'job-a/review')), 3)
+
     def test_concurrent_installed_callers_replay_after_restart_and_second_start_is_fresh(self):
         import subprocess
         import sys
@@ -1346,6 +1596,90 @@ class InstalledFieldShape(unittest.TestCase):
         self.assertNotEqual(checkpoint['evidence']['head'], head)
         self.assertEqual(len(submission.job_rows(case.jobs)), 1)
         self.assertEqual(publication_recovery.decision_of(case.jobs, 'oversized-approval'), approval)
+
+
+from tests.tools import test_design_approval as design_fixture
+
+
+class FailedCodeRecovery(design_fixture.DesignApprovalCase):
+    def initial_configuration(self):
+        given = super().initial_configuration()
+        with Authority.open(self.authority_path) as authority:
+            for index in range(6):
+                role = 'implementation' if index < 3 else 'review'
+                participant = 'baton.extra-' + str(index)
+                principal = 'principal:extra-' + str(index)
+                authority.bind_endpoint(participant, principal)
+                authority.add_route_handler('impl' if role == 'implementation' else 'rview', participant)
+                worker = self.worker(role, participant=participant, principal=principal)
+                worker['worker_id'] = 'zz-extra-' + str(index)
+                given['workers'].append(worker)
+        return given
+
+    def worker_of(self, composed, role):
+        return next(one['operations']._worker for one in composed.workers if one['worker_id'] == role + '-worker')
+
+    def test_nine_worker_failed_code_keeps_approved_design_and_scope(self):
+        from baton_v12.job_manager import design_approval, scheduler, sweep
+        from baton_v12.worker_manager import attempts, review_cycles
+        from tools import stopped_settlement, stack_command
+        from contextlib import redirect_stdout
+        held = self.reviewed_design()
+        self.assertEqual(len(self.created_configuration['workers']), 9)
+        self.assertEqual(len({w['deployment']['principal'] for w in self.created_configuration['workers']}), 9)
+        self.assignment['verification'] = ['python3', 'harness.py']
+        receipt = self.approve()
+        self.resumed(held)
+        producer = held.resumed
+        self.assertEqual(self.turn(held.control, 'implementation', producer, held.resumed_roots,
+            edits={'harness.py': 'raise SystemExit(7)\n'}), 0)
+        for _ in range(12):
+            sweep(held.job, held.composed, now=fixtures.NOW)
+        self.assertEqual(scheduler.allocation_of(held.job, producer)['allocation_state'], 'released')
+        state = design_approval.continuation(held.job, self.job_id)
+        verdict = review_cycles.verdict_of(held.control, receipt['design']['verdict_id'])
+        producer_assignment = attempts.assignment_of(held.control, producer)
+        self.assertEqual(producer_assignment['participant'], self.config['participant'])
+        self.assertEqual(producer_assignment['principal'], self.config['principal'])
+        held.composed.close()
+        def compose(configuration, jobs, control):
+            return stage_execution.operations_from(configuration, jobs, control, engine_run=self.engine,
+                credential_provider=lambda *_: self.secret, clock=lambda: fixtures.NOW, checkout=self.checkout)
+        original_engine = type(self.engine).__call__
+        def engine_run(engine, argv, **kwargs):
+            if argv[1] == 'ps' and argv[-1] == '{{.ID}}':
+                return engine.answer(stdout='')
+            return original_engine(engine, argv, **kwargs)
+        with mock.patch.object(type(self.engine), '__call__', engine_run), mock.patch.object(stopped_settlement, '_composed', side_effect=compose):
+            output = io.StringIO()
+            with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), redirect_stdout(output):
+                self.assertEqual(stack_command.main(['manager', 'start-phase', '--instance', self.places['instance'],
+                    '--job', self.job_id, '--phase', 'implementation', '--operation', 'resume-code']), 0)
+            selected = json.loads(output.getvalue())
+        self.assertEqual(selected['recovery_input']['authority_context']['design'], state)
+        self.assertEqual(design_approval.continuation(held.job, self.job_id), state)
+        self.assertEqual(review_cycles.verdict_of(held.control, receipt['design']['verdict_id']), verdict)
+        self.reconnected(held)
+        self.drive(held.job, held.composed, 'implementation', 'waiting')
+        new = selected['attempt_id']
+        allocated = scheduler.allocation_of(held.job, new)
+        self.assertEqual(allocated['worker_id'], 'implementation-worker')
+        fixed = attempts.assignment_of(held.control, new)
+        self.assertEqual((fixed['participant'], fixed['principal']), (producer_assignment['participant'], producer_assignment['principal']))
+        self.assertEqual(self.turn(held.control, 'implementation', new, self.mounted(held.composed, 'implementation', new),
+            edits={'harness.py': "print('corrected approved code')\n"}), 0)
+        self.assertTrue(any('Implement the approved design.' in prompt for prompt in self.prompts))
+        self.drive(held.job, held.composed, 'review', 'waiting')
+        reviewed = episodes.live_of(held.job, self.job_id + '/review')['attempt_id']
+        reviewer = attempts.assignment_of(held.control, reviewed)
+        self.assertNotEqual(reviewer['principal'], fixed['principal'])
+        self.assertEqual(self.turn(held.control, 'review', reviewed, self.mounted(held.composed, 'review', reviewed),
+            edits={'review-report.json': json.dumps({'schema': 'baton.review-report/1', 'verdict': 'accepted', 'findings': 'corrected code independently checked'})}), 0)
+        self.drive(held.job, held.composed, 'review', 'completed')
+        accepted = review_cycles.integration_checkpoint(held.control, receipt['design']['line_id'])
+        self.assertNotEqual(accepted['verdict_id'], verdict['verdict_id'])
+        self.assertEqual(design_approval.continuation(held.job, self.job_id), state)
+        self.assertEqual(review_cycles.verdict_of(held.control, receipt['design']['verdict_id']), verdict)
 
 
 class ExactInputs(unittest.TestCase):

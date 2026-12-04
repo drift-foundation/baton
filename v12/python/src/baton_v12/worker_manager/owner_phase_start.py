@@ -50,11 +50,18 @@ def prove_assignment(store, assignment):
 
 
 def reviewable(store, line):
+    from . import implementation_recovery
+    if line is not None and implementation_recovery.current(store, line) is not None:
+        refuse('recovered implementation input is not a review checkpoint')
     if line is None or line['current_checkpoint_id'] is None:
         refuse('review requires a retained verified publication')
+    checkpoint = review_cycles.checkpoint_of(store, line['current_checkpoint_id'])
+    latest = store._connection.execute('SELECT writer_id FROM line_writers WHERE line_id=? ORDER BY rowid DESC LIMIT 1', (line['line_id'],)).fetchone()
+    if latest is not None and latest['writer_id'] != checkpoint['writer_id']:
+        refuse('review cannot reuse a historical checkpoint after an unpublished writer')
 
 
-def prepare(store, *, selection, profile, retention_policy_digest):
+def prepare(store, *, selection, profile, retention_policy_digest, recovery=None):
     _upgrade_verdicts(store)
     kind = 'review-line.owner-start'
     operation = kind + ':' + selection['operation_id']
@@ -98,7 +105,7 @@ def prepare(store, *, selection, profile, retention_policy_digest):
             candidate={key: candidate[key] for key in ('base', 'head')}, retention_policy_digest=retention_policy_digest)
         line = review_cycles.line_of(store, checkpoint['line_id'])
     checkpoint = None if line['current_checkpoint_id'] is None else review_cycles.checkpoint_of(store, line['current_checkpoint_id'])
-    if candidate is not None:
+    if candidate is not None and recovery is None:
         if checkpoint is None or any(checkpoint['evidence'][key] != candidate[key] for key in ('base', 'head')):
             refuse('selected candidate differs from the retained checkpoint')
         writer = review_cycles.writer_of(store, checkpoint['writer_id'])
@@ -108,7 +115,11 @@ def prepare(store, *, selection, profile, retention_policy_digest):
         refuse('review requires a verified published checkpoint')
     if line['state'] not in ('idle', 'correction-ready', 'review-ready', 'rejected', 'held', 'accepted'):
         refuse('the retained line is not available for the selected phase')
-    if checkpoint is not None:
+    if recovery is not None:
+        if recovery['line_id'] != line['line_id'] or recovery['attempt_id'] != selection['attempt_id']:
+            refuse('recovered input belongs to another line or successor')
+        profile.validate_recovery_input(line['line_path'], recovery['evidence'], residue=recovery['protocol_residue'])
+    elif checkpoint is not None:
         profile.validate(line['line_path'], checkpoint['evidence'], current=True)
     before = line['state']
     target = ('review-ready' if phase == 'review' else 'correction-ready' if checkpoint else 'idle')

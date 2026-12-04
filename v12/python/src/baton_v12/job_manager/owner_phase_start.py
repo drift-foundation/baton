@@ -77,6 +77,20 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
         for decision in publication_recovery.decisions_for(store, job_id):
             if publication_recovery.admission_of(store, decision['decision_id']) is not None or any(row['job_id'] == publication_recovery.recovery_job_id(decision['decision_id']) for row in submission.job_rows(store)):
                 refuse('a publication recovery already admitted a successor')
+        from . import failure_analysis, retained_recovery
+        import json
+        for row in connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed'", (retained_recovery.SUCCESSOR_INTENT_KIND,)):
+            intent = json.loads(row['result'])
+            if intent['prior_job_id'] != job_id:
+                continue
+            failure = failure_analysis.failure_of(store, intent['failure_key'])
+            if failure is None:
+                refuse('verification recovery reservation lacks its retained failure')
+            selectors = failure['selectors']
+            producer = current_episode(store, failure['stage_id'])
+            if (retained_recovery.successor_of(store, intent['decision_id']) is None or producer is None
+                    or producer['attempt_id'] == selectors['attempt_id']):
+                refuse('a verification recovery already reserved a successor')
         advances = [row for row in rows if row['stage_id'] == stage['stage_id'] or
                     stage['kind'] == 'implementation' and row['kind'] == 'review']
         prior = {row['stage_id']: current_episode(store, row['stage_id']) for row in advances}
@@ -101,6 +115,18 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
     return store.transact(operation + ':intent', INTENT, job_signature(INTENT, operands), reserve)
 
 
+def recovery_authorization(jobs, authority, selection):
+    import json
+    from . import creation, design_approval
+    approval = design_approval.eligible(jobs, selection['job_id']) if design_approval.selected(jobs, selection['job_id']) else None
+    created = creation.created_job_of(jobs, selection['job_id'])
+    scope = approval['receipt']['assignment']['scope'] if approval else json.loads(created['resolution']).get('scope') if created else None
+    return dict(actor=selection['actor'], scope=authority.project_work(selection['work_id'])['scope'],
+        scope_paths=scope['work'] + scope['tests'] if scope else None,
+        job=submission.job_of(jobs, selection['job_id']), creation=created,
+        design=approval, rulings=design_approval.rulings(jobs, selection['job_id']))
+
+
 def admit(store, custody, authority, selection):
     """Publish fresh episodes atomically after the installed custody preflight.
 
@@ -119,10 +145,17 @@ def admit(store, custody, authority, selection):
     if (intent is None or intent['state'] != 'committed' or json.loads(intent['result']) != selection
             or prepared is None or prepared['state'] != 'committed' or routed is None):
         refuse('Start has no exact committed selection, custody preparation and Authority routing')
+    from ..worker_manager import implementation_recovery
+    recovered = implementation_recovery.of_operation(custody, operation)
 
     def advance(connection):
         now = store._now()
         job_control.refuse_closed(connection, selection['job_id'], 'owner Start', now=now, stage_id=selection['stage_id'])
+        if recovered is not None:
+            context = recovery_authorization(store, authority, selection)
+            if (context != recovered['authority_context'] or
+                    not authority.holds_capability(selection['actor']['participant'], 'start-phase', scope=context['scope'])):
+                refuse('recovery authority or approved scope changed before Start admission')
         for stage_id, prior in selection['prior'].items():
             current = current_episode(store, stage_id)
             if current != prior:
@@ -137,7 +170,10 @@ def admit(store, custody, authority, selection):
             connection.execute('INSERT INTO episodes(stage_id,episode,offer_id,attempt_id,opened_at,incarnation) VALUES(?,?,?,?,?,?)',
                                (stage_id, number, offer, attempt, now, store.incarnation))
             opened[stage_id] = dict(episode=number, attempt_id=attempt, offer_id=offer)
-        return dict(selection, opened=opened, admitted_at=now)
+        result = dict(selection, opened=opened, admitted_at=now)
+        if recovered is not None:
+            result['recovery_input'] = recovered
+        return result
     return store.transact(operation, KIND, selection['signature'], advance)
 
 

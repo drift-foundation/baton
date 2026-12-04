@@ -2010,6 +2010,10 @@ def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
                                  kind="review-line.grant-writer")
     if found:
         return result
+    from . import implementation_recovery
+    recovered = implementation_recovery.writer_input(store, line, attempt_id)
+    if recovered is not None:
+        profile.validate_recovery_input(line['line_path'], recovered['evidence'], residue=recovered['protocol_residue'])
     if line["state"] == "idle":
         if based_checkpoint_id is not None:
             raise ContractRefusal("refused", "precondition",
@@ -2022,7 +2026,8 @@ def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
         if checkpoint["line_id"] != line_id or checkpoint["state"] != "frozen":
             raise ContractRefusal("integrity", "schema",
                                   "a correction checkpoint is not this line's frozen checkpoint")
-        profile.validate(line["line_path"], checkpoint["evidence"], current=True)
+        if recovered is None:
+            profile.validate(line["line_path"], checkpoint["evidence"], current=True)
     else:
         raise ContractRefusal("refused", "precondition",
                               f"line state {line['state']!r} does not admit a writer")
@@ -2052,6 +2057,8 @@ def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
                 f"and has recorded no completion, so those roots are being deleted and are not "
                 f"granted until it is reconciled")
         current = line_of(store, line_id)
+        if implementation_recovery.writer_input(store, current, attempt_id) != recovered:
+            raise ContractRefusal('refused', 'precondition', 'writer recovery input changed during admission')
         if current["state"] not in ("idle", "correction-ready"):
             raise ContractRefusal("refused", "precondition",
                                   "the line acquired another active attachment")
@@ -2787,6 +2794,9 @@ def attach_review(store, *, checkpoint_id, attempt_id, generation,
             or line["current_checkpoint_id"] != checkpoint_id:
         raise ContractRefusal("refused", "precondition",
                               "review attaches only to the current review-ready checkpoint")
+    from . import implementation_recovery
+    if implementation_recovery.current(store, line) is not None:
+        raise ContractRefusal('refused', 'precondition', 'recovered input is not eligible for review')
     if store._connection.execute(
             "SELECT 1 FROM line_writers WHERE line_id = ? AND state = 'active'",
             (line["line_id"],)).fetchone() is not None:
@@ -4906,6 +4916,9 @@ def settle_restoration_execution(store, *, attempt_id, generation, profile,
 
 def integration_checkpoint(store, line_id):
     line = line_of(store, line_id)
+    from . import implementation_recovery
+    if implementation_recovery.current(store, line) is not None:
+        return None
     eligibility_row = store._connection.execute(
         "SELECT * FROM integration_eligibility WHERE line_id = ?", (line_id,)
     ).fetchone()

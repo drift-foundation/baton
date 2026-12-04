@@ -469,6 +469,43 @@ class GitCheckpointProfile:
             self._run(git + ["fsck", "--connectivity-only", "--no-dangling", head], "retained proposal connectivity")
         return head
 
+    def validate_recovery_input(self, repository, evidence, *, residue=None):
+        from .contracts import digest_of_bytes
+        import stat
+        self.validate(repository, evidence, current=True)
+        ignored = self._run(['git', '-C', repository, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z'], 'ignored recovery input').split('\0')
+        if set(filter(None, ignored)) != set(residue or {}):
+            raise ProfileRefusal('recovered input contains unaccounted ignored output')
+        for relative, expected in (residue or {}).items():
+            place = os.path.join(repository, relative)
+            if os.path.realpath(place) != place:
+                raise ProfileRefusal('recovered protocol output path changed')
+            descriptor = os.open(place, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(descriptor, 'rb') as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    raise ProfileRefusal('recovered protocol output is not a regular file')
+                measured = digest_of_bytes(source.read())
+            if measured != expected:
+                raise ProfileRefusal('recovered protocol output changed')
+        return evidence
+
+    def validate_recovery_scope(self, repository, *, entry, head, scope):
+        paths = filter(None, self._run(diff_vector(repository, entry, head), 'recovery scope').split('\0'))
+        if any(not any(path == root or path.startswith(root + '/') for root in scope) for path in paths):
+            raise ProfileRefusal('failed producer changed paths outside the admitted implementation scope')
+
+    def retain_recovery_input(self, repository, *, identity, base, head, residue=None):
+        if self.head_of(repository) != head:
+            raise ProfileRefusal('recovery input differs from its sealed head')
+        reference = checkpoint_ref('input-' + identity, 1)
+        # A stable, separate source-owner ref retains the object graph. It is
+        # not a published checkpoint, and an interrupted retry cannot move it.
+        existing = self._run(['git', '-C', repository, 'for-each-ref', '--format=%(objectname)', reference], 'recovery retention read').strip()
+        if existing and existing != head:
+            raise ProfileRefusal('recovery retention already names another head')
+        evidence = self.freeze(repository, line_id='input-' + identity, revision=1, declared_base=base)
+        return self.validate_recovery_input(repository, evidence, residue=residue)
+
     def freeze(self, repository, *, line_id, revision, declared_base):
         repository = _path(repository, "a private line repository")
         base = check_declared_base(declared_base)

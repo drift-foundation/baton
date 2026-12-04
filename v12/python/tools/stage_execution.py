@@ -5673,6 +5673,15 @@ class StageExecution:
             operands = {"expect": assignment, "operation_id": operation}
             _authority_read("settled assignment release", lambda: self.authority.session(assignment["participant"]).end(operands))
 
+    def recover_failed_input(self, *, stage, **arguments):
+        recorded = allocation_of(self.pooled.store, stage['attempt_id'])
+        if recorded is None or recorded['allocation_state'] != 'released' or any(stage[key] != recorded[key] for key in ('stage_id', 'episode')):
+            _refuse('failed input requires its original released allocation', category='refused', code='precondition')
+        worker = next((one['operations'] for one in self.workers if one['worker_id'] == recorded['worker_id']), None)
+        if worker is None:
+            _refuse('failed input worker is no longer configured', category='refused', code='precondition')
+        return worker.recover_failed_input(stage=stage, **arguments)
+
     def settle_ended_attempt(self, *, stage, retire_stopped=False):
         recorded = allocation_of(self.pooled.store, stage["attempt_id"])
         if recorded is None or any(stage[key] != recorded[key] for key in ("stage_id", "episode")) or stage["kind"] != recorded["lane"]:

@@ -1132,7 +1132,7 @@ def decide(store, control, *, key, decision_id, disposition, authorization,
         # an EXPIRY is deliberately not a refusal: the contract keeps expired
         # original deadlines expired and unchanged and gives the successor its
         # own admission and its own clocks.
-        _refuse_cancelled(store._connection, failure["job_id"],
+        _refuse_cancelled(store, failure,
                           "an approved recovery decision")
         job_control.refuse_uncertain(store._connection, failure["job_id"],
                                      "a recovery decision about it",
@@ -1169,7 +1169,7 @@ def decide(store, control, *, key, decision_id, disposition, authorization,
             # conflicting successors".
             _fenced_decision(connection, store, key, decision_id,
                              stages=selected, lineage=held)
-            _refuse_cancelled(connection, failure["job_id"],
+            _refuse_cancelled(store, failure,
                               "an approved recovery decision")
         return record
 
@@ -1177,7 +1177,7 @@ def decide(store, control, *, key, decision_id, disposition, authorization,
                           job_signature(DECISION_KIND, operands), act)
 
 
-def _refuse_cancelled(connection, job_id, what):
+def _refuse_cancelled(store, failure, what):
     """An EXPLICIT cancellation refuses; a reached deadline does not.
 
     THE TWO TRIGGERS ARE TWO FACTS and the contract treats them differently.
@@ -1189,7 +1189,16 @@ def _refuse_cancelled(connection, job_id, what):
     own wall -- refusing on that would make the whole recovery unreachable in
     its own commonest case, while refusing on a cancellation is the ruling.
     """
-    held = cancellation.fenced(connection, job_id)
+    from . import owner_phase_start
+    job_id = failure["job_id"]
+    if owner_phase_start.pending(store, job_id):
+        _refuse("pending owner Start fences verification recovery for this Job")
+    failed = failure["selectors"]
+    for start in owner_phase_start.selections(store, job_id):
+        prior = start["prior"].get(failure["stage_id"])
+        if prior is not None and prior["attempt_id"] == failed["attempt_id"]:
+            _refuse("owner Start already replaced the failed attempt")
+    held = cancellation.fenced(store._connection, job_id)
     if held is not None and held.get("trigger", "operator") == "operator":
         _refuse(f"Job {name_value(job_id)} was cancelled at "
                 f"{held['requested_at']} ({held['reason']}); {what} is not "
@@ -1543,7 +1552,7 @@ def admit_successor(store, control, *, decision_id, exclusion,
 
     admitted_at = boundaries.instant(now if now is not None else store._now(),
                                      "a successor admission instant")
-    fence = _refuse_cancelled(store._connection, prior["job_id"],
+    fence = _refuse_cancelled(store, failure,
                               "a retained-recovery successor")
     job_control.refuse_uncertain(store._connection, prior["job_id"],
                                  "a retained-recovery successor of it",
@@ -1961,7 +1970,7 @@ def _reserved(store, operands, decision, *, candidate, bounds, document):
     intended = job_signature("submission.record", document)
 
     def act(connection):
-        _refuse_cancelled(connection, operands["prior_job_id"],
+        _refuse_cancelled(store, failure_analysis.failure_of(store, operands["failure_key"]),
                           "a retained-recovery successor")
         job_control.refuse_uncertain(connection, operands["prior_job_id"],
                                      "a retained-recovery successor of it",

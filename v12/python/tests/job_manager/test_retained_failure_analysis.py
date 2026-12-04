@@ -196,6 +196,7 @@ class AnalysisCase(driver.ReviewResultCase):
             return {"schema": documents.SUBMISSION_SCHEMA,
                     "submission_id": "sub-1", "jobs": [held]}
         held["control"] = {"profile": profile}
+        held['execution_limits'] = {'provider_turn_seconds': job_control.PROFILES[profile]['provider_turn_seconds']}
         return {"schema": documents.SUBMISSION_CONTROL_SCHEMA,
                 "submission_id": "sub-1", "jobs": [held]}
 
@@ -409,10 +410,10 @@ class AnalysisCase(driver.ReviewResultCase):
                          else self.declaration),
             now=now if now is not None else NOW)
 
-    def whole_path(self, *, number=1, report=None, store=None):
+    def whole_path(self, *, number=1, report=None, store=None, attempt_id=None):
         """Observe, dispatch, analyse and deliver -- the ordinary outcome."""
         store = store if store is not None else self.jobs
-        failed = self.failed_attempt(number)
+        failed = self.failed_attempt(number, attempt_id=attempt_id)
         seen = self.observed(failed, store=store)
         key = seen["failure"]["failure_key"]
         document = report if report is not None else analysis_report(
