@@ -28,7 +28,7 @@ class HostComposition(unittest.TestCase):
         self.addCleanup(self.room.cleanup)
         self.root = Path(self.room.name)
         self.control = ControlStore.open(str(self.root / "control.sqlite3"), incarnation="fixture", clock=lambda: "2026-12-04T00:00:00.000Z")
-        self.addCleanup(self.control.close)
+        self.addCleanup(lambda: self.control.close())
         for name in ("repo", "proposal", "source", "evidence", "locks", "runtime"):
             (self.root / name).mkdir(mode=0o700)
         self.repo = self.root / "repo"
@@ -152,6 +152,120 @@ class HostComposition(unittest.TestCase):
             self.lost = False
             raise ContractRefusal("ambiguous", "operation", "simulated lost stream")
 
+    def response_adapter(self):
+        """Simulated HTTP transport, real DockerAPI response classification."""
+        fixture = self
+        self.http_statuses = []
+        self.crash_after_stop = False
+        class Connection:
+            def __init__(self, *args):
+                pass
+
+            def request(self, method, path, body=None, headers=None):
+                self.method, self.path = method, path
+                self.body = None if body is None else json.loads(body)
+
+            def getresponse(self):
+                stopped = "/stop?" in self.path
+                already = stopped and fixture.container["State"]["Running"] is False
+                value = fixture.call(self.method, self.path, self.body)
+                status = 304 if already else 204 if stopped else 200
+                fixture.http_statuses.append((self.method, self.path, status))
+                if stopped and fixture.crash_after_stop:
+                    fixture.crash_after_stop = False
+                    raise RuntimeError("simulated restart after Docker stopped, before reply")
+                return SimpleNamespace(status=status, read=lambda size: b"" if stopped else json.dumps(value).encode())
+
+            def close(self):
+                pass
+        mock.patch.object(private_verifier_engine, "UnixConnection", Connection).start()
+        api = private_verifier_engine.DockerAPI("/simulated/docker.sock")
+        api.start_exec = self.start_exec
+        self.service.engine.api = self.service.resources.api = api
+
+    def reopen(self):
+        self.control.close()
+        self.control = ControlStore.open(str(self.root / "control.sqlite3"), incarnation="restarted", clock=lambda: "2026-12-04T00:00:02.000Z")
+        old = self.service
+        self.service = private_verifier_storage.compose(self.control, source_root=str(self.root / "source"),
+            evidence_root=str(self.root / "evidence"), lock_root=str(self.root / "locks"),
+            admission_for=lambda attempt: copy.deepcopy(self.admission), admitted=lambda request: True,
+            provisioner=self, api=old.engine.api, uid=65532, gid=65532)
+        self.service.engine.clock = lambda: 1796342402
+
+    def test_http_304_cancel_completion_and_restart_settle_once(self):
+        self.response_adapter()
+        self.cancel_during_command = True
+        with mock.patch.object(tokens, "returned", wraps=tokens.returned) as returned:
+            with self.assertRaises(ContractRefusal):
+                self.verify()
+            request = self.service.custody.source._record("producer")["request"]
+            result = self.service._result(request)
+            self.assertTrue(result["cancelled"])
+            self.assertEqual(result["exit_status"], 0)
+            retained = self.service.custody.read_streams(request, result)
+            self.reopen()
+            self.assertEqual(self.service.advance(request), result)
+            self.assertEqual(self.service.custody.read_streams(request, result), retained)
+            with self.assertRaises(ContractRefusal):
+                self.service.review_handoff(request)
+            self.assertEqual(returned.call_count, 1)
+        self.assertEqual(len(self.created), 1)
+        self.assertEqual(len(self.execs), 2)
+        self.assertIn(304, [entry[2] for entry in self.http_statuses])
+
+    def test_http_stop_reply_loss_reopens_and_replays_without_command(self):
+        self.response_adapter()
+        self.cancel_during_command = True
+        self.crash_after_stop = True
+        with self.assertRaises(RuntimeError):
+            self.verify()
+        request = self.service.custody.source._record("producer")["request"]
+        lease = self.service.resources.lease(request)
+        self.assertFalse(tokens.token_of(self.control, lease["domain"], lease["generation"])["returned"])
+        self.reopen()
+        with mock.patch.object(tokens, "returned", wraps=tokens.returned) as returned:
+            result = self.service.advance(request)
+            self.assertTrue(result["cancelled"])
+            self.assertEqual(self.service.advance(request), result)
+            self.assertEqual(returned.call_count, 1)
+        self.assertEqual(len(self.created), 1)
+        self.assertEqual(len(self.execs), 2)
+        self.assertIn(304, [entry[2] for entry in self.http_statuses])
+
+    def test_http_304_uncertain_or_foreign_inspection_keeps_token_held(self):
+        self.response_adapter()
+        self.cancel_during_command = True
+        self.crash_after_stop = True
+        with self.assertRaises(RuntimeError):
+            self.verify()
+        request = self.service.custody.source._record("producer")["request"]
+        runtime = self.service._read(request, "runtime")
+        lease = self.service.resources.lease(request)
+        original = copy.deepcopy(self.container)
+        variants = [None, {}, dict(original, Id="foreign")]
+        for state in ({}, {"Running": True, "Status": "running"}, {"Running": False, "Status": "created"}, {"Running": False, "Status": "paused"}):
+            variants.append(dict(original, State=state))
+        for key in ("baton.verifier.request", "baton.verifier.operation"):
+            value = copy.deepcopy(original)
+            value["Config"]["Labels"][key] = "foreign"
+            variants.append(value)
+        original_call = self.call
+        for value in variants:
+            with self.subTest(observation=value):
+                def call(method, path, body=None):
+                    if method == "GET" and path.endswith("/json"):
+                        return value
+                    return original_call(method, path, body)
+                with mock.patch.object(self, "call", side_effect=call):
+                    with self.assertRaises(ContractRefusal):
+                        self.service.engine.stop(request, runtime)
+                self.assertFalse(tokens.token_of(self.control, lease["domain"], lease["generation"])["returned"])
+                self.assertIsNone(self.service._result(request))
+                with self.assertRaises(ContractRefusal):
+                    tokens.acquire(self.control, lease["domain"], operation="conflicting", execution="other", permission=lease["permission"])
+        self.assertEqual(len(self.execs), 2)
+
     def verify(self):
         return self.service.verify_candidate(attempt_id="producer", held=self.held)
 
@@ -265,3 +379,24 @@ class HostComposition(unittest.TestCase):
         self.assertEqual(recovered["seal"], failed["result"]["seal"])
         self.assertEqual(runner.run_managed(held=held, candidate=candidate, context=context, ceiling=60), answer)
         self.assertEqual(len(self.execs), 4)
+
+
+class DockerResponses(unittest.TestCase):
+    def test_304_is_stop_specific_and_other_errors_remain_closed(self):
+        api = private_verifier_engine.DockerAPI("/simulated/docker.sock")
+        for method, path, status in (("POST", "/containers/exact/stop?t=30", 304),
+                ("POST", "/containers/exact/start", 304), ("GET", "/containers/exact/json", 304),
+                ("POST", "/exec/exact/start", 304), ("POST", "/containers/exact/stop?t=30", 409),
+                ("POST", "/containers/exact/stop?t=30", 500), ("POST", "/containers/exact/stop?t=30", 404)):
+            with self.subTest(method=method, path=path, status=status):
+                connection = mock.Mock()
+                connection.getresponse.return_value = SimpleNamespace(status=status, read=lambda size: b"")
+                with mock.patch.object(private_verifier_engine, "UnixConnection", return_value=connection):
+                    if status == 404:
+                        self.assertIsNone(api.call(method, path))
+                    elif status == 304 and "/stop?" in path:
+                        self.assertEqual(api.call(method, path), {})
+                    else:
+                        with self.assertRaises(ContractRefusal):
+                            api.call(method, path)
+                connection.close.assert_called_once()

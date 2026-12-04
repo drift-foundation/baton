@@ -8,6 +8,7 @@ This adapter is manager-side only and never mounted into the verifier.
 import http.client
 import json
 import os
+import re
 import socket
 import time
 from urllib.parse import quote
@@ -48,6 +49,10 @@ class DockerAPI:
             data = response.read(1 << 20)
             if response.status == 404:
                 return None
+            # Docker reports an already stopped container as 304. This is an
+            # acknowledgement only, and applies exclusively to the stop POST.
+            if response.status == 304 and method == "POST" and re.fullmatch(r"/containers/[^/?]+/stop\?t=[0-9]+", path):
+                return {}
             if response.status not in (200, 201, 204):
                 contract.refuse("Docker refused the verifier operation", "operation")
             return json.loads(data) if data else {}
@@ -182,7 +187,17 @@ class Engine:
             contract.refuse("reconciled Docker runtime has another request", "operation-collision")
         runtime = {"id": observed["Id"]}
         self._write(request, "runtime", runtime)
-        tokens.bind_container(self.control, lease, runtime["id"], launch=request["identity"]["operation"])
+        current = tokens.token_of(self.control, lease["domain"], lease["generation"])
+        if (current is None or current["owner"] != lease["owner"]
+                or current["operation"] != request["identity"]["operation"]
+                or current["execution"] != request["identity"]["attempt"]):
+            contract.refuse("reconciled verifier has another resource owner", "operation-collision")
+        # Read an existing binding during cancellation recovery. Replaying the
+        # acting bind operation after a settlement fence correctly refuses.
+        if current["container"] is None:
+            tokens.bind_container(self.control, lease, runtime["id"], launch=request["identity"]["operation"])
+        elif current["container"] != runtime["id"] or current["launch"] != request["identity"]["operation"]:
+            contract.refuse("reconciled verifier differs from its bound runtime", "operation-collision")
         # A create/start reply loss never dispatches start again. Recovery can
         # observe a running/exited exact runtime; a created-only runtime holds.
         if observed["State"]["Status"] == "created":
@@ -242,12 +257,23 @@ class Engine:
         if prepared["exit_status"] == 0 and not prepared.get("interrupted"):
             env["PYTHONPATH"] = ":".join("/work/view/" + request["command"]["cwd"] + "/" + p for p in request["command"]["import_roots"])
             command = self._exec(request, runtime, "command", request["command"]["argv"], "/work/view/" + request["command"]["cwd"], env, request["limits"]["command_seconds"])
-        self.stop(request, runtime)
-        observed = self.api.call("GET", "/containers/" + runtime["id"] + "/json")
-        if observed is None or observed["State"]["Running"] is not False:
-            contract.refuse("verifier runtime cessation is unknown", "operation")
+        observed = self.stop(request, runtime)
         return self.storage.result(request, runtime, prepared=prepared, command=command, container=observed)
 
     def stop(self, request, runtime):
         self._write(request, "stop-intent", {"runtime": runtime})
-        self.api.call("POST", "/containers/" + runtime["id"] + "/stop?t=" + str(request["limits"]["shutdown_seconds"]), timeout=request["limits"]["shutdown_seconds"] + 5)
+        path = "/containers/" + quote(runtime["id"], safe="")
+        reply = self.api.call("POST", path + "/stop?t=" + str(request["limits"]["shutdown_seconds"]), timeout=request["limits"]["shutdown_seconds"] + 5)
+        if reply is None:
+            contract.refuse("verifier stop runtime is missing; cessation is held", "operation")
+        observed = self.api.call("GET", path + "/json")
+        if (not isinstance(observed, dict) or observed.get("Id") != runtime["id"]
+                or not isinstance(observed.get("State"), dict)
+                or observed["State"].get("Running") is not False
+                or observed["State"].get("Status") not in ("exited", "dead")
+                or not isinstance(observed.get("Config"), dict)
+                or not isinstance(observed["Config"].get("Labels"), dict)
+                or observed["Config"]["Labels"].get("baton.verifier.request") != digest(request)
+                or observed["Config"]["Labels"].get("baton.verifier.operation") != request["identity"]["operation"]):
+            contract.refuse("verifier cessation lacks the exact stopped Docker runtime; execution is held", "operation")
+        return observed
