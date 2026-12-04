@@ -90,6 +90,23 @@ class PoolDocuments(PoolCase):
         self.assertEqual(len(pool_workers(self.jobs, 1)), 4)
         self.assertEqual(len(pool_workers(self.jobs, 2)), 4)
 
+    def test_shared_image_upgrade_reserves_only_an_original_worker_and_replays_its_profile(self):
+        attempt, = self.attempts([job("shared", stages=[stage("implementation", "work:shared")])])
+        document = pool()
+        other = worker("a-foreign", "implementation", "baton.foreign", ["implementation"])
+        document["workers"].append(other)
+        upgraded = "sha256:" + "6" * 64
+        other["profile_digest"] = document["workers"][0]["profile_digest"] = upgraded
+        document["stage_image_upgrades"] = {attempt["stage_id"]: dict(kind="implementation",
+            original_name="reference", original_digest=PROFILE, worker_ids=["impl-a", "impl-b"])}
+        self.activate(document)
+        reservation = reserve(self.jobs, attempt)
+        self.assertEqual((reservation["worker_id"], reservation["worker_profile_digest"]), ("impl-a", upgraded))
+        document["workers"][0]["profile_digest"] = "sha256:" + "7" * 64
+        self.activate(document)
+        self.assertEqual(reserve(self.jobs, attempt), reservation)
+        self.assertEqual(scheduler.effective_stage(attempt, document, reservation)["profile_digest"], upgraded)
+
     def test_cross_lane_eligibility_is_refused(self):
         document = pool(workers=[worker("wrong", "review", "baton.wrong",
                                                  ["implementation"])])

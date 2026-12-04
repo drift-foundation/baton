@@ -6771,7 +6771,11 @@ def servable_workers(given, binding, stage, job, job_task=None,
     lane = [one for one in given["workers"]
             if one["role"] == stage.get("kind")]
     change = given.get("stage_image_upgrades", {}).get(stage.get("stage_id"))
-    if change and change["kind"] == stage.get("kind"):
+    if change and "worker_ids" in change and change["kind"] == stage.get("kind"):
+        lane = [one for one in lane if scheduler.upgrade_allows(change, one["worker_id"],
+                one["deployment"]["profile_name"], one["deployment"]["profile_digest"])]
+        stage = scheduler.effective_stage(stage, _pool(given, None))
+    elif change and change["kind"] == stage.get("kind"):
         lane = [one for one in lane if one["worker_id"] == change["worker_id"]]
         if lane and (stage.get("profile_name"), stage.get("profile_digest")) == (change["original_name"], change["original_digest"]):
             target = lane[0]["deployment"]

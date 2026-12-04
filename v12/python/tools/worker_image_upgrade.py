@@ -9,6 +9,7 @@ import stat
 
 from baton_v12 import provider_policy
 from baton_v12.contracts import ContractRefusal, digest
+from baton_v12.job_manager import profile_choices
 from tools import installed_worker, instance, job_status, next_run_bindings
 from tools import pool, runtime_upgrade, stack
 from tools.fresh_attempt_ports import DeploymentBinding
@@ -71,7 +72,24 @@ def qualify(worker, source, build):
     return dict(measured, version_output=actual)
 
 
-def prepare(document, inputs, status, selected):
+def upgrade_stages(selector, status):
+    """Read the submitted choices. A status row can name a historical allocation's profile."""
+    from baton_v12.job_manager import JobStore
+    from baton_v12.job_manager.submission import stages_of
+    from tools import stage_execution
+
+    jobs = [job["job_id"] for job in status["jobs"] if not job.get("integration")]
+    if not jobs:
+        return []
+    store = JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
+                                   incarnation=pool.INCARNATION, clock=stage_execution._now)
+    try:
+        return [stage for job in jobs for stage in stages_of(store, job)]
+    finally:
+        store.close()
+
+
+def prepare(document, inputs, stages, selected):
     from tools import stage_execution
     worker = worker_in(document, selected["worker"])
     old = worker["deployment"]
@@ -90,20 +108,17 @@ def prepare(document, inputs, status, selected):
     after = deepcopy(document)
     worker_in(after, selected["worker"])["deployment"].update(changes)
     updates = after.setdefault("stage_image_upgrades", {})
-    for job in status["jobs"]:
-        if job.get("integration"):
+    for stage in stages:
+        key = stage["stage_id"]
+        if key in updates or stage["kind"] != worker["role"] or not profile_choices.matches(stage, old["profile_name"], old["profile_digest"]):
             continue
-        for stage in job["stages"]:
-            if stage["kind"] != worker["role"]:
-                continue
-            key = stage["stage_id"]
-            if key in updates or (stage["profile_name"], stage["profile_digest"]) != (old["profile_name"], old["profile_digest"]):
-                continue
-            if any(other is not worker and other["role"] == worker["role"]
-                   and other["deployment"]["profile_digest"] == old["profile_digest"] for other in document["workers"]):
-                raise pool.PoolRefusal(f"stage {key} has more than one possible worker for its original profile")
-            updates[key] = dict(worker_id=worker["worker_id"], kind=stage["kind"], original_name=old["profile_name"],
-                                original_digest=old["profile_digest"])
+        members = sorted(other["worker_id"] for other in document["workers"]
+                         if other["role"] == stage["kind"] and profile_choices.matches(
+                             stage, other["deployment"]["profile_name"], other["deployment"]["profile_digest"]))
+        identity = {"worker_ids": members} if len(members) > 1 or "eligible_profiles" in stage else {"worker_id": worker["worker_id"]}
+        if "eligible_profiles" in stage:
+            identity["eligible_profiles"] = stage["eligible_profiles"]
+        updates[key] = dict(identity, kind=stage["kind"], original_name=stage["profile_name"], original_digest=stage["profile_digest"])
     if not updates:
         del after["stage_image_upgrades"]
     held = stage_execution.held_configuration(after)
@@ -262,7 +277,7 @@ def upgrade(args, stream):
                     return
                 print("unchanged  worker already configured for selected image and CLI build", file=stream)
                 return
-            new_inputs, new_deployment = prepare(deployment, inputs, status, selected)
+            new_inputs, new_deployment = prepare(deployment, inputs, upgrade_stages(selector, status), selected)
             evidence = qualify(worker_in(new_deployment, args.worker_id), args.source, args.cli_build)
             intent = dict(selection=selected, qualification=evidence, before=[file_identity(inputs), file_identity(deployment)],
                           after=[new_inputs, new_deployment])

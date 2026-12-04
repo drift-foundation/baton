@@ -159,11 +159,23 @@ def own_pool(document):
         for stage_id, entry in entries.items():
             boundaries.identity(stage_id, "upgraded stage")
             record = boundaries.document(entry, "stage image upgrade",
-                                         required=("worker_id", "kind", "original_name", "original_digest"))
-            worker = by_worker.get(boundaries.identity(record["worker_id"], "upgraded worker"))
-            if worker is None or record["kind"] not in ("implementation", "review") or record["kind"] not in worker["eligible_kinds"]:
+                                         required=("kind", "original_name", "original_digest"),
+                                         optional=("worker_id", "worker_ids", "eligible_profiles"))
+            if ("worker_id" in record) == ("worker_ids" in record):
+                _refuse("stage image upgrade requires one worker selector")
+            if "eligible_profiles" in record and "worker_ids" not in record:
+                _refuse("explicit stage image profile choices require a worker set")
+            ids = record.get("worker_ids", [record.get("worker_id")])
+            if type(ids) is not list or not ids:
+                _refuse("stage image upgrade requires configured workers")
+            ids = [boundaries.identity(value, "upgraded worker") for value in ids]
+            _unique(ids, "upgraded worker")
+            if record["kind"] not in ("implementation", "review") or any(
+                    key not in by_worker or record["kind"] not in by_worker[key]["eligible_kinds"] for key in ids):
                 _refuse("stage image upgrade does not name a worker for this role")
-            updates[stage_id] = {key: boundaries.text(value, key) for key, value in record.items()}
+            updates[stage_id] = {key: boundaries.text(record[key], key) for key in ("kind", "original_name", "original_digest")}
+            updates[stage_id].update(profile_choices.own(record))
+            updates[stage_id].update({"worker_ids": sorted(ids)} if "worker_ids" in record else {"worker_id": ids[0]})
     return {**({"stage_image_upgrades": updates} if updates else {}),
             "schema": generation, "variant": variant,
             "separation_class": separation,
@@ -195,11 +207,24 @@ def active_pool_document(store):
     return json.loads(active["document"]) if active else {}
 
 
+def upgrade_allows(change, worker_id, name, digest):
+    """Keep declared profile alternatives when one of the original workers changes image."""
+    return ("worker_ids" not in change or worker_id in change["worker_ids"] or
+            ("eligible_profiles" in change and profile_choices.matches(change, name, digest)))
+
+
 def effective_stage(stage, pool, allocation=None):
     """An explicitly upgraded stage keeps the profile of every already reserved attempt."""
+    change = pool.get("stage_image_upgrades", {}).get(stage["stage_id"])
+    if change and "worker_ids" in change and change["kind"] == stage["kind"]:
+        if allocation is not None:
+            return dict(stage, profile_name=allocation["worker_profile_name"], profile_digest=allocation["worker_profile_digest"])
+        members = {(w["profile_name"], w["profile_digest"]) for w in pool["workers"] if w["worker_id"] in change["worker_ids"]}
+        members.update((p["profile_name"], p["profile_digest"]) for p in change.get("eligible_profiles", []))
+        profiles = [dict(profile_name=name, profile_digest=digest) for name, digest in sorted(members)]
+        return dict(stage, **profiles[0], eligible_profiles=profiles)
     if allocation is not None and "eligible_profiles" in stage:
         return profile_choices.selected(stage, dict(profile_name=allocation["worker_profile_name"], profile_digest=allocation["worker_profile_digest"]))
-    change = pool.get("stage_image_upgrades", {}).get(stage["stage_id"])
     if not change or (stage["kind"], stage["profile_name"], stage["profile_digest"]) != (
             change["kind"], change["original_name"], change["original_digest"]):
         return stage
@@ -526,19 +551,21 @@ def reserve(store, stage, *, excluded=None):
                                   f"{name_value(stage['stage_id'])}",
                                   now=store._now(),
                                   stage_id=stage["stage_id"])
-        generation = connection.execute(
-            "SELECT generation FROM pool_generations ORDER BY generation DESC "
-            "LIMIT 1").fetchone()
-        if generation is None:
+        active = active_generation(store)
+        if active is None:
             raise ContractRefusal("refused", "precondition",
                                   "no worker pool generation is active")
-        generation = generation["generation"]
+        generation = active["generation"]
+        pool = json.loads(active["document"])
+        change = pool.get("stage_image_upgrades", {}).get(stage["stage_id"], {})
+        required = effective_stage(stage, pool) if "worker_ids" in change else stage
         lane = _lane(stage["kind"])
         workers = [dict(row) for row in connection.execute(
             "SELECT * FROM pool_workers WHERE generation = ? AND lane = ? ORDER BY worker_id",
             (generation, lane))
             if stage["kind"] in json.loads(row["eligible_kinds"])
-            and profile_choices.matches(stage, row["profile_name"], row["profile_digest"])]
+            and upgrade_allows(change, row["worker_id"], row["profile_name"], row["profile_digest"])
+            and profile_choices.matches(required, row["profile_name"], row["profile_digest"])]
         excluded_workers, excluded_participants, excluded_principals = \
             _exclusions(connection, stage, excluded)
         eligible = [worker for worker in workers
@@ -1253,7 +1280,9 @@ def reassign(store, *, operation_id, job_id, role, worker_id, expected_worker_id
         stages = [s for s in stages_of(store, job_id) if s["kind"] == role]
         if len(stages) != 1:
             _refuse("reassignment requires one declared Job role")
-        stage = stages[0]
+        pool = active_pool_document(store)
+        stage = effective_stage(stages[0], pool)
+        change = pool.get("stage_image_upgrades", {}).get(stage["stage_id"], {})
         binding = role_assignment(store, job_id, role)
         if binding is None or binding["worker_id"] != expected_worker_id:
             _refuse("reassignment does not match the current bound worker")
@@ -1261,6 +1290,7 @@ def reassign(store, *, operation_id, job_id, role, worker_id, expected_worker_id
         if live:
             _refuse("reassignment requires safe settlement of the old offer or execution")
         workers = [w for w in pool_workers(store) if w["worker_id"] == worker_id and role in json.loads(w["eligible_kinds"])
+                   and upgrade_allows(change, worker_id, w["profile_name"], w["profile_digest"])
                    and profile_choices.matches(stage, w["profile_name"], w["profile_digest"])]
         ids, participants, principals = _exclusions(connection, stage, excluded)
         _, hard_excluded = provider_ranking(store, stage, workers)

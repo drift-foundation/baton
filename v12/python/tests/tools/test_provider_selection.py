@@ -1628,6 +1628,32 @@ class CodexToClaude(SelectedBase):
         instance.publish(places["install_inputs"], inputs)
         return places, selector, document
 
+    def test_upgrading_workers_with_one_profile_preserves_both_choices(self):
+        from tools import worker_image_upgrade as upgrade
+        from tools import stage_execution
+        places, _, document = self.image_upgrade_instance()
+        inputs = json.loads(Path(places["install_inputs"]).read_bytes())
+        original, = [w for w in document["workers"] if w["role"] == "implementation"]
+        document["schema"] = stage_execution.MULTI_CONFIG_SCHEMA
+        binding = {k: document[k] for k in ("job_work_id", "review_work_id", "line_declared_base", "canonical_target_id")}
+        document["job_bindings"] = [dict(binding, job_id="example", source_worker_id=original["worker_id"])]
+        second = copy.deepcopy(original)
+        second["worker_id"] += "-second"
+        held = second["deployment"]
+        held["participant"] += "-second"
+        held["principal"] = "principal:" + held["participant"]
+        document["workers"].append(second)
+        inputs["workers"].append(dict(second, participant=held["participant"]))
+        stage = dict(stage_id="example/implementation", kind="implementation",
+                     profile_name=held["profile_name"], profile_digest=held["profile_digest"])
+        ids = sorted([original["worker_id"], second["worker_id"]])
+        for worker_id in ids:
+            selected = dict(worker=worker_id, from_image=held["image_digest"], image="sha256:" + "8" * 64, cli_build="0.169.0")
+            inputs, document = upgrade.prepare(document, inputs, [stage], selected)
+            mapping = document["stage_image_upgrades"]
+            self.assertEqual(mapping[stage["stage_id"]]["worker_ids"], ids)
+            self.assertEqual(mapping, inputs["stage_image_upgrades"])
+
     def image_upgrade_engine(self, places, document, provider="claude", version_output=None):
         from tests.tools import test_installed_worker as images
         from tools import worker_image_upgrade
