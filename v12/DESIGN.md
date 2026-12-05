@@ -768,8 +768,10 @@ capabilities; they are not arbitrary extra mounts selected by agent input.
 
 Every provider role, phase, continuation, retry and outcome MUST receive the
 identical instruction: “Write your response to /baton/out/response.json. State
-the outcome in JSON. Put files in /baton/out/attachments/ and reference them by
-relative path. Do not embed file contents in JSON.” The response surface is
+the outcome in JSON. List each attachment relative to /baton/out/, including the
+attachments/ prefix. For example, if you write /baton/out/attachments/notes.md,
+put "attachments": ["attachments/notes.md"] in response.json. If you have no
+files, use "attachments": []. Do not embed file contents in JSON.” The response surface is
 distinct from the runner-authored completion envelope and the source workspace.
 The runtime MUST supply a private attempt-specific writable mount at `/baton/out`;
 retries MUST NOT inherit a prior response or attachments, even when they reuse
@@ -781,9 +783,13 @@ never search other filenames, source trees or provider transcripts for an answer
 Missing, malformed, unsupported or oversized responses MUST produce actionable
 diagnostics naming that path and the failed requirement, with retained evidence.
 Referenced attachments MUST be canonical relative paths beneath `attachments/`,
-regular files reached without following symlinks, and subject to explicit entry,
-individual-byte and aggregate-byte limits. Collection MUST retain and bind the
-exact response and attachment bytes to their producing attempt before a typed
+regular files reached without following symlinks, with at most 100 attachments
+per response, 1 MiB per attachment and 4 MiB across all attachments.
+The compact UTF-8 JSON manifest of file names and SHA-256 digests (including
+response.json) MUST fit in 60 KiB. Check this before opening any attachment so
+an oversized list produces a publishable hold bound to the response bytes.
+Collection MUST retain and bind the exact response and attachment bytes to
+their producing attempt before a typed
 outcome can be consumed. File contents belong in attachments, not JSON strings.
 
 Proposal, clarification/finding request, answer/escalation, review verdict,

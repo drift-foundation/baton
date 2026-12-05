@@ -10,12 +10,16 @@ NAME = "response.json"
 PATH = ROOT + "/" + NAME
 SCHEMA = "baton.worker-response/1"
 INSTRUCTION = ("Write your response to /baton/out/response.json. State the outcome in JSON. "
-               "Put files in /baton/out/attachments/ and reference them by relative path. "
+               "List each attachment relative to /baton/out/, including the attachments/ prefix. "
+               "For example, if you write /baton/out/attachments/notes.md, "
+               'put "attachments": ["attachments/notes.md"] in response.json. '
+               'If you have no files, use "attachments": []. '
                "Do not embed file contents in JSON.")
 MAX_RESPONSE = 128 * 1024
 MAX_FILE = 1024 * 1024
 MAX_TOTAL = 4 * MAX_FILE
-MAX_ENTRIES = 32
+MAX_ENTRIES = 100
+MAX_MANIFEST_BYTES = 60 * 1024
 
 
 class Refusal(ValueError):
@@ -105,7 +109,16 @@ def collect(root, outcomes):
                 raise Refusal("unable requires a reason")
             names = response["attachments"]
             if type(names) is not list or len(names) > MAX_ENTRIES:
-                raise Refusal("attachments must list at most 32 files")
+                raise Refusal(f"attachments must list at most {MAX_ENTRIES} files")
+            if any(type(name) is not str for name in names):
+                raise Refusal("invalid attachment path")
+            # Digests have fixed-width ASCII encodings. Measure the wire keys
+            # before reading files so even a refusal has a bounded manifest.
+            digest_shape = "sha256:" + "0" * 64
+            manifest_shape = dict.fromkeys([NAME, *names], digest_shape)
+            encoded = json.dumps(manifest_shape, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if len(encoded) > MAX_MANIFEST_BYTES:
+                raise Refusal(f"encoded response manifest exceeds {MAX_MANIFEST_BYTES} bytes")
             remaining = MAX_TOTAL
             for path in names:
                 try:

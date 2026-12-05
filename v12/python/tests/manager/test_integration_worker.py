@@ -379,8 +379,18 @@ def main():
     if behaviour == "incomplete-report":
         report.update({"phase": "preflight", "paths": [],
                        "verification": None})
+    attachments = []
+    if behaviour == "long-attachment-names":
+        for n in range(100):
+            # Exactly 512 characters; each component fits a normal filesystem.
+            name = f"attachments/{n:03d}/" + ("é" * 75 + "/") * 6 + "x" * 40
+            path = os.path.join(os.path.dirname(facts["report"]), name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as attachment:
+                attachment.write(b"x")
+            attachments.append(name)
     with open(facts["report"], "w", encoding="utf-8") as handle:
-        json.dump({"schema": "baton.worker-response/1", "outcome": "integration", "body": report, "attachments": []}, handle)
+        json.dump({"schema": "baton.worker-response/1", "outcome": "integration", "body": report, "attachments": attachments}, handle, ensure_ascii=False)
     return 0
 
 
@@ -1422,6 +1432,26 @@ class TheEndingIsConservative(WorldCase):
         published = workload.existing_result(self.delivery.result_root)
         self.assertNotIn(b"W110935-CANARY", published)
         self.assertNotIn("W110935-CANARY", json.dumps(result))
+
+    def test_large_assignment_refuses_before_import_if_hold_would_not_fit(self):
+        assignment = dict(self.assignment, entry_id="x" * 17000)
+        result = workload.integrate(agent=self.agent, assignment=assignment, launch=self.launch,
+                                    bundle_root=None, target_root=None, scratch=self.scratch)
+        self.assertEqual(result["outcome"], "refused")
+        self.assertIn("insufficient room", result["detail"]["detail"]["observed"])
+        self.assertLessEqual(len(workload.result_payload(result)), contract.MAX_RESULT_BYTES)
+        self.assertFalse(self.commands)
+
+    def test_oversized_attachment_manifest_publishes_a_bound_hold_after_import(self):
+        self.behaviour = "long-attachment-names"
+        self.bundle(operation="add")
+        target = self.target()
+        result = self.ending(self.entry(target=target), "held", "report-unreadable")
+        self.assertIn("encoded response manifest exceeds", result["detail"]["detail"]["observed"])
+        self.assertEqual(self.contents(target, self.reviewed()), (self.CANDIDATE, 0o644))
+        with open(claude_agent.worker_response.PATH, "rb") as response:
+            expected = "sha256:" + hashlib.sha256(response.read()).hexdigest()
+        self.assertEqual(result["response_manifest"], {"response.json": expected})
 
     def test_no_provider_text_reaches_a_held_result(self):
         """THE HELD CANARY, on the other channel: out-of-scope paths the

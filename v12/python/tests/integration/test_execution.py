@@ -790,7 +790,7 @@ class TheGrantIsProvedAgainRIGHTBeforeTheModelWrites(ExecutionCase):
 
 
 class ResponseCustodyAtSettlement(ExecutionCase):
-    def round_trip(self, mutation=None, outcome="integrated"):
+    def round_trip(self, mutation=None, outcome="integrated", attachments=None):
         from pathlib import Path
         from baton_v12 import worker_response
         port = self.model(outcome=outcome)
@@ -799,9 +799,10 @@ class ResponseCustodyAtSettlement(ExecutionCase):
             runtime.prepare_response_room(delivery, self.group)
             run(delivery, assignment)
             self.room = Path(delivery.root)
+            payloads = {"attachments/proof": b"evidence"} if attachments is None else attachments
             raw = json.dumps({"schema": worker_response.SCHEMA, "outcome": "integration",
-                              "body": {}, "attachments": ["attachments/proof"]}).encode()
-            files = {"response.json": raw, "attachments/proof": b"evidence"}
+                              "body": {}, "attachments": list(payloads)}).encode()
+            files = {"response.json": raw, **payloads}
             for name, data in files.items():
                 (self.room / "response" / name).write_bytes(data)
             result_file = Path(delivery.result_root, runtime.RESULT_DOCUMENT)
@@ -820,6 +821,18 @@ class ResponseCustodyAtSettlement(ExecutionCase):
         retained = json.loads((self.room / "verified-response-result.json").read_bytes())
         self.assertEqual(set(retained["response_manifest"]), {"response.json", "attachments/proof"})
         self.assertEqual(len(list((self.room / ".worker-response").iterdir())), 2)
+
+    def test_one_hundred_attachments_settle(self):
+        attachments = {f"attachments/report-{n}.txt": str(n).encode() for n in range(100)}
+        self.assertEqual(self.round_trip(attachments=attachments)["outcome"], "integrated")
+        retained = json.loads((self.room / "verified-response-result.json").read_bytes())
+        self.assertEqual(set(retained["response_manifest"]), {"response.json", *attachments})
+        self.assertEqual(len(list((self.room / ".worker-response").iterdir())), 101)
+
+    def test_one_hundred_one_attachments_hold_settlement(self):
+        attachments = {f"attachments/report-{n}.txt": str(n).encode() for n in range(101)}
+        self.assertEqual(self.round_trip(attachments=attachments)["outcome"], "held")
+        self.assertEqual(lease_of(self.coordinator, "lease-1")["state"], "live")
 
     def test_changed_response_blocks_settlement(self):
         self.assertEqual(self.round_trip("replace")["outcome"], "held")

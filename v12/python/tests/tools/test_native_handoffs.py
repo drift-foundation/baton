@@ -212,6 +212,8 @@ class HandoffJobCase(composed.ComposedOneJobCase):
                     # cwd or the declared output root. These differ in a real
                     # review invocation, which made a bare filename ambiguous.
                     self.assertIn(claude_agent.worker_response.INSTRUCTION, argv[-1])
+                    self.assertIn("relative to /baton/out/", argv[-1])
+                    self.assertIn('"attachments": ["attachments/notes.md"]', argv[-1])
             return run(argv, **options)
 
         return recording

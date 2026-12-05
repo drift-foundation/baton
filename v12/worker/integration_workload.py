@@ -1338,19 +1338,26 @@ def held_result(assignment, reason, observed, detail=None):
 
 def integrate(*, agent, assignment, launch, bundle_root, target_root, scratch,
               result_root=None, revision=None, verify=None):
+    checked_assignment(assignment)
     response_manifest = {}
-    result = _integrate(agent=agent, assignment=assignment, launch=launch,
+    fallback = dict(held_result(assignment, "result-oversized", "the integration account exceeds the result size limit"),
+                    schema=contract.RESPONSE_RESULT_SCHEMA, response_manifest=response_manifest)
+    # Reserve room for the actual assignment identities as well as the manifest.
+    overhead = len(result_payload(fallback)) - len(result_payload(response_manifest))
+    if overhead + worker_response.MAX_MANIFEST_BYTES > contract.MAX_RESULT_BYTES:
+        return dict(refused_result(assignment, "workload-failed", "assignment leaves insufficient room for response evidence"),
+                    schema=contract.RESPONSE_RESULT_SCHEMA, response_manifest=response_manifest)
+    result = _integrate(agent=agent, fixed=assignment, launch=launch,
                         bundle_root=bundle_root, target_root=target_root, scratch=scratch,
                         result_root=result_root, revision=revision, verify=verify,
                         response_manifest=response_manifest)
     result.update(schema=contract.RESPONSE_RESULT_SCHEMA, response_manifest=response_manifest)
     if len(result_payload(result)) > contract.MAX_RESULT_BYTES:
-        result = dict(held_result(assignment, "result-oversized", "the integration account exceeds the result size limit"),
-                      schema=contract.RESPONSE_RESULT_SCHEMA, response_manifest=response_manifest)
+        return fallback
     return result
 
 
-def _integrate(*, agent, assignment, launch, bundle_root, target_root, scratch,
+def _integrate(*, agent, fixed, launch, bundle_root, target_root, scratch,
                result_root, revision, verify, response_manifest):
     """One integration, from an accepted bundle to one composed result.
 
@@ -1359,7 +1366,6 @@ def _integrate(*, agent, assignment, launch, bundle_root, target_root, scratch,
     then compose an outcome. Nothing writes into the target from this file at
     any point.
     """
-    fixed = checked_assignment(assignment)
     started = False
     try:
         checked_launch(launch)
