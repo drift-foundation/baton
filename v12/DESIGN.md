@@ -1028,6 +1028,26 @@ selected early-closure Work depends on takeover and provides explicit closure
 with an owner comment. Existing ordinary execution limits and safety gates still
 apply; takeover does not convert the Job into a research-only MANUAL container.
 
+**MANUAL phase direction (owner 2026-12-05).** This work takes priority now;
+waiting for the nine-worker pool is superseded. An authenticated owner MUST be
+able to give one reason/message, exact retained candidate and externally obtained
+verification evidence, and select the next declared phase and eligible provider
+on the same Job. A held verification-failed implementation may advance directly
+to substantive independent review without another implementation or analyst turn.
+The manager validates attempt, base/head, retained bytes, command, evidence digest,
+producer attribution, settled runtime and writer exclusion before admitting review.
+External evidence is explicitly owner-supplied, never adapter-observed verification
+or independent acceptance. Preserve its supplier, original failure and candidate,
+owner reason, and all prior receipts. A prepared correction remains attributed input;
+it never silently changes the candidate covered by verification. Exact operation
+replay returns the original result; stale or conflicting inputs refuse actionably.
+Provider selection cannot waive role eligibility, immutable profiles, principal
+separation or review independence. Normal Docker execution and custody apply.
+An open Job under manual control has MANUAL as its headline, with failed phases
+still visible. Owner closure is distinct from successful integration. This extends
+ART-8 and REC-8 for explicit owner adoption; automatic recovery remains unchanged.
+Decision record: [manual direction](../work/records/2026/12/finding-v12-manual-phase-direction/).
+
 **Ordinary Job owner closure (owner selection 2026-12-01).** Early closure
 requires an explicit existing manual takeover; direct closure of an automatic
 Job refuses without effects. The authenticated owner may close the same Job UUID

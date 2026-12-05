@@ -84,6 +84,8 @@ def _job_headline(job, phases):
                                 + _status_text(declined["candidate"]["checkpoint_id"]) + "; recorded by "
                                 + _status_text(declined["recorded_by"]["participant"]) + " at "
                                 + _status_text(declined["recorded_at"]) + ".")
+    if job.get("control_mode") == "MANUAL" and not job.get("owner_closure"):
+        return "MANUAL", "Owner controls the next phase; prior failures remain in phase history."
     # W386766 (owner ruling 2026-11-28): A RECORDED FAILURE KEEPS FAILED, with any cancellation shown on its
     # own line. A legacy removal records no ending at all, so once the Job's cancellation has completed it is
     # not a failure this view can claim: that Job reads CANCELLED below.

@@ -36,7 +36,7 @@ def current_episode(store, stage_id):
     return history[-1] if history else None
 
 
-def request(store, authority, job_id, phase, *, operation_id, actor, body=None, candidate=None, evidence=()):
+def request(store, authority, job_id, phase, *, operation_id, actor, body=None, candidate=None, evidence=(), provider=None):
     """Reserve a deliberate selection once; replay precedes admission guards."""
     actor = main_thread._actor(store, authority, actor)
     boundaries.identity(operation_id, 'Start operation')
@@ -46,11 +46,16 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
         body = main_thread._text(body)
     operands = dict(job_id=job_id, phase=phase, actor=actor, body=body,
                     candidate=candidate, evidence=list(evidence))
+    if provider is not None:
+        operands['provider'] = boundaries.text(provider, 'selected provider')
     operation = KIND + ':' + digest(dict(job_id=job_id, operation=operation_id))[7:]
     signature = job_signature(KIND, operands)
     found, previous = store.replay(operation, signature, kind=KIND)
     if found:
         return previous
+    from . import manual_direction
+    if manual_direction.adopting(candidate):
+        manual_direction.verification(candidate, list(evidence), actor=actor)
     count = len(main_thread._messages(store, authority, job_id))
 
     def reserve(connection):
@@ -104,6 +109,13 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
                     author=actor['participant'], after_messages=count,
                     sequence=connection.execute('SELECT coalesce(max(rowid),0)+1 FROM operations').fetchone()[0],
                     recorded_at=now)
+        if candidate is not None and candidate.get('correction', False) is None:
+            if stage['kind'] != 'review' or not body or not evidence:
+                refuse('candidate adoption requires review, an owner reason and exact verification evidence')
+            producer = next((row for row in rows if row['kind'] == 'implementation'), None)
+            record['producer'] = current_episode(store, producer['stage_id']) if producer else None
+            if record['producer'] is None or record['producer']['attempt_id'] != candidate['attempt_id']:
+                refuse('adoption candidate is not the current implementation attempt')
         from . import worker_inbox
         import json
         page = {'entries': [dict(worker_inbox._entry(record), sequence=worker_inbox.MAX_SEQUENCE)],
@@ -148,6 +160,23 @@ def admit(store, custody, authority, selection):
     from ..worker_manager import implementation_recovery
     recovered = implementation_recovery.of_operation(custody, operation)
 
+    from . import manual_direction
+    adoption = None
+    if manual_direction.adopting(selection['candidate']):
+        row = custody.operation_record(implementation_recovery.REVIEW_KIND + ':' + operation)
+        if row is None or row['state'] != 'committed':
+            refuse('manual adoption has no validated retained custody')
+        retained = json.loads(row['result'])
+        from ..worker_manager import review_cycles
+        line = review_cycles.line_of(custody, retained['line_id'])
+        checkpoint = review_cycles.checkpoint_of(custody, line['current_checkpoint_id'])
+        if any(checkpoint['evidence'][k] != selection['candidate'][k] for k in ('base', 'head')):
+            refuse('manual adoption checkpoint differs from selected candidate')
+        if retained['authority_context'] != recovery_authorization(store, authority, selection):
+            refuse('manual adoption authority or approved scope changed before admission')
+        adoption = dict(custody=retained, checkpoint_id=checkpoint['checkpoint_id'],
+            verification=manual_direction.verification(selection['candidate'], selection['evidence'], actor=selection['actor']))
+
     def advance(connection):
         now = store._now()
         job_control.refuse_closed(connection, selection['job_id'], 'owner Start', now=now, stage_id=selection['stage_id'])
@@ -156,6 +185,10 @@ def admit(store, custody, authority, selection):
             if (context != recovered['authority_context'] or
                     not authority.holds_capability(selection['actor']['participant'], 'start-phase', scope=context['scope'])):
                 refuse('recovery authority or approved scope changed before Start admission')
+        if adoption is not None:
+            producer = current_episode(store, selection['producer']['stage_id'])
+            if producer != selection['producer']:
+                refuse('manual adoption producer was superseded before admission')
         for stage_id, prior in selection['prior'].items():
             current = current_episode(store, stage_id)
             if current != prior:
@@ -173,6 +206,8 @@ def admit(store, custody, authority, selection):
         result = dict(selection, opened=opened, admitted_at=now)
         if recovered is not None:
             result['recovery_input'] = recovered
+        if adoption is not None:
+            result['adoption'] = adoption
         return result
     return store.transact(operation, KIND, selection['signature'], advance)
 

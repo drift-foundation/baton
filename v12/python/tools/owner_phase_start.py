@@ -17,6 +17,7 @@ from baton_v12.worker_manager import owner_phase_start as custody
 from tools import instance, single_worker, stack, stage_execution, stopped_settlement
 from tools.fresh_attempt_ports import InstanceOwnership
 from tools.manual_job import _owner_actor
+from baton_v12.job_manager import manual_direction
 
 
 def _reference(value):
@@ -52,6 +53,10 @@ def _inputs(candidate, evidence, line):
             value = candidate[key]
             if type(value) is not str or len(value) != 40 or any(c not in '0123456789abcdef' for c in value):
                 owner.refuse('candidate identities are full Git SHA-1 object IDs')
+        if manual_direction.adopting(candidate):
+            materials = [_reference(one) for one in evidence]
+            manual_direction.verification(candidate, materials, actor=None)
+            return candidate, materials
         correction = _reference(candidate['correction'])
         # Validate only in a disposable copy. Never apply owner content to the
         # product checkout or retained producer's line.
@@ -80,7 +85,7 @@ def _inputs(candidate, evidence, line):
     return held, materials
 
 
-def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=None, evidence=(), clock):
+def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=None, evidence=(), provider=None, clock):
     selected = instance.read(selector_path)
     with stack.admission(Path(selected['state'])), ExitStack() as opened:
         instance.verify(selected)
@@ -102,7 +107,7 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
         if not authority.holds_capability(actor['participant'], 'start-phase', scope=work['scope']):
             owner.refuse('the installed owner needs the start-phase capability in this Work scope')
         requested = dict(job_id=job_id, phase=phase, operation_id=operation_id,
-                         body=body, candidate=candidate, evidence=list(evidence))
+                         body=body, candidate=candidate, evidence=list(evidence), **({'provider': provider} if provider is not None else {}))
         if jobs.operation_record(owner.request_identity(requested)) is not None:
             owner.enqueue(jobs, selector_path, requested)  # enforce the queued original operands after restart too
         # Replay is selected solely by stable caller operands, before reading
@@ -113,8 +118,10 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
         if old is not None or intent is not None:
             record = json.loads((old or intent)['result'])
             original_candidate = record['candidate']
-            refs = None if original_candidate is None else dict(original_candidate, correction={key: original_candidate['correction'][key] for key in ('path', 'digest')})
+            refs = original_candidate if original_candidate is None or manual_direction.adopting(original_candidate) else dict(original_candidate, correction={key: original_candidate['correction'][key] for key in ('path', 'digest')})
             original_evidence = [{key: item[key] for key in ('path', 'digest')} for item in record['evidence']]
+            if record.get('provider') != provider:
+                owner.refuse('Start operation was already used with another provider')
             if (record['phase'], record['body'], refs, original_evidence, record['actor']) != (phase, body, candidate, list(evidence), actor):
                 owner.refuse('Start operation was already used with different operands')
             if old is not None:
@@ -125,7 +132,7 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
             opened.enter_context(InstanceOwnership.of(control, configuration).held())
             _settle_prior(configuration, jobs, control, rows, stage)
             custody.prove_assignment(control, authority.assignment_of(stage['work_id']))
-            live = [episodes.live_of(jobs, row['stage_id']) for row in rows]
+            live = [owner.current_episode(jobs, row['stage_id']) for row in rows]
             line = custody.inspect(control, authority_uuid=selected['authority_uuid'], work_id=stage['work_id'],
                                    attempt_ids=[one['attempt_id'] for one in live if one])
             from baton_v12.worker_manager import implementation_recovery, frozen_output_of
@@ -148,10 +155,18 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
                     writer = review_cycles.writer_for_attempt(control, attempt_id=candidate['attempt_id'], generation=fixed['generation'])
                     if writer is None or writer['line_id'] != line['line_id']:
                         owner.refuse('candidate belongs to another development line')
-            if stage['kind'] == 'review':
+            if provider is not None:
+                manual_direction.provider_workers(jobs, stage, provider)
+            if stage['kind'] == 'review' and not manual_direction.adopting(candidate):
                 custody.reviewable(control, line)
+            if manual_direction.adopting(candidate):
+                if stage['kind'] != 'review' or not body or not body.strip():
+                    owner.refuse('adoption needs review and a nonblank owner reason')
+                manual_direction.verification(candidate, evidence, actor=actor)
+                from baton_v12.job_manager import manual_takeover
+                manual_takeover.take(jobs, authority, job_id, operation_id=operation + ':manual', actor=actor)
             selection = owner.request(jobs, authority, job_id, phase, operation_id=operation_id, actor=actor,
-                                      body=body, candidate=candidate, evidence=evidence)
+                                      body=body, candidate=candidate, evidence=evidence, provider=provider)
         # Pending replay is still a new admission: current gates precede
         # custody retention and Authority effects, not just episode insertion.
         _settle_prior(configuration, jobs, control, rows, stage)
@@ -159,6 +174,11 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
         job_control.refuse_closed(jobs._connection, job_id, 'owner Start', now=jobs._now(), stage_id=stage['stage_id'])
         if job_integration.receipt_of(jobs, job_id) or job_integration.declined_of(jobs, job_id):
             owner.refuse('Start cannot replace a final owner integration disposition')
+        if selection.get('provider') is not None:
+            manual_direction.nominate_provider(jobs, stage, selection['provider'], operation=operation, actor=actor)
+        if manual_direction.adopting(selection['candidate']):
+            from baton_v12.job_manager import manual_takeover
+            manual_takeover.take(jobs, authority, job_id, operation_id=operation + ':manual', actor=actor)
         recovery = _failed_input(configuration, jobs, control, authority, selection)
         # Use the declared outgoing implementation route for review. For
         # implementation reuse the original claim route, never an endpoint alias.
@@ -195,33 +215,60 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
 def _failed_input(configuration, jobs, control, authority, selection):
     from baton_v12.job_manager import failure_analysis
     from baton_v12.worker_manager import failure_cause, frozen_output_of
-    if selection['stage_kind'] != 'implementation':
+    adopt = manual_direction.adopting(selection['candidate'])
+    if selection['stage_kind'] != 'implementation' and not adopt:
         return None
-    prior = selection['prior'][selection['stage_id']]
+    prior = selection['producer'] if adopt else selection['prior'][selection['stage_id']]
+    if adopt:
+        from baton_v12.worker_manager import implementation_recovery, review_cycles, attempts
+        key = implementation_recovery.REVIEW_KIND + ':' + selection['operation_id']
+        row = control.operation_record(key)
+        if row is not None:
+            retained = json.loads(row['result'])
+            if retained['authority_context'] != owner.recovery_authorization(jobs, authority, selection):
+                owner.refuse('adoption authority or scope changed')
+            profile = stage_execution._profile_of(configuration, None)
+            line = review_cycles.line_of(control, retained['line_id'])
+            profile.validate_recovery_input(line['line_path'], retained['evidence'], residue=retained['protocol_residue'])
+            review_cycles.freeze_recovered_checkpoint(control, attempt_id=prior['attempt_id'],
+                generation=attempts.assignment_of(control, prior['attempt_id'])['generation'],
+                profile=stage_execution._profile_of(configuration, None),
+                candidate={k: selection['candidate'][k] for k in ('base', 'head')})
+            return None
     original = prior['attempt_id']
     frozen = frozen_output_of(control, original)
     if frozen is None or frozen['disposition'] != 'unable':
+        if adopt:
+            owner.refuse('adoption requires a sealed verification-failed implementation')
         return None
     declaration = failure_cause.declaration_of(failure_cause.attempt_failure_cause_of(control, original))
     if declaration is None or failure_cause.decode(declaration['declared_ending']) != (True, 'verification-failed'):
+        if adopt:
+            owner.refuse('adoption requires a declared verification failure')
         return None
     failure = failure_analysis.classified_failure(control, original)
     authorization = owner.recovery_authorization(jobs, authority, selection)
-    stage = next(row for row in submission.stages_of(jobs, selection['job_id']) if row['stage_id'] == selection['stage_id'])
+    stage = next(row for row in submission.stages_of(jobs, selection['job_id']) if row['kind'] == 'implementation')
     operations = stopped_settlement._composed(configuration, jobs, control)
     try:
-        return operations.recover_failed_input(stage=dict(stage, **prior), selection=selection, failure=failure,
+        retained = operations.recover_failed_input(stage=dict(stage, **prior), selection=selection, failure=failure,
             authorization=authorization, profile=stage_execution._profile_of(configuration, None),
             retention_policy_digest=configuration['retention_policy_digest'])
+        if adopt:
+            review_cycles.freeze_recovered_checkpoint(control, attempt_id=original, generation=failure['generation'],
+                profile=stage_execution._profile_of(configuration, None),
+                candidate={k: selection['candidate'][k] for k in ('base', 'head')})
+            return None
+        return retained
     finally:
         operations.close()
 
 
-def start(selector_path, *, job_id, phase, operation_id, body=None, candidate=None, evidence=(), clock):
+def start(selector_path, *, job_id, phase, operation_id, body=None, candidate=None, evidence=(), provider=None, clock):
     """Perform under the instance guard, or ask its serving owner to perform."""
     from baton_v12.worker_manager import workspaces
     operands = dict(job_id=job_id, phase=phase, operation_id=operation_id,
-                    body=body, candidate=candidate, evidence=list(evidence))
+                    body=body, candidate=candidate, evidence=list(evidence), **({'provider': provider} if provider is not None else {}))
     try:
         return _start(selector_path, **operands, clock=clock)
     except workspaces.ManagerActive:
@@ -275,12 +322,18 @@ def main(argv, *, clock=None, stream=None):
     for name in ('instance', 'job', 'phase', 'operation'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--body')
-    parser.add_argument('--candidate', help='JSON file with exact retained commit and correction reference')
+    parser.add_argument('--provider', help='eligible configured provider for this declared phase')
+    parser.add_argument('--candidate', help='JSON exact retained attempt/base/head; correction null adopts into review')
+    parser.add_argument('--verification', help='owner-verification JSON file; retain its exact bytes and digest as evidence')
     parser.add_argument('--evidence', action='append', default=[], help='JSON path/digest reference (repeatable)')
     args = parser.parse_args(argv)
     candidate = None if args.candidate is None else json.loads(Path(args.candidate).read_text())
+    evidence = [json.loads(one) for one in args.evidence]
+    if args.verification is not None:
+        path = Path(args.verification).absolute()
+        evidence.append(dict(path=str(path), digest=digest_of_bytes(path.read_bytes())))
     result = start(args.instance, job_id=args.job, phase=args.phase, operation_id=args.operation, body=args.body,
-                   candidate=candidate, evidence=[json.loads(one) for one in args.evidence], clock=clock or _utc_clock())
+                   candidate=candidate, evidence=evidence, provider=args.provider, clock=clock or _utc_clock())
     print(json.dumps(result, sort_keys=True), file=stream or sys.stdout)
     return 0
 

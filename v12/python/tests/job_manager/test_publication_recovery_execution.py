@@ -6096,6 +6096,8 @@ class TheConnectedRecoveryFromARealPooledProducer(
         self.write(os.path.join(credentials, "claude"), "not-a-credential\n")
         held = []
         for module, name, value in (
+                (claude_agent.worker_response, "ROOT", os.path.join(
+                    self.config["launch_home"], "responses", attempt_id)),
                 (baton_worker, "INPUT_ROOT", roots["inputs"]),
                 (baton_worker, "OUTPUT_ROOT", roots["workspace"]),
                 (claude_agent, "INPUT_ROOT", roots["inputs"]),

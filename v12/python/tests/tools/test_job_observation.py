@@ -1266,7 +1266,8 @@ class AFrozenReviewWithoutAReportIsBlocked(unittest.TestCase):
             place = os.path.join(room, "status.json")
             Path(place).write_text(json.dumps(doc))
             session = job_tui.Session(job_tui.source_from(place))
-            session.read()
+            from tests.tools import test_job_tui
+            test_job_tui.read(session)
             painted = "\n".join(session.frame(24, 120).lines)
             session.key("open")
             opened = "\n".join(session.frame(24, 120).lines)
@@ -1293,7 +1294,8 @@ class AFrozenReviewWithoutAReportIsBlocked(unittest.TestCase):
                     place = os.path.join(room, "status.json")
                     Path(place).write_text(json.dumps(doc))
                     session = job_tui.Session(job_tui.source_from(place))
-                    session.read()
+                    from tests.tools import test_job_tui
+                    test_job_tui.read(session)
                     painted = "\n".join(session.frame(24, 120).lines)
                     session.key("open")
                     opened = "\n".join(session.frame(24, 120).lines)
@@ -1814,11 +1816,24 @@ class AllPhasesCompleteShowsOnlyItsOwnVerdict(unittest.TestCase):
             place = os.path.join(room, "status.json")
             Path(place).write_text(json.dumps(doc))
             session = job_tui.Session(job_tui.source_from(place))
-            session.read()
+            from tests.tools import test_job_tui
+            test_job_tui.read(session)
             texts.append("\n".join(session.frame(24, 160).lines))
             session.key("open")
             texts.append("\n".join(session.frame(24, 160).lines))
         return texts
+
+    def test_open_manual_control_is_headline_and_preserves_failed_phase(self):
+        doc = self.snapshot()
+        job = doc['jobs'][0]
+        job['control_mode'] = 'MANUAL'
+        job['stages'][0]['state'] = 'exceptional'
+        before = copy.deepcopy(doc)
+        self.assertEqual(model.job_view(doc, job)['headline'], 'MANUAL')
+        for text in self.surfaces(doc):
+            self.assertIn('MANUAL', text)
+        self.assertEqual(doc, before)
+        self.assertEqual(job['stages'][0]['state'], 'exceptional')
 
     def test_M386415_with_its_accepted_importable_candidate_reads_READY_FOR_INTEGRATION_everywhere(self):
         doc = self.snapshot(dict(self.VERDICT))

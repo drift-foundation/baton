@@ -574,6 +574,11 @@ def reserve(store, stage, *, excluded=None):
                     if worker["worker_id"] not in excluded_workers
                     and worker["participant"] not in excluded_participants
                     and worker["canonical_principal"] not in excluded_principals]
+        from . import owner_phase_start, manual_direction
+        chosen = owner_phase_start.for_attempt(store, stage['job_id'], assignment_id)
+        if chosen and chosen.get('provider') is not None:
+            nominated = {w['worker_id'] for w in manual_direction.provider_workers(store, stage, chosen['provider'])}
+            eligible = [w for w in eligible if w['worker_id'] in nominated]
         ranks, hard_excluded = provider_ranking(store, stage, workers)
         eligible = [worker for worker in eligible if worker["worker_id"] not in hard_excluded]
         if not eligible and (role_assignment(store, stage["job_id"], stage["kind"]) or stage.get("provider_diversity") == "required"):

@@ -223,11 +223,7 @@ test-group GROUP JOBS='':
 
 # Run named unittest ids (package.module[.Class[.method]]) on the prepared interpreter.
 test-one +IDS:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cd "$(dirname "{{justfile()}}")"
-    PREPARED="$(python3 -m tools.environment interpreter)"
-    PYTHONPATH=src exec "$PREPARED" -m unittest -v {{IDS}}
+    cd "{{justfile_directory()}}" && PREPARED="$(python3 -m tools.environment interpreter)" && PYTHONPATH=src exec "$PREPARED" -m unittest -v {{IDS}}
 
 # THE full supported run, with a retained log. LOG is an absolute path outside
 # /tmp; the JSON ledger lands beside it as LOG-with-.summary.json and the

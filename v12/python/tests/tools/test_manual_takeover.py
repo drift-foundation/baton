@@ -233,3 +233,129 @@ class ManualTakeover(unittest.TestCase):
                 manual_takeover.take(c.job, authority, 'job-a', operation_id='take', actor=dict(actor, uid=actor['uid'] + 1))
         self.assertEqual(collision.exception.code, 'operation-collision')
         self.assertEqual(self.take(), receipt)
+
+
+class ManualDirection(unittest.TestCase):
+    """Modelled field failures; no live example Job or provider is touched."""
+    def setUp(self):
+        self.case = start_fixture.OwnerPhaseStart()
+        self.addCleanup(self.case.doCleanups)
+        self.case.setUp()
+
+    def modelled(self, label):
+        from pathlib import Path
+        from baton_v12.contracts import digest_of_bytes
+        from baton_v12.job_manager import failure_analysis, worker_inbox, owner_phase_start
+        from baton_v12.worker_manager import frozen_output_of, attempts, review_cycles
+        from tools import owner_phase_start as cli, job_observation
+        c = self.case
+        c.reconnect()
+        c.drive(c.job, c.ops, 'implementation', 'waiting')
+        producer = c.only_attempt(c.ops, 'implementation')
+        model = ('reply_size.py', 'MAX_REPLY_BYTES = 32768\n') if label.startswith('reply-size') else ('headline.py', 'def headline(manual):\n    return "MANUAL" if manual else "FAILED"\n')
+        self.assertEqual(c.turn(c.control, 'implementation', producer, c.mounted(c.ops, 'implementation', producer),
+            edits={'harness.py': "raise SystemExit(7)\n", model[0]: model[1]}), 0)
+        c.drive(c.job, c.ops, 'implementation', 'exceptional')
+        for _ in range(3):
+            sweep(c.job, c.ops, now=fixtures.NOW)
+        original = frozen_output_of(c.control, producer)
+        history = episodes.episodes_of(c.job, 'job-a/implementation')
+        failure = failure_analysis.classified_failure(c.control, producer)
+        c.ops.close()
+        candidate = dict(attempt_id=producer, base=failure['candidate']['base'], head=failure['candidate']['head'], correction=None)
+        evidence = Path(c.root, 'external.json')
+        import subprocess, sys
+        fixed = attempts.assignment_of(c.control, producer)
+        writer = review_cycles.writer_for_attempt(c.control, attempt_id=producer, generation=fixed['generation'])
+        line = review_cycles.line_of(c.control, writer['line_id'])
+        external_argv = [sys.executable, '-c', 'import ast, pathlib; ast.parse(pathlib.Path(' + repr(model[0]) + ').read_text()); print("syntax check passed")']
+        external = subprocess.run(external_argv, cwd=line['line_path'], capture_output=True, text=True, timeout=10)
+        self.assertEqual(external.returncode, 0, external.stderr)
+        evidence.write_text(json.dumps(dict(schema='baton.owner-verification/1',
+            attempt_id=producer, base=candidate['base'], head=candidate['head'],
+            argv=external_argv, status=external.returncode,
+            supplier='fixture external verifier', context='offline model of ' + label,
+            report=external.stdout + 'Original required command failed with status 7.')))
+        reference = dict(path=str(evidence), digest=digest_of_bytes(evidence.read_bytes()))
+        operands = dict(job_id='job-a', phase='review', operation_id='adopt-' + label,
+            body='Adopt the exact retained ' + label + ' candidate; independently review its evidence.',
+            candidate=candidate, evidence=[reference], clock=lambda: fixtures.NOW)
+        with self.assertRaisesRegex(ContractRefusal, 'provider'):
+            cli.start(c.places['instance'], **dict(operands, provider='unconfigured'))
+        self.assertEqual(owner_phase_start.pending(c.job, 'job-a'), [])
+        with self.assertRaisesRegex(ContractRefusal, 'another attempt or candidate'):
+            cli.start(c.places['instance'], **dict(operands, candidate=dict(candidate, head='c' * 40)))
+        with self.assertRaisesRegex(ContractRefusal, 'digest'):
+            cli.start(c.places['instance'], **dict(operands, evidence=[dict(reference, digest='sha256:' + '0' * 64)]))
+        self.assertEqual(owner_phase_start.pending(c.job, 'job-a'), [])
+        if label.startswith('reply-size'):
+            with mock.patch.object(cli.owner, 'admit', side_effect=RuntimeError('lost after custody and routing')):
+                with self.assertRaisesRegex(RuntimeError, 'lost after custody'):
+                    cli.start(c.places['instance'], **operands)
+            self.assertEqual(len(owner_phase_start.pending(c.job, 'job-a')), 1)
+        candidate_file = Path(c.root, 'candidate.json')
+        candidate_file.write_text(json.dumps(candidate))
+        output = io.StringIO()
+        self.assertEqual(job_manager.main(['start-phase', '--instance', c.places['instance'], '--job', 'job-a',
+            '--phase', 'review', '--operation', operands['operation_id'], '--body', operands['body'],
+            '--candidate', str(candidate_file), '--verification', str(evidence)],
+            clock=lambda: fixtures.NOW, stream=output), 0)
+        selected = json.loads(output.getvalue())
+        self.assertEqual(selected['adoption']['verification']['document']['supplier'], 'fixture external verifier')
+        self.assertEqual(selected['adoption']['verification']['supplied_by']['participant'], 'baton.slaw')
+        self.assertEqual(episodes.episodes_of(c.job, 'job-a/implementation'), history)
+        self.assertEqual(frozen_output_of(c.control, producer), original)
+        self.assertEqual(cli.start(c.places['instance'], **operands), selected)
+        with self.assertRaises(ContractRefusal):
+            cli.start(c.places['instance'], **dict(operands, body='different'))
+        c.reconnect()
+        held = projection.stage_states(c.job, c.ops)
+        gates = projection.gates_of(held['job-a/review']['stage'], held)
+        self.assertTrue(all(g['open'] for g in gates), gates)
+        c.drive(c.job, c.ops, 'review', 'waiting')
+        review = c.only_attempt(c.ops, 'review')
+        self.assertEqual(review, selected['attempt_id'])
+        self.assertEqual(len(c.engine.starts), 2)
+        self.assertNotEqual(attempts.assignment_of(c.control, producer)['principal'], attempts.assignment_of(c.control, review)['principal'])
+        status = projection.status(c.job, c.ops, observed_at=fixtures.NOW)['jobs'][0]
+        self.assertEqual(job_observation._job_headline(status, [dict(state=s['state']) for s in status['stages']])[0], 'MANUAL')
+        with Authority.open(c.authority_path) as authority:
+            page = worker_inbox.phase_start(c.job, authority, 'job-a', review)
+        self.assertIn('fixture external verifier', json.dumps(page))
+        self.assertIn(label, json.dumps(page))
+        self.assertEqual(c.turn(c.control, 'review', review, c.mounted(c.ops, 'review', review),
+            edits={'review-report.json': json.dumps(dict(schema='baton.review-report/1', verdict='rejected',
+                findings='Independent review: candidate retains a failing required harness; external check does not establish acceptance.'))}), 0)
+        for _ in range(6):
+            sweep(c.job, c.ops, now=fixtures.NOW)
+        attachment = review_cycles.review_for_attempt(c.control, attempt_id=review,
+            generation=attempts.assignment_of(c.control, review)['generation'])
+        self.assertEqual(attachment['checkpoint_id'], selected['adoption']['checkpoint_id'])
+        verdict = review_cycles.current_verdict(c.control, attachment['checkpoint_id'])
+        self.assertIsNotNone(verdict)
+        self.assertEqual(verdict['disposition'], 'rejected')
+        self.assertEqual(frozen_output_of(c.control, producer), original)
+        self.assertIsNone(review_cycles.integration_checkpoint(c.control, attachment['line_id']))
+
+    def test_reply_size_df82b7b5(self):
+        self.modelled('reply-size-df82b7b5')
+
+    def test_tui_prefix_249e09c6(self):
+        self.modelled('TUI-prefix-249e09c6')
+
+
+    def test_live_writer_is_refused_before_candidate_adoption(self):
+        from tools import owner_phase_start as cli
+        from baton_v12.job_manager import owner_phase_start
+        c = self.case
+        c.reconnect()
+        c.drive(c.job, c.ops, 'implementation', 'waiting')
+        producer = c.only_attempt(c.ops, 'implementation')
+        c.ops.close()
+        with self.assertRaisesRegex(ContractRefusal, 'cessation'):
+            cli.start(c.places['instance'], job_id='job-a', phase='review', operation_id='live',
+                body='Review only after the writer has stopped.',
+                candidate=dict(attempt_id=producer, base=c.base, head=c.base, correction=None),
+                evidence=[], clock=lambda: fixtures.NOW)
+        self.assertEqual(owner_phase_start.pending(c.job, 'job-a'), [])
+        self.assertIsNone(manual_takeover.receipt_of(c.job, 'job-a'))

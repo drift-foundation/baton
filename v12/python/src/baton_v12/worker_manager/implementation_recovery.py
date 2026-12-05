@@ -1,7 +1,7 @@
-"""Owner-selected failed bytes are implementation input, never a checkpoint.
+"""Validate retained failed bytes for an explicit owner continuation.
 
-Additive, versioned operation records preserve old intents and receipts. No
-schema upgrade, publication or verdict is performed by this owner.
+Distinct typed receipts preserve implementation-only and adopted review input.
+Checkpoint publication remains with review_cycles; this owner grants no verdict.
 """
 import json
 import os
@@ -11,6 +11,7 @@ from . import attempts, intake, review_cycles, answered_recovery, model_attribut
 from .store import manager_signature
 
 KIND = 'review-line.implementation-input/1'
+REVIEW_KIND = 'review-line.manual-review-input/1'
 
 
 def refuse(message):
@@ -69,7 +70,9 @@ def protocol_residue(store, adapter, original, manifest):
 
 def prepare(store, *, selection, failure, authorization, profile, adapter, retention_policy_digest):
     original = failure['attempt_id']
-    if selection['stage_kind'] != 'implementation' or original != selection['prior'][selection['stage_id']]['attempt_id']:
+    review = selection['stage_kind'] == 'review' and (selection.get('candidate') or {}).get('correction', False) is None
+    prior = selection.get('producer') if review else selection['prior'][selection['stage_id']]
+    if (selection['stage_kind'] != 'implementation' and not review) or prior is None or original != prior['attempt_id']:
         refuse('failed input is not the Start pinned implementation producer')
     fixed = attempts.assignment_of(store, original)
     if (failure['authority_uuid'], failure['work_id'], failure['generation']) != (selection['actor']['authority_uuid'], selection['work_id'], fixed['generation']):
@@ -129,22 +132,23 @@ def prepare(store, *, selection, failure, authorization, profile, adapter, reten
     if scope is not None:
         profile.validate_recovery_scope(line['line_path'], entry=entry, head=head, scope=scope)
     residue = protocol_residue(store, adapter, original, manifest)
-    operation = KIND + ':' + selection['operation_id']
+    kind = REVIEW_KIND if review else KIND
+    operation = kind + ':' + selection['operation_id']
     operands = dict(selection=selection, failure=failure, authority_context=authorization)
-    signature = manager_signature(KIND, operands)
-    found, old = store.replay(operation, signature, kind=KIND)
+    signature = manager_signature(kind, operands)
+    found, old = store.replay(operation, signature, kind=kind)
     if found:
         if old['protocol_residue'] != residue:
             refuse('failed input protocol residue changed')
         profile.validate_recovery_input(line['line_path'], old['evidence'], residue=residue)
         return old
     evidence = profile.retain_recovery_input(line['line_path'], identity=digest(operation)[7:], base=line['declared_base'], head=head, residue=residue)
-    record = dict(schema=KIND, operation_id=selection['operation_id'], job_id=selection['job_id'], work_id=selection['work_id'],
+    record = dict(schema=kind, operation_id=selection['operation_id'], job_id=selection['job_id'], work_id=selection['work_id'],
         authority_uuid=failure['authority_uuid'], stage_id=selection['stage_id'], line_id=line['line_id'],
         resource=list(review_cycles._line_object(line)), attempt_id=selection['attempt_id'], producer=writer,
         checkpoint_id=line['current_checkpoint_id'], historical_checkpoint=checkpoint, evidence=evidence,
         failure=failure, authority_context=authorization, attribution=attribution, settlement=settlement, protocol_residue=residue,
-        receipt=receipt, reason='resume-verification-failed-producer', eligibility='implementation-only')
+        receipt=receipt, reason='owner-adopted-for-independent-review' if review else 'resume-verification-failed-producer', eligibility='manual-review-input' if review else 'implementation-only')
     proved = review_cycles._proved_line_object(store, line)
 
     def commit(connection):
@@ -159,4 +163,4 @@ def prepare(store, *, selection, failure, authorization, profile, adapter, reten
             refuse('failed input settlement changed')
         connection.execute('DELETE FROM integration_eligibility WHERE line_id=?', (line['line_id'],))
         return record
-    return store.transact(operation, KIND, signature, commit)
+    return store.transact(operation, kind, signature, commit)

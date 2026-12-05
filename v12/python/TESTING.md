@@ -307,3 +307,14 @@ sandbox against deliberately redirected subprocesses or concurrent path changes.
 When a fixture changes root settings after import, call `require_fixture_root`
 before allocating or invoking Git. Read-only HEAD/index checks cannot establish
 that refs, objects, packs, configuration or FETCH_HEAD were unchanged.
+
+
+### MANUAL direction offline smoke
+
+`sh v12/python/verify-manual-direction.sh` from the repository root is a selected
+portable smoke of the production input-to-review validator and exact dependency
+binding. It uses the worker's Python, requires no prepared host venv, Docker or
+network, and never executes a temporary file. It is not a substitute for the
+focused prepared-interpreter tests of owner admission and custody. Those tests
+belong to `job_manager` and `tools-pure`. The `test-one` recipe uses a normal shell
+line so no executable temporary shebang file is needed in restricted workers.

@@ -895,7 +895,10 @@ def gates_of(stage, held):
             and stage['kind'] == 'review' and gate['job_id'] == stage['job_id'] and gate['kind'] == 'implementation'
             and found is not None and found.get('episode') is not None
             and found['episode']['attempt_id'] == recovered['episodes'][stage_id]['attempt_id'])
-        opened = recovered_input or state == "completed" or \
+        from . import manual_direction
+        adopted = any(manual_direction.covers(one, entry.get('attempt') or {}, found)
+            for one in entry.get('owner_starts', []) if gate['job_id'] == stage['job_id'] and gate['kind'] == 'implementation')
+        opened = adopted or recovered_input or state == "completed" or \
             native_handoffs.response_satisfies_dependency(stage, found)
         gates.append(documents.dependency_gate(
             stage_id=stage_id, state=state, open=opened))

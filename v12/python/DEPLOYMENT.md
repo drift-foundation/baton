@@ -2306,3 +2306,77 @@ execution and disposition history and fences future Start/allocation on that Job
 It does not assert integration or independent review occurred. Existing canonical
 integration DONE remains authoritative. Status reads show prerequisite evidence,
 removal history and observation time; reading status never nominates or schedules.
+
+
+### Direct MANUAL review of retained failed implementation
+
+For a settled verification-failed implementation, `start-phase --phase review`
+can take manual control, retain one owner message and external verification,
+and admit independent review on the **same Job**. It starts no implementation,
+analysis or repeated producer verification. It does not turn the failed attempt
+into a success. An open ordinary Job under manual control shows **MANUAL**;
+its failed phase remains visible. Use the existing `settle-attempt` command when
+status identifies an outstanding ended runtime, and `take-manual-control` to
+inspect/fence a still-running Job before selecting its next phase. Unknown or
+live writers continue to block admission.
+
+The candidate file has exactly these fields (use full retained Git object IDs):
+
+```json
+{"attempt_id":"EXACT_PRODUCING_ATTEMPT","base":"FULL_BASE_SHA1","head":"FULL_RETAINED_HEAD_SHA1","correction":null}
+```
+
+The verification file is a concise UTF-8 JSON document. `argv` is the command
+actually run against that head; `supplier`, `context` and `report` identify who
+obtained the evidence, where, and the result. This is an owner-supplied assertion,
+explicitly labelled as such, not a claim that Baton's adapter observed that run.
+The authenticated supplying owner is recorded separately. The original failed
+command and its status remain in the adoption custody receipt.
+
+```json
+{"schema":"baton.owner-verification/1","attempt_id":"EXACT_PRODUCING_ATTEMPT","base":"FULL_BASE_SHA1","head":"FULL_RETAINED_HEAD_SHA1","argv":["sh","v12/python/verify-manual-direction.sh"],"status":0,"supplier":"Slawomir","context":"isolated checkout at the exact retained head","report":"6 collected, 6 executed, 6 passed; retained output inspected"}
+```
+
+Exact operator invocation, with `INSTANCE` and `JOB` set to the selected installed
+instance path and full Job UUID, and the two files prepared above:
+
+```sh
+baton-v12-stack manager start-phase --instance "$INSTANCE" --job "$JOB" --phase review --operation manual-review-20261205 --provider claude --body "Adopt the retained candidate and supplied verification; review independently against the original acceptance criteria." --candidate /srv/baton/manual/candidate.json --verification /srv/baton/manual/verification.json
+```
+
+Select a provider that the installed pool declares for this phase. Provider
+nomination is checked against the immutable profile and all producer principal
+exclusions, then rechecked at allocation. An explicit nomination may reassign an
+existing settled role through the normal audited reassignment operation. Running
+or unresolved allocations still refuse. Omitting `--provider` preserves the role
+binding and normal eligible selection.
+
+The returned Start receipt binds the candidate, original producer/failure/custody,
+external evidence bytes/digest, supplier and authenticated owner, phase and provider.
+The same message and evidence reach the reviewer's inbox. Review uses the normal
+Docker worker, checkpoint, attribution and verdict path. A passed external command
+is neither substantive acceptance nor permission to integrate.
+
+Retry exactly the same operation and operands after a pending response or lost
+reply; a committed result replays even if the original input file is gone when
+using its retained `--evidence '{"path":...,"digest":...}'` reference. The convenience
+`--verification` option reads the file to calculate that reference on each call.
+Changed operands, foreign/stale candidate or evidence, wrong digests, missing
+custody, uncertain writer exclusion and ineligible providers refuse explicitly.
+A pending Start retains its exact inputs and must be resumed with those operands.
+A non-null `correction` remains the existing prepared-patch input for implementation;
+it is never silently applied to the Git candidate covered by external verification.
+Owner `close-job --comment` remains a distinct disposition from reviewed integration.
+
+Offline boundary smoke (no host venv, Docker, network or temporary executable):
+
+```sh
+sh v12/python/verify-manual-direction.sh
+```
+
+The two field-labelled integration tests model reply-size `df82b7b5` and TUI-prefix
+`249e09c6` as distinct small candidates with failed original verification and an
+externally run syntax check. They are deterministic simulations, not a replay of
+private field bytes or evidence of modifying either live Job. Both reach substantive
+independent rejection when the supplied syntax check cannot justify the still-failing
+required verifier. A lost reply after custody/routing replays the same review.

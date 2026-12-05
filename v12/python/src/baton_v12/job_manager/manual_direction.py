@@ -1,0 +1,89 @@
+"""Owner-supplied verification is input to independent review, never a verdict."""
+import json
+
+from .owner_phase_start import refuse
+
+SCHEMA = 'baton.owner-verification/1'
+
+
+def adopting(candidate):
+    return type(candidate) is dict and candidate.get('correction', False) is None
+
+
+def verification(candidate, materials, *, actor):
+    """Validate the exact input-to-review binding shared by CLI and smoke check."""
+    if not adopting(candidate) or set(candidate) != {'attempt_id', 'base', 'head', 'correction'}:
+        refuse('review adoption requires an exact candidate with correction null')
+    for key in ('base', 'head'):
+        value = candidate[key]
+        if type(value) is not str or len(value) != 40 or any(c not in '0123456789abcdef' for c in value):
+            refuse('adoption needs full retained Git base and head object IDs')
+    if not isinstance(candidate['attempt_id'], str) or not candidate['attempt_id']:
+        refuse('adoption requires the producing attempt')
+    if len(materials) != 1:
+        refuse('adoption requires one exact owner-verification evidence document')
+    material = materials[0]
+    from ..contracts import digest_of_bytes
+    if digest_of_bytes(material['text'].encode('utf-8')) != material['digest']:
+        refuse('verification evidence bytes differ from their digest')
+    try:
+        document = json.loads(material['text'])
+    except (ValueError, TypeError):
+        refuse('verification evidence must be a JSON owner-verification document')
+    members = {'schema', 'attempt_id', 'base', 'head', 'argv', 'status', 'supplier', 'context', 'report'}
+    if type(document) is not dict or set(document) != members or document['schema'] != SCHEMA:
+        refuse('verification evidence requires schema, attempt_id, base, head, argv, status, supplier, context and report')
+    if any(document[key] != candidate[key] for key in ('attempt_id', 'base', 'head')):
+        refuse('verification evidence names another attempt or candidate')
+    if type(document['status']) is not int or document['status'] != 0:
+        refuse('external verification must report exit status zero; failure remains retained')
+    if type(document['argv']) is not list or not document['argv'] or any(type(v) is not str or not v.strip() or '\0' in v for v in document['argv']):
+        refuse('verification evidence needs the exact nonempty command argv')
+    for key in ('supplier', 'context', 'report'):
+        if type(document[key]) is not str or not document[key].strip():
+            refuse('verification evidence needs a nonblank ' + key)
+    return dict(document=document, digest=material['digest'], supplied_by=actor,
+                basis='owner-supplied external verification; not adapter-observed or independent acceptance')
+
+
+def provider_workers(store, stage, provider):
+    """Use the scheduler's profile and hard-independence rules before selection."""
+    from . import scheduler, profile_choices
+    pool = scheduler.active_pool_document(store)
+    if not pool:
+        refuse('provider nomination requires an active worker pool')
+    required = scheduler.effective_stage(stage, pool)
+    change = pool.get('stage_image_upgrades', {}).get(stage['stage_id'], {})
+    providers = {w['worker_id']: w.get('provider') for w in pool['workers']}
+    workers = [w for w in scheduler.pool_workers(store) if providers.get(w['worker_id']) == provider
+        and stage['kind'] in json.loads(w['eligible_kinds'])
+        and scheduler.upgrade_allows(change, w['worker_id'], w['profile_name'], w['profile_digest'])
+        and profile_choices.matches(required, w['profile_name'], w['profile_digest'])]
+    ids, participants, principals = scheduler._exclusions(store._connection, stage, None)
+    _, hard = scheduler.provider_ranking(store, stage, workers)
+    eligible = [w for w in workers if w['worker_id'] not in ids | hard
+        and w['participant'] not in participants and w['canonical_principal'] not in principals]
+    if not eligible:
+        refuse('selected provider has no eligible independent worker for this phase')
+    return eligible
+
+
+def nominate_provider(store, stage, provider, *, operation, actor):
+    """Explicit nomination may reassign a settled role through its normal owner."""
+    from . import scheduler
+    workers = provider_workers(store, stage, provider)
+    binding = scheduler.role_assignment(store, stage['job_id'], stage['kind'])
+    if binding and binding['worker_id'] not in {w['worker_id'] for w in workers}:
+        chosen = min(workers, key=lambda w: w['worker_id'])
+        scheduler.reassign(store, operation_id=operation + ':provider', job_id=stage['job_id'],
+            role=stage['kind'], worker_id=chosen['worker_id'], expected_worker_id=binding['worker_id'],
+            actor=actor, expected_generation=scheduler.active_generation(store)['generation'])
+
+
+def covers(selection, stage, predecessor):
+    """Open only the selected review's exact adopted predecessor dependency."""
+    adopted = selection.get('adoption')
+    return bool(adopted and selection['stage_kind'] == 'review'
+        and selection['attempt_id'] == stage.get('attempt_id')
+        and predecessor and predecessor.get('episode')
+        and predecessor['episode']['attempt_id'] == selection['candidate']['attempt_id'])
