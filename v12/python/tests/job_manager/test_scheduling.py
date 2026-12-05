@@ -107,6 +107,49 @@ class PoolDocuments(PoolCase):
         self.assertEqual(reserve(self.jobs, attempt), reservation)
         self.assertEqual(scheduler.effective_stage(attempt, document, reservation)["profile_digest"], upgraded)
 
+    def test_upgraded_design_phase_preserves_attempts_and_limits_reassignment(self):
+        from .fixtures import successor
+        kinds = ["design", "design-review", "implementation", "review"]
+        document = pool()
+        for w in document["workers"]:
+            if w["lane"] == "review":
+                w["eligible_kinds"].append("design-review")
+        document["workers"].append(worker("designer", "implementation", "baton.designer", ["design"]))
+        self.activate(document)
+        submit(self.jobs, submission(jobs=[job("one", stages=[stage(k, "work:one") for k in kinds])]))
+        design = self.attempting(self.jobs, "one/design")
+        review = self.attempting(self.jobs, "one/design-review")
+        attempts = [(design, ["designer"]), (review, ["review-a", "review-b"])]
+        receipts = []
+        new_profile = "sha256:" + "6" * 64
+        updates = {}
+        for attempt, members in attempts:
+            receipts.append(reserve(self.jobs, attempt))
+            updates[attempt["stage_id"]] = dict(kind=attempt["kind"], original_name="reference",
+                                                original_digest=PROFILE, worker_ids=members)
+        for w in document["workers"]:
+            if w["worker_id"] in ("designer", "review-a", "review-b"):
+                w["profile_digest"] = new_profile
+        foreign = worker("foreign", "review", "baton.foreign", ["design-review", "review"])
+        foreign["profile_digest"] = new_profile
+        document["workers"].append(foreign)
+        document["stage_image_upgrades"] = updates
+        self.activate(document)
+        for (attempt, _), receipt in zip(attempts, receipts):
+            self.assertEqual(reserve(self.jobs, attempt), receipt)
+            self.assertEqual(scheduler.effective_stage(attempt, document, receipt)["profile_digest"], PROFILE)
+            scheduler.release(self.jobs, attempt["attempt_id"], "completed")
+            current = successor(self.jobs, attempt)
+            reservation = reserve(self.jobs, current)
+            self.assertEqual((reservation["worker_id"], reservation["worker_profile_digest"]), (receipt["worker_id"], new_profile))
+            scheduler.release(self.jobs, current["attempt_id"], "completed")
+        actor = dict(participant="owner", principal="owner-principal", uid=0, authority_uuid=UUID)
+        request = dict(job_id="one", role="review", expected_worker_id="review-a", actor=actor)
+        with self.assertRaisesRegex(ContractRefusal, "eligibility"):
+            scheduler.reassign(self.jobs, operation_id="foreign", worker_id="foreign", **request)
+        scheduler.reassign(self.jobs, operation_id="move", worker_id="review-b", **request)
+        self.assertEqual(reserve(self.jobs, successor(self.jobs, review))["worker_id"], "review-b")
+
     def test_cross_lane_eligibility_is_refused(self):
         document = pool(workers=[worker("wrong", "review", "baton.wrong",
                                                  ["implementation"])])

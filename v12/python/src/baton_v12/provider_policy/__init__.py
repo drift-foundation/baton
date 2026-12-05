@@ -143,9 +143,9 @@ def _managed_entries(provider):
     return [dict(MANAGED[provider], sha256=_sha256(raw), bytes=len(raw))]
 
 
-def _context_label(provider, *, research=False):
+def _context_label(provider, *, research=False, design=False):
     return {"schema": LABEL_SCHEMA, "template_sha256": _sha256(LABEL_TEMPLATE.encode()),
-            "placement": "prompt-prefix", "roles": ["research"] if research else list(LABEL_ROLES[provider]), "bound": LABEL_BOUND}
+            "placement": "prompt-prefix", "roles": ["design"] if design else ["research"] if research else list(LABEL_ROLES[provider]), "bound": LABEL_BOUND}
 
 
 def managed_payloads(document):
@@ -162,7 +162,7 @@ def context_label(document, role):
     """The exact label bytes for one adapter and launch role."""
     bound = document.get("context_label") if type(document) is dict else None
     provider = document.get("provider") if type(document) is dict else None
-    if provider not in LABEL_ROLES or bound != _context_label(provider, research=document.get("research") is True):
+    if provider not in LABEL_ROLES or bound != _context_label(provider, research=document.get("research") is True, design=document.get("design") is True):
         raise PolicyRefusal("execution-context label is not this build's template")
     if type(role) is not str or role not in bound["roles"]:
         raise PolicyRefusal("launch role has no execution-context label")
@@ -245,7 +245,7 @@ def validate_credential_slots(document, slots, profile):
             raise PolicyRefusal("Codex requires exactly its declared credential slot")
 
 
-def adapter(selected, *, network, tool_policy=None, research=False):
+def adapter(selected, *, network, tool_policy=None, research=False, design=False):
     selected = selection(selected)
     policy = POLICY if tool_policy is None else tool_policy
     if policy != POLICY:
@@ -274,6 +274,11 @@ def adapter(selected, *, network, tool_policy=None, research=False):
         "implements_tool_policy": digest(POLICY),
         "realization": deepcopy(realization),
     }
+    if design:
+        if research:
+            raise PolicyRefusal("design and research are distinct execution roles")
+        document["design"] = True
+        document["context_label"] = _context_label(provider, design=True)
     if research:
         if provider != "claude" or not document["participation_sources"]:
             raise PolicyRefusal("research requires a Claude build with evidenced model participation")
@@ -298,7 +303,7 @@ def validate_adapter(document, selected, *, adapter_digest, tool_policy_digest):
         raise PolicyRefusal("adapter implements a different Job tool policy")
     if selected.get("provider") == "claude" and document.get("credential") != REALIZATIONS["claude"]["credentials"]:
         raise PolicyRefusal("incompatible Claude manager/image credential contract; mounted-readonly delivery required")
-    expected = adapter(selected, network=document.get("network"), research=document.get("research") is True)
+    expected = adapter(selected, network=document.get("network"), research=document.get("research") is True, design=document.get("design") is True)
     if document != expected:
         raise PolicyRefusal("adapter is not this build's selected realization")
     return deepcopy(document)
@@ -306,7 +311,7 @@ def validate_adapter(document, selected, *, adapter_digest, tool_policy_digest):
 
 def argv(document, selected, prompt):
     selected = selection(selected)
-    if document != adapter(selected, network=document.get("network"), research=document.get("research") is True):
+    if document != adapter(selected, network=document.get("network"), research=document.get("research") is True, design=document.get("design") is True):
         raise PolicyRefusal("provider command policy disagrees")
     rule = document["argv_policy"]
     return [rule["program"], *rule["fixed"], rule["model_argument"], selected["requested_model"],

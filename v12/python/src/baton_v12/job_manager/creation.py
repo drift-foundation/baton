@@ -857,7 +857,8 @@ def _declared_contract(derived, version):
                 category="refused", code="precondition")
     for declared in contract["roles"]:
         role = declared["role"]
-        lanes = declarations.get(role)
+        from .stage_roles import assignment_role
+        lanes = declarations.get(assignment_role(role))
         if type(lanes) is not dict or not lanes:
             _refuse(f"template {name_value(version)} declares the {role} "
                     f"role and this deployment states no {role} worker "

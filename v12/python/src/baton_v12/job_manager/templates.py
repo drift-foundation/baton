@@ -321,6 +321,13 @@ _AUTHORED[IMPLEMENTATION_REVIEW_4] = dict(
 
 DESIGN_CODE = role_contract.DESIGN_TEMPLATE
 _AUTHORED[DESIGN_CODE] = dict(_AUTHORED[IMPLEMENTATION_REVIEW_3], version=DESIGN_CODE)
+DESIGN_CODE_2 = role_contract.DESIGN_TEMPLATE_2
+_AUTHORED[DESIGN_CODE_2] = dict(_AUTHORED[IMPLEMENTATION_REVIEW_3], version=DESIGN_CODE_2,
+    roles=(
+        dict(_AUTHORED[IMPLEMENTATION_REVIEW_3]["roles"][0], role="design", kind="design"),
+        dict(_AUTHORED[IMPLEMENTATION_REVIEW_3]["roles"][1], role="design-review", kind="design-review", depends_on=("design",)),
+        dict(_AUTHORED[IMPLEMENTATION_REVIEW_3]["roles"][0], depends_on=("design-review",)),
+        _AUTHORED[IMPLEMENTATION_REVIEW_3]["roles"][1]))
 
 # WHICH TEMPLATE A BARE REQUEST MEANS WHEN A DEPLOYMENT CONFIGURES NOTHING.
 # It is still RESOLVED and still SHOWN: the saving is typing, not visibility.
@@ -1067,13 +1074,15 @@ def _stages(definition, task, profiles):
     held = []
     for role in definition["roles"]:
         kind = role["kind"]
-        if kind not in profiles:
+        from .stage_roles import assignment_role
+        profile_kind = assignment_role(kind)
+        if profile_kind not in profiles:
             _refuse(f"template {name_value(definition['version'])} carries a "
                     f"{kind} stage and this deployment configures no {kind} "
                     f"runtime profile; the profile a stage requests is "
                     f"matched against the installed pool, so an operator "
                     f"cannot supply one and a Job must not invent one")
-        profile = profiles[kind]
+        profile = profiles[profile_kind]
         held.append({
             **{key: profile[key] for key in ("eligible_profiles", "provider_diversity") if key in profile},
             "role": role["role"],

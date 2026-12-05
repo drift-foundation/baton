@@ -404,7 +404,7 @@ def correction_operation_id(job_id, checkpoint_id):
     return f"{CORRECT_KIND}:{job_id}:{checkpoint_id}"
 
 
-def _stored_pair(store, job_id):
+def _stored_pair(store, job_id, *, design=False):
     """This Job's two stages, READ FROM THIS STORE rather than accepted.
 
     REVIEW [P0]: the act used to take two stage documents and read `stage_id`,
@@ -417,9 +417,15 @@ def _stored_pair(store, job_id):
     """
     from . import submission
     boundaries.identity(job_id, "a Job identity")
+    from . import design_approval
+    rows = submission.stages_of(store, job_id)
+    explicit = any(s["kind"] == "design" for s in rows)
+    state = design_approval.continuation(store, job_id) if explicit else None
+    mapping = {"design": "implementation", "design-review": "review"} if explicit and (design or state is None or state['opened'] is None) else {"implementation": "implementation", "review": "review"}
     found = {}
-    for row in submission.stages_of(store, job_id):
-        if row["kind"] in ("implementation", "review"):
+    for row in rows:
+        if row["kind"] in mapping:
+            row = dict(row, kind=mapping[row["kind"]])
             if row["kind"] in found:
                 raise ContractRefusal(
                     "integrity", "schema",

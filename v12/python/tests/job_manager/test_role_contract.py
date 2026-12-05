@@ -559,6 +559,7 @@ class TheRegistryBindsTwoRevisionsAndPreservesTheFirst(unittest.TestCase):
         self.assertEqual(
             sorted(templates.TEMPLATES),
             ["baton.v12.job-template.design-code/1",
+             "baton.v12.job-template.design-code/2",
              "baton.v12.job-template.implementation-review/1",
              "baton.v12.job-template.implementation-review/2",
              "baton.v12.job-template.implementation-review/3",

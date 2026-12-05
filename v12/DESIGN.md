@@ -275,7 +275,7 @@ archive/delete, Job admission changes, worker-originated creation, parked Work, 
 live migration and deployment. Additive catalog storage MUST preserve existing store
 records and their replay contracts; no existing Job or Work is reinterpreted.
 
-**ID-6.** Roles describe intent: implementation, research, review, tuning,
+**ID-6.** Roles describe intent: design, implementation, research, review, tuning,
 integration and approval. Providers/models are independently configured runtime
 capabilities. A capable worker may serve multiple intents serially. Implementation and review each retain their assigned worker for the Job under SCH-3a.
 Release execution capacity between attempts when settlement permits it. Required independent review
@@ -1077,6 +1077,28 @@ do not prove that target. Contention on one resource serializes that resource;
 independent Jobs may share an immutable base and run concurrently.
 
 Owner selection, 2026-12-02 UTC. The Baton-v12 project pool target is nine distinct workers. Each of the codex-default, codex-pushcoin and Claude subscriptions backs one designer, one implementer and one reviewer per project. Design phases select from designers. Each worker has its own ID, context and serial execution capacity. Independent workers may execute concurrently on the same subscription. Smaller configured pools remain supported. [Decision record](../work/records/2026/12/finding-v12-nine-project-workers-79800f5a/FINDING.md).
+
+Owner-approved nine-worker workflow, 2026-12-03 (reviewed design at
+`48abfea211309f18f67f053820ae671f371c1161`). `design-code/2` MUST declare
+separate design, design-review, implementation and code-review stages. Their
+assignment roles are design, review, implementation and review respectively.
+One independent sticky reviewer serves both phases; corrections retain the
+relevant producer and that reviewer. `design-code/1` remains the legacy workflow
+with one implementation assignment producing both design and code. New design
+Jobs without eligible designers wait or report missing eligibility, never fall
+back to implementation workers.
+
+Each worker MUST have a distinct canonical principal, private writable home,
+execution checkout and provider context. Context identity includes Authority,
+Job and exact worker; neither a subscription nor a phase transition permits
+sibling context inheritance. Review independence excludes every design, code
+and publication-recovery producer. Rank review diversity against the candidate
+being reviewed. With required diversity, code assignment MUST exclude the
+sticky reviewer's provider and wait if none qualifies. With preferred diversity,
+the existing reviewer remains assigned even if the code producer uses the same
+provider. Two Codex subscriptions never constitute provider diversity. Preserve
+accepted design verdicts, exact approved bytes, scopes, verification, rulings,
+epoch invalidation and exactly-once continuation across the phase boundary.
 
 **SCH-3a. First assignment and continuity (owner 2026-11-30).** At first assignment for a Job role, consider available project workers satisfying the Job’s allowed profiles and all hard independence requirements. For review, prefer a provider different from the implementer’s. Distinct subscriptions to the same provider count as one provider for this comparison. If only same-provider reviewers are available, select one when the Job permits it. A hard cross-provider requirement waits for a qualifying reviewer. Within the highest eligible rank, select the worker least recently given a new assignment, considering never-assigned workers first. Break an exact tie by ascending stable worker ID. Continuing an existing assignment does not count as a new assignment.
 

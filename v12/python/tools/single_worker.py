@@ -1533,7 +1533,8 @@ class _SingleWorker:
                     "profile_name": given["profile_name"],
                     "profile_digest": given["profile_digest"]}
         for member, value in expected.items():
-            if stage.get(member) != value:
+            actual = "review" if member == "kind" and stage.get(member) == "design-review" else stage.get(member)
+            if actual != value:
                 _refuse(f"stage {stage.get('stage_id')!r} names {member} "
                         f"{stage.get(member)!r}; this single worker accepts "
                         f"only {value!r}", category="refused",

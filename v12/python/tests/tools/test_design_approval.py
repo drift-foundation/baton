@@ -93,7 +93,8 @@ class DesignApprovalCase(fixture.HandoffJobCase):
             'create', '--instance', self.places['destination'], '--control', self.control_path, '--authority', self.authority_path,
             '--project', PROJECT, '--task', 'design-code', '--job-id', self.job_id, '--request-file', str(Path(self.root, 'creation.json')),
             '--statement', 'Write DESIGN.md and submit it for independent review.', '--acceptance', 'Review the exact design.',
-            '--work-scope', 'DESIGN.md', '--work-scope', 'harness.py', '--template', role_contract.HANDOFF_TEMPLATE if ordinary else role_contract.DESIGN_TEMPLATE]
+            '--work-scope', 'DESIGN.md', '--work-scope', 'harness.py', '--template', role_contract.HANDOFF_TEMPLATE if ordinary else getattr(self, "template", role_contract.DESIGN_TEMPLATE)]
+        argv.extend(getattr(self, 'selection_args', ()))
         import contextlib
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(job_manager.main(argv, clock=lambda: fixture.fixtures.NOW, stream=result), 0)
@@ -105,10 +106,11 @@ class DesignApprovalCase(fixture.HandoffJobCase):
             credential_provider=lambda *_: self.secret, clock=lambda: fixture.fixtures.NOW, checkout=self.checkout)
         self.addCleanup(composed.close)
         self._composed = composed
-        self.drive(job, composed, 'implementation', 'waiting')
-        attempt = self.only_attempt(composed, 'implementation')
+        producer = getattr(self, 'design_role', 'implementation')
+        self.drive(job, composed, producer, 'waiting')
+        attempt = self.only_attempt(composed, producer)
         return SimpleNamespace(job=job, control=control, composed=composed, attempt_id=attempt,
-            roots=self.mounted(composed, 'implementation', attempt))
+            roots=self.mounted(composed, producer, attempt))
 
     def initial_configuration(self):
         return super().composed_document(line_declared_base=self.base)
@@ -422,6 +424,8 @@ class DesignApproval(DesignApprovalCase):
                     '53ddac5c23e3b8065ff1579f65e6240978e608b59b2c853418b514262d51ed35']
         for number, value in enumerate(expected, 1):
             self.assertEqual(digest(templates.template_document('baton.v12.job-template.implementation-review/' + str(number))), 'sha256:' + value)
+        self.assertEqual(digest(templates.template_document(role_contract.DESIGN_TEMPLATE)), 'sha256:2a0796003cc191f9c8c4af5710e387b7825efd5ec605274c5ad8902bd5caf3cc')
+        self.assertEqual(digest(role_contract.contract_for(role_contract.DESIGN_TEMPLATE)), 'sha256:f24e17e0855621e7bec95acff09409f11dfec5f2fb9fc7651708dea8e3e68a3f')
         held = self.reviewed_design(ordinary=True)
         with self.assertRaises(ContractRefusal):
             self.propose()
@@ -430,7 +434,7 @@ class DesignApproval(DesignApprovalCase):
         self.assertEqual(episodes.live_of(held.job, self.job_id + '/implementation')['episode'], 1)
 
 
-class ProviderPairings(DesignApprovalCase, providers.SelectedBase):
+class ProviderPairingCase(DesignApprovalCase, providers.SelectedBase):
     """Offline qualification: real selection/receipts, simulated engine and CLIs.
 
     Each subscription supplies separate implementation/review workers. No live
@@ -522,8 +526,7 @@ class ProviderPairings(DesignApprovalCase, providers.SelectedBase):
             if argv == ['codex', '--version']:
                 os.write(options['stdout'], b'codex-cli 0.169.0\n')
             else:
-                for name, body in (operands.get('edits') or {}).items():
-                    self.write(os.path.join(options['cwd'], name), body)
+                self.write_provider_response(options['cwd'], operands.get('edits'))
                 raw = (Path(__file__).parents[1] / 'manager/fixtures/codex-0.169.0/turn-success.sanitized.jsonl').read_bytes()
                 os.write(options['stdout'], raw)
             return subprocess.CompletedProcess(argv, 0)
@@ -550,24 +553,26 @@ class ProviderPairings(DesignApprovalCase, providers.SelectedBase):
         self.assertEqual(self.turn(held.control, role, attempt, self.mounted(held.composed, role, attempt), edits=edits), 0)
         return attempt
 
-    def create_second(self, held):
+    def create_second(self, held, job_id=None, template=None, selection_args=()):
         import contextlib, io
         from tools import job_manager
         from baton_v12.job_manager import creation
         from tests.job_manager.project_fixture import PROJECT
-        self.job_id = '4b342fb6-1ac6-467e-844a-3b1e241b3db2'
+        self.job_id = job_id or '4b342fb6-1ac6-467e-844a-3b1e241b3db2'
         held.composed.close()
         argv = ['--store', self.job_path, '--incarnation', 'second-create', '--authority-uuid', self.config['authority_uuid'],
             'create', '--instance', self.places['destination'], '--control', self.control_path, '--authority', self.authority_path,
-            '--project', PROJECT, '--task', 'second-design', '--job-id', self.job_id, '--request-file', str(Path(self.root, 'second.json')),
+            '--project', PROJECT, '--task', 'second-design', '--job-id', self.job_id, '--request-file', str(Path(self.root, self.job_id + '.json')),
             '--statement', 'Write DESIGN.md.', '--acceptance', 'Independent design and code review.',
-            '--work-scope', 'DESIGN.md', '--work-scope', 'harness.py', '--template', role_contract.DESIGN_TEMPLATE]
+            '--work-scope', 'DESIGN.md', '--work-scope', 'harness.py', '--template', template or role_contract.DESIGN_TEMPLATE]
+        argv.extend(selection_args)
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(job_manager.main(argv, clock=lambda: fixture.fixtures.NOW, stream=io.StringIO()), 0)
         self.work = creation.created_job_of(held.job, self.job_id)['work_id']
         self.created_configuration = json.loads(Path(self.places['deployment']).read_text())
         self.reconnected(held)
 
+class ProviderPairings(ProviderPairingCase):
     def test_two_unpinned_design_code_jobs_reverse_providers_and_keep_correction(self):
         from baton_v12.job_manager import scheduler, submission, review_verdicts
         held = self.started_design()
@@ -636,3 +641,189 @@ class ProviderPairings(DesignApprovalCase, providers.SelectedBase):
                 self.assertEqual(invocation['status'], 0)
             call['allocation'] = scheduler.allocation_of(held.job, call['attempt_id'])
         print('SIMULATED provider pairings ' + json.dumps(dict(jobs=evidence, calls=self.calls), sort_keys=True))
+
+
+class DedicatedDesignCase(DesignApprovalCase):
+    template = role_contract.DESIGN_TEMPLATE_2
+    design_role = 'design'
+
+    def initial_configuration(self):
+        from baton_v12.authority import Authority
+        given = super().initial_configuration()
+        with Authority.open(self.authority_path) as authority:
+            participant = 'baton.designer'
+            principal = authority.principal_of(participant)
+            authority.add_route_handler('impl', participant)
+        designer = self.worker('design', participant=participant, principal=principal)
+        given['workers'].append(designer)
+        return given
+
+    def exercise_workflow(self):
+        from baton_v12.job_manager import scheduler
+        held = self.started_design()
+        self.assertIsNone(scheduler.role_assignment(held.job, self.job_id, 'implementation'))
+        self.assertEqual(self.turn(held.control, 'design', held.attempt_id, held.roots,
+            edits={'DESIGN.md': 'Reviewed design.\n', 'harness.py': "print('design')\n"}), 0)
+        self.drive(held.job, held.composed, 'design', 'completed')
+        self.drive(held.job, held.composed, 'design-review', 'waiting')
+        review = self.only_attempt(held.composed, 'review')
+        accepted = {'review-report.json': json.dumps(dict(schema='baton.review-report/1', verdict='accepted', findings='Independently checked.'))}
+        self.assertEqual(self.turn(held.control, 'review', review, self.mounted(held.composed, 'review', review), edits=accepted), 0)
+        self.drive(held.job, held.composed, 'design-review', 'completed')
+        self.assertIsNone(scheduler.role_assignment(held.job, self.job_id, 'implementation'))
+        self.held = held
+        self.a = self.authority()
+        self.actor = dict(authority_uuid=self.a.authority_uuid, participant=fixture.OWNER, principal=self.a.principal_of(fixture.OWNER), uid=os.getuid())
+        self.assignment = dict(statement='Implement the design.', scope={'work': ['harness.py'], 'tests': []}, verification=['python3', 'harness.py'])
+        receipt = self.approve()
+        reviewer = scheduler.role_assignment(held.job, self.job_id, 'review')
+        self.drive(held.job, held.composed, 'implementation', 'waiting')
+        code = self.only_attempt(held.composed, 'implementation')
+        self.assertNotEqual(scheduler.role_assignment(held.job, self.job_id, 'design')['worker_id'], scheduler.role_assignment(held.job, self.job_id, 'implementation')['worker_id'])
+        self.assertEqual(self.turn(held.control, 'implementation', code, self.mounted(held.composed, 'implementation', code), edits={'harness.py': "print('code')\n"}), 0)
+        self.drive(held.job, held.composed, 'review', 'waiting')
+        attempts = self.worker_of(held.composed, 'review').stage._prepared
+        code_review = next(a for a in attempts if a != review)
+        self.assertEqual(self.turn(held.control, 'review', code_review, self.mounted(held.composed, 'review', code_review), edits=accepted), 0)
+        self.drive(held.job, held.composed, 'review', 'completed')
+        self.assertEqual(scheduler.role_assignment(held.job, self.job_id, 'review'), reviewer)
+        self.assertEqual(review_cycles.verdict_of(held.control, receipt['design']['verdict_id'])['disposition'], 'accepted')
+
+
+class DedicatedDesign(DedicatedDesignCase):
+    def test_separate_designer_and_code_with_sticky_review(self):
+        self.exercise_workflow()
+
+
+class NineWorkerCase(ProviderPairingCase, DedicatedDesignCase):
+    def initial_configuration(self):
+        from baton_v12.authority import Authority
+        from baton_v12 import provider_policy
+        from baton_v12.contracts import digest
+        # Start with the qualified synthetic Claude and Pushcoin deployments.
+        given = ProviderPairingCase.initial_configuration(self)
+        given['workers'] = [w for w in given['workers'] if w['role'] in ('implementation', 'review')]
+        seeds = {}
+        for worker in given['workers']:
+            subscription = 'codex-pushcoin' if worker['worker_id'].startswith('pushcoin') else 'claude'
+            seeds[subscription, worker['role']] = worker
+        workers = []
+        with Authority.open(self.authority_path) as authority:
+            for subscription in ('codex-default', 'codex-pushcoin', 'claude'):
+                for role in ('design', 'implementation', 'review'):
+                    worker = copy.deepcopy(seeds['codex-pushcoin' if subscription == 'codex-default' else subscription,
+                                                 'implementation' if role == 'design' else role])
+                    worker_id = role + '-' + subscription
+                    participant = fixture.REVIEWER if worker_id == 'review-claude' else 'baton.' + worker_id
+                    authority.add_route_handler('rview' if role == 'review' else 'impl', participant)
+                    worker.update(worker_id=worker_id, role=role)
+                    deployment = worker['deployment']
+                    deployment.update(participant=participant, principal=authority.principal_of(participant), launch_role=role, profile_name=worker_id)
+                    contract = deployment.get('provider_contract')
+                    if contract is not None:
+                        adapter = provider_policy.adapter(contract['selection'], network=deployment['network'], design=role == 'design')
+                        contract['adapter'] = adapter
+                        deployment['adapter_digest'] = digest(adapter)
+                        if contract['selection']['provider'] == 'codex':
+                            deployment['credential_profile']['codex']['reference'] = subscription
+                    workers.append(worker)
+        if getattr(self, 'pool_size', 9) == 3:
+            workers = [w for w in workers if w['worker_id'] in ('implementation-codex-default', 'implementation-codex-pushcoin', 'review-claude')]
+        given['workers'] = workers
+        # The fixture's original source-worker name is retained as the immutable
+        # source binding only; ordinary project creation freezes that source.
+        next(w for w in workers if w['worker_id'] == 'implementation-codex-default')['worker_id'] = 'implementation-worker'
+        return given
+
+
+
+class NineWorkerQualification(NineWorkerCase):
+    def test_upgrade_records_follow_the_design_and_review_workers(self):
+        from baton_v12.job_manager.submission import stages_of
+        from tools import worker_image_upgrade as upgrade
+        self.selection_args = ['--design-profile', 'design-codex-default', '--implementation-profile', 'implementation-codex-default', '--review-profile', 'review-claude']
+        held = self.started_design()
+        stages = stages_of(held.job, self.job_id)
+        document = self.created_configuration
+        inputs = json.loads(Path(self.places['install_inputs']).read_bytes())
+        for worker_id, kinds in [('design-codex-default', ['design']), ('review-claude', ['design-review', 'review'])]:
+            deployment = upgrade.worker_in(document, worker_id)['deployment']
+            selected = dict(worker=worker_id, image='sha256:' + '8' * 64, from_image=deployment['image_digest'],
+                            cli_build=deployment['provider_contract']['selection']['cli_build'])
+            inputs, document = upgrade.prepare(document, inputs, stages, selected)
+            for kind in kinds:
+                record = document['stage_image_upgrades'][self.job_id + '/' + kind]
+                self.assertEqual(record['kind'], kind)
+                self.assertEqual(record.get('worker_ids', [record.get('worker_id')]), [worker_id])
+            self.assertEqual(inputs['stage_image_upgrades'], document['stage_image_upgrades'])
+            updated = upgrade.worker_in(document, worker_id)['deployment']
+            self.assertEqual(updated['provider_contract']['adapter'], deployment['provider_contract']['adapter'])
+        self.assertNotIn(self.job_id + '/implementation', document['stage_image_upgrades'])
+
+    def test_default_slots(self):
+        self.selection_args = ['--design-profile', 'design-codex-default', '--implementation-profile', 'implementation-codex-default', '--review-profile', 'review-claude']
+        self.exercise_workflow()
+
+    def test_pushcoin_slots(self):
+        self.selection_args = ['--design-profile', 'design-codex-pushcoin', '--implementation-profile', 'implementation-codex-pushcoin', '--review-profile', 'review-codex-default']
+        self.exercise_workflow()
+
+    def test_claude_slots(self):
+        self.selection_args = ['--design-profile', 'design-claude', '--implementation-profile', 'implementation-claude', '--review-profile', 'review-codex-pushcoin']
+        self.exercise_workflow()
+
+
+class DesignCorrections(NineWorkerCase):
+    def test_both_phase_corrections_and_restart_keep_three_private_homes(self):
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import model_attribution, provider_home
+        held = self.started_design()
+        self.held = held
+        self.a = self.authority()
+        self.actor = dict(authority_uuid=self.a.authority_uuid, participant=fixture.OWNER, principal=self.a.principal_of(fixture.OWNER), uid=os.getuid())
+        self.assignment = dict(statement='Implement the design.', scope={'work': ['harness.py'], 'tests': []}, verification=['python3', 'harness.py'])
+        accepted = {'review-report.json': json.dumps(dict(schema='baton.review-report/1', verdict='accepted', findings='Checked.'))}
+        rejected = {'review-report.json': json.dumps(dict(schema='baton.review-report/1', verdict='changes-requested', findings='Correct the candidate.'))}
+        def finish(kind, role, edits):
+            self.drive(held.job, held.composed, kind, 'waiting', ticks=16)
+            pending = [a for a in self.worker_of(held.composed, role).stage._prepared if a not in {c['attempt_id'] for c in self.calls}]
+            self.assertEqual(len(pending), 1)
+            attempt = pending[0]
+            self.assertEqual(self.turn(held.control, role, attempt, self.mounted(held.composed, role, attempt), edits=edits), 0)
+            return attempt
+        finish('design', 'design', {'DESIGN.md': 'First design.\n', 'harness.py': "print('design')\n"})
+        finish('design-review', 'review', rejected)
+        designer = scheduler.role_assignment(held.job, self.job_id, 'design')
+        reviewer = scheduler.role_assignment(held.job, self.job_id, 'review')
+        held.composed.close()
+        self.reconnected(held)
+        finish('design', 'design', {'DESIGN.md': 'Corrected design.\n'})
+        finish('design-review', 'review', accepted)
+        self.drive(held.job, held.composed, 'design-review', 'completed')
+        request = self.propose()
+        receipt = self.approve(request)
+        held.composed.close()
+        self.reconnected(held)
+        self.assertEqual(self.approve(request), receipt)
+        finish('implementation', 'implementation', {'harness.py': "print('code')\n"})
+        finish('review', 'review', rejected)
+        implementer = scheduler.role_assignment(held.job, self.job_id, 'implementation')
+        held.composed.close()
+        self.reconnected(held)
+        finish('implementation', 'implementation', {'harness.py': "print('corrected code')\n"})
+        finish('review', 'review', accepted)
+        self.drive(held.job, held.composed, 'review', 'completed')
+        for role, expected in [('design', designer), ('implementation', implementer), ('review', reviewer)]:
+            self.assertEqual(scheduler.role_assignment(held.job, self.job_id, role), expected)
+        homes = {}
+        for call in self.calls:
+            selected = model_attribution.selection_of(held.control, call['attempt_id'])
+            identity = selected['delivery']['home_identity']
+            locator = provider_home.location(selected['home_root'], identity).resolve()
+            homes.setdefault(identity['worker_id'], set()).add(str(locator))
+            self.assertEqual(model_attribution.assessment_of(held.control, call['attempt_id'])['outcome'], 'matched')
+        self.assertEqual(len(homes), 3)
+        self.assertTrue(all(len(paths) == 1 for paths in homes.values()), homes)
+        self.assertEqual(len(set.union(*homes.values())), 3)
+        self.assertEqual(len(self.calls), 8)
+        self.assertEqual(len(self.published_commands), 8)

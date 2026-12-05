@@ -60,7 +60,7 @@ _DISPOSITIONS = {"completed": "completed", "unable": "exceptional",
 
 # Which state a claimed stage with a live runtime is IN, by what the stage is
 # for. One vocabulary, three kinds, written down rather than inferred.
-_RUNNING = {"research": "running", "implementation": "running", "review": "reviewing",
+_RUNNING = {"design": "running", "design-review": "reviewing", "research": "running", "implementation": "running", "review": "reviewing",
             "integration": "integrating",
             # W385695: A PUBLICATION STAGE WITH AN ATTACHED RUNTIME IS RUNNING.
             # It had no entry, so the first publication stage ever served
@@ -218,7 +218,7 @@ def _observed_state(entry):
     if type(frozen) is dict:
         disposition = frozen.get("disposition")
         if disposition == "plan-rejected":
-            return ("changes-requested" if stage["kind"] == "review"
+            return ("changes-requested" if stage["kind"] in ("review", "design-review")
                     else "exceptional")
         if disposition in _DISPOSITIONS:
             return _DISPOSITIONS[disposition]
@@ -625,7 +625,7 @@ def materialized(store, stages=None):
                     if live is not None else None),
                 "answer": (
                     native_handoffs.answer_of(store, stage_id, live["episode"])
-                    if live is not None and stage["kind"] == "review"
+                    if live is not None and stage["kind"] in ("review", "design-review")
                     else None),
                 "managed_failure": (
                     failed_integration_of(store, stage_id, live["episode"])
@@ -642,7 +642,8 @@ def materialized(store, stages=None):
                 "allocations": scheduler.allocation_rows(store, stage_id),
                 "allocation": allocation,
                 "work_dependency_gate": work_dependencies.gate(store, stage["job_id"]),
-                "successful_done": successful_done.receipt_of(store, stage["job_id"])}
+                "successful_done": successful_done.receipt_of(store, stage["job_id"]),
+                "design_gate": _design_gate(store, stage)}
         # THE JOBS AND THEIR STAGES, GROUPED FROM THE ONE ROW SET the states
         # are derived from. `stages_of` would be a second read at a second
         # moment, and that second moment is the defect: `stage_rows` orders by
@@ -840,6 +841,19 @@ def stage_states(store, operations, stages=None, snapshot=None):
     return held
 
 
+def _design_gate(store, stage):
+    from . import creation, design_approval, role_contract
+    record = creation.created_job_of(store, stage['job_id'])
+    if stage['kind'] != 'implementation' or not record or record['template_version'] != role_contract.DESIGN_TEMPLATE_2:
+        return None
+    try:
+        state = design_approval.eligible(store, stage['job_id'])
+        ready = state['opened'] is not None
+    except ContractRefusal:
+        ready = False
+    return documents.dependency_gate(stage_id=stage['stage_id'], state='design-approval', open=ready)
+
+
 def gates_of(stage, held):
     """This stage's dependency gates, each with the state that decides it.
 
@@ -855,6 +869,8 @@ def gates_of(stage, held):
     entry = held.get(stage["stage_id"], {})
     recovery = entry.get("recovery_gate")
     gates = [] if recovery is None else [recovery]
+    if entry.get("design_gate") is not None:
+        gates.append(entry["design_gate"])
     if entry.get("owner_start_pending"):
         gates.append(documents.dependency_gate(stage_id=stage["stage_id"], state="owner-start-pending", open=False))
     if not entry.get("takeover_allowed", True):
@@ -1231,7 +1247,8 @@ def status(store, operations, *, observed_at):
             job["manual_takeover"] = takeover
         if design_approval.selected(store, job['job_id']):
             state = design_approval.continuation(store, job['job_id'])
-            verdicts = [stage.get('review_verdict') for stage in job['stages'] if stage['kind'] == 'review']
+            design_kind = 'design-review' if any(s['kind'] == 'design' for s in job['stages']) else 'review'
+            verdicts = [stage.get('review_verdict') for stage in job['stages'] if stage['kind'] == design_kind]
             accepted = next((v for v in verdicts if v and v['disposition'] == 'accepted'), None)
             if state is not None:
                 job['design_approval'] = state
@@ -1297,7 +1314,7 @@ def _with_review_verdict(stage, operations):
     reviewer's assignment generation are the ones this very document reports.
     """
     read = getattr(operations, "review_verdict", None)
-    if read is None or stage.get("kind") != "review":
+    if read is None or stage.get("kind") not in ("review", "design-review"):
         return stage
     assignment = (stage.get("runtime") or {}).get("assignment") or {}
     verdict = read(attempt_id=stage.get("attempt_id"),

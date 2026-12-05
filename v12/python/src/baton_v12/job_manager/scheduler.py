@@ -49,7 +49,7 @@ LANES = ("implementation", PUBLICATION_LANE, "review")
 # missing entry is now a refusal rather than a default, so a kind added to the
 # vocabulary without a lane is a loud failure at the one place that routes it
 # instead of a silent misroute.
-STAGE_LANES = {"implementation": "implementation", "research": "review",
+STAGE_LANES = {"design": "implementation", "design-review": "review", "implementation": "implementation", "research": "review",
                PUBLICATION_LANE: PUBLICATION_LANE,
                "review": "review",
                "integration": "implementation"}
@@ -170,7 +170,7 @@ def own_pool(document):
                 _refuse("stage image upgrade requires configured workers")
             ids = [boundaries.identity(value, "upgraded worker") for value in ids]
             _unique(ids, "upgraded worker")
-            if record["kind"] not in ("implementation", "review") or any(
+            if record["kind"] not in ("design", "design-review", "implementation", "review") or any(
                     key not in by_worker or record["kind"] not in by_worker[key]["eligible_kinds"] for key in ids):
                 _refuse("stage image upgrade does not name a worker for this role")
             updates[stage_id] = {key: boundaries.text(record[key], key) for key in ("kind", "original_name", "original_digest")}
@@ -434,7 +434,12 @@ def _exclusions(connection, stage, excluded):
     worker_ids = set(excluded.get("worker_ids", ()))
     participants = set(excluded.get("participants", ()))
     principals = set(excluded.get("principals", ()))
-    if stage["kind"] == "review":
+    if stage["kind"] in ("design", "implementation"):
+        for row in connection.execute("SELECT worker_id, participant, canonical_principal FROM role_assignments WHERE job_id=? AND role='review'", (stage["job_id"],)):
+            worker_ids.add(row['worker_id'])
+            participants.add(row['participant'])
+            principals.add(row['canonical_principal'])
+    if stage["kind"] in ("review", "design-review"):
         # W385695 / DESIGN REC-9: EVERY PRODUCER OF THE CANDIDATE THIS REVIEW
         # IS ABOUT, and for a publication recovery that is TWO Jobs' worth.
         #
@@ -454,7 +459,7 @@ def _exclusions(connection, stage, excluded):
                 f"SELECT allocation.* FROM stage_allocations allocation "
                 f"JOIN stages producer ON producer.stage_id = allocation.stage_id "
                 f"WHERE producer.job_id IN ({names}) AND producer.kind IN "
-                f"('implementation', '{PUBLICATION_LANE}')",
+                f"('design', 'implementation', '{PUBLICATION_LANE}')",
                 tuple(producing)):
             worker_ids.add(row["worker_id"])
             participants.add(row["participant"])
@@ -581,7 +586,7 @@ def reserve(store, stage, *, excluded=None):
             eligible = [w for w in eligible if w['worker_id'] in nominated]
         ranks, hard_excluded = provider_ranking(store, stage, workers)
         eligible = [worker for worker in eligible if worker["worker_id"] not in hard_excluded]
-        if not eligible and (role_assignment(store, stage["job_id"], stage["kind"]) or stage.get("provider_diversity") == "required"):
+        if not eligible and (role_assignment(store, stage["job_id"], stage["kind"]) or stage.get("provider_diversity") == "required" or hard_excluded):
             raise ContractRefusal("refused", "precondition", "bound worker or required independent provider unavailable")
         if not eligible:
             raise ContractRefusal(
@@ -1258,6 +1263,8 @@ class PooledManagerOperations:
 
 
 def role_assignment(store, job_id, role):
+    from .stage_roles import assignment_role
+    role = assignment_role(role)
     row = store._connection.execute("SELECT * FROM role_assignments WHERE job_id=? AND role=?", (job_id, role)).fetchone()
     if row is not None:
         return dict(row)
@@ -1267,10 +1274,12 @@ def role_assignment(store, job_id, role):
 
 
 def bind_role(connection, stage, worker, now):
+    from .stage_roles import assignment_role
+    role = assignment_role(stage["kind"])
     connection.execute("INSERT INTO role_assignments (job_id, role, worker_id, participant, canonical_principal) VALUES (?, ?, ?, ?, ?) ON CONFLICT(job_id, role) DO UPDATE SET worker_id=excluded.worker_id, participant=excluded.participant, canonical_principal=excluded.canonical_principal",
-                       (stage["job_id"], stage["kind"], worker["worker_id"], worker["participant"], worker["canonical_principal"]))
+                       (stage["job_id"], role, worker["worker_id"], worker["participant"], worker["canonical_principal"]))
     connection.execute("INSERT INTO assignment_history (job_id, role, worker_id, assigned_at) VALUES (?, ?, ?, ?)",
-                       (stage["job_id"], stage["kind"], worker["worker_id"], now))
+                       (stage["job_id"], role, worker["worker_id"], now))
 
 
 def reassign(store, *, operation_id, job_id, role, worker_id, expected_worker_id, actor, excluded=None, expected_generation=None):
@@ -1287,13 +1296,18 @@ def reassign(store, *, operation_id, job_id, role, worker_id, expected_worker_id
         stages = [s for s in stages_of(store, job_id) if s["kind"] == role]
         if len(stages) != 1:
             _refuse("reassignment requires one declared Job role")
+        stage = stages[0]
+        if role == 'review' and any(s['kind'] == 'design-review' for s in stages_of(store, job_id)):
+            from .episodes import _stored_pair
+            selected = _stored_pair(store, job_id)['review']
+            stage = next(s for s in stages_of(store, job_id) if s['stage_id'] == selected['stage_id'])
         pool = active_pool_document(store)
-        stage = effective_stage(stages[0], pool)
+        stage = effective_stage(stage, pool)
         change = pool.get("stage_image_upgrades", {}).get(stage["stage_id"], {})
         binding = role_assignment(store, job_id, role)
         if binding is None or binding["worker_id"] != expected_worker_id:
             _refuse("reassignment does not match the current bound worker")
-        live = connection.execute("SELECT 1 FROM stage_allocations a JOIN stages s USING (stage_id) WHERE s.job_id=? AND s.kind=? AND a.allocation_state!='released'", (job_id, role)).fetchone()
+        live = connection.execute("SELECT 1 FROM stage_allocations a JOIN stages s USING (stage_id) WHERE s.job_id=? AND (s.kind=? OR (s.kind='design-review' AND ?='review')) AND a.allocation_state!='released'", (job_id, role, role)).fetchone()
         if live:
             _refuse("reassignment requires safe settlement of the old offer or execution")
         workers = [w for w in pool_workers(store) if w["worker_id"] == worker_id and role in json.loads(w["eligible_kinds"])
@@ -1311,7 +1325,16 @@ def reassign(store, *, operation_id, job_id, role, worker_id, expected_worker_id
 
 
 def provider_ranking(store, stage, workers):
-    if stage["kind"] != "review":
+    if stage["kind"] == "implementation":
+        from .submission import stages_of
+        review_stages = [s for s in stages_of(store, stage["job_id"]) if s["kind"] == "review"]
+        bound = role_assignment(store, stage["job_id"], "review")
+        if bound and any(s.get("provider_diversity") == "required" for s in review_stages):
+            pool = {w["worker_id"]: w for w in active_pool_document(store)["workers"]}
+            provider = pool.get(bound["worker_id"], {}).get("provider")
+            return {}, {w["worker_id"] for w in workers if provider is None or pool[w["worker_id"]].get("provider") in (None, provider)}
+        return {}, set()
+    if stage["kind"] not in ("review", "design-review"):
         return {}, set()
     producers = set()
     jobs = [stage["job_id"]]
@@ -1319,7 +1342,7 @@ def provider_ranking(store, stage, workers):
     if prior:
         jobs.append(prior)
     for job in jobs:
-        for row in store._connection.execute("SELECT a.worker_id, g.document FROM stage_allocations a JOIN stages s USING(stage_id) JOIN pool_generations g USING(generation) WHERE s.job_id=? AND s.kind='implementation' ORDER BY a.rowid DESC LIMIT 1", (job,)):
+        for row in store._connection.execute("SELECT a.worker_id, g.document FROM stage_allocations a JOIN stages s USING(stage_id) JOIN pool_generations g USING(generation) WHERE s.job_id=? AND s.kind IN ('design', 'implementation') ORDER BY a.rowid DESC LIMIT 1", (job,)):
             worker = next(w for w in json.loads(row["document"])["workers"] if w["worker_id"] == row["worker_id"])
             producers.add(worker.get("provider"))
     pool = {w["worker_id"]: w for w in active_pool_document(store).get("workers", [])}

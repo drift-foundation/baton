@@ -36,6 +36,10 @@ def reassign(selector_path, *, job_id, role, worker_id, expected_worker_id, oper
         stage = next((s for s in submission.stages_of(jobs, job_id) if s['kind'] == role), None)
         if stage is None:
             raise ContractRefusal('refused', 'precondition', 'unknown Job role')
+        if role == 'review' and any(s['kind'] == 'design-review' for s in submission.stages_of(jobs, job_id)):
+            from baton_v12.job_manager.episodes import _stored_pair
+            selected_stage = _stored_pair(jobs, job_id)['review']['stage_id']
+            stage = next(s for s in submission.stages_of(jobs, job_id) if s['stage_id'] == selected_stage)
         binding = next((b for b in given["job_bindings"] if b["job_id"] in (None, job_id)), None)
         if binding is None:
             raise ContractRefusal("refused", "precondition", "reassignment Job has no installed binding")

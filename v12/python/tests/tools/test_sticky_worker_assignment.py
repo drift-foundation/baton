@@ -353,3 +353,88 @@ class Correction(lifecycle.ComposedOneJobCase):
         self.assertEqual(scheduler.role_assignment(held.job, 'job-a', 'review'), reviewer)
         self.assertEqual(len(scheduler.allocation_rows(held.job, 'job-a/implementation')), 2)
         self.assertEqual(len(scheduler.allocation_rows(held.job, 'job-a/review')), 2)
+
+
+class DesignAssignments(scheduling.PoolCase):
+    def prepare_design(self, diversity, aliases=None):
+        document = scheduling.pool()
+        document['workers'].append(scheduling.worker('designer', 'implementation', 'baton.designer', ['design']))
+        for worker in document['workers']:
+            worker['provider'] = 'claude' if worker['worker_id'] in ('review-b', 'impl-b') else 'codex'
+            if worker['lane'] == 'review':
+                worker['eligible_kinds'].append('design-review')
+        self.activate(document, scheduling.principals(document, aliases))
+        stages = [fixtures.stage(kind, 'work:one') for kind in ('design', 'design-review', 'implementation', 'review')]
+        for stage in stages:
+            if stage['kind'] in ('design-review', 'review'):
+                stage['provider_diversity'] = diversity
+        submission.submit(self.jobs, fixtures.submission(jobs=[fixtures.job('one', stages=stages)]))
+        return {stage['kind']: self.attempting(self.jobs, 'one/' + stage['kind']) for stage in stages}
+
+    def test_required_code_excludes_sticky_reviewer_provider(self):
+        stages = self.prepare_design('required')
+        designer = scheduler.reserve(self.jobs, stages['design'])
+        scheduler.release(self.jobs, designer['assignment_id'], 'completed')
+        reviewer = scheduler.reserve(self.jobs, stages['design-review'])
+        self.assertEqual(reviewer['worker_id'], 'review-b')
+        scheduler.release(self.jobs, reviewer['assignment_id'], 'completed')
+        code = scheduler.reserve(self.jobs, stages['implementation'])
+        self.assertEqual(code['worker_id'], 'impl-a')
+        scheduler.release(self.jobs, code['assignment_id'], 'completed')
+        self.assertEqual(scheduler.reserve(self.jobs, stages['review'])['worker_id'], 'review-b')
+        self.assertEqual(self.jobs._connection.execute("SELECT COUNT(*) FROM assignment_history WHERE role='review'").fetchone()[0], 1)
+
+    def test_preferred_keeps_same_provider_reviewer_and_restart(self):
+        stages = self.prepare_design('preferred')
+        designer = scheduler.reserve(self.jobs, stages['design'])
+        scheduler.release(self.jobs, designer['assignment_id'], 'completed')
+        reviewer = scheduler.reserve(self.jobs, stages['design-review'])
+        scheduler.release(self.jobs, reviewer['assignment_id'], 'completed')
+        code = scheduler.reserve(self.jobs, stages['implementation'], excluded={'worker_ids': ['impl-a']})
+        self.assertEqual(code['worker_id'], 'impl-b')
+        scheduler.release(self.jobs, code['assignment_id'], 'completed')
+        self.jobs.close()
+        self.jobs = self.store(incarnation='design-restart')
+        self.assertEqual(scheduler.reserve(self.jobs, stages['review'])['worker_id'], reviewer['worker_id'])
+
+    def test_required_waits_without_binding_when_only_review_provider_can_code(self):
+        stages = self.prepare_design('required')
+        designer = scheduler.reserve(self.jobs, stages['design'])
+        scheduler.release(self.jobs, designer['assignment_id'], 'completed')
+        reviewer = scheduler.reserve(self.jobs, stages['design-review'])
+        scheduler.release(self.jobs, reviewer['assignment_id'], 'completed')
+        with self.assertRaises(ContractRefusal) as caught:
+            scheduler.reserve(self.jobs, stages['implementation'], excluded={'worker_ids': ['impl-a']})
+        self.assertFalse(caught.exception.durable)
+        self.assertIsNone(scheduler.role_assignment(self.jobs, 'one', 'implementation'))
+
+    def test_code_cannot_be_alias_of_sticky_reviewer(self):
+        stages = self.prepare_design('preferred', {'baton.impl-b': 'principal:review-b'})
+        designer = scheduler.reserve(self.jobs, stages['design'])
+        scheduler.release(self.jobs, designer['assignment_id'], 'completed')
+        reviewer = scheduler.reserve(self.jobs, stages['design-review'])
+        scheduler.release(self.jobs, reviewer['assignment_id'], 'completed')
+        with self.assertRaises(ContractRefusal):
+            scheduler.reserve(self.jobs, stages['implementation'], excluded={'worker_ids': ['impl-a']})
+
+
+class DesignerIndependence(lifecycle.StageCase):
+    def test_designer_cannot_share_reviewer_participant(self):
+        workers = self.document()['workers']
+        workers.append(self.worker('design', participant='baton.reviewer', principal='designer-principal'))
+        self.assertEqual(self.refused(workers=workers).category, 'policy')
+
+    def test_designer_cannot_alias_reviewer_principal(self):
+        workers = self.document()['workers']
+        workers.append(self.worker('design', participant='baton.designer', principal='reviewer-principal'))
+        self.assertEqual(self.refused(workers=workers).category, 'policy')
+
+    def test_designer_cannot_share_implementer_identity(self):
+        workers = self.document()['workers']
+        workers.append(self.worker('design'))
+        self.assertEqual(self.refused(workers=workers).category, 'policy')
+
+    def test_independent_designer_is_composable(self):
+        workers = self.document()['workers']
+        workers.append(self.worker('design', participant='baton.designer', principal='designer-principal'))
+        self.held(workers=workers)

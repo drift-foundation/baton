@@ -1077,7 +1077,7 @@ def _creation_request(taken):
         request["work_route"] = taken.route
     if getattr(taken, "implementation_worker", None) is not None:
         request["implementation_worker"] = taken.implementation_worker
-    for role in ("implementation", "review"):
+    for role in ("design", "implementation", "review"):
         names = getattr(taken, role + "_profile", None)
         if names:
             request.setdefault("eligible_profiles", {})[role] = names
@@ -1620,6 +1620,7 @@ def main(argv, *, clock=None, stream=None):
                                "it does not exist")
     creating.add_argument("--task", required=True,
                           help="required nonblank display name; duplicate names are allowed")
+    creating.add_argument("--design-profile", action="append", help="eligible installed designer profile; repeat for alternatives")
     creating.add_argument("--implementation-profile", action="append", help="eligible installed implementation profile; repeat for alternatives")
     creating.add_argument("--review-profile", action="append", help="eligible installed review profile; repeat for alternatives")
     creating.add_argument("--provider-diversity", choices=("preferred", "required"))

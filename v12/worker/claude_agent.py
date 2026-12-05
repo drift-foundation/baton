@@ -2403,7 +2403,7 @@ class ClaudeAgent:
         # and refuses before anything is spent; neither present is every Job
         # that existed before this slice, byte for byte.
         handoff_output, absent = _lifted(absent, HANDOFF_OUTPUT)
-        handoff_context = _handoff_context("implementation")
+        handoff_context = _handoff_context(seen.get("role", "implementation"))
         _handoff_pairing(handoff_output, handoff_context, contextual)
         handoff_room = (os.path.join(OUTPUT_ROOT, handoff_output["path"])
                         if handoff_output is not None else None)
@@ -6779,7 +6779,7 @@ def _handoff_context(role):
         raise TaskRefusal(
             f"the native handoff context was composed for the "
             f"{document.get('role')!r} role and this is a {role} turn")
-    if role == "implementation":
+    if role in ("implementation", "design"):
         _handoff_text(document.get("recipient"), MAX_HANDOFF_PARTICIPANT,
                       "the configured recipient")
         continuation = document.get("continuation")

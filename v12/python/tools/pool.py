@@ -423,7 +423,7 @@ _MAX_MARKER_BYTES = 64 * 1024
 # implementation's result goes to review; the review's verdict goes on to
 # integration. `tests/tools/test_bootstrap.ValidFixture` and the standard
 # next-run packet agree on these two values.
-REVIEW_ROUTES = {"research": "owner", "implementation": "rview", "review": "integration",
+REVIEW_ROUTES = {"design": "rview", "research": "owner", "implementation": "rview", "review": "integration",
                  "integration": "owner",
                  # A PUBLISHED RECOVERY IS REVIEWED NEXT, exactly as an
                  # implementation's candidate is: the publication stands
@@ -767,7 +767,9 @@ def composed(held, *, worker_id, role, participant, image_reference,
                               "this is " + repr(place) + ". Nothing was "
                               "changed.")
     layout = _layout_selection(verifier_layout, legacy_layout)
-    from baton_v12.job_manager import research
+    from baton_v12.job_manager import research, role_contract
+    if role == "design" and (provider_selection is None or template_version != role_contract.DESIGN_TEMPLATE_2):
+        raise PoolRefusal("a designer requires an explicit provider selection and design-code/2 template")
     if role == "research":
         if template_version not in (TEMPLATE_VERSION, research.TEMPLATE):
             raise PoolRefusal("a research worker requires the report-only research template")
@@ -800,11 +802,14 @@ def composed(held, *, worker_id, role, participant, image_reference,
             turn_seconds=limits["provider_turn"]["seconds"],
             verification_seconds=limits["ordinary_verification"]["seconds"],
             implementer_invocations=1, contextual=False,
-            provider_selection=provider_selection, research=role == "research")
+            provider_selection=provider_selection, research=role == "research", design=role == "design")
         if provider_selection is not None:
             from baton_v12 import provider_policy
             provider_policy.validate_execution(identities["adapter"], role)
             provider_policy.validate_credential_slots(identities["adapter"], sorted(profile), profile)
+            if role == "design":
+                identities["runtime_profile"] = dict(identities["runtime_profile"], name=provider_selection["provider"] + "-fresh-design")
+                identities["profile_digest"] = provider_policy.digest(identities["runtime_profile"])
             if provider_selection["provider"] == "codex" and role == "review":
                 # Review is a separately selected runtime profile, never an
                 # implicit alternative to an admitted implementation profile.

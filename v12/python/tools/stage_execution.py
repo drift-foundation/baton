@@ -126,7 +126,7 @@ ROLES = ("implementation", "review", "integration")
 # install one serves exactly what it always served, and a recovery admitted
 # against it is HELD by the admission boundary naming this owner.
 PUBLICATION_ROLE = "publication"
-WORKER_ROLES = ROLES + (PUBLICATION_ROLE, "research")
+WORKER_ROLES = ROLES + (PUBLICATION_ROLE, "research", "design")
 
 # WHICH ROLES MAY NOT SHARE A PARTICIPANT OR A PRINCIPAL. Independence is the
 # whole reason a review exists, and `attach_review` already refuses a reviewer
@@ -134,7 +134,7 @@ WORKER_ROLES = ROLES + (PUBLICATION_ROLE, "research")
 # which is after this deployment started containers. Naming the rule here means
 # a configuration that could never produce an independent review is refused
 # before anything is opened.
-INDEPENDENT = (("implementation", "review"),)
+INDEPENDENT = (("implementation", "review"), ("design", "review"), ("design", "implementation"))
 
 # W133129: THE THREE FACTS A RECONCILED IMPORT NEEDS AND A DIRECT ONE DOES
 # NOT. They are OPTIONAL because a deployment that never reconciles never needs
@@ -1219,7 +1219,7 @@ def _minted(authority, given, scope):
     # exactly the single session it has always been.
     producers = sorted({one["deployment"]["participant"]
                         for one in given["workers"]
-                        if one["role"] == "implementation"})
+                        if one["role"] in ("implementation", "design")})
     if len(producers) == 1:
         # UNCHANGED UNDER THE ONE-JOB VARIANT, down to the key: `publisher` is
         # the name every existing consumer and control knows this session by.
@@ -1589,7 +1589,7 @@ class StageComposition:
         job_id = stage.get("job_id") if type(stage) is dict else None
         if jobs is None or job_id is None:
             return None
-        if self.role in ("implementation", "review"):
+        if self.role in ("implementation", "design", "review"):
             from baton_v12.job_manager import worker_inbox
             worker_inbox.phase_start(jobs, deployment.authority, job_id, stage["attempt_id"])
         if not native_handoffs.handoff_capable(jobs, job_id):
@@ -1618,7 +1618,7 @@ class StageComposition:
 
     def prepare_context(self, worker, stage):
         from baton_v12.worker_manager import provider_context, context_delivery
-        if self.role != "implementation":
+        if self.role not in ("implementation", "design"):
             _refuse("provider context is implementation only")
         selected = worker.given["provider_context"]
         single_worker._context_preflight(worker.given, self.deployment.control)
@@ -1705,7 +1705,7 @@ class StageComposition:
                 line = review_cycles.line_of(control, checkpoint["line_id"])
                 if line["current_checkpoint_id"] != checkpoint["checkpoint_id"]:
                     _refuse("the recovery checkpoint is no longer current", category="integrity", code="digest")
-        if self.role == "implementation":
+        if self.role in ("implementation", "design"):
             # THE BASED CHECKPOINT IS THE LINE'S CURRENT ONE, WHATEVER IT IS,
             # and that is what makes a correction round the SAME line. On the
             # first round the line is `idle` and holds none, and the provider
@@ -1789,7 +1789,7 @@ class StageComposition:
         `mount` refuses rather than passing a null along.
         """
         control = self.deployment.control
-        if self.role == "implementation":
+        if self.role in ("implementation", "design"):
             writer = review_cycles.writer_for_attempt(
                 control, attempt_id=attempt_id, generation=generation)
             if writer is None:
@@ -1855,7 +1855,7 @@ class StageComposition:
             retention_policy_digest=deployment.retention_policy_digest)
 
     def cancelled_unable(self, stage, disposition):
-        if self.role != "implementation" or disposition != "unable" or not stage.get("job_id"):
+        if self.role not in ("implementation", "design") or disposition != "unable" or not stage.get("job_id"):
             return None
         from baton_v12.job_manager import cancellation
         from baton_v12.worker_manager import model_attribution
@@ -2015,7 +2015,7 @@ class StageComposition:
                 _refuse("cancelled unable implementation still owes its quiescence gate discharge")
             ending.settle_ending(deployment.jobs, stage, assignment=assignment, evidence=self._evidence(retired, None, discharge))
             return retired
-        if self.role == "implementation":
+        if self.role in ("implementation", "design"):
             answered = review_driver.end_implementation(
                 deployment.control, worker.port, context["adapter"],
                 deployment.publication_for(assignment["participant"]),
@@ -2117,7 +2117,7 @@ class StageComposition:
             answered = dict(answered, owner_item=item)
         from baton_v12.worker_manager import provider_context, context_delivery
         binding = provider_context.context_invocation_of(deployment.control, attempt_id)
-        if self.role == "implementation" and (worker.given.get("provider_context") is not None or binding is not None):
+        if self.role in ("implementation", "design") and (worker.given.get("provider_context") is not None or binding is not None):
             if answered.get("outcome") == "held" or answered.get("cleaned_up") is False:
                 return answered
             if binding is None:
@@ -2170,7 +2170,7 @@ class StageComposition:
         `published_proposal`'s historical committed publication, which neither
         republishes nor requires the original base to still be canonical.
         """
-        if stage.get("kind") != "review" \
+        if stage.get("kind") not in ("review", "design-review") \
                 or answered.get("outcome") != "accepted":
             return answered
         deployment = self.deployment
@@ -4394,7 +4394,7 @@ def _sole_producer(given):
     """The one implementation participant, where there is exactly one."""
     producers = sorted({one["deployment"]["participant"]
                         for one in given["workers"]
-                        if one["role"] == "implementation"})
+                        if one["role"] in ("implementation", "design")})
     return producers[0]
 
 
@@ -4503,7 +4503,7 @@ class StageDeployment:
                            if who.startswith(PUBLISHER_PREFIX)}
         producers = sorted({one["deployment"]["participant"]
                             for one in given["workers"]
-                            if one["role"] == "implementation"})
+                            if one["role"] in ("implementation", "design")})
         if len(producers) == 1 and "publisher" in (sessions or {}):
             self.publishers[producers[0]] = sessions["publisher"]
 
@@ -5591,7 +5591,7 @@ class StageExecution:
         from baton_v12.job_manager import episodes, worker_inbox
         from baton_v12.worker_manager import exchange
         jobs = self.deployment.jobs
-        for row in jobs._connection.execute("SELECT stage_id, job_id, kind FROM stages WHERE kind IN ('implementation', 'review')").fetchall():
+        for row in jobs._connection.execute("SELECT stage_id, job_id, kind FROM stages WHERE kind IN ('design', 'design-review', 'implementation', 'review')").fetchall():
             live = episodes.live_of(jobs, row["stage_id"])
             if live is None:
                 continue
@@ -5881,7 +5881,7 @@ class StageExecution:
         """
         if stage.get("kind") == "integration":
             return self.integrator.run(stage, job)
-        if self.deployment is not None and stage.get("kind") == "review" and stage.get("job_id"):
+        if self.deployment is not None and stage.get("kind") in ("review", "design-review") and stage.get("job_id"):
             from baton_v12.job_manager import cancellation
             jobs, control = self.deployment.jobs, self.deployment.control
             fence = cancellation.fence_of(jobs, stage["job_id"])
@@ -6638,7 +6638,7 @@ def _disagreements(given, stage, job, binding, template_version=None):
         stage = profile_choices.selected(stage, given)
     manifest = given["input_manifest"]
     declared = _declared_contract_disagreement(manifest, template_version)
-    named = {"the stage kind": (given["launch_role"], stage.get("kind")),
+    named = {"the stage kind": (given["launch_role"], "review" if stage.get("kind") == "design-review" else stage.get("kind")),
              "the Work": (manifest["work_ref"]["work_id"],
                           binding["job_work_id"]),
              "the workload profile": (given["profile_name"],
@@ -6769,7 +6769,7 @@ def servable_workers(given, binding, stage, job, job_task=None,
     holding the documents gets exactly what the scheduler would get.
     """
     lane = [one for one in given["workers"]
-            if one["role"] == stage.get("kind")]
+            if one["role"] == ("review" if stage.get("kind") == "design-review" else stage.get("kind"))]
     change = given.get("stage_image_upgrades", {}).get(stage.get("stage_id"))
     if change and "worker_ids" in change and change["kind"] == stage.get("kind"):
         lane = [one for one in lane if scheduler.upgrade_allows(change, one["worker_id"],
@@ -6794,9 +6794,9 @@ def servable_workers(given, binding, stage, job, job_task=None,
     # New project-pool Jobs separate input from first execution selection.
     # Explicit pins and ambiguous historical bindings keep their restriction.
     # A settled owner reassignment is authoritative for subsequent execution.
-    if stage.get("kind") == "implementation" and execution_worker is not None:
+    if stage.get("kind") in ("implementation", "design") and execution_worker is not None:
         compatible = [one for one in compatible if one["worker_id"] == execution_worker]
-    elif stage.get("kind") == "implementation" and not binding.get("project_pool", False):
+    elif stage.get("kind") in ("implementation", "design") and not binding.get("project_pool", False):
         compatible = [one for one in compatible
                       if one["worker_id"] == binding["source_worker_id"]]
     # AND THE INTEGRATION KIND IS SCOPED TO THE CONFIGURED ACTOR. One
@@ -7741,7 +7741,7 @@ def _pool(given, resolved):
                         "participant": deployment["participant"],
                         "profile_name": deployment["profile_name"],
                         "profile_digest": deployment["profile_digest"],
-                        "eligible_kinds": [one["role"]]})
+                        "eligible_kinds": ["review", "design-review"] if one["role"] == "review" else [one["role"]]})
     del resolved
     return {"schema": scheduler.POOL_SCHEMA, "variant": CONFIG_SCHEMA,
             "separation_class": provider_separation(given["workers"]), "workers": workers,

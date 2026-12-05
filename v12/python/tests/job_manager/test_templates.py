@@ -672,7 +672,7 @@ class TheFrozenTable(unittest.TestCase):
         third entry appearing without a decision still fails here.
         """
         self.assertEqual(sorted(TEMPLATES),
-                         [templates.DESIGN_CODE, IMPLEMENTATION_REVIEW,
+                         [templates.DESIGN_CODE, templates.DESIGN_CODE_2, IMPLEMENTATION_REVIEW,
                           templates.IMPLEMENTATION_REVIEW_2,
                           # W385331: and the handoff-capable third revision.
                           # The inventory stays EXACT -- what grew is the set
@@ -1164,7 +1164,7 @@ class TheRegisteredTemplateCannotBeWrittenTo(ResolverCase):
         # authoring time, so this also proves the derivation did not leave the
         # two sharing a mutable member.
         self.assertEqual(sorted(TEMPLATES),
-                         [templates.DESIGN_CODE, IMPLEMENTATION_REVIEW,
+                         [templates.DESIGN_CODE, templates.DESIGN_CODE_2, IMPLEMENTATION_REVIEW,
                           templates.IMPLEMENTATION_REVIEW_2,
                           # W385331: and the handoff-capable third revision.
                           # The inventory stays EXACT -- what grew is the set

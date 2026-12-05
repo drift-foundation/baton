@@ -343,7 +343,7 @@ def _plain(value):
 def deployment_identities(*, image_reference, image_digest, cli_build,
                           provider_network, runtime_uid, turn_seconds,
                           verification_seconds, implementer_invocations,
-                          contextual, provider_selection=None, research=False):
+                          contextual, provider_selection=None, research=False, design=False):
     """The three identities a deployment is accountable for, as THIS build
     composes them: the runtime profile, the execution policy and the adapter,
     each with its digest. W321608: factored out verbatim so the installed
@@ -397,7 +397,7 @@ def deployment_identities(*, image_reference, image_digest, cli_build,
             provider=selected["provider"])
         if "service_tier" in selected:
             runtime_profile["service_tier"] = selected["service_tier"]
-        adapter = provider_policy.adapter(selected, network=provider_network, research=research)
+        adapter = provider_policy.adapter(selected, network=provider_network, research=research, design=design)
     profile_digest = digest(runtime_profile)
     policy_digest = digest(policy)
     adapter_digest = digest(adapter)

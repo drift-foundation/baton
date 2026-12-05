@@ -1515,6 +1515,23 @@ class ExplicitProviderPolicy(ComposingCase):
         self.assertEqual(provider_policy.argv(binding["adapter"], self.selected(), "prompt")[-3:],
                          ["--model", "fixture-selector", "prompt"])
 
+    def test_design_composition_delivers_a_distinct_role_for_both_providers(self):
+        from baton_v12 import provider_policy
+        from baton_v12.job_manager import role_contract
+        for provider in ('claude', 'codex'):
+            selected = self.selected(provider=provider, cli_build='2.1.247' if provider == 'claude' else '0.169.0')
+            with self.subTest(provider=provider):
+                worker = self.composing(role='design', template_version=role_contract.DESIGN_TEMPLATE_2,
+                    provider_selection=selected, cli_build=selected['cli_build'], credentials=[provider + '=operator-file:synthetic'])['worker']
+                deployment = worker['deployment']
+                self.assertEqual(worker['role'], 'design')
+                adapter = deployment['provider_contract']['adapter']
+                self.assertEqual(adapter['context_label']['roles'], ['design'])
+                self.assertIn(b'Assigned role: design', provider_policy.context_label(adapter, 'design'))
+                self.assertEqual(deployment['provider_contract']['runtime_profile']['name'], provider + '-fresh-design')
+        with self.assertRaises(pool.PoolRefusal):
+            self.composing(role='design')
+
     def test_missing_selection_members_and_unknown_provider_refuse(self):
         for member in ("provider", "requested_model", "reported_identity", "cli_build"):
             with self.subTest(member=member), self.assertRaises(pool.PoolRefusal):

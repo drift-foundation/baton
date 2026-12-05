@@ -655,7 +655,7 @@ def record_answer(store, *, stage_id, episode, attempt_id, message_id,
                 f"{ESCALATE_DISPOSITION}; this is {name_value(disposition)}",
                 category="integrity", code="schema")
     stage = _stage_row(store, stage_id)
-    if stage["kind"] != "review":
+    if stage["kind"] not in ("review", "design-review"):
         _refuse(f"stage {name_value(stage_id)} is a {stage['kind']} stage and "
                 f"a reply is recorded against the review stage that gave it",
                 category="integrity", code="schema")
@@ -704,7 +704,7 @@ def response_satisfies_dependency(stage, predecessor):
     # `.get`, because `gates_of` is asked about partial stage documents by
     # readers that carry only the dependency member; a stage that does not
     # say it is a review stage is not one.
-    if type(stage) is not dict or stage.get("kind") != "review":
+    if type(stage) is not dict or stage.get("kind") not in ("review", "design-review"):
         return False
     if predecessor is None or predecessor.get("state") != AWAITING_STATE:
         return False
@@ -1118,7 +1118,7 @@ def delivered_context(store, custody, authority, *, role, job_id, stage_id,
                 f"routing; a request would have no permitted recipient, so "
                 f"the attempt is refused before a provider turn is spent",
                 category="policy", code="denied")
-    if role == "implementation":
+    if role in ("implementation", "design"):
         held = {"schema": CONTEXT_SCHEMA, "role": role, "job_id": job_id,
                 "recipient": routing["reviewer"], "continuation": None}
         prior = (continuation_of(store, stage_id, episode - 1)

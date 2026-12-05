@@ -69,7 +69,8 @@ def read(store, authority, job_id, *, thread=None):
         phase = None if yielded is None else yielded["stage_id"]
         origin = phase
         if message.get("reply_to"):
-            origin = next((row["stage_id"] for row in _job(store, job_id) if row["kind"] == "review"), None)
+            review_kind = "design-review" if yielded is not None and any(row["stage_id"] == phase and row["kind"] == "design" for row in _job(store, job_id)) else "review"
+            origin = next((row["stage_id"] for row in _job(store, job_id) if row["kind"] == review_kind), None)
         entries.append(((index, 0, 0), dict(message, phase=origin, thread_id=thread_id)))
         if message["kind"] in ("finding-request", "clarification-request"):
             reply = authority.work_message_reply(message["message_id"])

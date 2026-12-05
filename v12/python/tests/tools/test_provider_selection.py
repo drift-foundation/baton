@@ -1327,8 +1327,7 @@ class CodexToClaude(SelectedBase):
                 self.assertEqual(options["env"]["CODEX_HOME"], options["env"]["HOME"] + "/codex")
                 self.assertEqual(Path(options["env"]["HOME"], "instructions/WORKER.md").read_bytes(), policy.worker_instructions())
                 self.assertEqual(Path(options["env"]["CODEX_HOME"], "auth.json").read_bytes(), b"SYNTHETIC SUBSCRIPTION FILE\n")
-                for name, body in (operands.get("edits") or {}).items():
-                    self.write(os.path.join(options["cwd"], name), body)
+                self.write_provider_response(options["cwd"], operands.get("edits"))
                 raw = (Path(__file__).parents[1]/"manager/fixtures/codex-0.169.0/turn-success.sanitized.jsonl").read_bytes()
                 os.write(options["stdout"], raw)
             return subprocess.CompletedProcess(argv, 0)

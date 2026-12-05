@@ -10,6 +10,7 @@ import stat
 from baton_v12 import provider_policy
 from baton_v12.contracts import ContractRefusal, digest
 from baton_v12.job_manager import profile_choices
+from baton_v12.job_manager.stage_roles import assignment_role
 from tools import installed_worker, instance, job_status, next_run_bindings
 from tools import pool, runtime_upgrade, stack
 from tools.fresh_attempt_ports import DeploymentBinding
@@ -40,10 +41,10 @@ def worker_in(document, worker_id):
 def replacement(worker, image, build):
     deployment = worker["deployment"]
     binding = deployment.get("provider_contract")
-    if not binding or worker["role"] not in ("implementation", "review"):
-        raise pool.PoolRefusal("upgrade-image selects an ordinary implementation or review provider worker")
+    if not binding or worker["role"] not in ("design", "implementation", "review"):
+        raise pool.PoolRefusal("upgrade-image selects a design, implementation or review provider worker")
     selection = provider_policy.selection(dict(binding["selection"], cli_build=build))
-    adapter = provider_policy.adapter(selection, network=deployment["network"])
+    adapter = provider_policy.adapter(selection, network=deployment["network"], design=worker["role"] == "design")
     profile = dict(binding["runtime_profile"], image_reference=image, image_digest=image, cli_build=build)
     # Certification keys include the name. A new digest must never reuse the old certification key.
     profile["name"] = selection["provider"] + "-" + digest({k: v for k, v in profile.items() if k != "name"})[7:]
@@ -110,12 +111,15 @@ def prepare(document, inputs, stages, selected):
     updates = after.setdefault("stage_image_upgrades", {})
     for stage in stages:
         key = stage["stage_id"]
-        if key in updates or stage["kind"] != worker["role"] or not profile_choices.matches(stage, old["profile_name"], old["profile_digest"]):
+        role = assignment_role(stage["kind"])
+        if key in updates or role != worker["role"] or not profile_choices.matches(stage, old["profile_name"], old["profile_digest"]):
             continue
         members = sorted(other["worker_id"] for other in document["workers"]
-                         if other["role"] == stage["kind"] and profile_choices.matches(
+                         if other["role"] == role and profile_choices.matches(
                              stage, other["deployment"]["profile_name"], other["deployment"]["profile_digest"]))
-        identity = {"worker_ids": members} if len(members) > 1 or "eligible_profiles" in stage else {"worker_id": worker["worker_id"]}
+        # Design-stage reservations use the recorded membership even for a single original worker.
+        explicit_members = len(members) > 1 or "eligible_profiles" in stage or stage["kind"] in ("design", "design-review")
+        identity = {"worker_ids": members} if explicit_members else {"worker_id": worker["worker_id"]}
         if "eligible_profiles" in stage:
             identity["eligible_profiles"] = stage["eligible_profiles"]
         updates[key] = dict(identity, kind=stage["kind"], original_name=stage["profile_name"], original_digest=stage["profile_digest"])

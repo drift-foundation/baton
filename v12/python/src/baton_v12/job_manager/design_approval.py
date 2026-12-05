@@ -22,7 +22,7 @@ def refuse(message):
 
 def selected(store, job_id):
     record = creation.created_job_of(store, job_id)
-    return record is not None and record['template_version'] == role_contract.DESIGN_TEMPLATE
+    return record is not None and record['template_version'] in (role_contract.DESIGN_TEMPLATE, role_contract.DESIGN_TEMPLATE_2)
 
 
 def continuation(store, job_id):
@@ -58,7 +58,7 @@ def design(store, custody, job_id):
     state = continuation(store, job_id)
     if state:
         return state['receipt']['design']
-    pair = episodes._stored_pair(store, job_id)
+    pair = episodes._stored_pair(store, job_id, design=True)
     live = episodes.live_of(store, pair['review']['stage_id'])
     if live is None:
         refuse('design has no review episode')
@@ -181,7 +181,7 @@ def _open(store, custody, job_id):
     receipt = state['receipt']
     expected = receipt['design']
     _current_design(custody, expected)
-    pair = episodes._stored_pair(store, job_id)
+    pair = episodes._stored_pair(store, job_id, design=True)
     live = {kind: episodes.live_of(store, stage['stage_id']) for kind, stage in pair.items()}
     for kind, value in live.items():
         if value['episode'] != expected[kind + '_episode']:
@@ -204,7 +204,14 @@ def _open(store, custody, job_id):
                 refuse('design episode changed before admission')
             episodes._unheld(store, value, kind)
         opened = {}
-        for kind, value in live.items():
+        from .submission import stages_of
+        explicit = any(s['kind'] == 'design' for s in stages_of(store, job_id))
+        if explicit:
+            for stage in stages_of(store, job_id):
+                if stage['kind'] in ('implementation', 'review'):
+                    value = episodes.live_of(store, stage['stage_id'])
+                    opened[stage['kind']] = dict(stage_id=stage['stage_id'], episode=value['episode'], attempt_id=value['attempt_id'])
+        for kind, value in (() if explicit else live.items()):
             number = value['episode'] + 1
             offer, attempt = episodes.identities(store.authority_uuid, value['stage_id'], number)
             connection.execute('UPDATE episodes SET ended_state = ?, ended_revision = ?, ended_at = ? WHERE stage_id = ? AND episode = ?',
@@ -219,6 +226,11 @@ def _open(store, custody, job_id):
 
 def authorize_launch(store, stage):
     state = continuation(store, stage['job_id'])
+    record = creation.created_job_of(store, stage['job_id'])
+    if record and record['template_version'] == role_contract.DESIGN_TEMPLATE_2 and stage['kind'] == 'implementation':
+        eligible(store, stage['job_id'])
+        if state['opened'] is None:
+            refuse('approved phase continuation is not open')
     if state is None or state['opened'] is None or stage['attempt_id'] != state['opened']['implementation']['attempt_id']:
         return
     operation = LAUNCH + ':' + stage['job_id']

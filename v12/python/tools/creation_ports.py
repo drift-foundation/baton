@@ -112,12 +112,16 @@ class DeploymentDerivation:
             producer = selection.pop("implementation_worker", None)
             choices = selection.pop("eligible_profiles", {})
             diversity = selection.pop("provider_diversity", None)
-            if type(choices) is not dict or set(choices) - {"implementation", "review"}:
+            if type(choices) is not dict or set(choices) - {"design", "implementation", "review"}:
                 raise BindingRefusal("eligible_profiles must map implementation/review to installed profile names")
             if diversity not in (None, "preferred", "required"):
                 raise BindingRefusal("provider_diversity must be preferred or required")
+        kinds = self._kinds
+        from baton_v12.job_manager import role_contract
+        if isinstance(selection, dict) and selection.get('template_version') == role_contract.DESIGN_TEMPLATE_2:
+            kinds = ('design', 'implementation', 'review')
         lanes = {}
-        for kind in self._kinds:
+        for kind in kinds:
             found = [one for one in held["workers"]
                      if one["role"] == kind]
             if kind == "implementation" and producer is not None:

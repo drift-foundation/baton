@@ -193,8 +193,8 @@ MANUAL_STATUS_SCHEMA = "baton.v12.job-status/10"
 # they shipped with, and `publication` is reachable only through the `/4`
 # recovery generation the output-publication-recovery owner admits.
 PUBLICATION_STAGE = "publication"
-STAGE_KINDS = ("implementation", PUBLICATION_STAGE, "review", "integration", "research")
-ORDINARY_STAGE_KINDS = ("implementation", "review", "integration")
+STAGE_KINDS = ("implementation", PUBLICATION_STAGE, "review", "integration", "research", "design", "design-review")
+ORDINARY_STAGE_KINDS = ("implementation", "review", "integration", "design", "design-review")
 # THE EXACT ORDERED SET A /4 JOB IS, compared as a SEQUENCE because the order
 # is part of the selection: publication is the producer edge the review
 # consumes, and the reverse would be a review of something nothing published.
@@ -617,7 +617,7 @@ def _stage(job_id, entry, schema=SUBMISSION_SCHEMA):
         _refuse(f"a stage kind is one of {', '.join(STAGE_KINDS)}; this is "
                 f"{name_value(taken['kind'])}")
     kind = taken["kind"]
-    if "provider_diversity" in taken and kind != "review":
+    if "provider_diversity" in taken and kind not in ("review", "design-review"):
         _refuse("provider diversity is a review requirement")
     work_id = boundaries.text(taken["work_id"], f"the Work {kind} stage names")
     profile_name = boundaries.text(taken["profile_name"],

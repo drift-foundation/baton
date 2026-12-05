@@ -4609,6 +4609,24 @@ class ComposedOneJobCase(ServingCase):
 
     # -- one real worker turn ------------------------------------------------
 
+    def write_provider_response(self, cwd, edits):
+        import claude_agent
+
+        channel = claude_agent.worker_response
+        outcome, response_body = "proposal", {}
+        for name, body in (edits or {}).items():
+            if name == "handoff/request.json":
+                outcome, response_body = "request", json.loads(body)
+            elif name == "review-report.json":
+                outcome, response_body = "review", json.loads(body)
+            elif name == "response.json":
+                outcome, response_body = "reply", json.loads(body)
+            else:
+                self.write(os.path.join(cwd, name), body)
+        self.write(os.path.join(channel.ROOT, channel.NAME), json.dumps({
+            "schema": channel.SCHEMA, "outcome": outcome,
+            "body": response_body, "attachments": []}))
+
     def provider(self, edits=None, status=0):
         """The adapter's one process seam: real version control, and an
         injected model.
@@ -4628,20 +4646,7 @@ class ComposedOneJobCase(ServingCase):
                 return subprocess.run(list(argv), env=self.environment(),
                                       **options)
             if argv[0] == claude_agent.PROVIDER_PROGRAM:
-                channel = claude_agent.worker_response
-                outcome, response_body = "proposal", {}
-                for name, body in (edits or {}).items():
-                    if name == "handoff/request.json":
-                        outcome, response_body = "request", json.loads(body)
-                    elif name == "review-report.json":
-                        outcome, response_body = "review", json.loads(body)
-                    elif name == "response.json":
-                        outcome, response_body = "reply", json.loads(body)
-                    else:
-                        self.write(os.path.join(options["cwd"], name), body)
-                self.write(os.path.join(channel.ROOT, channel.NAME), json.dumps({
-                    "schema": channel.SCHEMA, "outcome": outcome,
-                    "body": response_body, "attachments": []}))
+                self.write_provider_response(options["cwd"], edits)
                 return subprocess.CompletedProcess(argv, status, None, None)
             return subprocess.run(list(argv), **options)
 
