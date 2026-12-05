@@ -1283,15 +1283,26 @@ failure and MUST NOT create another analysis or decision item.
 A candidate failing identity or digest validation MUST be reported and is not
 recovery input. Verification output MUST NOT become a new candidate.
 
-The owner approves the exact verifier correction and linked verification/review
-scope against the retained candidate identity and digest. The manager admits a
-new isolated verification/review-only successor, preserving the original task,
-candidate and failure and never redispatching implementation. This is distinct
-from REC-7's specification-preserving fresh attempt. Successful verification
-MUST hand the same candidate and attributable evidence to independent substantive
-review automatically; structural checks alone cannot establish acceptance.
-Renewed verification failure produces one new analysis and owner item; another
-successor requires a new owner decision, never an automatic recovery loop.
+The owner approves the exact verifier correction and independent review scope
+against the retained candidate identity and digest. For the same Work and scope,
+the manager MUST admit a fresh isolated verification attempt in the original
+Job under its existing nomination. Preserve the original task, failed attempt,
+candidate and historical evidence. Implementation is never redispatched by this
+operation. Successful verification hands the same candidate and attributable
+evidence to independent substantive review automatically. Before advancing
+review, the manager MUST confirm that the verification attempt, candidate and
+approved request are still current for this action. A superseded result remains
+in history. Unrelated comments and priority changes do not invalidate the result.
+Renewed verification failure produces one new analysis and owner item. A further
+attempt requires a new owner decision.
+
+When an earlier recovery already reserved a successor Job identity for the same
+decision, reconcile the existing intent before admission. If the reservation
+has produced no admission or launch and competing effects have been excluded,
+consume the existing approval on the original Job and durably retire the old
+reservation from dispatch. Restart and replay MUST converge on one verification
+attempt and one review handoff. Unknown or already-started execution requires
+reconciliation before the manager can launch another verifier.
 
 Expiry after successful verification but before review completion MUST preserve
 that evidence and hold an owner item, not trigger verification-failure analysis
@@ -1299,7 +1310,7 @@ or automatic retry. The owner may authorize a new linked review-only execution
 against still-valid exact candidate/verification evidence. Neither implementation
 nor verification is repeated while that evidence remains valid; invalid or unknown
 evidence requires explicit disposition, not blind re-verification. Old deadlines
-remain unchanged. Analysis and successor profiles MUST be owner-selected before
+remain unchanged. Analysis and recovery profiles MUST be owner-selected before
 use, with immutable identities/digests; the owner selects any subsequent change.
 
 Admission, effects and handoffs MUST preserve exact input/decision bindings and
@@ -1313,7 +1324,7 @@ classification remains a separately delivered capability, not an expansion of
 this first verification-failure trigger.
 
 Decision record: [W9901 Stage 1 rulings](../work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-team-hierarchy-shared-approvers/FINDING.md#owner-selected-stage-1-analysis-role--2026-11-22),
-including retained recovery, post-verification expiry and approved finite profiles.
+including retained recovery, post-verification expiry and approved finite profiles. The [2026-12-05 owner decision on same-Job verification](../work/records/2026/11/finding-v12-retained-recovery-verification/FINDING.md#2026-12-05--owner-decision-on-same-job-verification-recovery) supersedes the separate Job requirement for same-Work, same-scope verification.
 
 **REC-9. Owner-approved retained-output publication recovery.** After completed implementation fails at output publication, the owner MUST be able to inspect the failure and retained output, approve an exact corrective publication disposition, and resume publication, collection and independent substantive review without redispatching implementation. The original Job, accepted task identity, admitted inputs, terminal, deadlines and historical evidence MUST remain unchanged. A new linked recovery Job reuses the original open Work and effective scope, with fresh execution assignments and separately selected finite limits. It MUST NOT publish as the stopped producer or claim that the failed Job succeeded.
 
@@ -2069,7 +2080,7 @@ W386542 (2026-11-27), REC-6. An owner may explicitly select the exact answered i
 An authenticated owner Start of implementation MAY recover the unique latest
 settled, sealed verification-failed producer pinned by that Start's prior episodes
 on the existing Job. This selects a fresh implementation attempt, not a successful
-publication or a verification-only successor. The complete contract and focused
+publication or a verification-only attempt. The complete contract and focused
 acceptance matrix are in [FAILED-IMPLEMENTATION-RECOVERY.md](FAILED-IMPLEMENTATION-RECOVERY.md).
 
 Recovery MUST bind current authority, scope, approved design/continuation and owner
