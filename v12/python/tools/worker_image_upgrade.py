@@ -1,4 +1,5 @@
 """Replace one stopped instance worker's immutable image, preserving attempt history."""
+from contextlib import ExitStack
 from copy import deepcopy
 import hashlib
 import json
@@ -146,9 +147,9 @@ def _layout_place(deployment):
     return os.path.join(os.path.realpath(deployment["launch_home"]), "verifier-layout", source_boundary.LAYOUT_NAME)
 
 
-def _read_layout(place):
+def _read_layout(place, directory):
     try:
-        handle = os.open(place, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        handle = os.open(place, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory)
     except FileNotFoundError:
         return None
     except OSError as failure:
@@ -165,48 +166,90 @@ def _read_layout(place):
 def stale_layout(deployment, from_image):
     """(place, bytes) of a delivered layout composed for `from_image`, None when absent or already current.
 
-    A document naming neither the replaced image nor this worker's configured identity is refused: it is not one
-    this upgrade made stale, so retiring it would discard evidence of some other selection.
+    Every delivered document is considered: the primary one and each authorized other-policy one. A document naming
+    neither the replaced image nor this worker's configured identity is refused: it is not one this upgrade made
+    stale, so retiring it would discard evidence of some other selection.
     """
+    with ExitStack() as stack:
+        found = _stale_layouts(stack, deployment, from_image)
+        if found:
+            place, _, raw = found[0]
+            return place, raw
+    return None
+
+
+def _stale_layouts(stack, deployment, from_image):
+    from baton_v12.worker_manager import source_boundary as layouts
     place = _layout_place(deployment)
-    raw = None if place is None else _read_layout(place)
-    if raw is None:
-        return None
+    if place is None:
+        return []
+    root = os.path.dirname(place)
+    primary = stack.enter_context(layouts.layout_directory(root, optional=True))
+    if primary is None:
+        return []
+    entries = [(place, primary, None)]
+    alternates = stack.enter_context(layouts.layout_directory(layouts.POLICY_LAYOUTS, parent=primary, optional=True))
+    if alternates is not None:
+        from tools import pool_policy
+        grant = pool_policy.selection(deployment)
+        names = {layouts.policy_layout_name(d): d for d in grant["supported"]} if grant else {}
+        for name in sorted(os.listdir(alternates)):
+            if name not in names:
+                raise pool.PoolRefusal(f"unexpected policy layout entry {name}")
+            entries.append((os.path.join(root, layouts.POLICY_LAYOUTS, name), alternates, names[name]))
+
+    found = []
+    for path, directory, policy in entries:
+        raw = _read_layout(os.path.basename(path), directory)
+        if raw is not None and _stale_at(path, raw, deployment, from_image, policy):
+            found.append((path, directory, raw))
+    return found
+
+
+def _stale_at(place, raw, deployment, from_image, policy):
     try:
         held = json.loads(raw)
     except ValueError as failure:
         raise pool.PoolRefusal(f"the delivered verifier layout at {place} is not JSON") from failure
+    if not isinstance(held, dict) or (policy is not None and held.get("policy_digest") != policy):
+        raise pool.PoolRefusal(f"the verifier layout does not match its name at {place}")
     current = tuple(deployment.get(key) for key in ("image_digest", "profile_digest", "adapter_digest"))
     if tuple(held.get(key) for key in ("image_digest", "profile_digest", "adapter_digest")) == current:
         return None
     if held.get("image_digest") != from_image:
         raise pool.PoolRefusal(f"the delivered verifier layout at {place} names {held.get('image_digest')}, neither "
                                f"the replaced image {from_image} nor this worker's configured identity")
-    return place, raw
+    return True
 
 
 def retire_stale_layout(deployment, from_image):
-    """Move a stale delivered layout aside under its content digest; idempotent, None when nothing is stale."""
-    found = stale_layout(deployment, from_image)
-    if found is None:
-        return None
-    place, raw = found
-    retired = os.path.join(os.path.dirname(os.path.dirname(place)), LAYOUT_RETIRED)
-    os.makedirs(retired, mode=0o700, exist_ok=True)
-    target = os.path.join(retired, hashlib.sha256(raw).hexdigest() + ".json")
-    if os.path.lexists(target):
-        if _read_layout(target) != raw:
-            raise pool.PoolRefusal(f"{target} exists with other bytes; nothing was retired")
-        os.unlink(place)   # the same bytes are already retained
-    else:
-        os.rename(place, target)
-    for directory in (os.path.dirname(place), retired):
-        handle = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(handle)
-        finally:
-            os.close(handle)
-    return target
+    """Move every stale delivered layout aside under its content digest; idempotent, None when nothing is stale.
+
+    Every document is judged before any is moved, so a foreign one refuses with nothing retired. Answers the
+    retired place of the first document (the primary one when it was stale).
+    """
+    from baton_v12.worker_manager.source_boundary import layout_directory
+    with ExitStack() as stack:
+        found = _stale_layouts(stack, deployment, from_image)
+        if not found:
+            return None
+        retired = os.path.join(os.path.realpath(deployment["launch_home"]), LAYOUT_RETIRED)
+        destination = stack.enter_context(layout_directory(retired, create=True))
+        moves = []
+        for place, directory, raw in found:
+            target = hashlib.sha256(raw).hexdigest() + ".json"
+            prior = _read_layout(target, destination)
+            if prior is not None and prior != raw:
+                raise pool.PoolRefusal(f"{target} exists with other bytes; nothing was retired")
+            moves.append((os.path.basename(place), directory, target, prior is not None))
+        for name, directory, target, already_retained in moves:
+            if already_retained:
+                os.unlink(name, dir_fd=directory)
+            else:
+                os.rename(name, target, src_dir_fd=directory, dst_dir_fd=destination)
+            os.fsync(directory)
+            os.fsync(destination)
+        return os.path.join(retired, moves[0][2])
 
 
 def completed_receipt(root, selected):

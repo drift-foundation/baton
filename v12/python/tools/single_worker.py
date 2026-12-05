@@ -275,8 +275,14 @@ def layout_delivery(given, group):
     marker = given.get("verifier_layout")
     if marker is None:
         return None
+    # An explicit execution-policy selection authorizes one layout document per
+    # supported policy for this worker; the delivered bytes are never replaced.
+    coexisting = None
+    if "execution_policy_selection" in given:
+        from tools import pool_policy
+        coexisting = list(pool_policy.selection(given)["supported"])
     return source_boundary.materialize_verifier_layout(
-        given["launch_home"],
+        given["launch_home"], coexisting=coexisting,
         document=source_boundary.compose_verifier_layout(
             marker=marker, identity=workspaces.identity_for(group),
             image_digest=given["image_digest"],

@@ -71,9 +71,11 @@ Live byte and entry ceilings are separate v12 hardening because they change
 the storage or privilege model.
 """
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
+import re
 import stat
 
 from ..contracts import ContractRefusal
@@ -1290,7 +1292,7 @@ class LayoutDelivery:
         return (self.place, LAYOUT_TARGET)
 
 
-def materialize_verifier_layout(storage, *, document):
+def materialize_verifier_layout(storage, *, document, coexisting=None):
     """Put one composed layout selection on disk as this manager's own.
 
     `storage` is the manager's own layout storage and NOT an assignment root,
@@ -1308,6 +1310,14 @@ def materialize_verifier_layout(storage, *, document):
     them would mean a deployment could serve exactly one runtime. Different
     bytes at the name still REFUSE: that is a selection that changed under a
     deployment whose live runtimes were started against the old one.
+
+    ONE AUTHORIZED EXCEPTION: AN EXPLICIT POLICY SELECTION. `coexisting` is the
+    worker's configured `execution_policy_selection.supported` list. A document
+    that differs from the delivered one ONLY in `policy_digest`, where both
+    digests are in that list, is a second authorized selection for the same
+    worker -- an admitted one-hour Job and a new two-hour one. It never replaces
+    the delivered bytes: it is written once, beside them, under its own policy
+    name, and adopted there byte for byte. Any other difference still refuses.
     """
     home = boundaries.text(storage, "the manager's verifier-layout storage")
     if not os.path.isabs(home):
@@ -1324,48 +1334,122 @@ def materialize_verifier_layout(storage, *, document):
     root = os.path.join(os.path.realpath(home), "verifier-layout")
     place = os.path.join(root, LAYOUT_NAME)
     os.makedirs(root, mode=0o700, exist_ok=True)
-    # THE EXISTING DOCUMENT IS COMPARED THROUGH A DESCRIPTOR, never by a
-    # second lookup of a name that could be something else by then -- the rule
-    # `launch.adopt` states. `O_NOFOLLOW` so a link left at the name refuses
-    # rather than being read through, and the type comes from the descriptor
-    # this function is holding.
+    with layout_directory(root) as primary:
+        found = _delivered_layout(LAYOUT_NAME, primary)
+        if found is None:
+            _write_layout(LAYOUT_NAME, payload, primary)
+        elif found != payload:
+            _coexisting_policy(found, held, coexisting, place)
+            name = policy_layout_name(held["policy_digest"])
+            place = os.path.join(root, POLICY_LAYOUTS, name)
+            with layout_directory(POLICY_LAYOUTS, parent=primary, create=True) as directory:
+                found = _delivered_layout(name, directory)
+                if found is None:
+                    _write_layout(name, payload, directory)
+                elif found != payload:
+                    _denied(f"a different verifier-layout selection is already delivered at {place} for this policy")
+    return LayoutDelivery(root=root, place=place, document=held)
+
+
+# Authorized other-policy selections for one worker, one file per policy digest.
+POLICY_LAYOUTS = "policy"
+_POLICY_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def policy_layout_name(policy_digest):
+    if not isinstance(policy_digest, str) or not _POLICY_DIGEST.fullmatch(policy_digest):
+        _denied("invalid policy digest for verifier-layout delivery")
+    return policy_digest[7:] + ".json"
+
+
+@contextmanager
+def layout_directory(name, *, parent=None, create=False, optional=False):
+    if create:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent)
+        except FileExistsError:
+            pass
     try:
-        handle = os.open(place, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        directory = os.open(name, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
     except FileNotFoundError:
-        handle = None
+        if not optional:
+            raise
+        yield None
+        return
+    except OSError as failure:
+        _refuse(f"cannot open manager verifier-layout directory {name}: {failure}", code="path")
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            _denied(f"verifier-layout directory {name} is not manager-controlled")
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def _delivered_layout(place, directory):
+    """The bytes already delivered at `place`, or None when nothing is there.
+
+    THE EXISTING DOCUMENT IS COMPARED THROUGH A DESCRIPTOR, never by a second
+    lookup of a name that could be something else by then -- the rule
+    `launch.adopt` states. `O_NOFOLLOW` so a link left at the name refuses
+    rather than being read through, and the type comes from the descriptor
+    this function is holding.
+    """
+    try:
+        handle = os.open(place, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory)
+    except FileNotFoundError:
+        return None
     except OSError as failure:
         _refuse(f"the verifier-layout document at {place} cannot be opened "
                 f"({type(failure).__name__}); a link or special file at the "
                 f"name is refused rather than read through", code="path")
-    if handle is not None:
-        try:
-            found = os.fstat(handle)
-            if not stat.S_ISREG(found.st_mode):
-                _refuse(f"the verifier-layout document at {place} is not an "
-                        f"ordinary file", code="path")
-            if found.st_size > MAX_LAYOUT_BYTES:
-                _refuse(f"the verifier-layout document at {place} is "
-                        f"{found.st_size} bytes and this manager writes at "
-                        f"most {MAX_LAYOUT_BYTES}", code="limit")
-            if os.read(handle, MAX_LAYOUT_BYTES + 1) != payload:
-                _denied(f"a different verifier-layout selection is already "
-                        f"delivered at {place}; this deployment's selection "
-                        f"changed while runtimes may have been started "
-                        f"against the one on disk, and replacing those bytes "
-                        f"would leave a live worker proving its roots against "
-                        f"a selection nothing recorded")
-        finally:
-            os.close(handle)
-        return LayoutDelivery(root=root, place=place, document=held)
-    # EXCLUSIVE CREATION, NO-FOLLOW, AND CREATED UNREADABLE, then made
-    # readable on the DESCRIPTOR this function wrote -- `launch.materialize`'s
-    # rule and its reason: a creation mode is filtered by the umask, so a
-    # manager under the ordinary service umask 077 would author a document the
-    # container's execution identity cannot read, and `fchmod` after the last
-    # byte means the document becomes readable exactly when it becomes whole.
+    try:
+        found = os.fstat(handle)
+        if not stat.S_ISREG(found.st_mode):
+            _refuse(f"the verifier-layout document at {place} is not an "
+                    f"ordinary file", code="path")
+        if found.st_size > MAX_LAYOUT_BYTES:
+            _refuse(f"the verifier-layout document at {place} is "
+                    f"{found.st_size} bytes and this manager writes at "
+                    f"most {MAX_LAYOUT_BYTES}", code="limit")
+        return os.read(handle, MAX_LAYOUT_BYTES + 1)
+    finally:
+        os.close(handle)
+
+
+def _coexisting_policy(found, held, coexisting, place):
+    """Refuse unless `held` is an authorized policy-only sibling of `found`."""
+    try:
+        delivered = json.loads(found.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        delivered = None
+    authorized = (
+        type(coexisting) in (list, tuple) and type(delivered) is dict
+        and "policy_digest" in delivered
+        and delivered["policy_digest"] in coexisting and held["policy_digest"] in coexisting
+        and type(held["policy_digest"]) is str and _POLICY_DIGEST.fullmatch(held["policy_digest"])
+        and layout_bytes(dict(held, policy_digest=delivered["policy_digest"])) == found)
+    if not authorized:
+        _denied(f"a different verifier-layout selection is already "
+                f"delivered at {place}; this deployment's selection "
+                f"changed while runtimes may have been started "
+                f"against the one on disk, and replacing those bytes "
+                f"would leave a live worker proving its roots against "
+                f"a selection nothing recorded")
+
+
+def _write_layout(place, payload, directory):
+    """EXCLUSIVE CREATION, NO-FOLLOW, AND CREATED UNREADABLE, then made
+    readable on the DESCRIPTOR this function wrote -- `launch.materialize`'s
+    rule and its reason: a creation mode is filtered by the umask, so a
+    manager under the ordinary service umask 077 would author a document the
+    container's execution identity cannot read, and `fchmod` after the last
+    byte means the document becomes readable exactly when it becomes whole.
+    """
     handle = os.open(place,
                      os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                     0o000)
+                     0o000, dir_fd=directory)
     try:
         written = 0
         while written < len(payload):
@@ -1379,7 +1463,6 @@ def materialize_verifier_layout(storage, *, document):
         os.fchmod(handle, 0o444)
     except BaseException:
         os.close(handle)
-        os.unlink(place)
+        os.unlink(place, dir_fd=directory)
         raise
     os.close(handle)
-    return LayoutDelivery(root=root, place=place, document=held)

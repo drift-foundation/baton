@@ -1006,5 +1006,257 @@ class TheSupportedDeploymentSelectsAndDeliversIt(unittest.TestCase):
         self.assertIs(held.layout_delivery, delivery)
 
 
+class TwoAuthorizedPolicyLayoutsCoexistForOneWorker(unittest.TestCase):
+    """Job 1dc587a4: one worker, an admitted one-hour delivery, a two-hour Job.
+
+    A pool transition grants a worker both standard policies. Its one-hour
+    layout document is already delivered (and may be bound into live or
+    retained runtimes). A two-hour design review on the same worker must get
+    its own authorized document without touching those bytes, and the one-hour
+    delivery must still replay. Everything not so authorized still refuses.
+    Real composition, materialization, adapter binding, engine argv and worker
+    reader; only the mount table is not exercised (module docstring).
+    """
+
+    def setUp(self):
+        from baton_v12.contracts import digest
+        from tools import pool_policy
+        self.pool_policy = pool_policy
+        self.home = tempfile.mkdtemp(prefix="v12-layout-policy-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.identity = minted_identity(self)
+        self.launch = os.path.join(self.home, "launch")
+        os.makedirs(self.launch, 0o700)
+        store = ControlStore.open(
+            os.path.join(tempfile.mkdtemp(dir=self.home), "c.sqlite3"),
+            incarnation="w-layout-policy", clock=lambda: "2026-12-05T00:00:00.000Z")
+        self.addCleanup(store.close)
+        self.group = input_roots.configured_group(store)
+        self.one_hour = digest(pool_policy.policy(3600))
+        self.two_hour = digest(pool_policy.policy(7200))
+        manifest = {"schema": "fixture-manifest", "policy_digest": self.one_hour}
+        manifest["manifest_digest"] = digest(manifest)
+        self.installed = dict(
+            IDENTITY, policy_digest=self.one_hour, launch_home=self.launch,
+            verifier_layout=source_boundary.image_layout_marker(),
+            input_manifest=manifest,
+            execution_policy_selection={"admission": self.two_hour,
+                                        "supported": [self.one_hour, self.two_hour]})
+        self.primary = os.path.join(os.path.realpath(self.launch), "verifier-layout",
+                                    source_boundary.LAYOUT_NAME)
+        self.alternates = os.path.join(os.path.dirname(self.primary),
+                                       source_boundary.POLICY_LAYOUTS)
+
+    def served(self, wanted):
+        """The document a Job's stage is served under (stage_execution/single_worker)."""
+        return self.pool_policy.for_policy(self.installed, wanted)
+
+    def deliver(self, given):
+        return single_worker.layout_delivery(given, self.group)
+
+    def argv(self, delivery):
+        return oci.run_vector(
+            "docker", image_digest=IDENTITY["image_digest"], labels=LABELS,
+            assignment_roots={"inputs": os.path.join(self.home, "inputs"),
+                              "workspace": os.path.join(self.home, "work")},
+            posture="execution", name="layout-policy", workspace_group=self.group,
+            layout_delivered=delivery)
+
+    def adapter(self, delivery, policy):
+        roots = {}
+        for name in ("inputs", "workspace"):
+            place = os.path.join(self.home, "adapter-" + name)
+            os.makedirs(place, 0o700, exist_ok=True)
+            roots[name] = place
+        return oci.OciAdapter("docker", lambda *a, **k: None,
+                              identity=dict(IDENTITY, policy_digest=policy),
+                              assignment_roots=roots, posture="execution",
+                              layout_delivery=delivery)
+
+    def worker_reads(self, delivery):
+        agent = AGENT.__new__(AGENT)
+        agent._seen = {}
+        agent.LAYOUT_DOCUMENT = delivery.place
+        agent.LAYOUT_MARKER = os.path.join(self.home, "marker.json")
+        with open(agent.LAYOUT_MARKER, "w", encoding="utf-8") as handle:
+            json.dump(source_boundary.image_layout_marker(), handle)
+        return agent._selected_layout()
+
+    @staticmethod
+    def evidence(place):
+        held = os.lstat(place)
+        with open(place, "rb") as reading:
+            return reading.read(), held.st_ino, held.st_mtime_ns, stat.S_IMODE(held.st_mode)
+
+    def bind(self, delivery):
+        return (f"type=bind,source={delivery.place},"
+                f"target={source_boundary.LAYOUT_TARGET},readonly=true")
+
+    def test_one_hour_delivery_then_two_hour_review_then_old_replay(self):
+        old = self.deliver(self.served(self.one_hour))
+        self.assertEqual(old.place, self.primary)
+        before = self.evidence(self.primary)
+        old_argv = self.argv(old)
+
+        new = self.deliver(self.served(self.two_hour))
+        self.assertEqual(new.place, os.path.join(self.alternates, self.two_hour[7:] + ".json"))
+        self.assertEqual(new.document["policy_digest"], self.two_hour)
+        self.assertEqual({k: v for k, v in new.document.items() if k != "policy_digest"},
+                         {k: v for k, v in old.document.items() if k != "policy_digest"})
+        self.assertEqual(self.evidence(self.primary), before)
+        self.assertEqual(stat.S_IMODE(os.lstat(new.place).st_mode), 0o444)
+        new_argv = self.argv(new)
+        self.assertIn(self.bind(new), new_argv)
+        self.assertNotIn(self.bind(old), new_argv)
+        self.assertEqual(self.worker_reads(new), new.document)
+        self.assertIs(self.adapter(new, self.two_hour).layout_delivery, new)
+        with self.assertRaisesRegex(ContractRefusal, "policy_digest"):
+            self.adapter(new, self.one_hour)
+
+        # Replay and restart: the same bytes, the same places, the same binds.
+        again = self.deliver(self.served(self.one_hour))
+        self.assertEqual((again.place, again.document), (old.place, old.document))
+        self.assertEqual(self.argv(again), old_argv)
+        self.assertIn(self.bind(again), old_argv)
+        self.assertEqual(self.worker_reads(again), old.document)
+        self.assertIs(self.adapter(again, self.one_hour).layout_delivery, again)
+        self.assertEqual(self.deliver(self.installed).place, self.primary)
+        self.assertEqual(self.deliver(self.served(self.two_hour)).place, new.place)
+        self.assertEqual(self.evidence(self.primary), before)
+        self.assertEqual(os.listdir(self.alternates), [self.two_hour[7:] + ".json"])
+
+    def test_order_does_not_matter_after_restart(self):
+        first = self.deliver(self.served(self.two_hour))
+        self.assertEqual(first.place, self.primary)
+        second = self.deliver(self.served(self.one_hour))
+        self.assertEqual(second.place, os.path.join(self.alternates, self.one_hour[7:] + ".json"))
+        self.assertEqual(self.deliver(self.served(self.two_hour)).place, self.primary)
+        self.assertEqual(self.deliver(self.served(self.one_hour)).place, second.place)
+
+    def test_unauthorized_or_mismatched_layouts_still_refuse(self):
+        self.deliver(self.served(self.one_hour))
+        before = self.evidence(self.primary)
+        refusal = "different verifier-layout selection is already delivered"
+        # No configured selection: the two-hour document is not authorized.
+        bare = {k: v for k, v in self.installed.items() if k != "execution_policy_selection"}
+        with self.assertRaisesRegex(ContractRefusal, refusal):
+            self.deliver(dict(bare, policy_digest=self.two_hour))
+        # A policy outside the configured pair, through either owner.
+        other = "sha256:" + "f" * 64
+        with self.assertRaisesRegex(ContractRefusal, "not authorized"):
+            self.served(other)
+        supported = [self.one_hour, self.two_hour]
+        with self.assertRaisesRegex(ContractRefusal, refusal):
+            source_boundary.materialize_verifier_layout(
+                self.launch, coexisting=supported,
+                document=composed(self.identity, policy_digest=other))
+        # An authorized policy that also changes anything else.
+        for member, value in (("profile_digest", "sha256:" + "a" * 64),
+                              ("image_digest", "sha256:" + "e" * 64),
+                              ("uid", self.identity.uid + 1)):
+            with self.subTest(member=member):
+                with self.assertRaisesRegex(ContractRefusal, refusal):
+                    source_boundary.materialize_verifier_layout(
+                        self.launch, coexisting=supported,
+                        document=composed(self.identity, policy_digest=self.two_hour,
+                                          **{member: value}))
+        self.assertFalse(os.path.exists(self.alternates)
+                         and os.listdir(self.alternates))
+        self.assertEqual(self.evidence(self.primary), before)
+        # A different document already at the two-hour name is never replaced.
+        new = self.deliver(self.served(self.two_hour))
+        os.chmod(new.place, 0o644)
+        with open(new.place, "wb") as handle:
+            handle.write(source_boundary.layout_bytes(
+                composed(self.identity, policy_digest=self.two_hour, gid=self.identity.gid + 1)))
+        with self.assertRaisesRegex(ContractRefusal, refusal):
+            self.deliver(self.served(self.two_hour))
+        # And a link there is refused rather than read through.
+        os.unlink(new.place)
+        os.symlink(self.primary, new.place)
+        with self.assertRaisesRegex(ContractRefusal, "read through"):
+            self.deliver(self.served(self.two_hour))
+        self.assertEqual(self.evidence(self.primary), before)
+
+    def test_linked_policy_directory_refuses_delivery_and_retirement(self):
+        from tools import worker_image_upgrade
+        self.deliver(self.served(self.one_hour))
+        self.deliver(self.served(self.two_hour))
+        original = self.evidence(self.primary)
+        saved = self.alternates + "-saved"
+        os.rename(self.alternates, saved)
+        name, = os.listdir(saved)
+        before = self.evidence(os.path.join(saved, name))
+        os.symlink(saved, self.alternates)
+        with self.assertRaises(ContractRefusal):
+            self.deliver(self.served(self.two_hour))
+        upgraded = dict(self.installed, image_digest="sha256:" + "e" * 64)
+        with self.assertRaises(ContractRefusal):
+            worker_image_upgrade.retire_stale_layout(upgraded, IDENTITY["image_digest"])
+        self.assertEqual(self.evidence(self.primary), original)
+        self.assertEqual(self.evidence(os.path.join(saved, name)), before)
+
+    def test_canonical_primary_with_float_uid_refuses_other_policy(self):
+        old = self.deliver(self.served(self.one_hour))
+        changed = dict(old.document, uid=float(old.document["uid"]))
+        os.chmod(self.primary, 0o644)
+        with open(self.primary, "wb") as out:
+            out.write(source_boundary.layout_bytes(changed))
+        with self.assertRaises(ContractRefusal):
+            self.deliver(self.served(self.two_hour))
+        self.assertFalse(os.path.exists(self.alternates))
+
+    def test_retirement_checks_alternate_filename_against_its_policy(self):
+        from tools import pool, worker_image_upgrade
+        self.deliver(self.served(self.one_hour))
+        second = self.deliver(self.served(self.two_hour))
+        original = self.evidence(self.primary)
+        wrong = os.path.join(self.alternates, self.one_hour[7:] + ".json")
+        os.rename(second.place, wrong)
+        before = self.evidence(wrong)
+        with self.assertRaises(pool.PoolRefusal):
+            worker_image_upgrade.retire_stale_layout(
+                dict(self.installed, image_digest="sha256:" + "e" * 64), IDENTITY["image_digest"])
+        self.assertEqual(self.evidence(wrong), before)
+        self.assertEqual(self.evidence(self.primary), original)
+
+    def test_image_upgrade_retires_every_policy_document_for_the_old_image(self):
+        from tools import pool, worker_image_upgrade
+        old = self.deliver(self.served(self.one_hour))
+        new = self.deliver(self.served(self.two_hour))
+        kept = {self.evidence(old.place)[0], self.evidence(new.place)[0]}
+        upgraded_image = "sha256:" + "e" * 64
+        upgraded = dict(self.installed, image_digest=upgraded_image)
+
+        # A document naming a third image is foreign: refuse with NOTHING moved.
+        foreign = os.path.join(self.alternates, "f" * 64 + ".json")
+        with open(foreign, "wb") as handle:
+            handle.write(source_boundary.layout_bytes(
+                composed(self.identity, image_digest="sha256:" + "9" * 64)))
+        with self.assertRaises(pool.PoolRefusal):
+            worker_image_upgrade.retire_stale_layout(upgraded, IDENTITY["image_digest"])
+        self.assertTrue(os.path.exists(old.place) and os.path.exists(new.place))
+        os.unlink(foreign)
+
+        retired = worker_image_upgrade.retire_stale_layout(upgraded, IDENTITY["image_digest"])
+        self.assertEqual(os.path.dirname(retired),
+                         os.path.join(os.path.realpath(self.launch), worker_image_upgrade.LAYOUT_RETIRED))
+        moved = os.listdir(os.path.dirname(retired))
+        self.assertEqual(len(moved), 2)
+        self.assertEqual({self.evidence(os.path.join(os.path.dirname(retired), name))[0] for name in moved}, kept)
+        self.assertFalse(os.path.exists(self.primary))
+        self.assertEqual(os.listdir(self.alternates), [])
+        self.assertIsNone(worker_image_upgrade.stale_layout(upgraded, IDENTITY["image_digest"]))
+        self.assertIsNone(worker_image_upgrade.retire_stale_layout(upgraded, IDENTITY["image_digest"]))
+
+        # The upgraded worker then delivers both policies for its new image.
+        def on_new_image(policy):
+            return source_boundary.materialize_verifier_layout(
+                self.launch, coexisting=[self.one_hour, self.two_hour],
+                document=composed(self.identity, image_digest=upgraded_image, policy_digest=policy))
+        self.assertEqual(on_new_image(self.one_hour).place, self.primary)
+        self.assertEqual(on_new_image(self.two_hour).place, new.place)
+
+
 if __name__ == "__main__":
     unittest.main()
