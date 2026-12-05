@@ -330,3 +330,12 @@ deterministic nine-worker pool and simulated engine/provider boundaries; it make
 no live calls. Git and the worker's installed Python dependencies are required.
 Focused prepared-interpreter coverage belongs to `authority`, `manager-pure`,
 `job_manager` and `tools-pure`; the smoke does not replace that coverage.
+
+### Response preflight offline smoke
+
+`sh v12/python/verify-response-preflight.sh` exercises the production response
+collector and phase validators, including deterministic in-turn corrections
+through real worker and settlement paths. It needs no network, engine or
+executable temporary files. See [RESPONSE-PREFLIGHT.md](RESPONSE-PREFLIGHT.md)
+for the delivered command, limits and separate image rollout verification.
+Focused coverage belongs to `manager-pure` and `tools-pure`.

@@ -2844,15 +2844,11 @@ class ClaudeAgent:
             raise TaskRefusal("research provider did not finish successfully")
         try:
             response = self._provider_response("research")
-            if response["body"] or response["attachments"] != ["attachments/report.txt"]:
-                raise TaskRefusal(f"{worker_response.PATH}: research requires one report.txt attachment")
-            answer = self._response_files["attachments/report.txt"]
             try:
-                valid = len(answer) <= 65536 and answer.decode("utf-8").strip()
-            except UnicodeDecodeError:
-                valid = False
-            if not valid:
-                raise TaskRefusal(f"{worker_response.PATH}: research requires bounded nonempty UTF-8 findings")
+                worker_response.validate_research(response, self._response_files)
+            except worker_response.Refusal as failure:
+                raise TaskRefusal(str(failure)) from failure
+            answer = self._response_files["attachments/report.txt"]
         except TaskRefusal as failure:
             # The required findings directory can be empty on an unable turn.
             # The response receipt, when available, still travels to custody.
@@ -6943,7 +6939,9 @@ def _reply_body(raw):
         raise TaskRefusal(
             f"a response disposition is one of "
             f"{', '.join(HANDOFF_DISPOSITIONS)}")
-    _handoff_text(document["body"], MAX_HANDOFF_BODY, "the response body")
+    if type(document["body"]) is not str:
+        raise TaskRefusal(f"body.body supplied {type(document['body']).__name__}; expected nonempty text; replace it with your answer as a JSON string")
+    _handoff_text(document["body"], MAX_HANDOFF_BODY, "body.body")
     _handoff_text(document["rationale"], MAX_HANDOFF_RATIONALE,
                   "the response rationale")
     escalation = document["escalation"]

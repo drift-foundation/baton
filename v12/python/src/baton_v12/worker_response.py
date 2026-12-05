@@ -33,7 +33,8 @@ def instruction(*outcomes):
     return (INSTRUCTION.replace("/baton/out/response.json", PATH) + '\nUse exactly {"schema":"' + SCHEMA
             + '","outcome":"...","body":{},"attachments":[]}. '
             + "Choose outcome from " + ", ".join((*outcomes, "unable"))
-            + '. For unable, provide {"reason":"..."} as body.\n')
+            + '. For unable, provide {"reason":"..."} as body.\n'
+            + preflight_instruction(outcomes))
 
 
 @contextmanager
@@ -120,11 +121,14 @@ def collect(root, outcomes):
             if len(encoded) > MAX_MANIFEST_BYTES:
                 raise Refusal(f"encoded response manifest exceeds {MAX_MANIFEST_BYTES} bytes")
             remaining = MAX_TOTAL
-            for path in names:
+            for index, path in enumerate(names):
                 try:
                     data = _attachment(parent, path, min(MAX_FILE, remaining))
                 except FileNotFoundError as error:
-                    raise Refusal(f"referenced attachment {path} is missing", "attachment-missing") from error
+                    raise Refusal(f"attachments[{index}] supplied {path!r}: file is missing; write it beneath {root}/ or remove this reference", "attachment-missing") from error
+                except Refusal as error:
+                    hint = f"use 'attachments/{path}'" if "/" not in path else "use a canonical relative path beneath attachments/ to a regular file"
+                    raise Refusal(f"attachments[{index}] supplied {path!r}: {str(error).removeprefix(PATH + ": ")}; {hint}", error.state) from error
                 if path in files:
                     raise Refusal("duplicate attachment reference")
                 files[path] = data
@@ -148,3 +152,84 @@ def collect(root, outcomes):
 def manifest(files):
     return {name: "sha256:" + hashlib.sha256(data).hexdigest()
             for name, data in sorted(files.items())}
+
+
+def preflight_instruction(outcomes):
+    if outcomes == ("research",):
+        return "Before ending the turn, use mcp__baton__submit and correct any reported error.\n"
+    return ("Before ending the turn, run `python3 /opt/baton/worker_response.py --check "
+            + " ".join(outcomes) + "`; correct any errors and rerun until it passes. "
+            "This checks current response bytes only; final settlement remains authoritative.\n")
+
+
+def validate_body(response, files):
+    """Reuse the phase owners' production validators, without executing a phase."""
+    outcome, body = response["outcome"], response["body"]
+    raw = json.dumps(body).encode()
+    if outcome == "unable":
+        return
+    if outcome == "proposal":
+        if body:
+            raise Refusal("body supplied a nonempty object; proposal requires {}; put evidence in attachments")
+    elif outcome in ("request", "reply", "review"):
+        import claude_agent
+        try:
+            if outcome == "request":
+                claude_agent._request_body(raw)
+            elif outcome == "reply":
+                claude_agent._reply_body(raw)
+            else:
+                report, state = claude_agent._review_body(raw)
+                if report is None:
+                    raise Refusal(f"body: invalid review body ({state}); use the delivered review schema, verdict and nonempty findings text")
+        except claude_agent.TaskRefusal as error:
+            raise Refusal(str(error)) from error
+    elif outcome == "integration":
+        import integration_contract
+        try:
+            integration_contract.check_report(raw)
+        except integration_contract.BundleRefusal as error:
+            raise Refusal(f"body: {error}") from error
+    elif outcome == "research":
+        validate_research(response, files)
+    else:
+        raise Refusal("unsupported phase")
+
+
+def validate_research(response, files):
+    if response["body"] or response["attachments"] != ["attachments/report.txt"]:
+        raise Refusal("research requires empty body and one attachments/report.txt attachment")
+    answer = files["attachments/report.txt"]
+    try:
+        valid = len(answer) <= 65536 and answer.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        valid = False
+    if not valid:
+        raise Refusal("research requires bounded nonempty UTF-8 findings")
+
+
+def preflight(root, outcomes):
+    response, files = collect(root, outcomes)
+    validate_body(response, files)
+    return response
+
+
+def main(argv=None):
+    import argparse
+    parser = argparse.ArgumentParser(description="Read-only response preflight; no submission or settlement.")
+    parser.add_argument("--check", nargs="+", required=True,
+                        choices=("proposal", "request", "reply", "review", "research", "integration"),
+                        help="allowed outcomes from this turn's delivered instruction")
+    parser.add_argument("--root", default=ROOT, help="response directory (default: /baton/out)")
+    args = parser.parse_args(argv)
+    try:
+        response = preflight(args.root, tuple(args.check))
+    except (Refusal, OSError, ValueError, TypeError) as error:
+        print(f"INVALID: {error}")
+        return 1
+    print(f"VALID: {response['outcome']} response; current bytes only, final settlement remains authoritative")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

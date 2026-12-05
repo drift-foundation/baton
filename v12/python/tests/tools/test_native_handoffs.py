@@ -989,3 +989,186 @@ class ResponseCustody(unittest.TestCase):
                     (root / "response.json").write_text(json.dumps(dict(response, attachments=[name])))
                     with self.assertRaises(worker_response.Refusal):
                         worker_response.collect(root, ("proposal",))
+
+
+class ResponsePreflight(unittest.TestCase):
+    """Portable offline checks of the production response and phase validators."""
+
+    def test_cli_diagnostics_and_clean_phases(self):
+        import contextlib
+        import pathlib
+        import tempfile
+        import claude_agent
+        channel = claude_agent.worker_response
+        with tempfile.TemporaryDirectory() as root:
+            root = pathlib.Path(root)
+            (root / 'attachments').mkdir()
+            (root / 'attachments/depth-smoke.log').write_text('smoke passed\n')
+            response = {'schema': channel.SCHEMA, 'outcome': 'review',
+                        'body': composed.TheComposedJobTraversesReviewAndAcceptance.REPORT,
+                        'attachments': ['depth-smoke.log']}
+            def check(expected, *words, phase='review'):
+                (root / channel.NAME).write_text(json.dumps(response))
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    status = channel.main(['--check', phase, '--root', str(root)])
+                self.assertEqual(status, expected, output.getvalue())
+                for word in words:
+                    self.assertIn(word, output.getvalue())
+                print(output.getvalue().strip())
+            check(1, 'attachments[0]', 'depth-smoke.log', 'attachments/depth-smoke.log')
+            response['attachments'] = ['attachments/depth-smoke.log']
+            check(0, 'VALID')
+            # Exercise the actual image entrypoint in a separate interpreter.
+            import subprocess
+            import sys
+            result = subprocess.run([sys.executable, channel.__file__, '--check', 'review', '--root', str(root)],
+                                    env=dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path)),
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('VALID: review', result.stdout)
+
+            response['attachments'] = ['attachments/missing.log']
+            check(1, 'attachments[0]', 'missing.log', 'write it')
+            response.update(outcome='reply', body=dict(ANSWER, body={'answer': 'narrower'}), attachments=[])
+            check(1, 'body.body', 'dict', 'nonempty text', 'JSON string', phase='reply')
+            response['body'] = ANSWER
+            check(0, 'VALID', phase='reply')
+            check(1, 'unsupported schema or outcome', phase='review')
+            for phase, body in [('proposal', {}), ('request', REQUEST),
+                                ('review', {'schema': claude_agent.REVIEW_UNCERTAINTY_SCHEMA, 'findings': 'uncertain'}),
+                                ('unable', {'reason': 'cannot finish'})]:
+                response.update(outcome=phase, body=body)
+                check(0, 'VALID', phase='proposal' if phase == 'unable' else phase)
+            response.update(outcome='proposal', body={'extra': True})
+            check(1, 'requires {}', phase='proposal')
+            (root / channel.NAME).unlink()
+            with self.assertRaisesRegex(channel.Refusal, 'missing'):
+                channel.preflight(root, ('proposal',))
+
+    def test_research_and_integration_use_production_body_validators(self):
+        import pathlib
+        import tempfile
+        import claude_agent
+        channel = claude_agent.worker_response
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / 'attachments').mkdir()
+            report = root / 'attachments/report.txt'
+            report.write_text('findings')
+            response = {'schema': channel.SCHEMA, 'outcome': 'research', 'body': {},
+                        'attachments': ['attachments/report.txt']}
+            path = root / channel.NAME
+            path.write_text(json.dumps(response))
+            channel.preflight(root, ('research',))
+            report.write_bytes(b'\xff')
+            with self.assertRaisesRegex(channel.Refusal, 'UTF-8'):
+                channel.preflight(root, ('research',))
+            response.update(outcome='integration', attachments=[], body={
+                'schema': 'baton.integration-report/1', 'assignment_digest': 'sha256:' + 'a' * 64,
+                'bundle_digest': 'sha256:' + 'b' * 64, 'outcome': 'imported', 'phase': 'verification',
+                'paths': ['harness.py'], 'verification': {'argv': ['true'], 'status': 0}, 'code': None})
+            path.write_text(json.dumps(response))
+            before = path.read_bytes()
+            channel.preflight(root, ('integration',))
+            self.assertEqual(path.read_bytes(), before)
+            response['body']['verification']['status'] = 'zero'
+            path.write_text(json.dumps(response))
+            with self.assertRaisesRegex(channel.Refusal, 'status'):
+                channel.preflight(root, ('integration',))
+
+    def test_delivered_instruction_is_shared_and_phase_specific(self):
+        import claude_agent
+        channel = claude_agent.worker_response
+        for phases in [('proposal',), ('proposal', 'request'), ('review',), ('reply',), ('integration',)]:
+            prompt = channel.instruction(*phases)
+            self.assertEqual(prompt.count('Before ending the turn'), 1)
+            self.assertIn('python3 /opt/baton/worker_response.py --check ' + ' '.join(phases), prompt)
+        self.assertIn('mcp__baton__submit', channel.instruction('research'))
+        self.assertNotIn('--check', channel.instruction('research'))
+
+
+class ResponsePreflightDuringTurn(HandoffJobCase):
+    """Deterministic providers; real worker exchange, custody and settlement."""
+
+    def write_provider_response(self, cwd, edits):
+        super().write_provider_response(cwd, edits)
+        import pathlib
+        import claude_agent
+        channel = claude_agent.worker_response
+        path = pathlib.Path(channel.ROOT, channel.NAME)
+        response = json.loads(path.read_text())
+        if response['outcome'] != getattr(self, 'checking_phase', None):
+            return
+        self.checked_calls += 1
+        phase = self.checking_phase
+        if phase == 'review':
+            attachment = pathlib.Path(channel.ROOT, 'attachments/depth-smoke.log')
+            attachment.parent.mkdir(exist_ok=True)
+            attachment.write_text('deterministic depth smoke evidence\n')
+            response['attachments'] = ['depth-smoke.log']
+            expected = 'attachments\\[0\\].*depth-smoke.log.*attachments/depth-smoke.log'
+        else:
+            response['body']['body'] = {'answer': ANSWER['body']}
+            expected = 'body.body.*dict.*nonempty text.*JSON string'
+        path.write_text(json.dumps(response))
+        with self.assertRaisesRegex(channel.Refusal, expected):
+            channel.preflight(channel.ROOT, (phase,))
+        if phase == 'review':
+            response['attachments'] = ['attachments/depth-smoke.log']
+        else:
+            response['body']['body'] = ANSWER['body']
+        path.write_text(json.dumps(response))
+        channel.preflight(channel.ROOT, (phase,))
+        if getattr(self, 'invalidate_after_check', False):
+            response['attachments'] = ['depth-smoke.log']
+            path.write_text(json.dumps(response))
+
+    def test_reply_corrected_in_one_provider_attempt_settles_one_answer(self):
+        self.checking_phase, self.checked_calls = 'reply', 0
+        held = self.answered(self.yielded())
+        self.resumed(held)
+        self.assertEqual(self.checked_calls, 1)
+        self.assertEqual(len(self.attempts_of(held, 'review')), 1)
+        request, reply = self.messages()
+        self.assertEqual(reply['body']['body'], ANSWER['body'])
+        self.assertEqual(reply['reply_to'], request['message_id'])
+        self.assertEqual(self.operations(held.job, native_handoffs.CONTINUE_KIND), 1)
+        self.assertIn('--check reply', self.prompts[-1])
+
+    def review_turn(self):
+        held = self.started()
+        self.assertEqual(self.turn(held.control, 'implementation', held.attempt_id, held.roots,
+                                   edits={'harness.py': "print('finished')\n"}), 0)
+        self.drive(held.job, held.composed, 'implementation', 'completed', ticks=12)
+        self.drive(held.job, held.composed, 'review', 'waiting')
+        attempt = self.only_attempt(held.composed, 'review')
+        report = composed.TheComposedJobTraversesReviewAndAcceptance.REPORT
+        self.assertEqual(self.turn(held.control, 'review', attempt,
+                                   self.mounted(held.composed, 'review', attempt),
+                                   edits={'review-report.json': json.dumps(report)}), 0)
+        return held
+
+    def test_attachment_corrected_in_one_provider_attempt_settles_one_verdict(self):
+        self.checking_phase, self.checked_calls = 'review', 0
+        held = self.review_turn()
+        self.drive(held.job, held.composed, 'integration', 'claimed', ticks=12)
+        self.assertEqual(self.checked_calls, 1)
+        self.assertEqual(len(self.attempts_of(held, 'review')), 1)
+        deployment = self.deployment_of(held)
+        self.assertIsNotNone(review_cycles.integration_checkpoint(deployment.control, self.line(held)['line_id']))
+        self.assertEqual(deployment.control._connection.execute('SELECT count(*) FROM checkpoint_verdicts').fetchone()[0], 1)
+        self.assertIn('--check review', self.prompts[-1])
+
+    def test_final_invalid_bytes_are_rejected_despite_successful_preflight(self):
+        self.checking_phase, self.checked_calls = 'review', 0
+        self.invalidate_after_check = True
+        held = self.review_turn()
+        for _ in range(12):
+            from baton_v12.job_manager import sweep
+            sweep(held.job, held.composed, now=fixtures.NOW)
+        self.assertEqual(self.checked_calls, 1)
+        self.assertEqual(len(self.attempts_of(held, 'review')), 1)
+        deployment = self.deployment_of(held)
+        self.assertIsNone(review_cycles.integration_checkpoint(deployment.control, self.line(held)['line_id']))
+        self.assertEqual(deployment.control._connection.execute('SELECT count(*) FROM checkpoint_verdicts').fetchone()[0], 0)
