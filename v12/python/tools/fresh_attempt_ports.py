@@ -562,6 +562,9 @@ class DeploymentBinding:
             document = dict(document, jobs=jobs)
         else:
             fresh = dict(prior, job_id=job_id, work_id=work_id)
+            # A linked continuation reuses the Work, not the original Job's
+            # nomination receipt. Keep that receipt only on its original binding.
+            fresh.pop("work_selection", None)
             document = dict(document, jobs=jobs + [fresh])
         # THE INPUT FILE IS WRITTEN FIRST, and that ordering is the recovery
         # story. `prepare` publishes the configuration; if this process dies

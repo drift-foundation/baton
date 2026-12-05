@@ -4213,6 +4213,10 @@ def job_task_reader(job_store):
         # neither and keeps the `None` it always had.
         prior = publication_recovery.prior_job_of(job_store, job_id)
         if prior is None:
+            from baton_v12.job_manager import same_job_recovery
+            nomination = same_job_recovery.review_nomination(job_store, job_id)
+            prior = nomination['job_id'] if nomination else None
+        if prior is None:
             return None
         return job_creation.job_task_of(job_store, prior)
 
@@ -4229,6 +4233,10 @@ def job_task_reader(job_store):
         # the original Job's task: the same lineage, read the same way as
         # `reader` above.
         prior = publication_recovery.prior_job_of(job_store, job_id)
+        if prior is None:
+            from baton_v12.job_manager import same_job_recovery
+            nomination = same_job_recovery.review_nomination(job_store, job_id)
+            prior = nomination['job_id'] if nomination else None
         return None if prior is None else job_creation.job_work_of(job_store,
                                                                    prior)
 

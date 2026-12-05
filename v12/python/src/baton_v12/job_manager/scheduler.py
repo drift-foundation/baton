@@ -534,6 +534,8 @@ def reserve(store, stage, *, excluded=None):
                                "episode": stage["episode"]})
 
     def perform(connection):
+        from .same_job_recovery import require_dispatch
+        require_dispatch(store, stage["job_id"])
         _still_planned(connection, store, stage, assignment_id)
         from . import manual_takeover
         manual_takeover.require_start(store, stage)

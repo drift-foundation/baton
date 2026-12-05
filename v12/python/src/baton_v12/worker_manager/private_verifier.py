@@ -227,6 +227,17 @@ def failure_of(control, attempt_id):
     return value
 
 
+def request_of(control, operation):
+    """Durable admission evidence, including an interrupted private launch.
+
+    Absence in the ordinary attempt inventory does not prove a private verifier
+    never started. Recovery must consult this owner before retiring its identity.
+    """
+    from .store import replayed_as_signed
+    identity = 'private-verifier-' + digest({'operation': operation, 'phase': 'request'}).split(':')[-1]
+    return replayed_as_signed(control, identity, 'private-verifier-request', what='private verification request')
+
+
 class Service:
     """One journalled execution shared by ordinary and retained verification.
 

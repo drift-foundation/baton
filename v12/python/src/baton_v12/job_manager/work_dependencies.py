@@ -69,10 +69,14 @@ def gate(store, job_id):
 def require_ready(store, job_id):
     # A second generic Job cannot borrow a nominated Work's identity. This
     # local check also protects callers holding a stale scheduler projection.
+    from . import same_job_recovery
+    continuation = same_job_recovery.review_nomination(store, job_id)
+    if continuation is not None:
+        require_ready(store, continuation['job_id'])
     works = {row['work_id'] for row in submission.stages_of(store, job_id)}
     for row in store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed'", (creation.PROJECT_BIND_KIND,)):
         bound = json.loads(row[0])
-        if 'prerequisites' in bound and bound['work_id'] in works and bound['job_id'] != job_id:
+        if 'prerequisites' in bound and bound['work_id'] in works and bound['job_id'] != job_id and bound != continuation:
             raise ContractRefusal('refused', 'precondition', 'captured Work belongs to another nominated Job')
     held = gate(store, job_id)
     if held is not None and not held['open']:
@@ -117,6 +121,9 @@ def refresh(store, authority):
         job_id = job['job_id']
         binding = creation.project_binding_of(store, job_id)
         try:
+            if binding is None:
+                from . import same_job_recovery
+                binding = same_job_recovery.review_nomination(store, job_id)
             if binding is not None and 'prerequisites' not in binding:
                 continue  # A historical binding predates edges; additions after selection refuse.
             if binding is None:

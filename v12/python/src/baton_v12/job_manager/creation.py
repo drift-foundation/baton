@@ -1768,7 +1768,9 @@ def project_pool_of(store, job_id):
     snapshots = [store.operation_record(f"{kind}:{job_id}") for kind in (SOURCE_SNAPSHOT, START_SNAPSHOT)]
     snapshots = [row for row in snapshots if row is not None]
     if not snapshots:
-        return False
+        from . import same_job_recovery
+        nomination = same_job_recovery.review_nomination(store, job_id)
+        return project_pool_of(store, nomination['job_id']) if nomination else False
     if len(snapshots) != 1 or snapshots[0]["state"] != "committed":
         _refuse("the Job execution selection snapshot is inconsistent")
     derived = json.loads(json.loads(snapshots[0]["result"])["derived"])
@@ -1780,7 +1782,9 @@ def project_source_of(store, job_id):
     snapshots = [store.operation_record(f"{kind}:{job_id}") for kind in (SOURCE_SNAPSHOT, START_SNAPSHOT)]
     snapshots = [row for row in snapshots if row is not None]
     if not snapshots:
-        return None
+        from . import same_job_recovery
+        nomination = same_job_recovery.review_nomination(store, job_id)
+        return project_source_of(store, nomination['job_id']) if nomination else None
     if len(snapshots) != 1 or snapshots[0]["state"] != "committed":
         _refuse("the Job source admission snapshot is inconsistent")
     derived = json.loads(json.loads(snapshots[0]["result"])["derived"])

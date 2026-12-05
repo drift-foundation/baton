@@ -6844,10 +6844,14 @@ def _job_eligibility(composed):
         _binding, compatible = _job_workers(deployment, stage)
         captured = composed.authority.work_capture(_binding["job_work_id"])
         if captured is not None:
-            from baton_v12.job_manager import creation
+            from baton_v12.job_manager import creation, same_job_recovery
             selected = composed.authority.work_selection(_binding["job_work_id"])
+            continuation = same_job_recovery.review_nomination(composed.pooled.store, stage["job_id"])
+            admitted_work = creation.job_work_of(composed.pooled.store, stage["job_id"])
+            if continuation is not None and selected is not None and continuation == selected["selection"]:
+                admitted_work = continuation["work_id"]
             if (selected is None or selected["activation"] is None
-                    or creation.job_work_of(composed.pooled.store, stage["job_id"]) != _binding["job_work_id"]
+                    or admitted_work != _binding["job_work_id"]
                     or ("work_selection" in _binding and selected["selection"] != _binding["work_selection"])):
                 _refuse("nominated Work admission incomplete or unrelated Job", category="refused", code="precondition")
         keeping = {one["worker_id"] for one in compatible}

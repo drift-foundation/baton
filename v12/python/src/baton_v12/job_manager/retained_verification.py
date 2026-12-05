@@ -100,6 +100,7 @@ from ..worker_manager.workspaces import copied_manifest, directory_manifest
 from . import (cancellation, documents, episodes, failure_analysis,
                retained_recovery)
 from .store import job_signature
+from . import same_job_recovery
 
 __all__ = ["CONTEXT_SCHEMA", "CONTEXT_MEMBERS", "TOOL_MEMBERS",
            "RUNTIME_MEMBERS", "MAX_ENVIRONMENT", "MAX_OUTPUT_BYTES",
@@ -603,7 +604,7 @@ def _records_of(store, kind, members):
 
 def materialization_of(store, job_id):
     return _committed(store, MATERIALIZATION_KIND,
-                      materialization_operation_id(job_id),
+                      materialization_operation_id(same_job_recovery.key(store, job_id)),
                       MATERIALIZATION_MEMBERS, named="job_id", value=job_id)
 
 
@@ -615,12 +616,12 @@ def execution_intent_of(store, job_id):
     approved command and died before journalling its account -- an ACTIONABLE
     state rather than an invitation to run it again.
     """
-    return _committed(store, INTENT_KIND, intent_operation_id(job_id),
+    return _committed(store, INTENT_KIND, intent_operation_id(same_job_recovery.key(store, job_id)),
                       INTENT_MEMBERS, named="job_id", value=job_id)
 
 
 def execution_result_of(store, job_id):
-    return _committed(store, RESULT_KIND, result_operation_id(job_id),
+    return _committed(store, RESULT_KIND, result_operation_id(same_job_recovery.key(store, job_id)),
                       RESULT_MEMBERS, named="job_id", value=job_id)
 
 
@@ -633,35 +634,35 @@ def handoff_of(store, job_id):
     passed account alone would release a review with no proved delivery of the
     candidate it is about, which is the defect Stage 1-B's own review named.
     """
-    return _committed(store, HANDOFF_KIND, handoff_operation_id(job_id),
+    return _committed(store, HANDOFF_KIND, handoff_operation_id(same_job_recovery.key(store, job_id)),
                       HANDOFF_MEMBERS, named="job_id", value=job_id)
 
 
 def renewed_failure_of(store, job_id):
-    return _committed(store, RENEWED_KIND, renewed_operation_id(job_id),
+    return _committed(store, RENEWED_KIND, renewed_operation_id(same_job_recovery.key(store, job_id)),
                       RENEWED_MEMBERS, named="job_id", value=job_id)
 
 
 def renewed_analysis_of(store, job_id):
     return _committed(store, RENEWED_ANALYSIS_KIND,
-                      renewed_analysis_operation_id(job_id),
+                      renewed_analysis_operation_id(same_job_recovery.key(store, job_id)),
                       RENEWED_ANALYSIS_MEMBERS, named="job_id", value=job_id)
 
 
 def renewed_item_of(store, job_id):
     return _committed(store, RENEWED_ITEM_KIND,
-                      renewed_item_operation_id(job_id),
+                      renewed_item_operation_id(same_job_recovery.key(store, job_id)),
                       RENEWED_ITEM_MEMBERS, named="job_id", value=job_id)
 
 
 def renewed_endpoint_of(store, job_id):
     return _committed(store, RENEWED_ENDPOINT_KIND,
-                      renewed_endpoint_operation_id(job_id),
+                      renewed_endpoint_operation_id(same_job_recovery.key(store, job_id)),
                       RENEWED_ENDPOINT_MEMBERS, named="job_id", value=job_id)
 
 
 def hold_of(store, job_id):
-    return _committed(store, HOLD_KIND, hold_operation_id(job_id),
+    return _committed(store, HOLD_KIND, hold_operation_id(same_job_recovery.key(store, job_id)),
                       HOLD_MEMBERS, named="job_id", value=job_id)
 
 
@@ -701,7 +702,8 @@ EXECUTION_STATES = ("unmaterialized", "materialized", "unknown", "verified",
 
 
 def _fence(store, job_id):
-    return cancellation.fence_of(store, job_id)
+    held = same_job_recovery.current(store, job_id)
+    return same_job_recovery.expiry_fence(store, held) if held else cancellation.fence_of(store, job_id)
 
 
 def _expired(fence):
@@ -744,6 +746,11 @@ def execution_readiness(store, held):
     though the recovery had happened. This one names the state, the act that
     is owed and whether the review stage may be released.
     """
+    try:
+        same_job_recovery.validate(store, held, allow_expired=True)
+    except ContractRefusal as refusal:
+        return {"state": "held", "owed": None, "review": "blocked",
+                "verification": "historical", "detail": refusal.message}
     job_id = held["job_id"]
     stages = tuple(held["stages"])
     review_only = stages == retained_recovery.REVIEW_ONLY_STAGES
@@ -874,12 +881,13 @@ def successor_execution(store, job_id):
 
 # -- 6. the admitted successor this module acts for ----------------------------
 
-def _successor(store, decision_id):
+def _successor(store, decision_id, *, allow_expired=False):
     held = retained_recovery.successor_of(store, decision_id)
     if held is None:
         _refuse(f"this store holds no admitted successor for decision "
                 f"{name_value(decision_id)}; a verification execution belongs "
                 f"to an admitted recovery and never to one nobody admitted")
+    same_job_recovery.validate(store, held, allow_expired=allow_expired)
     return held
 
 
@@ -1045,7 +1053,7 @@ def materialize(store, seam, *, decision_id, now=None):
             "a materialization instant")}
     operands = {name: record[name] for name in MATERIALIZATION_MEMBERS
                 if name != "materialized_at"}
-    return store.transact(materialization_operation_id(job_id),
+    return store.transact(materialization_operation_id(held["verification_attempt_id"] if held.get("same_job") else job_id),
                           MATERIALIZATION_KIND,
                           job_signature(MATERIALIZATION_KIND, operands),
                           lambda connection: record)
@@ -1193,6 +1201,8 @@ def execute(store, seam, *, decision_id, now=None):
         _refuse("managed recovery context requires the managed verifier adapter")
     boundaries.identity(decision_id, "an owner decision id")
     held = _successor(store, decision_id)
+    if held.get('same_job') and (taken['context']['schema'] != 'baton.v12.recovery-verification-context/2' or not getattr(taken['runner'], 'managed_verifier', False)):
+        _refuse('same-Job verification requires the approved private verifier context')
     job_id = held["job_id"]
     recorded = execution_result_of(store, job_id)
     if recorded is not None:
@@ -1276,9 +1286,12 @@ def execute(store, seam, *, decision_id, now=None):
                 "a verification intent instant")}
         operands = {name: intent[name] for name in INTENT_MEMBERS
                     if name != "intended_at"}
-        store.transact(intent_operation_id(job_id), INTENT_KIND,
-                       job_signature(INTENT_KIND, operands),
-                       lambda connection: intent)
+        def commit_intent(connection):
+            same_job_recovery.validate(store, held)
+            return intent
+        store.transact(intent_operation_id(held["verification_attempt_id"] if held.get("same_job") else job_id), INTENT_KIND,
+                       job_signature(INTENT_KIND, operands), commit_intent)
+        same_job_recovery.validate(store, held)
         if getattr(taken["runner"], "managed_verifier", False):
             answer = _ran(taken["runner"].run_managed(held=held, candidate=candidate,
                 context=context, ceiling=ceiling), what="the managed retained verification")
@@ -1358,7 +1371,7 @@ def _accounted(store, taken, *, held, decision_id, candidate, root, context,
             "a verification conclusion instant")}
     operands = {name: record[name] for name in RESULT_MEMBERS
                 if name != "concluded_at"}
-    journalled = store.transact(result_operation_id(job_id), RESULT_KIND,
+    journalled = store.transact(result_operation_id(held["verification_attempt_id"] if held.get("same_job") else job_id), RESULT_KIND,
                                 job_signature(RESULT_KIND, operands),
                                 lambda connection: record)
     # THE ATTRIBUTABLE DURABLE ACCOUNT THE ADMISSION OWNS, written through the
@@ -1518,7 +1531,7 @@ def hand_off(store, seam, *, decision_id, now=None):
     record = {
         "failure_key": held["failure_key"], "decision_id": decision_id,
         "job_id": job_id,
-        "review_stage_id": retained_recovery.review_stage_id(decision_id),
+        "review_stage_id": held["stage_ids"][0],
         "stages": list(held["stages"]),
         "candidate": dict(candidate),
         "producer": _producer(store, held),
@@ -1549,9 +1562,11 @@ def hand_off(store, seam, *, decision_id, now=None):
             "a review handoff instant")}
     operands = {name: record[name] for name in HANDOFF_MEMBERS
                 if name != "handed_at"}
-    return store.transact(handoff_operation_id(job_id), HANDOFF_KIND,
-                          job_signature(HANDOFF_KIND, operands),
-                          lambda connection: record)
+    def commit(connection):
+        same_job_recovery.validate(store, held)
+        return record
+    return store.transact(handoff_operation_id(held["verification_attempt_id"] if held.get("same_job") else job_id), HANDOFF_KIND,
+                          job_signature(HANDOFF_KIND, operands), commit)
 
 
 # -- 10. act four: ONE renewed failure, ONE analysis, ONE owner item -----------
@@ -1661,7 +1676,7 @@ def renew(store, seam, *, decision_id, now=None):
         "recorded_at": instant}
     operands = {name: failure[name] for name in RENEWED_MEMBERS
                 if name != "recorded_at"}
-    journalled = store.transact(renewed_operation_id(job_id), RENEWED_KIND,
+    journalled = store.transact(renewed_operation_id(held["verification_attempt_id"] if held.get("same_job") else job_id), RENEWED_KIND,
                                 job_signature(RENEWED_KIND, operands),
                                 lambda connection: failure)
     declaration = taken["declaration"]
@@ -1684,7 +1699,7 @@ def renew(store, seam, *, decision_id, now=None):
                                                          admitted_at=instant)}
     intent = {name: analysis[name] for name in RENEWED_ANALYSIS_MEMBERS
               if name != "deadlines"}
-    admitted = store.transact(renewed_analysis_operation_id(job_id),
+    admitted = store.transact(renewed_analysis_operation_id(held["verification_attempt_id"] if held.get("same_job") else job_id),
                               RENEWED_ANALYSIS_KIND,
                               job_signature(RENEWED_ANALYSIS_KIND, intent),
                               lambda connection: analysis)
@@ -1708,7 +1723,7 @@ def renew(store, seam, *, decision_id, now=None):
     operands = {name: item[name] for name in RENEWED_ITEM_MEMBERS
                 if name != "delivered_at"}
     return {"failure": journalled, "analysis": admitted,
-            "item": store.transact(renewed_item_operation_id(job_id),
+            "item": store.transact(renewed_item_operation_id(held["verification_attempt_id"] if held.get("same_job") else job_id),
                                    RENEWED_ITEM_KIND,
                                    job_signature(RENEWED_ITEM_KIND, operands),
                                    lambda connection: item)}
@@ -1764,7 +1779,7 @@ def deliver_renewed_endpoint(store, seam, *, decision_id, outcome, reason,
             "a renewed analysis endpoint instant")}
     operands = {name: record[name] for name in RENEWED_ENDPOINT_MEMBERS
                 if name != "recorded_at"}
-    return store.transact(renewed_endpoint_operation_id(job_id),
+    return store.transact(renewed_endpoint_operation_id(held["verification_attempt_id"] if held.get("same_job") else job_id),
                           RENEWED_ENDPOINT_KIND,
                           job_signature(RENEWED_ENDPOINT_KIND, operands),
                           lambda connection: record)
@@ -1790,7 +1805,7 @@ def hold(store, seam, *, decision_id, now=None):
     """
     taken = check_verification_seam(seam)
     boundaries.identity(decision_id, "an owner decision id")
-    held = _successor(store, decision_id)
+    held = _successor(store, decision_id, allow_expired=True)
     job_id = held["job_id"]
     recorded = hold_of(store, job_id)
     if recorded is not None:
@@ -1837,7 +1852,7 @@ def hold(store, seam, *, decision_id, now=None):
             "a post-verification hold instant")}
     operands = {name: item[name] for name in HOLD_MEMBERS
                 if name != "delivered_at"}
-    return store.transact(hold_operation_id(job_id), HOLD_KIND,
+    return store.transact(hold_operation_id(held["verification_attempt_id"] if held.get("same_job") else job_id), HOLD_KIND,
                           job_signature(HOLD_KIND, operands),
                           lambda connection: item)
 
@@ -1870,6 +1885,8 @@ def _advancing(store, seam, held, now):
     key = held["failure_key"]
     readiness = execution_readiness(store, held)
     owed = readiness["owed"]
+    if readiness["state"] == "unknown" and getattr(seam["runner"], "managed_verifier", False):
+        owed = "execute"
     if owed is None:
         return []
     if readiness["state"] == "expired":
@@ -1953,5 +1970,8 @@ def _reserved_successors(store):
     an incomplete admission that `retained_recovery` resumes; acting on it
     here would be this pass finishing somebody else's operation.
     """
-    return _records_of(store, retained_recovery.SUCCESSOR_KIND,
-                       retained_recovery.SUCCESSOR_MEMBERS)
+    from . import submission
+    return (_records_of(store, retained_recovery.SUCCESSOR_KIND,
+                       retained_recovery.SUCCESSOR_MEMBERS) +
+            [one for job in submission.job_rows(store) for one in
+             [same_job_recovery.current(store, job['job_id'])] if one is not None])

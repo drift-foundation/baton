@@ -186,6 +186,17 @@ class JournalledExecution(unittest.TestCase):
         self.assertEqual(self.service.advance(self.wanted), self.seen)
         self.assertEqual(self.effects.count("launch"), 1)
 
+    def test_request_inventory_distinguishes_absence_from_uncertain_private_launch(self):
+        operation = self.wanted['identity']['operation']
+        self.assertIsNone(verifier.request_of(self.store, operation))
+        self.lost_launch = True
+        with self.assertRaises(RuntimeError):
+            self.service.advance(self.wanted)
+        self.reopen()
+        self.assertEqual(verifier.request_of(self.store, operation), self.wanted)
+        self.assertIsNone(verifier.request_of(self.store, 'unrelated-operation'))
+        self.assertEqual(self.effects.count('launch'), 1)
+
     def test_lost_launch_reply_reconciles_original_operation_after_restart(self):
         self.lost_launch = True
         with self.assertRaises(RuntimeError):

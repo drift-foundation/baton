@@ -2619,15 +2619,71 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
             return actual(argv, **options)
         return run
 
-    def connected_review(self, verdict="accepted", evidence="valid", review_only=False, drift=False, restart=False, managed=False, managed_status=0):
+    def job_execution_for(self, role, attempt_id):
+        from baton_v12.job_manager import scheduler
+        worker = self.worker_of(self._composed, role)
+        jobs = worker.stage.deployment.jobs
+        allocation = scheduler.allocation_of(jobs, attempt_id)
+        stage = next(dict(row) for row in submission.stage_rows(jobs) if row['stage_id'] == allocation['stage_id'])
+        stage['attempt_id'] = attempt_id
+        return worker._job_execution(stage)
+
+    def nominate_recovery_job(self, *, finite_control=False):
+        """Real capture, nomination, activation and creation on disposable stores."""
+        from uuid import uuid4
+        from baton_v12.authority import Authority
+        from tools import instance, project_catalog, job_manager
+        from tests.job_manager.project_fixture import PROJECT, TEAM
+        self.stores('nomination-preparation')
+        selector = instance.layout(self.state)['instance']
+        distro = pathlib.Path(instance.layout(self.state)['distro'])
+        distro.mkdir()
+        (distro / 'fixture').write_text('simulated runtime; commands run from source')
+        instance.create(selector, instance.emit(self.state, authority_uuid=self.config['authority_uuid'],
+            identity={'fixture': 'simulated installed runtime'}, runtime=instance.manifest(distro), now=self.now))
+        actor = project_catalog._authenticate(instance.read(selector), selector)
+        source = next(w['deployment']['nominated_source'] for w in self.composed_document()['workers'] if w['role'] == 'implementation')
+        with Authority.open(self.authority_path) as authority:
+            authority.register_team(actor, TEAM, 'Recovery team', operation_id='rec8-team')
+            authority.register_project(actor, PROJECT, 'Recovery project', TEAM, source, operation_id='rec8-project')
+            capture = authority.capture_work(actor, project_uuid=PROJECT, source=source,
+                display_name='Retained candidate', objective='Verify retained Git candidate', operation_id=str(uuid4()))
+        job_id = str(uuid4())
+        argv = ['start-work', '--instance', selector, '--work', capture['work_id'],
+            '--task', 'Retained candidate', '--job-id', job_id,
+            '--request-file', os.path.join(self.root, 'nomination.json'),
+            '--work-scope', 'harness.py', '--acceptance', 'Independent review after isolated verification',
+            '--verification', 'python3', '--verification', 'harness.py']
+        if finite_control:
+            argv.extend(['--control-profile', 'documentation/1'])
+        out = io.StringIO()
+        self.assertEqual(job_manager.main(argv, clock=lambda: self.now, stream=out), 0)
+        self.nomination_receipt = json.loads(out.getvalue())
+        return job_id
+
+    def test_nominated_recovery_clock_expiry_preserves_pass_and_continues_review_only(self):
+        self.connected_review(managed=True, nominated=True, review_only=True, recovery_cut='clock-expiry')
+
+    def test_nominated_job_control_expiry_preserves_pass_and_continues_review_only(self):
+        self.connected_review(managed=True, nominated=True, review_only=True)
+
+    def test_nominated_changed_nomination_is_readable_but_refuses_handoff(self):
+        self.connected_review(managed=True, nominated=True, recovery_cut='nomination')
+
+    def test_nominated_git_candidate_unchanged_command_reaches_review_in_original_job(self):
+        self.connected_review(managed=True, nominated=True)
+
+    def connected_review(self, verdict="accepted", evidence="valid", review_only=False, drift=False, restart=False, managed=False, managed_status=0, nominated=False, recovery_cut=None):
         from baton_v12.job_manager import submit, sweep
         from tools import stage_execution
         from baton_v12.worker_manager import frozen_output_of
         from tests.job_manager import fixtures
 
         self.examined = 0
+        original_job = self.nominate_recovery_job(finite_control=review_only and recovery_cut != 'clock-expiry') if nominated else "job-a"
         jobs, control, operations = self.serving()
-        submit(jobs, self.submission)
+        if not nominated:
+            submit(jobs, self.submission)
         self.drive(jobs, operations, "implementation", "waiting")
         attempt = self.only_attempt(operations, "implementation")
         self.assertEqual(self.turn(control, "implementation", attempt,
@@ -2640,14 +2696,14 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
         original_custody = frozen["artifacts"][0]["locator"][len("file://"):]
         original_bytes = directory_manifest(original_custody)
 
-        line = operations.deployment.line_for("job-a")
+        line = operations.deployment.line_for(original_job)
         self.assertIsNone(line["current_checkpoint_id"])
         # Reuse the accepted finite analysis endpoint; this probe targets
         # reviewer execution, not diagnostic quality. No custody or Authority
         # receipt is synthesized: the original producer above ran its workload.
         declaration = stage_a.analysis_declaration()
         seen = failure_analysis.observe_terminal_failure(
-            jobs, control, stage_id="job-a/implementation", episode=1,
+            jobs, control, stage_id=original_job + "/implementation", episode=1,
             attempt_id=attempt, declaration=declaration, now=self.now)
         self.key = seen["failure"]["failure_key"]
         failure_analysis.deliver_endpoint(jobs, control, key=self.key,
@@ -2676,11 +2732,62 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
         flags.extend("--original-verification=" + arg for arg in expected["original_argv"])
         corrected = (["sh", "-ec", "cd v12 && just test-one tests.tools.test_design_approval tests.tools.test_sticky_worker_assignment"]
                      if managed else ["python3", "-c", "print('corrected verifier')"])
+        if nominated:
+            corrected = expected['original_argv']
         flags.extend("--corrected-verification=" + arg for arg in corrected)
         flags.extend("--stage=" + stage for stage in retained_recovery.FULL_STAGES)
+        if recovery_cut == 'old-reservation':
+            from unittest import mock
+            from baton_v12.job_manager import same_job_recovery
+            with mock.patch.object(same_job_recovery, 'selected', return_value=False), mock.patch.object(retained_recovery, '_bound', side_effect=ContractRefusal('refused', 'precondition', 'simulated stop after old reservation')):
+                code, refused = owner.command(self, *owner.argv(self, "recovery-decide", *flags), clock=lambda: self.now)
+            self.assertEqual(code, 1, refused)
+            old_intent = retained_recovery.successor_intent_of(jobs, 'D1')
+            self.assertIsNotNone(old_intent)
+            self.assertIsNone(retained_recovery.successor_of(jobs, 'D1'))
+        if recovery_cut == 'admission-interruption':
+            from unittest import mock
+            from baton_v12.job_manager import same_job_recovery
+            original_transact = JobStore.transact
+            def interrupted_admission(store, operation_id, kind, signature, action):
+                if kind == same_job_recovery.KIND:
+                    raise RuntimeError('simulated interruption after recovery intent')
+                return original_transact(store, operation_id, kind, signature, action)
+            with mock.patch.object(JobStore, 'transact', interrupted_admission), self.assertRaisesRegex(RuntimeError, 'after recovery intent'):
+                owner.command(self, *owner.argv(self, 'recovery-decide', *flags), clock=lambda: self.now)
+            self.assertIsNotNone(same_job_recovery.of_decision(jobs, 'D1', intent=True))
+            self.assertIsNone(same_job_recovery.of_decision(jobs, 'D1'))
+        if recovery_cut in ('unknown', 'conflicting'):
+
+            from unittest import mock
+            from tools.fresh_attempt_ports import HostExclusion
+            actual = HostExclusion.evidence_of
+            def uncertain(port, attempts):
+                evidence = actual(port, attempts)
+                if retained_recovery.verification_attempt_id('D1') in attempts:
+                    if recovery_cut == 'unknown':
+                        evidence.pop(retained_recovery.verification_attempt_id('D1'), None)
+                    else:
+                        evidence[retained_recovery.verification_attempt_id('D1')] = {'runtime': {'execution_runtime': 'running'}}
+                return evidence
+            with mock.patch.object(HostExclusion, 'evidence_of', uncertain):
+                code, refused = owner.command(self, *owner.argv(self, "recovery-decide", *flags), clock=lambda: self.now)
+            self.assertEqual(code, 1, refused)
+            self.assertIsNone(retained_recovery.successor_of(jobs, 'D1'))
+            self.assertEqual(len(self.engine.starts), 1)
         code, answer = owner.command(self, *owner.argv(self, "recovery-decide", *flags), clock=lambda: self.now)
         self.assertEqual(code, 0, answer)
         self.assertTrue(answer["admitted"], answer)
+        if recovery_cut == 'old-reservation':
+            self.assertEqual(retained_recovery.successor_intent_of(jobs, 'D1'), old_intent)
+            prior = retained_recovery._prior(jobs, original_job, attempt_id=attempt)
+            old_document = retained_recovery._composed(prior, answer['decision'],
+                job_id='recovery-D1', submission_id='sub-recovery-D1')
+            with self.assertRaisesRegex(ContractRefusal, 'retired'):
+                submission._submit_owned(jobs, old_document)
+            code, replay = owner.command(self, *owner.argv(self, 'recovery-decide', *flags), clock=lambda: self.now)
+            self.assertEqual(code, 0, replay)
+            self.assertEqual(replay['successor'], answer['successor'])
         operations.close()
         operations = self._composed = stage_execution.operations_from(
             self.composed_document(), jobs, control, engine_run=self.engine,
@@ -2692,11 +2799,11 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
                            env=self.environment(), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         ran = CountingRun()
         operations.recovery_verification.runner._run = ran
-        recovery_job = "recovery-D1"
+        recovery_job = original_job if nominated else "recovery-D1"
         if managed:
             ran = self.managed_recovery(operations, control, attempt, frozen, status=managed_status)
             from tools.qualify_retained_recovery import qualify
-            expected_qualification = {"job": "job-a", "producer": attempt, "argv": corrected,
+            expected_qualification = {"job": original_job, "producer": attempt, "argv": corrected,
                 "image": self.context["tool"]["selector"],
                 **{k: seen["failure"]["candidate"][k] for k in ("base", "head", "content_digest")}}
             for key, value in (("content_digest", "sha256:" + "0" * 64), ("argv", ["true"]),
@@ -2706,6 +2813,61 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
                         expected=dict(expected_qualification, **{key: value}), root=self.root,
                         socket_path="/simulated/docker.sock", provisioner=self.managed_fixture)
                 self.assertFalse(self.managed_fixture.created)
+            if nominated:
+                from unittest import mock
+                from baton_v12.job_manager import reconcile, main_thread, owner_phase_start
+                retained_verification.materialize(jobs, operations.recovery_verification, decision_id='D1')
+                if recovery_cut in ('result-interruption', 'superseded', 'unrelated', 'nomination'):
+                    actual_account = retained_verification._accounted
+                    def interrupted(*args, **kwargs):
+                        if recovery_cut == 'result-interruption':
+                            raise RuntimeError('simulated interruption after managed result')
+                        from baton_v12.authority import Authority
+                        from tools import instance, project_catalog
+                        selector = instance.layout(self.state)['instance']
+                        actor = project_catalog._authenticate(instance.read(selector), selector)
+                        if recovery_cut == 'unrelated':
+                            result = actual_account(*args, **kwargs)
+                            with Authority.open(self.authority_path) as authority:
+                                main_thread.note(jobs, authority, original_job, 'Unrelated operator comment',
+                                    actor={key: getattr(actor, key) for key in ('authority_uuid', 'participant', 'principal', 'uid')},
+                                    operation_id='unrelated-note')
+                                authority.set_policy('unrelated-priority', 'high')
+                            return result
+                        if recovery_cut == 'nomination':
+                            from baton_v12.job_manager import creation
+                            changed = dict(creation.project_binding_of(jobs, original_job), work_id='changed-work')
+                            with mock.patch.object(creation, 'project_binding_of', return_value=changed):
+                                result = actual_account(*args, **kwargs)
+                                with self.assertRaises(ContractRefusal):
+                                    retained_verification.hand_off(jobs, operations.recovery_verification, decision_id='D1')
+                                read = retained_recovery.owner_item_read(jobs, control, self.key)
+                                self.assertEqual(read['successors'][-1]['execution_readiness']['review'], 'blocked')
+                                self.assertIn('nomination', read['successors'][-1]['execution_readiness']['detail'])
+                            return result
+                        with Authority.open(self.authority_path) as authority:
+                            owner_phase_start.request(jobs, authority, original_job, 'implementation',
+                                operation_id='replace-recovery', actor={key: getattr(actor, key) for key in ('authority_uuid', 'participant', 'principal', 'uid')}, body='Supersede this candidate')
+                        return actual_account(*args, **kwargs)
+                    with mock.patch.object(retained_verification, '_accounted', interrupted):
+                        if recovery_cut == 'result-interruption':
+                            with self.assertRaisesRegex(RuntimeError, 'simulated interruption'):
+                                retained_verification.execute(jobs, operations.recovery_verification, decision_id='D1')
+                        else:
+                            historical = retained_verification.execute(jobs, operations.recovery_verification, decision_id='D1')
+                    if recovery_cut == 'superseded':
+                        with self.assertRaises(ContractRefusal):
+                            retained_verification.hand_off(jobs, operations.recovery_verification, decision_id='D1')
+                        reconcile(jobs, operations, now=self.now)
+                        self.assertEqual(retained_verification.execution_result_of(jobs, original_job), historical)
+                        self.assertIsNone(retained_verification.handoff_of(jobs, original_job))
+                        self.assertEqual(len(self.managed_fixture.created), 1)
+                        read = retained_recovery.owner_item_read(jobs, control, self.key)
+                        self.assertEqual(read['successors'][-1]['execution']['result'], historical)
+                        self.assertEqual(read['successors'][-1]['execution_readiness']['review'], 'blocked')
+                        return
+                    reconcile(jobs, operations, now=self.now)
+                    self.assertEqual(len(self.managed_fixture.created), 1)
             qualification = qualify(jobs, operations.recovery_verification, decision_id="D1",
                 expected=expected_qualification, root=self.root, socket_path="/simulated/docker.sock",
                 provisioner=self.managed_fixture)
@@ -2731,15 +2893,30 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
                 self.assertEqual(directory_manifest(original_custody), original_bytes)
                 return
         if review_only:
-            for _ in range(2):
-                sweep(jobs, operations, now=self.now)
+            if not nominated:
+                for _ in range(2):
+                    sweep(jobs, operations, now=self.now)
             self.assertEqual(len(ran.calls), 1)
             self.now = AFTER
-            job_control.expire(jobs, job_id=recovery_job, trigger="job-deadline", stage_id=None,
-                               deadline_at=EXPIRED, observed_at=self.now)
+            if recovery_cut != 'clock-expiry':
+                job_control.expire(jobs, job_id=recovery_job, trigger="job-deadline", stage_id=None,
+                                   deadline_at=EXPIRED, observed_at=self.now)
+            before = retained_recovery.verification_of(jobs, recovery_job)
+            writes = jobs._connection.total_changes
+            read = retained_recovery.owner_item_read(jobs, control, self.key)
+            self.assertEqual(jobs._connection.total_changes, writes)
+            self.assertEqual(read['successors'][-1]['execution_readiness']['state'], 'expired')
+            with self.assertRaises(ContractRefusal):
+                retained_verification.hand_off(jobs, operations.recovery_verification, decision_id='D1')
             sweep(jobs, operations, now=self.now)
             held = retained_verification.hold_of(jobs, recovery_job)
             self.assertIsNotNone(held)
+            self.assertEqual(retained_recovery.verification_of(jobs, recovery_job), before)
+            read = retained_recovery.owner_item_read(jobs, control, self.key)
+            self.assertEqual(read['successors'][-1]['execution']['hold'], held)
+            self.assertIsNone(retained_verification.renewed_item_of(jobs, recovery_job))
+            self.assertEqual(retained_verification.hold(jobs, operations.recovery_verification, decision_id='D1'), held)
+            self.assertEqual(len(ran.calls), 1)
             again = [flag for flag in flags if not flag.startswith("--stage=") and not flag.startswith("--decision-id=")]
             again.extend(["--decision-id=D2", "--stage=review",
                           "--prior-successor=" + held["lineage"]["successor_job_id"],
@@ -2756,6 +2933,19 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
             self.addCleanup(operations.close)
             operations.recovery_verification.runner._run = ran
             recovery_job = "recovery-D2"
+            if nominated:
+                from unittest import mock
+                from baton_v12.job_manager import creation, same_job_recovery, work_dependencies
+                self.assertEqual(same_job_recovery.review_nomination(jobs, recovery_job), self.nomination_receipt['project_binding'])
+                actual_binding = creation.project_binding_of
+                def changed_binding(store, job_id):
+                    value = actual_binding(store, job_id)
+                    return dict(value, work_id='changed-work') if job_id == original_job else value
+                with mock.patch.object(creation, 'project_binding_of', side_effect=changed_binding):
+                    with self.assertRaises(ContractRefusal):
+                        work_dependencies.require_ready(jobs, recovery_job)
+                    with self.assertRaises(ContractRefusal):
+                        creation.project_source_of(jobs, recovery_job)
         if restart:
             from baton_v12.job_manager import reconcile
             for _ in range(3):
@@ -2785,9 +2975,10 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
         if review_only:
             self.assertIsNone(retained_verification.execution_result_of(jobs, recovery_job))
         handoff = retained_verification.handoff_of(jobs, recovery_job)
-        self.assertTrue(any(one["stage_id"] == recovery_job + "/review" and one["state"] == "waiting"
-                            for one in __import__("baton_v12.job_manager", fromlist=["status"]).status(
-                                jobs, operations, observed_at=self.now)["jobs"][-1]["stages"]))
+        from baton_v12.job_manager import status
+        review_state = next(stage for job in status(jobs, operations, observed_at=self.now)['jobs']
+                            for stage in job['stages'] if stage['stage_id'] == recovery_job + '/review')
+        self.assertEqual(review_state['state'], 'waiting', review_state['deferral'])
 
         reviewer = self.only_attempt(operations, "review")
         prepared = self.worker_of(operations, "review").stage._prepared[reviewer]
@@ -2815,7 +3006,13 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
             self.assertIsNone(recorded)
         self.assertEqual(self.worker_of(operations, "implementation").stage._prepared, {})
         self.assertEqual(len([one for one in self.engine.starts if "--entrypoint" not in one]), 2)
-        self.assertEqual([one["kind"] for one in submission.stages_of(jobs, recovery_job)], ["review"])
+        self.assertEqual([one["kind"] for one in submission.stages_of(jobs, recovery_job)],
+                         ['implementation', 'review'] if nominated and not review_only else ['review'])
+        if nominated:
+            from baton_v12.job_manager import creation
+            self.assertEqual(creation.project_binding_of(jobs, original_job), self.nomination_receipt['project_binding'])
+            self.assertEqual(len(submission.job_rows(jobs)), 2 if review_only else 1)
+            self.assertFalse(any(row['job_id'] == 'recovery-D1' for row in submission.job_rows(jobs)))
         self.assertEqual(frozen_output_of(control, attempt), frozen)
         self.assertEqual(directory_manifest(original_custody), original_bytes)
         self.assertEqual(self.examined, 1)
@@ -2831,6 +3028,9 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
             self.assertEqual(self.managed_fixture.created[0]["Image"], self.context["tool"]["selector"])
             self.assertEqual(self.managed_fixture.execs[-1]["Cmd"][-len(corrected):], corrected)
             # Replay through the supported execution entry, not just the service.
+            if review_only:
+                self.assertEqual(len(self.managed_fixture.created), 1)
+                return
             prior = retained_verification.execution_result_of(jobs, recovery_job)
             self.assertEqual(retained_verification.execute(jobs, operations.recovery_verification,
                 decision_id="D1", now=self.now), prior)
@@ -2903,6 +3103,8 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
         # Exercise mismatches on the very admission subsequently executed.
         actual = runner.run_managed
         def checked(**arguments):
+            if fixture.created:
+                return actual(**arguments)
             for member, key, replacement in (("command", "argv", ["true"]), ("source", "head", self.base),
                     ("source", "manifest_digest", "foreign"), ("toolchain", "image", "sha256:" + "b" * 64)):
                 bad = request_for(**arguments)
@@ -2921,6 +3123,27 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
             def calls(self):
                 return fixture.execs[1::2]
         return Executions()
+
+    def test_nominated_admission_interruption_replays_original_intent(self):
+        self.connected_review(managed=True, nominated=True, recovery_cut='admission-interruption')
+
+    def test_nominated_unrelated_note_and_policy_change_do_not_block_pass(self):
+        self.connected_review(managed=True, nominated=True, recovery_cut='unrelated')
+
+    def test_nominated_old_reservation_is_retired_and_approval_replayed(self):
+        self.connected_review(managed=True, nominated=True, recovery_cut='old-reservation')
+
+    def test_nominated_unknown_old_execution_holds(self):
+        self.connected_review(managed=True, nominated=True, recovery_cut='unknown')
+
+    def test_nominated_conflicting_old_execution_holds(self):
+        self.connected_review(managed=True, nominated=True, recovery_cut='conflicting')
+
+    def test_nominated_result_interruption_reconciles_one_verifier_and_review(self):
+        self.connected_review(managed=True, nominated=True, recovery_cut='result-interruption')
+
+    def test_nominated_superseded_result_remains_historical(self):
+        self.connected_review(managed=True, nominated=True, recovery_cut='superseded')
 
     def test_old_git_producer_admission_prepares_source_and_reaches_independent_review(self):
         self.connected_review(managed=True)

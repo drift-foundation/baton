@@ -520,6 +520,7 @@ def materialized(store, stages=None):
     from .integration_capacity import failed_integration_of
     from .publication_execution import execution_gate as publication_gate
     from .retained_recovery import execution_gate
+    from . import same_job_recovery
 
     from . import creation, project_views, manual, main_thread, owner_phase_start, owner_settlement, job_archive, manual_takeover, owner_closure, work_dependencies, successful_done
     with store.read_snapshot():
@@ -550,6 +551,7 @@ def materialized(store, stages=None):
                 "owner_starts": owner_phase_start.selections(store, stage["job_id"]),
                 "stage": stage, "episode": live, "manual_phase": selections.get(stage["job_id"]),
                 "recovery_gate": execution_gate(store, stage["job_id"]),
+                "same_job_recovery": same_job_recovery.current(store, stage["job_id"]),
                 # W385695 / DESIGN REC-9: AND THE PUBLICATION RECOVERY'S OWN
                 # GATE, beside REC-8's rather than folded into it. The two
                 # close on different facts -- that one on a validated retained
@@ -888,7 +890,12 @@ def gates_of(stage, held):
         # which is what keeps a premature queued ownership window from
         # existing at all: before the yield commits the predecessor is
         # `answering`, and this is shut.
-        opened = state == "completed" or \
+        recovered = entry.get('same_job_recovery')
+        recovered_input = (recovered is not None and recovery is not None and recovery['open']
+            and stage['kind'] == 'review' and gate['job_id'] == stage['job_id'] and gate['kind'] == 'implementation'
+            and found is not None and found.get('episode') is not None
+            and found['episode']['attempt_id'] == recovered['episodes'][stage_id]['attempt_id'])
+        opened = recovered_input or state == "completed" or \
             native_handoffs.response_satisfies_dependency(stage, found)
         gates.append(documents.dependency_gate(
             stage_id=stage_id, state=state, open=opened))

@@ -813,9 +813,12 @@ class ADecisionIsRefusedBeforeItRecordsAnything(RecoveryCase):
         self.refused(self.key, self.item,
                      original=["bash", "-c", "exec python3 -m unittest -v x"])
 
-    def test_approving_the_command_that_failed_is_the_generic_retry(self):
-        self.refused(self.key, self.item,
-                     corrected=list(self.item["expected"]["original_argv"]))
+    def test_unchanged_argv_can_bind_an_explicit_context_correction(self):
+        code, answer = self.decide(self.key, self.item,
+            corrected=list(self.item["expected"]["original_argv"]))
+        self.assertEqual(code, 0, answer)
+        self.assertEqual(answer['decision']['correction'],
+            dict(argv=self.item['expected']['original_argv'], context_digest=CONTEXT))
 
     def test_a_correction_with_no_execution_context_is_refused(self):
         """A COMMAND STRING MUST NOT HIDE ITS EXECUTION CONTEXT."""

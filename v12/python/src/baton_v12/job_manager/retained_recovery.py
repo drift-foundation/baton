@@ -90,6 +90,7 @@ from ..worker_manager import boundaries, frozen_output_of, load_manifest
 from . import (cancellation, documents, failure_analysis, fresh_attempt,
                job_control, submission)
 from .store import job_signature
+from . import same_job_recovery
 
 __all__ = ["SUCCESSOR_PROFILE", "SUCCESSOR_DEFINITION",
            "SUCCESSOR_DEFINITION_BYTES", "SUCCESSOR_PROFILE_DIGEST",
@@ -541,15 +542,8 @@ def _correction(value, *, original):
     argv = _argv(taken["argv"], "the approved corrected command")
     boundaries.text(taken["context_digest"],
                     "the approved execution context digest")
-    if argv == list(original):
-        # THE CONTRACT'S OWN SENTENCE, enforced on the operands: "A generic
-        # 'retry' ... cannot authorize a successor." The failed command is
-        # not a correction of itself, and admitting one would make this whole
-        # surface a retry button with extra ceremony.
-        _denied(f"the approved correction is the command that failed "
-                f"({sample_of(argv)}); a retained-recovery decision approves "
-                f"an EXACT verifier correction, and repeating the original "
-                f"verification is the generic retry this contract refuses")
+    # The correction may be the private execution context rather than argv.
+    # Both are exact owner-approved operands, validated again before launch.
     return {"argv": argv, "context_digest": taken["context_digest"]}
 
 
@@ -703,6 +697,9 @@ def successor_intent_of(store, decision_id):
 
 
 def successor_of(store, decision_id):
+    same = same_job_recovery.of_decision(store, decision_id)
+    if same is not None:
+        return same
     return _committed(store, SUCCESSOR_KIND,
                       admit_operation_id(decision_id), SUCCESSOR_MEMBERS,
                       named="decision_id", value=decision_id)
@@ -717,8 +714,8 @@ def successors_for(store, key):
     walked past it would strand exactly that.
     """
     boundaries.identity(key, "a failure key")
-    return [one for one in _records_of(store, SUCCESSOR_INTENT_KIND,
-                                       INTENT_MEMBERS)
+    return [one for one in (_records_of(store, SUCCESSOR_INTENT_KIND,
+                                       INTENT_MEMBERS) + same_job_recovery.intents(store))
             if one["failure_key"] == key]
 
 
@@ -750,7 +747,7 @@ def successor_disposition(store, decision_id):
 
 def verification_of(store, successor_job_id):
     return _committed(store, VERIFICATION_KIND,
-                      verification_operation_id(successor_job_id),
+                      verification_operation_id(same_job_recovery.key(store, successor_job_id)),
                       VERIFICATION_MEMBERS, named="job_id",
                       value=successor_job_id)
 
@@ -971,6 +968,11 @@ def _successor_read(store, intent):
 
     held = verification_of(store, intent["job_id"])
     admitted = successor_of(store, intent["decision_id"])
+    if same_job_recovery.retired(store, intent['job_id']):
+        return dict(decision_id=intent['decision_id'], job_id=intent['job_id'],
+            state='retired', admitted=False, stages=intent['stages'],
+            original_reservation=intent, replacement=admitted,
+            detail='Historical reservation cannot dispatch; approval is consumed on the original Job.')
     # W385625: THE EXECUTION HALF, BESIDE THE ADMISSION AND NOT MERGED INTO
     # IT. What was materialized, what ran, what was handed to review and
     # which of the two finite endings this successor reached are facts the
@@ -1222,7 +1224,7 @@ def _fenced_decision(connection, store, key, decision_id, *, stages,
     "another successor requires a new owner decision" stays true without this
     becoming a way to loop.
     """
-    for one in _records_of(store, SUCCESSOR_INTENT_KIND, INTENT_MEMBERS):
+    for one in _records_of(store, SUCCESSOR_INTENT_KIND, INTENT_MEMBERS) + same_job_recovery.intents(store):
         if one["failure_key"] != key or one["decision_id"] == decision_id:
             continue
         if tuple(stages) == FULL_STAGES:
@@ -1316,7 +1318,7 @@ def record_verification(store, control, *, decision_id, outcome, exit_status,
                   "a verification conclusion instant")}
     operands = {name: record[name] for name in VERIFICATION_MEMBERS
                 if name != "concluded_at"}
-    return store.transact(verification_operation_id(held["job_id"]),
+    return store.transact(verification_operation_id(held["verification_attempt_id"] if held.get("same_job") else held["job_id"]),
                           VERIFICATION_KIND,
                           job_signature(VERIFICATION_KIND, operands),
                           lambda connection: record)
@@ -1396,7 +1398,11 @@ def _review_only_evidence(store, control, key, lineage, *, candidate,
         _refuse(f"successor {name_value(reserved['job_id'])} was admitted for "
                 f"{json.dumps(reserved['stages'])} and a review-only "
                 f"admission follows the one that carried the verification")
-    fence = cancellation.fence_of(store, reserved["job_id"])
+    if reserved.get('same_job'):
+        same_job_recovery.validate(store, reserved, allow_expired=True)
+        fence = same_job_recovery.expiry_fence(store, reserved)
+    else:
+        fence = cancellation.fence_of(store, reserved["job_id"])
     if fence is None:
         _refuse(f"successor {name_value(reserved['job_id'])} is neither "
                 f"expired nor cancelled; a review-only admission is the "
@@ -1535,7 +1541,12 @@ def admit_successor(store, control, *, decision_id, exclusion,
     prior = _prior(store, failure["job_id"],
                    attempt_id=failure["selectors"]["attempt_id"],
                    lineage=decision["lineage"])
+    if tuple(decision["stages"]) == FULL_STAGES and same_job_recovery.selected(store, failure["job_id"]):
+        return same_job_recovery.admit(store, control, decision=decision, failure=failure, prior=prior,
+            exclusion=exclusion, authorization=authorization, ownership=ownership,
+            now=now if now is not None else store._now())
     job_id = successor_job_id(decision_id)
+    same_job_recovery.require_dispatch(store, job_id)
     operands = {"failure_key": key, "decision_id": decision_id,
                 "job_id": job_id, "prior_job_id": prior["job_id"],
                 "work_id": prior["work_id"],
@@ -2130,6 +2141,17 @@ def execution_gate(store, job_id):
     the durable intent rather than off a live process's memory, so a reader
     asking why a review is held gets the same answer every incarnation.
     """
+    same = same_job_recovery.current(store, job_id)
+    if same is not None:
+        from .retained_verification import handoff_of
+        try:
+            same_job_recovery.validate(store, same)
+            handoff = handoff_of(store, job_id)
+        except ContractRefusal:
+            handoff = None
+        return documents.recovery_gate(job_id=job_id, open=handoff is not None,
+            reason=GATE_VALIDATED if handoff is not None else GATE_UNAVAILABLE,
+            decision_id=same['decision_id'], candidate=same['candidate'], lineage=None)
     control = job_control.control_of(store, job_id)
     if control is None or control["profile"] != SUCCESSOR_PROFILE:
         return None
