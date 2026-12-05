@@ -318,3 +318,15 @@ network, and never executes a temporary file. It is not a substitute for the
 focused prepared-interpreter tests of owner admission and custody. Those tests
 belong to `job_manager` and `tools-pure`. The `test-one` recipe uses a normal shell
 line so no executable temporary shebang file is needed in restricted workers.
+
+
+### Operation document depth smoke
+
+`sh v12/python/verify-document-depth.sh` uses the worker interpreter and production
+validators, canonicalizer, Job/control stores and retained-candidate review Start.
+It checks root-zero depths 8, 9 and 16, refusal at 17, historical canonical vectors,
+and separate-process replay without another admission. The Start fixture uses a
+deterministic nine-worker pool and simulated engine/provider boundaries; it makes
+no live calls. Git and the worker's installed Python dependencies are required.
+Focused prepared-interpreter coverage belongs to `authority`, `manager-pure`,
+`job_manager` and `tools-pure`; the smoke does not replace that coverage.

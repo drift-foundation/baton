@@ -1420,3 +1420,85 @@ class ReadonlyAcquisition(StoreCase):
         self.assertEqual({'done': True}, writer.transact('yes', 'offer.issue', self.signature(), lambda connection: {'done': True}))
         held = self.read(path)
         self.assertEqual((True, {'done': True}), held.replay('yes', self.signature(), kind='offer.issue'))
+
+
+class DocumentDepth(StoreCase):
+    """Root-zero operation limits, including independent process readback."""
+
+    @staticmethod
+    def nested(depth, arrays=False):
+        value = 'leaf'
+        for _ in range(depth):
+            value = [value] if arrays else {'field': value}
+        return value
+
+    def test_validation_and_result_readback_at_8_9_16_and_refusal_at_17(self):
+        from baton_v12.contracts import canonical_bytes, own, validate_worker_control
+        from baton_v12.authority import identity
+        from baton_v12.authority.errors import Refusal
+        from tests.manager.test_validate import envelope
+        from baton_v12.job_manager.store import JobStore, job_signature
+        for family in ('control', 'job'):
+            path = os.path.join(self.root, family + '.sqlite3')
+            store = (ControlStore.open(path, incarnation='writer', clock=lambda: NOW) if family == 'control' else
+                     JobStore.open(path, authority_uuid='a' * 32, incarnation='writer', clock=lambda: NOW))
+            calls = []
+            try:
+                for arrays in (False, True):
+                    for depth in (8, 9, 16, 17):
+                        with self.subTest(family=family, arrays=arrays, depth=depth):
+                            document = envelope(extensions={'depth.test/1': self.nested(depth - 2, arrays)})
+                            operation = f'depth-{depth}-{arrays}'
+                            signature = (manager_signature if family == 'control' else job_signature)('depth.probe', {'id': operation})
+                            def admit(connection):
+                                calls.append(operation)
+                                return document
+                            if depth == 17:
+                                for boundary in (own, canonical_bytes, validate_worker_control):
+                                    with self.assertRaisesRegex(ContractRefusal, '16'):
+                                        boundary(document)
+                                with self.assertRaisesRegex(Refusal, '16'):
+                                    identity.own(document)
+                                with self.assertRaisesRegex(ContractRefusal, '16'):
+                                    store.transact(operation, 'depth.probe', signature, admit)
+                                self.assertIsNone(store.operation_record(operation))
+                                continue
+                            self.assertEqual(validate_worker_control(document), document)
+                            self.assertEqual(identity.own(document), document)
+                            self.assertEqual(store.transact(operation, 'depth.probe', signature, admit), document)
+                            record = store.operation_record(operation)
+                            self.assertEqual(json.loads(record['result']), document)
+                            # This is the historical serializer, deliberately unchanged.
+                            self.assertEqual(record['result'], json.dumps(document, sort_keys=True, ensure_ascii=False, allow_nan=False))
+                            self.assertEqual(store.transact(operation, 'depth.probe', signature, admit), document)
+                            self.assertEqual(calls.count(operation), 1)
+                            payload = dict(path=path, family=family, operation=operation, signature=signature)
+                            child = subprocess.run([sys.executable, '-B', '-c', '''
+import json, sys
+from baton_v12.worker_manager import ControlStore
+from baton_v12.job_manager.store import JobStore
+p = json.load(sys.stdin)
+k = dict(incarnation='reader', clock=lambda: '2026-08-24T00:00:00.000Z')
+s = (ControlStore.open(p['path'], **k) if p['family'] == 'control' else
+     JobStore.open(p['path'], authority_uuid='a' * 32, **k))
+try:
+    def forbidden(connection):
+        raise AssertionError('replay admitted a second action')
+    value = s.transact(p['operation'], 'depth.probe', p['signature'], forbidden)
+    assert s.replay(p['operation'], p['signature'], kind='depth.probe') == (True, value)
+    print(json.dumps(value))
+finally:
+    s.close()
+'''], input=json.dumps(payload), text=True, capture_output=True, check=True)
+                            self.assertEqual(json.loads(child.stdout), document)
+            finally:
+                store.close()
+
+    def test_signature_envelope_counts_toward_depth(self):
+        from baton_v12.job_manager.store import job_signature
+        for signature in (manager_signature, job_signature):
+            for arrays in (False, True):
+                for depth in (8, 9, 16):
+                    self.assertEqual(json.loads(signature('depth.probe', self.nested(depth - 1, arrays)))['operands'], self.nested(depth - 1, arrays))
+                with self.assertRaisesRegex(ContractRefusal, '16'):
+                    signature('depth.probe', self.nested(16, arrays))

@@ -729,9 +729,10 @@ CREATE TABLE template_jobs (
   -- so a store holding only the digest could tell two creations apart and
   -- could not say what either of them was for. The answer `create` journals
   -- cannot nest the whole resolution inside itself (`contracts.canonical`
-  -- bounds a document at depth 8 and a resolution carrying a submission is
+  -- historically bounded a document at depth 8 and a resolution carrying a submission is
   -- already at it), so the document lives here and the answer carries its
   -- members flattened beside the digest.
+  -- Preserve that stored shape and replay bytes under the depth-16 limit.
   resolution TEXT NOT NULL,
   -- W363066: THIS JOB'S OWN TASK DOCUMENT, or NULL for a Job that has none.
   --

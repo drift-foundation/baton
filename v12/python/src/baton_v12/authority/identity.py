@@ -62,10 +62,9 @@ class _Absent:
 
 ABSENT = _Absent()
 
-# Bounds on what may cross the boundary as one operand.  Depth is the frozen
-# host's; members is stated here because "excessive members" needs a number
-# somebody can test rather than a word somebody can argue with.
-MAX_DEPTH = 8
+# Operation-document bounds: root at zero, each field/element at +1.
+# Keep the authority and contracts boundaries aligned without coupling packages.
+MAX_DEPTH = 16
 MAX_MEMBERS = 512
 
 # JSON's interoperable integer range, and the range every consumer of these

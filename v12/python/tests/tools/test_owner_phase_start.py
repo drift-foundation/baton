@@ -1683,6 +1683,67 @@ class FailedCodeRecovery(design_fixture.DesignApprovalCase):
     def worker_of(self, composed, role):
         return next(one['operations']._worker for one in composed.workers if one['worker_id'] == role + '-worker')
 
+    def test_document_depth_retained_review_start_with_design_scope_lists(self):
+        from baton_v12.job_manager import owner_phase_start, design_approval
+        from tools import owner_phase_start as cli
+        held = self.reviewed_design()
+        self.assertEqual(len(self.created_configuration['workers']), 9)
+        self.assignment['verification'] = ['python3', 'harness.py']
+        receipt = self.approve()
+        self.resumed(held)
+        self.assertEqual(self.turn(held.control, 'implementation', held.resumed, held.resumed_roots,
+            edits={'harness.py': 'raise SystemExit(7)\n'}), 0)
+        from baton_v12.job_manager import sweep, failure_analysis
+        for _ in range(12):
+            sweep(held.job, held.composed, now=fixtures.NOW)
+        producer = episodes.live_of(held.job, self.job_id + '/implementation')
+        failure = failure_analysis.classified_failure(held.control, held.resumed)
+        candidate = dict(attempt_id=held.resumed, base=failure['candidate']['base'], head=failure['candidate']['head'], correction=None)
+        import subprocess, sys
+        from baton_v12.contracts import digest_of_bytes
+        argv = [sys.executable, '-c', "import ast, pathlib; ast.parse(pathlib.Path('harness.py').read_text()); print('syntax passed')"]
+        checked = subprocess.run(argv, cwd=self.line(held)['line_path'], capture_output=True, text=True, timeout=10)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        evidence = Path(self.root, 'depth-verification.json')
+        evidence.write_text(json.dumps(dict(schema='baton.owner-verification/1', attempt_id=held.resumed,
+            base=candidate['base'], head=candidate['head'], argv=argv, status=checked.returncode,
+            supplier='deterministic fixture', context='syntax only; required verification failed', report=checked.stdout)))
+        reference = dict(path=str(evidence), digest=digest_of_bytes(evidence.read_bytes()))
+        candidate_file = Path(self.root, 'depth-candidate.json')
+        candidate_file.write_text(json.dumps(candidate))
+        held.composed.close()
+        def compose(configuration, jobs, control):
+            return stage_execution.operations_from(configuration, jobs, control, engine_run=self.engine,
+                credential_provider=lambda *_: self.secret, clock=lambda: fixtures.NOW, checkout=self.checkout)
+        from tools import stopped_settlement, stack_command
+        from contextlib import redirect_stdout
+        original_engine = type(self.engine).__call__
+        def engine_run(engine, argv, **kwargs):
+            if argv[1] == 'ps' and argv[-1] == '{{.ID}}':
+                return engine.answer(stdout='')
+            return original_engine(engine, argv, **kwargs)
+        with mock.patch.object(type(self.engine), '__call__', engine_run), mock.patch.object(stopped_settlement, '_composed', side_effect=compose):
+            output = io.StringIO()
+            with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), redirect_stdout(output):
+                self.assertEqual(stack_command.main(['manager', 'start-phase', '--instance', self.places['instance'],
+                    '--job', self.job_id, '--phase', 'review', '--operation', 'depth-review',
+                    '--body', 'Review retained candidate', '--candidate', str(candidate_file), '--verification', str(evidence)]), 0)
+            selected = json.loads(output.getvalue())
+        scope = selected['adoption']['custody']['authority_context']['design']['receipt']['assignment']['scope']
+        self.assertEqual(scope, receipt['assignment']['scope'])
+        self.assertTrue(scope['work'])
+        self.assertTrue(scope['tests'])
+        history = episodes.episodes_of(held.job, self.job_id + '/review')
+        self.assertEqual(episodes.live_of(held.job, self.job_id + '/implementation'), producer)
+        self.reconnected(held)
+        operands = dict(job_id=self.job_id, phase='review', operation_id='depth-review', body='Review retained candidate', candidate=candidate, evidence=[reference])
+        request = owner_phase_start.enqueue(held.job, self.places['instance'], operands)
+        cli.answer_requests(held.job, held.control, clock=lambda: fixtures.NOW)
+        self.assertEqual(owner_phase_start.request_answer(held.job, request), {'receipt': selected})
+        self.assertEqual(episodes.episodes_of(held.job, self.job_id + '/review'), history)
+        self.assertEqual(len([r for r in owner_phase_start.selections(held.job, self.job_id) if r['operation_id'] == selected['operation_id']]), 1)
+        self.assertEqual(design_approval.continuation(held.job, self.job_id)['receipt'], receipt)
+
     def test_nine_worker_failed_code_keeps_approved_design_and_scope(self):
         from baton_v12.job_manager import design_approval, scheduler, sweep
         from baton_v12.worker_manager import attempts, review_cycles

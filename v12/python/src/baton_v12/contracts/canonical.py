@@ -37,7 +37,7 @@ __all__ = ["canonical_bytes", "canonical_text", "digest", "digest_of_bytes",
 # consumer can read back without loss.
 MAX_SAFE_INTEGER = 2 ** 53 - 1
 
-# The frozen structural bounds.
+# The operation-document structural bounds.
 #
 # Review [P2]: these lived in `pod.py` and `own` enforced them, but the CANONICAL
 # surface is public too -- so a document `own` refuses as too deep or too wide
@@ -50,7 +50,8 @@ MAX_SAFE_INTEGER = 2 ** 53 - 1
 # deep enough to matter is one whose depth cannot be measured without descending
 # -- and letting it escape as a raw `RecursionError` would be a fault leaving a
 # boundary that had a refusal ready.
-MAX_DEPTH = 8
+# Operation documents count the root at zero and each field/element at +1.
+MAX_DEPTH = 16
 MAX_MEMBERS = 512
 
 

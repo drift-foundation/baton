@@ -750,10 +750,11 @@ CONTRACTS = {
     # differ while the normalized submission stays identical, so a document
     # naming only the submission could not say what was created.
     # The resolution's members travel FLATTENED here and the whole document
-    # lives in the reservation row: `contracts.canonical` bounds a document at
+    # lives in the reservation row: `contracts.canonical` historically bounded a document at
     # depth 8, and a resolution carrying a normalized submission is already at
     # that bound, so `resolution` as a member is an answer nothing could
     # journal. `creation.resolution_of` is the provenance read.
+    # Preserve this historical shape and replay bytes under the depth-16 limit.
     # W383217: `control` is the profile the request selected, when it did.
     "template-job.created": (("job_id", "work_id", "submission_id",
                               "resolution_digest", "template", "task",

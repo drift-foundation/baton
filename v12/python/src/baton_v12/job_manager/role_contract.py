@@ -525,7 +525,7 @@ def _checked(document, revision, what):
 
     `own` FIRST, because every later comparison depends on the value space.
     It takes a fresh snapshot, refuses floats, non-built-in objects and
-    anything nesting past the frozen depth of 8, and keeps booleans and
+    anything nesting past the operation-document depth of 16, and keeps booleans and
     integers from becoming each other -- which is the difference between
     `required: false` and `required: 0`.
     """

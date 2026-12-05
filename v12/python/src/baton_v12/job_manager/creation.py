@@ -1523,13 +1523,14 @@ def _completed(store, operands, *, resolution, derivation, work, bound,
     # the same three members or a completed creation could never replay.
     signature = job_signature(CREATE_KIND, _intent_of(operands))
     # THE RESOLUTION'S MEMBERS TRAVEL FLATTENED, not nested, and that is a
-    # structural fact rather than a preference. `contracts.canonical` bounds a
+    # structural fact rather than a preference. `contracts.canonical` historically bounded a
     # document at depth 8; a resolution carrying a normalized submission is
     # already at that bound, so an answer with `resolution` as a member is one
     # `store.transact` refuses to journal. The whole document is kept in the
     # reservation row instead -- `resolution_of` reads it back -- and what is
     # here is every member of it except the submission, whose own identity is
     # `submission_id` and whose bytes `submission_of` holds.
+    # Preserve this historical shape and replay bytes under the depth-16 limit.
     answer = documents.template_job_created(
         job_id=operands["job_id"], work_id=operands["work_id"],
         submission_id=operands["submission_id"],

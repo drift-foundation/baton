@@ -447,6 +447,12 @@ outcome. Same ID/same operands replays; changed operands refuse. Retiring a pend
 operation must prevent delayed execution, not merely note that no result was seen.
 A timeout or absent row is not proof that an external request never took effect.
 
+Owner ruling 2026-12-05: operation documents permit depth 16 inclusive,
+counting the root at zero and each object field value or array element as one
+additional level. Validation, canonicalization and participating durable
+readers/writers MUST agree and clearly refuse depth 17. Previously admitted
+documents retain identical canonical bytes, digests and exact replay behavior.
+
 Owner clarification2026-11-18 (W384870): after resource-token revocation, an exact
 same-operation/same-canonical-operands retry may return its already committed
 record without restoring permission or repeating effects. This supersedes any
