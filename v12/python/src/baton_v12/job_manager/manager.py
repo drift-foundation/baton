@@ -196,9 +196,21 @@ def sweep(store, operations, *, now, recovered=None, attach=False):
             # The reservation proves these predecessors under its lock.
             planned = dict(planned, **{scheduler.PREDECESSOR_ATTEMPTS:
                 projection.predecessor_attempts(entry["stage"], held)})
-        acts.append(_delegate(store, operations, owed, planned,
-                              submission.job_of(store,
-                                                entry["stage"]["job_id"])))
+        job = submission.job_of(store, planned["job_id"])
+        result = _delegate(store, operations, owed, planned, job)
+        acts.append(result)
+        if owed["act"] != "admit" or result["outcome"] not in ("performed", "adopted"):
+            continue
+        # Local delivery may accept before admission returns. Its claim clock
+        # is already running, so service it before admitting the next stage.
+        accepted = operations.receipt_of("offer.accept:" + planned["offer_id"])
+        if accepted is None or accepted["state"] != "committed":
+            continue
+        current = projection.stage_states(store, operations, stages=[entry["stage"]])
+        for followup in projection.owed_acts(store, operations, current):
+            if followup["act"] == "claim" and followup["attempt_id"] == planned["attempt_id"]:
+                attempt = current[followup["stage_id"]]["attempt"]
+                acts.append(_delegate(store, operations, followup, attempt, job))
     observed += _observe(store, operations, attach=False)
     # THE LAUNCH PASS IS LAST, AND IT REACQUIRES STATE FIRST. W76207: what a
     # stage is owed here depends on receipts this same tick may have written,

@@ -15,7 +15,7 @@ from tests.job_manager import test_scheduling as scheduling
 from baton_v12.job_manager import scheduler
 
 
-class AcceptedOfferRetirement(JobManagerCase):
+class OfferFixture(JobManagerCase):
     def setUp(self):
         super().setUp()
         self.authority = Authority.create(str(Path(self.root) / 'authority.sqlite3'), authority_uuid=UUID, clock=self.clock)
@@ -29,10 +29,7 @@ class AcceptedOfferRetirement(JobManagerCase):
         self.launches = []
         self.acts = self.operations(control=self.control_store, port=self.port, start_runtime=lambda *args: self.launches.append(args))
         submit(self.jobs, controlled())
-        self.tick(0)
         self.stage = self.attempting(self.jobs)
-        accept_offer(self.control_store, self.port, offer_id=self.stage['offer_id'], decision='accept', bearer=self.delivered[-1]['bearer'], now=at(1), runtime_attempt_id=self.stage['attempt_id'], work_ref={'authority_uuid': UUID, 'work_id': WORK_A})
-        self.instants.append(at(1))
 
     def tick(self, seconds):
         self.instants.append(at(seconds))
@@ -40,6 +37,72 @@ class AcceptedOfferRetirement(JobManagerCase):
 
     def row(self):
         return self.control_store.operation_record('offer.settle:' + self.stage['offer_id'])
+
+
+class SynchronousAcceptance(OfferFixture):
+    def setUp(self):
+        super().setUp()
+        self.authority.add_route_handler(ROUTE, WHO)
+
+    def deliver(self, issued):
+        super().deliver(issued)
+        accept_offer(self.control_store, self.port, offer_id=self.stage['offer_id'], decision='accept',
+                     bearer=issued['bearer'], now=self.clock(), runtime_attempt_id=self.stage['attempt_id'],
+                     work_ref={'authority_uuid': UUID, 'work_id': WORK_A})
+
+    def test_claims_before_a_slow_next_sweep(self):
+        report = self.tick(0)
+        self.assertEqual([(a['act'], a['outcome']) for a in report['acts']],
+                         [('admit', 'performed'), ('claim', 'performed')])
+        self.assertEqual(json.loads(self.row()['result'])['state'], 'claimed')
+        self.assertEqual(len(self.launches), 1)
+
+    def test_acceptance_already_expired_in_this_sweep_is_retired(self):
+        def slow_delivery(issued):
+            self.deliver(issued)
+            self.instants.append(at(60))
+        self.acts._deliver_bearer = slow_delivery
+        self.tick(0)
+        self.assertEqual(json.loads(self.row()['result'])['state'], 'settlement-expired')
+        self.assertEqual(self.launches, [])
+
+    def test_cancellation_after_acceptance_fences_claim(self):
+        def cancel(issued):
+            self.deliver(issued)
+            cancellation.request(self.jobs, job_id='job-a', reason='stop before claim')
+        self.acts._deliver_bearer = cancel
+        self.tick(0)
+        self.assertIsNone(self.row())
+        self.tick(62)
+        self.assertEqual(json.loads(self.row()['result'])['state'], 'settlement-expired')
+        self.assertEqual(self.launches, [])
+
+    def test_restart_adopts_claim_committed_before_lost_reply(self):
+        original = self.session.claim
+        def lost(*args):
+            original(*args)
+            raise OSError('reply lost after Authority commit')
+        with mock.patch.object(_ManagerClaimSession, 'claim', side_effect=lost):
+            with self.assertRaisesRegex(OSError, 'reply lost'):
+                self.tick(0)
+        self.assertIsNone(self.row())
+        self.jobs.close()
+        self.jobs = self.store(incarnation='restarted')
+        self.acts = self.operations(control=self.control(incarnation='restarted'), port=self.port,
+                                    start_runtime=lambda *args: self.launches.append(args))
+        self.instants.append(at(62))
+        reconcile(self.jobs, self.acts, now=at(62))
+        self.assertEqual(json.loads(self.row()['result'])['state'], 'claimed')
+        self.assertEqual(len(self.launches), 1)
+        self.assertEqual(len(self.delivered), 1)
+
+
+class AcceptedOfferRetirement(OfferFixture):
+    def setUp(self):
+        super().setUp()
+        self.tick(0)
+        accept_offer(self.control_store, self.port, offer_id=self.stage['offer_id'], decision='accept', bearer=self.delivered[-1]['bearer'], now=at(1), runtime_attempt_id=self.stage['attempt_id'], work_ref={'authority_uuid': UUID, 'work_id': WORK_A})
+        self.instants.append(at(1))
 
     def cancel(self, seconds=2):
         self.instants.append(at(seconds))
