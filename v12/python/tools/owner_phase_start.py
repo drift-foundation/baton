@@ -18,6 +18,7 @@ from tools import instance, single_worker, stack, stage_execution, stopped_settl
 from tools.fresh_attempt_ports import InstanceOwnership
 from tools.manual_job import _owner_actor
 from baton_v12.job_manager import manual_direction
+from baton_v12.job_manager.stage_roles import assignment_role
 
 
 def _reference(value):
@@ -85,6 +86,31 @@ def _inputs(candidate, evidence, line):
     return held, materials
 
 
+def _design_input(jobs, control, rows, stage, line=None):
+    from baton_v12.job_manager import design_approval
+    from baton_v12.worker_manager import review_cycles
+    if design_approval.continuation(jobs, stage['job_id']) is not None:
+        owner.refuse('this Job design has already been approved')
+    design = next(row for row in rows if row['kind'] == 'design')
+    producer = episodes.live_of(jobs, design['stage_id'])
+    if producer is None:
+        owner.refuse('design-review requires a current design producer')
+    from baton_v12.worker_manager import attempts
+    failed = episodes.live_of(jobs, stage['stage_id'])
+    failed_id = failed['attempt_id'] if failed else None
+    if not failed_id or not (attempts.provider_home_cessation_of(control, failed_id) or {}).get('ended_before_start'):
+        owner.refuse('design-review retry requires proof the selected reviewer ended before launch')
+    if line is None:
+        line = custody.inspect(control, failed_review=failed_id, authority_uuid=jobs.authority_uuid,
+                               work_id=stage['work_id'], attempt_ids=[producer['attempt_id']])
+    custody.reviewable(control, line)
+    checkpoint = review_cycles.checkpoint_of(control, line['current_checkpoint_id'])
+    writer = review_cycles.writer_of(control, checkpoint['writer_id'])
+    if checkpoint['state'] != 'frozen' or writer['runtime_attempt_id'] != producer['attempt_id']:
+        owner.refuse('design-review checkpoint differs from the current design producer')
+    return dict(checkpoint_id=checkpoint['checkpoint_id'], producer=producer['attempt_id'])
+
+
 def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=None, evidence=(), provider=None, clock):
     selected = instance.read(selector_path)
     with stack.admission(Path(selected['state'])), ExitStack() as opened:
@@ -133,7 +159,8 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
             _settle_prior(configuration, jobs, control, rows, stage)
             custody.prove_assignment(control, authority.assignment_of(stage['work_id']))
             live = [owner.current_episode(jobs, row['stage_id']) for row in rows]
-            line = custody.inspect(control, authority_uuid=selected['authority_uuid'], work_id=stage['work_id'],
+            failed = owner.current_episode(jobs, stage['stage_id']) if stage['kind'] == 'design-review' else None
+            line = custody.inspect(control, failed_review=failed['attempt_id'] if failed else None, authority_uuid=selected['authority_uuid'], work_id=stage['work_id'],
                                    attempt_ids=[one['attempt_id'] for one in live if one])
             from baton_v12.worker_manager import implementation_recovery, frozen_output_of
             recovered = implementation_recovery.current(control, line) if line is not None else None
@@ -165,8 +192,9 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
                 manual_direction.verification(candidate, evidence, actor=actor)
                 from baton_v12.job_manager import manual_takeover
                 manual_takeover.take(jobs, authority, job_id, operation_id=operation + ':manual', actor=actor)
+            design_input = _design_input(jobs, control, rows, stage, line) if stage['kind'] == 'design-review' else None
             selection = owner.request(jobs, authority, job_id, phase, operation_id=operation_id, actor=actor,
-                                      body=body, candidate=candidate, evidence=evidence, provider=provider)
+                                      body=body, candidate=candidate, evidence=evidence, provider=provider, design_input=design_input)
         # Pending replay is still a new admission: current gates precede
         # custody retention and Authority effects, not just episode insertion.
         _settle_prior(configuration, jobs, control, rows, stage)
@@ -174,6 +202,8 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
         job_control.refuse_closed(jobs._connection, job_id, 'owner Start', now=jobs._now(), stage_id=stage['stage_id'])
         if job_integration.receipt_of(jobs, job_id) or job_integration.declined_of(jobs, job_id):
             owner.refuse('Start cannot replace a final owner integration disposition')
+        if stage['kind'] == 'design-review' and _design_input(jobs, control, rows, stage) != selection['design_input']:
+            owner.refuse('design checkpoint changed before design-review retry')
         if selection.get('provider') is not None:
             manual_direction.nominate_provider(jobs, stage, selection['provider'], operation=operation, actor=actor)
         if manual_direction.adopting(selection['candidate']):
@@ -185,14 +215,17 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
         implementation = next(row for row in rows if row['kind'] == 'implementation')
         prior = episodes.episodes_of(jobs, implementation['stage_id'])
         routes = {claim['work_route'] for one in prior for claim in claimed_offers_for(control, one['attempt_id'])}
-        if stage['kind'] == 'review':
+        if stage['kind'] == 'design-review':
+            failed = selection['prior'][stage['stage_id']]['attempt_id']
+            routes = {claim['work_route'] for claim in claimed_offers_for(control, failed)}
+        elif stage['kind'] == 'review':
             routes = {one['deployment']['review_route'] for one in configuration['workers'] if one['role'] == 'implementation'}
         if not routes and stage['kind'] == 'implementation':
             routes = {work['route']}
         if len(routes) != 1:
             owner.refuse('the selected phase has no unambiguous configured route')
         route = routes.pop()
-        workers = [one for one in configuration['workers'] if one['role'] == stage['kind'] and authority.handles_route(route, one['deployment']['participant'])]
+        workers = [one for one in configuration['workers'] if one['role'] == assignment_role(stage['kind']) and authority.handles_route(route, one['deployment']['participant'])]
         if not workers:
             owner.refuse('no configured phase-specific worker handles the selected route')
         fixed = authority.assignment_of(stage['work_id'])

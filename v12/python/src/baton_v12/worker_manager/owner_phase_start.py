@@ -7,7 +7,16 @@ def refuse(message):
     raise ContractRefusal('refused', 'precondition', message)
 
 
-def inspect(store, *, authority_uuid, work_id, attempt_ids):
+def _ceased(store, record):
+    state, token = record['runtime'], record['token']
+    if state['execution_runtime'] == 'not-started' and token is None:
+        proof = attempts.provider_home_cessation_of(store, record['attempt_id'])
+        return bool(proof and proof.get('ended_before_start'))
+    return (state['execution_runtime'] == 'destroyed' and state['cleanup'] in ('complete', 'retained')
+            and token is not None and token['returned'])
+
+
+def inspect(store, *, authority_uuid, work_id, attempt_ids, failed_review=None):
     """Refuse uncertainty before changing any line or admitting an episode."""
     wanted = set(attempt_ids)
     for record in attempts.runtime_recovery_inventory(store):
@@ -16,8 +25,7 @@ def inspect(store, *, authority_uuid, work_id, attempt_ids):
         if assignment['work_ref'] != dict(authority_uuid=authority_uuid, work_id=work_id):
             continue
         wanted.discard(record['attempt_id'])
-        token = record['token']
-        if state['execution_runtime'] != 'destroyed' or state['cleanup'] not in ('complete', 'retained') or not token or not token['returned']:
+        if not _ceased(store, record):
             refuse('Start requires positive cessation, settled cleanup and returned writer resources: ' + record['attempt_id'])
     # An episode that was never admitted has no runtime and holds no writer.
     for attempt in wanted:
@@ -28,8 +36,10 @@ def inspect(store, *, authority_uuid, work_id, attempt_ids):
         refuse('Start found ambiguous development lines')
     line = None if not rows else review_cycles.line_of(store, rows[0]['line_id'])
     if line is not None:
-        active = store._connection.execute("SELECT attachment_id FROM review_attachments WHERE line_id=? AND state='active'", (line['line_id'],)).fetchall()
-        if active:
+        active = store._connection.execute("SELECT runtime_attempt_id, checkpoint_id FROM review_attachments WHERE line_id=? AND state='active'", (line['line_id'],)).fetchall()
+        if active and not (failed_review is not None and active[0]["runtime_attempt_id"] == failed_review
+                and active[0]["checkpoint_id"] == line["current_checkpoint_id"] and line["state"] == "reviewing"
+                and (attempts.provider_home_cessation_of(store, failed_review) or {}).get("ended_before_start")):
             refuse('Start cannot replace an active review attachment')
         if line['state'] in ('integrated', 'integrating'):
             refuse('Start cannot replace an integrated candidate')
@@ -44,8 +54,7 @@ def prove_assignment(store, assignment):
     if not matches:
         refuse('the current Authority assignment has no accounted runtime cessation')
     for record in matches:
-        state, token = record['runtime'], record['token']
-        if state['execution_runtime'] != 'destroyed' or state['cleanup'] not in ('complete', 'retained') or not token or not token['returned']:
+        if not _ceased(store, record):
             refuse('the current Authority assignment still has unresolved writer safety')
 
 
@@ -69,14 +78,15 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
     found, result = store.replay(operation, signature, kind=kind)
     if found:
         return result
-    line = inspect(store, authority_uuid=selection['actor']['authority_uuid'], work_id=selection['work_id'],
+    failed_review = selection['prior'][selection['stage_id']]['attempt_id'] if selection['stage_kind'] == 'design-review' else None
+    line = inspect(store, failed_review=failed_review, authority_uuid=selection['actor']['authority_uuid'], work_id=selection['work_id'],
                    attempt_ids=[one['attempt_id'] for one in selection['prior'].values()])
     phase = selection['stage_kind']
     candidate = selection['candidate']
-    if phase == 'review':
+    if phase in ('review', 'design-review'):
         reviewable(store, line)
     if line is None:
-        if phase == 'review' or candidate is not None:
+        if phase in ('review', 'design-review') or candidate is not None:
             refuse('the selected phase has no retained candidate')
         return store.transact(operation, kind, signature, lambda _: {'line_id': None})
     if line['state'] == 'writing':
@@ -111,9 +121,9 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
         writer = review_cycles.writer_of(store, checkpoint['writer_id'])
         if writer['runtime_attempt_id'] != candidate['attempt_id']:
             refuse('selected candidate has another producer')
-    if phase == 'review' and checkpoint is None:
+    if phase in ('review', 'design-review') and checkpoint is None:
         refuse('review requires a verified published checkpoint')
-    if line['state'] not in ('idle', 'correction-ready', 'review-ready', 'rejected', 'held', 'accepted'):
+    if not (failed_review and line['state'] == 'reviewing') and line['state'] not in ('idle', 'correction-ready', 'review-ready', 'rejected', 'held', 'accepted'):
         refuse('the retained line is not available for the selected phase')
     if recovery is not None:
         if recovery['line_id'] != line['line_id'] or recovery['attempt_id'] != selection['attempt_id']:
@@ -122,7 +132,7 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
     elif checkpoint is not None:
         profile.validate(line['line_path'], checkpoint['evidence'], current=True)
     before = line['state']
-    target = ('review-ready' if phase == 'review' else 'correction-ready' if checkpoint else 'idle')
+    target = ('review-ready' if phase in ('review', 'design-review') else 'correction-ready' if checkpoint else 'idle')
 
     def act(connection):
         current = review_cycles.line_of(store, line['line_id'])
@@ -130,6 +140,11 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
             refuse('the retained line moved during Start preparation')
         if connection.execute("SELECT 1 FROM line_writers WHERE line_id=? AND state='active'", (line['line_id'],)).fetchone():
             refuse('an active writer still owns the line')
+        if failed_review and before == 'reviewing':
+            ended = connection.execute("UPDATE review_attachments SET state='ended',ended_at=? WHERE line_id=? AND checkpoint_id=? AND runtime_attempt_id=? AND state='active'",
+                                       (store._now(), line['line_id'], line['current_checkpoint_id'], failed_review))
+            if ended.rowcount != 1:
+                refuse('the failed design reviewer no longer owns this attachment')
         connection.execute('DELETE FROM integration_eligibility WHERE line_id=?', (line['line_id'],))
         connection.execute('UPDATE review_lines SET state=? WHERE line_id=?', (target, line['line_id']))
         return {'line_id': line['line_id'], 'checkpoint_id': line['current_checkpoint_id'], 'state': target, 'attempt_id': selection['attempt_id'], 'phase': phase}

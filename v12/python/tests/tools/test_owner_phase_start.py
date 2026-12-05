@@ -1601,6 +1601,70 @@ class InstalledFieldShape(unittest.TestCase):
 from tests.tools import test_design_approval as design_fixture
 
 
+class DesignReviewRecovery(design_fixture.DedicatedDesignCase):
+    def test_retry_before_launch_preserves_checkpoint_and_approval_gate(self):
+        from baton_v12.job_manager import design_approval, scheduler
+        from baton_v12.worker_manager import attempts
+        from tools import single_worker, stack_command
+        from contextlib import redirect_stdout
+        held = self.started_design()
+        self.assertEqual(self.turn(held.control, 'design', held.attempt_id, held.roots,
+            edits={'DESIGN.md': 'Design for review.\n', 'harness.py': "print('design')\n"}), 0)
+        actual = single_worker.layout_delivery
+        def refuse_review(given, group):
+            if given.get('launch_role') == 'review':
+                raise ContractRefusal('policy', 'denied', 'fixture verifier-layout refusal')
+            return actual(given, group)
+        with mock.patch.object(single_worker, 'layout_delivery', side_effect=refuse_review):
+            self.drive(held.job, held.composed, 'design-review', 'exceptional')
+        stage = self.job_id + '/design-review'
+        failed = episodes.live_of(held.job, stage)['attempt_id']
+        binding = scheduler.allocation_of(held.job, failed)
+        self.assertEqual(binding['release_reason'], 'launch-failed-before-runtime')
+        self.assertTrue(attempts.provider_home_cessation_of(held.control, failed)['ended_before_start'])
+        checkpoint = self.line(held)['current_checkpoint_id']
+        others = {kind: episodes.episodes_of(held.job, self.job_id + '/' + kind)
+                  for kind in ('design', 'implementation', 'review')}
+        held.composed.close()
+        self.a = self.authority()
+        self.a.grant_capability(native.OWNER, 'start-phase', scope=self.a.project_work(self.work)['scope'])
+        def retry():
+            stream = io.StringIO()
+            with redirect_stdout(stream):
+                self.assertEqual(stack_command.main(['manager', 'start-phase', '--instance', self.places['instance'],
+                    '--job', self.job_id, '--phase', 'design-review', '--operation', 'retry-layout']), 0)
+            return json.loads(stream.getvalue())
+        with mock.patch.object(attempts, 'provider_home_cessation_of', return_value=None):
+            with self.assertRaises(ContractRefusal):
+                retry()
+        self.assertEqual(episodes.live_of(held.job, stage)['attempt_id'], failed)
+        from baton_v12.job_manager import owner_phase_start
+        with mock.patch.object(owner_phase_start, 'admit', side_effect=RuntimeError('interrupted after routing')):
+            with self.assertRaisesRegex(RuntimeError, 'interrupted after routing'):
+                retry()
+        self.assertEqual(episodes.live_of(held.job, stage)['attempt_id'], failed)
+        receipt = retry()
+        self.assertEqual(retry(), receipt)
+        self.assertEqual(set(receipt['opened']), {stage})
+        self.assertEqual(receipt['design_input'], dict(checkpoint_id=checkpoint, producer=held.attempt_id))
+        self.reconnected(held)
+        self.drive(held.job, held.composed, 'design-review', 'waiting')
+        attempt = receipt['attempt_id']
+        self.assertEqual(scheduler.allocation_of(held.job, attempt)['worker_id'], binding['worker_id'])
+        report = {'review-report.json': json.dumps(dict(schema='baton.review-report/1', verdict='accepted', findings='Checked the design.'))}
+        self.assertEqual(self.turn(held.control, 'review', attempt, self.mounted(held.composed, 'review', attempt), edits=report), 0)
+        self.drive(held.job, held.composed, 'design-review', 'completed')
+        for kind, before in others.items():
+            self.assertEqual(episodes.episodes_of(held.job, self.job_id + '/' + kind), before)
+        self.assertIsNone(design_approval.continuation(held.job, self.job_id))
+        self.assertIsNone(scheduler.role_assignment(held.job, self.job_id, 'implementation'))
+        self.held = held
+        self.actor = dict(authority_uuid=self.a.authority_uuid, participant=native.OWNER,
+                          principal=self.a.principal_of(native.OWNER), uid=os.getuid())
+        self.assignment = dict(statement='Implement the approved design.', scope={'work': ['harness.py'], 'tests': []}, verification=['python3', 'harness.py'])
+        self.assertEqual(self.approve()['design']['checkpoint_id'], checkpoint)
+
+
 class FailedCodeRecovery(design_fixture.DesignApprovalCase):
     def initial_configuration(self):
         given = super().initial_configuration()

@@ -36,7 +36,7 @@ def current_episode(store, stage_id):
     return history[-1] if history else None
 
 
-def request(store, authority, job_id, phase, *, operation_id, actor, body=None, candidate=None, evidence=(), provider=None):
+def request(store, authority, job_id, phase, *, operation_id, actor, body=None, candidate=None, evidence=(), provider=None, design_input=None):
     """Reserve a deliberate selection once; replay precedes admission guards."""
     actor = main_thread._actor(store, authority, actor)
     boundaries.identity(operation_id, 'Start operation')
@@ -64,7 +64,7 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
         if len(selected) != 1:
             refuse('Start requires one unambiguous declared phase')
         stage = selected[0]
-        if stage['kind'] not in ('implementation', 'review'):
+        if stage['kind'] not in ('implementation', 'review', 'design-review'):
             refuse('this Start contract serves implementation and independent review phases')
         from . import job_integration
         if job_integration.receipt_of(store, job_id) or job_integration.declined_of(store, job_id):
@@ -101,6 +101,16 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
         prior = {row['stage_id']: current_episode(store, row['stage_id']) for row in advances}
         if any(value is None for value in prior.values()):
             refuse('Start requires reconciled current episodes')
+        if stage['kind'] == 'design-review':
+            from . import design_approval, scheduler
+            design = next(row for row in rows if row['kind'] == 'design')
+            producer = current_episode(store, design['stage_id'])
+            allocation = scheduler.allocation_of(store, prior[stage['stage_id']]['attempt_id'])
+            if (not design_input or candidate is not None or producer is None
+                    or producer['attempt_id'] != design_input['producer'] or design_approval.continuation(store, job_id)
+                    or not allocation or allocation['allocation_state'] != 'released'
+                    or allocation['release_reason'] != 'launch-failed-before-runtime'):
+                refuse('design-review retry requires the current design and a released pre-launch failure')
         number = prior[stage['stage_id']]['episode'] + 1
         _, attempt_id = episodes.identities(store.authority_uuid, stage['stage_id'], number)
         record = dict(operands, operation_id=operation, signature=signature, stage_id=stage['stage_id'],
@@ -109,6 +119,8 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
                     author=actor['participant'], after_messages=count,
                     sequence=connection.execute('SELECT coalesce(max(rowid),0)+1 FROM operations').fetchone()[0],
                     recorded_at=now)
+        if stage['kind'] == 'design-review':
+            record['design_input'] = design_input
         if candidate is not None and candidate.get('correction', False) is None:
             if stage['kind'] != 'review' or not body or not evidence:
                 refuse('candidate adoption requires review, an owner reason and exact verification evidence')
@@ -180,6 +192,17 @@ def admit(store, custody, authority, selection):
     def advance(connection):
         now = store._now()
         job_control.refuse_closed(connection, selection['job_id'], 'owner Start', now=now, stage_id=selection['stage_id'])
+        if selection.get('design_input'):
+            from . import design_approval
+            from ..worker_manager import review_cycles
+            pin = selection['design_input']
+            retained = json.loads(prepared['result'])
+            line = review_cycles.line_of(custody, retained['line_id'])
+            design = next(row for row in submission.stages_of(store, selection['job_id']) if row['kind'] == 'design')
+            producer = current_episode(store, design['stage_id'])
+            if (line['current_checkpoint_id'] != pin['checkpoint_id'] or line['state'] != 'review-ready'
+                    or producer is None or producer['attempt_id'] != pin['producer'] or design_approval.continuation(store, selection['job_id'])):
+                refuse('the selected design changed before Start admission')
         if recovered is not None:
             context = recovery_authorization(store, authority, selection)
             if (context != recovered['authority_context'] or
