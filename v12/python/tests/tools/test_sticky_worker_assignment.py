@@ -438,3 +438,205 @@ class DesignerIndependence(lifecycle.StageCase):
         workers = self.document()['workers']
         workers.append(self.worker('design', participant='baton.designer', principal='designer-principal'))
         self.held(workers=workers)
+
+
+from tests.tools import test_design_approval as design_fixture
+
+
+class PoolPolicyTransition(design_fixture.NineWorkerCase):
+    """Nine real identities/stores; deterministic provider and engine boundaries only."""
+    def initial_configuration(self):
+        from baton_v12.contracts import digest
+        from tools import job_task, pool_policy
+        given = super().initial_configuration()
+        original = {'design-codex-default', 'implementation-worker', 'review-claude'}
+        for worker in given['workers']:
+            deployment = worker['deployment']
+            seconds = 3600 if worker['worker_id'] in original else 7200
+            deployment['policy_digest'] = digest(pool_policy.policy(seconds))
+            manifest = job_task.manifest_on_work(deployment['input_manifest'],
+                given['authority_uuid'][:8] + ('-W1' if seconds == 3600 else '-W987'))
+            manifest['policy_digest'] = deployment['policy_digest']
+            manifest.pop('manifest_digest')
+            manifest['manifest_digest'] = digest(manifest)
+            deployment['input_manifest'] = manifest
+        from baton_v12.authority import Authority
+        with Authority.open(self.authority_path) as authority:
+            authority.create_work(given['authority_uuid'][:8] + '-W987', 'impl', operation_id='historical-work', contract='v12-assignment-1')
+        self.mixed_workers = copy.deepcopy(given['workers'])
+        return given
+
+    def drive(self, job, composed, kind, want, ticks=10):
+        try:
+            return super().drive(job, composed, kind, want, ticks)
+        except AssertionError:
+            from baton_v12.job_manager import sweep
+            self.fail(str(sweep(job, composed, now=fixtures.NOW)))
+
+    def replay_creation(self, argv):
+        import contextlib, io
+        from tools import job_manager
+        first, second = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(job_manager.main(argv, clock=lambda: fixtures.NOW, stream=first), 0)
+            self.assertEqual(job_manager.main(argv, clock=lambda: fixtures.NOW, stream=second), 0)
+        self.assertEqual(json.loads(first.getvalue()), json.loads(second.getvalue()))
+
+    def transition_args(self, operation='two-hours'):
+        from types import SimpleNamespace
+        from tools import worker_image_upgrade
+        return SimpleNamespace(instance=self.places['instance'], operation=operation,
+            expected_configuration=worker_image_upgrade.file_identity(json.loads(Path(self.places['deployment']).read_bytes())))
+
+    def old_job(self, *, transition_before_review=False):
+        self.selection_args = ['--implementation-profile', 'implementation-codex-default', '--review-profile', 'review-claude', '--provider-turn-seconds', '3600']
+        self.design_role = 'implementation'
+        from tools import job_manager, pool_policy
+        original_create = job_manager.main
+        with mock.patch.object(job_manager, 'main', wraps=original_create) as called:
+            held = self.started_design(ordinary=True)
+            self.old_create_args = copy.deepcopy(called.call_args.args[0])
+        self.assertEqual(self.turn(held.control, 'implementation', held.attempt_id, held.roots,
+            edits={'harness.py': "print('old one-hour Job')\n"}), 0)
+        if transition_before_review:
+            self.drive(held.job, held.composed, 'implementation', 'completed')
+            held.composed.close()
+            # add-worker preserves the original install input document.
+            inputs = json.loads(Path(self.places['install_inputs']).read_bytes())
+            inputs['workers'] = [w for w in inputs['workers'] if w['worker_id'] in ('design-codex-default', 'implementation-worker', 'review-claude')]
+            Path(self.places['install_inputs']).write_text(json.dumps(inputs))
+            self.transition_selection = self.transition_args()
+            self.transition_receipt = pool_policy.transition(self.transition_selection)
+            self.created_configuration = json.loads(Path(self.places['deployment']).read_bytes())
+            self.reconnected(held)
+        self.drive(held.job, held.composed, 'review', 'waiting')
+        review = self.only_attempt(held.composed, 'review')
+        self.assertEqual(self.job_execution_for('review', review)['execution_limits']['boundaries']['provider_turn']['seconds'], 3600)
+        accepted = {'review-report.json': json.dumps(dict(schema='baton.review-report/1', verdict='accepted', findings='Independent old Job review.'))}
+        self.assertEqual(self.turn(held.control, 'review', review, self.mounted(held.composed, 'review', review), edits=accepted), 0)
+        self.drive(held.job, held.composed, 'review', 'completed')
+        self.old_id = self.job_id
+        self.old_execution = self.job_execution_for('implementation', held.attempt_id)
+        self.assertEqual(self.old_execution['execution_limits']['boundaries']['provider_turn']['seconds'], 3600)
+        held.composed.close()
+        return held
+
+    def test_nine_worker_transition_creation_dispatch_replay_and_history(self):
+        from baton_v12.contracts import digest
+        from baton_v12.job_manager import creation, scheduler
+        from tools import pool_policy
+        held = self.old_job(transition_before_review=True)
+        old_job = submission.job_of(held.job, self.old_id)
+        old_stages = submission.stages_of(held.job, self.old_id)
+        old_allocations = scheduler.allocation_rows(held.job)
+        old_creation = creation.created_job_of(held.job, self.old_id)
+        from baton_v12.worker_manager import attempts
+        old_attempts = {a['assignment_id']: attempts._attempt_row(held.control, a['assignment_id']) for a in old_allocations}
+        self.assertTrue(all(a['policy_digest'] == old_job['policy_digest'] for a in old_attempts.values()))
+        args, receipt = self.transition_selection, self.transition_receipt
+        self.assertEqual(pool_policy.transition(args), receipt)
+        self.replay_creation(self.old_create_args)
+        configured = json.loads(Path(self.places['deployment']).read_bytes())
+        self.assertEqual(len(configured['workers']), 9)
+        self.assertEqual(len(json.loads(Path(self.places['install_inputs']).read_bytes())['workers']), 9)
+        self.assertEqual(len({w['deployment']['principal'] for w in configured['workers']}), 9)
+        self.assertEqual(len({w['worker_id'] for w in configured['workers']}), 9)
+        for before, after in zip(self.mixed_workers, configured['workers'], strict=True):
+            self.assertEqual(before['worker_id'], after['worker_id'])
+            self.assertEqual(before['deployment']['input_manifest'], after['deployment']['input_manifest'])
+            self.assertEqual(before['deployment']['principal'], after['deployment']['principal'])
+        self.design_role = 'design'
+        from tools import job_manager
+        with mock.patch.object(job_manager, 'main', wraps=job_manager.main) as called:
+            self.create_second(held, template=design_fixture.role_contract.DESIGN_TEMPLATE_2,
+                selection_args=['--design-profile', 'design-codex-pushcoin', '--implementation-profile', 'implementation-codex-default', '--review-profile', 'review-claude', '--provider-diversity', 'required'])
+            new_create_args = copy.deepcopy(called.call_args.args[0])
+        self.replay_creation(new_create_args)
+        self.drive(held.job, held.composed, 'design', 'waiting')
+        held.attempt_id = self.only_attempt(held.composed, 'design')
+        held.roots = self.mounted(held.composed, 'design', held.attempt_id)
+        new_job = submission.job_of(held.job, self.job_id)
+        self.assertEqual(new_job['policy_digest'], digest(pool_policy.policy(7200)))
+        self.assertNotEqual(creation.job_work_of(held.job, self.job_id), old_creation['work_id'])
+        with mock.patch.object(self, 'started_design', return_value=held):
+            self.exercise_workflow()
+        self.assertEqual(submission.job_of(held.job, self.old_id), old_job)
+        self.assertEqual(submission.stages_of(held.job, self.old_id), old_stages)
+        self.assertEqual(creation.created_job_of(held.job, self.old_id), old_creation)
+        self.assertEqual({key: attempts._attempt_row(held.control, key) for key in old_attempts}, old_attempts)
+        self.assertEqual([a for a in scheduler.allocation_rows(held.job) if a['stage_id'].startswith(self.old_id + '/')], old_allocations)
+        for kind in ('design', 'implementation', 'review'):
+            assigned = scheduler.role_assignment(held.job, self.job_id, kind)
+            worker = next(w for w in configured['workers'] if w['worker_id'] == assigned['worker_id'])
+            self.assertEqual(worker['deployment']['provider_contract']['selection']['provider'], 'claude' if kind == 'review' else 'codex')
+        execution = self.job_execution_for('implementation', self.only_attempt(held.composed, 'implementation'))
+        self.assertEqual(execution['execution_limits']['boundaries']['provider_turn']['seconds'], 7200)
+
+    def test_interrupted_transition_retries_exactly_and_refuses_drift_or_unauthorized_policy(self):
+        from tools import instance, pool_policy
+        from tools.fresh_attempt_ports import BindingRefusal, DeploymentBinding
+        held = self.old_job()
+        from baton_v12.contracts import digest
+        from baton_v12.job_manager import creation
+        from tools import stage_execution
+        configured = stage_execution.held_configuration(json.loads(Path(self.places['deployment']).read_bytes()))
+        binding = next(b for b in configured['job_bindings'] if b['job_id'] == self.job_id)
+        stage = next(s for s in submission.stages_of(held.job, self.job_id) if s['kind'] == 'implementation')
+        bad_job = dict(submission.job_of(held.job, self.job_id), policy_digest=digest(pool_policy.policy(7200)))
+        with self.assertRaises(ContractRefusal):
+            stage_execution.servable_workers(configured, binding, stage, bad_job, creation.job_task_of(held.job, self.job_id))
+        args = self.transition_args()
+        original = instance.publish
+        def interrupted(path, value):
+            if str(path) == self.places['deployment']:
+                raise OSError('simulated power loss before second publication')
+            return original(path, value)
+        with mock.patch.object(instance, 'publish', side_effect=interrupted):
+            with self.assertRaisesRegex(OSError, 'power loss'):
+                pool_policy.transition(args)
+        with self.assertRaises(BindingRefusal):
+            with DeploymentBinding(Path(self.places['destination']))._publishing():
+                pass
+        other = copy.copy(args)
+        other.operation = 'different'
+        with self.assertRaises(pool.PoolRefusal):
+            pool_policy.transition(other)
+        place = Path(self.places['deployment'])
+        unchanged = place.read_bytes()
+        drifted = json.loads(unchanged)
+        drifted['policy_generation'] += 1
+        place.write_text(json.dumps(drifted))
+        with self.assertRaisesRegex(pool.PoolRefusal, 'drift'):
+            pool_policy.transition(args)
+        place.write_bytes(unchanged)
+        with self.assertRaisesRegex(ContractRefusal, 'pending'):
+            stage_execution.operations_from(json.loads(unchanged), held.job, held.control, checkout=self.checkout)
+        receipt = pool_policy.transition(args)
+        self.assertEqual(pool_policy.transition(args), receipt)
+        import io
+        output = io.StringIO()
+        self.assertEqual(pool.main(['transition-policy', '--instance', args.instance, '--operation', args.operation,
+            '--expected-configuration', args.expected_configuration], stream=output), 0)
+        self.assertEqual(json.loads(output.getvalue()), receipt)
+        self.assertFalse(Path(self.places['destination'], pool_policy.INTENT).exists())
+        given = json.loads(Path(self.places['deployment']).read_bytes())['workers'][0]['deployment']
+        with self.assertRaisesRegex(ContractRefusal, 'not authorized'):
+            pool_policy.for_policy(given, 'sha256:' + 'f' * 64)
+        given[pool_policy.MEMBER]['supported'].append('sha256:' + 'f' * 64)
+        with self.assertRaisesRegex(ContractRefusal, 'unsupported'):
+            pool_policy.selection(given)
+        # Receipt publication can succeed before pending-journal removal.
+        later = self.transition_args('lost-reply')
+        unlink = Path.unlink
+        def lost_reply(path, *args, **kwargs):
+            if path.name == pool_policy.INTENT:
+                raise OSError('simulated lost reply after receipt')
+            return unlink(path, *args, **kwargs)
+        with mock.patch.object(Path, 'unlink', lost_reply):
+            with self.assertRaisesRegex(OSError, 'lost reply'):
+                pool_policy.transition(later)
+        self.assertEqual(pool_policy.transition(later), pool_policy.transition(later))
+        self.assertFalse(Path(self.places['destination'], pool_policy.INTENT).exists())
+        with mock.patch('tools.manual_job._owner_actor', side_effect=ContractRefusal('policy', 'denied', 'not authenticated')):
+            with self.assertRaisesRegex(ContractRefusal, 'authenticated'):
+                pool_policy.transition(args)

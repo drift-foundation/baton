@@ -2065,7 +2065,7 @@ def _disk_root_outside_the_checkout():
     tried = []
     for place in ([named] if named else []) + ["/var/tmp",
                                                os.path.expanduser("~/.cache"),
-                                               tempfile.gettempdir()]:
+                                               tempfile.gettempdir(), "/scratch"]:
         resolved = os.path.realpath(place)
         why = None
         if resolved == checkout or resolved.startswith(checkout.rstrip("/") + "/"):

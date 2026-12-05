@@ -312,7 +312,10 @@ def _held(document, *, roles=("implementation",)):
         + (("provider_context",)
            if said in (CONTEXT_CONFIG_SCHEMA, LAYOUT_CONFIG_SCHEMA, PROVIDER_CONFIG_SCHEMA) else ())
         + (("verifier_layout",) if layout_selecting else ())
-        + (("provider_contract", "provider_home_root") if said == PROVIDER_CONFIG_SCHEMA else ())))
+        + (("provider_contract", "provider_home_root") if said == PROVIDER_CONFIG_SCHEMA else ())
+        + (("execution_policy_selection",) if "execution_policy_selection" in document else ())))
+    from tools import pool_policy
+    pool_policy.selection(given)
     contextual = (said == CONTEXT_CONFIG_SCHEMA
                   or (layout_selecting
                       and given.get("provider_context") is not None))
@@ -1634,7 +1637,7 @@ class _SingleWorker:
                     "input_digest": job_input_identity(
                         self._given_for(stage)["input_manifest"],
                         what="this single worker's configured input"),
-                    "policy_digest": self.given["policy_digest"]}
+                    "policy_digest": self._given_for(stage)["policy_digest"]}
         for member, value in expected.items():
             if row.get(member) != value:
                 _refuse(f"the claimed offer's {member} does not match this "
@@ -2093,6 +2096,9 @@ class _SingleWorker:
         # them -- see `_delivered_manifest`.
         given = self._given_for(stage)
         manifest = self._adapter_manifest(given, roots, stage, attempt_id)
+        if stage is None and "execution_policy_selection" in given:
+            from tools import pool_policy
+            given = pool_policy.for_policy(given, manifest["policy_digest"])
         return OciAdapter(
             given["engine"], self.engine,
             identity={"image_digest": given["image_digest"],
@@ -4144,10 +4150,9 @@ def given_for_job(given, reader, stage):
     never have accepted -- `_served_deployment`'s own sentence, and the reason
     this answers both or neither.
 
-    IT RESOLVES NOTHING ELSE. The policy digest, the limits, the launch
-    contract, the role and the allocation stay exactly as the deployment
-    configured them: this substitutes the input manifest and the task bytes
-    and touches no other member.
+    An explicit execution-policy selection additionally authorizes the Job
+    owner's recorded policy. Limits, role, profile and allocation remain their
+    original selections; the installed document is never rewritten.
     """
     if reader is None or stage is None:
         return given
@@ -4157,6 +4162,10 @@ def given_for_job(given, reader, stage):
             _refuse("research delivery has no selected phase", category="refused", code="precondition")
         from baton_v12.job_manager import research
         return research.delivery(given, phase["document"])
+    policy_reader = getattr(reader, "policy", None)
+    if policy_reader is not None and "execution_policy_selection" in given:
+        from tools import pool_policy
+        given = pool_policy.for_policy(given, policy_reader(stage["job_id"]))
     held = reader(job_id=stage.get("job_id"))
     if held is None:
         return given
@@ -4242,6 +4251,8 @@ def job_task_reader(job_store):
                                                                    prior)
 
     reader.created_work = created_work
+    from baton_v12.job_manager import submission
+    reader.policy = lambda job_id: submission.job_of(job_store, job_id)["policy_digest"]
     from baton_v12.job_manager import manual, research
     reader.research_decision = lambda job_id, frozen, cause: research.owner_disposition(job_store, job_id, frozen, cause)
     reader.research = lambda job_id: manual.phase_for_execution(job_store, job_id)

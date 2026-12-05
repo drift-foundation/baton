@@ -6504,7 +6504,7 @@ def publication_input_identity(given, binding, job_task=None):
     return None
 
 
-def _served_deployment(given, worker, binding, job_task=None):
+def _served_deployment(given, worker, binding, job_task=None, policy_digest=None):
     """The held deployment this worker actually serves THIS Job's stage under.
 
     W130216 review [P1]. THE INTEGRATION ROLE IS THE ONE THAT CANNOT BE
@@ -6538,6 +6538,9 @@ def _served_deployment(given, worker, binding, job_task=None):
     fact rather than a second copy of it.
     """
     held = worker["deployment"]
+    if policy_digest is not None and "execution_policy_selection" in held:
+        from tools import pool_policy
+        held = pool_policy.for_policy(held, policy_digest)
     if "project_source" in binding:
         source = binding["project_source"]["source"]
         held = dict(held, nominated_source=source, source_nomination=source_boundary.nominate_source(source))
@@ -6786,7 +6789,7 @@ def servable_workers(given, binding, stage, job, job_task=None,
     # the provider from the same derivation, so a worker admitted here is one
     # whose own validator holds the operands this compared.
     served = {one["worker_id"]: _served_deployment(given, one, binding,
-                                                   job_task)
+                                                   job_task, job["policy_digest"])
               for one in lane}
     compatible = [one for one in lane
                   if not _disagreements(served[one["worker_id"]], stage, job,
@@ -7796,6 +7799,8 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
     only the handles it opened itself.
     """
     given = held_configuration(document, checkout=checkout)
+    if os.path.exists(os.path.join(os.path.dirname(given["state_root"]), "pool-policy-transition.json")):
+        _refuse("retry the pending pool transition-policy before dispatch", category="policy", code="denied")
     held = getattr(job_store, "authority_uuid", None)
     if held != given["authority_uuid"]:
         _refuse(f"this Job store is bound to Authority {held!r} and this "

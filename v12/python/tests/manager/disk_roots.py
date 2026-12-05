@@ -39,9 +39,9 @@ DISTRIBUTION = pathlib.Path(__file__).resolve().parents[2]
 
 
 def candidates():
-    """Explicit selection, system temporary root, then /var/tmp; never checkout."""
+    """Explicit selection, system temporary root, /var/tmp, native /scratch; never checkout."""
     named = os.environ.get(VARIABLE)
-    return ([named] if named else []) + [tempfile.gettempdir(), "/var/tmp"]
+    return ([named] if named else []) + [tempfile.gettempdir(), "/var/tmp", "/scratch"]
 
 
 def disk_backed_root():

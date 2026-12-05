@@ -142,6 +142,20 @@ class DeploymentDerivation:
                 if set(names) != {one["deployment"]["profile_name"] for one in found}:
                     raise BindingRefusal("requested profile is not installed for this role")
             lanes[kind] = found
+        if isinstance(selection, dict):
+            from baton_v12.job_manager import creation
+            from tools import job_task, pool_policy
+            # Bootstrap Work is provenance, not a constraint on an ordinary
+            # Job's generated Work. Compare shared inputs on the actual Work;
+            # retain every worker's runtime identity and configured policy grant.
+            work_id = selection.get("nominated_work") or creation.generated_work_id(held["authority_uuid"], selection.get("job_id"))
+            for kind, found in lanes.items():
+                projected = []
+                for one in found:
+                    deployment = pool_policy.admission(one["deployment"])
+                    manifest = job_task.manifest_on_work(deployment["input_manifest"], work_id)
+                    projected.append(dict(one, deployment=dict(deployment, input_manifest=manifest)))
+                lanes[kind] = projected
         answer = {"work_id": self._agreed(lanes, self._work_of, "the Work"),
                   "input_digest": self._agreed(lanes, self._input_of,
                                                "the submitted input"),

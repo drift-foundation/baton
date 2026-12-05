@@ -1225,7 +1225,8 @@ def main(argv=None, *, stream=sys.stdout):
     adding.add_argument("--worker", required=True,
                         help="the one worker document to admit, naming "
                              + ", ".join(bootstrap._WORKER))
-    from tools import worker_image_upgrade
+    from tools import worker_image_upgrade, pool_policy
+    pool_policy.arguments(verbs)
     worker_image_upgrade.arguments(verbs)
     composing = verbs.add_parser(
         VERB_COMPOSE,
@@ -1322,6 +1323,11 @@ def main(argv=None, *, stream=sys.stdout):
                                 "(needs the nominated source to exist)")
     taken = parser.parse_args(argv)
     try:
+        if taken.verb == "policy-identity":
+            print(worker_image_upgrade.file_identity(read_configuration(taken.deployment)), file=stream)
+            return 0
+        if taken.verb == "transition-policy":
+            return pool_policy.run(taken, stream)
         if taken.verb == "upgrade-image":
             return worker_image_upgrade.run(taken, stream)
         if taken.verb == VERB_COMPOSE \

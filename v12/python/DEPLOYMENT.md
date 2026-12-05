@@ -2380,3 +2380,70 @@ externally run syntax check. They are deterministic simulations, not a replay of
 private field bytes or evidence of modifying either live Job. Both reach substantive
 independent rejection when the supplied syntax check cannot justify the still-failing
 required verifier. A lost reply after custody/routing replays the same review.
+
+### Transition a mixed pool to two-hour Job admissions
+
+Use this procedure on a disposable installed copy first. The installing owner's
+OS account must control the canonical `instance.json` and installation paths.
+Finish or safely settle running attempts, then stop the stack with its normal
+`stop` command. Stopping the supervisor alone does not settle a container: the
+transition requires the canonical status to show no running or uncertain work.
+It also holds the manager-instance and configuration-publication locks.
+
+A pool may contain workers composed against different historical Works and
+one-hour/two-hour policies. Ordinary creation now compares their shared input
+on the newly generated Job Work, rather than requiring their bootstrap Work
+names to agree. Installed manifests and historical Work bindings stay intact.
+Other input, task, output, profile and independence checks still apply.
+
+From the installed command (or the prepared interpreter's `tools.pool` module):
+
+```sh
+<installed-command> pool policy-identity --deployment /absolute/deployment.json
+<installed-command> pool transition-policy --instance /absolute/instance.json \
+  --operation pool-two-hours-001 --expected-configuration PRINTED_IDENTITY
+```
+
+Retain the identity and exact command before the second invocation. The command
+adds an explicit execution-policy selection to each design, implementation and
+review worker in both installation inputs and deployment configuration. Workers
+previously added only to deployment are retained in the installation inputs with
+their existing configured identities. It
+supports only the standard 3600/7200-second provider policies with the existing
+900-second ordinary-verification policy. Unknown policies and mismatched
+installation inputs refuse. It changes no worker ID, participant, principal,
+profile, image, credential reference, installed manifest, Job, attempt, role
+assignment or pool generation. This policy selection is deployment authority;
+Job data alone cannot authorize an unconfigured policy.
+
+New admissions select the two-hour policy. Dispatch and reconciliation use each
+Job's recorded policy and effective limits, including existing one-hour Jobs and
+historical attempts. This command never extends an existing Job or token. After
+success, start the stack normally. Create a new Job with a fresh retained UUIDv4
+and request file, selecting `baton.v12.job-template.design-code/2`, installed
+Codex design/implementation profiles and an independent Claude review profile:
+
+```sh
+<installed-command> manager create <ordinary-instance-and-task-operands> \
+  --template baton.v12.job-template.design-code/2 \
+  --design-profile CODEX_DESIGN_PROFILE \
+  --implementation-profile CODEX_IMPLEMENTATION_PROFILE \
+  --review-profile CLAUDE_REVIEW_PROFILE --provider-diversity required
+```
+
+Repeat profile flags to select additional eligible profiles. Profile names are
+installation-specific; subscription names do not identify workers or establish
+independence. The Job freezes its eligible profiles and the scheduler retains
+individual worker/principal identities. Design approval and code review remain
+separate ordinary workflow gates.
+
+If interrupted, keep `pool-policy-transition.json` and repeat the **same**
+transition command, including its original expected identity and operation.
+The journal resumes either partial configuration publication, rejects unrelated
+drift, and returns the durable receipt. A lost reply after receipt publication
+also replays. Do not hand-edit a policy digest, remove the pending journal, run
+bootstrap over the instance, or substitute a new operation to bypass a pending
+one. Dispatch, stack startup and competing configuration publication are fenced
+until retry completes. Repeating a completed transition does not reapply it.
+An existing Job's creation retry uses its original UUID, request file and
+operands; it returns its original receipt and does not adopt the new policy.

@@ -340,6 +340,17 @@ def _plain(value):
     return value
 
 
+def execution_policy(turn_seconds, verification_seconds, implementer_invocations):
+    """The policy document shared by composition and explicit pool transitions."""
+    return {
+        "schema": "baton.single-implementation-execution-policy/1",
+        "provider_turn_seconds": turn_seconds,
+        "verification_command_seconds": verification_seconds,
+        "automatic_retry": False,
+        "implementer_invocations": implementer_invocations,
+        "note": "the caps the admission gate enforces; W239528"}
+
+
 def deployment_identities(*, image_reference, image_digest, cli_build,
                           provider_network, runtime_uid, turn_seconds,
                           verification_seconds, implementer_invocations,
@@ -368,13 +379,7 @@ def deployment_identities(*, image_reference, image_digest, cli_build,
                     "shm_bytes": 16 * 1024 * 1024},
         "workspace_min_bytes": source_boundary.MIN_WORKSPACE_BYTES + 1,
         "note": "one bounded managed implementation; W239528"}
-    policy = {
-        "schema": "baton.single-implementation-execution-policy/1",
-        "provider_turn_seconds": turn_seconds,
-        "verification_command_seconds": verification_seconds,
-        "automatic_retry": False,
-        "implementer_invocations": implementer_invocations,
-        "note": "the caps the admission gate enforces; W239528"}
+    policy = execution_policy(turn_seconds, verification_seconds, implementer_invocations)
     adapter = {
         "schema": "baton.single-implementation-adapter/1",
         "adapter_name": "docker-single-worker",
