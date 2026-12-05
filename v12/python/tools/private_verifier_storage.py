@@ -41,6 +41,9 @@ class Storage:
     def prepare_candidate(self, attempt, held):
         return self.source.prepare_candidate(attempt, held)
 
+    def prepare_retained(self, request, *, candidate):
+        return self.source.prepare_retained(request, candidate=candidate)
+
     def check_input(self, request):
         return self.source.check_input(request)
 

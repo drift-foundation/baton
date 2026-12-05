@@ -120,6 +120,8 @@ class HostComposition(unittest.TestCase):
         return self.quota
 
     def call(self, method, path, body=None, **kwargs):
+        if path.startswith("/images/") and path.endswith("/json"):
+            return {"Id": "sha256:" + "a" * 64}
         if path.startswith("/containers/create"):
             self.created.append(body)
             self.container = {"Id": "container-" + str(len(self.created)), "Config": {"Labels": body["Labels"]}, "State": {"Running": False, "Status": "created", "ExitCode": 0}}
@@ -178,7 +180,9 @@ class HostComposition(unittest.TestCase):
 
             def close(self):
                 pass
-        mock.patch.object(private_verifier_engine, "UnixConnection", Connection).start()
+        transport = mock.patch.object(private_verifier_engine, "UnixConnection", Connection)
+        transport.start()
+        self.addCleanup(transport.stop)
         api = private_verifier_engine.DockerAPI("/simulated/docker.sock")
         api.start_exec = self.start_exec
         self.service.engine.api = self.service.resources.api = api
@@ -347,6 +351,86 @@ class HostComposition(unittest.TestCase):
         self.assertTrue(token["returned"])
         with self.assertRaises(ContractRefusal):
             self.verify()
+        self.assertEqual(len(self.execs), 2)
+
+    def legacy_recovery(self):
+        from tools.recovery_execution import ManagedCommandRunner
+        from baton_v12.job_manager.retained_verification import context_digest
+        task = json.loads(self.admission["task_bytes"])
+        task["schema"] = "baton.dogfood-task/2"
+        task["source_root"] = "source"
+        del task["verification_context"]
+        task["verification"] = ["sh", "historically-failed.sh"]
+        self.admission["task_bytes"] = json.dumps(task).encode()
+        self.admission["request"]["identity"]["task_digest"] = digest_of_bytes(self.admission["task_bytes"])
+        proposal = self.root / "proposal/result.json"
+        record = json.loads(proposal.read_bytes())
+        record["schema"] = "baton.dogfood-proposal/2"
+        del record["candidate_changed"], record["candidate_removed"]
+        proposal.write_text(json.dumps(record))
+        measured = directory_manifest(str(proposal.parent))
+        self.held["output"]["artifact"]["content_digest"] = measured["tree_digest"]
+        self.held["output"]["content_manifest"] = measured
+        manifest = dict(self.held["manifest"], result_id="result", outputs=[self.held["output"]])
+        mock.patch("baton_v12.worker_manager.output.frozen_output_of", return_value=self.held["frozen"]).start()
+        mock.patch("baton_v12.worker_manager.manifests.load_manifest", return_value=manifest).start()
+        context = {"schema": "baton.v12.recovery-verification-context/2", "working_directory": "candidate",
+            "environment": {}, "tool": {"kind": "oci-image", "selector": self.admission["request"]["toolchain"]["image"]},
+            "runtime": {"kind": "docker", "isolation": "private-verifier/1"}}
+        held = {"job_id": "recovery-job", "verification_attempt_id": "fresh-verifier", "decision_id": "approval",
+                "correction": {"argv": ["sh", "run.sh"], "context_digest": context_digest(context)}}
+        candidate = {"base": self.base, "head": self.head, "content_digest": measured["tree_digest"],
+                     "artifact_id": "producer:proposal", "output": "proposal"}
+        wanted = copy.deepcopy(self.admission["request"])
+        wanted["identity"].update(job=held["job_id"], attempt=held["verification_attempt_id"], operation="fresh-operation", purpose="retained-recovery")
+        wanted["source"].update(seal="seal", manifest_digest=candidate["content_digest"])
+        wanted["limits"]["decision_digest"] = digest({"decision_id": held["decision_id"], "correction": held["correction"]})
+        runner = ManagedCommandRunner({}, service=self.service, request_for=lambda **kw: copy.deepcopy(wanted), streams=self.service.custody.read_streams)
+        return runner, wanted, dict(held=held, candidate=candidate, context=context, ceiling=60)
+
+    def test_legacy_source_without_managed_record_preserves_history_and_replays(self):
+        runner, wanted, arguments = self.legacy_recovery()
+        task = self.admission["task_bytes"]
+        frozen = copy.deepcopy(self.held)
+        self.assertIsNone(self.service.custody.source._record("producer"))
+        answer = runner.run_managed(**arguments)
+        self.assertEqual(answer["exit_status"], 0)
+        source = self.service.custody.source._record("fresh-verifier")
+        self.assertEqual(source["request"]["identity"]["attempt"], "fresh-verifier")
+        self.assertEqual(source["request"]["source"]["tree"], self.git("rev-parse", "HEAD^{tree}").strip())
+        view = Path(source["view"]) / "candidate"
+        self.assertFalse((view / "old.txt").exists())
+        self.assertTrue((view / "run.sh").stat().st_mode & 0o111)
+        self.assertEqual(runner.run_managed(**arguments), answer)
+        self.assertEqual(len(self.created), 1)
+        self.assertEqual(len(self.execs), 2)
+        self.assertEqual(self.admission["task_bytes"], task)
+        self.assertEqual(self.held, frozen)
+        self.assertIsNone(self.service.custody.source._record("producer"))
+        self.assertIsNotNone(self.service._read(source["request"], "review-handoff"))
+
+    def test_legacy_mismatches_refuse_before_execution(self):
+        runner, wanted, arguments = self.legacy_recovery()
+        for member, key, replacement in (("command", "argv", ["sh", "wrong.sh"]),
+                ("source", "head", self.base), ("source", "manifest_digest", "wrong"),
+                ("toolchain", "image", "sha256:" + "f" * 64),
+                ("identity", "task_digest", "wrong")):
+            with self.subTest(member=member, key=key):
+                old = wanted[member][key]
+                wanted[member][key] = replacement
+                with self.assertRaises(ContractRefusal):
+                    runner.run_managed(**arguments)
+                wanted[member][key] = old
+                self.assertFalse(self.created)
+                self.assertIsNone(self.service.custody.source._record("fresh-verifier"))
+
+    def test_legacy_failed_verifier_has_no_review_handoff(self):
+        runner, wanted, arguments = self.legacy_recovery()
+        self.status = 7
+        self.assertEqual(runner.run_managed(**arguments)["exit_status"], 7)
+        request = self.service.custody.source._record("fresh-verifier")["request"]
+        self.assertIsNone(self.service._read(request, "review-handoff"))
+        self.assertEqual(runner.run_managed(**arguments)["exit_status"], 7)
         self.assertEqual(len(self.execs), 2)
 
     def test_retained_adapter_uses_same_seal_and_fresh_engine_execution(self):

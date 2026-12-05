@@ -72,7 +72,7 @@ import tempfile
 import threading
 import unittest
 
-from baton_v12.contracts import ContractRefusal, digest
+from baton_v12.contracts import ContractRefusal, digest, digest_of_bytes
 from baton_v12.job_manager import (JobStore, cancellation, documents,
                                    failure_analysis, job_control, projection,
                                    retained_recovery, retained_verification,
@@ -2619,7 +2619,7 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
             return actual(argv, **options)
         return run
 
-    def connected_review(self, verdict="accepted", evidence="valid", review_only=False, drift=False, restart=False):
+    def connected_review(self, verdict="accepted", evidence="valid", review_only=False, drift=False, restart=False, managed=False, managed_status=0):
         from baton_v12.job_manager import submit, sweep
         from tools import stage_execution
         from baton_v12.worker_manager import frozen_output_of
@@ -2655,6 +2655,11 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
             destination=INSTANCE_OWNER, now=self.now)
         self.uuid = self.config["authority_uuid"]
         self.context = context_of()
+        if managed:
+            self.context = dict(context_of(), schema="baton.v12.recovery-verification-context/2",
+                working_directory="candidate", environment={},
+                tool={"kind": "oci-image", "selector": "sha256:" + "a" * 64},
+                runtime={"kind": "docker", "isolation": "private-verifier/1"})
         owner = TheJoinedAcceptanceRunsTheShippedOwnersOnABootstrappedInstance
         argv = owner.argv(self, "recovery-item", "--participant", INSTANCE_OWNER)
         code, item = owner.command(self, *argv, clock=lambda: self.now)
@@ -2669,7 +2674,9 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
             if expected[key] is not None:
                 flags.append("--expect-" + flag + "=" + expected[key])
         flags.extend("--original-verification=" + arg for arg in expected["original_argv"])
-        flags.extend("--corrected-verification=" + arg for arg in ["python3", "-c", "print('corrected verifier')"])
+        corrected = (["sh", "-ec", "cd v12 && just test-one tests.tools.test_design_approval tests.tools.test_sticky_worker_assignment"]
+                     if managed else ["python3", "-c", "print('corrected verifier')"])
+        flags.extend("--corrected-verification=" + arg for arg in corrected)
         flags.extend("--stage=" + stage for stage in retained_recovery.FULL_STAGES)
         code, answer = owner.command(self, *owner.argv(self, "recovery-decide", *flags), clock=lambda: self.now)
         self.assertEqual(code, 0, answer)
@@ -2686,6 +2693,43 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
         ran = CountingRun()
         operations.recovery_verification.runner._run = ran
         recovery_job = "recovery-D1"
+        if managed:
+            ran = self.managed_recovery(operations, control, attempt, frozen, status=managed_status)
+            from tools.qualify_retained_recovery import qualify
+            expected_qualification = {"job": "job-a", "producer": attempt, "argv": corrected,
+                "image": self.context["tool"]["selector"],
+                **{k: seen["failure"]["candidate"][k] for k in ("base", "head", "content_digest")}}
+            for key, value in (("content_digest", "sha256:" + "0" * 64), ("argv", ["true"]),
+                               ("head", self.base), ("image", "sha256:" + "b" * 64)):
+                with self.assertRaises(ContractRefusal):
+                    qualify(jobs, operations.recovery_verification, decision_id="D1",
+                        expected=dict(expected_qualification, **{key: value}), root=self.root,
+                        socket_path="/simulated/docker.sock", provisioner=self.managed_fixture)
+                self.assertFalse(self.managed_fixture.created)
+            qualification = qualify(jobs, operations.recovery_verification, decision_id="D1",
+                expected=expected_qualification, root=self.root, socket_path="/simulated/docker.sock",
+                provisioner=self.managed_fixture)
+            # HTTP is simulated by the fixture despite the qualification entry
+            # using its real DockerAPI class; this is NOT real-Docker evidence.
+            self.assertFalse(qualification["release_accepted"])
+            self.assertEqual(qualification["verification_attempt_id"], qualification["request"]["identity"]["attempt"])
+            result = qualification["result"]
+            self.assertEqual(pathlib.Path(self.task_document).read_bytes(), self.task_bytes)
+            self.assertEqual(qualification["request"]["identity"]["checkpoint"], line["current_checkpoint_id"])
+            if managed_status:
+                self.assertEqual(result["outcome"], "failed")
+                self.assertEqual(result["exit_status"], managed_status)
+                with self.assertRaises(ContractRefusal):
+                    retained_verification.hand_off(jobs, operations.recovery_verification, decision_id="D1", now=self.now)
+                for _ in range(3):
+                    sweep(jobs, operations, now=self.now)
+                self.assertIsNone(retained_verification.handoff_of(jobs, recovery_job))
+                self.assertEqual(self.worker_of(operations, "review").stage._prepared, {})
+                self.assertEqual(retained_verification.execute(jobs, operations.recovery_verification, decision_id="D1", now=self.now), result)
+                self.assertEqual(len(ran.calls), 1)
+                self.assertEqual(frozen_output_of(control, attempt), frozen)
+                self.assertEqual(directory_manifest(original_custody), original_bytes)
+                return
         if review_only:
             for _ in range(2):
                 sweep(jobs, operations, now=self.now)
@@ -2776,6 +2820,113 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
         self.assertEqual(directory_manifest(original_custody), original_bytes)
         self.assertEqual(self.examined, 1)
         self.assertEqual(len(ran.calls), 1)
+        if managed:
+            source = self.managed_service.custody.source
+            fresh = handoff["verification"]["attempt_id"]
+            prepared_source = source._record(fresh)
+            self.assertIsNotNone(prepared_source)
+            self.assertIsNone(source._record(attempt))
+            self.assertEqual(prepared_source["request"]["identity"]["task_digest"], digest_of_bytes(self.task_bytes))
+            self.assertEqual(prepared_source["request"]["source"]["head"], handoff["candidate"]["head"])
+            self.assertEqual(self.managed_fixture.created[0]["Image"], self.context["tool"]["selector"])
+            self.assertEqual(self.managed_fixture.execs[-1]["Cmd"][-len(corrected):], corrected)
+            # Replay through the supported execution entry, not just the service.
+            prior = retained_verification.execution_result_of(jobs, recovery_job)
+            self.assertEqual(retained_verification.execute(jobs, operations.recovery_verification,
+                decision_id="D1", now=self.now), prior)
+            self.assertEqual(len(self.managed_fixture.created), 1)
+            self.assertEqual(len(self.managed_fixture.execs), 2)
+
+    def managed_recovery(self, operations, control, attempt, frozen, *, status):
+        """Actual producer/custody/source owners; only Docker and mounts simulated."""
+        import copy
+        from datetime import datetime
+        from types import SimpleNamespace
+        from unittest import mock
+        from baton_v12.contracts import digest_of_bytes
+        from baton_v12.worker_manager import attempts, review_cycles, manifests
+        from tests.manager import test_private_verifier
+        from tests.tools import test_private_verifier_host
+        from tools import private_verifier_storage
+
+        fixture = test_private_verifier_host.HostComposition()
+        fixture.root = pathlib.Path(self.root, "managed-verifier")
+        fixture.root.mkdir(mode=0o700)
+        for name in ("source", "evidence", "locks", "runtime"):
+            (fixture.root / name).mkdir(mode=0o700)
+        fixture.created, fixture.execs, fixture.stops = [], [], []
+        fixture.root_sets, fixture.runtime_roots = {}, {}
+        fixture.status, fixture.lost, fixture.cancel_during_command = status, False, False
+        fixture.accounting = None
+        fixed = attempts.assignment_of(control, attempt)
+        writer = review_cycles.writer_for_attempt(control, attempt_id=attempt, generation=fixed["generation"])
+        manifest = manifests.load_manifest(control, frozen["manifest_digest"], "resultManifest")
+        wanted, _ = test_private_verifier.completed()
+        wanted["identity"].update(authority=fixed["authority_uuid"], work=fixed["work_id"],
+            generation=fixed["generation"], line=writer["line_id"], checkpoint=writer["based_checkpoint_id"],
+            producer_attempt=attempt, task_digest=digest_of_bytes(self.task_bytes), input_digest=manifest["input_manifest_digest"])
+        wanted["command"].update(cwd="candidate", accounting_required=False)
+        epoch = int(datetime.fromisoformat(self.now.replace("Z", "+00:00")).timestamp())
+        wanted["limits"].update(clock_origin=self.now, stage_deadline=epoch + 4800, job_deadline=epoch + 9960,
+            preparation_seconds=60, lease_seconds=1000, storage_bytes=10000000, output_bytes=4096)
+        fixture.quota = wanted["limits"]["storage_bytes"]
+        admission = {"task_bytes": self.task_bytes, "request": wanted, "sealed": {}, "pinned": {},
+            "objects": os.path.join(self.source, ".git"), "seal_root": self.root}
+        # Neither producer validation nor frozen manifest/custody lookup is mocked.
+        for patch in (mock.patch("tools.private_verifier_storage.os.statvfs", return_value=SimpleNamespace(f_flag=os.ST_NODEV | os.ST_NOSUID)),
+                      mock.patch("tools.private_verifier_storage.source_boundary.check_disk_backed")):
+            patch.start()
+            self.addCleanup(patch.stop)
+        service = private_verifier_storage.compose(control, source_root=str(fixture.root / "source"),
+            evidence_root=str(fixture.root / "evidence"), lock_root=str(fixture.root / "locks"),
+            admission_for=lambda attempt: copy.deepcopy(admission), admitted=lambda request: True,
+            provisioner=fixture, api=fixture, uid=65532, gid=65532)
+        service.engine.clock = lambda: epoch + 1
+        fixture.service = service
+        fixture.response_adapter()
+        self.addCleanup(fixture.doCleanups)
+        self.assertIsNone(service.custody.source._record(attempt))
+
+        def request_for(*, held, candidate, context, ceiling):
+            result = copy.deepcopy(wanted)
+            result["identity"].update(purpose="retained-recovery", job=held["job_id"],
+                attempt=held["verification_attempt_id"], operation=held["verification_attempt_id"])
+            result["source"].update(seal=frozen["manifest_digest"], base=candidate["base"], head=candidate["head"],
+                manifest_digest=candidate["content_digest"])
+            result["command"]["argv"] = held["correction"]["argv"]
+            result["limits"].update(command_seconds=ceiling,
+                decision_digest=digest({"decision_id": held["decision_id"], "correction": held["correction"]}))
+            return result
+
+        runner = recovery_execution.ManagedCommandRunner(operations.recovery_verification.runner.instance(),
+            service=service, request_for=request_for, streams=service.custody.read_streams)
+        # Exercise mismatches on the very admission subsequently executed.
+        actual = runner.run_managed
+        def checked(**arguments):
+            for member, key, replacement in (("command", "argv", ["true"]), ("source", "head", self.base),
+                    ("source", "manifest_digest", "foreign"), ("toolchain", "image", "sha256:" + "b" * 64)):
+                bad = request_for(**arguments)
+                bad[member][key] = replacement
+                with mock.patch.object(runner, "request_for", return_value=bad):
+                    with self.assertRaises(ContractRefusal):
+                        actual(**arguments)
+                self.assertFalse(fixture.created)
+            return actual(**arguments)
+        runner.run_managed = checked
+        operations.recovery_verification.runner = runner
+        operations.recovery_verification.context = self.context
+        self.managed_service, self.managed_fixture = service, fixture
+        class Executions:
+            @property
+            def calls(self):
+                return fixture.execs[1::2]
+        return Executions()
+
+    def test_old_git_producer_admission_prepares_source_and_reaches_independent_review(self):
+        self.connected_review(managed=True)
+
+    def test_old_git_producer_failed_managed_command_never_reaches_review(self):
+        self.connected_review(managed=True, managed_status=7)
 
     def test_retained_candidate_reaches_actual_independent_acceptance(self):
         self.connected_review()

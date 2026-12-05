@@ -36,7 +36,59 @@ class GitSource:
         return replayed_as_signed(self.control, self._id(attempt), "private-verifier-source/1", what="sealed verifier source")
 
     def prepare_candidate(self, attempt, held):
-        admitted = self.admission_for(attempt)
+        return self._prepare(attempt, held, self.admission_for(attempt))
+
+    def prepare_retained(self, wanted, *, candidate):
+        """Prepare an old frozen Git proposal for a fresh admitted verification.
+
+        The original task stays /2. The layout below belongs only to this new
+        source record; it is never written into producer or failure evidence.
+        """
+        from baton_v12.worker_manager.output import frozen_output_of
+        from baton_v12.worker_manager.manifests import load_manifest
+        wanted = contract.request(wanted)
+        attempt = wanted["identity"]["producer_attempt"]
+        if self._record(attempt) is not None:
+            self.check_input(wanted)
+            return wanted
+        admitted = dict(self.admission_for(attempt))
+        original = contract.request(admitted["request"])
+        task = dogfood_operator.held_task(json.loads(admitted["task_bytes"]))
+        if task["schema"] != verification_context.LEGACY_TASK_SCHEMA:
+            contract.refuse("retained source preparation requires the historical /2 task")
+        frozen = frozen_output_of(self.control, attempt)
+        if frozen is None:
+            contract.refuse("retained source preparation requires frozen producer custody")
+        manifest = load_manifest(self.control, frozen["manifest_digest"], "resultManifest")
+        outputs = [one for one in manifest["outputs"] if one["artifact"] is not None and one["artifact"]["artifact_id"] == candidate["artifact_id"]]
+        if len(outputs) != 1:
+            contract.refuse("retained source requires one frozen candidate")
+        output = outputs[0]
+        claim = output["result_metadata"]["baton.git-proposal/1"]
+        if (wanted["identity"]["purpose"] != "retained-recovery"
+                or wanted["identity"]["attempt"] == attempt
+                or any(wanted["identity"][k] != original["identity"][k] for k in ("authority", "work", "generation", "line", "checkpoint", "task_digest", "input_digest", "producer_attempt"))
+                or digest_of_bytes(admitted["task_bytes"]) != wanted["identity"]["task_digest"]
+                or manifest["input_manifest_digest"] != wanted["identity"]["input_digest"]
+                or manifest["result_id"] != frozen["result_id"]
+                or wanted["source"]["seal"] != frozen["manifest_digest"]
+                or task["declared_base"] != claim["base"]
+                or task["source_profile"] not in ("git", "git-line")
+                or any(wanted["source"][k] != claim[k] or candidate[k] != claim[k] for k in ("base", "head"))
+                or wanted["source"]["manifest_digest"] != output["artifact"]["content_digest"]
+                or candidate["content_digest"] != output["artifact"]["content_digest"]):
+            contract.refuse("retained source differs from the frozen producer and admission", "digest")
+        held = {"frozen": frozen, "manifest": manifest, "output": output}
+        contract.validate_producer(self.control, attempt, wanted, held)
+        if wanted["command"]["cwd"] != "candidate" or wanted["command"]["import_roots"]:
+            contract.refuse("legacy retained Git verification requires the candidate root and no import roots")
+        context = {"working_directory": "candidate", "candidate_destination": "candidate",
+            "candidate": {"profile": "git", "declared_base": claim["base"], "pins": []},
+            "import_roots": [], "required_paths": [], "inputs": []}
+        admitted["request"] = wanted
+        return self._prepare(attempt, held, admitted, recovery_context=context)
+
+    def _prepare(self, attempt, held, admitted, *, recovery_context=None):
         admitted_request = contract.request(admitted["request"])
         limits = admitted_request["limits"]
         now = datetime.fromisoformat(self.control._now().replace("Z", "+00:00")).timestamp()
@@ -44,13 +96,14 @@ class GitSource:
         deadline = time.monotonic() + ceiling
         task_bytes = admitted["task_bytes"]
         task = json.loads(task_bytes)
-        if task.get("schema") != verification_context.MANAGED_TASK_SCHEMA or digest_of_bytes(task_bytes) != held["pending"]["task_digest"]:
+        if recovery_context is None and (task.get("schema") != verification_context.MANAGED_TASK_SCHEMA or digest_of_bytes(task_bytes) != held["pending"]["task_digest"]):
             contract.refuse("verifier task differs from the producer admission", "digest")
-        context = task["verification_context"]
-        verification_context.held(task, sealed=admitted["sealed"], pinned=admitted["pinned"], pairing=dogfood_operator._task_pairing)
+        context = task["verification_context"] if recovery_context is None else recovery_context
+        if recovery_context is None:
+            verification_context.held(task, sealed=admitted["sealed"], pinned=admitted["pinned"], pairing=dogfood_operator._task_pairing)
         output = held["output"]
         claim = output["result_metadata"]["baton.git-proposal/1"]
-        if any(claim[k] != held["pending"][k] for k in ("base", "head")):
+        if recovery_context is None and any(claim[k] != held["pending"][k] for k in ("base", "head")):
             contract.refuse("sealed candidate claim differs from pending verification", "digest")
         artifact, measured = output["artifact"], output["content_manifest"]
         candidate = {"base": claim["base"], "head": claim["head"], "transport": claim["transport"],
@@ -60,9 +113,10 @@ class GitSource:
         place, _ = retained_verification._custody_place(self.control, candidate, attempt_id=attempt)
         if directory_manifest(place)["tree_digest"] != artifact["content_digest"]:
             contract.refuse("sealed candidate bytes changed before source consumption", "digest")
-        name = digest(attempt).split(":")[-1]
+        record_key = attempt if recovery_context is None else admitted_request["identity"]["attempt"]
+        name = digest(record_key).split(":")[-1]
         with self._locked(name):
-            previous = self._record(attempt)
+            previous = self._record(record_key)
             if previous is not None:
                 if previous["producer_manifest"] != held["frozen"]["manifest_digest"] or previous["admission_digest"] != digest({k: v for k, v in admitted.items() if k != "task_bytes"}):
                     contract.refuse("verifier source admission changed on replay", "digest")
@@ -114,11 +168,19 @@ class GitSource:
                 record = json.loads(reading.read(1 << 20))
             if record.get("head") != claim["head"] or record.get("base") != claim["base"]:
                 contract.refuse("sealed proposal differs from its candidate claim", "digest")
-            observation = verification_context.held_observation({"changed": record.get("candidate_changed"), "removed": record.get("candidate_removed")})
-            observation = dict(observation, head=claim["head"], entry_head=record.get("entry_head"))
             transport = os.path.join(place, contract._relative(claim["transport"]))
-            dogfood_operator.operator_view(view, task=task, sealed=admitted["sealed"], seal_root=admitted["seal_root"],
-                observation=observation, objects=admitted["objects"], transport=transport, runner=run)
+            if recovery_context is None:
+                observation = verification_context.held_observation({"changed": record.get("candidate_changed"), "removed": record.get("candidate_removed")})
+                observation = dict(observation, head=claim["head"], entry_head=record.get("entry_head"))
+                dogfood_operator.operator_view(view, task=task, sealed=admitted["sealed"], seal_root=admitted["seal_root"],
+                    observation=observation, objects=admitted["objects"], transport=transport, runner=run)
+            else:
+                # /2 has no per-file context observations. Git transport and
+                # the exact head tree prove the complete source, including
+                # removals and executable modes; do not invent /3 observations.
+                dogfood_operator._view_resolved(os.path.join(view, "candidate"), context=context,
+                    observation={"head": claim["head"], "entry_head": record.get("entry_head")},
+                    objects=admitted["objects"], transport=transport, runner=run)
             if len(tree) != 1:
                 contract.refuse("verifier source driver resolved no unique Git tree")
             manifest = directory_manifest(view)
@@ -131,7 +193,7 @@ class GitSource:
                      "admission_digest": digest({k: v for k, v in admitted.items() if k != "task_bytes"}),
                      "view": view, "view_digest": manifest["tree_digest"], "context": context,
                      "executable_paths": self._executables(view)}
-            self.control.transact(self._id(attempt), "private-verifier-source/1",
+            self.control.transact(self._id(record_key), "private-verifier-source/1",
                 manager_signature("private-verifier-source/1", value), lambda connection: value)
             return wanted
 
@@ -145,7 +207,11 @@ class GitSource:
             os.close(fd)
 
     def source(self, request):
-        value = self._record(request["identity"]["producer_attempt"])
+        identity = request["identity"]
+        key = identity["attempt"] if identity["purpose"] == "retained-recovery" else identity["producer_attempt"]
+        value = self._record(key)
+        if value is None and identity["purpose"] == "retained-recovery":
+            value = self._record(identity["producer_attempt"])
         if value is None or any(value["request"]["source"][k] != request["source"][k] for k in ("seal", "base", "head", "tree", "manifest_digest", "inputs_digest", "context_digest")):
             contract.refuse("verifier request has no matching immutable source", "digest")
         return value

@@ -193,7 +193,8 @@ class ManagedCommandRunner:
         from baton_v12.worker_manager.store import manager_signature
         wanted = contract.request(self.request_for(held=held, candidate=candidate, context=context, ceiling=ceiling))
         identity, source = wanted["identity"], wanted["source"]
-        if (context["schema"] != "baton.v12.recovery-verification-context/2"
+        if (retained_verification.context_digest(context) != held["correction"]["context_digest"]
+                or context["schema"] != "baton.v12.recovery-verification-context/2"
                 or context["runtime"] != {"kind": "docker", "isolation": "private-verifier/1"}
                 or context["tool"] != {"kind": "oci-image", "selector": wanted["toolchain"]["image"]}
                 or context["environment"] != {} or wanted["command"]["import_roots"] != []
@@ -209,6 +210,11 @@ class ManagedCommandRunner:
                 or source["manifest_digest"] != candidate["content_digest"]
                 or wanted["limits"]["command_seconds"] != ceiling):
             _refuse("managed recovery request differs from its admitted candidate and command")
+        # Older producers have no ordinary managed source record. Prepare
+        # from frozen custody only after the candidate/command/image checks.
+        prepare = getattr(self.service.custody, "prepare_retained", None)
+        if prepare is not None:
+            wanted = prepare(wanted, candidate=candidate)
         seen = self.service.advance(wanted)
         lease, runtime = self.service._read(wanted, "lease"), self.service._read(wanted, "runtime")
         evidence = self.service.custody.check_result(wanted, seen)
