@@ -2617,12 +2617,15 @@ class StartWithdrawal(unittest.TestCase):
 class PrelaunchDone(design_fixture.DedicatedDesignCase):
     """Historical first design-review preparation failure; no live providers."""
 
-    def failed_review(self):
+    def failed_review(self, *, ordinary=False):
         from baton_v12.job_manager import scheduler
         from baton_v12.worker_manager import attempts
         from tools import single_worker
-        held = self.started_design()
-        self.assertEqual(self.turn(held.control, 'design', held.attempt_id, held.roots,
+        with mock.patch.object(self, 'design_role', 'implementation' if ordinary else 'design'):
+            held = self.started_design(ordinary=ordinary)
+        producer = 'implementation' if ordinary else 'design'
+        review_stage = 'review' if ordinary else 'design-review'
+        self.assertEqual(self.turn(held.control, producer, held.attempt_id, held.roots,
             edits={'DESIGN.md': 'Retained design awaiting independent review.\n', 'harness.py': "print('design')\n"}), 0)
         actual = single_worker.layout_delivery
         def refuse_review(given, group):
@@ -2630,13 +2633,14 @@ class PrelaunchDone(design_fixture.DedicatedDesignCase):
                 raise ContractRefusal('policy', 'denied', 'fixture verifier-layout refusal')
             return actual(given, group)
         with mock.patch.object(single_worker, 'layout_delivery', side_effect=refuse_review):
-            self.drive(held.job, held.composed, 'design-review', 'exceptional')
-        failed = episodes.live_of(held.job, self.job_id + '/design-review')['attempt_id']
+            self.drive(held.job, held.composed, review_stage, 'exceptional')
+        failed = episodes.live_of(held.job, self.job_id + '/' + review_stage)['attempt_id']
         self.assertEqual(scheduler.allocation_of(held.job, failed)['release_reason'], 'launch-failed-before-runtime')
         state = attempts.attempt_runtime_of(held.control, failed)
         self.assertEqual((state['execution_runtime'], state['runtime_id'], state['cleanup']), ('not-started', None, 'pending'))
         self.assertTrue(attempts.provider_home_cessation_of(held.control, failed)['ended_before_start'])
-        held.composed.close()
+        if not ordinary:
+            held.composed.close()
         return held, failed
 
     def mark_done(self, request, reason='Owner dispositions the retained historical failure'):
@@ -2725,3 +2729,152 @@ class PrelaunchDone(design_fixture.DedicatedDesignCase):
             with self.subTest(replacement=replacement):
                 with mock.patch.object(scheduler, 'allocation_of', return_value=replacement), self.assertRaises(ContractRefusal):
                     self.mark_done(str(uuid4()))
+
+    def expired_implementation(self):
+        """1dc shape: settled producer, implementation episodes 2/3 expired
+        while issued, admit receipts, no runtime rows, released allocations.
+        All offers/expiry records are produced by real owners; no live calls.
+        """
+        from baton_v12.job_manager import submission, scheduler, manager
+        from baton_v12.worker_manager import offers, events, attempts
+        held, failed = self.failed_review(ordinary=True)
+        with self.authority() as authority:
+            assignment = attempts.attempt_runtime_of(held.control, failed)['assignment']
+            authority.session(assignment['participant']).pass_work(dict(expect=assignment, operation_id='fixture-return-to-implementation', to_route='impl'))
+        stage = next(s for s in submission.stages_of(held.job, self.job_id) if s['kind'] == 'implementation')
+        prior = episodes.live_of(held.job, stage['stage_id'])
+        prior = episodes.end_episode(held.job, prior, 'superseded-by-correction', 4)
+        worker = self.operations_of(held.composed, 'implementation')
+        expired = []
+        for number in (2, 3):
+            episode = episodes.open_next(held.job, stage['stage_id'], prior)
+            bound = episodes.attempting(stage, episode)
+            with mock.patch.object(worker, '_deliver_bearer', return_value=None):
+                held.composed.admit(bound, submission.job_of(held.job, self.job_id))
+            record = held.control.operation_record('offer.issue:' + episode['offer_id'])
+            manager._record(held.job, dict(bound, act='admit'), record, 'performed')
+            issued = offers._offer_row(held.control, episode['offer_id'])
+            offers.expire_overdue(held.control, issued['expires_at'])
+            prior = episodes.end_episode(held.job, episode, 'expired', events.offer_state_revision('expired'))
+            scheduler.reconcile_allocations(held.job)
+            self.assertEqual(prior['episode'], number)
+            self.assertIsNone(attempts.attempt_runtime_of(held.control, prior['attempt_id']))
+            self.assertEqual(scheduler.allocation_of(held.job, prior['attempt_id'])['release_reason'], 'expired')
+            expired.append(prior)
+        held.composed.close()
+        return held, stage, expired
+
+    def test_preclaim_expiry_episodes_two_and_three_replay_without_rewriting_history(self):
+        from uuid import uuid4
+        from baton_v12.job_manager import successful_done, scheduler
+        from baton_v12.worker_manager import offers, attempts
+        held, stage, expired = self.expired_implementation()
+        history = episodes.episodes_of(held.job, stage['stage_id'])
+        allocations = scheduler.allocation_rows(held.job)
+        for episode in expired:
+            self.assertTrue(successful_done._released_preclaim_expiry(held.job, held.control, stage, episode))
+        self.assertIsNone(successful_done.receipt_of(held.job, self.job_id))
+        request = str(uuid4())
+        result = self.mark_done(request)
+        self.assertEqual(result, self.mark_done(request))
+        self.assertEqual(history, episodes.episodes_of(held.job, stage['stage_id']))
+        self.assertEqual(allocations, scheduler.allocation_rows(held.job))
+        with self.assertRaises(ContractRefusal):
+            self.mark_done(request, reason='changed reason')
+        for episode in expired:
+            with self.assertRaises(ContractRefusal):
+                offers.submit_claim(held.control, mock.Mock(), offer_id=episode['offer_id'])
+            adapter = mock.Mock()
+            with self.assertRaises(ContractRefusal):
+                attempts.request_runtime_start(held.control, adapter, attempt_id=episode['attempt_id'])
+            adapter.start.assert_not_called()
+
+    def test_preclaim_expiry_missing_or_inconsistent_proof_refuses(self):
+        from uuid import uuid4
+        from baton_v12.worker_manager import offers, ControlStore
+        from baton_v12.job_manager import successful_done
+        held, stage, expired = self.expired_implementation()
+        target = expired[-1]
+        original = offers._offer_row
+        proof = original(held.control, target['offer_id'])
+        replacements = [None] + [dict(proof, **change) for change in (
+            {'state': 'claimed'}, {'state': 'accepted'}, {'runtime_attempt_id': 'another-attempt'},
+            {'work_id': 'another-work'}, {'authority_uuid': 'another-authority'},
+            {'participant': 'another-worker'}, {'verifier_spent': 0}, {'claim_generation': 1},
+            {'claim_operation_id': 'uncertain-claim'}, {'accepted_at': proof['issued_at']})]
+        for replacement in replacements:
+            with self.subTest(replacement=replacement):
+                with mock.patch.object(offers, '_offer_row', side_effect=lambda store, identity: replacement if identity == target['offer_id'] else original(store, identity)):
+                    with self.assertRaises(ContractRefusal):
+                        self.mark_done(str(uuid4()))
+        read = ControlStore.operation_record
+        key = 'offer.expired:' + target['offer_id']
+        record = read(held.control, key)
+        for replacement in (None, dict(record, state='refused'), dict(record, result=json.dumps({'offer_id': 'wrong', 'state': 'expired'}))):
+            with self.subTest(record=replacement):
+                with mock.patch.object(ControlStore, 'operation_record', lambda store, identity: replacement if identity == key else read(store, identity)):
+                    with self.assertRaises(ContractRefusal):
+                        self.mark_done(str(uuid4()))
+        from baton_v12.job_manager import projection
+        for contradictory_key in ('offer.accept:' + target['offer_id'], 'offer.settle:' + target['offer_id']):
+            with self.subTest(operation=contradictory_key):
+                with mock.patch.object(ControlStore, 'operation_record', lambda store, identity: record if identity == contradictory_key else read(store, identity)):
+                    with self.assertRaises(ContractRefusal):
+                        self.mark_done(str(uuid4()))
+        receipts_read = projection.receipts_of
+        receipts = receipts_read(held.job, stage['stage_id'], target['episode'])
+        for replacement in ({}, dict(receipts, claim=receipts['admit']),
+                            dict(admit=dict(receipts['admit'], operation_id='offer.issue:wrong'))):
+            with self.subTest(receipts=replacement):
+                with mock.patch.object(projection, 'receipts_of', side_effect=lambda store, identity, number: replacement if (identity, number) == (stage['stage_id'], target['episode']) else receipts_read(store, identity, number)):
+                    with self.assertRaises(ContractRefusal):
+                        self.mark_done(str(uuid4()))
+        episode_read = episodes.episodes_of
+        history = episode_read(held.job, stage['stage_id'])
+        for change in ({'ended_state': None}, {'ended_revision': 1}, {'ended_at': None}, {'offer_id': expired[0]['offer_id']}):
+            altered = [dict(row, **change) if row['episode'] == target['episode'] else row for row in history]
+            with self.subTest(episode=change):
+                with mock.patch.object(episodes, 'episodes_of', side_effect=lambda store, identity: altered if identity == stage['stage_id'] else episode_read(store, identity)):
+                    with self.assertRaises(ContractRefusal):
+                        self.mark_done(str(uuid4()))
+        claim_read = offers.claimed_offers_for
+        with mock.patch.object(offers, 'claimed_offers_for', side_effect=lambda store, identity: [dict(proof, state='claimed')] if identity == target['attempt_id'] else claim_read(store, identity)):
+            with self.assertRaises(ContractRefusal):
+                self.mark_done(str(uuid4()))
+        self.assertIsNone(successful_done.receipt_of(held.job, self.job_id))
+
+    def test_preclaim_expiry_unreleased_wrong_allocation_or_runtime_refuses(self):
+        from uuid import uuid4
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import attempts
+        held, stage, expired = self.expired_implementation()
+        target = expired[-1]['attempt_id']
+        read = scheduler.allocation_of
+        allocation = read(held.job, target)
+        for replacement in [None] + [dict(allocation, **change) for change in (
+                {'stage_id': 'another-stage'}, {'episode': 2}, {'assignment_id': 'another-attempt'},
+                {'participant': 'another-worker'}, {'allocation_state': 'reserved'},
+                {'release_reason': 'cleanup-complete'})]:
+            with self.subTest(allocation=replacement):
+                with mock.patch.object(scheduler, 'allocation_of', side_effect=lambda store, identity: replacement if identity == target else read(store, identity)):
+                    with self.assertRaises(ContractRefusal):
+                        self.mark_done(str(uuid4()))
+        runtime_read = attempts.attempt_runtime_of
+        for cleanup in ('pending', 'failed', 'blocked-on-intake'):
+            state = dict(attempt_id=target, execution_runtime='not-started', runtime_id=None, cleanup=cleanup, assignment=None)
+            with mock.patch.object(attempts, 'attempt_runtime_of', side_effect=lambda store, identity: state if identity == target else runtime_read(store, identity)):
+                with self.assertRaises(ContractRefusal):
+                    self.mark_done(str(uuid4()))
+
+        with mock.patch.object(scheduler, 'settlement_pending', return_value=True):
+            with self.assertRaises(ContractRefusal):
+                self.mark_done(str(uuid4()))
+        rows = scheduler.allocation_rows(held.job)
+        outstanding = [dict(row, allocation_state='reserved') if row['assignment_id'] == held.attempt_id else row for row in rows]
+        with mock.patch.object(scheduler, 'allocation_rows', side_effect=lambda store, stage_id=None: [row for row in outstanding if stage_id is None or row['stage_id'] == stage_id]):
+            with self.assertRaises(ContractRefusal):
+                self.mark_done(str(uuid4()))
+
+        with mock.patch.object(attempts, 'attempt_runtime_of', side_effect=lambda store, identity: None if identity == held.attempt_id else runtime_read(store, identity)):
+            with self.assertRaises(ContractRefusal):
+                self.mark_done(str(uuid4()))

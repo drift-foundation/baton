@@ -1,6 +1,6 @@
 """Successful Job completion is a durable owner fact, never a display string."""
 import json
-from ..worker_manager import attempts, boundaries
+from ..worker_manager import attempts, boundaries, events, offers
 from . import creation, episodes, job_integration, main_thread, projection, scheduler, submission
 from .store import job_signature
 
@@ -36,6 +36,34 @@ def _released_preparation_failure(store, control, stage, episode, runtime):
                 and allocation['release_reason'] == 'launch-failed-before-runtime')
 
 
+def _released_preclaim_expiry(store, control, stage, episode):
+    # Issued-only expiry is terminal: it never minted a claim operation, so
+    # there is no runtime to clean up. Absence alone is not this proof.
+    if (episode['stage_id'] != stage['stage_id'] or episode['ended_state'] != 'expired'
+            or episode['ended_revision'] != events.offer_state_revision('expired') or not episode['ended_at']):
+        return False
+    proof = offers.preclaim_expiry_of(control, episode['offer_id'])
+    if not proof or (proof['runtime_attempt_id'], proof['work_id'], proof['authority_uuid']) != (
+            episode['attempt_id'], stage['work_id'], store.authority_uuid):
+        return False
+    receipts = projection.receipts_of(store, stage['stage_id'], episode['episode'])
+    admission = receipts.get('admit')
+    if (not admission or admission['state'] not in ('performed', 'adopted') or 'claim' in receipts
+            or admission['operation_id'] != 'offer.issue:' + episode['offer_id']):
+        return False
+    job = submission.job_of(store, stage['job_id'])
+    if (proof['input_digest'], proof['policy_digest']) != (job['input_digest'], job['policy_digest']):
+        return False
+    allocation = scheduler.allocation_of(store, episode['attempt_id'])
+    return bool(allocation and allocation['stage_id'] == stage['stage_id']
+                and allocation['episode'] == episode['episode']
+                and allocation['assignment_id'] == episode['attempt_id']
+                and allocation['participant'] == proof['participant']
+                and allocation['allocation_state'] == 'released'
+                and allocation['release_reason'] == 'expired'
+                and not scheduler.settlement_pending(store, episode['attempt_id']))
+
+
 def mark(store, authority, control, job_id, *, operation_id, reason, actor):
     projection._observing_outside_a_boundary(store, "owner successful DONE")
     boundaries.identity(job_id, "Job identity")
@@ -69,8 +97,9 @@ def mark(store, authority, control, job_id, *, operation_id, reason, actor):
                 if runtime['execution_runtime'] not in ('not-started', 'quiescent', 'destroyed') or runtime['cleanup'] not in ('complete', 'retained'):
                     if not _released_preparation_failure(store, control, row, episode, runtime):
                         main_thread._refuse('mark-done requires settled runtime and cleanup')
-            elif 'admit' in projection.receipts_of(store, row['stage_id'], episode['episode']):
-                main_thread._refuse('mark-done lacks settled runtime evidence')
+            elif projection.receipts_of(store, row['stage_id'], episode['episode']) or episode['ended_state'] == 'expired':
+                if not _released_preclaim_expiry(store, control, row, episode):
+                    main_thread._refuse('mark-done lacks settled runtime evidence')
     def perform(connection):
         integrated = job_integration.receipt_of(store, job_id)
         if integrated:

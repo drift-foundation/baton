@@ -39,6 +39,7 @@ caller-specific proof at all.
 """
 
 import hmac
+import json
 import sqlite3
 
 from ..contracts import ContractRefusal, digest, held_secret
@@ -49,7 +50,7 @@ from .store import manager_signature
 __all__ = ["OFFER_TTL_SECONDS", "SETTLE_SECONDS", "claim_operation_id",
            "certify_profile", "expire_overdue", "issue_offer", "accept_offer",
            "submit_claim", "settle_claim", "recover_on_restart",
-           "claimed_offers_for"]
+           "claimed_offers_for", "preclaim_expiry_of"]
 
 # §10.2: capacity is advisory here and decided again inside the authority's own
 # claim transaction. Checking it at issue is not a substitute -- it is what stops
@@ -124,6 +125,29 @@ def claimed_offers_for(store, attempt_id):
     boundaries.identity(attempt_id, "a runtime attempt id")
     return _offers(store, "WHERE runtime_attempt_id = ? AND state = 'claimed'",
                    (attempt_id,))
+
+
+def preclaim_expiry_of(store, offer_id):
+    """An issued offer's durable expiry, never an inferred absent claim."""
+    offer = _offer_row(store, offer_id)
+    if not offer or offer['state'] != 'expired' or not offer['verifier_spent']:
+        return None
+    if any(offer[key] is not None for key in ('accepted_at', 'intent_digest', 'settle_by',
+            'claim_operation_id', 'claim_signature', 'claim_generation', 'claim_event_seq')):
+        return None
+    if claimed_offers_for(store, offer['runtime_attempt_id']):
+        return None
+    if any(store.operation_record(prefix + offer_id) is not None for prefix in ('offer.accept:', 'offer.settle:')):
+        return None
+    record = store.operation_record('offer.expired:' + offer_id)
+    if not record or record['state'] != 'committed' or record['kind'] != 'offer.expired':
+        return None
+    result = json.loads(record['result'])
+    if (not isinstance(result, dict) or result.get('offer_id') != offer_id or result.get('state') != 'expired'
+            or result.get('settled_by_another') or result.get('reason') != offer['decision_reason']
+            or offer['decided_at'] is None or offer['decided_at'] < offer['expires_at']):
+        return None
+    return offer
 
 
 def _offer_row(store, offer_id):

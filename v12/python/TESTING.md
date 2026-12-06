@@ -384,6 +384,11 @@ against a first design-review preparation failure, with real stores and
 deterministic engine/provider fixtures. It checks preserved failure and review
 history, future launch exclusion, exact replay, and refusal for missing evidence,
 start uncertainty, live execution, cleanup holds and unrelated unsettled episodes.
+It also reproduces implementation episodes 2 and 3 expiring before claim: exact
+offer/episode/allocation proof, preserved history and replay, and refusal of
+missing, contradictory, claimed, outstanding or unsafe-cleanup evidence. A
+verified exception alone does not mark the Job DONE. Set
+`BATON_PRELAUNCH_DONE_SUMMARY` to retain its collected/executed JSON ledger.
 It requires Python dependencies and Git, but no daemon or live provider. Focused
 prepared-interpreter coverage is `tests.tools.test_owner_phase_start.PrelaunchDone`
 and the existing owner completion/dependency tests in `tools-pure`.
