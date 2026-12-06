@@ -505,7 +505,8 @@ class TheRealRegistryDescribesTheRealTree(unittest.TestCase):
                           # Conservative serial registrations; parallel safety
                           # of these composed fixtures is not yet certified.
                           "tests.integration.test_driver",
-                          "tests.job_manager.test_review_driver"))
+                          "tests.job_manager.test_review_driver",
+                          "tests.tools.test_python_verifier_engine"))
         for module in SERIAL_MODULES:
             with self.subTest(module=module):
                 self.assertNotIn(module, PARALLEL_MODULES)

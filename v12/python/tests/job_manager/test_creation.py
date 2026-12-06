@@ -2709,3 +2709,23 @@ raise SystemExit(job_manager.main(sys.argv[2:]))
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProfileAwareCreation(CreationCase):
+    def test_direct_and_queued_operands_keep_exact_profile_after_defaults_move(self):
+        from baton_v12.job_manager import creation_requests
+        from tests.verification_profiles import registry
+        configured = registry()
+        from tests.job_manager.project_fixture import PROJECT
+        configured['project'] = PROJECT
+        self.derivation.answer['verification_profiles'] = configured
+        wanted = request(schema='baton.v12.project-job-request/2', verification_profile={'name': 'baton-python'})
+        # The ordinary queue validates/preserves the same creation operands.
+        queued = creation_requests.record(self.jobs, wanted, {"instance": self.root, "authority": self.root + "/authority"})
+        first = self.created(request=wanted)
+        self.assertEqual(first['verification_profile']['origin'], 'job')
+        configured['project_default'] = None
+        configured['revision'] = 'changed'
+        self.assertEqual(self.created(request=wanted), first)
+        self.assertEqual(creation.resolution_of(self.jobs, first['job_id'])['verification_profile'], first['verification_profile'])
+        self.assertIsNotNone(queued)

@@ -138,6 +138,8 @@ class Engine:
 
     def launch(self, request, lease):
         request = contract.request(request)
+        if "profile" in request and (self.uid, self.gid) != (request["profile"]["profile"]["uid"], request["profile"]["profile"]["gid"]):
+            contract.refuse("verifier user differs from selected profile", "digest")
         roots = self.storage.prepare_runtime(request, uid=self.uid, gid=self.gid)
         # Exactly these roots; no provider state, engine socket, authority store,
         # source checkout or credential mounts can enter this vector.
@@ -168,6 +170,10 @@ class Engine:
             contract.refuse("Docker create has no attributable runtime", "operation")
         runtime = {"id": created["Id"]}
         self._write(request, "runtime", runtime)
+        if request["schema"] != contract.REQUEST_SCHEMA:
+            observed = self.api.call("GET", "/containers/" + runtime["id"] + "/json")
+            if observed is None or observed.get("Image") != request["toolchain"]["image"]:
+                contract.refuse("verifier runtime image differs from the selected profile", "operation")
         tokens.bind_container(self.control, lease, runtime["id"], launch=request["identity"]["operation"])
         tokens.admit_activation(self.control, lease, container=runtime["id"])
         self.api.call("POST", "/containers/" + runtime["id"] + "/start")
@@ -185,6 +191,8 @@ class Engine:
             return None
         if observed.get("Config", {}).get("Labels", {}).get("baton.verifier.request") != digest(request):
             contract.refuse("reconciled Docker runtime has another request", "operation-collision")
+        if request["schema"] != contract.REQUEST_SCHEMA and observed.get("Image") != request["toolchain"]["image"]:
+            contract.refuse("reconciled verifier image differs from selection", "operation-collision")
         runtime = {"id": observed["Id"]}
         self._write(request, "runtime", runtime)
         current = tokens.token_of(self.control, lease["domain"], lease["generation"])
@@ -246,15 +254,18 @@ class Engine:
         return self._write(request, phase + "-completed", {"exit_status": observed["ExitCode"], "started_at": self._read(request, phase + "-intent")["started_at"], "ended_at": int(self.clock()), "exec_id": execution["Id"]})
 
     def observe(self, request, runtime):
-        env = {"HOME": "/home/verifier", "TMPDIR": "/scratch/tmp", "XDG_CACHE_HOME": "/scratch/cache", "XDG_STATE_HOME": "/scratch/state", "PYTHONPYCACHEPREFIX": "/scratch/pycache", "PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "BATON_V12_DISK_ROOT": "/scratch/tmp", "BATON_V12_STACK_TEST_ROOT": "/scratch/tmp", "BATON_V12_VENV": "/scratch/venv", "PIP_NO_INDEX": "1", "PIP_FIND_LINKS": "/opt/baton/wheels"}
+        env = {"HOME": "/home/verifier", "TMPDIR": "/scratch/tmp", "XDG_CACHE_HOME": "/scratch/cache", "XDG_STATE_HOME": "/scratch/state", "PYTHONPYCACHEPREFIX": "/scratch/pycache", "PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "BATON_V12_DISK_ROOT": "/scratch/tmp", "BATON_V12_STACK_TEST_ROOT": "/scratch/tmp", "BATON_V12_VENV": "/scratch/venv", "JUST_TEMPDIR": "/scratch/tmp", "PYTHONNOUSERSITE": "1", "PIP_NO_INDEX": "1", "PIP_FIND_LINKS": "/opt/baton/wheels"}
         env["BATON_V12_TEST_SUMMARY"] = "/evidence/accounting.json"
+        if request["schema"] != contract.REQUEST_SCHEMA:
+            from baton_v12.job_manager.verification_profiles import ENVIRONMENT
+            env = dict(ENVIRONMENT)
         service = contract.Service(self.control, resources=None, engine=None, custody=None)
         if service._read(request, "fence") is not None:
             prepared = {"exit_status": None, "started_at": int(self.clock()), "ended_at": int(self.clock()), "interrupted": True, "command_started": False}
         else:
             prepared = self._exec(request, runtime, "prepare", ["/usr/bin/python3", "-I", "/opt/baton/verifier_prepare.py"], "/work", env, request["limits"]["preparation_seconds"])
         command = None
-        if prepared["exit_status"] == 0 and not prepared.get("interrupted"):
+        if prepared["exit_status"] == 0 and not prepared.get("interrupted") and request["schema"] != contract.PREFLIGHT_SCHEMA:
             env["PYTHONPATH"] = ":".join("/work/view/" + request["command"]["cwd"] + "/" + p for p in request["command"]["import_roots"])
             command = self._exec(request, runtime, "command", request["command"]["argv"], "/work/view/" + request["command"]["cwd"], env, request["limits"]["command_seconds"])
         observed = self.stop(request, runtime)

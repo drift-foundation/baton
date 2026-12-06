@@ -1088,7 +1088,8 @@ class GitFixtureIsolation(unittest.TestCase):
     def setUp(self):
         from tests import git_isolation
         self.guard = git_isolation
-        self.temp = tempfile.TemporaryDirectory(prefix="v12-git-isolation-", dir="/var/tmp")
+        from tests.manager.disk_roots import disk_backed_root
+        self.temp = tempfile.TemporaryDirectory(prefix="v12-git-isolation-", dir=disk_backed_root())
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.outer = self.root / "outer"
@@ -1151,7 +1152,7 @@ class GitFixtureIsolation(unittest.TestCase):
         with mock.patch.dict(os.environ, {disk_roots.VARIABLE: str(self.nested)}):
             with self.assertRaisesRegex(AssertionError, "inside Git repository"):
                 disk_roots.disk_backed_root()
-        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(tempfile, "gettempdir", return_value=str(self.nested)):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(tempfile, "gettempdir", return_value=str(self.nested)), mock.patch.object(disk_roots.os, "access", return_value=True):
             self.assertNotIn(str(disk_roots.DISTRIBUTION), disk_roots.candidates())
             self.assertEqual(disk_roots.disk_backed_root(), "/var/tmp")
 
@@ -1170,3 +1171,67 @@ class GitFixtureIsolation(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class ExactVerifierEnvironment(unittest.TestCase):
+    def test_stale_and_foreign_are_preserved_without_install(self):
+        from tools import environment
+        for state in ('stale', 'foreign', 'broken'):
+            with self.subTest(state=state), mock.patch.object(environment, 'observe', return_value={'state': state}), mock.patch.object(environment, 'setup') as setup:
+                with self.assertRaisesRegex(environment.SetupRefusal, 'venv-' + state):
+                    environment.exact_setup('/owned-fixture/venv')
+                setup.assert_not_called()
+
+    def test_unsupported_python_requirement_is_not_treated_as_a_minimum(self):
+        from tools import environment
+        with tempfile.TemporaryDirectory() as room:
+            path = Path(room) / 'pyproject.toml'
+            for requirement in ('<3.13', '>=3.13,<3.14', '~=3.13', '==3.13'):
+                path.write_text('requires-python = "' + requirement + '"\n')
+                with self.subTest(requirement=requirement), mock.patch.object(environment, 'PROJECT', path), self.assertRaises(environment.SetupRefusal):
+                    environment.required_python()
+
+    def test_inventory_and_pip_check_are_independent_of_the_marker(self):
+        from tools import environment
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as room:
+            lock = Path(room) / 'requirements.lock'
+            lock.write_text('jsonschema==4.26.0 --hash=sha256:' + 'a' * 64 + '\n')
+            def run(argv, **kwargs):
+                if 'import importlib.metadata' in ' '.join(argv):
+                    return SimpleNamespace(returncode=0, stdout='{"jsonschema":"4.26.0","unlocked":"1"}')
+                self.fail('an inconsistent inventory must refuse before pip check/import smoke')
+            with mock.patch.object(environment, 'observe', return_value={'state': 'ready'}), mock.patch.object(environment, 'setup'), mock.patch.object(environment, 'LOCK_PATH', lock):
+                with self.assertRaisesRegex(environment.SetupRefusal, 'dependency-invalid'):
+                    environment.exact_setup(Path(room) / 'venv', runner=run)
+
+    def test_sanitized_retained_jobs_do_not_invent_failure_causes(self):
+        import json
+        value = json.loads((Path(__file__).parent / 'python_profile_retained_jobs.json').read_text())
+        cases = value['examples']
+        self.assertEqual([c['job_id'] for c in cases], ['02b6b44a-f01d-433c-9c8b-041d3f4910d4', 'cfa0f3fb-73ae-4da8-97e4-e07de17db828'])
+        self.assertEqual([c['verification']['status'] for c in cases], [2, 1])
+        self.assertIn('Exit statuses alone do not identify the cause', value['limits'])
+        for case in cases:
+            self.assertEqual(case['provider'], 'Codex')
+            self.assertEqual(len(case['verification_log_sha256']), 64)
+            self.assertNotIn('cause', case)
+
+    def test_noexec_is_classified_only_after_the_real_shebang_attempt(self):
+        import importlib.util
+        from types import SimpleNamespace
+        path = Path(__file__).resolve().parents[3] / 'worker/verifier_probe.py'
+        spec = importlib.util.spec_from_file_location('profile_probe', path)
+        probe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe)
+        with tempfile.TemporaryDirectory() as root:
+            for flag, cause in ((os.ST_NOEXEC, 'scratch-noexec'), (0, 'shebang-probe-failed')):
+                calls = []
+                def execute(argv, **kwargs):
+                    calls.append((argv, kwargs))
+                    return SimpleNamespace(returncode=126, stdout='')
+                with mock.patch.object(probe.os, 'statvfs', return_value=SimpleNamespace(f_flag=flag)), self.assertRaisesRegex(probe.Refusal, cause):
+                    probe.shebang(root, sys.executable, execute=execute)
+                self.assertEqual(calls[0][0][0], 'just')
+                self.assertEqual(calls[0][1]['env']['JUST_TEMPDIR'], root + '/tmp')
+                self.assertIn('#!/usr/bin/env bash', (Path(root) / 'probe.just').read_text())

@@ -10,6 +10,8 @@ from ..contracts import ContractRefusal, canonical, digest, own
 from . import boundaries
 
 REQUEST_SCHEMA = "baton.private-verifier-request/1"
+PROFILE_REQUEST_SCHEMA = "baton.private-verifier-request/2"
+PREFLIGHT_SCHEMA = "baton.verifier-base-preflight/1"
 RESULT_SCHEMA = "baton.private-verifier-result/1"
 REQUEST_MEMBERS = ("schema", "identity", "source", "toolchain", "command", "limits")
 IDENTITY_MEMBERS = ("authority", "work", "job", "stage", "producer_attempt", "generation", "line", "checkpoint", "task_digest", "input_digest", "attempt", "operation", "purpose")
@@ -50,17 +52,30 @@ def _relative(value):
 
 
 def request(document):
-    held = _closed(document, REQUEST_MEMBERS, "private verifier request")
-    if held["schema"] != REQUEST_SCHEMA:
+    modern = isinstance(document, dict) and document.get("schema") in (PROFILE_REQUEST_SCHEMA, PREFLIGHT_SCHEMA)
+    held = _closed(document, REQUEST_MEMBERS + (("profile",) if modern else ()), "private verifier request")
+    if held["schema"] not in (REQUEST_SCHEMA, PROFILE_REQUEST_SCHEMA, PREFLIGHT_SCHEMA):
         refuse("unsupported private verifier request", "schema")
     for name, members in (("identity", IDENTITY_MEMBERS), ("source", SOURCE_MEMBERS), ("toolchain", TOOLCHAIN_MEMBERS), ("command", COMMAND_MEMBERS), ("limits", LIMIT_MEMBERS)):
-        held[name] = _closed(held[name], members, "verifier " + name)
+        held[name] = _closed(held[name], members + (("metadata_digest",) if modern and name == "toolchain" else ()), "verifier " + name)
     identity = held["identity"]
     for key in IDENTITY_MEMBERS:
         if key != "generation" and not (key == "checkpoint" and identity[key] is None):
             _text(identity[key], "verifier " + key)
     _natural(identity["generation"], "producer generation", 1)
-    if identity["purpose"] not in ("ordinary", "independent-review", "retained-recovery"):
+    if modern:
+        from ..job_manager import verification_profiles
+        profile = held["profile"]
+        boundaries.document(profile, "resolved verification profile", required=("name", "revision", "digest", "origin", "configuration_digest", "configuration_revision", "project", "profile"))
+        verification_profiles.registry(dict(schema=verification_profiles.REGISTRY_SCHEMA, revision=profile["configuration_revision"], project=profile["project"], profiles=[profile["profile"]], template_defaults={}, project_default=None))
+        if type(profile["revision"]) is not int or any(profile[k] != profile["profile"][k] for k in ("name", "revision")) or profile["digest"] != digest(profile["profile"]) or held["toolchain"]["profile_digest"] != profile["digest"] or any(held["toolchain"][k] != profile["profile"][k] for k in ("image", "platform", "entrypoint_digest", "adapter_digest", "provenance_digest")):
+            refuse("selected verifier toolchain differs from the frozen profile", "digest")
+        if held["toolchain"]["environment_digest"] != digest(verification_profiles.ENVIRONMENT) or held["limits"]["decision_digest"] != profile["profile"]["limits_digest"]:
+            refuse("verifier environment or limits decision differs from the selected profile", "digest")
+        if profile["origin"] not in ("job", "template-default", "project-default"):
+            refuse("unsupported verification origin", "schema")
+    purposes = ("base-preflight",) if held["schema"] == PREFLIGHT_SCHEMA else ("ordinary", "independent-review", "retained-recovery")
+    if identity["purpose"] not in purposes:
         refuse("unsupported verification purpose", "schema")
     for name in ("source", "toolchain"):
         for key, value in held[name].items():
@@ -134,6 +149,8 @@ def consume(expected, observed, *, runtime_id, generation, evidence_digest):
     """
     wanted, seen = validate_binding(expected, observed, runtime_id=runtime_id,
                                      generation=generation, evidence_digest=evidence_digest)
+    if wanted["schema"] == PREFLIGHT_SCHEMA:
+        refuse("base preflight is not a candidate verification result", "schema")
     if seen["context"] != "ready" or not seen["command_started"] or seen["exit_status"] != 0 or seen["signal"] is not None:
         refuse("verification has no completed passing command")
     if any(seen[k] for k in ("timed_out", "cancelled", "interrupted")) or seen["cessation"] != "confirmed":
@@ -354,11 +371,46 @@ class Service:
         return self._write(held, "review-handoff", answer)
 
 
+    def authorize_coding(self, document, ready):
+        held = request(document)
+        current = getattr(self.resources, 'dispatch_permitted', None)
+        seen = self._result(held)
+        if (held['schema'] != PREFLIGHT_SCHEMA or ready != self._read(held, 'base-ready')
+                or ready.get('request_digest') != digest(held) or seen is None
+                or ready.get('result_digest') != digest(seen) or self._read(held, 'fence') is not None
+                or current is None or not current(held)):
+            refuse('preflight readiness or current coding permission is stale')
+        self.custody.check_input(held)
+        self.custody.check_result(held, seen)
+
+    def preflight(self, document):
+        held = request(document)
+        if held['schema'] != PREFLIGHT_SCHEMA:
+            refuse('coding requires a separately typed base preflight', 'schema')
+        seen = self.advance(held)
+        lease, runtime = self._read(held, 'lease'), self._read(held, 'runtime')
+        validate_binding(held, seen, runtime_id=runtime['id'], generation=lease['generation'],
+                         evidence_digest=self.custody.check_result(held, seen))
+        if (seen['context'] != 'ready' or seen['command_started'] or seen['exit_status'] is not None
+                or seen['cessation'] != 'confirmed' or any(seen[k] for k in ('timed_out', 'cancelled', 'interrupted'))):
+            diagnostic = getattr(self.custody, 'setup_diagnostic', lambda wanted: None)(held)
+            refuse('Verifier setup error: ' + (diagnostic['cause'] if diagnostic else 'runtime-uncertain') + '; repair selected verifier and use a new settled preflight operation', 'precondition')
+        from .store import manager_signature
+        binding = {'producer_attempt': held['identity']['producer_attempt'], 'profile': held['profile']}
+        self.store.transact('verifier-producer-profile:' + binding['producer_attempt'], 'verifier-producer-profile', manager_signature('verifier-producer-profile', binding), lambda connection: binding)
+        return self._write(held, 'base-ready', {'schema': 'baton.verifier-base-ready/1',
+            'request_digest': digest(held), 'result_digest': digest(seen), 'invocation': held['identity']['producer_attempt'],
+            'source': held['source'], 'profile_digest': held['toolchain']['profile_digest']})
+
     def verify_candidate(self, *, attempt_id, held):
         # The source driver must prove transport/base/head/tree and seal the
         # complete candidate before constructing this request. It receives only
         # manager custody, never a writable producer workspace.
         wanted = request(self.custody.prepare_candidate(attempt_id, held))
+        from .store import replayed_as_signed
+        profile = replayed_as_signed(self.store, 'verifier-producer-profile:' + attempt_id, 'verifier-producer-profile', what='producer verifier profile')
+        if (profile is not None and wanted.get('profile') != profile['profile']) or (wanted['schema'] == PROFILE_REQUEST_SCHEMA and profile is None):
+            refuse('candidate verifier differs from admitted producer profile', 'digest')
         pending = held["pending"]
         if (wanted["identity"]["producer_attempt"] != attempt_id
                 or wanted["identity"]["task_digest"] != pending["task_digest"]
@@ -372,6 +424,9 @@ class Service:
         lease, runtime = self._read(wanted, "lease"), self._read(wanted, "runtime")
         evidence = self.custody.check_result(wanted, seen)
         validate_binding(wanted, seen, runtime_id=runtime["id"], generation=lease["generation"], evidence_digest=evidence)
+        if seen['context'] == 'refused' and wanted['schema'] != REQUEST_SCHEMA:
+            diagnostic = self.custody.setup_diagnostic(wanted)
+            refuse('Verifier setup error: ' + (diagnostic['cause'] if diagnostic else 'setup-unknown') + '; test command not started; repair selected verifier under a new settled operation')
         if completed_failure(seen):
             return bind_failure(self.store, attempt_id, held, wanted, seen)
         handoff = self.review_handoff(wanted)
@@ -414,6 +469,9 @@ def require_candidate(control, attempt_id, verifier):
     """Joined ordinary ending gate, after custody and before publication."""
     held = pending_output(control, attempt_id)
     if held is None:
+        from .store import replayed_as_signed
+        if replayed_as_signed(control, 'verifier-producer-profile:' + attempt_id, 'verifier-producer-profile', what='producer verifier profile') is not None:
+            refuse('selected verification profile requires a managed candidate task/output; configure the managed task contract')
         return None
     if verifier is None:
         refuse("pending candidate requires the configured manager-owned verifier")

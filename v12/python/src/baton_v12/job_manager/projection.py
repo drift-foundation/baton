@@ -522,7 +522,7 @@ def materialized(store, stages=None):
     from .retained_recovery import execution_gate
     from . import same_job_recovery
 
-    from . import creation, project_views, manual, main_thread, owner_phase_start, start_withdrawal, owner_settlement, job_archive, manual_takeover, owner_closure, work_dependencies, successful_done
+    from . import verification_profiles, creation, project_views, manual, main_thread, owner_phase_start, start_withdrawal, owner_settlement, job_archive, manual_takeover, owner_closure, work_dependencies, successful_done
     with store.read_snapshot():
         manual_jobs = manual.snapshot_in(store._connection, store._now())
         selections = {phase["execution_job_id"]: dict(job_id=job["job_id"], phase=phase["phase"], state=phase["state"],
@@ -657,6 +657,7 @@ def materialized(store, stages=None):
                 "takeovers": {job["job_id"]: manual_takeover.receipt_of(store, job["job_id"]) for job in jobs},
                 "archives": job_archive.states(store), "jobs": jobs, "stages": rows, "owned": owned, "manual_jobs": manual_jobs,
                 "project_bindings": {job["job_id"]: project_views.binding(store, job["job_id"]) for job in jobs},
+                "verification_profiles": {job["job_id"]: verification_profiles.for_job(store, job["job_id"]) or {"state": "legacy-unselected"} for job in jobs},
                 "display_names": {job["job_id"]: creation.display_name_of(store, job["job_id"]) for job in jobs},
                 "stages_by_job": grouped,
                 "owner_questions": {job["job_id"]: main_thread.outstanding(store, job["job_id"]) for job in jobs},
@@ -1203,6 +1204,7 @@ def status(store, operations, *, observed_at):
             project_binding=snapshot["project_bindings"][job["job_id"]],
             **({"display_name": snapshot["display_names"][job["job_id"]]}
                if snapshot["display_names"][job["job_id"]] is not None else {}),
+            verification_profile=snapshot.get("verification_profiles", {}).get(job["job_id"], {"state": "legacy-unselected"}),
             created_at=snapshot["job_origins"][job["job_id"]],
             input_digest=job["input_digest"],
             policy_digest=job["policy_digest"],

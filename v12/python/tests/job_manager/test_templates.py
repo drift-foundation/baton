@@ -1905,3 +1905,50 @@ class TheOutputNamesAgreeWithTheirOwners(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VerificationProfiles(unittest.TestCase):
+    def test_precedence_frozen_provenance_and_both_provider_choices(self):
+        from baton_v12.job_manager import verification_profiles as profiles
+        from tests.verification_profiles import registry
+        import copy
+        digests = []
+        for provider in ('codex', 'claude'):
+            config = configuration()
+            config['profiles']['implementation']['profile_name'] = provider
+            config['verification_profiles'] = registry()
+            wanted = request(schema=profiles.REQUEST_SCHEMA)
+            project = resolve(wanted, configuration=config)
+            self.assertEqual(project['verification_profile']['origin'], 'project-default')
+            config['verification_profiles']['template_defaults'][project['template']['version']] = {'name': 'baton-python'}
+            template = resolve(wanted, configuration=config)
+            self.assertEqual(template['verification_profile']['origin'], 'template-default')
+            wanted['verification_profile'] = {'name': 'baton-python', 'revision': 1}
+            explicit = resolve(wanted, configuration=config)
+            self.assertEqual(explicit['verification_profile']['origin'], 'job')
+            digests.append(explicit['verification_profile']['digest'])
+            config['verification_profiles']['revision'] = 'new-defaults'
+            self.assertEqual(templates.submission_for_admission(explicit), explicit['submission'])
+            forged = copy.deepcopy(explicit)
+            forged['verification_profile']['digest'] = 'another'
+            with self.assertRaises(ContractRefusal):
+                templates.submission_for_admission(forged)
+        self.assertEqual(*digests)
+
+    def test_missing_unknown_and_unavailable_never_fall_back(self):
+        from baton_v12.job_manager import verification_profiles as profiles
+        from tests.verification_profiles import registry
+        configured = registry()
+        for selection in ({'name': 'unknown'}, {'name': 'baton-python', 'revision': 2}, {'name': 'baton-python', 'revision': True}):
+            with self.subTest(selection=selection), self.assertRaises(ContractRefusal):
+                profiles.resolve(selection, configured, 'template')
+        configured['project_default'] = None
+        with self.assertRaisesRegex(ContractRefusal, 'profile-missing'):
+            profiles.resolve(None, configured, 'template')
+        configured['profiles'] = []
+        with self.assertRaisesRegex(ContractRefusal, 'profile-unavailable'):
+            profiles.resolve({'name': 'baton-python'}, configured, 'template')
+
+    def test_legacy_contract_refuses_new_selector(self):
+        with self.assertRaises(ContractRefusal):
+            resolve(request(verification_profile={'name': 'baton-python'}), configuration=configuration())

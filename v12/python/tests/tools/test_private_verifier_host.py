@@ -124,7 +124,7 @@ class HostComposition(unittest.TestCase):
             return {"Id": "sha256:" + "a" * 64}
         if path.startswith("/containers/create"):
             self.created.append(body)
-            self.container = {"Id": "container-" + str(len(self.created)), "Config": {"Labels": body["Labels"]}, "State": {"Running": False, "Status": "created", "ExitCode": 0}}
+            self.container = {"Id": "container-" + str(len(self.created)), "Image": body["Image"], "Config": {"Labels": body["Labels"]}, "State": {"Running": False, "Status": "created", "ExitCode": 0}}
             return {"Id": self.container["Id"]}
         if path.startswith("/containers/") and path.endswith("/start"):
             self.container["State"].update(Running=True, Status="running")
@@ -463,6 +463,68 @@ class HostComposition(unittest.TestCase):
         self.assertEqual(recovered["seal"], failed["result"]["seal"])
         self.assertEqual(runner.run_managed(held=held, candidate=candidate, context=context, ceiling=60), answer)
         self.assertEqual(len(self.execs), 4)
+
+
+    def test_profile_base_materialization_is_separate_and_replayed(self):
+        from tests.verification_profiles import modern
+        # Add metadata to a new accepted base in this disposable repository.
+        (self.repo / 'v12/python/pyproject.toml').write_text('requires-python = ">=3.13"\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'profile base')
+        head = self.git('rev-parse', 'HEAD').strip()
+        wanted = modern(copy.deepcopy(self.admission['request']), preflight=True)
+        wanted['identity'].update(attempt='base-verifier', operation='base-operation', job='job', producer_attempt='coding-attempt')
+        wanted['source'].update(head=head, tree=self.git('rev-parse', 'HEAD^{tree}').strip())
+        admitted = copy.deepcopy(self.admission)
+        task = json.loads(admitted['task_bytes'])
+        wanted['source']['context_digest'] = digest(task['verification_context'])
+        admitted['request'] = wanted
+        class Admission:
+            def preflight(inner, stage, job, profile):
+                return copy.deepcopy(admitted)
+        self.service.custody.source.admission_for = Admission()
+        stage = {'attempt_id': 'coding-attempt', 'job_id': 'job'}
+        measured = self.service.custody.prepare_base(stage, {}, wanted['profile'])
+        self.assertNotEqual(measured['toolchain']['metadata_digest'], wanted['toolchain']['metadata_digest'])
+        self.assertEqual(self.service.custody.prepare_base(stage, {}, wanted['profile']), measured)
+        original_call = self.call
+        def outside_transaction(*args, **kwargs):
+            self.assertFalse(self.control._connection.in_transaction)
+            return original_call(*args, **kwargs)
+        with mock.patch.object(self, 'call', side_effect=outside_transaction):
+            ready = self.service.preflight(measured)
+        self.service.authorize_coding(measured, ready)
+        expired = copy.deepcopy(measured)
+        expired['limits']['stage_deadline'] = 1
+        self.assertFalse(self.service.resources.dispatch_permitted(expired))
+        self.assertEqual(len(self.execs), 1)  # preparation only, never a fake test command
+        self.assertEqual(self.execs[0]['User'], '65532:65532')
+        self.assertIn('JUST_TEMPDIR=/scratch/tmp', self.execs[0]['Env'])
+        self.assertEqual(ready['invocation'], 'coding-attempt')
+        admitted['request']['source']['head'] = self.base
+        with self.assertRaises(ContractRefusal):
+            self.service.custody.prepare_base(stage, {}, wanted['profile'])
+        self.assertEqual(len(self.created), 1)
+
+    def test_candidate_metadata_is_measured_and_missing_or_linked_inputs_refuse(self):
+        from tests.verification_profiles import modern
+        from tools.private_verifier_source import GitSource
+        view = self.root / 'metadata-view'
+        distribution = view / 'candidate/v12/python'
+        distribution.mkdir(parents=True)
+        wanted = modern(copy.deepcopy(self.admission['request']))
+        context = {'candidate_destination': 'candidate'}
+        for lock in ('old pin', 'new pin'):
+            (distribution / 'requirements.lock').write_text(lock)
+            (distribution / 'pyproject.toml').write_text('requires-python = ">=3.13"')
+            GitSource._measure_environment(wanted, str(view), context)
+            self.assertEqual(wanted['toolchain']['lock_digest'], digest_of_bytes(lock.encode()))
+        (distribution / 'requirements.lock').unlink()
+        with self.assertRaisesRegex(ContractRefusal, 'lock-invalid'):
+            GitSource._measure_environment(wanted, str(view), context)
+        (distribution / 'requirements.lock').symlink_to(distribution / 'pyproject.toml')
+        with self.assertRaises(ContractRefusal):
+            GitSource._measure_environment(wanted, str(view), context)
 
 
 class DockerResponses(unittest.TestCase):

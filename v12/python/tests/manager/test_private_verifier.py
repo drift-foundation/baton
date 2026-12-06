@@ -249,6 +249,105 @@ class JournalledExecution(unittest.TestCase):
         self.assertNotIn("settle", self.effects)
 
 
+    def _base(self):
+        from tests.verification_profiles import modern
+        modern(self.wanted, preflight=True)
+        self.seen.update(request_digest=digest(self.wanted), command_started=False, exit_status=None)
+
+    def prepare_base(self, stage, job, profile):
+        self.effects.append('bind-current-base')
+        if not self.allowed:
+            verifier.refuse('cancelled before coding')
+        return copy.deepcopy(self.wanted)
+
+    def dispatch_permitted(self, wanted):
+        return self.allowed
+
+    def setup_diagnostic(self, wanted):
+        return {'cause': getattr(self, 'cause', 'venv-absent')}
+
+    def test_base_ready_is_distinct_and_replay_never_relaunches(self):
+        self._base()
+        ready = self.service.preflight(self.wanted)
+        with self.assertRaises(ContractRefusal):
+            consume(self.wanted, self.seen)
+        self.reopen()
+        self.assertEqual(self.service.preflight(self.wanted), ready)
+        self.assertEqual(self.effects.count('launch'), 1)
+        self.assertNotIn('accepted', ready)
+
+    def test_shared_dispatch_blocks_setup_for_both_provider_selections(self):
+        from tools.stage_execution import StageExecution
+        from unittest import mock
+        from types import SimpleNamespace
+        self._base()
+        stage = {'kind': 'implementation', 'job_id': 'job', 'attempt_id': 'attempt'}
+        from itertools import product
+        from pathlib import Path
+        import json
+        retained = json.loads((Path(__file__).parents[1] / 'tools/python_profile_retained_jobs.json').read_text())['examples']
+        # Historical commands are preserved; setup causes below are explicitly
+        # synthetic because the retained logs contain no stdout/stderr.
+        for provider, example in product(('codex', 'claude'), retained):
+            self.wanted['command']['argv'] = example['verification']['argv']
+            prefix = example['job_id'] + '-' + provider
+            operations = object.__new__(StageExecution)
+            operations.deployment = SimpleNamespace(jobs=object(), private_verifier=self.service)
+            operations.pooled = SimpleNamespace(dispatch=mock.Mock(return_value=provider))
+            operations._inbox_tick = lambda: None
+            with mock.patch('baton_v12.job_manager.verification_profiles.for_job', return_value=self.wanted['profile']), mock.patch('baton_v12.job_manager.design_approval.authorize_launch'):
+                for cause in ('venv-absent', 'venv-stale', 'scratch-noexec', 'tool-unavailable', 'python-incompatible', 'shebang-probe-failed'):
+                    # Each failed setup owns a distinct operation, never a retry.
+                    self.wanted['identity']['operation'] = prefix + '-' + cause
+                    self.seen['runtime']['operation'] = self.wanted['identity']['operation']
+                    self.seen.update(request_digest=digest(self.wanted), context='refused')
+                    self.cause = cause
+                    with self.assertRaisesRegex(ContractRefusal, cause):
+                        operations.dispatch(stage, {})
+                    operations.pooled.dispatch.assert_not_called()
+                self.wanted['identity']['operation'] = prefix + '-prepared'
+                self.seen['runtime']['operation'] = self.wanted['identity']['operation']
+                self.seen.update(request_digest=digest(self.wanted), context='ready')
+                self.assertEqual(operations.dispatch(stage, {}), provider)
+                operations.pooled.dispatch.assert_called_once()
+                self.assertIn('settle', self.effects)
+
+    def test_cancel_between_base_probe_and_coding_refuses(self):
+        from tools.stage_execution import StageExecution
+        from unittest import mock
+        from types import SimpleNamespace
+        self._base()
+        operations = object.__new__(StageExecution)
+        operations.deployment = SimpleNamespace(jobs=object(), private_verifier=self.service)
+        operations.pooled = SimpleNamespace(dispatch=mock.Mock())
+        operations._inbox_tick = lambda: None
+        original = self.service.preflight
+        def cancel_after(wanted):
+            ready = original(wanted)
+            self.allowed = False
+            return ready
+        with mock.patch.object(self.service, 'preflight', side_effect=cancel_after), mock.patch('baton_v12.job_manager.verification_profiles.for_job', return_value=self.wanted['profile']), mock.patch('baton_v12.job_manager.design_approval.authorize_launch'):
+            with self.assertRaises(ContractRefusal):
+                operations.dispatch({'kind': 'implementation', 'job_id': 'job', 'attempt_id': 'attempt'}, {})
+        operations.pooled.dispatch.assert_not_called()
+
+
+    def test_coding_rechecks_current_authority_and_exact_readiness(self):
+        self._base()
+        ready = self.service.preflight(self.wanted)
+        self.service.authorize_coding(self.wanted, ready)
+        self.allowed = False
+        with self.assertRaises(ContractRefusal):
+            self.service.authorize_coding(self.wanted, ready)
+        self.allowed = True
+        with self.assertRaises(ContractRefusal):
+            self.service.authorize_coding(self.wanted, dict(ready, request_digest='wrong-attempt'))
+        changed = copy.deepcopy(self.wanted)
+        changed['source']['head'] = 'changed'
+        with self.assertRaises(ContractRefusal):
+            self.service.authorize_coding(changed, ready)
+
+
 def smoke():
     wanted, seen = completed()
     consume(wanted, seen)

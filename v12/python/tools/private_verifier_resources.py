@@ -64,6 +64,12 @@ class Resources:
             and current["settlement_fence"] is None
             and self.control._now() < current["permission"]["stop_at"] and self.admitted(request))
 
+    def dispatch_permitted(self, request):
+        # A settled verifier token cannot be reused as coding authority. Ask
+        # current admission, including phase/cancellation, under original clocks.
+        now = datetime.fromisoformat(self.control._now().replace('Z', '+00:00')).timestamp()
+        return self.admitted(request) and now < min(request['limits']['stage_deadline'], request['limits']['job_deadline'])
+
     def revoke(self, request, lease):
         from baton_v12.worker_manager.store import manager_signature
         kind = "private-verifier-cancellation/1"

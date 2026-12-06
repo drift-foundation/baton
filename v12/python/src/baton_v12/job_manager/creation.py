@@ -127,7 +127,7 @@ TASK_MEMBERS = ("task_document", "input_manifest")
 # inputs. Optional in the derivation's shape, because a derivation port that
 # predates this member still answers for the baseline workflow; a template that
 # binds a result contract REQUIRES it, below.
-DECLARATION_MEMBERS = ("declarations",)
+DECLARATION_MEMBERS = ("declarations", "verification_profiles")
 PROFILE_MEMBERS = ("profile_name", "profile_digest")
 
 # The one source a creation may select: the one this instance installed. An
@@ -505,7 +505,18 @@ def _asked(request):
         required=("schema", "task", "source_selection", "scope",
                   "acceptance"),
         optional=("template", "overrides", "control", "verification",
-                  "labels", "implementation_worker", "work_route", "project_uuid", "capture", "eligible_profiles", "provider_diversity"))
+                  "labels", "implementation_worker", "work_route", "project_uuid", "capture", "eligible_profiles", "provider_diversity", "verification_profile"))
+    from . import verification_profiles
+    versions = {verification_profiles.REQUEST_SCHEMA: templates.REQUEST_SCHEMA,
+                'baton.v12.project-job-request/2': PROJECT_REQUEST_SCHEMA,
+                'baton.v12.start-work-request/2': START_REQUEST_SCHEMA}
+    original_schema = taken['schema']
+    if original_schema in versions:
+        if 'verification_profile' in taken:
+            verification_profiles.selection(taken['verification_profile'])
+        taken['schema'] = versions[original_schema]
+    elif 'verification_profile' in taken:
+        _refuse('verification_profile requires a profile-aware creation version')
     if taken["schema"] not in (templates.REQUEST_SCHEMA, PROJECT_REQUEST_SCHEMA, START_REQUEST_SCHEMA):
         _refuse(f"an ordinary Job creation request is "
                 f"{name_value(templates.REQUEST_SCHEMA)}, the resolver's own "
@@ -615,6 +626,7 @@ def _asked(request):
     if "labels" in taken:
         labels = _labels(taken["labels"])
         taken["labels"] = list(labels)
+    taken["schema"] = original_schema
     return {"request": taken, "task": task, "job_id": job_id,
             "submission_id": submission_id, "acceptance": acceptance,
             "scope": scope, "verification": verification, "labels": labels,
@@ -734,6 +746,8 @@ def _resolved(asked, derivation, held=None, *, project_source=None):
         "scope": {"work": list(asked["scope"]["work"]),
                   "tests": list(asked["scope"]["tests"])},
         "template_version": version}
+    if asked["request"]["schema"] in ("baton.v12.job-template-request/2", "baton.v12.project-job-request/2", "baton.v12.start-work-request/2") and "project_uuid" in asked["request"]:
+        selection["verification_project"] = asked["request"]["project_uuid"]
     if "capture" in asked["request"]:
         selection["nominated_work"] = asked["request"]["capture"]["work_id"]
         selection["project_uuid"] = asked["request"]["capture"]["project_uuid"]
@@ -750,7 +764,9 @@ def _resolved(asked, derivation, held=None, *, project_source=None):
     derived = (_derived(derivation, selection=selection) if held is None
                else held)
     request = dict(asked["request"])
-    request["schema"] = templates.REQUEST_SCHEMA
+    from . import verification_profiles
+    modern = asked["request"]["schema"] in (verification_profiles.REQUEST_SCHEMA, "baton.v12.project-job-request/2", "baton.v12.start-work-request/2")
+    request["schema"] = verification_profiles.REQUEST_SCHEMA if modern else templates.REQUEST_SCHEMA
     request.pop("project_uuid", None)
     request.pop("capture", None)
     del request["source_selection"]
@@ -776,9 +792,14 @@ def _resolved(asked, derivation, held=None, *, project_source=None):
     request["task"]["submission_id"] = asked["submission_id"]
     request["source"] = {"input_digest": derived["input_digest"],
                          "policy_digest": derived["policy_digest"]}
-    return derived, templates.resolve(request, configuration={
-        "schema": templates.CONFIGURATION_SCHEMA,
-        "profiles": derived["profiles"]})
+    configuration = {'schema': templates.CONFIGURATION_SCHEMA, 'profiles': derived['profiles']}
+    if modern:
+        if 'verification_profiles' not in derived:
+            _refuse('Verifier setup error: profile-unavailable; install the deployment verifier registry')
+        configuration['verification_profiles'] = derived['verification_profiles']
+        if 'project_uuid' in asked['request'] and configuration['verification_profiles']['project'] != asked['request']['project_uuid']:
+            _refuse('Verifier setup error: profile-unavailable; configure the selected project verifier registry')
+    return derived, templates.resolve(request, configuration=configuration)
 
 
 def _derived(derivation, selection=None):
@@ -793,6 +814,9 @@ def _derived(derivation, selection=None):
                                 "this deployment's derived Job facts",
                                 required=DERIVATION_MEMBERS,
                                 optional=TASK_MEMBERS + DECLARATION_MEMBERS)
+    if "verification_profiles" in taken:
+        from . import verification_profiles
+        verification_profiles.registry(taken["verification_profiles"])
     present = [one for one in TASK_MEMBERS if one in taken]
     if present and len(present) != len(TASK_MEMBERS):
         _refuse(f"this deployment derived {', '.join(present)} without "
@@ -1550,6 +1574,7 @@ def _completed(store, operands, *, resolution, derivation, work, bound,
         stages=list(recorded["stages"]), servable=servable,
         recorded_at=recorded["recorded_at"],
         # W383217: the control profile the request selected, visibly.
+        **({"verification_profile": resolution["verification_profile"]} if "verification_profile" in resolution else {}),
         **({"control": dict(resolution["control"])}
            if "control" in resolution else {}))
 

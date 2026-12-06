@@ -1,0 +1,47 @@
+{
+  "source": "Job main-thread clarification response sequence 33243",
+  "examples": [
+    {
+      "job_id": "02b6b44a-f01d-433c-9c8b-041d3f4910d4",
+      "title": "Accept 64 KiB reviewer reply bodies and rationales",
+      "attempt_id": "attempt-4ff60e0a0684040b2bb3a73d071f0e8cede43f7c5aa2aaeacf7a5f45e4e0b33f",
+      "worker": "impl-codex-default",
+      "provider": "Codex",
+      "profile": "codex-b94e58144610309b0e529611d6a022ffc105adda6c7e1995a5019e33be0ee40a",
+      "base": "4e4f1a693bde8225d3f6cc2718df715f8ee020f1",
+      "head": "df82b7b518e8c19ec106afdfc4405a90a846d05b",
+      "verification": {
+        "argv": [
+          "sh",
+          "v12/python/verify-review-reply-size.sh"
+        ],
+        "status": 2
+      },
+      "proposal_digest": "sha256:3006cf783ed7736b733643bfed2977b639d4c252464ec44b5d0b7a339fe69595",
+      "result_sha256": "3d8a7f1c7d3e28cfbcb466b4107ce1d028af94c1ef1d2e76426fb57c0f7e6f01",
+      "verification_log_sha256": "2eeba662d2b3ca5319f6a8d5c3a171eedcd7f099c73ec0ba1b7da1877bf87fad"
+    },
+    {
+      "job_id": "cfa0f3fb-73ae-4da8-97e4-e07de17db828",
+      "title": "Show the three-character Job UUID prefix first in the TUI index",
+      "attempt_id": "attempt-1f35666c5103589798c673139bbcef78f2998461847e5ee1425da9d8687ffcde",
+      "worker": "impl-codex-pushcoin",
+      "provider": "Codex",
+      "profile": "codex-b94e58144610309b0e529611d6a022ffc105adda6c7e1995a5019e33be0ee40a",
+      "base": "4e4f1a693bde8225d3f6cc2718df715f8ee020f1",
+      "head": "249e09c6e23900d5bd57830f2390fe3629e8f9a3",
+      "verification": {
+        "argv": [
+          "sh",
+          "-ec",
+          "cd v12 && just test-one tests.tools.test_job_tui"
+        ],
+        "status": 1
+      },
+      "proposal_digest": "sha256:08c473e5909244a72f9dc6df27078f27b2da114770534af3f6d6a48897139b79",
+      "result_sha256": "9459bb8992e472dab1582a721f072c83eca5b3c06eb276cb500270e26e654a0c",
+      "verification_log_sha256": "a4b57de49dd1c045717eb80aea605e4fa6ee28dc34ff4b45296e61d53ca7be70"
+    }
+  ],
+  "limits": "Historical verification logs omit command stdout/stderr. Exit statuses alone do not identify the cause. Effective UID, mounts, working directory and environment are not established by this extract. Record remaining evidence gaps; label synthetic cause scenarios explicitly."
+}

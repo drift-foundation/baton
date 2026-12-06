@@ -35,6 +35,115 @@ class GitSource:
     def _record(self, attempt):
         return replayed_as_signed(self.control, self._id(attempt), "private-verifier-source/1", what="sealed verifier source")
 
+    def prepare_base(self, stage, job, profile):
+        """Admission owns the selected checkpoint, never a provider workspace.
+
+        The deployment capability reads current phase/line authority and returns
+        exact sealed task/context and immutable Git objects for this invocation.
+        Calling it again before dispatch detects cancellation and selection drift.
+        """
+        admission = getattr(self.admission_for, 'preflight', None)
+        if admission is None:
+            contract.refuse('Verifier setup error: profile-unavailable; configure selected-base admission', 'precondition')
+        admitted = admission(stage, job, profile)
+        wanted = contract.request(admitted['request'])
+        if (wanted['schema'] != contract.PREFLIGHT_SCHEMA or wanted['profile'] != profile
+                or wanted['identity']['producer_attempt'] != stage['attempt_id']
+                or wanted['identity']['job'] != stage['job_id']):
+            contract.refuse('base preflight differs from selected invocation', 'digest')
+        task_bytes = admitted['task_bytes']
+        if digest_of_bytes(task_bytes) != wanted['identity']['task_digest']:
+            contract.refuse('base task differs from admission', 'digest')
+        task = json.loads(task_bytes)
+        verification_context.held(task, sealed=admitted['sealed'], pinned=admitted['pinned'], pairing=dogfood_operator._task_pairing)
+        context = task['verification_context']
+        if digest(context) != wanted['source']['context_digest']:
+            contract.refuse('base preflight context changed', 'digest')
+        key = wanted['identity']['attempt']
+        name = digest(key).split(':')[-1]
+        with self._locked(name):
+            previous = self._record(key)
+            if previous is not None:
+                self._measure_environment(wanted, previous['view'], context)
+                if previous['request'] != wanted:
+                    contract.refuse('base preflight binding changed', 'digest')
+                self.check_input(wanted)
+                return wanted
+            root = os.path.join(self.root, name)
+            if os.path.lexists(root):
+                contract.refuse('partial base preparation requires settlement', 'operation')
+            self.provisioner.prepare_source(wanted, root)
+            if os.path.realpath(root) != root or not os.path.isdir(root) or os.listdir(root):
+                contract.refuse('base preparation requires an empty owned root', 'path')
+            quota = self.provisioner.quota_bytes(wanted, {'source': root})
+            if type(quota) is not int or not 0 < quota <= wanted['limits']['storage_bytes']:
+                contract.refuse('base source requires enforced storage quota')
+            now = datetime.fromisoformat(self.control._now().replace('Z', '+00:00')).timestamp()
+            deadline = time.monotonic() + min(wanted['limits']['preparation_seconds'], wanted['limits']['stage_deadline'] - now, wanted['limits']['job_deadline'] - now)
+            view = os.path.join(root, 'view')
+            os.mkdir(view, 0o700)
+            destination = os.path.join(view, contract._relative(context['candidate_destination']))
+            os.makedirs(destination, mode=0o700)
+            metadata = os.path.join(root, 'objects')
+            env = {'HOME': root, 'PATH': '/usr/local/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8',
+                   'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_TERMINAL_PROMPT': '0'}
+            def run(words):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    contract.refuse('base preparation deadline expired')
+                done = self.run(words, env=env, capture_output=True, text=True, timeout=remaining)
+                if done.returncode:
+                    contract.refuse('base Git materialization failed')
+                return done.stdout.strip()
+            run(['git', 'init', '--bare', metadata])
+            git = ['git', '--git-dir', metadata, '--work-tree', destination, '-c', 'core.hooksPath=/dev/null']
+            run(git + ['fetch', '--no-tags', '--no-recurse-submodules', admitted['objects'], wanted['source']['head']])
+            tree = run(git + ['rev-parse', 'FETCH_HEAD^{tree}'])
+            if tree != wanted['source']['tree']:
+                contract.refuse('selected base tree changed', 'digest')
+            run(git + ['merge-base', '--is-ancestor', wanted['source']['base'], wanted['source']['head']])
+            run(git + ['checkout', '--force', '--detach', wanted['source']['head']])
+            self._regular_view(view)
+            # The view has no Git metadata. Declared inputs are separately sealed.
+            import shutil
+            for entry in context['inputs']:
+                held = admitted['sealed'][entry['name']]
+                into = os.path.join(view, contract._relative(entry['destination']))
+                os.makedirs(os.path.dirname(into), exist_ok=True)
+                shutil.copyfile(os.path.join(admitted['seal_root'], contract._relative(held['place'])), into)
+                with open(into, 'rb') as reading:
+                    if digest_of_bytes(reading.read()) != held['content_digest']:
+                        contract.refuse('declared preflight input changed', 'digest')
+            verification_context.answered(verification_context.view_plan(context, observation={'changed': [], 'removed': []}), isdir=lambda path: os.path.isdir(os.path.join(view, path)), exists=lambda path: os.path.lexists(os.path.join(view, path)), digest=lambda path: dogfood_operator._view_digest(view, path))
+            self._measure_environment(wanted, view, context)
+            value = {'request': wanted, 'view': view, 'view_digest': directory_manifest(view)['tree_digest'],
+                     'context': context, 'executable_paths': self._executables(view)}
+            self.control.transact(self._id(key), 'private-verifier-source/1', manager_signature('private-verifier-source/1', value), lambda connection: value)
+            return wanted
+
+    @staticmethod
+    def _regular_view(view):
+        import stat
+        for root, directories, files in os.walk(view, followlinks=False):
+            for name in directories + files:
+                mode = os.lstat(os.path.join(root, name)).st_mode
+                if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                    contract.refuse('verifier view contains a nonregular entry', 'path')
+
+    @staticmethod
+    def _measure_environment(wanted, view, context):
+        if wanted['schema'] == contract.REQUEST_SCHEMA:
+            return
+        GitSource._regular_view(view)
+        distribution = os.path.join(view, contract._relative(context['candidate_destination']), 'v12/python')
+        for name, member in (('requirements.lock', 'lock_digest'), ('pyproject.toml', 'metadata_digest')):
+            try:
+                with open(os.path.join(distribution, name), 'rb') as reading:
+                    measured = digest_of_bytes(reading.read())
+            except OSError:
+                contract.refuse('Verifier setup error: lock-invalid; restore candidate metadata through review', 'precondition')
+            wanted['toolchain'][member] = measured
+
     def prepare_candidate(self, attempt, held):
         return self._prepare(attempt, held, self.admission_for(attempt))
 
@@ -187,6 +296,7 @@ class GitSource:
             wanted = contract.request(admitted["request"])
             wanted["source"].update(seal=held["frozen"]["manifest_digest"], base=claim["base"], head=claim["head"], tree=tree[0],
                 manifest_digest=artifact["content_digest"], context_digest=digest(context))
+            self._measure_environment(wanted, view, context)
             if wanted["command"]["cwd"] != context["working_directory"] or wanted["command"]["import_roots"] != context["import_roots"]:
                 contract.refuse("verifier command layout differs from the admitted task")
             value = {"producer_manifest": held["frozen"]["manifest_digest"], "request": wanted,
@@ -208,7 +318,7 @@ class GitSource:
 
     def source(self, request):
         identity = request["identity"]
-        key = identity["attempt"] if identity["purpose"] == "retained-recovery" else identity["producer_attempt"]
+        key = identity["attempt"] if identity["purpose"] in ("retained-recovery", "base-preflight") else identity["producer_attempt"]
         value = self._record(key)
         if value is None and identity["purpose"] == "retained-recovery":
             value = self._record(identity["producer_attempt"])

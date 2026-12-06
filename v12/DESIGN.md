@@ -2087,6 +2087,34 @@ matrices while the integrated path is broken, and do not waive a concrete safety
 defect to call that path working. A spec review signs the specification; it does
 not sign off implementation, deployments or historical experiments.
 
+### Named verifier profiles — approved checkpoint 520cfe384a (2026-12-05)
+
+The approved [Python verifier design](PYTHON-VERIFIER-PROFILE.md) specifies the
+provider-independent `baton-python` revision 1 contract. New profile-aware Jobs
+MUST freeze explicit Job selection, then template default, then project default,
+including configuration identity, origin, immutable image/toolchain, environment,
+source context and limits. Unknown explicit selections MUST refuse without
+fallback. Historical unselected Jobs retain their original contracts.
+
+Before each coding invocation (including corrections and MANUAL implementation),
+a separately identified, journalled base preflight MUST prepare and probe the
+exact selected input in the actual selected verifier sandbox. It MUST resolve the
+prepared project interpreter, independently validate its exact lock and metadata,
+and execute a real just Bash shebang recipe on executable disk-backed scratch.
+Missing tools, incompatible Python, unprepared dependencies and failed scratch or
+shebang probes MUST hold coding with actionable setup diagnostics. Only positive
+runtime cessation and unchanged source/profile/invocation/authority permit
+consumption. Unknown dispatches MUST reconcile without speculative retries.
+
+Candidate verification MUST repeat preparation and probes in a fresh private
+sandbox against the exact retained candidate's lock and metadata before running
+the admitted command. Base readiness is not candidate verification or acceptance.
+Setup refusal MUST remain separate from a started test failure and MUST NOT
+schedule a coding correction. Offline wheels, non-root user, closed environment,
+no credentials/network/engine socket, bounded evidence and existing clocks apply.
+Whole-path startup timing includes preparation, probes and settlement under OBS-0.
+Deployment and live provider qualification remain separately selected operations.
+
 ## 19. Selected enforcement policy and remaining implementation parameters
 
 Owner selection, 2026-09-26, resolves the first draft's open choices:

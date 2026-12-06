@@ -717,6 +717,9 @@ def resolve(request, *, configuration=None):
     # for wherever both apply. A request carries prose an operator pasted and
     # this answer is composed to be recorded, so a credential in it has to be
     # refused AS one rather than as whatever structural fault is also present.
+    from . import verification_profiles
+    if isinstance(request, dict) and request.get("schema") == verification_profiles.REQUEST_SCHEMA:
+        return verification_profiles.resolve_template(request, configuration)
     check_no_durable_secret(request, "a job template request")
     taken = boundaries.document(request, "a job template request",
                                 required=REQUEST_MEMBERS,
@@ -1224,6 +1227,9 @@ def owned_resolution(resolution):
     for the same reason: a consumer holding a retained resolution can prove it
     without consuming it.
     """
+    from . import verification_profiles
+    if isinstance(resolution, dict) and resolution.get("schema") == verification_profiles.RESOLUTION_SCHEMA:
+        return verification_profiles.owned_resolution(resolution)
     taken = boundaries.document(resolution, "a job template resolution",
                                 required=RESOLUTION_MEMBERS,
                                 optional=RESOLUTION_OPTIONAL)
@@ -1397,6 +1403,9 @@ def submission_for_admission(resolution, *, generation=None):
     # OWNED FIRST, AND EVERYTHING BELOW READS ONLY THE OWNED DOCUMENT. R4:
     # `_request_of` and `_configuration_of` dereference nested members, and
     # before this they did it to whatever the caller handed in.
+    from . import verification_profiles
+    if isinstance(resolution, dict) and resolution.get("schema") == verification_profiles.RESOLUTION_SCHEMA:
+        return submission_for_admission(verification_profiles.legacy_resolution(resolution), generation=generation)
     taken = owned_resolution(resolution)
     pinned = taken["execution_limits"]["compatibility_generation"]
     admitting = (execution_limits.CURRENT_GENERATION if generation is None

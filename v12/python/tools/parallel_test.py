@@ -852,7 +852,8 @@ SERIAL_MODULES = ("tests.manager.test_worker_container",
                   # Their composed fixtures have not been certified parallel;
                   # neither module requires a live model.
                   "tests.integration.test_driver",
-                  "tests.job_manager.test_review_driver")
+                  "tests.job_manager.test_review_driver",
+                  "tests.tools.test_python_verifier_engine")
 
 # The two whole-universe scans from the baseline. Split one test method per
 # shard; every other class ships as one shard.
@@ -871,7 +872,8 @@ METHOD_SPLIT = ("tests.manager.test_boundary_inventory.EveryReceivingEntryHasOne
 # Four groups are carved out explicitly; the rest follow their package.
 GROUP_MODULES = {
     # The serial engine gates that own a daemon, built images or shared names.
-    "manager-engine": ("tests.manager.test_worker_container",
+    "manager-engine": ("tests.tools.test_python_verifier_engine",
+                       "tests.manager.test_worker_container",
                        "tests.manager.test_failed_start_destroy_engine",
                        "tests.manager.test_oci_engine",
                        "tests.manager.test_lifecycle_composition",

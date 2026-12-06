@@ -38,6 +38,9 @@ class Storage:
             contract.refuse("verifier evidence root is substituted", "path")
         return root
 
+    def prepare_base(self, stage, job, profile):
+        return self.source.prepare_base(stage, job, profile)
+
     def prepare_candidate(self, attempt, held):
         return self.source.prepare_candidate(attempt, held)
 
@@ -65,7 +68,7 @@ class Storage:
                 contract.refuse("container storage overlaps sealed source custody", "path")
             source_boundary.check_disk_backed(path, what="private verifier storage")
             flags = os.statvfs(path).f_flag
-            if flags & os.ST_NOEXEC or not flags & os.ST_NODEV or not flags & os.ST_NOSUID:
+            if (request["schema"] == contract.REQUEST_SCHEMA and flags & os.ST_NOEXEC) or not flags & os.ST_NODEV or not flags & os.ST_NOSUID:
                 contract.refuse("verifier storage requires executable nodev,nosuid disk mounts")
         if any(a == b or a.startswith(b + "/") or b.startswith(a + "/") for i, a in enumerate(paths) for b in paths[i + 1:]):
             contract.refuse("verifier runtime roots overlap", "path")
@@ -179,6 +182,22 @@ class Storage:
                 accounting = json.loads(raw)
             except (ValueError, TypeError):
                 pass
+        if request['schema'] != contract.REQUEST_SCHEMA and prepared['exit_status'] != 0:
+            causes = ('tool-unavailable', 'python-incompatible', 'venv-absent', 'venv-incomplete',
+                'venv-stale', 'venv-foreign', 'venv-broken', 'lock-invalid', 'wheels-unavailable',
+                'dependency-invalid', 'scratch-not-disk', 'scratch-unwritable', 'scratch-noexec',
+                'interpreter-probe-failed', 'shebang-probe-failed', 'setup-timed-out')
+            status = prepared['exit_status']
+            cause = causes[status - 80] if type(status) is int and 80 <= status < 80 + len(causes) else 'setup-unknown'
+            if prepared.get('timed_out'):
+                cause = 'setup-timed-out'
+            self._write(request, 'setup-diagnostic', {'schema': 'baton.verifier-setup-diagnostic/1',
+                'cause': cause, 'request_digest': digest(request), 'job': request['identity']['job'],
+                'phase': request['identity']['stage'], 'profile_digest': request['toolchain']['profile_digest'],
+                'source_digest': digest(request['source']), 'lock_digest': request['toolchain']['lock_digest'],
+                'step': 'prepare-and-probe', 'prepare_exit_status': status, 'command_started': False,
+                'action': 'repair-selected-verifier-and-start-new-settled-operation',
+                'evidence_digest': digest(self._evidence(request))})
         evidence = self._evidence(request)
         command_streams = evidence.get("command", {})
         engine_origin = prepared.get("started_at", prepared["ended_at"])
@@ -212,6 +231,9 @@ class Storage:
             "evidence": {"manifest_digest": digest(evidence), "stdout_digest": command_streams.get("stdout_digest", digest_of_bytes(b"")),
                 "stderr_digest": command_streams.get("stderr_digest", digest_of_bytes(b"")), "truncated": any(v["truncated"] for v in evidence.values())},
             "accounting": counts})
+
+    def setup_diagnostic(self, request):
+        return self._read(request, 'setup-diagnostic')
 
     def retain_result(self, request, seen):
         # Unknown-runtime observations remain separate from the settled result.

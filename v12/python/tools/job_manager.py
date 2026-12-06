@@ -1083,6 +1083,15 @@ def _creation_request(taken):
             request.setdefault("eligible_profiles", {})[role] = names
     if getattr(taken, "provider_diversity", None) is not None:
         request["provider_diversity"] = taken.provider_diversity
+    if getattr(taken, 'verification_profile', None) is not None:
+        request['schema'] = request['schema'].rsplit('/', 1)[0] + '/2'
+        request['verification_profile'] = {'name': taken.verification_profile}
+        if taken.verification_profile_revision is not None:
+            request['verification_profile']['revision'] = taken.verification_profile_revision
+    elif getattr(taken, 'verification_profile_default', False):
+        request['schema'] = request['schema'].rsplit('/', 1)[0] + '/2'
+    elif getattr(taken, 'verification_profile_revision', None) is not None:
+        raise ContractRefusal('refused', 'schema', 'revision requires --verification-profile')
     if taken.template is not None:
         request["template"] = taken.template
     if taken.job_id is not None:
@@ -1655,6 +1664,9 @@ def main(argv, *, clock=None, stream=None):
                                "change tests at, repeatable and empty by "
                                "default. This is the bounded test-change "
                                "scope the submission carries as test_scope")
+    creating.add_argument("--verification-profile-default", action="store_true", help="resolve the configured template/project verifier default")
+    creating.add_argument("--verification-profile", default=None, help="installed provider-independent verifier name")
+    creating.add_argument("--verification-profile-revision", type=int, default=None)
     creating.add_argument("--template", default=None,
                           help="the exact template version; omitted resolves "
                                "the configured default, which is still shown "

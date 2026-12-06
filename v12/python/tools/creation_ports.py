@@ -107,8 +107,10 @@ class DeploymentDerivation:
         producer = None
         choices = {}
         diversity = None
+        verification_project = None
         if isinstance(selection, dict):
             selection = dict(selection)
+            verification_project = selection.pop("verification_project", None)
             producer = selection.pop("implementation_worker", None)
             choices = selection.pop("eligible_profiles", {})
             diversity = selection.pop("provider_diversity", None)
@@ -172,6 +174,10 @@ class DeploymentDerivation:
                           one["deployment"]["input_manifest"]["outputs"]))
                              for one in found}
                       for kind, found in lanes.items()}}
+        verifier_configuration = (held.get("private_verifier") or {}).get("configuration", {})
+        configured = verifier_configuration.get("profiles_by_project", {}).get(verification_project, verifier_configuration.get("profiles"))
+        if configured is not None:
+            answer["verification_profiles"] = configured
         if selection is None:
             return answer
         # W386365: EVERY ORDINARY JOB HAS ITS OWN WORK. The installed

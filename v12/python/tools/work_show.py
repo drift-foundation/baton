@@ -25,6 +25,8 @@ def main(argv):
         with JobStore.open_readonly(selected["job_store"], authority_uuid=selected["authority_uuid"],
                                    incarnation="work-show", clock=lambda: datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")) as jobs:
             result["retained_request"] = creation_requests.retained_request(jobs, job_id)
+            from baton_v12.job_manager.verification_profiles import for_job
+            result["verification_profile"] = for_job(jobs, job_id) or {"state": "legacy-unselected"}
             created = creation.created_job_of(jobs, job_id)
             result["admission"] = "accepted" if created is not None and created["state"] == "created" else "nominated-admission-incomplete"
     else:

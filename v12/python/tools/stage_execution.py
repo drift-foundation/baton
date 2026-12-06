@@ -5552,7 +5552,38 @@ class StageExecution:
         # Publish its frozen phase context before that command, even when
         # preparation, launch and dispatch happen in one serving tick.
         self._inbox_tick()
+        self._verification_preflight(stage, job)
         return self.pooled.dispatch(stage, job)
+
+    def _verification_preflight(self, stage, job):
+        import time
+        if self.deployment is None or stage.get('kind') != 'implementation':
+            return
+        from baton_v12.job_manager import verification_profiles, design_approval
+        from baton_v12.worker_manager import private_verifier
+        profile = verification_profiles.for_job(self.deployment.jobs, stage['job_id'])
+        if profile is None:
+            return  # Historical unselected Jobs keep their frozen contract.
+        service = self.deployment.private_verifier
+        if service is None:
+            private_verifier.refuse('Verifier setup error: profile-unavailable; configure the selected verifier service', 'precondition')
+        design_approval.authorize_launch(self.deployment.jobs, stage)
+        started = time.monotonic()
+        wanted = service.custody.prepare_base(stage, job, profile)
+        replayed = service._read(wanted, 'request') is not None
+        ready = service.preflight(wanted)
+        # The current admission owner rechecks source, phase, cancellation and
+        # deadlines outside transactions immediately before provider dispatch.
+        current = service.custody.prepare_base(stage, job, profile)
+        if current != wanted or ready['request_digest'] != digest(current):
+            private_verifier.refuse('preflight readiness is stale', 'digest')
+        design_approval.authorize_launch(self.deployment.jobs, stage)
+        service.authorize_coding(current, ready)
+        if service._read(wanted, 'startup-observation') is None:
+            service._write(wanted, 'startup-observation', {'schema': 'baton.verifier-startup/1',
+            'duration_millis': max(0, int((time.monotonic() - started) * 1000)),
+            'replayed': replayed, 'whole_startup_observed': not replayed,
+            'request_digest': digest(wanted)})
 
     def drain(self, handlers, *, quiescent=()):
         """The transport drain -- and the EVERY-TICK boundary.

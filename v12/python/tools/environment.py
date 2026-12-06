@@ -62,8 +62,7 @@ LOCK_PATH = DISTRIBUTION / LOCK
 # This module runs under whatever `python3` an operator has, and that is the
 # very thing it exists to check -- so it must be able to REFUSE an interpreter
 # too old to import the parser it would have used to find out.
-_REQUIRES = re.compile(r'^\s*requires-python\s*=\s*"[><=~^!\s]*(\d+)\.(\d+)',
-                       re.MULTILINE)
+_REQUIRES = re.compile(r'^\s*requires-python\s*=\s*["\']>=\s*(\d+)\.(\d+)["\']\s*(?:#.*)?$', re.MULTILINE)
 
 
 class SetupRefusal(Exception):
@@ -394,3 +393,44 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
 
 if __name__ == "__main__":                                  # pragma: no cover
     raise SystemExit(main())
+
+
+def exact_setup(root, *, chosen='python3', runner=subprocess.run):
+    """Verifier preparation: never layer a changed lock over installed packages.
+
+    Every verifier execution owns a fresh scratch root. An unexpectedly stale,
+    foreign or broken root is preserved; its owner must allocate a new execution.
+    """
+    answer = observe(root)
+    if answer['state'] not in ('absent', 'incomplete', 'ready'):
+        raise SetupRefusal('venv-' + answer['state'])
+    if answer['state'] == 'incomplete' and read_marker(root).get('lock_sha256') != lock_digest():
+        raise SetupRefusal('venv-stale')
+    setup(root=root, chosen=chosen, runner=runner)
+    executable = str(interpreter_path(root))
+    inventory = runner([executable, '-I', '-c',
+        'import importlib.metadata as m,json; print(json.dumps({d.metadata["Name"]:d.version for d in m.distributions()}))'],
+        capture_output=True, text=True)
+    if inventory.returncode:
+        raise SetupRefusal('dependency-invalid')
+    normalize = lambda name: re.sub(r'[-_.]+', '-', name).lower()
+    try:
+        actual = {normalize(k): v for k, v in json.loads(inventory.stdout).items()}
+        expected = {}
+        for line in LOCK_PATH.read_text().replace('\\\n', ' ').splitlines():
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            match = re.fullmatch(r'([A-Za-z0-9_.-]+)==([^\s;]+)(?:\s+--hash=sha256:[a-f0-9]{64})+', line)
+            if not match or normalize(match[1]) in expected:
+                raise ValueError('unsupported lock')
+            expected[normalize(match[1])] = match[2]
+        if not expected or actual != expected:
+            raise ValueError('inventory differs')
+    except (ValueError, TypeError, AttributeError):
+        raise SetupRefusal('dependency-invalid') from None
+    checked = runner([executable, '-I', '-m', 'pip', 'check'], capture_output=True, text=True)
+    smoke = runner([executable, '-I', '-c', 'import jsonschema,referencing,rpds,attrs'], capture_output=True, text=True)
+    if checked.returncode or smoke.returncode:
+        raise SetupRefusal('dependency-invalid')
+    return {'lock_sha256': lock_digest(), 'inventory': actual, 'python': observe(root)['python']}
