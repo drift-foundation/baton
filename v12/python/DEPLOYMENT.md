@@ -2307,6 +2307,18 @@ It does not assert integration or independent review occurred. Existing canonica
 integration DONE remains authoritative. Status reads show prerequisite evidence,
 removal history and observation time; reading status never nominates or schedules.
 
+The same command also accepts a historical preparation failure with the initial
+`pending` cleanup value when the runtime owner proves that the exact attempt
+failed preparation, has no runtime or start intent, and cannot launch later, and
+its exact allocation was released as `launch-failed-before-runtime`. No producer
+or reviewer rerun is needed. Missing or ambiguous evidence, live attempts,
+`blocked-on-intake` or failed cleanup, and unsettled other episodes still refuse.
+This records only the owner's successful Job disposition; it does not change the
+attempt's failure, cleanup axis, retained custody or independent review evidence.
+Use the existing `manager mark-done --instance I --job JOB_UUID --request UUID
+--reason "Owner disposition"` with a retained UUIDv4 request; exact retries return
+the original receipt.
+
 
 ### Direct MANUAL review of retained failed implementation
 

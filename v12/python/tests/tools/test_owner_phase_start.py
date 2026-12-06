@@ -2526,3 +2526,116 @@ class StartWithdrawal(unittest.TestCase):
         self.assertIsNone(done['effects']['routing'])
         self.assertEqual(done, self.withdraw())
         self.assertEqual(len(self.c.engine.starts), 0)
+
+
+class PrelaunchDone(design_fixture.DedicatedDesignCase):
+    """Historical first design-review preparation failure; no live providers."""
+
+    def failed_review(self):
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import attempts
+        from tools import single_worker
+        held = self.started_design()
+        self.assertEqual(self.turn(held.control, 'design', held.attempt_id, held.roots,
+            edits={'DESIGN.md': 'Retained design awaiting independent review.\n', 'harness.py': "print('design')\n"}), 0)
+        actual = single_worker.layout_delivery
+        def refuse_review(given, group):
+            if given.get('launch_role') == 'review':
+                raise ContractRefusal('policy', 'denied', 'fixture verifier-layout refusal')
+            return actual(given, group)
+        with mock.patch.object(single_worker, 'layout_delivery', side_effect=refuse_review):
+            self.drive(held.job, held.composed, 'design-review', 'exceptional')
+        failed = episodes.live_of(held.job, self.job_id + '/design-review')['attempt_id']
+        self.assertEqual(scheduler.allocation_of(held.job, failed)['release_reason'], 'launch-failed-before-runtime')
+        state = attempts.attempt_runtime_of(held.control, failed)
+        self.assertEqual((state['execution_runtime'], state['runtime_id'], state['cleanup']), ('not-started', None, 'pending'))
+        self.assertTrue(attempts.provider_home_cessation_of(held.control, failed)['ended_before_start'])
+        held.composed.close()
+        return held, failed
+
+    def mark_done(self, request, reason='Owner dispositions the retained historical failure'):
+        from tools import stack_command
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(stack_command.main(['manager', 'mark-done', '--instance', self.places['instance'],
+                '--job', self.job_id, '--request', request, '--reason', reason]), 0)
+        return json.loads(out.getvalue())
+
+    def test_historical_owner_command_preserves_failure_review_and_replays(self):
+        from uuid import uuid4
+        from baton_v12.job_manager import scheduler, submission, successful_done, owner_phase_start
+        from baton_v12.worker_manager import attempts
+        held, failed = self.failed_review()
+        failure = attempts.attempt_preparation_failure_of(held.control, failed)
+        runtime = attempts.attempt_runtime_of(held.control, failed)
+        history = {row['stage_id']: episodes.episodes_of(held.job, row['stage_id']) for row in submission.stages_of(held.job, self.job_id)}
+        line = self.line(held)
+        allocation = scheduler.allocation_of(held.job, failed)
+        invocations = list(self.invocations)
+        request = str(uuid4())
+        done = self.mark_done(request)
+        self.assertEqual(done, self.mark_done(request))  # CLI reopens all stores.
+        self.assertEqual(successful_done.receipt_of(held.job, self.job_id)['kind'], 'owner-marked')
+        with self.assertRaises(ContractRefusal):
+            self.mark_done(request, reason='Changed disposition')
+        self.assertEqual(failure, attempts.attempt_preparation_failure_of(held.control, failed))
+        self.assertEqual(runtime, attempts.attempt_runtime_of(held.control, failed))
+        self.assertEqual(line, self.line(held))
+        self.assertEqual(allocation, scheduler.allocation_of(held.job, failed))
+        self.assertEqual(invocations, self.invocations)
+        for stage, before in history.items():
+            self.assertEqual(before, episodes.episodes_of(held.job, stage))
+        with self.authority() as authority, self.assertRaises(ContractRefusal):
+            owner_phase_start.request(held.job, authority, self.job_id, 'design-review',
+                operation_id='after-owner-done', actor=done['actor'])
+        # This is the actual runtime launch gate, not a claim of no launch.
+        adapter = mock.Mock()
+        with self.assertRaises(ContractRefusal):
+            attempts.request_runtime_start(held.control, adapter, attempt_id=failed)
+        adapter.start.assert_not_called()
+
+    def test_missing_failure_or_start_intent_refuses(self):
+        from uuid import uuid4
+        from baton_v12.worker_manager import attempts, ControlStore
+        held, failed = self.failed_review()
+        original = attempts.attempt_preparation_failure_of
+        with mock.patch.object(attempts, 'attempt_preparation_failure_of', side_effect=lambda store, attempt: None if attempt == failed else original(store, attempt)):
+            with self.assertRaises(ContractRefusal):
+                self.mark_done(str(uuid4()))
+        operation = attempts._start_operation_id(attempts._require_attempt(held.control, failed))
+        read = ControlStore.operation_record
+        def unresolved(store, identity):
+            return {'state': 'pending'} if identity == operation else read(store, identity)
+        with mock.patch.object(ControlStore, 'operation_record', unresolved):
+            with self.assertRaises(ContractRefusal):
+                self.mark_done(str(uuid4()))
+
+    def test_unresolved_cleanup_live_runtime_and_other_episode_refuse(self):
+        from uuid import uuid4
+        from baton_v12.worker_manager import attempts
+        held, failed = self.failed_review()
+        original = attempts.attempt_runtime_of
+        for attempt, changes in ((failed, {'cleanup': 'blocked-on-intake'}),
+                                 (failed, {'cleanup': 'failed'}),
+                                 (failed, {'execution_runtime': 'running', 'runtime_id': 'live-runtime'}),
+                                 (held.attempt_id, {'cleanup': 'pending'})):
+            with self.subTest(attempt=attempt, changes=changes):
+                def observed(store, identity):
+                    state = original(store, identity)
+                    return dict(state, **changes) if identity == attempt else state
+                with mock.patch.object(attempts, 'attempt_runtime_of', observed), self.assertRaises(ContractRefusal):
+                    self.mark_done(str(uuid4()))
+
+    def test_missing_wrong_or_unreleased_allocation_refuses(self):
+        from uuid import uuid4
+        from baton_v12.job_manager import scheduler
+        held, failed = self.failed_review()
+        allocation = scheduler.allocation_of(held.job, failed)
+        for replacement in (None, dict(allocation, episode=allocation['episode'] + 1),
+                            dict(allocation, assignment_id='another-attempt'),
+                            dict(allocation, allocation_state='reserved'),
+                            dict(allocation, release_reason='cleanup-complete')):
+            with self.subTest(replacement=replacement):
+                with mock.patch.object(scheduler, 'allocation_of', return_value=replacement), self.assertRaises(ContractRefusal):
+                    self.mark_done(str(uuid4()))

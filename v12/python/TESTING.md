@@ -339,3 +339,14 @@ through real worker and settlement paths. It needs no network, engine or
 executable temporary files. See [RESPONSE-PREFLIGHT.md](RESPONSE-PREFLIGHT.md)
 for the delivered command, limits and separate image rollout verification.
 Focused coverage belongs to `manager-pure` and `tools-pure`.
+
+### Historical prelaunch owner completion smoke
+
+`sh v12/python/verify-prelaunch-done.sh` exercises the installed owner command
+against a first design-review preparation failure, with real stores and
+deterministic engine/provider fixtures. It checks preserved failure and review
+history, future launch exclusion, exact replay, and refusal for missing evidence,
+start uncertainty, live execution, cleanup holds and unrelated unsettled episodes.
+It requires Python dependencies and Git, but no daemon or live provider. Focused
+prepared-interpreter coverage is `tests.tools.test_owner_phase_start.PrelaunchDone`
+and the existing owner completion/dependency tests in `tools-pure`.

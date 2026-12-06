@@ -20,6 +20,22 @@ def receipt_of(store, job_id):
     return dict(kind='owner-marked', receipt=marked) if marked else None
 
 
+def _released_preparation_failure(store, control, stage, episode, runtime):
+    # Pending is the initial cleanup value, not an unresolved intake or failed
+    # credential cleanup. Never broaden this exception to those concrete holds.
+    if runtime['cleanup'] != 'pending' or runtime['execution_runtime'] != 'not-started' or runtime['runtime_id'] is not None:
+        return False
+    proof = attempts.provider_home_cessation_of(control, episode['attempt_id'])
+    if not proof or not proof.get('ended_before_start'):
+        return False
+    allocation = scheduler.allocation_of(store, episode['attempt_id'])
+    return bool(allocation and allocation['stage_id'] == stage['stage_id']
+                and allocation['episode'] == episode['episode']
+                and allocation['assignment_id'] == episode['attempt_id']
+                and allocation['allocation_state'] == 'released'
+                and allocation['release_reason'] == 'launch-failed-before-runtime')
+
+
 def mark(store, authority, control, job_id, *, operation_id, reason, actor):
     projection._observing_outside_a_boundary(store, "owner successful DONE")
     boundaries.identity(job_id, "Job identity")
@@ -51,7 +67,8 @@ def mark(store, authority, control, job_id, *, operation_id, reason, actor):
             runtime = attempts.attempt_runtime_of(control, episode['attempt_id'])
             if runtime is not None:
                 if runtime['execution_runtime'] not in ('not-started', 'quiescent', 'destroyed') or runtime['cleanup'] not in ('complete', 'retained'):
-                    main_thread._refuse('mark-done requires settled runtime and cleanup')
+                    if not _released_preparation_failure(store, control, row, episode, runtime):
+                        main_thread._refuse('mark-done requires settled runtime and cleanup')
             elif 'admit' in projection.receipts_of(store, row['stage_id'], episode['episode']):
                 main_thread._refuse('mark-done lacks settled runtime evidence')
     def perform(connection):
