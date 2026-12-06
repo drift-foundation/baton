@@ -135,7 +135,14 @@ def argv(project):
 
 def filter_label(document, project=None):
     selected = select(document, project) if document else {}
-    label = "Filter: " + ("Unassigned" if project == "unassigned" else project or "All projects")
+    name = "Unassigned" if project == "unassigned" else "All projects"
+    if project is not None and project != "unassigned":
+        catalog = document.get("project_catalog") or {}
+        name = next((row.get("display_name") for row in catalog.get("projects", [])
+                     if row["project_uuid"] == project), None) if catalog.get("state") == "available" else None
+        if not isinstance(name, str) or not name.strip():
+            name = f"Project name unavailable ({project})"
+    label = "Filter: " + name
     unavailable = max(selected.get("project_filter_unavailable", 0), sum(
         (job.get("project_binding") or {}).get("state") not in ("bound", "unassigned")
         for job in document.get("jobs") or []))

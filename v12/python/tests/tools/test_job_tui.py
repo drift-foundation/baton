@@ -1155,6 +1155,65 @@ class WhatItIsBuiltOn(Case):
 
 
 class ProjectFilters(Case):
+    def test_header_cycles_catalog_names_with_exact_uuid_membership(self):
+        from baton_v12.job_manager import project_views
+        first = "11111111-1111-4111-8111-111111111111"
+        second = "22222222-2222-4222-8222-222222222222"
+        empty = "33333333-3333-4333-8333-333333333333"
+        jobs = [queued_job("first"), queued_job("second"), queued_job("legacy"), queued_job("unknown")]
+        for job, project in zip(jobs, (first, second)):
+            job["project_binding"] = dict(schema=project_views.SCHEMA, state="bound", project_id=project,
+                                          team_id="team", project_name="Old admission name")
+        jobs[2]["project_binding"] = dict(schema=project_views.SCHEMA, state="unassigned", project_id=None)
+        doc = document(*jobs)
+        doc["project_catalog"] = dict(state="available", projects=[
+            dict(project_uuid=first, display_name="Baton-v12"),
+            dict(project_uuid=second, display_name="Baton-v12"),
+            dict(project_uuid=empty, display_name="Empty project")])
+        original = copy.deepcopy(doc)
+        session = self.session(doc)
+        read(session)
+        for project, name, ids in ((None, "All projects", ["first", "second", "legacy", "unknown"]),
+                                   ("unassigned", "Unassigned", ["legacy"]),
+                                   (first, "Baton-v12", ["first"]),
+                                   (second, "Baton-v12", ["second"]),
+                                   (empty, "Empty project", []),
+                                   (None, "All projects", ["first", "second", "legacy", "unknown"])):
+            with self.subTest(project=project):
+                self.assertEqual(session.state.project, project)
+                self.assertEqual(session.view.ids(), ids)
+                self.assertIn(f"Filter: {name}; 1 Job(s) have unavailable bindings; Jobs: visible",
+                              self.painted(session, columns=200).lines[2])
+                session.key("filter")
+        session.filter(first)
+        self.fed.next = copy.deepcopy(doc)
+        self.fed.next["project_catalog"]["projects"][0]["display_name"] = "Renamed project"
+        read(session)
+        self.assertEqual(session.state.project, first)
+        self.assertEqual(session.view.ids(), ["first"])
+        self.assertIn("Filter: Renamed project;", self.text(session, columns=200))
+        self.assertEqual(doc, original)
+
+    def test_header_missing_names_and_unavailable_catalog_are_honest(self):
+        from baton_v12.job_manager import project_views
+        project = "41411a7b-1845-4475-a454-9842a9d744a3"
+        job = dict(queued_job("known"), project_binding=dict(schema=project_views.SCHEMA, state="bound",
+                   project_id=project, team_id="team", project_name="Old admission name"))
+        for catalog in (None, dict(state="unavailable", projects=[dict(project_uuid=project, display_name="Stale")]),
+                        dict(state="available", projects=[]),
+                        *(dict(state="available", projects=[dict(project_uuid=project, display_name=name)])
+                          for name in (None, "", "   ", 42))):
+            with self.subTest(catalog=catalog):
+                doc = document(job)
+                doc["project_catalog"] = catalog
+                session = self.session(doc)
+                read(session)
+                session.filter(project)
+                self.assertEqual(session.state.project, project)
+                self.assertEqual(session.view.ids(), ["known"])
+                self.assertIn(f"Filter: Project name unavailable ({project}); Jobs: visible",
+                              self.painted(session, columns=200).lines[2])
+
     def test_cycle_handles_unknown_binding_and_empty_catalog_project(self):
         from baton_v12.job_manager import project_views
         unknown = dict(queued_job("unknown"), project_binding=None)

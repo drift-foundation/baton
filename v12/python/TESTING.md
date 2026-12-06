@@ -417,3 +417,13 @@ focused coverage belongs to `tools-pure` and `job_manager`. Fixture response/out
 paths remain in private fixture roots, separate from the worker's `/baton/out`.
 Set `BATON_NOMINATION_SUMMARY` to retain its JSON accounting ledger beside the log
 and source identity. The smoke fails on required skips or never-started tests.
+
+### Project filter name smoke
+
+`sh v12/python/verify-project-filter-name.sh` uses worker Python and installed
+dependencies without a host venv, network or live services. Deterministic snapshots
+drive the real TUI session and frame header through project cycling, duplicate
+names, an empty project, catalog rename, All projects, Unassigned and unavailable
+names. Selection and membership remain keyed by UUID; binding diagnostics remain
+visible. Prepared coverage is `tests.tools.test_job_tui.ProjectFilters` in
+`tools-pure`, in the existing execution registry.
