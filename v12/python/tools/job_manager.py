@@ -854,6 +854,11 @@ def _create(taken, clock, stream):
         if capture is None or (taken.project is not None and taken.project != capture["project_uuid"]):
             raise ContractRefusal("refused", "precondition", "start-work requires the captured project")
         request.update(schema=creation.START_REQUEST_SCHEMA, capture=capture, project_uuid=capture["project_uuid"])
+        if taken.source_commit is None:
+            raise ContractRefusal("refused", "precondition", "start-work requires --source-commit with an exact Git commit")
+        request["source_commit"] = taken.source_commit
+    elif taken.source_commit is not None:
+        raise ContractRefusal("refused", "precondition", "--source-commit requires start-work")
     elif taken.work is not None:
         raise ContractRefusal("refused", "precondition", "existing Work requires start-work")
     place = {"instance": os.path.realpath(str(taken.instance)),
@@ -1615,6 +1620,7 @@ def main(argv, *, clock=None, stream=None):
     creating = commands.add_parser(
         "create", aliases=["start-work"],
         help="create one ordinary Job from a versioned template")
+    creating.add_argument("--source-commit", help="required exact Git commit for start-work (no refs or defaults)")
     creating.add_argument("--work", help="captured Work selected by start-work")
     creating.add_argument("--instance", required=True,
                           help="the deployment's state root, whose installed "

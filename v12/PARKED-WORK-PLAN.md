@@ -111,6 +111,13 @@ as direct admission plus reference to the earlier Work association and selection
 Do not overwrite the capture association with a Job creation receipt. Status
 reads the retained Job snapshot offline through an extended `project_binding_of`.
 
+Owner decision 2026-12-04 supersedes optional/default nomination source pins.
+Nomination requires an exact caller-supplied Git commit verified against the
+registered project source before reservation. Parked Work stays revision-free;
+the receipt, task and checkout bind one identical commit. Exact retries retain it,
+changed commit intent refuses, and subsequent nominations may use different
+commits without instance restart or reconfiguration. See DESIGN's nomination rule.
+
 The nomination binds a specific executable interpretation of the captured
 objective: keep the original text and all supplied scope/acceptance visible in the
 receipt. Do not silently replace the objective with another task. First delivery
@@ -128,7 +135,7 @@ baton-v12-stack work capture --instance I --project P --name "Objective" \
 baton-v12-stack work list --instance I --phase parked --project P
 baton-v12-stack work show --instance I --work W
 baton-v12-stack manager start-work --instance I --work W --request-file start.json \
-  --task "Implementation name" --work-scope PATH --acceptance "Observable outcome" \
+  --source-commit FULL-GIT-COMMIT --task "Implementation name" --work-scope PATH --acceptance "Observable outcome" \
   [existing template, test-scope, verification, worker and permitted limit operands]
 ```
 

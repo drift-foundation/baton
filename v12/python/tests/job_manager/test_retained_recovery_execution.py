@@ -2650,6 +2650,7 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
                 display_name='Retained candidate', objective='Verify retained Git candidate', operation_id=str(uuid4()))
         job_id = str(uuid4())
         argv = ['start-work', '--instance', selector, '--work', capture['work_id'],
+            '--source-commit', self.base,
             '--task', 'Retained candidate', '--job-id', job_id,
             '--request-file', os.path.join(self.root, 'nomination.json'),
             '--work-scope', 'harness.py', '--acceptance', 'Independent review after isolated verification',

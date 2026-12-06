@@ -635,6 +635,7 @@ class ProjectAdmission:
             self.owner = project_catalog._authenticate(selector, path)
             project = self.authority.catalog_project(request["project_uuid"])
             self.source = project["source"]
+            self.project_uuid = request["project_uuid"]
         except Refusal as exc:
             raise ContractRefusal("refused", "precondition", str(exc)) from exc
 
@@ -644,6 +645,32 @@ class ProjectAdmission:
             self.authority.select_job_project(self.owner, project_uuid, self.source)
         except Refusal as exc:
             raise ContractRefusal("refused", "precondition", str(exc)) from exc
+
+    def nomination_source(self, commit):
+        """Validate caller intent in the registered source before reservation."""
+        import os
+        import subprocess
+        from baton_v12.source_profiles.checkout import check_declared_base, ProfileRefusal
+        try:
+            check_declared_base(commit)
+        except ProfileRefusal as exc:
+            raise ContractRefusal("refused", "precondition", "nomination requires an exact Git commit: " + str(exc)) from exc
+        # Repository/environment overrides and replacement objects cannot change
+        # which registered source and object this read authenticates.
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        environment.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+        try:
+            root = subprocess.run(["git", "-C", self.source, "rev-parse", "--show-prefix"],
+                                  env=environment, capture_output=True, text=True, timeout=30)
+            if root.returncode != 0 or root.stdout.strip():
+                raise ContractRefusal("refused", "precondition", "registered project source is not a Git repository root")
+            result = subprocess.run(["git", "-C", self.source, "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                                    input=commit + "\n", env=environment, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ContractRefusal("refused", "precondition", "cannot verify nomination commit in registered project source") from exc
+        if result.returncode != 0 or result.stdout.strip() != commit + " commit":
+            raise ContractRefusal("refused", "precondition", "nomination commit is unavailable or is not a commit in registered project source")
+        return dict(project_uuid=self.project_uuid, source=self.source, revision=commit)
 
     def validate_capture(self, capture):
         if (capture.get("authority_uuid") != self.authority.authority_uuid

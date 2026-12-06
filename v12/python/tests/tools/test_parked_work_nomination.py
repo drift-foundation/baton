@@ -32,6 +32,14 @@ class NominationCase(test_connected_creation.ConnectedCreationCase):
         self.selector = instance.layout(self.state)['instance']
         self.owner = project_catalog._authenticate(instance.read(self.selector), self.selector)
         self.source = next(w['deployment']['nominated_source'] for w in self.configuration()['workers'] if w['role'] == 'implementation')
+        # Private registered source: nomination now authenticates a real object.
+        if not Path(self.source, '.git').exists():
+            for args in (['init'], ['config', 'user.name', 'Fixture'],
+                         ['config', 'user.email', 'fixture@example.invalid'],
+                         ['commit', '--allow-empty', '-m', 'nomination base']):
+                subprocess.run(['git', '-C', self.source, *args], check=True, capture_output=True)
+        self.nomination_commit = subprocess.run(['git', '-C', self.source, 'rev-parse', 'HEAD'],
+            check=True, capture_output=True, text=True).stdout.strip()
         with Authority.open(self.owned['authority_store']) as authority:
             self.captures = [authority.capture_work(self.owner, project_uuid=self.creation_project,
                 source=self.source, display_name=name, objective='Implement objective ' + name,
@@ -41,10 +49,12 @@ class NominationCase(test_connected_creation.ConnectedCreationCase):
 
     def start_argv(self, **changes):
         options = dict(work=self.captures[1]['work_id'], task='Selected B', job_id=self.job,
-                       request_file=self.request_file, work_scope='v12', acceptance='Original Work is independently reviewed')
+                       request_file=self.request_file, source_commit=self.nomination_commit, work_scope='v12', acceptance='Original Work is independently reviewed')
         options.update(changes)
         argv = ['start-work', '--instance', self.selector]
         for key, value in options.items():
+            if value is None:
+                continue
             argv += ['--' + key.replace('_', '-'), str(value)]
         return argv
 
@@ -60,6 +70,51 @@ class NominationCase(test_connected_creation.ConnectedCreationCase):
             self.assertEqual(authority.work_project(capture['work_id']), capture)
             self.assertEqual(authority.project_work(capture['work_id'])['phase'], 'parked')
             self.assertIsNone(authority.work_selection(capture['work_id']))
+
+    def test_invalid_or_omitted_commit_refuses_before_reservation(self):
+        store, _ = self.rows()
+        blob = subprocess.run(['git', '-C', self.source, 'hash-object', '-w', '--stdin'],
+            input='not a commit', check=True, capture_output=True, text=True).stdout.strip()
+        # A ref whose name looks like an object ID is still not that object.
+        subprocess.run(['git', '-C', self.source, 'branch', '1' * 40], check=True, capture_output=True)
+        for commit in (None, '', 'HEAD', 'main', self.nomination_commit[:12], '0' * 40, '1' * 40, blob):
+            with self.subTest(commit=commit):
+                path = str(Path(self.root, 'invalid-' + str(uuid4()) + '.json'))
+                with self.assertRaises(ContractRefusal):
+                    self.start(source_commit=commit, request_file=path)
+                self.assertEqual(submission.job_rows(store), [])
+                self.assertIsNone(creation.resolution_of(store, self.job))
+                self.parked(1)
+
+    def test_commit_in_another_source_cannot_satisfy_nomination(self):
+        foreign = Path(self.root, 'foreign')
+        subprocess.run(['git', 'init', str(foreign)], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(foreign), '-c', 'user.name=Fixture',
+            '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'foreign'],
+            check=True, capture_output=True)
+        commit = subprocess.run(['git', '-C', str(foreign), 'rev-parse', 'HEAD'],
+            check=True, capture_output=True, text=True).stdout.strip()
+        with self.assertRaisesRegex(ContractRefusal, 'unavailable'):
+            self.start(source_commit=commit)
+        store, _ = self.rows()
+        self.assertIsNone(creation.resolution_of(store, self.job))
+        self.parked(1)
+
+    def test_changed_commit_refuses_but_exact_retry_keeps_original(self):
+        receipt = self.start()
+        subprocess.run(['git', '-C', self.source, 'commit', '--allow-empty', '-m', 'later'],
+            check=True, capture_output=True)
+        other = subprocess.run(['git', '-C', self.source, 'rev-parse', 'HEAD'],
+            check=True, capture_output=True, text=True).stdout.strip()
+        self.assertNotEqual(other, self.nomination_commit)
+        with self.assertRaises(ContractRefusal):
+            self.start(source_commit=other)
+        # A fresh local request file cannot bypass the durable intent check.
+        with self.assertRaises(ContractRefusal):
+            self.start(source_commit=other, request_file=str(Path(self.root, 'changed.json')))
+        with mock.patch.object(ProjectAdmission, 'nomination_source', side_effect=AssertionError('exact replay must use retained source')):
+            self.assertEqual(self.start(), receipt)
+        self.assertEqual(receipt['binding']['project_source']['revision'], self.nomination_commit)
 
     def test_selected_identity_and_ordinary_creation_and_capture_controls(self):
         self.parked(0)
@@ -200,6 +255,10 @@ from tests.tools import test_connected_startup
 
 
 class JoinedNomination(test_connected_startup.ConnectedStartupCase):
+    def no_version_control(self):
+        # Nomination validates real Git objects; runtime remains deterministic.
+        pass
+
     capture_pair = NominationCase.capture_pair
     start_argv = NominationCase.start_argv
     start = NominationCase.start

@@ -251,8 +251,11 @@ def create_template_job(store, operations, *, request, derivation,
             # Select the source before task/manifest derivation: their frozen
             # identity must describe the same base the line will materialize.
             # Replays above keep the original snapshot, including old tasks.
-            project_source = (binding.source_binding(asked["request"]["project_uuid"], project_admission.source)
-                              if hasattr(binding, "source_binding") else None)
+            if nomination is not None:
+                project_source = project_admission.nomination_source(asked["request"].get("source_commit"))
+            else:
+                project_source = (binding.source_binding(asked["request"]["project_uuid"], project_admission.source)
+                                  if hasattr(binding, "source_binding") else None)
             derived, resolution = _resolved(asked, derivation, project_source=project_source)
             if project_source is not None:
                 derived["project_source"] = project_source
@@ -505,7 +508,7 @@ def _asked(request):
         required=("schema", "task", "source_selection", "scope",
                   "acceptance"),
         optional=("template", "overrides", "control", "verification",
-                  "labels", "implementation_worker", "work_route", "project_uuid", "capture", "eligible_profiles", "provider_diversity", "verification_profile"))
+                  "labels", "implementation_worker", "work_route", "project_uuid", "capture", "source_commit", "eligible_profiles", "provider_diversity", "verification_profile"))
     from . import verification_profiles
     versions = {verification_profiles.REQUEST_SCHEMA: templates.REQUEST_SCHEMA,
                 'baton.v12.project-job-request/2': PROJECT_REQUEST_SCHEMA,
@@ -540,6 +543,10 @@ def _asked(request):
             _refuse("start-work preserves captured objective and labels")
     elif "capture" in taken:
         _refuse("capture requires start-work request version")
+    if "source_commit" in taken:
+        if taken["schema"] != START_REQUEST_SCHEMA:
+            _refuse("source_commit requires start-work")
+        boundaries.text(taken["source_commit"], "exact nomination Git commit")
     task = boundaries.document(taken["task"], "a creation request's task",
                                required=("task_id", "statement", "job_id"),
                                optional=("submission_id",))
@@ -769,6 +776,7 @@ def _resolved(asked, derivation, held=None, *, project_source=None):
     request["schema"] = verification_profiles.REQUEST_SCHEMA if modern else templates.REQUEST_SCHEMA
     request.pop("project_uuid", None)
     request.pop("capture", None)
+    request.pop("source_commit", None)
     del request["source_selection"]
     request.pop("implementation_worker", None)
     request.pop("eligible_profiles", None)

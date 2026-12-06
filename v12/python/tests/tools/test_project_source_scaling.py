@@ -59,6 +59,46 @@ class ProjectSourceScaling(test_connected_startup.ConnectedStartupCase):
         manifest['manifest_digest'] = digest({k: v for k, v in manifest.items() if k != 'manifest_digest'})
         self.config['input_manifest'] = manifest
 
+    def test_successive_nominations_pin_distinct_commits_without_reconfiguration(self):
+        self.git_task(self.BASE)
+        held = self.deployment()
+        self.capture_pair()
+        first = self.start()
+        original = self.BASE
+        old_task = single_worker.job_task_reader(held['jobs'])(job_id=first['job_id'])
+        self.running(held, [first])
+        initial_starts = list(self.engine.starts)
+        (self.seed / 'project.txt').write_text('second nomination content\n')
+        self.git('-C', self.seed, 'commit', '-am', 'second nomination')
+        second_commit = self.git('-C', self.seed, 'rev-parse', 'HEAD')
+        options = dict(work=self.captures[0]['work_id'], job_id=str(uuid4()),
+                       request_file=str(Path(self.root, 'second.json')), source_commit=second_commit)
+        second = self.start(**options)
+        self.assertEqual(self.start(), first)
+        self.assertEqual(self.start(**options), second)
+        self.assertEqual(single_worker.job_task_reader(held['jobs'])(job_id=first['job_id']), old_task)
+        # Same installed instance; ordinary admission refresh discovers both Jobs.
+        # No bootstrap/reconfiguration/restart command or changed default is used.
+        self.adopted(held)
+        self.driven(held, second['job_id'])
+        for receipt, commit, content in ((first, original, 'original project\n'),
+                                         (second, second_commit, 'second nomination content\n')):
+            job = receipt['job_id']
+            self.assertEqual(receipt['binding']['project_source']['revision'], commit)
+            self.assertEqual(creation.project_source_of(held['jobs'], job)['revision'], commit)
+            frozen = single_worker.job_task_reader(held['jobs'])(job_id=job)
+            self.assertEqual(json.loads(frozen)['declared_base'], commit)
+            line = held['composed'].deployment.line_for(job)
+            self.assertEqual(line['declared_base'], commit)
+            self.assertEqual(self.git('-C', line['line_path'], 'rev-parse', 'HEAD'), commit)
+            self.assertEqual((Path(line['line_path']) / 'project.txt').read_text(), content)
+            for role in ('implementation', 'review'):
+                worker = next(w['operations']._worker for w in held['composed'].workers if w['role'] == role)
+                _, raw = worker._for_job(dict(job_id=job))
+                self.assertEqual(raw.decode(), frozen)
+        self.assertEqual(len(self.engine.starts), 2)
+        self.assertEqual(self.engine.starts[:1], initial_starts)
+
     def test_advanced_install_freezes_task_base_for_both_roles_and_restart(self):
         import claude_agent
 

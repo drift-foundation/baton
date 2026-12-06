@@ -371,3 +371,16 @@ start uncertainty, live execution, cleanup holds and unrelated unsettled episode
 It requires Python dependencies and Git, but no daemon or live provider. Focused
 prepared-interpreter coverage is `tests.tools.test_owner_phase_start.PrelaunchDone`
 and the existing owner completion/dependency tests in `tools-pure`.
+
+### Exact nomination commit smoke
+
+`sh v12/python/verify-nomination-commit.sh` exercises installed owner admission,
+real stores and Git repositories, immutable task delivery and worker checkouts.
+Engine and provider boundaries are deterministic fixtures; no live calls are made.
+It covers missing/invalid/unavailable pins, request conflicts, exact and interrupted
+replay, and successive nominations with different commits on one instance.
+It uses the worker interpreter and installed dependencies; prepared-interpreter
+focused coverage belongs to `tools-pure` and `job_manager`. Fixture response/output
+paths remain in private fixture roots, separate from the worker's `/baton/out`.
+Set `BATON_NOMINATION_SUMMARY` to retain its JSON accounting ledger beside the log
+and source identity. The smoke fails on required skips or never-started tests.

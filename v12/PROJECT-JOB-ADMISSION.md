@@ -58,10 +58,18 @@ selector file:
 
 ```text
 baton-v12-stack manager start-work --instance /absolute/instance.json --work FULL-WORK-ID \
-  --task "Implementation name" --work-scope v12 --test-scope v12/python/tests \
+  --source-commit FULL-GIT-COMMIT --task "Implementation name" --work-scope v12 --test-scope v12/python/tests \
   --acceptance "Observable result" --request-file /owner-storage/start.json
 baton-v12-stack work show --instance /absolute/instance.json --work FULL-WORK-ID
 ```
+
+Nomination requires `--source-commit`: a full lowercase Git commit object ID
+available in the registered project source. Branches, tags, abbreviated IDs,
+missing objects and omission refuse before Job or Work reservation. There is no
+installed-default or HEAD fallback. The receipt's `binding.project_source.revision`,
+the delivered task's `declared_base` and the worker checkout name the same commit.
+Different captured Works may select different commits on the same running instance;
+existing Job pins remain unchanged. Parked capture stores no revision.
 
 The original captured objective supplies the statement. There is no statement
 replacement, project reassignment, relabelling, or MANUAL mode on this operation.

@@ -341,6 +341,16 @@ MUST be preserved. Implementation and independent review receive that Work and
 project; nomination MUST NOT generate a replacement Work. Direct ordinary
 creation retains its existing behavior and historical receipts.
 
+Owner decision 2026-12-04 supersedes optional nomination pins: the caller MUST
+supply a full exact Git commit at nomination. Omitted, unresolved, unavailable
+commits and moving references MUST refuse before Job creation or Work reservation.
+Verify the commit in the registered project source, expose it in the owner receipt,
+and bind the identical commit in the task and worker checkout. Parked Work remains
+revision-free. Exact retries replay the original Job; changing the commit under
+the same request identity refuses. Successive nominations MAY select different
+commits without instance restart or reconfiguration; existing Job pins remain
+unchanged. The installed default and HEAD MUST NOT supply a nomination pin.
+
 The client MUST retain the Job UUID, full Authority/capture association and
 executable operands before dispatch. Direct and queued requests use the same
 instance ownership, permission checks and admission composition. The Job store
