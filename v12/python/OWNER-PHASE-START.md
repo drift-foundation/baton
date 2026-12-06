@@ -45,7 +45,7 @@ Every deliberate request uses a new operation ID and creates a fresh attempt on
 the same Job and Work. Retry the identical ID and operands after interruption;
 it returns the original receipt and attempt, including across restart and
 concurrent callers. A pending request fences ordinary scheduling until its exact
-retry completes. Never change operands under an existing operation ID. Committed
+retry completes or an explicit owner withdrawal finishes. Never change operands under an existing operation ID. Committed
 replay precedes runtime and deadline admission checks. New starts retain the
 original Job/stage clock origins and refuse expired, cancelled or fenced Jobs.
 They do not consume automatic correction rounds or grant additional budgets.
@@ -76,7 +76,8 @@ its attempt-bound inbox before its provider starts. It must apply and verify the
 correction under its normal contract; independent native review then receives
 that exact verified checkpoint.
 
-Read-only stage status includes `owner_starts`, `owner_start_pending`, fresh
+Read-only stage status includes `owner_starts`, `owner_start_pending`,
+`owner_start_history` (original intent, refusals and withdrawal), fresh
 attempt identity and ordinary state. Historical failures, results, approvals and
 verdicts remain recorded. An old publication approval cannot race a pending or
 completed same-Job Start into admitting a separate recovery successor.
@@ -98,3 +99,10 @@ credential, attribution, eligibility or Job-control holds. A separate gap remain
 this version has no durable provider-wide owner quarantine independent of an
 attempt reservation. Reservation release is not proof of provider eligibility.
 Adding that quarantine and its owner release policy requires separate work.
+
+An obsolete unadmitted selection can be permanently fenced with authenticated
+`withdraw-start --start-operation ORIGINAL --operation RECOVERY --reason TEXT`
+after explicit ordinary manual takeover. See [the installed recovery procedure](DEPLOYMENT.md#abandon-an-unadmitted-ordinary-start).
+Incomplete reconciliation continues to block scheduling and closure; completed
+withdrawal permits ordinary commented closure and archive, without restoring
+historical integration acceptance. Exact retries preserve the original receipt.

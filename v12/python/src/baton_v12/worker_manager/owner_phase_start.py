@@ -220,3 +220,66 @@ def discharge_review_gate(store, authority, selection, route, retention_policy_d
                                         retention_policy_digest=retention_policy_digest)
         return
     refuse('Start cannot discharge an unrelated or unresolved Work gate')
+
+
+def withdrawal_inventory(store, *, selection, attempt_ids):
+    """Read exact custody effects without validating mutable candidate bytes.
+
+    In particular an interrupted recovered freeze is not an absent prepare:
+    its preparing checkpoint and revoked writer remain a hold.
+    """
+    import json
+    line = inspect(store, authority_uuid=selection['actor']['authority_uuid'], work_id=selection['work_id'], attempt_ids=attempt_ids)
+    runtimes = [one for one in attempts.runtime_recovery_inventory(store)
+                if one['runtime']['assignment']['work_ref'] == dict(authority_uuid=selection['actor']['authority_uuid'], work_id=selection['work_id'])]
+    if any(one['attempt_id'] not in attempt_ids for one in runtimes):
+        refuse('withdrawal held: runtime outside the original Job history requires settlement')
+    prepared = store.operation_record('review-line.owner-start:' + selection['operation_id'])
+    prepared = None if prepared is None else json.loads(prepared['result'])
+    writers, checkpoints, recoveries = [], [], []
+    if line is not None:
+        writers = [review_cycles.writer_of(store, row['writer_id']) for row in store._connection.execute('SELECT writer_id FROM line_writers WHERE line_id=?', (line['line_id'],))]
+        if any(one['state'] == 'active' for one in writers):
+            refuse('withdrawal held: active writer requires custody settlement on ' + line['line_id'])
+        rows = store._connection.execute('SELECT checkpoint_id,state FROM line_checkpoints WHERE line_id=?', (line['line_id'],)).fetchall()
+        if line['state'] in ('writing', 'freezing') or any(one['state'] != 'frozen' for one in rows):
+            refuse('withdrawal held: incomplete checkpoint freeze requires custody settlement on ' + line['line_id'])
+        checkpoints = [review_cycles.checkpoint_of(store, one['checkpoint_id']) for one in rows]
+        for writer in writers:
+            recovery = store.operation_record(review_cycles.RECOVER_WRITER_KIND + ':' + writer['writer_id'])
+            if recovery is not None:
+                recoveries.append(dict(recovery))
+        if prepared is not None and any(prepared[key] != value for key, value in
+                (('line_id', line['line_id']), ('checkpoint_id', line['current_checkpoint_id']), ('state', line['state']))):
+            refuse('withdrawal held: prepared line or checkpoint drift')
+    elif prepared is not None and prepared['line_id'] is not None:
+        refuse('withdrawal held: prepared line is missing')
+    from ..contracts import digest
+    from . import implementation_recovery
+    adoption = store.operation_record(implementation_recovery.REVIEW_KIND + ':' + selection['operation_id'])
+    if implementation_recovery.of_operation(store, selection['operation_id']) is not None:
+        refuse('withdrawal held: retained implementation successor input requires custody settlement')
+    adopted_checkpoint = None
+    if adoption is not None:
+        if adoption['state'] != 'committed' or adoption['kind'] != implementation_recovery.REVIEW_KIND:
+            refuse('withdrawal held: adoption input has no committed custody binding')
+        retained = store.replay(adoption['operation_id'], adoption['signature'], kind=implementation_recovery.REVIEW_KIND)[1]
+        candidate = selection['candidate']
+        if (line is None or not candidate or candidate.get('correction') is not None
+                or any(retained[key] != selection[key] for key in ('operation_id', 'job_id', 'work_id', 'stage_id'))
+                or retained['authority_uuid'] != selection['actor']['authority_uuid'] or retained['line_id'] != line['line_id'] or retained['attempt_id'] != selection['attempt_id']
+                or retained['producer']['runtime_attempt_id'] != candidate['attempt_id']
+                or any(retained['evidence'][key] != candidate[key] for key in ('base', 'head'))):
+            refuse('withdrawal held: retained adoption input differs from the exact Start')
+        if line['current_checkpoint_id'] != retained['checkpoint_id']:
+            current = review_cycles.checkpoint_of(store, line['current_checkpoint_id'])
+            if (not current or current['writer_id'] != retained['producer']['writer_id'] or current['state'] != 'frozen'
+                    or any(current['evidence'][key] != candidate[key] for key in ('base', 'head'))
+                    or retained['producer']['based_checkpoint_id'] != retained['checkpoint_id']):
+                refuse('withdrawal held: adoption checkpoint drift')
+            adopted_checkpoint = current['checkpoint_id']
+    return dict(line=line, writers=writers, checkpoints=checkpoints, recovered_freezes=recoveries,
+                adoption_digest=digest(retained) if adoption is not None else None, adopted_checkpoint=adopted_checkpoint,
+                adoption_base_checkpoint=retained['checkpoint_id'] if adoption is not None else None,
+                preparation=prepared, runtimes=runtimes,
+                schema_version=store._connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0])

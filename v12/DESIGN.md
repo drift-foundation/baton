@@ -1500,6 +1500,32 @@ Deliberate owner Starts have their own journal operation kind and do not consume
 automatic correction rounds or continuation allowances. They introduce no counted
 allowance pool and do not modify historical controls, fences or limits.
 
+### Withdrawal of an unadmitted owner Start — approved 2026-12-02
+
+An authenticated owner with scoped `start-phase` authority and explicit ordinary
+manual takeover MAY permanently withdraw one exact unadmitted Start by original
+caller operation and Job. The approved [recovery contract](REFUSED-START-RECOVERY.md)
+is normative. A durable withdrawal intent fences that Start against admission in
+the same Job Store decision transaction. Shared instance ownership excludes
+cross-owner preparation/routing effects. A separate completion receipt requires
+accounting for all historical runtime, token, allocation, writer, checkpoint and
+routing effects. Preserve safe forward effects; uncertain effects hold. Never
+rerun checkpoint validation or launch the obsolete selection to abandon it.
+
+Incomplete withdrawal remains a scheduling, integration and closure blocker.
+Only the completed receipt removes this exact Start from effective pending
+selections. Retain original intent, inputs, refusals, attempts, verdicts and
+routing history. Retirement binds the Start operation and intent digest, never
+its prospective attempt ID. Admitted Starts cannot be withdrawn. Exact recovery
+replay returns the original receipt after restart, closure and archive; conflicting
+operands or competing recovery identities refuse. Retired Start replay cannot
+prepare, route, admit or dispatch. Reads expose withdrawal history without effects.
+
+Withdrawal neither closes the Job nor proves successful delivery. Existing
+commented owner closure and archive retain all guards and remain separate actions.
+No live repair, failed implementation resumption, research MANUAL change or new
+budget is implied.
+
 ## 13. Security, credentials and trust
 
 **SEC-1.** This v12 deployment uses trusted selected worker images with strict

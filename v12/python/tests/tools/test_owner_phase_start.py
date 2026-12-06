@@ -1683,7 +1683,7 @@ class FailedCodeRecovery(design_fixture.DesignApprovalCase):
     def worker_of(self, composed, role):
         return next(one['operations']._worker for one in composed.workers if one['worker_id'] == role + '-worker')
 
-    def test_document_depth_retained_review_start_with_design_scope_lists(self):
+    def failed_review_inputs(self):
         from baton_v12.job_manager import owner_phase_start, design_approval
         from tools import owner_phase_start as cli
         held = self.reviewed_design()
@@ -1722,6 +1722,13 @@ class FailedCodeRecovery(design_fixture.DesignApprovalCase):
             if argv[1] == 'ps' and argv[-1] == '{{.ID}}':
                 return engine.answer(stdout='')
             return original_engine(engine, argv, **kwargs)
+        return held, receipt, producer, candidate, evidence, candidate_file, reference, engine_run, compose
+
+    def test_document_depth_retained_review_start_with_design_scope_lists(self):
+        from baton_v12.job_manager import owner_phase_start, design_approval
+        from contextlib import redirect_stdout
+        from tools import stack_command, stopped_settlement, owner_phase_start as cli
+        held, receipt, producer, candidate, evidence, candidate_file, reference, engine_run, compose = self.failed_review_inputs()
         with mock.patch.object(type(self.engine), '__call__', engine_run), mock.patch.object(stopped_settlement, '_composed', side_effect=compose):
             output = io.StringIO()
             with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), redirect_stdout(output):
@@ -1743,6 +1750,88 @@ class FailedCodeRecovery(design_fixture.DesignApprovalCase):
         self.assertEqual(episodes.episodes_of(held.job, self.job_id + '/review'), history)
         self.assertEqual(len([r for r in owner_phase_start.selections(held.job, self.job_id) if r['operation_id'] == selected['operation_id']]), 1)
         self.assertEqual(design_approval.continuation(held.job, self.job_id)['receipt'], receipt)
+
+    def test_withdraw_refused_review_with_provider_and_mark_done(self):
+        from baton_v12.job_manager import owner_phase_start as start, scheduler, start_withdrawal, successful_done
+        from tools import owner_phase_start as cli, single_worker, stopped_settlement, start_withdrawal as withdrawal
+        from tools.manual_job import _owner_actor
+        held, _, producer, candidate, _, _, reference, engine_run, compose = self.failed_review_inputs()
+        selector = self.places['instance']
+        actor = _owner_actor(instance.read(selector), selector)
+        operands = dict(job_id=self.job_id, phase='review', operation_id='field-adoption', body='Review retained candidate',
+                        candidate=candidate, evidence=[reference], provider='claude')
+        with Authority.open(self.authority_path) as authority:
+            authority.grant_capability(actor['participant'], 'close', scope=authority.project_work(self.work)['scope'])
+            from baton_v12.job_manager import manual_takeover
+            manual_takeover.take(held.job, authority, self.job_id, operation_id='take-before-review', actor=actor)
+        pool = scheduler.active_pool_document(held.job)
+        workers = [dict(worker, provider='claude' if 'review' in worker['eligible_kinds'] else 'codex') for worker in pool['workers']]
+        original_manifest = single_worker._SingleWorker._adapter_manifest
+        def historical_manifest(worker, given, roots, stage, attempt_id):
+            if stage is not None and attempt_id == producer['attempt_id']:
+                given = dict(given, input_manifest=dict(given['input_manifest'], manifest_digest='sha256:' + '1' * 64))
+            return original_manifest(worker, given, roots, stage, attempt_id)
+        request = start.enqueue(held.job, selector, operands)
+        with mock.patch.object(scheduler, 'active_pool_document', return_value=dict(pool, workers=workers)), \
+                mock.patch.object(type(self.engine), '__call__', engine_run), mock.patch.object(stopped_settlement, '_composed', side_effect=compose), \
+                mock.patch.object(single_worker._SingleWorker, '_adapter_manifest', historical_manifest):
+            cli.answer_requests(held.job, held.control, clock=lambda: fixtures.NOW)
+        reason = start.request_answer(held.job, request)['refusal']['message']
+        self.assertIn('was recorded against input', reason)
+        self.assertEqual(len(start.pending(held.job, self.job_id)), 1)
+        parameters = dict(job_id=self.job_id, start_operation='field-adoption', operation_id='withdraw-field', reason='delivered independently', clock=lambda: fixtures.NOW)
+        with mock.patch.object(start_withdrawal, 'finish', side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            withdrawal._withdraw(selector, **parameters)
+        with Authority.open(self.authority_path) as authority:
+            done_args = dict(operation_id='94299c52-5ef8-47e9-96c2-d1b41a73a8a8', reason='verified deployment', actor=actor)
+            with self.assertRaisesRegex(ContractRefusal, 'pending'):
+                successful_done.mark(held.job, authority, held.control, self.job_id, **done_args)
+            result = withdrawal._withdraw(selector, **parameters)
+            self.assertEqual(result['state'], 'withdrawn', result.get('unresolved'))
+            self.assertEqual(result, withdrawal._withdraw(selector, **parameters))
+            self.assertEqual(result['effects']['takeover']['control_mode'], 'MANUAL')
+            self.assertEqual(start.pending(held.job, self.job_id), [])
+            done = successful_done.mark(held.job, authority, held.control, self.job_id, **done_args)
+            self.assertEqual(done['outcome'], 'success')
+            self.assertEqual(done, successful_done.mark(held.job, authority, held.control, self.job_id, **done_args))
+        self.assertEqual(start.request_answer(held.job, request)['refusal']['message'], reason)
+        self.assertEqual(episodes.live_of(held.job, self.job_id + '/implementation'), producer)
+        self.assertEqual(start.selections(held.job, self.job_id), [])
+
+    def test_withdraw_after_provider_switch_and_adopted_freeze(self):
+        from baton_v12.job_manager import owner_phase_start as start, scheduler
+        from baton_v12.worker_manager import owner_phase_start as custody
+        from tools import owner_phase_start as cli, stopped_settlement, start_withdrawal as withdrawal
+        from tools.manual_job import _owner_actor
+        held, _, producer, candidate, _, _, reference, engine_run, compose = self.failed_review_inputs()
+        selector = self.places['instance']
+        actor = _owner_actor(instance.read(selector), selector)
+        original = scheduler.role_assignment(held.job, self.job_id, 'review')['worker_id']
+        pool = scheduler.active_pool_document(held.job)
+        workers = [dict(worker, provider='claude' if worker['worker_id'] != original else 'codex') for worker in pool['workers']]
+        operands = dict(job_id=self.job_id, phase='review', operation_id='adopt-and-switch', body='Review retained candidate',
+                        candidate=candidate, evidence=[reference], provider='claude')
+        request = start.enqueue(held.job, selector, operands)
+        with mock.patch.object(scheduler, 'active_pool_document', return_value=dict(pool, workers=workers)), \
+                mock.patch.object(type(self.engine), '__call__', engine_run), mock.patch.object(stopped_settlement, '_composed', side_effect=compose), \
+                mock.patch.object(custody, 'prepare', side_effect=ContractRefusal('refused', 'precondition', 'stop after freeze')):
+            cli.answer_requests(held.job, held.control, clock=lambda: fixtures.NOW)
+        self.assertIn('stop after freeze', start.request_answer(held.job, request)['refusal']['message'])
+        changed = scheduler.role_assignment(held.job, self.job_id, 'review')['worker_id']
+        self.assertNotEqual(original, changed)
+        parameters = dict(job_id=self.job_id, start_operation='adopt-and-switch', operation_id='withdraw-switch', reason='superseded', clock=lambda: fixtures.NOW)
+        result = withdrawal._withdraw(selector, **parameters)
+        self.assertIn('restore the prior role binding', result['unresolved']['reason'])
+        scheduler.reassign(held.job, operation_id='restore-switch', job_id=self.job_id, role='review', worker_id=original, expected_worker_id=changed, actor=actor)
+        result = withdrawal._withdraw(selector, **parameters)
+        self.assertEqual(result['state'], 'withdrawn', result.get('unresolved'))
+        effects = result['effects']
+        self.assertTrue(effects['adoption_digest'])
+        self.assertEqual(effects['adopted_checkpoint'], self.line(held)['current_checkpoint_id'])
+        self.assertEqual(effects['provider_nomination']['worker_id'], changed)
+        self.assertEqual(effects['takeover']['control_mode'], 'MANUAL')
+        self.assertEqual(start.selections(held.job, self.job_id), [])
+        self.assertEqual(withdrawal._withdraw(selector, **parameters), result)
 
     def test_nine_worker_failed_code_keeps_approved_design_and_scope(self):
         from baton_v12.job_manager import design_approval, scheduler, sweep
@@ -1847,3 +1936,593 @@ class ExactInputs(unittest.TestCase):
                         {'line_path': str(repo), 'declared_base': head})
             self.assertFalse((repo / 'link').exists())
             self.assertEqual(git('-C', str(repo), 'status', '--porcelain'), '')
+
+
+class StartWithdrawal(unittest.TestCase):
+    """Disposable installed instance; no live provider, engine or field store."""
+    def setUp(self):
+        self.c = OwnerPhaseStart()
+        self.addCleanup(self.c.doCleanups)
+        self.c.setUp()
+        from tools.manual_job import _owner_actor
+        self.actor = _owner_actor(instance.read(self.c.places['instance']), self.c.places['instance'])
+        with Authority.open(self.c.authority_path) as authority:
+            authority.grant_capability(native.OWNER, 'close', scope=authority.project_work(self.c.work)['scope'])
+
+    def command(self, verb, *args):
+        out = io.StringIO()
+        self.assertEqual(job_manager.main([verb, '--instance', self.c.places['instance'], '--job', self.c.JOB_ID, *args],
+                                         clock=lambda: fixtures.NOW, stream=out), 0)
+        return json.loads(out.getvalue())
+
+    def take(self):
+        return self.command('take-manual-control', '--operation', 'take')
+
+    def withdraw(self, operation='withdraw', reason='obsolete diagnosis', target='diagnosis'):
+        return self.command('withdraw-start', '--start-operation', target, '--operation', operation, '--reason', reason)
+
+    def reserve(self, operation='diagnosis'):
+        from baton_v12.job_manager import owner_phase_start
+        with Authority.open(self.c.authority_path) as authority:
+            return owner_phase_start.request(self.c.job, authority, self.c.JOB_ID, 'implementation',
+                                             operation_id=operation, actor=self.actor)
+
+    def test_intent_only_replay_conflicts_and_prospective_id_reuse(self):
+        from baton_v12.job_manager import owner_phase_start, start_withdrawal
+        self.take()
+        selection = self.reserve()
+        receipt = self.withdraw()
+        self.assertEqual(receipt['state'], 'withdrawn', receipt)
+        self.assertEqual(owner_phase_start.pending(self.c.job, self.c.JOB_ID), [])
+        self.assertEqual(self.withdraw(), receipt)
+        operands = dict(job_id=self.c.JOB_ID, phase='implementation', operation_id='diagnosis', body=None, candidate=None, evidence=[])
+        with self.assertRaisesRegex(ContractRefusal, 'permanently fenced'):
+            owner_phase_start.enqueue(self.c.job, self.c.places['instance'], operands)
+        self.assertIsNone(self.c.job.operation_record(owner_phase_start.request_identity(operands)))
+        for changes in ({'reason': 'changed'}, {'operation': 'second'}, {'target': 'missing'}):
+            with self.assertRaises(ContractRefusal):
+                self.withdraw(**changes)
+        with self.assertRaisesRegex(ContractRefusal, 'permanently fenced'):
+            self.c.select(operation='diagnosis')
+        with self.assertRaisesRegex(ContractRefusal, 'different operands'):
+            self.c.select(operation='diagnosis', body='changed')
+        fresh = self.c.select(operation='fresh')
+        self.assertEqual(fresh['attempt_id'], selection['attempt_id'])
+        self.assertNotEqual(fresh['operation_id'], selection['operation_id'])
+        with self.assertRaisesRegex(ContractRefusal, 'permanently fenced'):
+            start_withdrawal.require_active(self.c.job, selection)
+        with self.assertRaisesRegex(ContractRefusal, 'admitted'):
+            self.withdraw(operation='admitted-recovery', target='fresh')
+        self.assertEqual(self.c.select(operation='fresh'), fresh)
+        self.assertEqual(len(self.c.engine.starts), 0)
+
+    def test_manual_authentication_contract_and_reason_guards(self):
+        from baton_v12.job_manager import start_withdrawal
+        self.reserve()
+        with self.assertRaisesRegex(ContractRefusal, 'take-manual-control'):
+            self.withdraw()
+        self.take()
+        for reason in ('', ' \n', 'x' * 1001):
+            with self.assertRaisesRegex(ContractRefusal, 'reason'):
+                self.withdraw(reason=reason)
+        with mock.patch('tools.manual_job.os.geteuid', return_value=-1):
+            with self.assertRaises(ContractRefusal):
+                self.withdraw()
+        with Authority.open(self.c.authority_path) as authority:
+            with self.assertRaisesRegex(ContractRefusal, 'unsupported'):
+                start_withdrawal.reserve(self.c.job, authority, job_id=self.c.JOB_ID, start_operation='diagnosis',
+                    operation_id='withdraw', reason='obsolete', actor=self.actor, contract='future')
+            authority.revoke_capability(native.OWNER, 'start-phase', scope=authority.project_work(self.c.work)['scope'])
+        with self.assertRaisesRegex(ContractRefusal, 'start-phase authority'):
+            self.withdraw()
+
+    def test_partial_prepare_assignment_route_and_lost_final_reply(self):
+        from baton_v12.job_manager import owner_phase_start, start_withdrawal
+        from baton_v12.worker_manager import owner_phase_start as custody
+        self.take()
+        original = custody.prepare
+        def interrupted(*args, **kw):
+            original(*args, **kw)
+            raise RuntimeError('after preparation')
+        with mock.patch.object(custody, 'prepare', side_effect=interrupted):
+            with self.assertRaisesRegex(RuntimeError, 'after preparation'):
+                self.c.select(operation='diagnosis')
+        receipt = self.withdraw()
+        self.assertEqual(receipt['state'], 'withdrawn', receipt)
+        self.assertEqual(receipt['effects']['preparation'], {'line_id': None})
+        with mock.patch.object(owner_phase_start, 'admit', side_effect=RuntimeError('after Authority route')):
+            with self.assertRaises(RuntimeError):
+                self.c.select(operation='routed')
+        real_finish = start_withdrawal.finish
+        def lost(*args):
+            real_finish(*args)
+            raise RuntimeError('lost final reply')
+        with mock.patch.object(start_withdrawal, 'finish', side_effect=lost):
+            with self.assertRaisesRegex(RuntimeError, 'lost final reply'):
+                self.withdraw(operation='withdraw-routed', target='routed')
+        # Command reopens stores. Final replay must not consult mutable custody.
+        with mock.patch.object(start_withdrawal, 'inventory', side_effect=AssertionError('repeated effects')):
+            done = self.withdraw(operation='withdraw-routed', target='routed')
+        self.assertEqual(done['state'], 'withdrawn')
+        self.assertIsNotNone(done['effects']['routing'])
+        self.assertIsNotNone(done['effects']['assignment_operand'])
+        self.assertEqual(len(self.c.engine.starts), 0)
+
+    def test_pending_fence_restart_holds_closure_and_retains_original_reason(self):
+        from baton_v12.job_manager import owner_phase_start, start_withdrawal
+        self.take()
+        self.reserve()
+        with mock.patch.object(start_withdrawal, 'inventory', side_effect=ContractRefusal('refused', 'precondition', 'custody freeze unresolved')):
+            pending = self.withdraw(reason='  exact reason\n')
+        self.assertEqual(pending['state'], 'withdrawal-pending')
+        self.assertIn('custody freeze', pending['unresolved']['reason'])
+        self.assertTrue(owner_phase_start.pending(self.c.job, self.c.JOB_ID))
+        with self.assertRaisesRegex(ContractRefusal, 'permanently fenced'):
+            self.c.select(operation='diagnosis')
+        with self.assertRaises(ContractRefusal):
+            self.withdraw(operation='competing', reason='  exact reason\n')
+        # Each installed invocation opens fresh stores; the same fence resumes.
+        done = self.withdraw(reason='  exact reason\n')
+        self.assertEqual(done['state'], 'withdrawn', done)
+        self.assertEqual(done['recorded_at'], pending['recorded_at'])
+        self.assertEqual(done['reason'], '  exact reason\n')
+
+    def test_queue_retirement_preserves_old_refusals_and_never_retries(self):
+        from baton_v12.job_manager import owner_phase_start, start_withdrawal
+        from tools import owner_phase_start as start_command, start_withdrawal as command
+        self.take()
+        selection = self.reserve()
+        operands = dict(job_id=self.c.JOB_ID, phase='implementation', operation_id='diagnosis', body=None, candidate=None, evidence=[])
+        original = owner_phase_start.enqueue(self.c.job, self.c.places['instance'], operands)
+        refusal = {'refusal': dict(category='refused', code='precondition', message='original checkpoint refusal')}
+        owner_phase_start.answer_request(self.c.job, original, refusal)
+        retry = owner_phase_start.enqueue(self.c.job, self.c.places['instance'], operands)
+        request = start_withdrawal.enqueue(self.c.job, self.c.places['instance'], dict(job_id=self.c.JOB_ID, start_operation='diagnosis', operation_id='withdraw', reason='obsolete diagnosis'))
+        command.answer_requests(self.c.job, self.c.control, clock=lambda: fixtures.NOW)
+        done = start_withdrawal.request_answer(self.c.job, request)['receipt']
+        self.assertEqual(done['state'], 'withdrawn', done)
+        self.assertEqual(owner_phase_start.request_answer(self.c.job, original), refusal)
+        self.assertIn('withdrawn', owner_phase_start.request_answer(self.c.job, retry)['refusal']['message'])
+        for _ in range(2):
+            with self.assertRaisesRegex(ContractRefusal, 'permanently fenced'):
+                owner_phase_start.enqueue(self.c.job, self.c.places['instance'], operands)
+            start_command.answer_requests(self.c.job, self.c.control, clock=lambda: fixtures.NOW)
+        self.assertEqual(owner_phase_start.queued(self.c.job), [])
+        self.assertEqual(owner_phase_start.selections(self.c.job, self.c.JOB_ID), [])
+        self.assertEqual(start_withdrawal.views(self.c.job, self.c.JOB_ID)[0]['answers'][0]['answer'], refusal)
+        self.assertEqual(len(self.c.engine.starts), 0)
+
+    def test_real_checkpoint_refusal_abandoned_without_validation_then_close_archive(self):
+        self._refused_review_then_close_archive(historical_inputs=False)
+
+    def test_manual_historical_candidate_mismatch_withdraws_then_closes(self):
+        self._refused_review_then_close_archive(historical_inputs=True)
+
+    def _refused_review_then_close_archive(self, *, historical_inputs):
+        # Keep the richer original fixture's accepted checkpoint, but use an
+        # ordinary UUID because the closure contract requires one. Its internal
+        # phase helpers intentionally use job-a, so build through the closure
+        # fixture with the configured UUID and fail the actual producer instead.
+        from tests.tools import test_owner_commented_closure as closure_fixture
+        from baton_v12.job_manager import owner_phase_start, projection, start_withdrawal, sweep
+        from baton_v12.worker_manager import review_cycles
+        case = closure_fixture.OwnerCommentedClosure()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        c = case.c
+        real_engine = type(c.engine).__call__
+        def filtered(engine, argv, **kwargs):
+            if argv[1] == 'ps' and any(str(word).startswith('name=') for word in argv):
+                return engine.answer(stdout='')
+            return real_engine(engine, argv, **kwargs)
+        self.enterContext(mock.patch.object(type(c.engine), '__call__', filtered))
+        # Produce a checkpoint, then a failed review (missing report).
+        c.reconnect()
+        c.drive(c.job, c.ops, 'implementation', 'waiting')
+        producer = c.only_attempt(c.ops, 'implementation')
+        self.assertEqual(c.turn(c.control, 'implementation', producer, c.mounted(c.ops, 'implementation', producer), edits={'harness.py': "print('candidate')\n"}), 0)
+        c.drive(c.job, c.ops, 'review', 'waiting')
+        reviewer = c.only_attempt(c.ops, 'review')
+        self.assertEqual(c.turn(c.control, 'review', reviewer, c.mounted(c.ops, 'review', reviewer)), 0)
+        for _ in range(10):
+            sweep(c.job, c.ops, now=fixtures.NOW)
+        c.ops.close()
+        c.settle_exact(reviewer)
+        case.take()
+        from baton_v12.worker_manager import attempts
+        writer = review_cycles.writer_for_attempt(c.control, attempt_id=producer, generation=attempts.assignment_of(c.control, producer)['generation'])
+        line = review_cycles.line_of(c.control, writer['line_id'])
+        checkpoint = review_cycles.checkpoint_of(c.control, line['current_checkpoint_id'])
+        if historical_inputs:
+            # A legacy intent retains historical candidate operands. The actual
+            # custody owner rejects them before preparation or Authority routing.
+            from baton_v12.contracts import digest_of_bytes
+            correction = Path(c.root, 'historical-correction.patch')
+            correction.write_text('retained historical correction input\n')
+            reference = dict(path=str(correction), digest=digest_of_bytes(correction.read_bytes()))
+            candidate = dict(attempt_id=producer, base=c.base, head=c.base,
+                             correction=dict(reference, text=correction.read_text()))
+            with Authority.open(c.authority_path) as authority:
+                selection = owner_phase_start.request(c.job, authority, c.JOB_ID, 'review',
+                    operation_id='diagnosis', actor=case.actor, candidate=candidate)
+            operands = dict(job_id=c.JOB_ID, phase='review', operation_id='diagnosis', body=None,
+                            candidate=dict(candidate, correction=reference), evidence=[])
+            queued = owner_phase_start.enqueue(c.job, c.places['instance'], operands)
+            from tools import owner_phase_start as start_command
+            start_command.answer_requests(c.job, c.control, clock=lambda: fixtures.NOW)
+            refusal = owner_phase_start.request_answer(c.job, queued)
+            self.assertIn('selected candidate differs from the retained checkpoint', refusal['refusal']['message'])
+            self.assertIsNone(c.control.operation_record('review-line.owner-start:' + selection['operation_id']))
+            with Authority.open(c.authority_path) as authority:
+                self.assertIsNone(authority.operation_result(selection['operation_id']))
+            correction.unlink()  # Withdrawal must not reopen historical inputs.
+        else:
+            # Dirty retained bytes trigger the real source-profile validation.
+            Path(line['line_path'], 'harness.py').write_text('obsolete diagnosis bytes\n')
+            with self.assertRaises(Exception):
+                c.select('review', 'diagnosis')
+        [selection] = owner_phase_start.pending(c.job, c.JOB_ID)
+        with self.assertRaises(ContractRefusal):
+            case.close()
+        before = episodes.episodes_of(c.job, c.JOB_ID + '/review')
+        starts = list(c.engine.starts)
+        done = case.command('withdraw-start', '--start-operation', 'diagnosis', '--operation', 'withdraw', '--reason', 'fix reported landed at 24d36314; obsolete diagnosis')
+        self.assertEqual(done['state'], 'withdrawn', done)
+        self.assertEqual(done['intent_digest'], start_withdrawal.views(c.job, c.JOB_ID)[0]['intent_digest'])
+        self.assertEqual(episodes.episodes_of(c.job, c.JOB_ID + '/review'), before)
+        self.assertEqual(c.engine.starts, starts)
+        self.assertTrue(start_withdrawal.views(c.job, c.JOB_ID)[0]['refusals'])
+        comment = "Diagnosis no longer needed; unadmitted review withdrawn. Original refusal and execution history retained."
+        closed = case.close(comment=comment)
+        case.command('archive-job', '--operation', 'archive')
+        self.assertTrue(case.status()['jobs'][0]['archived'])
+        self.assertEqual(case.command('withdraw-start', '--start-operation', 'diagnosis', '--operation', 'withdraw', '--reason', 'fix reported landed at 24d36314; obsolete diagnosis'), done)
+        self.assertEqual(case.close(comment=comment), closed)
+        case.command('restore-job', '--operation', 'restore')
+        self.assertFalse(case.status()['jobs'][0]['archived'])
+        self.assertEqual(review_cycles.checkpoint_of(c.control, checkpoint['checkpoint_id']), checkpoint)
+        if historical_inputs:
+            self.assertEqual(owner_phase_start.request_answer(c.job, queued), refusal)
+            self.assertEqual(done['selection']['candidate'], candidate)
+            with self.assertRaisesRegex(ContractRefusal, 'permanently fenced'):
+                owner_phase_start.enqueue(c.job, c.places['instance'], operands)
+        else:
+            self.assertEqual(Path(line['line_path'], 'harness.py').read_text(), 'obsolete diagnosis bytes\n')
+        from tools import job_viewer
+        out = io.StringIO()
+        job_viewer.main(['--job', c.JOB_ID], source=case.status, stream=out)
+        for text in ('withdrawn', '24d36314', 'CLOSED', 'Original Start failure'):
+            self.assertIn(text, out.getvalue())
+
+    def test_two_connections_decide_both_admission_race_winners(self):
+        import concurrent.futures
+        import threading
+        from baton_v12.job_manager import JobStore, owner_phase_start, start_withdrawal
+        from baton_v12.worker_manager import ControlStore
+        self.take()
+        for winner in ('withdrawal', 'admission'):
+            target = 'race-' + winner
+            with mock.patch.object(owner_phase_start, 'admit', side_effect=RuntimeError('before admission commit')):
+                with self.assertRaises(RuntimeError):
+                    self.c.select(operation=target)
+            [selection] = owner_phase_start.pending(self.c.job, self.c.JOB_ID)
+            barrier, committed = threading.Barrier(2), threading.Event()
+            def contender(which):
+                with JobStore.open(self.c.job_path, authority_uuid=self.c.config['authority_uuid'], incarnation=which, clock=lambda: fixtures.NOW) as jobs, \
+                        ControlStore.open_readonly(self.c.control_path, incarnation=which, clock=lambda: fixtures.NOW) as control, \
+                        Authority.open_readonly(self.c.authority_path) as authority:
+                    original = jobs.transact
+                    def ordered(operation, kind, signature, act):
+                        if kind == (owner_phase_start.KIND if which == 'admission' else start_withdrawal.INTENT):
+                            barrier.wait(timeout=10)
+                            if which != winner:
+                                self.assertTrue(committed.wait(10))
+                            try:
+                                return original(operation, kind, signature, act)
+                            finally:
+                                if which == winner:
+                                    committed.set()
+                        return original(operation, kind, signature, act)
+                    with mock.patch.object(jobs, 'transact', side_effect=ordered):
+                        try:
+                            if which == 'admission':
+                                return owner_phase_start.admit(jobs, control, authority, selection)
+                            return start_withdrawal.reserve(jobs, authority, job_id=self.c.JOB_ID, start_operation=target,
+                                operation_id=target + '-withdraw', reason='obsolete diagnosis', actor=self.actor)
+                        except ContractRefusal as error:
+                            return str(error)
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                futures = {which: pool.submit(contender, which) for which in ('admission', 'withdrawal')}
+                answers = {which: future.result(timeout=20) for which, future in futures.items()}
+            self.assertIsInstance(answers[winner], dict, answers)
+            self.assertIsInstance(answers['admission' if winner == 'withdrawal' else 'withdrawal'], str, answers)
+            if winner == 'withdrawal':
+                self.assertIn('permanently fenced', answers['admission'])
+                self.assertEqual(self.withdraw(operation=target + '-withdraw', target=target)['state'], 'withdrawn')
+            else:
+                self.assertIn('admitted', answers['withdrawal'])
+                self.assertEqual(self.c.select(operation=target), answers['admission'])
+        self.assertEqual(len(self.c.engine.starts), 0)
+
+    def test_two_installed_withdrawal_clients_converge(self):
+        import subprocess
+        import sys
+        self.take()
+        self.reserve()
+        code = 'from tools import job_manager; from tests.job_manager import fixtures; import sys; raise SystemExit(job_manager.main(sys.argv[1:], clock=lambda: fixtures.NOW))'
+        args = [sys.executable, '-B', '-c', code, 'withdraw-start', '--instance', self.c.places['instance'],
+                '--job', self.c.JOB_ID, '--start-operation', 'diagnosis', '--operation', 'withdraw', '--reason', 'obsolete diagnosis']
+        from baton_v12.worker_manager import workspaces
+        while (guard := workspaces.held_manager_instance(self.c.config['workspace_storage'])) is not None:
+            guard.release()
+        children = [subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+        for child in children:
+            self.addCleanup(lambda child=child: child.poll() is None and child.kill())
+        answers = []
+        for child in children:
+            out, err = child.communicate(timeout=20)
+            self.assertEqual(child.returncode, 0, err)
+            answers.append(json.loads(out))
+        self.assertEqual(answers[0], answers[1])
+        self.assertEqual(answers[0], self.withdraw())
+
+    def test_real_recovered_freeze_cuts_hold_or_retain_without_resuming(self):
+        from baton_v12.job_manager import owner_phase_start, start_withdrawal
+        from baton_v12.worker_manager import attempts, review_cycles
+        # A never-released implementation writer with positive cessation.
+        attempt = self.c.stopped_field('implementation')
+        self.c.settle_exact(attempt, phase='implementation')
+        self.take()
+        original = review_cycles.freeze_unreleased_recovered_checkpoint
+        def after_freeze(*args, **kw):
+            original(*args, **kw)
+            raise RuntimeError('after recovered freeze')
+        with mock.patch.object(review_cycles, 'freeze_unreleased_recovered_checkpoint', side_effect=after_freeze):
+            with self.assertRaisesRegex(RuntimeError, 'after recovered freeze'):
+                self.c.select(operation='diagnosis')
+        fixed = attempts.assignment_of(self.c.control, attempt)
+        writer = review_cycles.writer_for_attempt(self.c.control, attempt_id=attempt, generation=fixed['generation'])
+        line = review_cycles.line_of(self.c.control, writer['line_id'])
+        checkpoint = review_cycles.checkpoint_of(self.c.control, line['current_checkpoint_id'])
+        done = self.withdraw()
+        self.assertEqual(done['state'], 'withdrawn', done)
+        self.assertIsNone(done['effects']['preparation'])
+        self.assertTrue(done['effects']['recovered_freezes'])
+        self.assertEqual(review_cycles.checkpoint_of(self.c.control, checkpoint['checkpoint_id']), checkpoint)
+        self.assertEqual(len(self.c.engine.starts), 1)
+
+    def test_review_gate_partial_route_holds_and_completed_discharge_is_retained(self):
+        from baton_v12.job_manager import owner_phase_start
+        from baton_v12.worker_manager import intake, owner_phase_start as custody
+        self.c.completed_review('rejected')
+        self.take()
+        real = custody.discharge_review_gate
+        # The cut follows route-held but precedes its owning cleanup discharge.
+        with mock.patch.object(intake, 'discharge_quiescence_gate', side_effect=RuntimeError('after held route')):
+            with self.assertRaisesRegex(RuntimeError, 'after held route'):
+                self.c.select('review', operation='diagnosis')
+        pending = self.withdraw()
+        self.assertEqual(pending['state'], 'withdrawal-pending', pending)
+        self.assertIn('gate', pending['unresolved']['reason'])
+        with self.assertRaisesRegex(ContractRefusal, 'permanently fenced'):
+            self.c.select('review', operation='diagnosis')
+        # Withdrawal itself grants no discharge authority. Use the already
+        # selected exact runtime settlement owner's ordinary operation.
+        selected = owner_phase_start.pending(self.c.job, self.c.JOB_ID)[0]
+        from baton_v12.worker_manager import attempts, AuthorityPort
+        from baton_v12.authority import claim_signature
+        from tools import single_worker
+        prior = next(one for key, one in selected['prior'].items() if key.endswith('/review'))
+        fixed = attempts.assignment_of(self.c.control, prior['attempt_id'])
+        with Authority.open(self.c.authority_path) as authority:
+            port = AuthorityPort(single_worker._AuthoritySession(authority.session(fixed['participant'])), claim_signature)
+            intake.discharge_quiescence_gate(self.c.control, port, attempt_id=prior['attempt_id'], retention_policy_digest=self.c.config['retention_policy_digest'])
+        done = self.withdraw()
+        self.assertEqual(done['state'], 'withdrawn', done)
+        self.assertIsNotNone(done['effects']['held_routing'])
+        self.assertIsNone(done['effects']['authority']['gate'])
+
+    def test_active_writer_and_interrupted_freeze_remain_held(self):
+        from baton_v12.worker_manager import owner_phase_start as custody, review_cycles
+        from baton_v12.job_manager import owner_phase_start
+        attempt = self.c.stopped_field('implementation')
+        self.c.settle_exact(attempt, phase='implementation')
+        self.take()
+        with mock.patch.object(review_cycles, '_freeze_checkpoint', side_effect=RuntimeError('freeze interrupted')):
+            with self.assertRaisesRegex(RuntimeError, 'freeze interrupted'):
+                self.c.select(operation='diagnosis')
+        before = [dict(row) for row in self.c.control._connection.execute('SELECT * FROM line_checkpoints')]
+        done = self.withdraw()
+        self.assertEqual(done['state'], 'withdrawal-pending', done)
+        self.assertIn('incomplete checkpoint freeze', done['unresolved']['reason'])
+        self.assertTrue(owner_phase_start.pending(self.c.job, self.c.JOB_ID))
+        self.assertEqual([dict(row) for row in self.c.control._connection.execute('SELECT * FROM line_checkpoints')], before)
+        with self.assertRaisesRegex(ContractRefusal, 'permanently fenced'):
+            self.c.select(operation='diagnosis')
+        self.assertEqual(self.withdraw(), done)
+        self.assertEqual(len(self.c.engine.starts), 1)
+
+    def test_missing_runtime_token_and_cleanup_observations_hold_without_effects(self):
+        from copy import deepcopy
+        from baton_v12.worker_manager import attempts, owner_phase_start as custody
+        from baton_v12.job_manager import owner_phase_start, start_withdrawal
+        attempt = self.c.stopped_field('implementation')
+        self.c.settle_exact(attempt, phase='implementation')
+        self.take()
+        with mock.patch.object(custody, 'prepare', side_effect=RuntimeError('before freeze')):
+            with self.assertRaises(RuntimeError):
+                self.c.select(operation='diagnosis')
+        pending = self.withdraw()
+        self.assertEqual(pending['state'], 'withdrawal-pending')
+        self.assertIn('active writer', pending['unresolved']['reason'])
+        real = attempts.runtime_recovery_inventory(self.c.control)
+        for field, value in [('token', None), ('execution_runtime', 'running'), ('cleanup', 'pending')]:
+            observed = deepcopy(real)
+            selected = next(one for one in observed if one['attempt_id'] == attempt)
+            if field == 'token':
+                selected[field] = value
+            else:
+                selected['runtime'][field] = value
+            # Fault injection at the custody read boundary: no fake receipt.
+            with mock.patch.object(attempts, 'runtime_recovery_inventory', return_value=observed):
+                held = self.withdraw()
+            self.assertEqual(held['state'], 'withdrawal-pending')
+            self.assertIn('positive cessation', held['unresolved']['reason'])
+        self.assertEqual(attempts.runtime_recovery_inventory(self.c.control), real)
+        self.assertEqual(len(self.c.engine.starts), 1)
+
+    def test_new_foreign_assignment_and_stale_route_hold(self):
+        from baton_v12.job_manager import start_withdrawal
+        self.take()
+        self.reserve()
+        # A real claim after an old intent must not be mistaken for no effects.
+        with Authority.open(self.c.authority_path) as authority:
+            worker = next(one for one in self.c.composed_document(line_declared_base=self.c.base)['workers'] if one['role'] == 'implementation')
+            authority.session(worker['deployment']['participant']).claim({'work_id': self.c.work, 'operation_id': 'foreign-claim'})
+        pending = self.withdraw()
+        self.assertEqual(pending['state'], 'withdrawal-pending', pending)
+        self.assertIn('no accounted runtime cessation', pending['unresolved']['reason'])
+        self.assertEqual(len(self.c.engine.starts), 0)
+
+    def test_pending_blocks_stale_scheduler_and_closure_even_after_restart(self):
+        from tests.tools import test_owner_commented_closure as closure_fixture
+        from baton_v12.job_manager import owner_phase_start, scheduler, projection, start_withdrawal
+        case = closure_fixture.OwnerCommentedClosure()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        c = case.c
+        case.take()
+        c.reconnect()
+        stage = projection.stage_states(c.job, c.ops)[c.JOB_ID + '/implementation']['attempt']
+        c.ops.close()
+        with Authority.open(c.authority_path) as authority:
+            owner_phase_start.request(c.job, authority, c.JOB_ID, 'implementation', operation_id='diagnosis', actor=case.actor)
+        with mock.patch.object(start_withdrawal, 'finish', side_effect=RuntimeError('before final commit')):
+            with self.assertRaisesRegex(RuntimeError, 'before final commit'):
+                case.command('withdraw-start', '--start-operation', 'diagnosis', '--operation', 'withdraw', '--reason', 'obsolete')
+        with self.assertRaisesRegex(ContractRefusal, 'Start is pending'):
+            case.close()
+        with self.assertRaisesRegex(ContractRefusal, 'Start is pending'):
+            scheduler.reserve(c.job, stage)
+        done = case.command('withdraw-start', '--start-operation', 'diagnosis', '--operation', 'withdraw', '--reason', 'obsolete')
+        self.assertEqual(done['state'], 'withdrawn')
+        case.close()
+        with self.assertRaises(ContractRefusal):
+            c.select(operation='late-start')
+        self.assertEqual(len(c.engine.starts), 0)
+
+    def test_retirement_cannot_restore_old_acceptance_or_win_an_integration_race(self):
+        from baton_v12.job_manager import job_integration
+        from baton_v12.worker_manager import review_cycles
+        from baton_v12.integration.ordinary_proof import GitProofAdapter
+        old = self.c.completed_review('accepted')
+        self.take()
+        self.c.reconnect()
+        adapter = GitProofAdapter(self.c.control, repository=review_cycles.line_of(self.c.control, old['line_id'])['line_path'])
+        original = adapter.prove
+        launches = len(self.c.engine.starts)
+        def retire_during_proof(*args):
+            proof = original(*args)
+            self.reserve()
+            self.assertEqual(self.withdraw()['state'], 'withdrawn')
+            return proof
+        with mock.patch.object(adapter, 'prove', side_effect=retire_during_proof):
+            with self.assertRaisesRegex(ContractRefusal, 'historical integration acceptance'):
+                job_integration.record(self.c.job, self.c.JOB_ID, candidate=old['head_object'],
+                    target={'commit': old['head_object'], 'tree': old['tree_object']}, actor=self.actor,
+                    operations=self.c.ops, control=self.c.control, adapter=adapter)
+        self.assertIsNone(job_integration.receipt_of(self.c.job, self.c.JOB_ID))
+        with self.assertRaisesRegex(ContractRefusal, 'historical integration acceptance'):
+            job_integration.accepted_candidate(self.c.job, self.c.JOB_ID, self.c.ops, self.c.control)
+        self.assertEqual(len(self.c.engine.starts), launches)
+        self.c.ops.close()
+        fresh = self.c.select('review', 'fresh-after-withdrawal')
+        self.c.reconnect()
+        self.c.drive(self.c.job, self.c.ops, 'review', 'waiting')
+        self.c.finish_review(fresh['attempt_id'], 'accepted')
+        self.assertIsNotNone(job_integration.accepted_candidate(self.c.job, self.c.JOB_ID, self.c.ops, self.c.control))
+
+    def test_prepared_checkpoint_and_deleted_eligibility_are_retained(self):
+        from baton_v12.worker_manager import owner_phase_start as custody, review_cycles
+        old = self.c.completed_review('accepted')
+        self.take()
+        with mock.patch.object(custody, 'discharge_review_gate', side_effect=RuntimeError('after committed preparation')):
+            with self.assertRaisesRegex(RuntimeError, 'after committed preparation'):
+                self.c.select('review', 'diagnosis')
+        line = review_cycles.line_of(self.c.control, old['line_id'])
+        checkpoint = review_cycles.checkpoint_of(self.c.control, line['current_checkpoint_id'])
+        self.assertIsNone(review_cycles.integration_checkpoint(self.c.control, line['line_id']))
+        result = self.withdraw()
+        self.assertEqual(result['state'], 'withdrawn', result)
+        self.assertEqual(result['effects']['preparation']['state'], 'review-ready')
+        self.assertEqual(review_cycles.line_of(self.c.control, line['line_id']), line)
+        self.assertEqual(review_cycles.checkpoint_of(self.c.control, checkpoint['checkpoint_id']), checkpoint)
+        self.assertIsNone(review_cycles.integration_checkpoint(self.c.control, line['line_id']))
+        self.assertEqual(review_cycles.verdict_of(self.c.control, old['verdict_id'])['disposition'], 'accepted')
+
+    def test_legacy_checkpoint_refusal_reconstructs_only_original_owner_records(self):
+        from baton_v12.job_manager import owner_phase_start, start_withdrawal
+        from baton_v12.worker_manager import owner_phase_start as custody, review_cycles
+        old = self.c.completed_review('accepted')
+        self.take()
+        selection = self.reserve()
+        line = review_cycles.line_of(self.c.control, old['line_id'])
+        Path(line['line_path'], 'harness.py').write_text('dirty obsolete candidate\n')
+        profile = stage_execution._profile_of(self.c.composed_document(line_declared_base=self.c.base), None)
+        # The predecessor journal had an intent but no additive observation.
+        self.assertIsNone(start_withdrawal.record(self.c.job, selection['operation_id'] + ':observation'))
+        operands = dict(job_id=self.c.JOB_ID, phase='implementation', operation_id='diagnosis', body=None, candidate=None, evidence=[])
+        queued = owner_phase_start.enqueue(self.c.job, self.c.places['instance'], operands)
+        with self.assertRaises(Exception) as refused:
+            custody.prepare(self.c.control, selection=selection, profile=profile, retention_policy_digest=self.c.config['retention_policy_digest'])
+        answer = {'refusal': dict(category='integrity', code='digest', message=str(refused.exception))}
+        owner_phase_start.answer_request(self.c.job, queued, answer)
+        result = self.withdraw()
+        self.assertEqual(result['state'], 'withdrawn', result)
+        self.assertEqual(owner_phase_start.request_answer(self.c.job, queued), answer)
+        self.assertEqual(Path(line['line_path'], 'harness.py').read_text(), 'dirty obsolete candidate\n')
+
+    def test_deleted_input_files_and_changed_start_operands_cannot_revive_retirement(self):
+        from baton_v12.contracts import digest_of_bytes
+        from baton_v12.worker_manager import owner_phase_start as custody
+        self.take()
+        path = Path(self.c.root, 'obsolete-evidence.txt')
+        path.write_text('retained exact evidence\n')
+        evidence = [{'path': str(path), 'digest': digest_of_bytes(path.read_bytes())}]
+        with mock.patch.object(custody, 'prepare', side_effect=RuntimeError('before preparation')):
+            with self.assertRaises(RuntimeError):
+                self.c.select(operation='diagnosis', evidence=evidence)
+        path.unlink()
+        done = self.withdraw()
+        self.assertEqual(done['state'], 'withdrawn')
+        self.assertEqual(done['selection']['evidence'][0]['text'], 'retained exact evidence\n')
+        with self.assertRaisesRegex(ContractRefusal, 'permanently fenced'):
+            self.c.select(operation='diagnosis', evidence=evidence)
+        with self.assertRaisesRegex(ContractRefusal, 'different operands'):
+            self.c.select(operation='diagnosis', evidence=[])
+        self.assertEqual(len(self.c.engine.starts), 0)
+
+    def test_frozen_assignment_and_lost_queue_answer_replay_without_routing(self):
+        from baton_v12.authority.core import Core
+        from baton_v12.job_manager import start_withdrawal
+        from tools import start_withdrawal as command
+        self.take()
+        with mock.patch.object(Core, 'start_phase', side_effect=RuntimeError('before Authority route')):
+            with self.assertRaisesRegex(RuntimeError, 'before Authority route'):
+                self.c.select(operation='diagnosis')
+        operands = dict(job_id=self.c.JOB_ID, start_operation='diagnosis', operation_id='withdraw', reason='obsolete diagnosis')
+        request = start_withdrawal.enqueue(self.c.job, self.c.places['instance'], operands)
+        original = start_withdrawal.answer_request
+        def lost(*args):
+            original(*args)
+            raise RuntimeError('lost queue answer')
+        with mock.patch.object(start_withdrawal, 'answer_request', side_effect=lost):
+            with self.assertRaisesRegex(RuntimeError, 'lost queue answer'):
+                command.answer_requests(self.c.job, self.c.control, clock=lambda: fixtures.NOW)
+        self.assertEqual(start_withdrawal.enqueue(self.c.job, self.c.places['instance'], operands), request)
+        done = start_withdrawal.request_answer(self.c.job, request)['receipt']
+        self.assertEqual(done['state'], 'withdrawn', done)
+        self.assertIsNotNone(done['effects']['assignment_operand'])
+        self.assertIsNone(done['effects']['routing'])
+        self.assertEqual(done, self.withdraw())
+        self.assertEqual(len(self.c.engine.starts), 0)

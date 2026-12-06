@@ -11,7 +11,7 @@ import tempfile
 
 from baton_v12.authority import Authority, claim_signature
 from baton_v12.contracts import digest, digest_of_bytes
-from baton_v12.job_manager import JobStore, episodes, owner_phase_start as owner, submission
+from baton_v12.job_manager import JobStore, episodes, owner_phase_start as owner, start_withdrawal, submission
 from baton_v12.worker_manager import AuthorityPort, ControlStore, claimed_offers_for
 from baton_v12.worker_manager import owner_phase_start as custody
 from tools import instance, single_worker, stack, stage_execution, stopped_settlement
@@ -152,6 +152,7 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
                 owner.refuse('Start operation was already used with different operands')
             if old is not None:
                 return record
+            start_withdrawal.require_active(jobs, record)
             opened.enter_context(InstanceOwnership.of(control, configuration).held())
             selection = record
         else:
@@ -190,59 +191,78 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
                 if stage['kind'] != 'review' or not body or not body.strip():
                     owner.refuse('adoption needs review and a nonblank owner reason')
                 manual_direction.verification(candidate, evidence, actor=actor)
-                from baton_v12.job_manager import manual_takeover
-                manual_takeover.take(jobs, authority, job_id, operation_id=operation + ':manual', actor=actor)
             design_input = _design_input(jobs, control, rows, stage, line) if stage['kind'] == 'design-review' else None
             selection = owner.request(jobs, authority, job_id, phase, operation_id=operation_id, actor=actor,
                                       body=body, candidate=candidate, evidence=evidence, provider=provider, design_input=design_input)
-        # Pending replay is still a new admission: current gates precede
-        # custody retention and Authority effects, not just episode insertion.
-        _settle_prior(configuration, jobs, control, rows, stage)
-        from baton_v12.job_manager import job_control, job_integration
-        job_control.refuse_closed(jobs._connection, job_id, 'owner Start', now=jobs._now(), stage_id=stage['stage_id'])
-        if job_integration.receipt_of(jobs, job_id) or job_integration.declined_of(jobs, job_id):
-            owner.refuse('Start cannot replace a final owner integration disposition')
-        if stage['kind'] == 'design-review' and _design_input(jobs, control, rows, stage) != selection['design_input']:
-            owner.refuse('design checkpoint changed before design-review retry')
-        if selection.get('provider') is not None:
-            manual_direction.nominate_provider(jobs, stage, selection['provider'], operation=operation, actor=actor)
-        if manual_direction.adopting(selection['candidate']):
-            from baton_v12.job_manager import manual_takeover
-            manual_takeover.take(jobs, authority, job_id, operation_id=operation + ':manual', actor=actor)
-        recovery = _failed_input(configuration, jobs, control, authority, selection)
-        # Use the declared outgoing implementation route for review. For
-        # implementation reuse the original claim route, never an endpoint alias.
-        implementation = next(row for row in rows if row['kind'] == 'implementation')
-        prior = episodes.episodes_of(jobs, implementation['stage_id'])
-        routes = {claim['work_route'] for one in prior for claim in claimed_offers_for(control, one['attempt_id'])}
-        if stage['kind'] == 'design-review':
-            failed = selection['prior'][stage['stage_id']]['attempt_id']
-            routes = {claim['work_route'] for claim in claimed_offers_for(control, failed)}
-        elif stage['kind'] == 'review':
-            routes = {one['deployment']['review_route'] for one in configuration['workers'] if one['role'] == 'implementation'}
-        if not routes and stage['kind'] == 'implementation':
-            routes = {work['route']}
-        if len(routes) != 1:
-            owner.refuse('the selected phase has no unambiguous configured route')
-        route = routes.pop()
-        workers = [one for one in configuration['workers'] if one['role'] == assignment_role(stage['kind']) and authority.handles_route(route, one['deployment']['participant'])]
-        if not workers:
-            owner.refuse('no configured phase-specific worker handles the selected route')
-        fixed = authority.assignment_of(stage['work_id'])
-        custody.prove_assignment(control, fixed)
-        custody.prepare(control, selection=selection, profile=stage_execution._profile_of(configuration, None),
-                        retention_policy_digest=configuration['retention_policy_digest'], recovery=recovery)
-        custody.discharge_review_gate(control, authority, selection, route, configuration['retention_policy_digest'],
-            lambda participant: AuthorityPort(single_worker._AuthoritySession(authority.session(participant)), claim_signature))
-        # Freeze the exact assignment operand before asking Authority, so a
-        # lost reply never selects the new generation on retry.
-        key = operation + ':assignment'
-        from baton_v12.job_manager.store import job_signature
-        assigned = jobs.transact(key, 'owner.start-assignment', job_signature('owner.start-assignment', {'operation': operation}),
-                                 lambda _: {'expect': fixed})
-        authority.session(actor['participant']).start_phase({'work_id': stage['work_id'], 'operation_id': operation,
-                                                           'to_route': route, 'expect': assigned['expect']})
-        return owner.admit(jobs, control, authority, selection)
+        try:
+            start_withdrawal.require_active(jobs, selection)
+            # Pending replay is still a new admission: current gates precede
+            # custody retention and Authority effects, not just episode insertion.
+            _settle_prior(configuration, jobs, control, rows, stage)
+            from baton_v12.job_manager import job_control, job_integration
+            job_control.refuse_closed(jobs._connection, job_id, 'owner Start', now=jobs._now(), stage_id=stage['stage_id'])
+            if job_integration.receipt_of(jobs, job_id) or job_integration.declined_of(jobs, job_id):
+                owner.refuse('Start cannot replace a final owner integration disposition')
+            if stage['kind'] == 'design-review' and _design_input(jobs, control, rows, stage) != selection['design_input']:
+                owner.refuse('design checkpoint changed before design-review retry')
+            from baton_v12.job_manager.store import job_signature
+            if jobs.operation_record(operation + ':observation') is None:
+                observed = authority.project_work(stage['work_id'])
+                observed_line = custody.inspect(control, failed_review=selection['prior'][stage['stage_id']]['attempt_id'] if stage['kind'] == 'design-review' else None, authority_uuid=selected['authority_uuid'], work_id=stage['work_id'],
+                                                attempt_ids=[one['attempt_id'] for one in selection['prior'].values() if one])
+                jobs.transact(operation + ':observation', 'owner.start-observation',
+                              job_signature('owner.start-observation', {'operation': operation}),
+                              lambda _: dict({key: observed[key] for key in ('assignment', 'generation_counter', 'route')}, line=observed_line))
+            if selection.get('provider') is not None:
+                manual_direction.nominate_provider(jobs, stage, selection['provider'], operation=operation, actor=actor)
+            if manual_direction.adopting(selection['candidate']):
+                from baton_v12.job_manager import manual_takeover
+                manual_takeover.take(jobs, authority, job_id, operation_id=operation + ':manual', actor=actor)
+            recovery = _failed_input(configuration, jobs, control, authority, selection)
+            # Use the declared outgoing implementation route for review. For
+            # implementation reuse the original claim route, never an endpoint alias.
+            implementation = next(row for row in rows if row['kind'] == 'implementation')
+            prior = episodes.episodes_of(jobs, implementation['stage_id'])
+            routes = {claim['work_route'] for one in prior for claim in claimed_offers_for(control, one['attempt_id'])}
+            if stage['kind'] == 'design-review':
+                failed = selection['prior'][stage['stage_id']]['attempt_id']
+                routes = {claim['work_route'] for claim in claimed_offers_for(control, failed)}
+            elif stage['kind'] == 'review':
+                routes = {one['deployment']['review_route'] for one in configuration['workers'] if one['role'] == 'implementation'}
+            if not routes and stage['kind'] == 'implementation':
+                routes = {work['route']}
+            if len(routes) != 1:
+                owner.refuse('the selected phase has no unambiguous configured route')
+            route = routes.pop()
+            workers = [one for one in configuration['workers'] if one['role'] == assignment_role(stage['kind']) and authority.handles_route(route, one['deployment']['participant'])]
+            if not workers:
+                owner.refuse('no configured phase-specific worker handles the selected route')
+            fixed = authority.assignment_of(stage['work_id'])
+            custody.prove_assignment(control, fixed)
+            custody.prepare(control, selection=selection, profile=stage_execution._profile_of(configuration, None),
+                            retention_policy_digest=configuration['retention_policy_digest'], recovery=recovery)
+            start_withdrawal.require_active(jobs, selection)
+            custody.discharge_review_gate(control, authority, selection, route, configuration['retention_policy_digest'],
+                lambda participant: AuthorityPort(single_worker._AuthoritySession(authority.session(participant)), claim_signature))
+            # Freeze the exact assignment operand before asking Authority, so a
+            # lost reply never selects the new generation on retry.
+            key = operation + ':assignment'
+            from baton_v12.job_manager.store import job_signature
+            assigned = jobs.transact(key, 'owner.start-assignment', job_signature('owner.start-assignment', {'operation': operation}),
+                                     lambda _: {'expect': fixed})
+            start_withdrawal.require_active(jobs, selection)
+            authority.session(actor['participant']).start_phase({'work_id': stage['work_id'], 'operation_id': operation,
+                                                               'to_route': route, 'expect': assigned['expect']})
+            return owner.admit(jobs, control, authority, selection)
+        except Exception as error:
+            # Retain direct refusals as well as serving queue answers, only
+            # after owner authentication and the exact intent are established.
+            from baton_v12.job_manager.store import job_signature
+            kind = owner.KIND + '.failure'
+            failure = dict(job_id=job_id, start_operation=operation, type=type(error).__name__, message=str(error))
+            jobs.transact(operation + ':failure:' + digest(failure)[7:], kind, job_signature(kind, failure),
+                          lambda _: dict(failure, recorded_at=clock()))
+            raise
 
 
 def _failed_input(configuration, jobs, control, authority, selection):

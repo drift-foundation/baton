@@ -1277,10 +1277,10 @@ def _serve(taken, clock, stream):
                 if taken.once:
                     return _emit(reconcile(store, operations, now=clock()),
                                  stream)
-                from baton_v12.job_manager import creation_requests, owner_phase_start, owner_settlement, manual_takeover
+                from baton_v12.job_manager import creation_requests, owner_phase_start, owner_settlement, manual_takeover, start_withdrawal
 
                 def asked():
-                    return bool(manual_takeover.queued(store)) or creation_requests.has_pending(store) or bool(owner_phase_start.queued(store)) or bool(owner_settlement.queued(store))
+                    return bool(start_withdrawal.queued(store)) or bool(manual_takeover.queued(store)) or creation_requests.has_pending(store) or bool(owner_phase_start.queued(store)) or bool(owner_settlement.queued(store))
 
                 class Asked(Exception):
                     """A creation request arrived while the loop waited."""
@@ -1326,6 +1326,8 @@ def _serve(taken, clock, stream):
                     # inside a sweep.
                     from tools import manual_takeover as takeover_command
                     takeover_command.answer_requests(store, control, clock=clock)
+                    from tools import start_withdrawal as withdrawal_command
+                    withdrawal_command.answer_requests(store, control, clock=clock)
                     from tools import owner_phase_start as start_command
                     start_command.answer_requests(store, control, clock=clock)
                     from tools import owner_settlement as settlement_command
@@ -1467,6 +1469,9 @@ def main(argv, *, clock=None, stream=None):
     if argv and argv[0] == "settle-attempt":
         from tools import owner_settlement
         return owner_settlement.main(argv[1:], clock=clock, stream=stream)
+    if argv and argv[0] == "withdraw-start":
+        from tools import start_withdrawal
+        return start_withdrawal.main(argv[1:], clock=clock, stream=stream)
     if argv and argv[0] == "start-phase" and any(word == "--operation" or word.startswith("--operation=") for word in argv):
         from tools import owner_phase_start
         return owner_phase_start.main(argv[1:], clock=clock, stream=stream)
@@ -1519,7 +1524,7 @@ def main(argv, *, clock=None, stream=None):
         description="Submit Jobs to the v12 Job manager, read its status, or "
                     "run its control loop. Instance-addressed commands: "
                     "reassign-worker, settle-attempt, settlement-preview, settle-stopped, settlement-status, settlement-remove, "
-                    "create --mode manual, add-phase, start-phase, finish-phase, close-job, archive-job, restore-job, "
+                    "create --mode manual, add-phase, start-phase, withdraw-start, finish-phase, close-job, archive-job, restore-job, "
                     "design-proposal, approve-design, "
                     "cancel-job, cancel-status, recovery-item, "
                     "recovery-decide, publication-inspect, "

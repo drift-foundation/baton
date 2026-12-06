@@ -36,6 +36,8 @@ def accepted_candidate(store, job_id, operations, control):
     from . import owner_phase_start
     if owner_phase_start.pending(store, job_id):
         _refuse('owner Start is pending; wait for its new outcome')
+    from . import start_withdrawal
+    start_withdrawal.require_fresh_integration(store, job_id)
     snapshot = projection.materialized(store)
     job = next((row for row in snapshot["jobs"] if row["job_id"] == job_id), None)
     if job is None:
@@ -114,6 +116,8 @@ def record(store, job_id, *, candidate, target, actor, operations, control, adap
         if owner_receipt(connection, job_id):
             _refuse("Job is already owner-marked DONE")
         _recheck_current(store, job_id, phase_identity)
+        from . import start_withdrawal
+        start_withdrawal.require_fresh_integration(store, job_id)
         now = store._now()
         if job_control.advance_watermark(connection, now) > now:
             _refuse("the clock is earlier than the persisted Job Store watermark")
@@ -185,6 +189,8 @@ def decline(store, job_id, *, candidate, reason, actor, operations, control):
         if owner_receipt(connection, job_id):
             _refuse("Job is already owner-marked DONE")
         _recheck_current(store, job_id, phase_identity)
+        from . import start_withdrawal
+        start_withdrawal.require_fresh_integration(store, job_id)
         now = store._now()
         if job_control.advance_watermark(connection, now) > now:
             _refuse("the clock is earlier than the persisted Job Store watermark")

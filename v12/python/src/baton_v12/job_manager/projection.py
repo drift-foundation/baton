@@ -522,7 +522,7 @@ def materialized(store, stages=None):
     from .retained_recovery import execution_gate
     from . import same_job_recovery
 
-    from . import creation, project_views, manual, main_thread, owner_phase_start, owner_settlement, job_archive, manual_takeover, owner_closure, work_dependencies, successful_done
+    from . import creation, project_views, manual, main_thread, owner_phase_start, start_withdrawal, owner_settlement, job_archive, manual_takeover, owner_closure, work_dependencies, successful_done
     with store.read_snapshot():
         manual_jobs = manual.snapshot_in(store._connection, store._now())
         selections = {phase["execution_job_id"]: dict(job_id=job["job_id"], phase=phase["phase"], state=phase["state"],
@@ -548,6 +548,7 @@ def materialized(store, stages=None):
                 "manual_takeover": manual_takeover.receipt_of(store, stage["job_id"]),
                 "owner_start_pending": owner_phase_start.pending(store, stage["job_id"]),
                 "settlement": settlements.get(live["attempt_id"]) if live else None,
+                "owner_start_history": start_withdrawal.views(store, stage["job_id"]),
                 "owner_starts": owner_phase_start.selections(store, stage["job_id"]),
                 "stage": stage, "episode": live, "manual_phase": selections.get(stage["job_id"]),
                 "recovery_gate": execution_gate(store, stage["job_id"]),
@@ -1339,7 +1340,7 @@ def _stage_status(entry, held):
     allocation = entry["allocation"]
     return documents.stage_status(
         **({"settlement": entry["settlement"]} if entry.get("settlement") else {}),
-        owner_starts=entry.get("owner_starts", []), owner_start_pending=entry.get("owner_start_pending", []),
+        owner_start_history=entry.get("owner_start_history", []), owner_starts=entry.get("owner_starts", []), owner_start_pending=entry.get("owner_start_pending", []),
         stage_id=stage["stage_id"], job_id=stage["job_id"],
         kind=stage["kind"], state=entry["state"], work_id=stage["work_id"],
         profile_name=stage["profile_name"],

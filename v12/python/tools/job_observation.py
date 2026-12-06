@@ -1160,6 +1160,24 @@ _CLAIM_ENDINGS = ("declined", "expired", "abandoned-after-restart", "claim-refus
 
 def _facts(stage, held, observed_at):
     facts = ["result recorded: " + _status_text(artifact.get("output_name")) for artifact in _rows(stage.get("artifacts"))]
+    for entry in _rows(stage.get("owner_start_history")):
+        selection = _mapping(entry.get("selection"))
+        if selection.get("stage_id") != stage.get("stage_id"):
+            continue
+        withdrawal = _mapping(entry.get("withdrawal"))
+        facts.append("Owner Start " + _status_text(selection.get("operation_id")) + ": " + _status_text(entry.get("state")))
+        if withdrawal:
+            facts.append("Withdrawal " + _status_text(withdrawal.get("operation_id")) + " by "
+                         + _status_text(_mapping(withdrawal.get("actor")).get("participant")) + " at "
+                         + _status_text(withdrawal.get("recorded_at")) + "; reason: " + json.dumps(withdrawal.get("reason"), ensure_ascii=True))
+            if withdrawal.get("unresolved"):
+                facts.append("Withdrawal held: " + _status_text(withdrawal["unresolved"].get("reason")))
+        for queued in _rows(entry.get("answers")):
+            refusal = _mapping(_mapping(queued.get("answer")).get("refusal"))
+            if refusal:
+                facts.append("Start request refusal: " + _status_text(refusal.get("message")))
+        for refusal in _rows(entry.get("refusals")):
+            facts.append("Original Start failure: " + _status_text(refusal.get("message")))
     live = held["live_attempt"]
     if live:
         if live["offered"]:

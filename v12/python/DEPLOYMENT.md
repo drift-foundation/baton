@@ -2447,3 +2447,37 @@ one. Dispatch, stack startup and competing configuration publication are fenced
 until retry completes. Repeating a completed transition does not reapply it.
 An existing Job's creation retry uses its original UUID, request file and
 operands; it returns its original receipt and does not adopt the new policy.
+### Abandon an unadmitted ordinary Start
+
+After explicit `take-manual-control`, an authenticated owner may use:
+
+```text
+manager withdraw-start --instance /absolute/instance.json --job JOB_UUID \
+  --start-operation ORIGINAL_CALLER_OPERATION --operation RECOVERY_OPERATION \
+  --reason 'Diagnosis no longer needed; retain the original refusal and history.'
+```
+
+Use the exact original caller operation, not a phase or prospective attempt ID.
+The command works stopped or through the existing serving manager. `withdrawn`
+is the completed receipt; `withdrawal-pending` retains a permanent admission
+fence and reports the existing owner operation requiring settlement. A client
+`pending` response only acknowledges a queued request. Retry identical operands
+for recovery; never issue a replacement recovery identity. A changed reason or
+actor conflicts. Admitted Starts must use their ordinary ending paths.
+
+Withdrawal preserves candidate, verdict, refusal and routing history and creates
+no attempt. Once its receipt is complete and other guards are settled, use the
+existing `close-job --operation ... --comment '...'`, then `archive-job` if desired.
+Closure remains a separate delivery statement and does not assert execution
+success. Status and monitor detail expose pending/withdrawn selections and reasons
+without retrying them. This procedure does not authorize operations on a field Job.
+
+For a retained-candidate review Start, withdrawal also checks the producing
+attempt, the exact adoption record and any checkpoint frozen from its writer.
+If Start changed the reviewer, use the ordinary owner reassignment to restore
+the worker named by the original binding, then retry the identical withdrawal.
+The Job stays in MANUAL control. Withdrawal of a review Start leaves its
+verification evidence in custody. An outstanding implementation-successor input
+requires separate custody settlement. When the delivery has already succeeded
+independently, the owner's existing mark-done command and evidence determine
+the successful disposition after withdrawal.

@@ -23,7 +23,9 @@ def selections(store, job_id):
 
 
 def pending(store, job_id):
+    from . import start_withdrawal
     completed = {one['operation_id'] for one in selections(store, job_id)}
+    completed.update(one['start_operation'] for one in main_thread._records(store, start_withdrawal.KIND, job_id))
     return [one for one in main_thread._records(store, INTENT, job_id) if one['operation_id'] not in completed]
 
 
@@ -136,7 +138,10 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
             refuse('Start instruction and exact input references exceed the inbox delivery bound')
         return record
 
-    return store.transact(operation + ':intent', INTENT, job_signature(INTENT, operands), reserve)
+    result = store.transact(operation + ':intent', INTENT, job_signature(INTENT, operands), reserve)
+    from . import start_withdrawal
+    start_withdrawal.require_active(store, result)
+    return result
 
 
 def recovery_authorization(jobs, authority, selection):
@@ -190,6 +195,8 @@ def admit(store, custody, authority, selection):
             verification=manual_direction.verification(selection['candidate'], selection['evidence'], actor=selection['actor']))
 
     def advance(connection):
+        from . import start_withdrawal
+        start_withdrawal.require_active(store, selection)
         now = store._now()
         job_control.refuse_closed(connection, selection['job_id'], 'owner Start', now=now, stage_id=selection['stage_id'])
         if selection.get('design_input'):
@@ -247,13 +254,21 @@ def enqueue(store, instance, operands):
     """A request to the existing manager, not an admission or a new scheduler."""
     identity = request_identity(operands)
     request = dict(request_id=identity, instance=str(instance), operands=operands)
-    original = store.transact(identity, QUEUE, job_signature(QUEUE, request), lambda _: request)
-    request = original
+    from . import start_withdrawal
+    def active_request(value):
+        withdrawal = start_withdrawal.withdrawal_of(store, start_withdrawal.target_operation(operands['job_id'], operands['operation_id']))
+        if withdrawal is not None:
+            refuse('Start permanently fenced: ' + withdrawal['state'] + '; recovery ' + withdrawal['operation_id'])
+        return value
+    # Existing signatures are checked before retirement; new queue/retry
+    # records check the fence inside their own commit transaction as well.
+    original = store.transact(identity, QUEUE, job_signature(QUEUE, request), lambda _: active_request(request))
+    request = active_request(original)
     retry = 0
     while (answer := request_answer(store, request)) is not None and 'refusal' in answer:
         retry += 1
         request = dict(original, request_id=identity + ':retry:' + str(retry))
-        request = store.transact(request['request_id'], QUEUE, job_signature(QUEUE, request), lambda _: request)
+        request = store.transact(request['request_id'], QUEUE, job_signature(QUEUE, request), lambda _: active_request(request))
     return request
 
 

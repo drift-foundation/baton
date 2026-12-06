@@ -22,11 +22,20 @@ def allowed(store, job_id, attempt_id):
         return True
     if attempt_id in {one['attempt_id'] for one in receipt['in_flight']}:
         return True
-    return any(one['attempt_id'] == attempt_id and one['sequence'] > receipt['sequence']
-               for one in owner_phase_start.selections(store, job_id))
+    for selection in owner_phase_start.selections(store, job_id):
+        if selection['attempt_id'] == attempt_id:
+            if selection['sequence'] > receipt['sequence']:
+                return True
+            # An adopting Start reserves its intent before taking MANUAL control.
+            takeover = KIND + ':' + digest(dict(job_id=job_id, operation=selection['operation_id'] + ':manual'))[7:]
+            if selection.get('adoption') and receipt['operation_id'] == takeover:
+                return True
+    return False
 
 
 def require_start(store, stage):
+    if owner_phase_start.pending(store, stage['job_id']):
+        owner_phase_start.refuse('owner Start is pending; scheduling remains fenced')
     if not allowed(store, stage['job_id'], stage['attempt_id']):
         owner_phase_start.refuse('manual control requires an explicit owner start-phase selection')
 
