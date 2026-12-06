@@ -850,6 +850,11 @@ def _create(taken, clock, stream):
         if not taken.work:
             raise ContractRefusal("refused", "precondition", "start-work requires --work")
         with Authority.open_readonly(taken.authority, expected_authority_uuid=taken.authority_uuid) as authority:
+            # `--work` accepts the compact operator-facing Work ID beside the
+            # full canonical identity. Resolved before anything is retained,
+            # so both spellings of one selection are one request and every
+            # durable receipt carries the canonical identity.
+            taken.work = authority.resolve_work(taken.work)
             capture = authority.work_capture(taken.work)
         if capture is None or (taken.project is not None and taken.project != capture["project_uuid"]):
             raise ContractRefusal("refused", "precondition", "start-work requires the captured project")

@@ -32,6 +32,7 @@ import json
 from datetime import datetime, timezone
 
 from .errors import Refusal, label_of, name_of
+from . import display
 from . import messages
 from .dossier import (EVIDENCE_LIMIT, check_evidence_digest,
                       check_evidence_reference, check_locator)
@@ -762,6 +763,12 @@ class Core:
             for one in wanted:
                 self._add_label(work_id, one, act_id=operation_id,
                                 act_kind="work-create", at=at)
+            # THE COMPACT OPERATOR-FACING WORK ID, decided in the same
+            # transaction so a reader never sees a Work without one and a
+            # concurrent creation cannot race the uniqueness check. A later
+            # collision extends the LATER Work's spelling; this row is never
+            # renamed (`display.assign`).
+            display.assign(self, work_id, at)
             # THE ANSWER IS THE ORDINARY PROJECTION, which now carries the
             # attribution itself -- see `_projected`. Composing it here as
             # well would have been two spellings of one answer.
@@ -1408,6 +1415,11 @@ class Core:
         return {
             "authority_uuid": self._uuid,
             "work_id": work["work_id"],
+            # The compact operator-facing Work ID, on the ordinary read like
+            # the labels and the creation act: a reader holding only the full
+            # identity recovers the spelling operators use without a second
+            # question. `None` names a Work an earlier producer wrote.
+            "display_id": display.display_of(self, work["work_id"]),
             "route": work["route"],
             "status": work["status"],
             "phase": work["phase"],

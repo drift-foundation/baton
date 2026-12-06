@@ -198,6 +198,50 @@ class Authority:
         from . import catalog
         return catalog.work_project(self._core, work_id)
 
+    # -- the compact operator-facing Work ID and what it carries --------------
+    #
+    # `resolve_work` is the one translation from an operator's spelling --
+    # compact or full -- to the canonical identity every other operation takes.
+    # Discussion threads and tags belong to the Work from capture and follow
+    # the Work row through nomination unchanged; none of these operations has
+    # any nomination or scheduling effect.
+
+    def resolve_work(self, reference):
+        from . import display
+        return display.resolve(self._core, reference)
+
+    def work_display_id(self, work_id):
+        from . import display
+        return display.display_of(self._core, work_id)
+
+    def open_work_thread(self, owner, *, work, thread, operation_id):
+        from . import discussion
+        return discussion.open_thread(self._core, owner, work=work, thread=thread,
+                                      operation_id=operation_id)
+
+    def post_work_discussion(self, owner, *, work, thread, body, operation_id):
+        from . import discussion
+        return discussion.post(self._core, owner, work=work, thread=thread, body=body,
+                               operation_id=operation_id)
+
+    def work_discussion(self, work, thread=None):
+        from . import discussion
+        return discussion.discussion(self._core, work, thread)
+
+    def tag_work(self, owner, *, work, key, value, operation_id):
+        from . import tags
+        return tags.tag(self._core, owner, work=work, key=key, value=value,
+                        operation_id=operation_id)
+
+    def untag_work(self, owner, *, work, key, operation_id):
+        from . import tags
+        return tags.untag(self._core, owner, work=work, key=key,
+                          operation_id=operation_id)
+
+    def work_tags(self, work):
+        from . import tags
+        return tags.tags_of(self._core, work)
+
     # -- configuration -------------------------------------------------------
     #
     # This face CONFIGURES and it does not act.  A bootstrap that could also

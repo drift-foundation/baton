@@ -241,6 +241,35 @@ class ExportedSurface(unittest.TestCase):
                     # requests about Work it does not hold would be keeping a
                     # record about somebody else's act.
                     "bind_request",
+                    # Pinned late: both slices landed on mainline without this
+                    # enumeration being updated, so this case failed at
+                    # `7d83d1be` before the stable-Work-ID Work touched it.
+                    # 5fbf8dd2: the owner-authenticated prerequisite gate
+                    # between two parked Works -- the two MUTATIONS are
+                    # owner-authorized configuration of Work ordering, not a
+                    # claimant's runtime transition, and the three reads are
+                    # asked by operators who hold no claim.
+                    "add_prerequisite", "remove_prerequisite",
+                    "prerequisite_edge", "prerequisites", "dependents",
+                    # 1b5cfa36: the owner's two-step nomination of a parked
+                    # Work into an automatic Job -- reserve, then activate the
+                    # reserved selection -- plus the selection read and the
+                    # deployment-wide snapshot the starter decides from. Owner
+                    # acts and inventory reads; no worker session acts.
+                    "reserve_work_job", "activate_work_job",
+                    "work_selection", "work_snapshot",
+                    # The stable compact operator-facing Work ID. `resolve_work`
+                    # translates an operator's spelling -- compact or full --
+                    # into the canonical identity every other operation takes,
+                    # and `work_display_id` reads one Work's assigned spelling;
+                    # both are READS. The thread/discussion/tag verbs are
+                    # owner-authenticated annotation of a Work the owner
+                    # captured -- archive metadata like the label mutations,
+                    # with no nomination or scheduling effect -- and their two
+                    # reads are asked by operators who hold no claim.
+                    "resolve_work", "work_display_id",
+                    "open_work_thread", "post_work_discussion",
+                    "work_discussion", "tag_work", "untag_work", "work_tags",
                     # W321688 review: what a store FILE says it is, read-only,
                     # without opening it for use. A static probe of a path the
                     # caller names -- a retained or restored file -- so it is
@@ -417,7 +446,23 @@ class Isolation(unittest.TestCase):
             # observation crosses with them, and the handoff BODIES are
             # bounded canonical documents this store retains rather than
             # files it opens.
-            "work_message", "work_message_transition"})
+            "work_message", "work_message_transition",
+            # Pinned late: both landed on mainline without this enumeration
+            # being updated, so this case failed at `7d83d1be` before the
+            # stable-Work-ID Work touched it. `work_prerequisite` (5fbf8dd2)
+            # is the owner-declared completion gate between two Works, and
+            # `work_job_selection` (1b5cfa36) is the owner's reserved and
+            # activated nomination operands for one Work. AUTHORITY FACTS,
+            # both: owner decisions about Work identity and ordering, journalled
+            # here; neither is an offer, a runtime attempt or an observation.
+            "work_prerequisite", "work_job_selection",
+            # The stable compact operator-facing Work ID, assigned in the same
+            # transaction as the Work row and never renamed, and the operator
+            # annotations a Work carries from capture: named threads, their
+            # ordered posts, and key=value tags. AUTHORITY FACTS like
+            # `work_label`: user metadata the authority owns, authorizes and
+            # journals, with no nomination or scheduling effect.
+            "work_display", "work_thread", "work_discussion", "work_tag"})
         # An authority that also stored these would be answering questions it
         # is not authoritative for.  They are the Worker Manager control
         # store's, and their absence is the boundary.
@@ -578,6 +623,12 @@ class EveryDiagnosticIsBoundedByTheRule(unittest.TestCase):
             "MEASURED: injecting the value into that helper is caught by the "
             "behavioural family suite, not by this walker, which is the argument "
             "for having both",
+        ("messages.py", "_bounded_body", "limit"):
+            "a byte ceiling: every caller passes one of this module's own "
+            "MAX_*_BYTES integer constants, which the analyzer cannot see "
+            "through the parameter. Pinned late: the site landed with W385331 "
+            "slice 1 (331dd737) without this entry, so this case failed at "
+            "`7d83d1be` before the stable-Work-ID Work touched it",
     }
 
     LITERAL_BUILDERS = frozenset({"frozenset", "tuple", "set", "dict",
@@ -940,6 +991,7 @@ class EveryDiagnosticIsBoundedByTheRule(unittest.TestCase):
             ("core.py", "_write_receipt.body", "kind"),
             ("core.py", "_write_receipt.body", "kind"),
             ("identity.py", "check_opaque_id", "fault"),
+            ("messages.py", "_bounded_body", "limit"),
             ("session.py", "_install.read.call",
              "', '.join(parameters) or 'no operands'"),
             ("session.py", "_install.read.call", "name"),

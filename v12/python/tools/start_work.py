@@ -18,7 +18,11 @@ def main(argv, *, clock=None, stream=None):
     instance.verify(selector)
     places = instance.layout(selector["destination"])
     with Authority.open_readonly(places["authority_store"], expected_authority_uuid=selector["authority_uuid"]) as authority:
-        capture = authority.work_capture(args.work)
+        # The compact operator-facing Work ID is accepted here and resolved
+        # once; the retained request and every downstream receipt carry the
+        # full canonical identity, so exact replay is unchanged by spelling.
+        work = authority.resolve_work(args.work)
+        capture = authority.work_capture(work)
     if capture is None:
         raise ContractRefusal("refused", "precondition", "start-work requires captured project-bound parked Work")
     # The ordinary parser owns all executable operands. The objective is immutable.
@@ -28,4 +32,4 @@ def main(argv, *, clock=None, stream=None):
     return job_manager.main(["--store", selector["job_store"], "--incarnation", "start-work-client",
         "--authority-uuid", selector["authority_uuid"], "start-work", "--instance", selector["destination"],
         "--authority", places["authority_store"], "--control", selector["control_store"],
-        "--work", args.work, "--statement", capture["objective"], *rest], clock=clock, stream=stream)
+        "--work", work, "--statement", capture["objective"], *rest], clock=clock, stream=stream)

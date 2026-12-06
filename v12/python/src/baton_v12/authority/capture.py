@@ -38,10 +38,14 @@ def capture_work(core, owner, *, project_uuid, source, display_name, objective,
         work_id = f'{core.authority_uuid[:8]}-W{UUID(operation_id).int}'
         if core.work_creation(work_id) is not None:
             raise Refusal('capture cannot adopt an existing Work')
-        core.create_work(work_id, 'parked', contract=V12, phase='parked',
-                         labels=wanted, operation_id=operation_id + ':work')
+        created = core.create_work(work_id, 'parked', contract=V12, phase='parked',
+                                   labels=wanted, operation_id=operation_id + ':work')
+        # The compact operator-facing Work ID is part of the capture answer:
+        # it is what the operator writes down. Historical receipts without the
+        # member keep their bytes; readers use the projection either way.
         receipt = dict(schema='baton.v12.work-capture/1', authority_uuid=core.authority_uuid,
-                       work_id=work_id, project_uuid=project_uuid, source=source,
+                       work_id=work_id, display_id=created['display_id'],
+                       project_uuid=project_uuid, source=source,
                        team_uuid=selected['team_uuid'], project_name=selected['display_name'],
                        catalog_revision=selected['history'][-1]['operation_id'],
                        display_name=display_name, objective=objective, objective_revision=1,

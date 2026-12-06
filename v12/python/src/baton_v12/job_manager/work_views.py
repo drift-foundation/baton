@@ -53,7 +53,11 @@ def view(document, work):
         state += ' — ' + (('prerequisites complete; not nominated' if not work.get('job_id') else 'prerequisites complete') if dependencies['ready'] else dependencies['reason'])
     elif work.get('prerequisites', {}).get('edges'):
         state += ' — prerequisite observation unavailable'
-    details = ['Prerequisites: ' + str(dependencies or work.get('prerequisites')), 'Authority: ' + work['authority_uuid'], 'Work: ' + work['work_id'],
+    # The compact operator-facing Work ID leads the detail, before every other
+    # fact; the full canonical identity stays beside it on its own line.
+    display = work.get('display_id')
+    details = ['Work ID: ' + str(display or 'none (written by an earlier producer)'),
+               'Prerequisites: ' + str(dependencies or work.get('prerequisites')), 'Authority: ' + work['authority_uuid'], 'Work: ' + work['work_id'],
                'Project: ' + str((work.get('project_binding') or {}).get('project_id')),
                'Team: ' + str((work.get('project_binding') or {}).get('team_id')),
                'Objective: ' + str(work.get('objective') or 'unknown'),
@@ -61,7 +65,7 @@ def view(document, work):
                'Status: ' + str(work.get('status')), 'Phase: ' + str(work.get('phase')),
                'Association: ' + str(work.get('project_binding')), 'Nomination: ' + str(work.get('nomination')),
                'Job: ' + str(work.get('job_id') or 'none'), 'Gate: ' + str(work.get('gate'))]
-    return dict(labels, kind='work', headline=state, labelled_headline=state, headline_reason='', phases=[], details=details)
+    return dict(labels, kind='work', work_display=display, headline=state, labelled_headline=state, headline_reason='', phases=[], details=details)
 
 
 def validate(document):
@@ -82,4 +86,8 @@ def validate(document):
         identities.add(identity(work))
         if work.get('job_id') is not None and not isinstance(work['job_id'], str):
             raise ValueError('unreadable Work Job link')
+        # Absent in snapshots an earlier producer published; when present it
+        # is the compact Work ID and nothing else.
+        if work.get('display_id') is not None and not isinstance(work['display_id'], str):
+            raise ValueError('unreadable Work display ID')
     project_views.validate(dict(jobs=works))

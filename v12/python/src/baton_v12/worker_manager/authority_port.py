@@ -142,7 +142,12 @@ PROJECTION_UNREAD = ("work_id", "outcome", "rationale", "contract",
                      # decides anything from it. Naming a member is not
                      # consuming it, and leaving it unnamed would refuse every
                      # complete projection at this port.
-                     "creation")
+                     "creation",
+                     # ...and the compact operator-facing Work ID. UNREAD under
+                     # the same rule as `labels`: display syntax for operators,
+                     # with no runtime meaning here. Offers, claims and
+                     # assignments keep the full canonical Work identity.
+                     "display_id")
 
 # EACH VARIANT'S OWN SHAPE, because knowing WHICH answer arrived tells you
 # nothing about what it carries.

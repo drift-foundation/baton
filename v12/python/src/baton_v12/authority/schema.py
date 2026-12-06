@@ -770,3 +770,49 @@ CREATE TABLE IF NOT EXISTS work_prerequisite (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS work_prerequisite_active ON work_prerequisite(dependent, prerequisite) WHERE removal IS NULL;
 """
+
+# The compact operator-facing Work ID, assigned once with the Work row and
+# never renamed: a later capture that would collide takes a longer spelling
+# instead (`authority/display.py`). Works from a store written before this
+# table have no row and keep their full canonical identity; nothing backfills.
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS work_display (
+    work_id TEXT PRIMARY KEY REFERENCES work(work_id),
+    display_id TEXT NOT NULL UNIQUE,
+    at TEXT NOT NULL
+);
+"""
+
+# Operator annotations carried BY a Work from capture: named discussion
+# threads with ordered posts, and key=value tags. All of it is archive
+# metadata like `work_label`: no row here nominates, schedules, reopens or
+# re-authorizes anything, and nomination neither copies nor reattaches it --
+# the Work ID is the key and nomination keeps the Work row.
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS work_thread (
+    work_id TEXT NOT NULL REFERENCES work(work_id),
+    thread TEXT NOT NULL,
+    opened_by TEXT NOT NULL,
+    operation_id TEXT NOT NULL UNIQUE,
+    opened_at TEXT NOT NULL,
+    PRIMARY KEY (work_id, thread)
+);
+CREATE TABLE IF NOT EXISTS work_discussion (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_id TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    author TEXT NOT NULL,
+    body TEXT NOT NULL,
+    operation_id TEXT NOT NULL UNIQUE,
+    recorded_at TEXT NOT NULL,
+    FOREIGN KEY (work_id, thread) REFERENCES work_thread (work_id, thread)
+);
+CREATE INDEX IF NOT EXISTS work_discussion_by_thread ON work_discussion (work_id, thread, seq);
+CREATE TABLE IF NOT EXISTS work_tag (
+    work_id TEXT NOT NULL REFERENCES work(work_id),
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    at TEXT NOT NULL,
+    PRIMARY KEY (work_id, key)
+);
+"""

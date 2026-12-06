@@ -361,6 +361,22 @@ The script uses `/scratch` when available to avoid small worker tmpfs limits.
 Prepared-interpreter coverage is `tests.tools.test_job_tui.LargeSnapshots` in the
 existing `tools-pure` group and execution registry; the smoke does not replace it.
 
+### Stable compact Work ID smoke
+
+`sh v12/python/verify-stable-work-id.sh` exercises the compact operator-facing
+Work ID end to end with real Authority/Job/Control stores and the installed
+creation fixtures: assignment at capture and at every other Work creation,
+collision extension that never renames an existing Work, exact-match compact
+resolution across `work show`, labels, threads, discussion, tags, prerequisites
+and `start-work`, Work-attached threads/discussion/tags surviving nomination on
+the same Work row, and the TUI index/detail and plain viewer putting the ID
+first on wide and 60-column terminals, including under the archive filter and
+against a snapshot an earlier producer published. No engine, provider, network
+or prepared venv is used; `/scratch` backs the disposable stores when writable.
+Prepared-interpreter coverage is `tests.authority.test_work_display` in
+`authority` and `tests.tools.test_stable_work_id` in `tools-pure`; the smoke
+runs exactly those modules.
+
 ### Historical prelaunch owner completion smoke
 
 `sh v12/python/verify-prelaunch-done.sh` exercises the installed owner command

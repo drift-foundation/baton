@@ -17,8 +17,13 @@ def main(argv):
     instance.verify(selected)
     places = instance.layout(selected["destination"])
     with Authority.open_readonly(places["authority_store"], expected_authority_uuid=selected["authority_uuid"]) as authority:
-        result = dict(work=authority.project_work(args.work), capture=authority.work_capture(args.work),
-                      nomination=authority.work_selection(args.work), prerequisites=authority.prerequisites(args.work))
+        # `--work` takes the compact operator-facing Work ID or the full
+        # canonical identity; everything below reads the one resolved Work.
+        work = authority.resolve_work(args.work)
+        result = dict(work_id=work, display_id=authority.work_display_id(work),
+                      work=authority.project_work(work), capture=authority.work_capture(work),
+                      nomination=authority.work_selection(work), prerequisites=authority.prerequisites(work),
+                      discussion=authority.work_discussion(work), tags=authority.work_tags(work)["tags"])
     nomination = result["nomination"]
     if nomination is not None:
         job_id = nomination["selection"]["job_id"]

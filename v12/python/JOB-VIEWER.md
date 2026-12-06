@@ -474,6 +474,13 @@ python3 -m tools.job_tui --status "$DEST/state/status.json"      # the same prog
   are clipped to leave room for the status. A reason appears beneath the row
   when there is one. The header counts Jobs and how many
   need a decision.
+- **Work ID first**: a row whose Work carries a compact operator-facing Work ID
+  (assigned at capture, e.g. `W1846`) leads with it -- on a backlog Work row by
+  itself, and on a Job row ahead of the three-character Job UUID prefix, which
+  stays the secondary execution reference. The ID is display and selection
+  syntax for CLI commands (`work show --work W1846`); selection inside the TUI
+  still keys on full identities. Works from a snapshot an earlier producer
+  published have no compact ID and render as before.
 - **Detail**: the selected Job's full Job ID (for CLI commands), headline,
   reason and summary, then one row per
   phase with its position and reason. The selected phase also shows its attempt

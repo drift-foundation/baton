@@ -123,10 +123,20 @@ def view_of(snapshot, project=None, archive="visible"):
         document = job_archive.select(project_views.select(snapshot.document or {}, project), archive)
     except ValueError as exc:
         return View(failure=str(exc))
+    # The compact Work ID follows the Work into its Job: the snapshot's works
+    # carry every assignment, and a Job row shows its Work's ID first with the
+    # Job identity second. Display only -- selection keys are unchanged.
+    displays = {work.get("work_id"): work.get("display_id")
+                for work in document.get("works", []) if isinstance(work, dict)}
     for job in document.get("jobs", []):
         if not isinstance(job, dict):
             continue
-        jobs.append((job.get("job_id"), job_observation.job_view(document, job, labels=project_views.labels(document, job)), job))
+        seen = job_observation.job_view(document, job, labels=project_views.labels(document, job))
+        held = next((stage.get("work_id") for stage in (job.get("stages") or ())
+                     if isinstance(stage, dict)), None)
+        if displays.get(held):
+            seen = dict(seen, work_display=displays[held])
+        jobs.append((job.get("job_id"), seen, job))
     for work in work_views.backlog(document):
         jobs.append((work_views.identity(work), work_views.view(document, work), work))
     transitions = tuple((work_views.identity(work), work['job_id']) for work in document.get('works', []) if work.get('job_id'))
@@ -354,9 +364,14 @@ def _list_blocks(state, view, columns):
         mark = "> " if job_id == state.job_id else "  "
         if job_id == state.job_id:
             selected = index
-        # Prefixes are display-only; selection and lookup retain the full identity.
-        mark += ("" if isinstance(job_id, tuple) else str(job_id)[:3]).ljust(3) + " "
         held = present.get(job_id)
+        # Prefixes are display-only; selection and lookup retain the full
+        # identity. The compact Work ID comes FIRST when the row's Work has
+        # one -- a Work row carries it alone, a Job row keeps the Job UUID
+        # prefix after it as the secondary execution reference.
+        display = (held[1].get("work_display") or "") if held else ""
+        prefix = "" if isinstance(job_id, tuple) else str(job_id)[:3]
+        mark += (display + (" " if display and prefix else "") + prefix).ljust(3) + " "
         if held is None:
             blocks.append([_cut(mark + str(job_id) + ABSENT, columns)])
             line_at += 1
@@ -466,14 +481,16 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None):
             body, at, top, keys = [], None, 0, ABSENT_KEYS
         elif held[1].get('kind') == 'work':
             seen = held[1]
-            head = [_cut(seen['job_name'] + ' | ' + seen['project_name'] + ' | ' + seen['team_name'] + '   ' + seen['headline'], columns), _cut(said, columns)]
+            front = (seen.get('work_display') + ' ') if seen.get('work_display') else ''
+            head = [_cut(front + seen['job_name'] + ' | ' + seen['project_name'] + ' | ' + seen['team_name'] + '   ' + seen['headline'], columns), _cut(said, columns)]
             height = rows - len(head) - 1
             top = min(state.stage_line, max(0, len(seen['details']) - height))
             body = [_cut(line, columns) for line in seen['details'][top:top + height]]
             at, keys = None, DETAIL_KEYS
         else:
             seen, job = held[1], held[2]
-            head = [_cut(seen["job_name"] + " | " + seen["project_name"] + "   " + seen["labelled_headline"], columns),
+            front = (seen.get("work_display") + " ") if seen.get("work_display") else ""
+            head = [_cut(front + seen["job_name"] + " | " + seen["project_name"] + "   " + seen["labelled_headline"], columns),
                     _cut(said, columns)]
             if seen["headline_reason"]:
                 head.append(_cut("  " + seen["headline_reason"], columns))

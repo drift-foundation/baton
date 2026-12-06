@@ -1054,6 +1054,31 @@ A="--authority-store /srv/baton-v12/db/authority.sqlite3 --authority-uuid $UUID"
 "$S" work list $A --label v12 --without-label archived
 ```
 
+Every `--work` operand above also accepts the **compact operator-facing Work
+ID** the Work was assigned at capture (shown first in the TUI and in `work
+list`'s `display` member), e.g. `--work W1846`. It resolves by exact match to
+the one full canonical identity; receipts and journals always carry the full
+identity, so retries converge whichever spelling they used.
+
+The Work's own discussion and tags use the same reference through the
+instance-selected verbs (`--instance`, installed owner authentication for
+mutations; no verb here nominates or schedules anything):
+
+```sh
+"$S" work open-thread --instance I --work W1846 --thread main --operation-id "$(uuidgen)"
+"$S" work post        --instance I --work W1846 --thread main --body "scope question" \
+                      --operation-id "$(uuidgen)"
+"$S" work discussion  --instance I --work W1846            # read-only, ordered posts
+"$S" work tag-work    --instance I --work W1846 --tag release=2026.12 --operation-id "$(uuidgen)"
+"$S" work untag-work  --instance I --work W1846 --tag release --operation-id "$(uuidgen)"
+"$S" work tags        --instance I --work W1846            # read-only, current set
+```
+
+A tag is `key=value` -- the one place that spelling is taken apart; a label
+stays one opaque key. Threads, posts, tags and labels belong to the Work from
+capture and stay readable under the same Work ID through nomination,
+execution, completion and archive, without being copied or reattached.
+
 **What the operands mean, and what they refuse.**
 
 - `--label` is **one label per operand, repeatable**. It is 1–64 characters,

@@ -161,6 +161,12 @@ class TheMigrationChecklistIsRead(unittest.TestCase):
                                  "test_principal_scope.py",
                                  "test_project_catalog.py",
                                  "test_session.py", "test_store.py",
+                                 # The stable compact operator-facing Work ID
+                                 # and the thread/discussion/tag annotations a
+                                 # Work carries from capture. No frozen Node
+                                 # counterpart: the frozen host has no compact
+                                 # spelling to port.
+                                 "test_work_display.py",
                                  # W29400's Work-label authority model. Like
                                  # the principal seam, it carries no frozen
                                  # Node counterpart: the frozen host has no

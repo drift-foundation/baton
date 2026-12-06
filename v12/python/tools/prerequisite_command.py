@@ -41,12 +41,15 @@ def main(argv, *, stream=None):
     authority_open = Authority.open_readonly if reading else Authority.open
     jobs_open = JobStore.open_readonly if reading else JobStore.open
     with authority_open(places['authority_store'], expected_authority_uuid=selector['authority_uuid']) as authority:
+        # `--work` and `--requires` take the compact operator-facing Work ID or
+        # the full canonical identity; receipts keep the canonical one.
+        work = authority.resolve_work(args.work) if getattr(args, 'work', None) else None
         if args.command == 'prerequisite' and args.action == 'add':
-            result = authority.add_prerequisite(owner, work_id=args.work, requires=args.requires, operation_id=args.request)
+            result = authority.add_prerequisite(owner, work_id=work, requires=authority.resolve_work(args.requires), operation_id=args.request)
         else:
             with jobs_open(selector['job_store'], authority_uuid=selector['authority_uuid'], incarnation='owner-prerequisites', clock=_utc_clock()) as store:
                 if reading:
-                    result = authority.dependents(args.work) if args.command == 'dependents' else work_dependencies.evaluate(store, authority, args.work)
+                    result = authority.dependents(work) if args.command == 'dependents' else work_dependencies.evaluate(store, authority, work)
                 elif args.command == 'mark-done':
                     actor = manual_job._owner_actor(selector, args.instance)
                     with ControlStore.open_readonly(selector['control_store'], incarnation='owner-done', clock=_utc_clock()) as control:

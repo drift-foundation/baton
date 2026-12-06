@@ -264,9 +264,14 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
             return lines + ["  No open MANUAL Jobs in this snapshot."]
     lines.append("Jobs: " + (snapshot.document or {}).get("archive_filter", "visible"))
     lines.append(work_views.availability(snapshot.document or {}))
+    # The compact Work ID leads every row whose Work has one; the full
+    # identities stay in the detail view. Display only, never a selector here.
+    displays = {work.get('work_id'): work.get('display_id')
+                for work in (snapshot.document or {}).get('works', []) if isinstance(work, dict)}
     for work in work_views.backlog(snapshot.document or {}):
         seen = work_views.view(snapshot.document, work)
-        lines.append('WORK ' + seen['job_name'] + ' | ' + seen['project_name'] + ' | ' + seen['team_name'] + '   ' + seen['headline'])
+        front = (seen.get('work_display') + ' ') if seen.get('work_display') else ''
+        lines.append('WORK ' + front + seen['job_name'] + ' | ' + seen['project_name'] + ' | ' + seen['team_name'] + '   ' + seen['headline'])
     if not jobs:
         lines.append(("  (no Jobs in this filter" if (snapshot.document or {}).get("project_filter") else "  (this snapshot reports no Jobs")
                      + ("" if snapshot.canonical
@@ -279,7 +284,10 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
     for job in jobs:
         lines.append("")
         observed = job_observation.job_view(snapshot.document, job, labels=project_views.labels(snapshot.document, job))
-        lines.append("JOB " + observed["job_name"] + " | " + observed["project_name"] + " | " + observed["team_name"]
+        held = next((stage.get("work_id") for stage in (job.get("stages") or ())
+                     if isinstance(stage, dict)), None)
+        front = (displays[held] + " ") if displays.get(held) else ""
+        lines.append("JOB " + front + observed["job_name"] + " | " + observed["project_name"] + " | " + observed["team_name"]
                      + "   submission " + str(job.get("submission_id")
                                               or UNKNOWN) + "   " + observed["labelled_headline"])
         if observed["headline_reason"]:
@@ -376,9 +384,14 @@ def render_detail(snapshot, job_id, *, now, wall_now=None,
                 + (", ".join(repr(one.get("job_id"))
                              for one in snapshot.jobs()) or "nothing"))
     observed = job_observation.job_view(snapshot.document, job, labels=project_views.labels(snapshot.document, job))
+    held = next((stage.get("work_id") for stage in (job.get("stages") or ())
+                 if isinstance(stage, dict)), None)
+    display = next((work.get("display_id") for work in snapshot.document.get("works", [])
+                    if isinstance(work, dict) and work.get("work_id") == held and work.get("display_id")), None)
     lines = ["",
-             "JOB " + observed["job_name"] + " | " + observed["project_name"] + "   " + observed["labelled_headline"],
+             "JOB " + ((display + " ") if display else "") + observed["job_name"] + " | " + observed["project_name"] + "   " + observed["labelled_headline"],
              *(["  " + observed["headline_reason"]] if observed["headline_reason"] else []),
+             *(["  Work ID      " + display] if display else []),
              "  Job UUID     " + str(job.get("job_id")),
              "  binding      " + json.dumps(job.get("project_binding"), sort_keys=True),
              "  submission   " + str(job.get("submission_id") or UNKNOWN),

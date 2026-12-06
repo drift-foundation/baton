@@ -1,0 +1,129 @@
+"""Operator discussion carried BY a Work from capture, within Authority ownership.
+
+A thread and its posts belong to the Work row itself, so they exist the moment
+a Work does -- before any Job -- and stay reachable under the same Work ID
+through nomination, execution, completion and archive without being copied or
+reattached: nomination updates the Work row and this relation never moves.
+
+LIKE A LABEL, NOT LIKE A HANDOFF. `work_message` is the worker's attributed
+clarification/finding path, bound to an exact assignment and claim; this is
+the operator's own notebook on the objective. Opening a thread or posting to
+it is archive metadata: it nominates, schedules, reopens and re-authorizes
+nothing, is permitted whatever the Work's phase, and requires owner
+authentication exactly as capture does -- a session capability is deliberately
+not enough to speak as the installed owner.
+
+THE REFERENCE IS RESOLVED BEFORE THE SIGNATURE, so one act retried under its
+operation identity converges whichever spelling -- compact or full -- the
+operator used; the journalled operands carry the one canonical identity.
+"""
+from .catalog import _owner
+from .display import display_of, resolve
+from .errors import Refusal, name_of
+from .identity import check_opaque_id, check_text, signature_of
+from .labels import canonical_label
+
+# A post is operator prose, bounded like a worker message body: enough for a
+# real question or decision note, small enough that a thread stays readable.
+MAX_BODY_BYTES = 16384
+
+
+def _thread_name(value):
+    return canonical_label(value, what="a Work thread name")
+
+
+def _body(value):
+    check_text(value, "a discussion post body")
+    if not value.strip():
+        raise Refusal("a discussion post body must be nonblank")
+    if len(value.encode("utf-8")) > MAX_BODY_BYTES:
+        raise Refusal(
+            f"a discussion post body is at most {MAX_BODY_BYTES} bytes encoded")
+    return value
+
+
+def open_thread(core, owner, *, work, thread, operation_id):
+    """One named thread on one Work, as a replayable owner act."""
+    actor = _owner(core, owner)
+    check_opaque_id(operation_id, "every mutating operation needs an operation id, and one")
+    named = _thread_name(thread)
+    work_id = resolve(core, work)
+    at = core._now()
+
+    def act():
+        core._work(work_id)
+        if core._store.get("SELECT 1 AS held FROM work_thread WHERE work_id=? AND thread=?",
+                           work_id, named) is not None:
+            raise Refusal(f"Work {name_of(work_id)} already carries the thread {name_of(named)}")
+        core._store.run(
+            "INSERT INTO work_thread (work_id, thread, opened_by, operation_id, opened_at) "
+            "VALUES (?, ?, ?, ?, ?)", work_id, named, actor["participant"], operation_id, at)
+        return dict(schema="baton.v12.work-thread/1", authority_uuid=core.authority_uuid,
+                    work_id=work_id, display_id=display_of(core, work_id), thread=named,
+                    opened_by=actor["participant"], operation_id=operation_id, at=at)
+
+    return core._store.replay(
+        operation_id, signature_of("work-thread-open", dict(work_id=work_id, thread=named)),
+        act, at=at)
+
+
+def post(core, owner, *, work, thread, body, operation_id):
+    """One ordered post in one open thread; no scheduling effect of any kind."""
+    actor = _owner(core, owner)
+    check_opaque_id(operation_id, "every mutating operation needs an operation id, and one")
+    named = _thread_name(thread)
+    said = _body(body)
+    work_id = resolve(core, work)
+    at = core._now()
+
+    def act():
+        core._work(work_id)
+        if core._store.get("SELECT 1 AS held FROM work_thread WHERE work_id=? AND thread=?",
+                           work_id, named) is None:
+            raise Refusal(
+                f"Work {name_of(work_id)} has no thread {name_of(named)}; open it first")
+        core._store.run(
+            "INSERT INTO work_discussion (work_id, thread, author, body, operation_id, recorded_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)", work_id, named, actor["participant"], said,
+            operation_id, at)
+        seq = core._store.get("SELECT seq FROM work_discussion WHERE operation_id=?",
+                              operation_id)["seq"]
+        return dict(schema="baton.v12.work-post/1", authority_uuid=core.authority_uuid,
+                    work_id=work_id, display_id=display_of(core, work_id), thread=named,
+                    seq=seq, author=actor["participant"], body=said,
+                    operation_id=operation_id, at=at)
+
+    return core._store.replay(
+        operation_id,
+        signature_of("work-post", dict(work_id=work_id, thread=named, body=said)),
+        act, at=at)
+
+
+def discussion(core, work, thread=None):
+    """Every thread and post of one Work, in publication order. READ-ONLY.
+
+    Both relations are read in one snapshot, filtered by one optional thread
+    name. A store an earlier producer wrote has neither table and answers
+    with empty collections rather than refusing the Work.
+    """
+    named = _thread_name(thread) if thread is not None else None
+
+    def read():
+        work_id = resolve(core, work)
+        core._work(work_id)
+        held = core._store.get(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='work_thread'")
+        threads, posts = [], []
+        if held is not None:
+            threads = [dict(row) for row in core._store.all(
+                "SELECT thread, opened_by, operation_id, opened_at FROM work_thread "
+                "WHERE work_id=? ORDER BY opened_at, thread", work_id)
+                if named is None or row["thread"] == named]
+            posts = [dict(row) for row in core._store.all(
+                "SELECT seq, thread, author, body, operation_id, recorded_at "
+                "FROM work_discussion WHERE work_id=? ORDER BY seq", work_id)
+                if named is None or row["thread"] == named]
+        return dict(authority_uuid=core.authority_uuid, work_id=work_id,
+                    display_id=display_of(core, work_id), threads=threads, posts=posts)
+
+    return core._store.read_snapshot(read)

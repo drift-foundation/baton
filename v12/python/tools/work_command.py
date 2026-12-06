@@ -204,6 +204,11 @@ def _mutate(taken, *, adding):
     acts = [(one, _derived(taken.operation_id, verb + ":" + one))
             for one in wanted]
     with _authority(taken, writable=True) as authority:
+        # THE COMPACT WORK ID IS A SPELLING, resolved to the one canonical
+        # identity BEFORE the request is bound: a retry that writes `W1846`
+        # where the first call wrote the full identity is the same request,
+        # and the journal carries one spelling.
+        taken.work = authority.resolve_work(taken.work)
         bound = _bind(authority, taken, _request(taken, verb, wanted))
         session = authority.session(taken.participant)
         performed = []
@@ -223,7 +228,9 @@ def _mutate(taken, *, adding):
                               "decision": said["decision"]})
             committed = list(said["labels"])
         _say({"authority_uuid": authority.authority_uuid,
-              "work_id": taken.work, "verb": verb, "actor": taken.participant,
+              "work_id": taken.work,
+              "display_id": authority.work_display_id(taken.work),
+              "verb": verb, "actor": taken.participant,
               "operation_id": taken.operation_id, "request": bound,
               "acts": performed,
               # WHICH LABELS ACTUALLY MOVED, as its own member. A convergent
@@ -253,10 +260,12 @@ def _labels(taken):
     each event carries `decision` or `creation` and not both.
     """
     with _authority(taken, writable=False) as authority:
+        work = authority.resolve_work(taken.work)
         _say({"authority_uuid": authority.authority_uuid,
-              "work_id": taken.work,
-              "labels": authority.labels_of(taken.work),
-              "events": authority.work_label_events(taken.work)})
+              "work_id": work,
+              "display_id": authority.work_display_id(work),
+              "labels": authority.labels_of(work),
+              "events": authority.work_label_events(work)})
     return 0
 
 
@@ -286,7 +295,12 @@ def _list(taken):
         _say({"authority_uuid": authority.authority_uuid,
               "filter": {"all_of": list(taken.label or ()),
                          "none_of": list(taken.without_label or ())},
-              "work": matched, "matched": len(matched)})
+              "work": matched, "matched": len(matched),
+              # The compact spelling beside each full identity, so the listing
+              # is navigable with the ID operators actually use; None names a
+              # Work an earlier producer wrote.
+              "display": {one: authority.work_display_id(one)
+                          for one in matched}})
     return 0
 
 
@@ -304,6 +318,10 @@ def main(argv=None):
     if argv and argv[0] == "show":
         from tools import work_show
         return work_show.main(argv[1:])
+    if argv and argv[0] in ("open-thread", "post", "discussion",
+                            "tag-work", "untag-work", "tags"):
+        from tools import work_annotations
+        return work_annotations.main(argv)
     parser = argparse.ArgumentParser(
         prog="baton-v12-stack work",
         description="This deployment's Work labels: plain cross-cutting "
