@@ -593,3 +593,14 @@ observation time, marked DISCONNECTED; a later successful read recovers normally
 The option changes only this invocation's reader budget, not stored data or any
 instance configuration. The plain viewer and worker-visibility reader share the
 16 MiB default; their commands do not expose the TUI override.
+
+Job detail also shows retained credential-free verifier observations, attributed
+by producer attempt, verifier attempt and operation. Setup refusal before command
+launch, command exit and recorded timeout are distinct. Approved argv/cwd and a
+bounded, quoted stdout/stderr excerpt accompany retained local locators. The
+normal artifact selection/open operation can read these streams after container
+cleanup. Provider and credential-bearing worker logs are not diagnostic inputs.
+Historical verifier operations remain separately labelled; missing records,
+missing or changed files, storage truncation and excerpt truncation are explicit.
+Older executions without stream-locator receipts report evidence unavailable;
+viewing them neither reruns verification nor reconstructs facts from log text.

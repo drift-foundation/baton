@@ -447,6 +447,9 @@ def _phase_block(phase, chosen, columns, *, label=None, label_width=15):
             block.append(_cut("      inbox acknowledgement refused: " + str(attempt["inbox_refused"]) + " — fetch cursor unchanged; attempt " + str(attempt["attempt_id"]), columns))
     for fact in phase["facts"]:
         block.append(_cut("      " + str(fact), columns))
+    import textwrap
+    for line in phase.get("verifier_details", []):
+        block.extend("      " + part for part in textwrap.wrap(line, width=max(1, columns - 6), replace_whitespace=False, drop_whitespace=False))
     block.append(_cut("      " + str(phase["duration"]) + " · " + str(phase["timeout"])
                       + " · activity " + str(phase["activity"])
                       + " · operation " + str(phase["operation"]), columns))

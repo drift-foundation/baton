@@ -6,6 +6,7 @@ mount properties and bytes. A free-space estimate cannot satisfy the capability.
 """
 from contextlib import contextmanager
 import json
+import hashlib
 import os
 
 from baton_v12.contracts import canonical_bytes, digest, digest_of_bytes
@@ -111,12 +112,14 @@ class Storage:
         # these host spool files through any mounted root.
         limit = request["limits"]["output_bytes"] // 4
         counts = {1: 0, 2: 0}
+        hashes = {1: hashlib.sha256(), 2: hashlib.sha256()}
         files = {number: open(os.path.join(root, phase + "-" + name), "xb") for number, name in ((1, "stdout"), (2, "stderr"))}
         def sink(number, block):
             if number not in files or type(block) is not bytes:
                 contract.refuse("invalid verifier stream frame", "schema")
             remaining = max(0, limit - counts[number])
             files[number].write(block[:remaining])
+            hashes[number].update(block[:remaining])
             counts[number] += len(block)
         try:
             yield sink
@@ -125,6 +128,9 @@ class Storage:
                 opened.flush()
                 os.fsync(opened.fileno())
                 opened.close()
+            # Only credential-free verifier streams cross the observation boundary.
+            # These host-owned files outlive the container; worker/provider logs do not.
+            self._write(request, phase + "-stream-locators", {stream: {"locator": os.path.join(root, phase + "-" + stream), "digest": "sha256:" + hashes[number].hexdigest(), "bytes": min(counts[number], limit)} for number, stream in ((1, "stdout"), (2, "stderr"))})
             self._write(request, phase + "-streams", {"stdout_bytes": counts[1], "stderr_bytes": counts[2], "truncated": any(v > limit for v in counts.values())})
 
     def read_streams(self, request, result):

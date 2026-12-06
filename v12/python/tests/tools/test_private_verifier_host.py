@@ -38,6 +38,7 @@ class HostComposition(unittest.TestCase):
         (self.repo / "old.txt").write_text("removed\n")
         (self.repo / "v12/python").mkdir(parents=True)
         (self.repo / "v12/python/requirements.lock").write_text("fixture lock\n")
+        (self.repo / "v12/python/pyproject.toml").write_text('# initial metadata\nrequires-python = ">=3.13"\n')
         self.git("add", ".")
         self.git("commit", "-qm", "base")
         self.base = self.git("rev-parse", "HEAD").strip()
@@ -526,6 +527,165 @@ class HostComposition(unittest.TestCase):
         with self.assertRaises(ContractRefusal):
             GitSource._measure_environment(wanted, str(view), context)
 
+
+    def diagnostic_job(self, *, modern=False):
+        from baton_v12.job_manager import JobStore, submit, status, Unobserved
+        from tests.job_manager import fixtures
+        from tests.verification_profiles import modern as profile_request
+        self.jobs = JobStore.open(str(self.root / 'jobs.sqlite'), authority_uuid=fixtures.UUID, incarnation='diagnostics', clock=lambda: fixtures.NOW)
+        self.addCleanup(self.jobs.close)
+        submit(self.jobs, fixtures.submission())
+        stage = status(self.jobs, Unobserved(), observed_at=fixtures.NOW)['jobs'][0]['stages'][0]
+        self.admission['request']['identity'].update(job=stage['job_id'], stage=stage['stage_id'], producer_attempt=stage['attempt_id'])
+        if modern:
+            self.admission['request'] = profile_request(self.admission['request'])
+        self.diagnostic_stage = stage
+        return self.service.custody.prepare_candidate(stage['attempt_id'], self.held)
+
+    def diagnostic_detail(self):
+        from baton_v12.job_manager import read_status
+        from tools import job_viewer
+        from tests.job_manager import fixtures
+        # Read-only owner API: no serving factory, provider logs or live engine.
+        document = read_status(str(self.root / 'jobs.sqlite'), authority_uuid=fixtures.UUID,
+            incarnation='diagnostic-reader', clock=lambda: fixtures.NOW, control_store=str(self.root / 'control.sqlite3'))
+        snapshot = job_viewer.read_snapshot(document, received_at=0)
+        text = '\n'.join(job_viewer.render_detail(snapshot, self.diagnostic_stage['job_id'], now=0))
+        from tools import job_observation, job_tui
+        stage = document['jobs'][0]['stages'][0]
+        phase = job_observation.stage_view(stage, document['observed_at'])
+        tui = '\n'.join(job_tui._phase_block(phase, True, 10000))
+        for line in phase['verifier_details']:
+            self.assertIn(line, text)
+            self.assertIn(line, tui)
+        return document, snapshot, text
+
+    def test_diagnostics_failed_test_retained_after_cleanup(self):
+        import sys
+        import shutil
+        from tools import job_viewer
+        argv = [sys.executable, '-c', 'import unittest; t=unittest.FunctionTestCase(lambda: unittest.TestCase().assertEqual(1, 2)); r=unittest.TextTestRunner().run(t); raise SystemExit(not r.wasSuccessful())']
+        task = json.loads(self.admission['task_bytes'])
+        task['verification'] = argv
+        self.admission['task_bytes'] = json.dumps(task).encode()
+        task_digest = digest_of_bytes(self.admission['task_bytes'])
+        self.admission['request']['identity']['task_digest'] = task_digest
+        self.admission['request']['command']['argv'] = argv
+        self.held['pending'].update(argv=argv, task_digest=task_digest)
+        wanted = self.diagnostic_job()
+        def execute(execution, *, timeout, sink):
+            if execution == '2':
+                done = subprocess.run(wanted['command']['argv'], capture_output=True, timeout=10)
+                self.status = done.returncode
+                sink(1, done.stdout)
+                sink(2, done.stderr)
+            else:
+                sink(1, b'prepare probe succeeded\n')
+        with mock.patch.object(self, 'start_exec', side_effect=execute):
+            seen = self.service.advance(wanted)
+        self.assertEqual(seen['exit_status'], 1)
+        self.assertFalse(self.container['State']['Running'])
+        shutil.rmtree(self.root / 'runtime')  # simulated container cleanup; retained spool survives
+        self.reopen()
+        document, snapshot, detail = self.diagnostic_detail()
+        self.assertIn('Command failed; exit code 1', detail)
+        self.assertIn('AssertionError: 1 != 2', detail)
+        self.assertIn("Approved command: " + json.dumps(argv), detail)
+        stage = document['jobs'][0]['stages'][0]
+        artifact = next(a for a in stage['artifacts'] if a['output_name'].endswith('command-stderr'))
+        selected = job_viewer.select_artifact(snapshot, stage['job_id'], stage['stage_id'], artifact['output_name'])
+        self.assertIn('AssertionError: 1 != 2', job_viewer.read_locator(selected))
+        self.assertEqual(len(self.execs), 2)  # observing/reopening never reruns
+        if os.environ.get('BATON_DIAGNOSTICS_EXAMPLES'):
+            Path(os.environ['BATON_DIAGNOSTICS_EXAMPLES'], 'failed-test-detail.txt').write_text('Deterministic simulated engine; real failing unittest command.\n' + detail)
+
+    def test_diagnostics_setup_refusal_is_not_a_failing_test(self):
+        wanted = self.diagnostic_job(modern=True)
+        original = self.call
+        def call(method, path, body=None, **kwargs):
+            answer = original(method, path, body, **kwargs)
+            if path.startswith('/exec/'):
+                answer['ExitCode'] = 82  # closed verifier probe code: venv-absent
+            return answer
+        with mock.patch.object(self, 'call', side_effect=call), mock.patch.object(self, 'start_exec', side_effect=lambda execution, timeout, sink: sink(2, b'prepared interpreter absent\n')):
+            seen = self.service.advance(wanted)
+        self.assertFalse(seen['command_started'])
+        _, _, detail = self.diagnostic_detail()
+        self.assertIn('Setup failed before command launch; check prepare-and-probe: venv-absent', detail)
+        self.assertIn('prepared interpreter absent', detail)
+        self.assertNotIn('Command failed;', detail)
+        self.assertIn('Setup exit code 82', detail)
+        self.assertEqual(len(self.execs), 1)
+        if os.environ.get('BATON_DIAGNOSTICS_EXAMPLES'):
+            Path(os.environ['BATON_DIAGNOSTICS_EXAMPLES'], 'setup-failure-detail.txt').write_text('Deterministic simulated setup probe exit 82.\n' + detail)
+
+    def test_diagnostics_timeout_comes_from_engine_record_not_output(self):
+        wanted = self.diagnostic_job()
+        def execute(execution, *, timeout, sink):
+            sink(2, b'child output does not determine timeout\n')
+            if execution == '2':
+                sink(2, b'command timeout excerpt\n')
+                raise private_verifier_engine.VerifierDeadline()
+        with mock.patch.object(self, 'start_exec', side_effect=execute):
+            seen = self.service.advance(wanted)
+        self.assertTrue(seen['timed_out'])
+        _, _, detail = self.diagnostic_detail()
+        self.assertIn('Verifier timeout recorded', detail)
+        self.assertIn('command timeout excerpt', detail)
+        self.assertNotIn('Command failed;', detail)
+
+    def test_diagnostics_missing_changed_truncated_and_private_evidence(self):
+        self.admission["request"]["limits"]["output_bytes"] = 16384
+        wanted = self.diagnostic_job()
+        def execute(execution, *, timeout, sink):
+            sink(1, b'timed out according to arbitrary prose\n' + b'x' * 6000)
+            sink(2, b'actual child stderr\n')
+        with mock.patch.object(self, 'start_exec', side_effect=execute):
+            self.service.advance(wanted)
+        # An unrelated provider transcript must never be read or linked.
+        (self.root / 'provider.log').write_text('PRIVATE-CREDENTIAL-SENTINEL')
+        _, _, detail = self.diagnostic_detail()
+        self.assertIn('retained output truncated', detail)
+        self.assertIn('excerpt truncated at 2048 bytes', detail)
+        self.assertNotIn('Verifier timeout recorded', detail)
+        self.assertNotIn('PRIVATE-CREDENTIAL-SENTINEL', detail)
+        spool = Path(self.service.custody._evidence_root(wanted))
+        (spool / 'command-stdout').unlink()
+        (spool / 'command-stderr').write_text('PRIVATE-CREDENTIAL-SENTINEL')
+        document, _, detail = self.diagnostic_detail()
+        self.assertIn('unavailable (missing or unverified retained evidence)', detail)
+        self.assertNotIn('PRIVATE-CREDENTIAL-SENTINEL', detail)
+        self.assertFalse(any(a['output_name'].endswith(('command-stdout', 'command-stderr')) for a in document['jobs'][0]['stages'][0]['artifacts']))
+
+    def test_diagnostics_request_and_result_binding_and_history(self):
+        from baton_v12.worker_manager import verifier_diagnostics
+        wanted = self.diagnostic_job()
+        self.service.advance(wanted)
+        stage = self.diagnostic_stage
+        reports = verifier_diagnostics.reports(self.control, stage)
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(verifier_diagnostics.reports(self.control, dict(stage, job_id='foreign')), [])
+        self.assertEqual(verifier_diagnostics.reports(self.control, dict(stage, stage_id='foreign')), [])
+        from tools import job_observation
+        historical = dict(stage, attempt_id='new-attempt', verifier_diagnostics=reports)
+        text = '\n'.join(job_observation.verifier_detail_lines(historical))
+        self.assertIn('[historical] producer ' + stage['attempt_id'], text)
+        # A different verifier operation is a separate report, never overwritten.
+        other = copy.deepcopy(wanted)
+        other['identity'].update(operation='rerun', attempt='rerun-attempt', purpose='retained-recovery')
+        self.service._write(other, 'request', other)
+        reports = verifier_diagnostics.reports(self.control, stage)
+        self.assertEqual(len(reports), 2)
+        self.assertEqual(next(r for r in reports if r['operation'] == 'rerun')['outcome'], 'unavailable')
+        self.assertEqual(next(r for r in reports if r['operation'] != 'rerun')['exit_status'], 0)
+        # A result from the first operation cannot diagnose the rerun.
+        self.service._write(other, 'runtime', self.service._read(wanted, 'runtime'))
+        self.service._write(other, 'lease', self.service._read(wanted, 'lease'))
+        self.service._write(other, 'settled-result', self.service._result(wanted))
+        reports = verifier_diagnostics.reports(self.control, stage)
+        refused = next(r for r in reports if r['operation'] == 'rerun')
+        self.assertEqual(refused['outcome'], 'unavailable')
+        self.assertEqual(refused['streams'], [])
 
 class DockerResponses(unittest.TestCase):
     def test_304_is_stop_specific_and_other_errors_remain_closed(self):

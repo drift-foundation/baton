@@ -1045,6 +1045,12 @@ class ControlStore:
             (operation_id, kind, signature, state, result, refusal,
              self._now()))
 
+    def operation_ids(self, kind):
+        """Read journal identities of one kind; callers still validate each record."""
+        boundaries.text(kind, "operation kind")
+        return [row[0] for row in self._connection.execute(
+            "SELECT operation_id FROM operations WHERE kind = ? ORDER BY operation_id", (kind,))]
+
     def operation_record(self, operation_id):
         """The journal row as a FRESH document, or absence.
 

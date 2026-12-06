@@ -88,6 +88,10 @@ class _Observing:
         """Never. See the class docstring: this one would WRITE."""
         return None
 
+    def verifier_diagnostics(self, stage):
+        from ..worker_manager.verifier_diagnostics import reports
+        return reports(self._control, stage)
+
     def review_verdict(self, *, attempt_id, generation):
         """W385263: the verdict bound to this review attempt and its candidate."""
         return review_verdicts.matching(self._control, attempt_id=attempt_id, generation=generation)
@@ -162,6 +166,10 @@ class _ReadOnly:
 
     def observe(self, stage):
         return self._operations.observe(stage)
+
+    def verifier_diagnostics(self, stage):
+        from ..worker_manager.verifier_diagnostics import reports
+        return reports(self._control, stage)
 
     def review_verdict(self, *, attempt_id, generation):
         """W385263: the verdict bound to this review attempt and its candidate."""

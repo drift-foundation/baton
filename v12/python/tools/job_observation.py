@@ -642,6 +642,7 @@ def _stage_line(stage, observed_at, job=None):
     held["position"] = position + "; admission " + held["admission"]
     held["row_position"] = _row_position(position, stage, held, job)
     held["facts"] = _facts(stage, held, observed_at)
+    held["verifier_details"] = verifier_detail_lines(stage)
     if job and job.get("mode") == "MANUAL":
         if job.get("lifecycle") == "closed" and not stage.get("selected_at"):
             held["position"] = held["row_position"] = "never selected; Job closed"
@@ -974,6 +975,9 @@ def _reason(stage, state):
 
 
 def _ordinary_reason(stage, state):
+    result = _mapping(stage.get("result"))
+    if state == "exceptional" and result.get("reason"):
+        return "phase failed: " + _status_text(result["reason"])
     diagnostic = _diagnostic(stage, stage.get("attempt_id"))
     report = (review_report_sentence(_mapping(diagnostic.get("worker_declaration")).get("review_report"))
               if stage.get("kind") == "review" and state == "answering" else "")
@@ -1273,3 +1277,45 @@ def job_view(document, job, *, labels=None):
             "integration_declined": integration_declined(job),
             "recorded_runtimes": sum(stage.get("runtime") is not None for stage in _rows(_mapping(job).get("stages"))),
             "summary": summary}
+
+
+def verifier_detail_lines(stage):
+    """Shared detail wording for recorded credential-free verifier operations."""
+    lines = []
+    for report in _rows(stage.get("verifier_diagnostics")):
+        if report.get("schema") != "baton.verifier-observation/1":
+            lines.append("Verifier evidence unavailable (unsupported observation)")
+            continue
+        current = report.get("producer_attempt") == stage.get("attempt_id")
+        lines.append("Verifier " + _status_text(report.get("operation")) + " [" + ("current" if current else "historical")
+                     + "] producer " + _status_text(report.get("producer_attempt")) + "; attempt " + _status_text(report.get("attempt_id")))
+        outcome = report.get("outcome")
+        if outcome == "setup-failed":
+            lines.append("Setup failed before command launch; check " + _status_text(report.get("setup_step") or "unavailable") + ": " + _status_text(report.get("setup_cause") or "unavailable"))
+            if type(report.get("prepare_exit_status")) is int:
+                lines.append("Setup exit code " + str(report["prepare_exit_status"]))
+        elif outcome == "timed-out":
+            lines.append("Verifier timeout recorded; recorded command_started: " + str(report.get("command_started")))
+        elif outcome in ("command-failed", "command-exited"):
+            lines.append("Command " + ("failed" if outcome == "command-failed" else "exited") + "; exit code " + str(report.get("exit_status")))
+        elif outcome in ("cancelled", "interrupted"):
+            lines.append("Verifier " + outcome + " (recorded); recorded command_started: " + str(report.get("command_started")))
+        elif outcome == "not-run":
+            lines.append("Command not run (recorded)")
+        else:
+            lines.append("Verifier outcome unavailable; no conclusion about command execution")
+        if outcome != "timed-out" and report.get("timed_out") is True:
+            lines.append("Verifier timeout recorded")
+        if report.get("command"):
+            lines.append("Approved command: " + json.dumps(report["command"], ensure_ascii=True) + "; cwd " + _status_text(report.get("cwd")))
+        for stream in _rows(report.get("streams")):
+            name = _status_text(stream.get("output_name"))
+            if stream.get("availability") != "retained":
+                lines.append(name + ": unavailable (missing or unverified retained evidence)")
+                continue
+            lines.append(name + ": " + _status_text(stream.get("locator"))
+                         + (" [retained output truncated]" if stream.get("truncated") else ""))
+            # Quote control characters so child text cannot spoof terminal rows.
+            lines.append("  excerpt: " + json.dumps(stream.get("excerpt"), ensure_ascii=True)
+                         + (" [excerpt truncated at 2048 bytes]" if stream.get("excerpt_truncated") else ""))
+    return lines

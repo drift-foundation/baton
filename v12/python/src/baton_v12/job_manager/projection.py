@@ -1189,6 +1189,13 @@ def status(store, operations, *, observed_at):
         for row in snapshot["stages_by_job"][job["job_id"]]:
             entry = held[row["stage_id"]]
             stage = _with_review_verdict(_stage_status(entry, held), operations)
+            read_verifier = getattr(operations, "verifier_diagnostics", None)
+            if read_verifier is not None:
+                reports = read_verifier(stage)
+                stage = documents.stage_status(**stage, verifier_diagnostics=reports)
+                streams = [stream for report in reports for stream in report.get("streams", []) if stream.get("locator")]
+                if streams:
+                    stage["artifacts"] = list(stage.get("artifacts") or []) + [dict(output_name=stream["output_name"], locator=stream["locator"], bytes=stream["bytes"]) for stream in streams]
             from . import worker_inbox
             cursors = {one["attempt_id"]: worker_inbox.fetched_of(store, job["job_id"], one["attempt_id"]) for one in stage["episodes"]}
             cursors = {attempt: number for attempt, number in cursors.items() if number is not None}

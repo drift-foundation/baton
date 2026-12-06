@@ -1676,3 +1676,22 @@ class TheWorkerDeclaredEndingIsRenderedFromTheRealProjection(ViewerCase):
         self.shown(held)
         self.shown(held)
         self.assertEqual(operations.calls, before)
+
+
+class RecordedPhaseFailureReason(ViewerCase):
+    def test_phase_result_reason_is_shared_by_list_and_detail(self):
+        from tools import job_observation
+        document = self.document()
+        job = document['jobs'][0]
+        stage = job['stages'][0]
+        stage.update(state='exceptional', result={'reason': 'research-custody-refused'})
+        snapshot = self.snapshot(document)
+        reason = job_observation.stage_view(stage, document['observed_at'])['reason']
+        self.assertEqual(reason, 'phase failed: research-custody-refused')
+        self.assertIn(reason, '\n'.join(render_detail(snapshot, job['job_id'], now=self.now)))
+        self.assertIn(reason, '\n'.join(render_list(snapshot, now=self.now)))
+        from tools import job_tui, stack
+        self.assertIn(reason, '\n'.join(job_tui._phase_block(job_observation.stage_view(stage, document['observed_at']), True, 200)))
+        printed = io.StringIO()
+        stack._print_job_outcomes(dict(state='fresh', canonical=True, document=document), printed)
+        self.assertIn(reason, printed.getvalue())

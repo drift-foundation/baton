@@ -418,6 +418,22 @@ paths remain in private fixture roots, separate from the worker's `/baton/out`.
 Set `BATON_NOMINATION_SUMMARY` to retain its JSON accounting ledger beside the log
 and source identity. The smoke fails on required skips or never-started tests.
 
+### Verifier diagnostics smoke
+
+`sh v12/python/verify-diagnostics-nomination.sh` runs deterministic private-verifier
+custody and Job-detail regressions using installed Python dependencies and Git.
+It requires no host venv, Docker daemon, provider, network or deployed instance.
+It exercises setup refusal, an actual failing unittest command at a simulated
+engine boundary, recorded timeout, missing/changed/truncated evidence, attribution,
+and shared phase failure wording. Stream locators remain usable after simulated
+container cleanup. It uses owned disk scratch under `/scratch` when available;
+`BATON_DIAGNOSTICS_SCRATCH` may select another private disk-backed parent.
+`BATON_DIAGNOSTICS_SUMMARY` retains the exact JSON accounting ledger.
+`BATON_DIAGNOSTICS_EXAMPLES` may name an existing directory for the two rendered
+fixture details. These are simulated examples, never live qualification.
+Prepared-interpreter focused coverage belongs to `tools-pure` and `job_manager`;
+new cases extend existing registered modules.
+
 ### Project filter name smoke
 
 `sh v12/python/verify-project-filter-name.sh` uses worker Python and installed

@@ -1114,6 +1114,10 @@ class ManagerOperations:
             self._diagnostic_degradations.add(stage["attempt_id"])
         return answer
 
+    def verifier_diagnostics(self, stage):
+        from ..worker_manager.verifier_diagnostics import reports
+        return reports(self.control, stage)
+
     def _diagnostics(self, attempt_id):
         try:
             # The public producer uses tuples for immutable name lists.

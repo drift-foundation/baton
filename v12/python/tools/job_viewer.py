@@ -430,6 +430,7 @@ def render_detail(snapshot, job_id, *, now, wall_now=None,
             lines.append("    {:<12} {}".format(label, value))
         if one["reason"]:
             lines.append("    {:<12} {}".format("reason", one["reason"]))
+        lines.extend("    " + line for line in one["verifier_details"])
         lines.extend(_artifact_lines(stage))
     # NOTHING IN THE DETAIL VIEW IS TRUNCATED. Review claim168071 [P2]: a
     # 100-column clamp cut exact identifiers and locators in half, which is
