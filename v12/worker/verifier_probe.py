@@ -38,10 +38,10 @@ def scratch(root):
             mounts.append((len(path), right.split()[0]))
     if not mounts or max(mounts)[1] in ('tmpfs', 'ramfs'):
         raise Refusal('scratch-not-disk')
-    for parent in (root, *root.parents):
-        if os.path.lexists(parent / '.git') or ((parent / 'HEAD').exists() and (parent / 'objects').exists()):
-            raise Refusal('scratch-not-disk')
     try:
+        for parent in (root, *root.parents):
+            if os.path.lexists(parent / '.git') or ((parent / 'HEAD').exists() and (parent / 'objects').exists()):
+                raise Refusal('scratch-not-disk')
         probe = root / 'write-probe'
         with probe.open('x') as stream:
             stream.write('probe')
@@ -91,7 +91,7 @@ def probe(environment, distribution, *, just_version, root='/scratch', execute=r
 
 def shebang(root, interpreter, *, execute=run, env=None):
     clean = dict(os.environ if env is None else env)
-    clean.update(JUST_TEMPDIR=str(Path(root) / 'tmp'), BATON_PROBE_PYTHON=str(interpreter))
+    clean.update(TMPDIR=str(Path(root) / 'tmp'), JUST_TEMPDIR=str(Path(root) / 'tmp'), BATON_PROBE_PYTHON=str(interpreter))
     justfile = Path(root) / 'probe.just'
     justfile.write_text('probe:\n    #!/usr/bin/env bash\n    set -euo pipefail\n    case "$0" in "$JUST_TEMPDIR"/*) ;; *) exit 19 ;; esac\n    "$BATON_PROBE_PYTHON" -I -c \'print("baton-verifier-ready/1")\'\n')
     done = execute(['just', '--justfile', str(justfile), '--working-directory', root, 'probe'], cwd=root, env=clean)
