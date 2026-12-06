@@ -18,6 +18,18 @@ from tools import parallel_test
 names = ["tests.tools.test_owner_phase_start.PrelaunchDone"]
 loaded = unittest.TestLoader().loadTestsFromNames(names)
 ids = [test.id() for test in parallel_test.iterate(loaded)]
+# The settlement-expiry regression (owner DONE after an accepted offer whose
+# claim the Authority retired at the settlement deadline) must stay collected;
+# a silent drop here would un-account the repaired 1dc case.
+required = [names[0] + ".test_settlement_expiry_" + case for case in (
+    "episodes_two_and_three_done_replay_and_archive",
+    "missing_or_inconsistent_proof_refuses",
+    "unreleased_wrong_allocation_or_runtime_refuses")]
+missing = sorted(set(required) - set(ids))
+if missing:
+    print("[prelaunch-done] missing required settlement-expiry cases:",
+          ", ".join(missing), file=sys.stderr)
+    raise SystemExit(1)
 print("[prelaunch-done] Python", sys.version.split()[0], "jsonschema", importlib.metadata.version("jsonschema"), flush=True)
 started = time.monotonic()
 with tempfile.TemporaryDirectory(prefix="prelaunch-done-check-", dir="/scratch" if Path("/scratch").is_dir() else None) as directory:

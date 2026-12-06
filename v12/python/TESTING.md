@@ -387,7 +387,16 @@ start uncertainty, live execution, cleanup holds and unrelated unsettled episode
 It also reproduces implementation episodes 2 and 3 expiring before claim: exact
 offer/episode/allocation proof, preserved history and replay, and refusal of
 missing, contradictory, claimed, outstanding or unsafe-cleanup evidence. A
-verified exception alone does not mark the Job DONE. Set
+verified exception alone does not mark the Job DONE. It further reproduces the
+accepted half of that shape: episodes 2 and 3 accepted during admission whose
+frozen claim identities the Authority retired at the settlement deadline
+(episode ending `settlement-expired`, revision 3; allocation release_reason
+`settlement-expired`; no runtime), followed by a later retained correction
+attempt, successful owner DONE, exact replay and archive, and refusal of
+committed/indeterminate claims, inconsistent or missing retirement proof,
+outstanding releases and pending cleanup; `expired` and `settlement-expired`
+are never equated. The script refuses when the settlement-expiry cases are not
+collected. Set
 `BATON_PRELAUNCH_DONE_SUMMARY` to retain its collected/executed JSON ledger.
 It requires Python dependencies and Git, but no daemon or live provider. Focused
 prepared-interpreter coverage is `tests.tools.test_owner_phase_start.PrelaunchDone`

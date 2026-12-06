@@ -2878,3 +2878,253 @@ class PrelaunchDone(design_fixture.DedicatedDesignCase):
         with mock.patch.object(attempts, 'attempt_runtime_of', side_effect=lambda store, identity: None if identity == held.attempt_id else runtime_read(store, identity)):
             with self.assertRaises(ContractRefusal):
                 self.mark_done(str(uuid4()))
+
+    def settlement_expired_implementation(self):
+        """1dc shape, the accepted half of the pre-claim case: implementation
+        episodes 2/3 accepted during admission, never claimed, the exact claim
+        identities retired in the Authority at the settlement deadline, episode
+        ending `settlement-expired` revision 3, released allocations with
+        release_reason `settlement-expired`, and NO runtime rows. A LATER
+        retained attempt (episode 4) then really runs the correction and is
+        independently accepted. All offers, acceptances, retirements,
+        settlements and releases are produced by real owners; no live calls.
+        """
+        from baton_v12.job_manager import submission, scheduler, manager, sweep
+        from baton_v12.worker_manager import offers, events, attempts
+        with mock.patch.object(self, 'design_role', 'implementation'):
+            held = self.started_design(ordinary=True)
+        self.assertEqual(self.turn(held.control, 'implementation', held.attempt_id, held.roots,
+            edits={'DESIGN.md': 'Retained design awaiting independent review.\n', 'harness.py': "print('design')\n"}), 0)
+        self.drive(held.job, held.composed, 'implementation', 'completed')
+        self.drive(held.job, held.composed, 'review', 'waiting')
+        held.review = self.only_attempt(held.composed, 'review')
+        self.assertEqual(self.turn(held.control, 'review', held.review, self.mounted(held.composed, 'review', held.review),
+            edits={'review-report.json': json.dumps({'schema': 'baton.review-report/1', 'verdict': 'changes-requested', 'findings': 'Correct the code.'})}), 0)
+        stage = next(s for s in submission.stages_of(held.job, self.job_id) if s['kind'] == 'implementation')
+        # The real correction round ends episode 1 and opens episode 2. Stop
+        # sweeping there so episode 2's offer is never claimed.
+        episode = None
+        for _ in range(8):
+            sweep(held.job, held.composed, now=fixtures.NOW)
+            episode = episodes.live_of(held.job, stage['stage_id'])
+            if episode is not None and episode['episode'] == 2:
+                break
+        self.assertEqual(episode['episode'], 2)
+        retired = []
+        for number in (2, 3):
+            bound = episodes.attempting(stage, episode)
+            # Real admission: the single worker accepts the delivered bearer
+            # synchronously, inside this admit call.
+            held.composed.admit(bound, submission.job_of(held.job, self.job_id))
+            accepted = offers._offer_row(held.control, episode['offer_id'])
+            self.assertEqual(accepted['state'], 'accepted')
+            manager._record(held.job, dict(bound, act='admit'),
+                held.control.operation_record('offer.issue:' + episode['offer_id']), 'performed')
+            # The settlement deadline is reached and the exact frozen claim
+            # identity is retired in the real Authority; nothing ever claims.
+            settled = held.composed.settle_offer(bound, now=accepted['settle_by'])
+            self.assertEqual((settled['state'], settled['reason']),
+                             ('settlement-expired', "the manager lost this claim's result"))
+            if number == 2:
+                # One episode keeps the sweep-recorded claim receipt; the other
+                # models the ending applying before any receipt adoption.
+                manager._record(held.job, dict(bound, act='claim'),
+                    held.control.operation_record('offer.settle:' + episode['offer_id']), 'refused')
+            ended = episodes.end_episode(held.job, episode, 'settlement-expired',
+                                         events.offer_state_revision('settlement-expired'))
+            scheduler.reconcile_allocations(held.job)
+            self.assertEqual((ended['episode'], ended['ended_state'], ended['ended_revision']),
+                             (number, 'settlement-expired', 3))
+            self.assertIsNone(attempts.attempt_runtime_of(held.control, ended['attempt_id']))
+            self.assertEqual(scheduler.allocation_of(held.job, ended['attempt_id'])['release_reason'], 'settlement-expired')
+            with self.authority() as authority:
+                record = authority.operation_record(accepted['claim_operation_id'])
+                self.assertEqual((record['state'], record['detail']['disposition']),
+                                 ('retired', 'settlement-expired'))
+            retired.append(ended)
+            if number == 2:
+                episode = episodes.open_next(held.job, stage['stage_id'], ended)
+        # The later retained attempt: episode 4 really runs the correction and
+        # an independent review accepts it.
+        fourth = episodes.open_next(held.job, stage['stage_id'], retired[-1])
+        self.drive(held.job, held.composed, 'implementation', 'waiting', ticks=14)
+        correction = self.only_attempt_of(held.composed, 'implementation', exclude=held.attempt_id)
+        self.assertEqual(correction, fourth['attempt_id'])
+        self.assertEqual(self.turn(held.control, 'implementation', correction,
+            self.mounted(held.composed, 'implementation', correction),
+            edits={'harness.py': "print('corrected code')\n"}), 0)
+        self.drive(held.job, held.composed, 'review', 'waiting', ticks=14)
+        final = self.only_attempt_of(held.composed, 'review', exclude=held.review)
+        self.assertEqual(self.turn(held.control, 'review', final, self.mounted(held.composed, 'review', final),
+            edits={'review-report.json': json.dumps({'schema': 'baton.review-report/1', 'verdict': 'accepted', 'findings': 'Code independently checked.'})}), 0)
+        self.drive(held.job, held.composed, 'review', 'completed', ticks=14)
+        for _ in range(8):
+            sweep(held.job, held.composed, now=fixtures.NOW)
+        runtime = attempts.attempt_runtime_of(held.control, fourth['attempt_id'])
+        self.assertEqual((runtime['execution_runtime'], runtime['cleanup']), ('destroyed', 'retained'))
+        self.assertEqual(scheduler.allocation_of(held.job, fourth['attempt_id'])['release_reason'], 'cleanup-retained')
+        held.composed.close()
+        return held, stage, retired
+
+    def archive(self, request):
+        from tools import stack_command
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(stack_command.main(['manager', 'archive-job', '--instance', self.places['instance'],
+                '--job', self.job_id, '--operation', request]), 0)
+        return json.loads(out.getvalue())
+
+    def test_settlement_expiry_episodes_two_and_three_done_replay_and_archive(self):
+        """Positive fixture: episode ending `settlement-expired` (revision 3)
+        and allocation release_reason `settlement-expired`."""
+        from uuid import uuid4
+        from baton_v12.job_manager import successful_done, scheduler
+        from baton_v12.worker_manager import offers, attempts
+        held, stage, retired = self.settlement_expired_implementation()
+        history = episodes.episodes_of(held.job, stage['stage_id'])
+        allocations = scheduler.allocation_rows(held.job)
+        self.assertIsNone(successful_done.receipt_of(held.job, self.job_id))
+        # On d08864418 this very call raises the field refusal
+        # 'mark-done lacks settled runtime evidence'; the candidate repairs it.
+        request = str(uuid4())
+        result = self.mark_done(request)
+        with self.authority() as authority:
+            for episode in retired:
+                self.assertTrue(successful_done._released_settlement_expiry(held.job, authority, held.control, stage, episode))
+                self.assertFalse(successful_done._released_preclaim_expiry(held.job, held.control, stage, episode))
+        # d08864418's gate, reproduced on the candidate: without the
+        # settlement-expiry proof this history refuses with that exact refusal.
+        with mock.patch.object(successful_done, '_released_settlement_expiry', return_value=False):
+            with self.assertRaisesRegex(ContractRefusal, 'mark-done lacks settled runtime evidence'):
+                self.mark_done(str(uuid4()), reason='a second disposition the gate refuses')
+        self.assertEqual(result, self.mark_done(request))  # CLI reopens all stores.
+        self.assertEqual(successful_done.receipt_of(held.job, self.job_id)['kind'], 'owner-marked')
+        with self.assertRaises(ContractRefusal):
+            self.mark_done(request, reason='changed reason')
+        self.assertEqual(history, episodes.episodes_of(held.job, stage['stage_id']))
+        self.assertEqual(allocations, scheduler.allocation_rows(held.job))
+        for episode in retired:
+            with self.assertRaises(ContractRefusal):
+                offers.submit_claim(held.control, mock.Mock(), offer_id=episode['offer_id'])
+            adapter = mock.Mock()
+            with self.assertRaises(ContractRefusal):
+                attempts.request_runtime_start(held.control, adapter, attempt_id=episode['attempt_id'])
+            adapter.start.assert_not_called()
+        archive = str(uuid4())
+        receipt = self.archive(archive)
+        self.assertTrue(receipt['archived'])
+        self.assertEqual(receipt, self.archive(archive))
+        self.assertEqual(result, self.mark_done(request))
+        self.assertEqual(history, episodes.episodes_of(held.job, stage['stage_id']))
+
+    def test_settlement_expiry_missing_or_inconsistent_proof_refuses(self):
+        from uuid import uuid4
+        from baton_v12.authority import Authority
+        from baton_v12.worker_manager import offers, ControlStore
+        from baton_v12.job_manager import successful_done
+        held, stage, retired = self.settlement_expired_implementation()
+        target = retired[-1]
+        original = offers._offer_row
+        proof = original(held.control, target['offer_id'])
+        replacements = [None] + [dict(proof, **change) for change in (
+            {'state': 'claimed'}, {'state': 'accepted'}, {'state': 'expired'},
+            {'runtime_attempt_id': 'another-attempt'}, {'work_id': 'another-work'},
+            {'authority_uuid': 'another-authority'}, {'participant': 'another-worker'},
+            {'verifier_spent': 0}, {'claim_generation': 1}, {'claim_event_seq': 7},
+            {'claim_operation_id': 'uncertain-claim'}, {'accepted_at': None},
+            {'settle_by': None}, {'decided_at': None},
+            {'decision_reason': 'another account of the ending'})]
+        for replacement in replacements:
+            with self.subTest(replacement=replacement):
+                with mock.patch.object(offers, '_offer_row', side_effect=lambda store, identity: replacement if identity == target['offer_id'] else original(store, identity)):
+                    with self.assertRaises(ContractRefusal):
+                        self.mark_done(str(uuid4()))
+        read = ControlStore.operation_record
+        settle_key = 'offer.settle:' + target['offer_id']
+        accept_key = 'offer.accept:' + target['offer_id']
+        settle_record = read(held.control, settle_key)
+        accept_record = read(held.control, accept_key)
+        for key, replacement in (
+                (settle_key, None), (settle_key, dict(settle_record, state='refused')),
+                (settle_key, dict(settle_record, result=json.dumps({'offer_id': target['offer_id'], 'state': 'claimed'}))),
+                (settle_key, dict(settle_record, result=json.dumps({'offer_id': 'wrong', 'state': 'settlement-expired'}))),
+                (accept_key, None), (accept_key, dict(accept_record, state='pending')),
+                (accept_key, dict(accept_record, result=json.dumps({'offer_id': target['offer_id'], 'state': 'accepted'}))),
+                ('offer.expired:' + target['offer_id'], settle_record)):
+            with self.subTest(operation=key, record=replacement):
+                with mock.patch.object(ControlStore, 'operation_record', lambda store, identity, key=key, replacement=replacement: replacement if identity == key else read(store, identity)):
+                    with self.assertRaises(ContractRefusal):
+                        self.mark_done(str(uuid4()))
+        retirement_read = Authority.operation_record
+        claim_operation = proof['claim_operation_id']
+        retirement = None
+        with self.authority() as authority:
+            retirement = authority.operation_record(claim_operation)
+        for replacement in (None, dict(retirement, state='committed'),
+                            dict(retirement, signature='another-signature'),
+                            dict(retirement, detail=dict(retirement['detail'], disposition='claim-refused')),
+                            dict(retirement, detail=dict(retirement['detail'], reason='another reason')),
+                            dict(retirement, detail=None)):
+            with self.subTest(retirement=replacement):
+                with mock.patch.object(Authority, 'operation_record', lambda authority, identity, replacement=replacement: replacement if identity == claim_operation else retirement_read(authority, identity)):
+                    with self.assertRaises(ContractRefusal):
+                        self.mark_done(str(uuid4()))
+        from baton_v12.job_manager import projection
+        receipts_read = projection.receipts_of
+        receipts = receipts_read(held.job, stage['stage_id'], retired[0]['episode'])
+        for replacement in ({}, dict(receipts, claim=dict(receipts['claim'], state='performed')),
+                            dict(receipts, claim=dict(receipts['claim'], operation_id='offer.settle:wrong')),
+                            dict(receipts, admit=dict(receipts['admit'], operation_id='offer.issue:wrong'))):
+            with self.subTest(receipts=replacement):
+                with mock.patch.object(projection, 'receipts_of', side_effect=lambda store, identity, number: replacement if (identity, number) == (stage['stage_id'], retired[0]['episode']) else receipts_read(store, identity, number)):
+                    with self.assertRaises(ContractRefusal):
+                        self.mark_done(str(uuid4()))
+        episode_read = episodes.episodes_of
+        history = episode_read(held.job, stage['stage_id'])
+        for change in ({'ended_state': None}, {'ended_state': 'expired', 'ended_revision': 3},
+                       {'ended_revision': 1}, {'ended_at': None}, {'offer_id': retired[0]['offer_id']}):
+            altered = [dict(row, **change) if row['episode'] == target['episode'] else row for row in history]
+            with self.subTest(episode=change):
+                with mock.patch.object(episodes, 'episodes_of', side_effect=lambda store, identity: altered if identity == stage['stage_id'] else episode_read(store, identity)):
+                    with self.assertRaises(ContractRefusal):
+                        self.mark_done(str(uuid4()))
+        claim_read = offers.claimed_offers_for
+        with mock.patch.object(offers, 'claimed_offers_for', side_effect=lambda store, identity: [dict(proof, state='claimed')] if identity == target['attempt_id'] else claim_read(store, identity)):
+            with self.assertRaises(ContractRefusal):
+                self.mark_done(str(uuid4()))
+        self.assertIsNone(successful_done.receipt_of(held.job, self.job_id))
+
+    def test_settlement_expiry_unreleased_wrong_allocation_or_runtime_refuses(self):
+        from uuid import uuid4
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import attempts
+        held, stage, retired = self.settlement_expired_implementation()
+        target = retired[-1]['attempt_id']
+        read = scheduler.allocation_of
+        allocation = read(held.job, target)
+        for replacement in [None] + [dict(allocation, **change) for change in (
+                {'stage_id': 'another-stage'}, {'episode': 2}, {'assignment_id': 'another-attempt'},
+                {'participant': 'another-worker'}, {'allocation_state': 'reserved'},
+                {'release_reason': 'expired'}, {'release_reason': 'cleanup-complete'})]:
+            with self.subTest(allocation=replacement):
+                with mock.patch.object(scheduler, 'allocation_of', side_effect=lambda store, identity: replacement if identity == target else read(store, identity)):
+                    with self.assertRaises(ContractRefusal):
+                        self.mark_done(str(uuid4()))
+        runtime_read = attempts.attempt_runtime_of
+        for cleanup in ('pending', 'failed', 'blocked-on-intake'):
+            state = dict(attempt_id=target, execution_runtime='not-started', runtime_id=None, cleanup=cleanup, assignment=None)
+            with mock.patch.object(attempts, 'attempt_runtime_of', side_effect=lambda store, identity: state if identity == target else runtime_read(store, identity)):
+                with self.assertRaises(ContractRefusal):
+                    self.mark_done(str(uuid4()))
+        with mock.patch.object(scheduler, 'settlement_pending', return_value=True):
+            with self.assertRaises(ContractRefusal):
+                self.mark_done(str(uuid4()))
+        rows = scheduler.allocation_rows(held.job)
+        outstanding = [dict(row, allocation_state='reserved') if row['assignment_id'] == held.attempt_id else row for row in rows]
+        with mock.patch.object(scheduler, 'allocation_rows', side_effect=lambda store, stage_id=None: [row for row in outstanding if stage_id is None or row['stage_id'] == stage_id]):
+            with self.assertRaises(ContractRefusal):
+                self.mark_done(str(uuid4()))
+        with mock.patch.object(attempts, 'attempt_runtime_of', side_effect=lambda store, identity: None if identity == held.attempt_id else runtime_read(store, identity)):
+            with self.assertRaises(ContractRefusal):
+                self.mark_done(str(uuid4()))

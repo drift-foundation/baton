@@ -50,7 +50,7 @@ from .store import manager_signature
 __all__ = ["OFFER_TTL_SECONDS", "SETTLE_SECONDS", "claim_operation_id",
            "certify_profile", "expire_overdue", "issue_offer", "accept_offer",
            "submit_claim", "settle_claim", "recover_on_restart",
-           "claimed_offers_for", "preclaim_expiry_of"]
+           "claimed_offers_for", "preclaim_expiry_of", "settlement_expiry_of"]
 
 # §10.2: capacity is advisory here and decided again inside the authority's own
 # claim transaction. Checking it at issue is not a substitute -- it is what stops
@@ -146,6 +146,59 @@ def preclaim_expiry_of(store, offer_id):
     if (not isinstance(result, dict) or result.get('offer_id') != offer_id or result.get('state') != 'expired'
             or result.get('settled_by_another') or result.get('reason') != offer['decision_reason']
             or offer['decided_at'] is None or offer['decided_at'] < offer['expires_at']):
+        return None
+    return offer
+
+
+def settlement_expiry_of(store, offer_id):
+    """An accepted offer's durable settlement expiry, never an inferred absent claim.
+
+    This is NOT `preclaim_expiry_of` with a different word. An issued-only
+    expiry minted no claim identity; this shape is the opposite half: the
+    acceptance committed and froze the claim identity, the deadline passed with
+    no committed claim, and the settlement recorded the retirement. A committed
+    or indeterminate claim, a missing acceptance, or an `expired` ending is
+    answered with absence rather than adopted as this proof.
+    """
+    offer = _offer_row(store, offer_id)
+    if not offer or offer['state'] != 'settlement-expired' or not offer['verifier_spent']:
+        return None
+    # Acceptance froze all five, and the settlement recorded when it decided.
+    if any(offer[key] is None for key in ('accepted_at', 'intent_digest', 'settle_by',
+            'claim_operation_id', 'claim_signature', 'decided_at')):
+        return None
+    # A claim context is evidence of a claim that COMMITTED, whatever the row
+    # is labelled; a settlement expiry authorized nothing.
+    if any(offer[key] is not None for key in ('claim_generation',) + tuple(
+            column for column, _, _ in schema.CLAIM_CONTEXT)):
+        return None
+    if claimed_offers_for(store, offer['runtime_attempt_id']):
+        return None
+    if offer['claim_operation_id'] != claim_operation_id(offer_id, offer['intent_digest']):
+        return None
+    # The expiry settlement of an ISSUED offer is the other shape's record;
+    # holding both would be two endings for one offer.
+    if store.operation_record('offer.expired:' + offer_id) is not None:
+        return None
+    accepted = store.operation_record('offer.accept:' + offer_id)
+    if not accepted or accepted['state'] != 'committed' or accepted['kind'] != 'offer.accept':
+        return None
+    acceptance = json.loads(accepted['result'])
+    if (not isinstance(acceptance, dict) or acceptance.get('offer_id') != offer_id
+            or acceptance.get('state') != 'accepted'
+            or acceptance.get('intent_digest') != offer['intent_digest']
+            or acceptance.get('claim_operation_id') != offer['claim_operation_id']
+            or acceptance.get('claim_signature') != offer['claim_signature']
+            or acceptance.get('accepted_at') != offer['accepted_at']
+            or acceptance.get('settle_by') != offer['settle_by']):
+        return None
+    record = store.operation_record('offer.settle:' + offer_id)
+    if not record or record['state'] != 'committed' or record['kind'] != 'offer.settle':
+        return None
+    result = json.loads(record['result'])
+    if (not isinstance(result, dict) or result.get('offer_id') != offer_id
+            or result.get('state') != 'settlement-expired'
+            or result.get('reason') != offer['decision_reason']):
         return None
     return offer
 

@@ -64,6 +64,54 @@ def _released_preclaim_expiry(store, control, stage, episode):
                 and not scheduler.settlement_pending(store, episode['attempt_id']))
 
 
+def _released_settlement_expiry(store, authority, control, stage, episode):
+    # The OTHER half of the pre-claim shape: the acceptance committed and froze
+    # the claim identity, nothing ever claimed it, and the Authority positively
+    # retired that exact operation as settlement-expired. A missing runtime is
+    # never this proof, and an issued-only `expired` ending never reaches here.
+    if (episode['stage_id'] != stage['stage_id'] or episode['ended_state'] != 'settlement-expired'
+            or episode['ended_revision'] != events.offer_state_revision('settlement-expired') or not episode['ended_at']):
+        return False
+    proof = offers.settlement_expiry_of(control, episode['offer_id'])
+    if not proof or (proof['runtime_attempt_id'], proof['work_id'], proof['authority_uuid']) != (
+            episode['attempt_id'], stage['work_id'], store.authority_uuid):
+        return False
+    # Positive retirement evidence, read from the Authority's own journal: the
+    # frozen claim identity died retired, under the signature acceptance froze,
+    # with the disposition and reason the settlement recorded. A committed or
+    # still-open claim operation is not a retirement.
+    retired = authority.operation_record(proof['claim_operation_id'])
+    if (not retired or retired['state'] != 'retired'
+            or retired['signature'] != proof['claim_signature']
+            or not isinstance(retired['detail'], dict)
+            or retired['detail'].get('disposition') != 'settlement-expired'
+            or retired['detail'].get('reason') != proof['decision_reason']):
+        return False
+    receipts = projection.receipts_of(store, stage['stage_id'], episode['episode'])
+    admission = receipts.get('admit')
+    if (not admission or admission['state'] not in ('performed', 'adopted')
+            or admission['operation_id'] != 'offer.issue:' + episode['offer_id']):
+        return False
+    # The claim receipt is recorded when a sweep settled or adopted the act and
+    # absent when the ending applied first; a receipt naming anything but this
+    # offer's refused settlement is another episode's evidence.
+    settlement = receipts.get('claim')
+    if settlement is not None and (settlement['state'] != 'refused'
+            or settlement['operation_id'] != 'offer.settle:' + episode['offer_id']):
+        return False
+    job = submission.job_of(store, stage['job_id'])
+    if (proof['input_digest'], proof['policy_digest']) != (job['input_digest'], job['policy_digest']):
+        return False
+    allocation = scheduler.allocation_of(store, episode['attempt_id'])
+    return bool(allocation and allocation['stage_id'] == stage['stage_id']
+                and allocation['episode'] == episode['episode']
+                and allocation['assignment_id'] == episode['attempt_id']
+                and allocation['participant'] == proof['participant']
+                and allocation['allocation_state'] == 'released'
+                and allocation['release_reason'] == 'settlement-expired'
+                and not scheduler.settlement_pending(store, episode['attempt_id']))
+
+
 def mark(store, authority, control, job_id, *, operation_id, reason, actor):
     projection._observing_outside_a_boundary(store, "owner successful DONE")
     boundaries.identity(job_id, "Job identity")
@@ -97,8 +145,10 @@ def mark(store, authority, control, job_id, *, operation_id, reason, actor):
                 if runtime['execution_runtime'] not in ('not-started', 'quiescent', 'destroyed') or runtime['cleanup'] not in ('complete', 'retained'):
                     if not _released_preparation_failure(store, control, row, episode, runtime):
                         main_thread._refuse('mark-done requires settled runtime and cleanup')
-            elif projection.receipts_of(store, row['stage_id'], episode['episode']) or episode['ended_state'] == 'expired':
-                if not _released_preclaim_expiry(store, control, row, episode):
+            elif (projection.receipts_of(store, row['stage_id'], episode['episode'])
+                    or episode['ended_state'] in ('expired', 'settlement-expired')):
+                if not (_released_preclaim_expiry(store, control, row, episode)
+                        or _released_settlement_expiry(store, authority, control, row, episode)):
                     main_thread._refuse('mark-done lacks settled runtime evidence')
     def perform(connection):
         integrated = job_integration.receipt_of(store, job_id)
