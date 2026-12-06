@@ -92,6 +92,7 @@ ROUTING_MEMBERS = ("schema", "reviewer", "decision_recipient")
 # contract's own bound; a document wider than that never validated, so a row
 # wider than that cannot be one this authority admitted.
 MAX_MESSAGE_BYTES = 16384
+MAX_REPLY_BYTES = 2 * 1024 * 1024
 
 _DIGEST_PREFIX = "sha256:"
 _DIGEST_LENGTH = len(_DIGEST_PREFIX) + 64
@@ -241,7 +242,7 @@ def escalations_of(core, work_id):
 # -- the transitions ----------------------------------------------------------
 
 
-def _bounded_body(body, what):
+def _bounded_body(body, what, *, limit=MAX_MESSAGE_BYTES):
     """The handoff document this row retains, bounded at its own ceiling.
 
     NOT RE-VALIDATED AGAINST THE HANDOFF CONTRACT HERE, and that is
@@ -258,9 +259,9 @@ def _bounded_body(body, what):
     if type(taken) is not dict:
         raise Refusal(f"{what} is one object; this is {name_of(body)}")
     encoded = json.dumps(taken, sort_keys=True, separators=(",", ":"))
-    if len(encoded.encode("utf-8")) > MAX_MESSAGE_BYTES:
+    if len(encoded.encode("utf-8")) > limit:
         raise Refusal(f"{what} is {len(encoded)} encoded bytes and this "
-                      f"authority retains at most {MAX_MESSAGE_BYTES}")
+                      f"authority retains at most {limit}")
     return taken, encoded
 
 
@@ -410,7 +411,7 @@ def respond(core, *, operation_id, message_id, reply_to, actor, disposition,
     _digest(handoff_digest, "a reply's handoff digest")
     _digest(request_digest, "the request digest a reply binds")
     check_text(checkpoint_ref, "the checkpoint a reply names")
-    taken, encoded = _bounded_body(body, "a native reply body")
+    taken, encoded = _bounded_body(body, "a native reply body", limit=MAX_REPLY_BYTES)
     held, detail_text = _bounded_body(detail, "a reply's effect detail")
 
     def body_():

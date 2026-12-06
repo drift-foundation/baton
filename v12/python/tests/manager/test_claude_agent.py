@@ -96,13 +96,67 @@ class TheHandoffResponseRemainsValidated(unittest.TestCase):
                     claude_agent._response_report(self.room)
 
     def test_response_text_limits_are_enforced(self):
-        for member, limit in (("body", claude_agent.MAX_HANDOFF_BODY),
+        for member, limit in (("body", claude_agent.MAX_HANDOFF_RESPONSE_BODY),
                               ("rationale", claude_agent.MAX_HANDOFF_RATIONALE)):
             with self.subTest(member=member):
                 self.destination.write_text(json.dumps(
                     dict(self.answer, **{member: "x" * (limit + 1)})))
                 with self.assertRaises(TaskRefusal):
                     claude_agent._response_report(self.room)
+
+    def test_reply_byte_boundaries_survive_all_envelopes(self):
+        from baton_v12 import native_handoff, worker_response
+        context = {"request": {"message_id": "request-1", "handoff_digest": "sha256:" + "1" * 64},
+                   "checkpoint": {"reference": "checkpoint-1", "digest": "sha256:" + "2" * 64}}
+        # Both fields together, including worst-case six-byte JSON escapes.
+        for text in ("a" * 65536, "é" * 32768, "😀" * 16384,
+                     "\x00" * 65536, '\"\\\n' * 21845 + "x",
+                     "a" * 5179, "a" * 2312 + "é" * 12):
+            with self.subTest(bytes=len(text.encode("utf-8"))):
+                reply = dict(self.answer, body=text, rationale=text)
+                envelope = {"schema": worker_response.SCHEMA, "outcome": "reply",
+                            "body": reply, "attachments": []}
+                self.destination.write_text(json.dumps(envelope))
+                collected, files = worker_response.collect(self.room, ("reply",))
+                self.assertEqual(files["response.json"], self.destination.read_bytes())
+                parsed = claude_agent._reply_body(json.dumps(collected["body"]).encode())
+                document = claude_agent._response_document(parsed, context)
+                with tempfile.TemporaryDirectory() as output:
+                    claude_agent._handoff_answer({"name": "response"}, output, document)
+                    emitted = (pathlib.Path(output) / claude_agent.HANDOFF_RECORD).read_bytes()
+                    self.assertEqual(native_handoff.handoff_of_bytes(emitted), document)
+                for ensure_ascii in (True, False):
+                    raw = json.dumps(document, ensure_ascii=ensure_ascii).encode()
+                    self.assertEqual(native_handoff.handoff_of_bytes(raw), document)
+                self.assertEqual(document["body"], text)
+                self.assertEqual(document["rationale"], text)
+                for field in ("body", "rationale"):
+                    if len(text.encode("utf-8")) != 65536:
+                        continue
+                    oversized = dict(reply, **{field: text + "x"})
+                    with self.assertRaisesRegex(TaskRefusal, field + ".*65536 UTF-8 bytes"):
+                        claude_agent._reply_body(json.dumps(oversized).encode())
+                    with self.assertRaisesRegex(native_handoff.ContractRefusal, field + ".*65536 UTF-8 bytes"):
+                        native_handoff.check_handoff(claude_agent._response_document(oversized, context))
+
+    def test_response_instructions_disclose_both_field_limits(self):
+        context = {"request": {"body": {"kind": "clarification-request", "body": "question", "evidence": []}}}
+        prompt = claude_agent._response_prompt(TASK, "/source", context, None)
+        for field in ("body", "rationale"):
+            line = next(line for line in prompt.splitlines() if line.startswith('  "' + field + '":'))
+            self.assertIn("65,536 UTF-8 bytes inclusive", line)
+
+    def test_unrelated_request_and_envelope_bounds_remain(self):
+        from baton_v12 import worker_response
+        request = {"kind": "clarification-request", "body": "x" * 4097,
+                   "continuation": "continue", "evidence": []}
+        with self.assertRaises(TaskRefusal):
+            claude_agent._request_body(json.dumps(request).encode())
+        envelope = {"schema": worker_response.SCHEMA, "outcome": "unable",
+                    "body": {"reason": "x" * worker_response.MAX_RESPONSE}, "attachments": []}
+        self.destination.write_text(json.dumps(envelope))
+        with self.assertRaises(worker_response.Refusal):
+            worker_response.collect(self.room, ("reply",))
 
     def test_oversized_response_is_not_collected(self):
         self.destination.write_text(json.dumps(self.answer).ljust(

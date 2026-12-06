@@ -1328,6 +1328,42 @@ class TheDeliveredContextIsReadFromOwners(HandoffCase):
                          continuation["request"]["continuation_digest"])
         self.assertIsNotNone(native_handoffs.context_bytes(document))
 
+    def test_large_reply_survives_persistence_replay_and_adapter_delivery(self):
+        from tests.manager import test_claude_agent as adapter_tests
+        adapter = adapter_tests.claude_agent
+        held = self.yielded()
+        original = handoff_response
+        body, rationale = "\x00" * 65536, "😀" * 16384
+
+        def large(*args, **kwargs):
+            return dict(original(*args, **kwargs), body=body, rationale=rationale)
+
+        with mock.patch(__name__ + ".handoff_response", side_effect=large):
+            answered = self.answered(held)
+        # Replay the actual answer operation, not a second authority write.
+        replay = self.port_for(REVIEWER).answer(attempt_id=answered["attempt_id"],
+                                              response=answered["response"])
+        self.assertEqual(replay, answered["reply"])
+        native_handoffs.advance_continuation(self.jobs, self.control, self.authority, job_id="job-a")
+        self.authority.dispose()
+        self.authority = Authority.open(
+            os.path.join(self.root, "authority.sqlite3"))
+        self.addCleanup(self.authority.dispose)
+        document = native_handoffs.delivered_context(
+            self.jobs, self.control, self.authority, role="implementation",
+            job_id="job-a", stage_id="job-a/implementation", episode=2)
+        with tempfile.TemporaryDirectory() as room:
+            with open(os.path.join(room, adapter.HANDOFF_DOCUMENT), "w") as stream:
+                json.dump(document, stream)
+            with mock.patch.object(adapter, "INPUT_ROOT", room):
+                delivered = adapter._handoff_context("implementation")
+        reply = delivered["continuation"]["reply"]["body"]
+        self.assertEqual(reply["body"], body)
+        self.assertEqual(reply["rationale"], rationale)
+        prompt = adapter._handoff_prompt(adapter_tests.TASK, delivered)
+        self.assertIn(body, prompt)
+        self.assertIn(rationale, prompt)
+
     def test_a_tampered_retained_continuation_is_refused_not_delivered(self):
         held = self.yielded()
         self.answered(held)

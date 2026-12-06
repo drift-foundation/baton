@@ -1035,6 +1035,11 @@ class ResponsePreflight(unittest.TestCase):
             response['body'] = ANSWER
             check(0, 'VALID', phase='reply')
             check(1, 'unsupported schema or outcome', phase='review')
+            # Both fields at their UTF-8 limit, with JSON escapes expanding the envelope.
+            response['body'] = dict(ANSWER, body='\x00' * 65536, rationale='é' * 32768)
+            check(0, 'VALID', phase='reply')
+            response['body']['rationale'] += 'x'
+            check(1, 'body.rationale', '65536 UTF-8 bytes', phase='reply')
             for phase, body in [('proposal', {}), ('request', REQUEST),
                                 ('review', {'schema': claude_agent.REVIEW_UNCERTAINTY_SCHEMA, 'findings': 'uncertain'}),
                                 ('unable', {'reason': 'cannot finish'})]:

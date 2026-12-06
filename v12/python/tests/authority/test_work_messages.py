@@ -808,9 +808,14 @@ class TheBoundedDocumentContractRefusesWhatItMustRefuse(unittest.TestCase):
     def test_the_encoded_ceiling_is_enforced_at_the_read(self):
         with self.assertRaises(Exception) as caught:
             native_handoff.handoff_of_bytes(
-                b" " * (native_handoff.MAX_HANDOFF_BYTES + 1))
-        self.assertIn(str(native_handoff.MAX_HANDOFF_BYTES),
+                b" " * (native_handoff.MAX_RESPONSE_HANDOFF_BYTES + 1))
+        self.assertIn(str(native_handoff.MAX_RESPONSE_HANDOFF_BYTES),
                       str(caught.exception))
+
+    def test_nonresponse_encoded_ceiling_is_unchanged(self):
+        raw = json.dumps(request_document()).encode()
+        with self.assertRaisesRegex(Exception, str(native_handoff.MAX_HANDOFF_BYTES)):
+            native_handoff.handoff_of_bytes(raw.ljust(native_handoff.MAX_HANDOFF_BYTES + 1))
 
     def test_the_digest_is_over_the_whole_document_with_no_member_for_one(self):
         held = request_document()

@@ -552,7 +552,9 @@ HANDOFF_REQUEST_MEMBERS = ("kind", "body", "evidence", "continuation")
 HANDOFF_RESPONSE_MEMBERS = ("disposition", "body", "rationale", "escalation")
 HANDOFF_ESCALATION_MEMBERS = ("ambiguity", "options", "recommendation")
 MAX_HANDOFF_BODY = 4096
-MAX_HANDOFF_RATIONALE = 2048
+MAX_HANDOFF_RESPONSE_BODY = 65536
+MAX_HANDOFF_RATIONALE = 65536
+MAX_REPLY_CONTEXT_BYTES = 4 * 1024 * 1024
 MAX_HANDOFF_REFERENCE = 512
 MAX_HANDOFF_EVIDENCE = 16
 MAX_HANDOFF_OPTIONS = 8
@@ -6703,6 +6705,18 @@ def _handoff_text(value, limit, what, *, empty=False):
     return value
 
 
+def _reply_text(value, limit, what):
+    if type(value) is not str or not value.strip():
+        raise TaskRefusal(f"{what} is nonempty UTF-8 text (limit {limit} UTF-8 bytes)")
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise TaskRefusal(f"{what} must be UTF-8 text") from None
+    if size > limit:
+        raise TaskRefusal(f"{what} is at most {limit} UTF-8 bytes; got {size}")
+    return value
+
+
 def _exactly_members(document, members, what):
     if sorted(document) != sorted(members):
         raise TaskRefusal(f"{what} is exactly {', '.join(members)}")
@@ -6731,7 +6745,10 @@ def _handoff_message(document, what):
     body = document.get("body")
     if type(body) is not dict:
         raise TaskRefusal(f"{what} carries its retained handoff document")
-    _handoff_text(body.get("body"), MAX_HANDOFF_BODY, f"{what}'s body")
+    if body.get("kind") == HANDOFF_RESPONSE_KIND:
+        _reply_text(body.get("body"), MAX_HANDOFF_RESPONSE_BODY, f"{what}'s body")
+    else:
+        _handoff_text(body.get("body"), MAX_HANDOFF_BODY, f"{what}'s body")
     return document
 
 
@@ -6754,18 +6771,20 @@ def _handoff_context(role):
     place = os.path.join(INPUT_ROOT, HANDOFF_DOCUMENT)
     try:
         with open(place, "rb") as reading:
-            raw = reading.read(MAX_HANDOFF_CONTEXT_BYTES + 1)
+            raw = reading.read(MAX_REPLY_CONTEXT_BYTES + 1)
     except FileNotFoundError:
         return None
     except OSError as refused:
         raise TaskRefusal(
             f"this assignment's native handoff context at {place} is not "
             f"readable ({type(refused).__name__})") from None
-    if not raw or len(raw) > MAX_HANDOFF_CONTEXT_BYTES:
+    if not raw or len(raw) > MAX_REPLY_CONTEXT_BYTES:
         raise TaskRefusal(
             f"the native handoff context is bounded non-empty bytes, at most "
-            f"{MAX_HANDOFF_CONTEXT_BYTES}")
+            f"{MAX_REPLY_CONTEXT_BYTES}")
     document = _handoff_json(raw, "the native handoff context")
+    if not (role == "implementation" and document.get("continuation") is not None) and len(raw) > MAX_HANDOFF_CONTEXT_BYTES:
+        raise TaskRefusal(f"the native handoff context is at most {MAX_HANDOFF_CONTEXT_BYTES} bytes")
     if document.get("schema") != HANDOFF_CONTEXT_SCHEMA:
         raise TaskRefusal(
             f"the native handoff context says it is "
@@ -6789,7 +6808,7 @@ def _handoff_context(role):
             body = reply["body"]
             if body.get("disposition") not in HANDOFF_DISPOSITIONS:
                 raise TaskRefusal("the continuing reply has a disposition")
-            _handoff_text(body.get("rationale"), MAX_HANDOFF_RATIONALE,
+            _reply_text(body.get("rationale"), MAX_HANDOFF_RATIONALE,
                           "the continuing reply's rationale")
             # THE RETAINED CONTINUATION ITSELF, proved against the digest
             # the continued request committed (review 2026-11-20T19-39-15Z
@@ -6941,9 +6960,8 @@ def _reply_body(raw):
             f"{', '.join(HANDOFF_DISPOSITIONS)}")
     if type(document["body"]) is not str:
         raise TaskRefusal(f"body.body supplied {type(document['body']).__name__}; expected nonempty text; replace it with your answer as a JSON string")
-    _handoff_text(document["body"], MAX_HANDOFF_BODY, "body.body")
-    _handoff_text(document["rationale"], MAX_HANDOFF_RATIONALE,
-                  "the response rationale")
+    _reply_text(document["body"], MAX_HANDOFF_RESPONSE_BODY, "body.body")
+    _reply_text(document["rationale"], MAX_HANDOFF_RATIONALE, "body.rationale")
     escalation = document["escalation"]
     if document["disposition"] == "answer":
         if escalation is not None:
@@ -7076,8 +7094,8 @@ def _response_prompt(task, source, context, report):
             + worker_response.instruction("reply")
             + "Use outcome reply with exactly these four body members:\n"
             f'  "disposition": one of {", ".join(HANDOFF_DISPOSITIONS)}\n'
-            f'  "body": your answer, or what cannot be resolved\n'
-            f'  "rationale": why, within the accepted scope\n'
+            f'  "body": your answer, or what cannot be resolved; at most 65,536 UTF-8 bytes inclusive\n'
+            f'  "rationale": why, within the accepted scope; at most 65,536 UTF-8 bytes inclusive\n'
             f'  "escalation": null for an answer; for an escalation an object '
             f'with "ambiguity", "options" (a non-empty list) and '
             f'"recommendation"\n'

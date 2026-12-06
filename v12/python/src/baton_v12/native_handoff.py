@@ -52,6 +52,7 @@ __all__ = ["HANDOFF_SCHEMA", "HANDOFF_KINDS", "REQUEST_KINDS", "FINAL_KIND",
            "RESPONSE_MEMBERS", "REFERENCE_MEMBERS", "EVIDENCE_MEMBERS",
            "ESCALATION_MEMBERS", "MAX_HANDOFF_BYTES", "MAX_BODY",
            "MAX_EVIDENCE", "MAX_OPTIONS", "MAX_REFERENCE", "MAX_RATIONALE",
+           "MAX_RESPONSE_BODY", "MAX_RESPONSE_HANDOFF_BYTES",
            "check_handoff", "handoff_digest", "handoff_of_bytes",
            "is_request", "is_response", "is_final"]
 
@@ -89,7 +90,11 @@ DISPOSITIONS = (ANSWER_DISPOSITION, ESCALATE_DISPOSITION)
 # by `own` rather than restated as a second number.
 MAX_HANDOFF_BYTES = 16384
 MAX_BODY = 4096
-MAX_RATIONALE = 2048
+MAX_RESPONSE_BODY = 65536
+MAX_RATIONALE = 65536
+# Six encoded bytes per decoded byte in the worst JSON escape case, plus
+# evidence, escalation and reference overhead. Requests retain their ceiling.
+MAX_RESPONSE_HANDOFF_BYTES = 2 * 1024 * 1024
 MAX_REFERENCE = 512
 MAX_EVIDENCE = 16
 MAX_OPTIONS = 8
@@ -173,6 +178,18 @@ def _bounded(value, limit, what, *, empty=False):
     if len(value) > limit:
         _refuse(f"{what} is at most {limit} characters and this is "
                 f"{len(value)}")
+    return value
+
+
+def _response_text(value, limit, what):
+    if type(value) is not str or not value:
+        _refuse(f"{what} is nonempty UTF-8 text (limit {limit} UTF-8 bytes)")
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        _refuse(f"{what} must be UTF-8 text")
+    if size > limit:
+        _refuse(f"{what} is at most {limit} UTF-8 bytes; got {size}")
     return value
 
 
@@ -302,8 +319,8 @@ def check_handoff(document, *, what="a native handoff"):
                 f"{ANSWER_DISPOSITION}s within accepted scope or "
                 f"{ESCALATE_DISPOSITION}s once, and there is no word here for "
                 f"approving code")
-    _bounded(taken["body"], MAX_BODY, f"{what}'s body")
-    _bounded(taken["rationale"], MAX_RATIONALE, f"{what}'s rationale")
+    _response_text(taken["body"], MAX_RESPONSE_BODY, f"{what}'s body")
+    _response_text(taken["rationale"], MAX_RATIONALE, f"{what}'s rationale")
     _evidence(taken["evidence"], f"{what}")
     _reference(taken["checkpoint"], f"{what}'s checkpoint")
     if taken["disposition"] == ESCALATE_DISPOSITION:
@@ -340,9 +357,9 @@ def handoff_of_bytes(payload, *, what="a native handoff"):
     """
     if type(payload) is not bytes:
         _refuse(f"{what} is read from bytes; this is {name_value(payload)}")
-    if len(payload) > MAX_HANDOFF_BYTES:
+    if len(payload) > MAX_RESPONSE_HANDOFF_BYTES:
         _refuse(f"{what} is {len(payload)} encoded bytes and this contract "
-                f"admits {MAX_HANDOFF_BYTES}")
+                f"admits {MAX_RESPONSE_HANDOFF_BYTES}")
 
     def _pairs(pairs):
         seen = {}
@@ -361,7 +378,10 @@ def handoff_of_bytes(payload, *, what="a native handoff"):
         _refuse(f"{what} is UTF-8 text")
     except ValueError:
         _refuse(f"{what} is one readable JSON document")
-    return check_handoff(document, what=what)
+    taken = check_handoff(document, what=what)
+    if taken["kind"] != RESPONSE_KIND and len(payload) > MAX_HANDOFF_BYTES:
+        _refuse(f"{what} admits {MAX_HANDOFF_BYTES} encoded bytes")
+    return taken
 
 
 def is_request(document):

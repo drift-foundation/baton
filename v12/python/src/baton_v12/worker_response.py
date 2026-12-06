@@ -16,6 +16,7 @@ INSTRUCTION = ("Write your response to /baton/out/response.json. State the outco
                'If you have no files, use "attachments": []. '
                "Do not embed file contents in JSON.")
 MAX_RESPONSE = 128 * 1024
+MAX_REPLY_RESPONSE = 2 * 1024 * 1024
 MAX_FILE = 1024 * 1024
 MAX_TOTAL = 4 * MAX_FILE
 MAX_ENTRIES = 100
@@ -93,7 +94,7 @@ def collect(root, outcomes):
     files = {}
     try:
         with opened(root, os.O_RDONLY | os.O_DIRECTORY) as parent:
-            raw = _bytes(parent, NAME, MAX_RESPONSE, retain_prefix=True)
+            raw = _bytes(parent, NAME, MAX_REPLY_RESPONSE if "reply" in outcomes else MAX_RESPONSE, retain_prefix=True)
             files[NAME] = raw
             decoded = raw.decode("utf-8")
             if not decoded.strip():
@@ -103,6 +104,8 @@ def collect(root, outcomes):
                 raise Refusal("expected schema, outcome, body and attachments")
             if response["schema"] != SCHEMA or response["outcome"] not in (*outcomes, "unable"):
                 raise Refusal("unsupported schema or outcome for this turn")
+            if response["outcome"] != "reply" and len(raw) > MAX_RESPONSE:
+                raise Refusal(f"{NAME} exceeds its {MAX_RESPONSE}-byte limit")
             body = response["body"]
             if type(body) is not dict:
                 raise Refusal("body must be an object")
