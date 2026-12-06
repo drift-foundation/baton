@@ -855,10 +855,13 @@ SERIAL_MODULES = ("tests.manager.test_worker_container",
                   "tests.job_manager.test_review_driver",
                   "tests.tools.test_python_verifier_engine")
 
-# The two whole-universe scans from the baseline. Split one test method per
-# shard; every other class ships as one shard.
+# Split expensive, independently isolated methods so one class cannot dominate
+# a focused run. These flow cases create and clean up all state per test; they
+# have no class-wide fixture. Every other class ships as one shard.
 METHOD_SPLIT = ("tests.manager.test_boundary_inventory.EveryReceivingEntryHasOneOwner",
-                "tests.manager.test_boundary_inventory.EveryProbeProvesItArrived")
+                "tests.manager.test_boundary_inventory.EveryProbeProvesItArrived",
+                "tests.tools.test_managed_apply.AnOrdinaryManagedIntegration",
+                "tests.tools.test_managed_preparation.OneManagedPreparationCompletes")
 
 # -- W384870: the logical test groups, an EXACT PARTITION by module -----------
 #

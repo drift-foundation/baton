@@ -14739,7 +14739,7 @@ class AnsweredImplementationRecovery(unittest.TestCase):
                 with self.subTest(source=source, writable=writable):
                     reply = {"status": 0, "stdout": "a"*64}
                     mounts = {"status": 0, "stdout": json.dumps([{"Source": source, "RW": writable, "Type": "bind"}])}
-                    adapter = SimpleNamespace(engine="fake", run=Mock(side_effect=[reply, mounts]))
+                    adapter = SimpleNamespace(engine="fake", writer_trust=None, run=Mock(side_effect=[reply, mounts]))
                     if refused:
                         with self.assertRaises(ContractRefusal):
                             OciAdapter.prove_no_writable_mount(adapter, str(root))
@@ -14751,7 +14751,7 @@ class AnsweredImplementationRecovery(unittest.TestCase):
     def adapter_over(self, containers, engine_root=None):
         from types import SimpleNamespace
         from baton_v12.worker_manager.oci import OciAdapter
-        adapter = SimpleNamespace(engine="fake", run=InventoryEngine(None, containers, engine_root=engine_root))
+        adapter = SimpleNamespace(engine="fake", writer_trust=None, run=InventoryEngine(None, containers, engine_root=engine_root))
         adapter._volume_regions = lambda mount: OciAdapter._volume_regions(adapter, mount)
         adapter._engine_root = lambda: OciAdapter._engine_root(adapter)
         adapter._local_option_regions = lambda name, options: OciAdapter._local_option_regions(adapter, name, options)

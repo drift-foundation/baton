@@ -578,3 +578,29 @@ class ACrossJobPredecessorReopensWhileTheDependantIsPlanned(FinalAllocationCase)
         self.assertEqual((caught.exception.category, caught.exception.code, caught.exception.durable),
                          ("refused", "precondition", False))
         self.assertIsNone(allocation_of(self.jobs, dependant["attempt_id"]))
+
+
+class AttributableSettlementEnding(JobManagerCase):
+    def test_missing_or_nonending_evidence_never_clears_hold(self):
+        jobs = self.store()
+        assignment = dict(work_ref=dict(authority_uuid=UUID, work_id="0000000a-W1"), participant="baton.impl", generation=1)
+        ending = dict(seq=2, decision=None, assignment_ref=assignment, cause="release", fenced=False, reason=None, gate=None, phase="queued", at=NOW)
+        scheduler.hold_settlement(jobs, "attempt")
+        for field in ending:
+            incomplete = {key: value for key, value in ending.items() if key != field}
+            with self.subTest(missing=field), self.assertRaises(ContractRefusal):
+                scheduler.confirm_settlement(jobs, "attempt", assignment, incomplete)
+            self.assertTrue(scheduler.settlement_pending(jobs, "attempt"))
+        for changes in (dict(cause=None), dict(cause="claimed"), dict(cause="invented"), dict(phase="active"), dict(seq=True), dict(assignment_ref=dict(assignment, generation=2)), dict(assignment_ref=dict(assignment, participant="baton.other")), dict(assignment_ref=dict(assignment, work_ref=dict(assignment['work_ref'], work_id="0000000a-W2")))):
+            with self.subTest(changes=changes), self.assertRaises(ContractRefusal):
+                scheduler.confirm_settlement(jobs, "attempt", assignment, dict(ending, **changes))
+        self.assertTrue(scheduler.settlement_pending(jobs, "attempt"))
+        scheduler.confirm_settlement(jobs, "attempt", assignment, ending)
+        self.assertFalse(scheduler.settlement_pending(jobs, "attempt"))
+        scheduler.confirm_settlement(jobs, "attempt", assignment, ending)
+
+    def test_all_legitimate_ending_owners_are_accepted(self):
+        assignment = dict(work_ref=dict(authority_uuid=UUID, work_id="0000000a-W1"), participant="baton.impl", generation=1)
+        for cause, phase, gate in (("pass", "queued", None), ("owner-start", "queued", None), ("cancelled", "block", "quiescence:1"), ("close:satisfying", None, None), ("plan-rejected", "block", "plan-revision:x")):
+            with self.subTest(cause=cause):
+                self.assertTrue(scheduler.assignment_ending(assignment, dict(seq=2, decision=None, assignment_ref=assignment, cause=cause, fenced=False, reason=None, gate=gate, phase=phase, at=NOW)))

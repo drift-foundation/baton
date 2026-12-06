@@ -64,6 +64,7 @@ just test-one tests.manager.test_launch.TheContextLaunchIsClosed.test_owner_laun
 # one logical group, with exact accounting
 just test-group manager-pure
 just test-group manager-pure 8          # lower the worker count to 8
+just test-group manager-pure 8 /absolute/evidence/manager-pure.summary.json
 
 # THE full supported run (normally an integration/nightly checkpoint)
 just test
@@ -73,6 +74,10 @@ just test /abs/path/evidence/test-all.log 16
 BATON_W32577_IMAGE_DIGEST=sha256:… just test-all /abs/path/evidence/test-all.log
 BATON_W32577_IMAGE_DIGEST=sha256:… just test-all /abs/path/evidence/test-all.log 16
 ```
+
+The optional third `test-group` operand writes the runner's exact JSON ledger;
+retain it with the redirected log and before/after source identity. Omitting it
+preserves the existing console-only behavior.
 
 `test-one` is plain `unittest -v` on the prepared interpreter: no accounting,
 no registry check, useful while editing one module. `test-group` and `test-all`
@@ -124,7 +129,9 @@ one of PARALLEL_MODULES, SERIAL_MODULES or SUPERVISED_MODULES. A module in no
 registry, in two, or in no group refuses the whole run before any test starts.
 
 Shards: a parallel module is split one shard per concrete `TestCase` class
-(two inventory classes are split one method per shard, `METHOD_SPLIT`); every
+(the two inventory classes and the per-test-isolated
+`AnOrdinaryManagedIntegration` and `OneManagedPreparationCompletes` flow classes
+are split one method per shard, `METHOD_SPLIT`); every
 shard is a fresh interpreter. A serial module is one shard, run alone after the
 parallel phase, in registry order. The supervised module is run by its
 supervisor script as one step. Shard results are presented in sorted order, so

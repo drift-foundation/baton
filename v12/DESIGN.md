@@ -1457,6 +1457,90 @@ outcomes, reopen/start a phase, cancel a Job or discard evidence. A later delibe
 already-absent settlement paths; token expiry and manager shutdown are not
 prerequisites for this action.
 
+### Ended-attempt writer proof — owner selection 2026-12-01
+
+The approved [carried design](ENDED-ATTEMPT-WRITER-PROOF.md) and
+[binding addendum](ENDED-ATTEMPT-WRITER-PROOF-ADDENDUM.md) target base
+`81f018fd19abfcd9a16454ee44f5542ff09c47e7`. Owner ruling
+`main.ruling:515f209aa19cba969e5f0469e5904cdded1b57054dd2e4dee2525d6ea791469f`
+applies C1–C3. Claude uses `mounted-readonly`; Codex uses `seeded-retained`.
+Fresh Claude launches MUST deliver refreshed credentials read-only at the consumer
+path without copying credentials into the writable home.
+
+For this explicit recovery path, absence means no surviving writer an untrusted
+actor could construct under SEC-1. All containers, including stopped, foreign and
+lost-create containers, MUST be inventoried. Physical aliases and prospective
+missing tails count. Baton-labelled writable mounts MUST resolve fully. Only an
+unlabelled mount beneath physically checked all-root-owned ancestry with no
+effective group/other write access may receive the administrator-controlled
+classification; inaccessible protected roots never qualify. Unknown metadata,
+ACLs, accounts, topology, inventory or attribution MUST hold.
+
+The selected profile is a systemd-managed local Linux host Docker service.
+The manager UID MUST be able to observe bounded systemd MainPID, executable,
+active/sub-state and socket Listen projections, world-readable process status,
+and public Unix/TCP listener tables. Packaged preflight MUST verify this prerequisite
+as that UID; configuration alone is not evidence. Root-owned dockerd status,
+root-owned sockets under root-only ancestry, the host service projection, matching
+pinned engine identity and physically resolved engine-root backing establish
+profile correspondence. Ptrace-gated executable, descriptor and namespace links
+are not prerequisites. Configured daemon hosts and socket-unit listeners MUST
+account for every pinned endpoint. Configured TCP endpoints, missing listeners,
+and unaccounted observed listeners at configured/engine locations hold. This
+proves no configured TCP endpoint, not absence of hidden root-created endpoints.
+Unavailable projections mean an unsupported profile and unknown proof. Simulated
+metadata tests do not establish actual unprivileged host observability.
+The host context check MUST compare bounded, nonempty mountinfo projections
+(including mount IDs and roots) for the manager, PID 1 and dockerd, and require
+initial identity UID maps for all three, before and after observation. Differences,
+unreadable evidence or changes hold. Retain only the projection digest. Matching
+mountinfo corroborates the qualified host-context assumption; it is not a general
+proof of namespace identity or protection against administrator substitution.
+An active socket unit may be listening or running. API endpoints MUST be derived
+from the closed service/socket/daemon configuration and corroborated by physical
+socket and listener observations. A runtime-directory prefix alone never exempts
+an API endpoint. Unrelated listeners, including internal Docker sockets not named
+by that configuration, are not API endpoints merely because of their names;
+unpinned docker*.sock alternatives in an endpoint directory still hold.
+Local `files` and stock `files systemd` NSS are supported only with successful
+account/group enumeration, per-account effective group lookup and process access
+checks. Other or incomplete lookup evidence holds. These bounded observations
+remain subject to the qualified local-host and trusted-administrator assumptions.
+
+Versioned administrator-owned configuration pins engine identities, endpoints,
+managed roots and trusted administrator identities. Bounded unprivileged metadata
+observation MUST check daemon listeners, socket ownership, permissions and ACLs,
+accounts and effective process memberships, context overrides, and socket exposure
+through all container mounts (including read-only and parent-directory aliases).
+Projected metadata only may be retained; no raw process arguments, environments,
+service files, inspect documents, secrets or recursive endpoint discovery. An
+endpoint manifest is a checked trust assumption, not an attestation. Unsupported,
+inaccessible or incomplete observations MUST hold without privilege escalation.
+
+Actual launch mounts define physical reservation and reuse domains, including
+nested writable provider directories and read-only single-file credential binds.
+Intentional nesting within one attempt is allowed; cross-attempt writable overlap
+is fenced atomically before preparation and create, surviving restart and uncertain
+launches. Inherited regions require a fresh proof before preparation, followed by
+applicable custody checks. Historical release evidence never authorizes reuse.
+Fresh endpoint/inventory/root evidence and exact runtime absence are required
+immediately before cleanup commitment. Observed changes invalidate uncommitted
+proof; interrupted proof is repeated. Disjoint Jobs remain independent.
+
+Settlement order is fresh proof, cleanup commitment, exact token return,
+attributable ending of the exact Authority Work/participant/generation, then
+scheduler capacity release. If the current claim differs, its historical ending
+MUST be verified through `assignment_events`; any legitimate ending owner counts.
+Missing evidence holds and newer claims MUST remain untouched. Replay resumes
+committed owner transitions without rewriting history or clearing health holds.
+
+Administrator actions between observations are outside this guarantee; double
+scans do not fence root. Reuse detects surviving observable aliases, while existing
+custody seals cover only their declared bytes. This rule adds no output acceptance,
+automatic retry, credential refresh, permission repair or live qualification.
+Independent code review and separately selected engine/field qualification remain
+required before retirement of the field workaround.
+
 ### Owner-directed Start phase — owner selection 2026-11-29
 
 The authenticated host CLI MUST support an explicit Start action selecting a

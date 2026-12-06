@@ -22,8 +22,8 @@ test-one +IDS:
 	just --justfile "{{justfile_directory()}}/python/justfile" test-one {{IDS}}
 
 # Run one named test group with complete accounting; optionally limit workers.
-test-group GROUP JOBS='':
-	just --justfile "{{justfile_directory()}}/python/justfile" test-group "{{GROUP}}" "{{JOBS}}"
+test-group GROUP JOBS='' SUMMARY='':
+	just --justfile "{{justfile_directory()}}/python/justfile" test-group "{{GROUP}}" "{{JOBS}}" "{{SUMMARY}}"
 
 # List the available test groups without running tests.
 list-test-groups:

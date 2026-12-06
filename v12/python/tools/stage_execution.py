@@ -992,6 +992,15 @@ def _held_workers(workers, checkout, authority_uuid, *, many=False,
     """
     if type(workers) is not list:
         _refuse("a stage-execution configuration names its workers as a list")
+    profiles = [worker["deployment"].get("writer_trust") for worker in workers if isinstance(worker, dict) and isinstance(worker.get("deployment"), dict)]
+    if any(profile is not None and not isinstance(profile, str) for profile in profiles):
+        _refuse("writer-trust manifest must be an absolute path")
+    if any(profiles) and (not all(profiles) or len(set(profiles)) != 1):
+        _refuse("writer-trust profile must cover every configured worker through one pinned manifest")
+    if any(profiles):
+        instances = [worker["deployment"].get("writer_instance") for worker in workers]
+        if any(not isinstance(instance, str) or not instance for instance in instances) or len(set(instances)) != 1:
+            _refuse("writer-trust workers must bind one explicit instance identity")
     if not workers:
         # NO CAPACITY, AND ONLY FOR THE INSTANCE THAT BINDS NOTHING.
         # A deployment that binds a Job and configures nobody to serve it is
@@ -5719,6 +5728,11 @@ class StageExecution:
         if self.authority.assignment_of(work) == assignment:
             operands = {"expect": assignment, "operation_id": operation}
             _authority_read("settled assignment release", lambda: self.authority.session(assignment["participant"]).end(operands))
+        events = _authority_read("settled assignment ending evidence", lambda: self.authority.assignment_events(work))
+        endings = [event for event in events if scheduler.assignment_ending(assignment, event)]
+        if not endings:
+            _refuse("settled assignment has no attributable exact-generation ending", category="refused", code="precondition")
+        return endings[-1]
 
     def recover_failed_input(self, *, stage, **arguments):
         recorded = allocation_of(self.pooled.store, stage['attempt_id'])

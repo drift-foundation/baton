@@ -1556,6 +1556,10 @@ def request_runtime_start(store, adapter, *, attempt_id, inputs=None,
     """
     boundaries.capability(getattr(adapter, "start", None),
                           "the runtime adapter's start")
+    from . import mount_reservations
+    policy = mount_reservations.policy(store)
+    if policy is not None and (getattr(adapter, "writer_trust", None) != policy["path"] or getattr(adapter, "control_store", None) is not store):
+        raise ContractRefusal("refused", "precondition", "runtime launch must use the instance writer-trust owner")
     # W275774: THE GOVERNED START. `govern` is the resource-token authority this
     # deployment wants this start serialized against; passing none leaves the
     # historical ungoverned start exactly as it was, because an assignment no

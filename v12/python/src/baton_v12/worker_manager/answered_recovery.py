@@ -189,7 +189,17 @@ def prospective_regions(path):
             refuse(f"cannot establish writable mount source component {probe!r} ({_cause(failure)})")
         if index + 1 < len(parts) and not os.path.isdir(real):
             refuse(f"writable mount source component {probe!r} is not a directory")
-    return _regions(real, _mount_table())
+    regions = _regions(real, _mount_table())
+    # Single-file mounts include physical identity: different hardlink names
+    # expose the same inode even when their pathname regions are disjoint.
+    import stat
+    try:
+        info = os.stat(real)
+    except OSError:
+        refuse("writable mount object identity changed during resolution")
+    if not stat.S_ISDIR(info.st_mode):
+        regions.append(("inode:" + str(info.st_dev), "/" + str(info.st_ino)))
+    return regions
 
 
 def overlaps(exposed, protected):

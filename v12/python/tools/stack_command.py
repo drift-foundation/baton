@@ -271,7 +271,13 @@ def _catalog(operands):
     return project_catalog.main(operands)
 
 
+def _writer_preflight(operands):
+    from tools import writer_preflight
+    return writer_preflight.main(operands)
+
+
 COMMANDS = {
+    "writer-preflight": _writer_preflight,
     "catalog": _catalog,
     "bootstrap": _bootstrap,
     "start": _stack("start"), "stop": _stack("stop"),

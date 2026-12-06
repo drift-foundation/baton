@@ -327,7 +327,9 @@ class OwnerPhaseStart(native.HandoffJobCase):
 
     def test_new_settlement_recovers_claim_left_by_older_receipt(self):
         attempt = self.stopped_field()
-        with mock.patch.object(stage_execution.StageExecution, 'release_settled_assignment', return_value=None):
+        # Simulate the historical version before either exact-ending gate.
+        from baton_v12.job_manager import scheduler
+        with mock.patch.object(stage_execution.StageExecution, 'release_settled_assignment', return_value=None), mock.patch.object(scheduler, 'hold_settlement', return_value=None), mock.patch.object(scheduler, 'confirm_settlement', return_value=None):
             original = self.settle_exact(attempt)
         with Authority.open(self.authority_path) as authority:
             self.assertIsNotNone(authority.assignment_of(self.work))
@@ -353,6 +355,90 @@ class OwnerPhaseStart(native.HandoffJobCase):
         receipt = self.settle_exact(attempt)
         self.assertEqual(receipt['allocation']['allocation_state'], 'released')
         self.assertEqual(self.settle_exact(attempt), receipt)
+
+    def test_trust_classification_settles_through_real_owners_without_permission_changes(self):
+        from types import SimpleNamespace
+        from baton_v12.worker_manager import oci, writer_trust
+        from baton_v12.job_manager import scheduler
+        attempt = self.stopped_field()
+        socket = Path(self.root, 'simulated-engine-socket'); socket.touch()
+        config = dict(endpoints=[dict(socket=str(socket), engine_id='simulation')], managed_roots={'fixture': [self.root]})
+        metadata = SimpleNamespace(observe=lambda _: dict(configuration='simulation', sockets=[]), path=lambda _: None)
+        runtime = 'b' * 64
+        original_engine = type(self.engine).__call__
+        def projected(engine, argv, **kwargs):
+            if argv[1] == 'context':
+                return engine.answer(stdout=json.dumps('unix://' + str(socket)))
+            if argv[1] == '--host':
+                if 'info' in argv:
+                    value = [] if argv[-1] == '{{json .SecurityOptions}}' else 'simulation' if argv[-1] == '{{json .ID}}' else '/root/engine'
+                elif 'ps' in argv:
+                    return engine.answer(stdout=runtime + '\n')
+                elif argv[-1] == '{{json .Config.Labels}}':
+                    value = {}
+                else:
+                    value = [dict(Type='bind', Source='/root/denied/storage', RW=True)]
+                return engine.answer(stdout=json.dumps(value))
+            return original_engine(engine, argv, **kwargs)
+        real_regions = writer_trust.prospective_regions
+        def regions(path):
+            if path == '/root/denied/storage':
+                writer_trust.unknown()
+            return real_regions(path)
+        def proof(adapter, root):
+            adapter.writer_instance = 'fixture'
+            return writer_trust.Proof(adapter, config, metadata).observe([root])
+        classification = dict(kind='administrator-controlled', depth=2, owner=0, ancestry='simulated', topology='simulated')
+        with mock.patch.object(type(self.engine), '__call__', projected), mock.patch.object(oci.OciAdapter, 'prove_no_writable_mount', proof), mock.patch.object(writer_trust, 'prospective_regions', side_effect=regions):
+            with mock.patch.object(writer_trust, 'inaccessible', side_effect=ContractRefusal('refused', 'precondition', 'metadata unavailable')):
+                with self.assertRaises(ContractRefusal):
+                    self.settle_exact(attempt)
+            self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'reserved')
+            with mock.patch.object(writer_trust, 'inaccessible', return_value=classification):
+                receipt = self.settle_exact(attempt)
+            self.assertEqual(receipt['cleanup']['writer_proof']['outcome'], 'absent')
+            self.assertEqual(receipt['cleanup']['writer_proof']['classifications'][0]['container'], runtime)
+            self.assertEqual(self.settle_exact(attempt), receipt)
+        self.assertEqual(receipt['allocation']['allocation_state'], 'released')
+        self.next_job_review()
+
+    def test_historical_ending_by_another_operation_preserves_newer_claim(self):
+        from baton_v12.job_manager import scheduler
+        attempt = self.stopped_field()
+        with Authority.open(self.authority_path) as authority:
+            old = authority.assignment_of(self.work)
+            session = authority.session(old['participant'])
+            session.end(dict(expect=old, operation_id='independent-legitimate-ending'))
+            session.claim(dict(work_id=self.work, operation_id='newer-claim'))
+            newer = authority.assignment_of(self.work)
+            self.assertGreater(newer['generation'], old['generation'])
+            receipt = self.settle_exact(attempt)
+            self.assertEqual(authority.assignment_of(self.work), newer)
+            self.assertEqual(receipt['allocation']['allocation_state'], 'released')
+            self.assertEqual(self.settle_exact(attempt), receipt)
+            self.settle_exact(attempt, operation='fresh-settlement-request')
+            self.assertEqual(authority.assignment_of(self.work), newer)
+
+    def test_missing_historical_ending_holds_capacity_after_token_return(self):
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import attempts
+        attempt = self.stopped_field()
+        with Authority.open(self.authority_path) as authority:
+            old = authority.assignment_of(self.work)
+            authority.session(old['participant']).end(dict(expect=old, operation_id='external-ending'))
+        with mock.patch.object(Authority, 'assignment_events', return_value=[]):
+            with self.assertRaisesRegex(ContractRefusal, 'attributable'):
+                self.settle_exact(attempt)
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'reserved')
+        token = next(row['token'] for row in attempts.runtime_recovery_inventory(self.control) if row['attempt_id'] == attempt)
+        self.assertTrue(token['returned'])
+        # An ordinary scheduler restart cannot bypass the settlement intent.
+        scheduler.reconcile_allocations(self.job, {'job-a/review': dict(attempt={}, observed=dict(runtime=dict(cleanup='retained')))})
+        with self.assertRaisesRegex(ContractRefusal, 'authority ending'):
+            scheduler.release(self.job, attempt, 'cleanup-retained')
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'reserved')
+        receipt = self.settle_exact(attempt)
+        self.assertEqual(receipt['allocation']['allocation_state'], 'released')
 
     def test_standalone_implementation_settlement(self):
         from baton_v12.job_manager import scheduler

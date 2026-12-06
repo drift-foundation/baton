@@ -207,7 +207,7 @@ parallel-gate JOBS='': version
 # required proof that did not run, and fails.
 
 # Run exactly one logical test group with exact test-identity accounting.
-test-group GROUP JOBS='':
+test-group GROUP JOBS='' SUMMARY='':
     #!/usr/bin/env bash
     set -euo pipefail
     cd "$(dirname "{{justfile()}}")"
@@ -219,6 +219,7 @@ test-group GROUP JOBS='':
         supervised) ARGS+=(--with-supervised) ;;
     esac
     if [[ -n "{{JOBS}}" ]]; then ARGS+=(--jobs "{{JOBS}}"); fi
+    if [[ -n "{{SUMMARY}}" ]]; then ARGS+=(--summary "{{SUMMARY}}"); fi
     exec "$PREPARED" tools/parallel_test.py "${ARGS[@]}"
 
 # Run named unittest ids (package.module[.Class[.method]]) on the prepared interpreter.

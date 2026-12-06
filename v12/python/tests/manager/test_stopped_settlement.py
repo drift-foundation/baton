@@ -631,3 +631,467 @@ class RenewalDecisionRecord(unittest.TestCase):
             self.renew(1)
         self.assertIn("changed after the renewal was decided", caught.exception.message)
         self.assertEqual(self.rows(tokens.EXPIRED_KIND), [], "no expiry judgement was written from an unverifiable deadline")
+
+
+class PhysicalMountReservations(AttemptCase):
+    """Real durable owner with host filesystem aliases; no engine execution."""
+    def test_nested_home_and_readonly_file_share_one_attempt_but_fence_other_attempts(self):
+        from pathlib import Path
+        from baton_v12.worker_manager import mount_reservations as reservations
+        home = Path(self._root.name, 'home')
+        home.mkdir(); (home / '.claude').mkdir()
+        source = Path(self._root.name, 'synthetic-credential')
+        source.touch()
+        argv = ['docker', 'create', '--mount', f'type=bind,source={home},target=/home,readonly=false',
+                '--mount', f'type=bind,source={home}/.claude,target=/home/.claude,readonly=false',
+                '--mount', f'type=bind,source={source},target=/home/.claude/.credentials.json,readonly=true']
+        mounts = reservations.vector_mounts(argv)
+        first = reservations.reserve(self.store, 'first', mounts, phase='launch')
+        self.assertEqual(len(first['domains']), 3)
+        self.assertFalse(first['domains'][2]['writable'])
+        self.assertEqual(reservations.reserve(self.store, 'first', mounts, phase='launch'), first)
+        # A read-only file does not reserve the entire containing directory.
+        other = Path(self._root.name, 'other-file'); other.touch()
+        reservations.reserve(self.store, 'other', [dict(source=str(other), target='/file', writable=True)], phase='launch')
+        alias = Path(self._root.name, 'alias'); alias.symlink_to(home, target_is_directory=True)
+        with self.assertRaisesRegex(ContractRefusal, 'overlaps'):
+            reservations.reserve(self.store, 'second', [dict(source=str(alias / '.claude'), target='/home', writable=True)], phase='launch')
+        with self.assertRaisesRegex(ContractRefusal, 'overlaps'):
+            reservations.reserve(self.store, 'second', [dict(source=str(source), target='/file', writable=True)], phase='launch')
+        reservations.reserve(self.store, 'reader', [dict(source=str(source), target='/file', writable=False)], phase='launch')
+        reservations.release(self.store, 'first', dict(assignment_id='first', allocation_state='released'))
+        with self.assertRaisesRegex(ContractRefusal, 'released'):
+            reservations.reserve(self.store, 'first', mounts, phase='launch')
+        reservations.reserve(self.store, 'second', [dict(source=str(alias), target='/home', writable=True)], phase='launch')
+
+    def test_missing_tail_and_changed_alias_refuse_replay(self):
+        from pathlib import Path
+        from baton_v12.worker_manager import mount_reservations as reservations
+        parent = Path(self._root.name, 'parent'); parent.mkdir()
+        mounts = [dict(source=str(parent / 'missing'), target='/home', writable=True)]
+        reservations.reserve(self.store, 'first', mounts, phase='preparation')
+        with self.assertRaisesRegex(ContractRefusal, 'overlaps'):
+            reservations.reserve(self.store, 'second', [dict(source=str(parent), target='/home', writable=True)], phase='launch')
+        (parent / 'missing').symlink_to(self.storage, target_is_directory=True)
+        with self.assertRaises(ContractRefusal):
+            reservations.reserve(self.store, 'first', mounts, phase='preparation')
+
+    def test_two_connections_race_for_one_physical_domain_and_disjoint_progress(self):
+        from pathlib import Path
+        from baton_v12.worker_manager import mount_reservations as reservations
+        from tests.manager.test_offers import NOW
+        root = Path(self._root.name, 'contended'); root.mkdir()
+        barrier = threading.Barrier(2)
+        results = []
+        database = self.store.database
+        def compete(attempt):
+            with ControlStore.open(database, incarnation=attempt, clock=lambda: NOW) as store:
+                barrier.wait(timeout=5)
+                try:
+                    reservations.reserve(store, attempt, [dict(source=str(root), target='/home', writable=True)], phase='launch')
+                    results.append('reserved')
+                except ContractRefusal:
+                    results.append('held')
+        callers = [threading.Thread(target=compete, args=(name,)) for name in ('one', 'two')]
+        for caller in callers:
+            caller.start()
+        for caller in callers:
+            caller.join(timeout=10)
+            self.assertFalse(caller.is_alive())
+        self.assertEqual(sorted(results), ['held', 'reserved'])
+        # Reopen after an uncertain launch; the durable reservation still holds.
+        with ControlStore.open(database, incarnation='restart', clock=lambda: NOW) as store:
+            with self.assertRaises(ContractRefusal):
+                reservations.reserve(store, 'three', [dict(source=str(root), target='/home', writable=True)], phase='launch')
+            reservations.reserve(store, 'disjoint', [dict(source=str(root.parent / 'other'), target='/home', writable=True)], phase='launch')
+
+    def test_unknown_access_and_worker_endpoint_override_refuse(self):
+        from baton_v12.worker_manager import mount_reservations as reservations
+        for argv in (['docker', 'create', '--env', 'DOCKER_HOST=unix:///socket'],
+                     ['docker', 'create', '--mount', 'type=bind,source=/a,target=/b']):
+            with self.subTest(argv=argv), self.assertRaises(ContractRefusal):
+                reservations.vector_mounts(argv)
+
+
+class TrustScopedWriterProof(AttemptCase):
+    """Simulated daemon projections; real physical resolution and classifier."""
+    def setUp(self):
+        super().setUp()
+        from pathlib import Path
+        from types import SimpleNamespace
+        from baton_v12.worker_manager import writer_trust, oci
+        self.trust = writer_trust
+        self.root = Path(self._root.name)
+        self.protected = self.root / 'protected'; self.protected.mkdir()
+        self.socket = self.root / 'socket'; self.socket.touch()
+        self.runtime = 'a' * 64
+        self.mounts = []
+        self.labels = {}
+        self.volume = None
+        self.config = dict(endpoints=[dict(socket=str(self.socket), engine_id='engine')], managed_roots={'fixture': [str(self.root)]})
+        self.metadata = SimpleNamespace(observe=lambda config: dict(configuration='simulated', sockets=[]), path=lambda path: None)
+        self.adapter = SimpleNamespace(engine='docker', run=self.engine, writer_instance='fixture')
+        self.adapter._local_option_regions = lambda name, options: oci.OciAdapter._local_option_regions(self.adapter, name, options)
+
+    def engine(self, argv, **kwargs):
+        template = argv[-1]
+        if argv[1] == 'context':
+            value = 'unix://' + str(self.socket)
+        elif 'info' in argv:
+            value = [] if template == '{{json .SecurityOptions}}' else 'engine' if template == '{{json .ID}}' else str(self.root / 'engine')
+        elif 'ps' in argv:
+            return dict(status=0, stdout=self.runtime + '\n', stderr='')
+        elif 'volume' in argv:
+            value = self.volume
+        elif template == '{{json .Config.Labels}}':
+            value = self.labels
+        else:
+            value = self.mounts
+        return dict(status=0, stdout=json.dumps(value), stderr='')
+
+    def proof(self):
+        return self.trust.Proof(self.adapter, self.config, self.metadata).observe([str(self.protected)])
+
+    def test_bind_aliases_both_directions_missing_tails_and_readonly(self):
+        alias = self.root / 'alias'; alias.symlink_to(self.protected, target_is_directory=True)
+        for path in (self.protected, self.root, self.protected / 'missing', alias / 'missing'):
+            self.mounts = [dict(Type='bind', Source=str(path), RW=True)]
+            with self.subTest(path=str(path)), self.assertRaisesRegex(ContractRefusal, 'writer-present|socket'):
+                self.proof()
+            self.mounts[0]['RW'] = False
+            if path != self.root:  # parent also exposes the engine socket
+                self.assertEqual(self.proof()['outcome'], 'absent')
+
+    def test_socket_exposure_readonly_parent_and_alias_hold(self):
+        alias = self.root / 'socket-alias'; alias.symlink_to(self.socket)
+        hardlink = self.root / 'hardlink'; os.link(self.socket, hardlink)
+        for path in (self.socket, self.root, alias, hardlink):
+            self.mounts = [dict(Type='bind', Source=str(path), RW=False)]
+            with self.subTest(path=str(path)), self.assertRaisesRegex(ContractRefusal, 'socket'):
+                self.proof()
+
+    def test_unlabelled_denied_ancestry_classifies_but_baton_never_exempts(self):
+        self.mounts = [dict(Type='bind', Source='/root/denied/source', RW=True)]
+        real = self.trust.prospective_regions
+        def resolve(path):
+            if path == '/root/denied/source':
+                raise ContractRefusal('refused', 'precondition', 'simulated denied source')
+            return real(path)
+        with mock.patch.object(self.trust, 'prospective_regions', side_effect=resolve), mock.patch.object(self.trust, 'inaccessible', return_value=dict(kind='administrator-controlled', depth=2, owner=0)):
+            self.assertEqual(self.proof()['classifications'][0]['container'], self.runtime)
+            self.labels = {'baton.v12.runtime_attempt_id': 'lost-create'}
+            with self.assertRaises(ContractRefusal):
+                self.proof()
+
+    def test_volume_devices_not_names_and_inconsistent_options_hold(self):
+        point = str(self.root / 'engine/volumes/vol/_data')
+        self.mounts = [dict(Type='volume', Name='vol', Source=point, RW=True)]
+        self.volume = dict(Driver='local', Mountpoint=point, Options=dict(type='none', o='bind', device=str(self.protected)))
+        with self.assertRaisesRegex(ContractRefusal, 'writer-present'):
+            self.proof()
+        for changed in (dict(Driver='plugin'), dict(Options=dict(type='tmpfs', o='bind', device=str(self.protected))), dict(Mountpoint='/different')):
+            original = self.volume.copy(); self.volume.update(changed)
+            with self.subTest(changed=changed), self.assertRaises(ContractRefusal):
+                self.proof()
+            self.volume = original
+        self.volume['Options'] = dict(type='tmpfs', device='tmpfs', o='nosuid')
+        self.assertEqual(self.proof()['outcome'], 'absent')
+
+    def test_changed_metadata_partial_inventory_and_unknown_access_hold(self):
+        with mock.patch.object(self.metadata, 'observe', side_effect=[dict(version=1), dict(version=2)]), self.assertRaises(ContractRefusal):
+            self.proof()
+        self.mounts = [dict(Type='bind', Source=str(self.protected), RW='false')]
+        with self.assertRaises(ContractRefusal):
+            self.proof()
+        with mock.patch.object(self.adapter, 'run', return_value=dict(status=1, stdout='', stderr='untrusted raw error')), self.assertRaises(ContractRefusal) as caught:
+            self.proof()
+        self.assertNotIn('raw error', str(caught.exception))
+
+    def test_changed_manifest_and_unconfigured_instance_roots_hold(self):
+        from baton_v12.worker_manager import mount_reservations
+        from baton_v12.contracts import digest
+        mount_reservations.enable(self.store, dict(path='/selected', digest=digest(self.config), instance='fixture'))
+        with mock.patch.object(self.trust, 'load', return_value=self.config):
+            self.assertEqual(self.trust.checked('/selected', self.store), self.config)
+        changed = dict(self.config, managed_roots={'different-instance': [str(self.root)]})
+        with mock.patch.object(self.trust, 'load', return_value=changed), self.assertRaises(ContractRefusal):
+            self.trust.checked('/selected', self.store)
+        self.config['managed_roots'] = {'fixture': [str(self.root / 'unrelated')]}
+        with self.assertRaises(ContractRefusal):
+            self.proof()
+
+    def test_access_acl_mask_and_unknown_account_are_not_group_names(self):
+        from types import SimpleNamespace
+        info = SimpleNamespace(st_uid=0, st_gid=90, st_mode=0o660)
+        entries = ((1, 6, 0), (2, 6, 200), (4, 6, 0), (16, 4, 0), (32, 0, 0))
+        self.assertEqual(self.trust.access(info, entries, 200, set()), 4)
+        self.assertEqual(self.trust.access(info, (), 201, {90}), 6)
+        self.assertEqual(self.trust.access(info, (), 201, {91}), 0)
+
+    def test_ancestry_checks_root_every_component_acl_and_first_denied_stat(self):
+        from types import SimpleNamespace
+        import stat
+        seen = []
+        def info(path):
+            seen.append(path)
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=0, st_gid=0, st_dev=1, st_ino=2)
+        with mock.patch.object(self.trust.os, 'lstat', side_effect=info), mock.patch.object(self.trust, 'acl', return_value=()), mock.patch.object(self.trust.os, 'access', side_effect=lambda path, *a, **kw: path != '/trusted/denied'), mock.patch.object(self.trust, '_regions', return_value=[]):
+            self.assertEqual(self.trust.inaccessible('/trusted/denied/hidden', [])['depth'], 2)
+            self.assertIn('/', seen)
+            self.assertNotIn('/trusted/denied/hidden', seen)
+        for mode, uid, acl_entries in ((0o722, 0, ()), (0o700, 42, ()), (0o700, 0, ((2, 2, 42), (16, 2, 0)))):
+            with self.subTest(mode=mode, uid=uid), mock.patch.object(self.trust.os, 'lstat', return_value=SimpleNamespace(st_mode=stat.S_IFDIR | mode, st_uid=uid)), mock.patch.object(self.trust, 'acl', return_value=acl_entries), self.assertRaises(ContractRefusal):
+                self.trust.inaccessible('/trusted/denied/hidden', [])
+
+
+class LinuxSocketTrust(unittest.TestCase):
+    """Projected Linux metadata simulation; no actual host permissions touched."""
+    def setUp(self):
+        import stat
+        from types import SimpleNamespace
+        from baton_v12.worker_manager import writer_trust
+        self.trust = writer_trust
+        self.config = dict(profile=writer_trust.PROFILE, endpoints=[dict(socket='/run/docker.sock', pid=3, uid=0, gid=90, mode=0o660)], trusted_uids=[0, 1000])
+        self.files = {
+            '/etc/nsswitch.conf': 'passwd: files\ngroup: files\n',
+            '/proc/sys/fs/protected_hardlinks': '1\n',
+            '/proc/1/status': 'Name:\tsystemd\nUid:\t0 0 0 0\nGid:\t0 0 0 0\nGroups:\t0\n',
+            '/proc/2/status': 'Name:\tmanager\nUid:\t1000 1000 1000 1000\nGid:\t1000 1000 1000 1000\nGroups:\t90 1000\n',
+            '/proc/net/unix': 'header\n0: 2 0 00010000 0001 01 101 /run/docker.sock\n',
+            '/proc/net/tcp': 'header\n', '/proc/net/tcp6': 'header\n'}
+        # Synthetic projections shaped like stock docker-ce/systemd output;
+        # not a capture or qualification of this worker's host.
+        for who in ('self', '1', '3'):
+            self.files['/proc/' + who + '/mountinfo'] = '29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n30 29 0:27 / /run rw,nosuid - tmpfs tmpfs rw\n'
+            self.files['/proc/' + who + '/uid_map'] = '         0          0 4294967295\n'
+        self.files['/proc/3/status'] = self.files['/proc/1/status'].replace('systemd', 'dockerd')
+        self.files['/etc/docker/daemon.json'] = '{}'
+        self.service = 'MainPID=3\nActiveState=active\nSubState=running\nExecStart={ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock ; ignore_errors=no ; start_time=n/a ; }\n'
+        self.socket_unit = 'Listen=/run/docker.sock (Stream)\nActiveState=active\nSubState=listening\n'
+        self.accounts = 'root:x:0:0::/:/bin/sh\nmanager:x:1000:1000::/:/bin/sh\n'
+        self.groups = 'root:x:0:root\ndocker:x:90:manager\nmanager:x:1000:\n'
+        self.info = SimpleNamespace(st_uid=0, st_gid=90, st_mode=stat.S_IFSOCK | 0o660, st_ino=88, st_dev=1)
+        self.enterContext(mock.patch.object(writer_trust, '_read', side_effect=lambda path, *args: self.files[path]))
+        self.enterContext(mock.patch.object(writer_trust, '_command', side_effect=lambda argv: self.accounts if argv[-1] == 'passwd' else self.groups if argv[-1] == 'group' else self.initgroups(argv[-1]) if argv[1] == 'initgroups' else self.service if argv[2] == 'docker.service' else self.socket_unit))
+        self.enterContext(mock.patch.object(writer_trust.os, 'listdir', side_effect=lambda path: ['1', '2', '3'] if path == '/proc' else self.fail('ptrace-gated descriptor enumeration')))
+        self.enterContext(mock.patch.object(writer_trust.os, 'readlink', side_effect=AssertionError('ptrace-gated readlink')))
+        self.real_stat = os.stat
+        self.enterContext(mock.patch.object(writer_trust.os, 'stat', side_effect=lambda path, *a, **kw: self.info if str(path).startswith(('/proc/', '/run/')) else self.real_stat(path, *a, **kw)))
+        self.enterContext(mock.patch.object(writer_trust, 'acl', return_value=()))
+        self.enterContext(mock.patch.object(writer_trust, 'protected_ancestor', return_value=self.info))
+        realpath = os.path.realpath
+        self.enterContext(mock.patch.object(writer_trust.os.path, 'realpath', side_effect=lambda path, **kw: path.replace('/var/run/', '/run/', 1) if path.startswith(('/run/', '/var/run/')) else realpath(path, **kw)))
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+
+    def initgroups(self, name):
+        primary = next(row.split(':')[3] for row in self.accounts.splitlines() if row.split(':')[0] == name)
+        gids = {primary} | {row.split(':')[2] for row in self.groups.splitlines() if name in row.split(':')[3].split(',')}
+        return name + ' ' + ' '.join(sorted(gids)) + '\n'
+
+    def observe(self):
+        return self.trust.LinuxMetadata().observe(self.config)
+
+    def test_glibc_initgroups_omits_primary_gid_and_still_observes(self):
+        # Recorded stock glibc shape: only supplementary gids, possibly none.
+        def supplementary(name):
+            primary = next(row.split(':')[3] for row in self.accounts.splitlines() if row.split(':')[0] == name)
+            gids = {row.split(':')[2] for row in self.groups.splitlines() if name in row.split(':')[3].split(',')} - {primary}
+            return ' '.join([name] + sorted(gids)) + '\n'
+        with mock.patch.object(self, 'initgroups', side_effect=supplementary):
+            self.assertIn('context', self.observe())
+
+    def test_docker_netns_nsfs_mount_still_observes(self):
+        # Recorded Docker network namespace bind shape, not a live engine test.
+        line = '638 30 0:4 net:[4026533111] /run/docker/netns/df072945dafd rw shared:332 - nsfs nsfs rw\n'
+        for who in ('self', '1', '3'):
+            self.files['/proc/' + who + '/mountinfo'] += line
+        self.assertIn('context', self.observe())
+
+    def test_nsfs_root_is_only_accepted_for_nsfs_and_valid_identity(self):
+        for kind, root in (('tmpfs', 'net:[4026533111]'), ('nsfs', 'net:[unknown]'), ('nsfs', 'net:4026533111')):
+            with self.subTest(kind=kind, root=root):
+                mounts = {path: value + f'639 30 0:4 {root} /run/odd rw - {kind} {kind} rw\n' for path, value in self.files.items() if path.endswith('/mountinfo')}
+                with mock.patch.dict(self.files, mounts), self.assertRaises(ContractRefusal):
+                    self.observe()
+
+    def test_unpinned_process_disappearing_during_scan_is_harmless(self):
+        def read(path, *args):
+            if path == '/proc/2/status':
+                raise FileNotFoundError(path)
+            return self.files[path]
+        with mock.patch.object(self.trust, '_read', side_effect=read):
+            self.assertIn('context', self.observe())
+
+    def test_pinned_process_missing_or_scan_permission_failure_holds(self):
+        for pid, error in (('3', FileNotFoundError), ('3', PermissionError), ('2', PermissionError)):
+            with self.subTest(pid=pid, error=error):
+                def read(path, *args):
+                    if path == '/proc/' + pid + '/status':
+                        raise error(path)
+                    return self.files[path]
+                with mock.patch.object(self.trust, '_read', side_effect=read), self.assertRaises(ContractRefusal):
+                    self.observe()
+
+    def test_complete_local_accounts_effective_memberships_and_unix_listener(self):
+        proof = self.observe()
+        self.assertEqual(proof['sockets'][0]['uid'], 0)
+        self.assertNotIn('/run/docker.sock', json.dumps(proof))
+
+    def test_untrusted_primary_supplementary_and_retained_process_memberships_hold(self):
+        for cause in ('primary', 'supplementary', 'process'):
+            with self.subTest(cause=cause):
+                original = self.accounts, self.groups, self.files['/proc/2/status']
+                if cause == 'primary':
+                    self.accounts += 'worker:x:2000:90::/:/usr/sbin/nologin\n'
+                elif cause == 'supplementary':
+                    self.accounts += 'worker:x:2000:2000::/:/usr/sbin/nologin\n'
+                    self.groups = self.groups.replace('90:manager', '90:manager,worker')
+                else:
+                    self.files['/proc/2/status'] = self.files['/proc/2/status'].replace('1000', '2000')
+                with self.assertRaises(ContractRefusal):
+                    self.observe()
+                self.accounts, self.groups, self.files['/proc/2/status'] = original
+
+    def test_tcp_extra_endpoint_nss_partial_and_context_override_hold(self):
+        changes = (
+            ('/proc/net/tcp', 'header\ntruncated\n'),
+            ('/proc/net/unix', self.files['/proc/net/unix'] + '1: 2 0 00010000 0001 01 101 /run/docker-extra.sock\n'),
+            ('/etc/nsswitch.conf', 'passwd: files sss\ngroup: files\n'),
+            ('/proc/sys/fs/protected_hardlinks', '0\n'))
+        for path, value in changes:
+            with self.subTest(path=path), mock.patch.dict(self.files, {path: value}), self.assertRaises(ContractRefusal):
+                self.observe()
+        with mock.patch.dict(os.environ, {'DOCKER_HOST': 'tcp://foreign'}), self.assertRaises(ContractRefusal):
+            self.observe()
+        with mock.patch.object(self.trust, '_command', side_effect=PermissionError), self.assertRaises(ContractRefusal):
+            self.observe()
+
+    def test_unresolved_numeric_acl_wrong_mode_and_rootless_daemon_hold(self):
+        from types import SimpleNamespace
+        with mock.patch.object(self.trust, 'acl', return_value=((1, 6, 0), (2, 2, 12345), (4, 6, 0), (16, 6, 0), (32, 0, 0))), self.assertRaises(ContractRefusal):
+            self.observe()
+        self.info.st_mode |= 2
+        with self.assertRaises(ContractRefusal):
+            self.observe()
+        self.info.st_mode &= ~2
+        with mock.patch.dict(self.files, {'/proc/3/status': self.files['/proc/3/status'].replace('0 0 0 0', '1000 1000 1000 1000')}), self.assertRaises(ContractRefusal):
+            self.observe()
+
+    def test_service_projection_must_corroborate_pins(self):
+        original = self.service
+        for old, new in (('MainPID=3', 'MainPID=4'), ('active', 'inactive'), ('running', 'dead'), ('/usr/bin/dockerd', '/usr/bin/wrapper'), ('fd://', 'tcp://0.0.0.0:2375'), ('-H fd://', '--config-file=/other.json')):
+            with self.subTest(new=new):
+                self.service = original.replace(old, new)
+                with self.assertRaises(ContractRefusal):
+                    self.observe()
+        self.service = original
+        with mock.patch.dict(self.files, {'/etc/docker/daemon.json': '{"hosts":["tcp://0.0.0.0:2375"]}'}), self.assertRaises(ContractRefusal):
+            self.observe()
+        with mock.patch.dict(self.files, {'/proc/net/unix': 'header\n'}), self.assertRaises(ContractRefusal):
+            self.observe()
+
+    def test_two_pinned_endpoints_both_require_live_listeners(self):
+        self.config['endpoints'].append(dict(self.config['endpoints'][0], socket='/run/second.sock'))
+        self.socket_unit = self.socket_unit.replace(' (Stream)', ' (Stream) /run/second.sock (Stream)')
+        with mock.patch.object(self.trust.os.path, 'realpath', side_effect=lambda path, **kw: path):
+            with self.assertRaises(ContractRefusal):
+                self.observe()
+            self.files['/proc/net/unix'] += '1: 2 0 00010000 0001 01 102 /run/second.sock\n'
+            self.assertEqual(len(self.observe()['sockets']), 2)
+
+    def test_unrelated_tcp_is_not_falsely_attributed_to_daemon(self):
+        self.files['/proc/net/tcp'] = 'header\n0: 00000000:0050 00000000:0000 0A 0 0 0 0 0 101\n'
+        self.observe()
+
+    def test_observed_engine_tcp_and_incomplete_process_status_hold(self):
+        for path, value in (('/proc/net/tcp', 'header\n0: 00000000:0947 00000000:0000 0A 0 0 0 0 0 101\n'), ('/proc/3/status', self.files['/proc/3/status'].replace('0 0 0 0', '0')), ('/etc/docker/daemon.json', '{invalid')):
+            with self.subTest(path=path), mock.patch.dict(self.files, {path: value}), self.assertRaises(ContractRefusal):
+                self.observe()
+
+    def test_unavailable_projection_and_duplicate_fields_hold(self):
+        self.service += 'MainPID=3\n'
+        with self.assertRaises(ContractRefusal):
+            self.observe()
+        with mock.patch.object(self.trust, '_command', side_effect=PermissionError), self.assertRaises(ContractRefusal):
+            self.observe()
+
+    def test_repeated_socket_unit_listen_fields_are_all_accounted(self):
+        self.config['endpoints'].append(dict(self.config['endpoints'][0], socket='/run/second.sock'))
+        self.socket_unit += 'Listen=/run/second.sock (Stream)\n'
+        self.files['/proc/net/unix'] += '1: 2 0 00010000 0001 01 102 /run/second.sock\n'
+        with mock.patch.object(self.trust.os.path, 'realpath', side_effect=lambda path, **kw: path):
+            self.assertEqual(len(self.observe()['sockets']), 2)
+
+    def test_stock_systemd_layout_and_local_dynamic_accounts_pass(self):
+        self.socket_unit = self.socket_unit.replace('SubState=listening', 'SubState=running')
+        self.files['/etc/nsswitch.conf'] = 'passwd: files systemd\ngroup: files systemd\n'
+        self.accounts += 'dynamic:x:61184:61184::/:/usr/sbin/nologin\n'
+        self.groups += 'dynamic:x:61184:\n'
+        self.files['/proc/net/unix'] += '1: 2 0 00010000 0001 01 102 /var/run/docker/metrics.sock\n2: 2 0 00010000 0001 01 103 /var/run/docker/libnetwork/abc.sock\n3: 2 0 00010000 0001 01 104 /run/snapd.socket\n'
+        self.assertIn('context', self.observe())
+        # Drive the real proof to absence with a synthetic empty daemon inventory.
+        # Filesystem identities are simulated; this is not engine qualification.
+        from types import SimpleNamespace
+        self.config['endpoints'][0]['engine_id'] = 'fixture-engine'
+        self.config['managed_roots'] = {'fixture': ['/managed']}
+        def run(argv, **kwargs):
+            value = 'unix:///run/docker.sock' if argv[1] == 'context' else [] if argv[-1] == '{{json .SecurityOptions}}' else 'fixture-engine' if argv[-1] == '{{json .ID}}' else '/engine'
+            return dict(status=0, stdout='' if 'ps' in argv else json.dumps(value), stderr='')
+        adapter = SimpleNamespace(engine='docker', writer_instance='fixture', run=run)
+        with mock.patch.object(self.trust, 'prospective_regions', side_effect=lambda path: [('fixture-device', path)]), mock.patch.object(self.trust, 'root_pins', return_value=[]):
+            self.assertEqual(self.trust.Proof(adapter, self.config).observe(['/managed'])['outcome'], 'absent')
+
+    def test_runtime_prefix_never_exempts_configured_api(self):
+        for location in ('/run/docker/metrics.sock', '/var/run/docker/libnetwork/abc.sock'):
+            with self.subTest(location=location):
+                original = self.socket_unit
+                self.socket_unit += 'Listen=' + location + ' (Stream)\n'
+                with mock.patch.object(self.trust.os.path, 'realpath', side_effect=lambda path, **kw: path), self.assertRaises(ContractRefusal):
+                    self.observe()
+                self.socket_unit = original
+        self.service = self.service.replace('-H fd://', '')
+        self.files['/etc/docker/daemon.json'] = '{"hosts":["unix:///run/docker/metrics.sock"]}'
+        with mock.patch.object(self.trust.os.path, 'realpath', side_effect=lambda path, **kw: path), self.assertRaises(ContractRefusal):
+            self.observe()
+
+    def test_context_missing_different_translated_or_changed_holds(self):
+        for who in ('self', '1', '3'):
+            for leaf, value in (('mountinfo', ''), ('mountinfo', self.files['/proc/self/mountinfo'].replace('29', '99')), ('uid_map', '0 100000 65536\n')):
+                with self.subTest(who=who, leaf=leaf), mock.patch.dict(self.files, {'/proc/' + who + '/' + leaf: value}), self.assertRaises(ContractRefusal):
+                    self.observe()
+        original = self.files['/proc/self/mountinfo']
+        for error in (PermissionError(), FileNotFoundError()):
+            def read(path, *args):
+                if path == '/proc/3/mountinfo':
+                    raise error
+                return self.files[path]
+            with mock.patch.object(self.trust, '_read', side_effect=read), self.assertRaises(ContractRefusal):
+                self.observe()
+        calls = 0
+        def changing(path, *args):
+            nonlocal calls
+            if path.endswith('/mountinfo'):
+                calls += 1
+                return original if calls <= 3 else original.replace('29', '99')
+            return self.files[path]
+        with mock.patch.object(self.trust, '_read', side_effect=changing), self.assertRaises(ContractRefusal):
+            self.observe()
+
+    def test_systemd_effective_lookup_incomplete_or_untrusted_holds(self):
+        self.files['/etc/nsswitch.conf'] = 'passwd: files systemd\ngroup: files systemd\n'
+        self.accounts += 'dynamic:x:61184:61184::/:/usr/sbin/nologin\n'
+        self.groups += 'dynamic:x:61184:\n'
+        original = self.initgroups
+        for result in ('', 'dynamic 61184 90', 'dynamic 61184 99999'):
+            with self.subTest(result=result), mock.patch.object(self, 'initgroups', side_effect=lambda name: result if name == 'dynamic' else original(name)), self.assertRaises(ContractRefusal):
+                self.observe()
+        self.files['/proc/2/status'] = self.files['/proc/2/status'].replace('1000', '61184')
+        with self.assertRaises(ContractRefusal):
+            self.observe()
+
+    def test_endpoint_alias_requires_physical_correspondence(self):
+        self.socket_unit = self.socket_unit.replace('/run/docker.sock', '/var/run/docker.sock')
+        self.files['/proc/net/unix'] = self.files['/proc/net/unix'].replace('/run/docker.sock', '/var/run/docker.sock')
+        self.observe()
+        with mock.patch.object(self.trust.os.path, 'realpath', side_effect=lambda path, **kw: path), self.assertRaises(ContractRefusal):
+            self.observe()

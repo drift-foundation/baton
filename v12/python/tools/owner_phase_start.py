@@ -420,9 +420,17 @@ def _settle_prior(configuration, jobs, control, rows, selected):
         for stage in wanted:
             attempt = stage['attempt_id']
             runtime = attempts.attempt_runtime_of(control, attempt)
+            scheduler.hold_settlement(jobs, attempt)
             if runtime['cleanup'] not in ('complete', 'retained'):
                 operations.settle_ended_attempt(stage=stage)
             review_cycles.end_retained_review(control, attempt_id=attempt)
+            from baton_v12.worker_manager import tokens
+            inventory = next(one for one in attempts.runtime_recovery_inventory(control) if one['attempt_id'] == attempt)
+            if not inventory['token'] or not inventory['token']['returned']:
+                owner.refuse('Start settlement requires the exact returned token')
+            allocation = scheduler.allocation_of(jobs, attempt)
+            ending = operations.release_settled_assignment(allocation['worker_id'], runtime['assignment'], 'owner-start-settlement:' + attempt)
+            scheduler.confirm_settlement(jobs, attempt, runtime['assignment'], ending)
             scheduler.release(jobs, attempt, 'cleanup-retained')
     finally:
         operations.close()

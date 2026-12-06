@@ -2291,9 +2291,26 @@ class OciAdapter:
                  source_delivery=None, integration_delivery=None, context_delivery=None, provider_home_delivery=None,
                  scratch_delivery=None, context_execution=None,
                  workspace_group=None, network=NETWORK_NONE,
-                 interactive=False):
+                 interactive=False, writer_trust=None, writer_instance=None, control_store=None, attempt_id=None):
+        self.writer_trust = writer_trust
+        self.writer_instance = writer_instance
+        self.control_store = control_store
+        self.reserved_attempt = attempt_id
         self.engine = _engine(engine)
         self.run = run if isinstance(run, EnginePort) else EnginePort(run)
+        if writer_trust is not None:
+            from .writer_trust import checked
+            from ..contracts import digest
+            selected_config = checked(writer_trust, control_store)
+            self.writer_trust_digest = digest(selected_config)
+            selected_endpoint = selected_config["endpoints"][0]["socket"]
+            original_run = self.run
+            def endpoint_run(argv, **kwargs):
+                # Context inspection observes the effective client selection.
+                if argv[1] not in ("--host", "context"):
+                    argv = [argv[0], "--host", "unix://" + selected_endpoint, *argv[1:]]
+                return original_run(argv, **kwargs)
+            self.run = endpoint_run
         # ONE RESOLVED IDENTITY, owned at construction and never re-supplied
         # per request. It is what the argv names and what the labels must
         # agree with, so the started image and the reconciliation labels are
@@ -2936,6 +2953,20 @@ class OciAdapter:
             # `_refused_start` like every other pre-engine exit, so a
             # materialized credential is settled rather than stranded.
             self._prove_integration_boundary(labels)
+            if self.writer_trust is not None:
+                from . import mount_reservations, writer_trust
+                config = writer_trust.checked(self.writer_trust, self.control_store, self.writer_trust_digest)
+                mounts = mount_reservations.vector_mounts(argv)
+                if self.control_store is None or self.reserved_attempt != labels["runtime_attempt_id"]:
+                    writer_trust.unknown()
+                mount_reservations.reserve(self.control_store, self.reserved_attempt, mounts, phase="launch")
+                proof = writer_trust.Proof(self, config)
+                proof.observe([mount["source"] for mount in mounts if mount["writable"]])
+                sockets = [region for endpoint in config["endpoints"] for region in writer_trust.prospective_regions(endpoint["socket"])]
+                if any(writer_trust.overlaps(writer_trust.prospective_regions(mount["source"]), sockets) for mount in mounts):
+                    writer_trust.unknown()
+                # Every command uses the same pinned endpoint as the proof.
+                argv[1:1] = ["--host", "unix://" + config["endpoints"][0]["socket"]]
         except ContractRefusal as refusal:
             self._refused_start(labels, refusal.message)
         # FROM HERE THE ENGINE MAY ALREADY HAVE CREATED SOMETHING.
@@ -3787,6 +3818,14 @@ class OciAdapter:
         refusal names the container, the mount type and the underlying cause.
         """
         from .answered_recovery import refuse, mount_regions, prospective_regions, overlaps
+        if self.writer_trust is not None:
+            from . import writer_trust, mount_reservations
+            roots = [root]
+            if self.control_store is not None and self.reserved_attempt is not None:
+                roots += mount_reservations.roots(self.control_store, self.reserved_attempt)
+            if self.reserved_attempt is not None and not mount_reservations.roots(self.control_store, self.reserved_attempt):
+                writer_trust.unknown()
+            return writer_trust.Proof(self, writer_trust.checked(self.writer_trust, self.control_store, self.writer_trust_digest)).observe(sorted(set(roots)))
         protected = mount_regions(root)
         listed = self.run([self.engine, "ps", "--all", "--no-trunc", "--format", "{{.ID}}"], seconds=30)
         if listed["status"] != 0:

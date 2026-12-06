@@ -6289,7 +6289,13 @@ def settle_ended_attempt(store, adapter, *, attempt_id, retire_stopped=False):
             raise ContractRefusal("refused", "precondition", "settlement delivery teardown unresolved: " + str(_unsettled_providers(observed)))
     else:
         observed = adapter.observe(row["runtime_id"])
-    adapter.prove_no_writable_mount(os.path.dirname(adapter.assignment_roots["workspace"]))
+    root = os.path.dirname(adapter.assignment_roots["workspace"])
+    proof = adapter.prove_no_writable_mount(root)
+    refreshed = adapter.prove_no_writable_mount(root)
+    if proof is not None and (refreshed is None or proof["trust"] != refreshed["trust"] or proof["root_identities"] != refreshed["root_identities"] or proof["classifications"] != refreshed["classifications"]):
+        raise ContractRefusal("refused", "precondition", "writer proof metadata changed before cleanup")
+    if attempts._observed(adapter, row["runtime_id"])[0] != "absent":
+        raise ContractRefusal("refused", "precondition", "settlement runtime reappeared before cleanup")
     # Replays after a cut retain the first exact proof, rather than re-signing
     # it with a different observation sentence or a now-returned token.
     if historical_writer_cessation(store, operation) is None:
@@ -6302,6 +6308,7 @@ def settle_ended_attempt(store, adapter, *, attempt_id, retire_stopped=False):
         settled = _settle_recordless_cleanup(store, connection, attempt_id, observed, operation,
             why="owner retained ended execution", custody=adapter)
         return dict(settled, assignment=operands["assignment"], runtime_id=operands["runtime_id"],
+                    writer_proof=refreshed, proof_operation=operation["operation_id"],
                     token={key: token[key] for key in ("domain", "generation", "owner", "launch", "container", "operation")})
     result = store.transact(operation["operation_id"], kind, signature, settle)
     _released(store, tokens.workspace_governance(), row, attempt_id, result)

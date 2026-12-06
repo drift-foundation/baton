@@ -2162,3 +2162,177 @@ for _name in dir(CodexToClaude):
     if _name.startswith("test_"):
         setattr(NativeCodexReview, _name, None)
 del _name
+
+
+class FencedSelectedCase(SelectedBase):
+    """Full selected mount owner, deterministic Linux/daemon observations."""
+    def setUp(self):
+        super().setUp()
+        from baton_v12.worker_manager import writer_trust
+        self.config.update(schema=single_worker.WRITER_CONFIG_SCHEMA, writer_trust='/fixture/writer-trust.json', writer_instance='fixture')
+        socket = self.simulated_socket = Path(self.root, 'simulated-socket'); socket.touch()
+        configuration = dict(schema=writer_trust.SCHEMA, endpoints=[dict(socket=str(socket), engine_id='simulated-engine')], trusted_uids=[0], managed_roots={'fixture': [self.root]})
+        self.enterContext(mock.patch.object(writer_trust, 'load', return_value=configuration))
+        self.enterContext(mock.patch.object(writer_trust.LinuxMetadata, 'observe', return_value=dict(configuration='simulated-linux', sockets=[])))
+        self.enterContext(mock.patch.object(writer_trust.LinuxMetadata, 'path', return_value=None))
+
+    def quiescing(self):
+        engine = super().quiescing()
+        socket = self.simulated_socket
+        original = type(engine).__call__
+        def engine_run(engine, argv, **kwargs):
+            if argv[1] == '--host':
+                argv = [argv[0], *argv[3:]]
+            if argv[1] == 'context':
+                return engine.answer(stdout=json.dumps('unix://' + str(socket)))
+            if argv[1] == 'info':
+                value = [] if argv[-1] == '{{json .SecurityOptions}}' else 'simulated-engine' if argv[-1] == '{{json .ID}}' else str(Path(self.root, 'engine-root'))
+                return engine.answer(stdout=json.dumps(value))
+            if argv[1] == 'ps' and argv[-1] == '{{.ID}}':
+                # This acceptance launches only after the preceding fixture
+                # runtime has been removed; foreign inventory is tested below
+                # the same adapter in test_stopped_settlement.
+                live = [runtime for runtime in engine.__dict__.get('minted', []) if runtime not in engine.__dict__.get('gone', set())]
+                if live:
+                    raise AssertionError('fresh proof must not omit a retained fixture runtime')
+                return engine.answer(stdout='')
+            return original(engine, argv, **kwargs)
+        self.enterContext(mock.patch.object(type(engine), '__call__', engine_run))
+
+        return engine
+
+    def worker(self, role, **members):
+        value = super().worker(role, **members)
+        if role == 'integration':
+            value['deployment']['schema'] = single_worker.WRITER_LAYOUT_CONFIG_SCHEMA
+        return value
+
+    def test_lost_create_reply_reconciles_original_attempt_without_reuse_proof(self):
+        from baton_v12.job_manager import JobStore
+        from baton_v12.worker_manager import ControlStore, attempts
+        from tools import stage_execution
+        job, control, composed = self.serving()
+        submit(job, self.submission)
+        original = type(self.engine).__call__
+        def lost(engine, argv, **kwargs):
+            answer = original(engine, argv, **kwargs)
+            verb = argv[3] if argv[1] == '--host' else argv[1]
+            if verb == 'create':
+                raise KeyboardInterrupt('simulated lost create reply')
+            return answer
+        with mock.patch.object(type(self.engine), '__call__', lost), self.assertRaises(KeyboardInterrupt):
+            for _ in range(12):
+                sweep(job, composed, now=fixtures.NOW)
+        self.assertEqual(len(self.engine.starts), 1)
+        record_path, = Path(self.config['provider_home_root']).glob('*/*/record.json')
+        attempt = json.loads(record_path.read_text())['holder']
+        self.assertEqual(attempts.attempt_runtime_of(control, attempt)['execution_runtime'], 'start-requested')
+        composed.close(); job.close(); control.close()
+        job = JobStore.open(self.job_path, authority_uuid=self.config['authority_uuid'], incarnation='proof-restart', clock=lambda: fixtures.NOW)
+        control = ControlStore.open(self.control_path, incarnation='proof-restart', clock=lambda: fixtures.NOW)
+        self.addCleanup(job.close); self.addCleanup(control.close)
+        composed = stage_execution.operations_from(self.composed_document(line_declared_base=self.base), job, control,
+            engine_run=self.engine, credential_provider=lambda *_: self.secret, clock=lambda: fixtures.NOW, checkout=self.checkout)
+        self.addCleanup(composed.close); self._composed = composed
+        for _ in range(4):
+            sweep(job, composed, now=fixtures.NOW)
+        self.assertEqual(len(self.engine.starts), 1)
+        failure = attempts.attempt_preparation_failure_of(control, attempt)
+        self.assertNotIn('writer proof', json.dumps(failure))
+        self.assertEqual(self.invocations, [])
+
+    def reviewed(self, verdict="accepted"):
+        return SelectedCase.reviewed(self, verdict)
+
+    def test_surviving_alias_after_release_holds_inherited_home_reuse(self):
+        from baton_v12.worker_manager import attempts
+        from baton_v12.job_manager import scheduler, episodes
+        held = self.reviewed("changes-requested")
+        first = model_attribution.selection_of(held.control, held.attempt_id)['delivery']
+        home = provider_home.location(self.config['provider_home_root'], first['home_identity']) / 'home'
+        alias = Path(self.root, 'surviving-home-alias')
+        alias.symlink_to(home, target_is_directory=True)
+        original = type(self.engine).__call__
+        foreign = 'f' * 64
+        def inventory(engine, argv, **kwargs):
+            if argv[1] == '--host':
+                verb = argv[3]
+                if verb == 'ps' and '--all' in argv and '--filter' not in argv:
+                    return engine.answer(stdout=foreign + '\n')
+                if verb == 'inspect' and foreign in argv:
+                    value = {} if argv[-1] == '{{json .Config.Labels}}' else [dict(Type='bind', Source=str(alias), RW=True)]
+                    return engine.answer(stdout=json.dumps(value))
+            return original(engine, argv, **kwargs)
+        launches, invocations = len(self.engine.starts), len(self.invocations)
+        with mock.patch.object(type(self.engine), '__call__', inventory):
+            for _ in range(12):
+                sweep(held.job, held.composed, now=fixtures.NOW)
+        self.assertEqual(scheduler.allocation_of(held.job, held.attempt_id)['allocation_state'], 'released')
+        fresh = episodes.live_of(held.job, 'job-a/implementation')['attempt_id']
+        self.assertNotEqual(fresh, held.attempt_id)
+        failure = attempts.attempt_preparation_failure_of(held.control, fresh)
+        self.assertIn('writer-present', json.dumps(failure))
+        self.assertEqual(len(self.engine.starts), launches)
+        self.assertEqual(len(self.invocations), invocations)
+
+    def test_actual_launch_domains_and_refreshed_claude_delivery(self):
+        from baton_v12.worker_manager import mount_reservations
+        SelectedCase.test_rotated_current_credential_on_same_job_home_and_review_launch(self)
+        records = mount_reservations.records(self.worker_of(self._composed, "implementation").control)
+        launch_records = [row for row in records if row['phase'] == 'launch']
+        self.assertGreaterEqual(len(launch_records), 3)
+        for record in launch_records:
+            mounts = {mount['target']: mount for mount in record['mounts']}
+            self.assertTrue(mounts[policy.HOME]['writable'])
+            self.assertTrue(mounts[policy.HOME + '/.claude']['writable'])
+            self.assertFalse(mounts[policy.HOME + '/.claude/.credentials.json']['writable'])
+
+
+class OwnerStartRefreshedCredential(unittest.TestCase):
+    def test_separate_owner_start_delivers_refreshed_claude_file_without_home_copy(self):
+        from tests.tools import test_owner_phase_start as owner_tests
+        from baton_v12.job_manager import episodes, scheduler
+        class Fixture(owner_tests.OwnerPhaseStart, SelectedBase):
+            turn = SelectedBase.turn
+            provider = SelectedBase.provider
+            worker = SelectedBase.worker
+
+            def bootstrap_document(self):
+                for stage in self.submission['jobs'][0]['stages']:
+                    stage['profile_digest'] = self.config['profile_digest']
+                return super().bootstrap_document()
+
+        case = Fixture('test_standalone_implementation_settlement')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        attempt = case.stopped_field()
+        old = episodes.live_of(case.job, 'job-a/review')
+        receipt = case.settle_exact(attempt)
+        self.assertEqual(scheduler.allocation_of(case.job, attempt)['allocation_state'], 'released')
+        launches = len(case.engine.starts)
+        self.assertEqual(episodes.live_of(case.job, 'job-a/review'), old)
+        case.secret = 'synthetic-refreshed-owner-start'
+        selected = case.select('review', 'refreshed-credential-start')
+        self.assertEqual(len(case.engine.starts), launches)
+        case.reconnect()
+        case.drive(case.job, case.ops, 'review', 'waiting')
+        fresh = selected['attempt_id']
+        self.assertNotEqual(fresh, attempt)
+        selected_delivery = model_attribution.selection_of(case.control, fresh)['delivery']
+        home = provider_home.location(case.config['provider_home_root'], selected_delivery['home_identity']) / 'home'
+        leaf = home / '.claude/.credentials.json'
+        self.assertEqual(leaf.read_bytes(), b'')  # mountpoint, never a credential copy
+        current_source = case.credential_source_for(fresh)
+        self.assertEqual(current_source.read_bytes(), case.secret.encode())
+        calls = len(case.invocations)
+        self.assertEqual(case.turn(case.control, 'review', fresh, case.mounted(case.ops, 'review', fresh)), 0)
+        self.assertGreater(len(case.invocations), calls)
+        self.assertEqual(leaf.stat().st_ino, Path(case.root, 'credential-' + fresh[:12], 'claude').stat().st_ino)  # simulated read-only bind
+        vector = next(argv for argv in case.engine.starts if any('attempt_id=' + fresh in word for word in argv))
+        from baton_v12.worker_manager.mount_reservations import vector_mounts
+        consumer = next(mount for mount in vector_mounts(vector) if mount['target'] == policy.HOME + '/.claude/.credentials.json')
+        self.assertFalse(consumer['writable'])
+        self.assertEqual(consumer['source'], str(current_source))
+        self.assertEqual(case.settle_exact(attempt), receipt)
+        self.assertEqual(case.select('review', 'refreshed-credential-start'), selected)
+        self.assertEqual(len(case.engine.starts), launches + 1)

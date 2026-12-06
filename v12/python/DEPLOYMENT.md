@@ -2493,3 +2493,96 @@ verification evidence in custody. An outstanding implementation-successor input
 requires separate custody settlement. When the delivery has already succeeded
 independently, the owner's existing mark-done command and evidence determine
 the successful disposition after withdrawal.
+
+### Ended-attempt writer trust profile
+
+The approved ended-attempt writer proof targets source base `81f018fd` and local
+Linux Docker. Live qualification and field installation are separate selections;
+these changes do not retire the field workaround. Claude remains
+`mounted-readonly`, Codex `seeded-retained`.
+
+A selected instance uses single-worker deployment `/8` (provider `/7` plus
+`writer_trust` and `writer_instance`) or `/9` (layout `/6` plus those fields). Every worker in the
+instance must select the same absolute administrator-owned manifest path. The
+control store pins its digest on first admission and refuses later changes.
+Do not change the manifest to bypass an outstanding hold. Existing `/6` and `/7`
+instances retain conservative recovery; mixing them with this profile refuses.
+Qualification must start with no outstanding legacy launch/token holds.
+
+The manifest is a regular root-owned file, with root-owned ancestry and no
+non-owner write access. Its closed shape is:
+
+```json
+{
+  "schema": "baton.writer-trust/1",
+  "profile": "systemd-local-host-observable/1",
+  "endpoints": [{"socket": "/run/docker.sock", "engine_id": "PINNED-ENGINE-ID", "pid": 1234, "uid": 0, "gid": 999, "mode": 432}],
+  "trusted_uids": [0, 1000],
+  "managed_roots": {"instance-one": ["/srv/baton/instance-one"], "instance-two": ["/srv/baton/instance-two"]}
+}
+```
+
+The numbers and paths above are illustrative, not deployment defaults. `mode`
+is decimal (`432` is `0660`). Pin every qualified endpoint and daemon PID,
+actual engine identity, explicitly trusted manager/administrator UIDs and disjoint
+managed roots keyed by explicit instance identity. Every governed path must fall
+inside its instance's physically resolved roots. A daemon restart changes the observation selection and requires
+qualification; it does not authorize reinterpreting outstanding receipts.
+
+The bounded unprivileged collector requires a systemd-managed local host
+`docker.service` and observable MainPID, ExecStart executable/listener projection,
+active/running state and `docker.socket` Listen/active/listening-or-running projection.
+PID 1 must report root-owned systemd; the pinned daemon must report root-owned
+dockerd through public process status. No executable/fd/namespace proc links are
+required. The closed supported startup grammar is direct `/usr/bin/dockerd` or
+`/usr/sbin/dockerd`, `-H`/`--host` (or `--host=`), and optional
+`--containerd=/run/containerd/containerd.sock`. Wrappers, alternate config paths
+and other switches hold as unsupported. `/etc/docker/daemon.json` must be readable
+(or positively absent); its hosts and the socket unit must account for every
+pinned Unix endpoint. Configured TCP endpoints hold. Public Unix/TCP tables must
+be readable and complete; missing pinned listeners and extra observed listeners
+matching docker*.sock alternatives in configured endpoint directories hold.
+API endpoints are derived from the closed service/socket/daemon projection, never
+exempted by a runtime path prefix. Other listeners (such as snapd or internal
+Docker metrics/libnetwork sockets) are not attributed as API endpoints by name. Unrelated public TCP listeners
+are not attributed to dockerd without fd evidence. Hidden root-created endpoints
+remain outside SEC-1. Matching engine ID and physically resolved engine-root
+backing corroborate host correspondence. These projections are an explicit
+observability prerequisite, verified by preflight as the manager UID, not an
+administrator manifest attestation or a claim from simulated tests.
+
+The collector compares bounded mountinfo projections for self, PID 1 and dockerd,
+including IDs and roots, and checks initial identity UID maps for all three.
+Missing, unequal or changing projections hold; only their digest is retained.
+This corroborates the qualified host-context assumption, not general namespace
+identity. Private roots, translated namespaces and unqualified host configurations
+remain unsupported even if some projections happen to match.
+
+The collector also requires readable Linux process status, complete
+local `files` or `files systemd` NSS account/group enumeration, successful
+per-account `getent initgroups` lookup, effective POSIX ACLs and
+`fs.protected_hardlinks=1`. The selected filesystem semantics are ext4, XFS,
+Btrfs and tmpfs; governed persistent storage retains its existing disk-backed
+requirement. Rootless/userns-remapped Docker, remote engines, network/plugin
+volumes and unqualified filesystem/namespace translations hold. Procfs or ACL
+restrictions may make the profile unavailable to the manager UID. Do not add
+privilege or change permissions to obtain a passing observation: return the
+bounded qualification issue for disposition.
+
+Under a separately selected installation/qualification, run the read-only
+preflight as the actual manager UID with its normal Docker context:
+
+```sh
+<distro>/baton-v12-stack writer-preflight --configuration /absolute/writer-trust.json
+```
+
+From source, use the prepared interpreter with `-m tools.stack_command` in place
+of the installed executable. The same command owner and collector run in both forms.
+
+It reads only the manifest's managed roots and inventory-derived dependencies;
+it accepts no arbitrary proof path. An `absent` result records a safe observation,
+not permission to reuse storage. Admission and settlement repeat the checks under
+their own durable mount reservations, include every endpoint/container regardless
+of state, and retain unknown evidence as a hold. No daemon, account, group, ACL or
+credential modification is performed. An administrator can still change mounts
+between observations; this is outside the trust-scoped guarantee.

@@ -122,6 +122,8 @@ CONTEXT_CONFIG_SCHEMA = "baton.v12.single-worker-deployment/5"
 # more member: the verifier-layout marker its image declares.
 LAYOUT_CONFIG_SCHEMA = "baton.v12.single-worker-deployment/6"
 PROVIDER_CONFIG_SCHEMA = "baton.v12.single-worker-deployment/7"
+WRITER_CONFIG_SCHEMA = "baton.v12.single-worker-deployment/8"
+WRITER_LAYOUT_CONFIG_SCHEMA = "baton.v12.single-worker-deployment/9"
 MAX_CONFIG_BYTES = 1024 * 1024
 
 # W81115: THE TWO NAMES THE CERTIFIED WORKLOAD FIXES, mirrored here rather than
@@ -301,7 +303,7 @@ def _held(document, *, roles=("implementation",)):
     # fresh `/6` configuration refused for a missing context it never selected,
     # and a review-role one refused outright. `/5` keeps its context rules
     # exactly; `/6` selects a verifier layout and says nothing about context.
-    layout_selecting = said in (LAYOUT_CONFIG_SCHEMA, PROVIDER_CONFIG_SCHEMA)
+    layout_selecting = said in (LAYOUT_CONFIG_SCHEMA, PROVIDER_CONFIG_SCHEMA, WRITER_CONFIG_SCHEMA, WRITER_LAYOUT_CONFIG_SCHEMA)
     # `/6` CARRIES BOTH MEMBERS, which is review 2026-10-28T18-40-44Z's
     # correction: my previous cut made context and layout MUTUALLY EXCLUSIVE,
     # so a valid retained-implementation context deployment that also selected
@@ -316,9 +318,10 @@ def _held(document, *, roles=("implementation",)):
         document, "a single-worker configuration",
         _MEMBERS
         + (("provider_context",)
-           if said in (CONTEXT_CONFIG_SCHEMA, LAYOUT_CONFIG_SCHEMA, PROVIDER_CONFIG_SCHEMA) else ())
+           if said in (CONTEXT_CONFIG_SCHEMA, LAYOUT_CONFIG_SCHEMA, PROVIDER_CONFIG_SCHEMA, WRITER_CONFIG_SCHEMA, WRITER_LAYOUT_CONFIG_SCHEMA) else ())
         + (("verifier_layout",) if layout_selecting else ())
-        + (("provider_contract", "provider_home_root") if said == PROVIDER_CONFIG_SCHEMA else ())
+        + (("provider_contract", "provider_home_root") if said in (PROVIDER_CONFIG_SCHEMA, WRITER_CONFIG_SCHEMA) else ())
+        + (("writer_trust", "writer_instance") if said in (WRITER_CONFIG_SCHEMA, WRITER_LAYOUT_CONFIG_SCHEMA) else ())
         + (("execution_policy_selection",) if "execution_policy_selection" in document else ())))
     from tools import pool_policy
     pool_policy.selection(given)
@@ -326,7 +329,7 @@ def _held(document, *, roles=("implementation",)):
                   or (layout_selecting
                       and given.get("provider_context") is not None))
     if given["schema"] not in (CONFIG_SCHEMA, CONTEXT_CONFIG_SCHEMA,
-                               LAYOUT_CONFIG_SCHEMA, PROVIDER_CONFIG_SCHEMA):
+                               LAYOUT_CONFIG_SCHEMA, PROVIDER_CONFIG_SCHEMA, WRITER_CONFIG_SCHEMA, WRITER_LAYOUT_CONFIG_SCHEMA):
         _refuse(f"a single-worker configuration says {given['schema']!r}; "
                 f"this deployment reads {CONFIG_SCHEMA!r}")
     # W325695: THE IMAGE'S OWN VERIFIER-LAYOUT MARKER, as the deployment
@@ -388,7 +391,7 @@ def _held(document, *, roles=("implementation",)):
     if manifest["assignment_contract"] != given["launch_contract"]:
         _refuse("the bootstrap input manifest names another assignment "
                 "contract", category="refused", code="precondition")
-    if said == PROVIDER_CONFIG_SCHEMA:
+    if said in (PROVIDER_CONFIG_SCHEMA, WRITER_CONFIG_SCHEMA):
         from baton_v12 import provider_policy
         from baton_v12.worker_manager import provider_home
         if contextual or given["launch_role"] == "publication":
@@ -2105,6 +2108,7 @@ class _SingleWorker:
         if stage is None and "execution_policy_selection" in given:
             from tools import pool_policy
             given = pool_policy.for_policy(given, manifest["policy_digest"])
+        attempt_id = attempt_id or (stage["attempt_id"] if stage else None)
         return OciAdapter(
             given["engine"], self.engine,
             identity={"image_digest": given["image_digest"],
@@ -2112,6 +2116,7 @@ class _SingleWorker:
                       "policy_digest": given["policy_digest"],
                       "adapter_digest": given["adapter_digest"]},
             assignment_roots=roots, posture="execution",
+            writer_trust=given.get("writer_trust"), writer_instance=given.get("writer_instance"), control_store=self.control, attempt_id=attempt_id,
             # THE TWO ROOTS THIS MANAGER CREATED, unchanged by W71917. The
             # input root is still read-only at `/input` and the workspace
             # still writable at `/output`; what the nominated source adds is a
@@ -2562,6 +2567,53 @@ class _SingleWorker:
         return roots, source_boundary.compose_source_boundary(
             given["source_nomination"], roots, given["workspace_capacity"])
 
+    def _reserve_preparation(self, stage, attempt_id):
+        from baton_v12.worker_manager import mount_reservations, writer_trust, provider_home
+        from baton_v12.job_manager import scheduler
+        config = writer_trust.load(self.given["writer_trust"])
+        if mount_reservations.policy(self.control) is None:
+            reserved = {row["attempt"] for row in mount_reservations.records(self.control)}
+            from baton_v12.worker_manager import attempts
+            for previous in attempts.runtime_recovery_inventory(self.control):
+                if previous["attempt_id"] != attempt_id and previous["attempt_id"] not in reserved and previous["token"] and not previous["token"]["returned"]:
+                    writer_trust.unknown()
+        mount_reservations.enable(self.control, dict(path=self.given["writer_trust"], digest=digest(config), instance=self.given["writer_instance"]))
+        if self.stage is None:
+            writer_trust.unknown()
+        jobs = self.stage.deployment.jobs
+        for old in mount_reservations.records(self.control):
+            allocation = scheduler.allocation_of(jobs, old["attempt"])
+            if allocation and allocation["allocation_state"] == "released":
+                mount_reservations.release(self.control, old["attempt"], allocation)
+        paths = [os.path.join(self.given[key], attempt_id) for key in ("workspace_storage", "launch_home")]
+        paths.append(self.credential_home.volatile_root(attempt_id))
+        selected = self._provider_delivery(stage)
+        if selected:
+            paths.append(str(provider_home.location(self.given["provider_home_root"], selected["home_identity"]) / "home"))
+        from baton_v12.worker_manager import review_cycles
+        binding = self.stage.deployment.binding_for(stage["job_id"])
+        line_id = review_cycles._id("line", dict(authority_uuid=self.given["authority_uuid"], work_id=binding["job_work_id"]))
+        paths.append(os.path.join(review_cycles._storage(self.control), review_cycles.LINE_HOME, line_id, "checkout"))
+        if self.stage.role == "review":
+            recovered_line = self.stage._published_checkpoint_line(stage)
+            if recovered_line is not None:
+                paths.append(recovered_line["line_path"])
+            from baton_v12.job_manager import retained_verification
+            recovery = retained_verification.handoff_of(jobs, stage["job_id"])
+            if recovery is not None:
+                producer = recovery["producer"]
+                writer = review_cycles.writer_for_attempt(self.control, attempt_id=producer["attempt_id"], generation=producer["generation"])
+                if writer is None:
+                    writer_trust.unknown()
+                paths.append(review_cycles.line_of(self.control, writer["line_id"])["line_path"])
+        writer_trust.governed(config, self.given["writer_instance"], paths)
+        mounts = [dict(source=str(path), target=None, writable=True) for path in paths]
+        mount_reservations.reserve(self.control, attempt_id, mounts, phase="preparation")
+        from types import SimpleNamespace
+        adapter = SimpleNamespace(engine=self.given["engine"], run=self.engine, writer_instance=self.given["writer_instance"])
+        adapter._local_option_regions = lambda name, options: OciAdapter._local_option_regions(adapter, name, options)
+        writer_trust.Proof(adapter, config).observe(paths)
+
     def _prepared(self, stage, row, attempt_id):
         """Compose the assignment's material and start or reconcile its runtime.
 
@@ -2587,6 +2639,11 @@ class _SingleWorker:
         durable state is read again.
         """
         given = self._given_for(stage)
+        from baton_v12.worker_manager import mount_reservations
+        if mount_reservations.policy(self.control) and not given.get("writer_trust"):
+            _refuse("this instance requires the pinned writer-trust profile before preparation")
+        if given.get("writer_trust") is not None and attempt_runtime_of(self.control, attempt_id)["execution_runtime"] == "not-started":
+            self._reserve_preparation(stage, attempt_id)
         roots, boundary = self._mounted(stage, attempt_id)
         # W71917: THE BOUNDARY IS COMPOSED BEFORE THE INPUT ROOT IS FROZEN,
         # and the order is the content. `compose_source_boundary` establishes

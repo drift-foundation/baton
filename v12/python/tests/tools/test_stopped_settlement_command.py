@@ -646,3 +646,31 @@ class BacklogRecovery(TestCase):
         release = jobs.operation_record('allocation.released:' + attempt)
         self.assertEqual(release['state'], 'committed')
         self.assertEqual(scheduler.allocation_of(jobs, attempt)['release_reason'], 'cleanup-retained')
+
+
+class InstalledWriterPreflight(TestCase):
+    """Packaged dispatch reaches the real proof owner, external metadata simulated."""
+    def test_command_runs_collector_as_calling_uid_and_safe_unknown_is_nonzero(self):
+        from tools import stack_command, writer_preflight
+        from baton_v12.worker_manager import writer_trust
+        configuration = dict(managed_roots={'selected-instance': ['/managed']})
+        seen = []
+        def observe(proof, roots):
+            seen.append((os.geteuid(), proof.adapter.writer_instance, roots, type(proof.metadata)))
+            writer_trust.unknown()
+        stream = io.StringIO()
+        with mock.patch.object(writer_trust, 'load', return_value=configuration), mock.patch.object(writer_trust.Proof, 'observe', observe), mock.patch('sys.stdout', stream):
+            self.assertEqual(stack_command.main(['writer-preflight', '--configuration', '/selected-manifest']), 1)
+        self.assertEqual(seen, [(os.geteuid(), 'selected-instance', ['/managed'], writer_trust.LinuxMetadata)])
+        self.assertEqual(json.loads(stream.getvalue())['outcome'], 'unknown')
+        self.assertNotIn('/managed', stream.getvalue())
+        self.assertNotIn('/selected-manifest', stream.getvalue())
+
+    def test_manifest_alone_cannot_supply_a_preflight_result(self):
+        from tools import stack_command
+        from baton_v12.worker_manager import writer_trust
+        configuration = dict(managed_roots={'selected-instance': ['/managed']})
+        stream = io.StringIO()
+        with mock.patch.object(writer_trust, 'load', return_value=configuration), mock.patch.object(writer_trust, 'governed'), mock.patch.object(writer_trust.LinuxMetadata, 'path'), mock.patch.object(writer_trust, 'prospective_regions', return_value=[]), mock.patch.object(writer_trust, 'root_pins', return_value=[]), mock.patch.object(writer_trust.LinuxMetadata, 'service', side_effect=PermissionError), mock.patch('sys.stdout', stream):
+            self.assertEqual(stack_command.main(['writer-preflight', '--configuration', '/selected-manifest']), 1)
+        self.assertEqual(json.loads(stream.getvalue())['outcome'], 'unknown')

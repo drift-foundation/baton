@@ -693,6 +693,8 @@ def _move(store, assignment_id, state, reason, *, refuse_recovery=False):
             return allocation_of(store, assignment_id)
         now = store._now()
         if state == "released":
+            if settlement_pending(store, assignment_id):
+                _refuse("ended-attempt settlement still owes exact authority ending")
             # W161230 slice1: A REGISTERED ROOT IS NOT RELEASED UNDER ITS OWN
             # EXECUTIONS, checked INSIDE this transaction rather than in a
             # preflight somebody could race.
@@ -727,6 +729,55 @@ def _move(store, assignment_id, state, reason, *, refuse_recovery=False):
 
     return store.transact(operation_id, f"allocation.{state}", signature,
                           perform)
+
+
+def hold_settlement(store, attempt):
+    kind = "allocation.settlement-hold"
+    operands = dict(attempt=attempt)
+    return store.transact(kind + ":" + attempt, kind, job_signature(kind, operands), lambda _: operands)
+
+
+def assignment_ending(assignment, ending):
+    """Positive public assignment-event evidence, from any legitimate owner.
+
+    The composing authority reader supplies provenance; an absent field is
+    never inferred to mean an ended claim. Preserve the complete event on replay.
+    """
+    from ..authority.identity import normalize_assignment
+    from ..authority.errors import Refusal
+    try:
+        normalized = normalize_assignment(assignment)
+        if normalized is None or type(normalized['generation']) is not int:
+            return False
+        boundaries.instant(ending.get('at') if isinstance(ending, dict) else None, 'assignment ending')
+    except (Refusal, ContractRefusal):
+        return False
+    causes = {"release", "recovered", "pass", "owner-start", "cancelled",
+              "plan-rejected", "gate-arrival", "contract-advanced",
+              "close:satisfying", "close:non-satisfying", "close:rejected", "close:cancelled"}
+    return (isinstance(assignment, dict) and isinstance(ending, dict)
+            and set(ending) == {"seq", "decision", "assignment_ref", "cause", "fenced", "reason", "gate", "phase", "at"}
+            and ending["assignment_ref"] == assignment
+            and type(ending["seq"]) is int and ending["seq"] > 0
+            and isinstance(ending["cause"], str) and ending["cause"] in causes
+            and type(ending["fenced"]) is bool
+            and ending["phase"] in ("queued", "block", "parked", None)
+            and isinstance(ending["at"], str) and bool(ending["at"].strip())
+            and (ending["phase"] == "block") == (isinstance(ending["gate"], str) and bool(ending["gate"]))
+            and (ending["phase"] == "block" or ending["gate"] is None))
+
+
+def confirm_settlement(store, attempt, assignment, ending):
+    if not assignment_ending(assignment, ending):
+        _refuse("capacity release requires an attributable exact assignment ending")
+    kind = "allocation.settlement-ending"
+    operands = dict(attempt=attempt, assignment=assignment, ending=ending)
+    return store.transact(kind + ":" + attempt, kind, job_signature(kind, operands), lambda _: operands)
+
+
+def settlement_pending(store, attempt):
+    return (store.operation_record("allocation.settlement-hold:" + attempt) is not None
+            and store.operation_record("allocation.settlement-ending:" + attempt) is None)
 
 
 def release(store, assignment_id, reason):
@@ -821,6 +872,8 @@ def reconcile_allocations(store, held=None):
     held = held or {}
     for allocation in allocation_rows(store):
         if allocation["allocation_state"] not in LIVE_STATES:
+            continue
+        if settlement_pending(store, allocation["assignment_id"]):
             continue
         episode = store._connection.execute(
             "SELECT ended_state FROM episodes WHERE stage_id = ? AND episode = ?",
