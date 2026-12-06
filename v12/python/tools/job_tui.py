@@ -356,10 +356,30 @@ def _window(blocks, selected, top, height):
     return shown, (first - top if first is not None and top <= first < top + height else None), top
 
 
+def _row_prefix(job_id, display):
+    job_prefix = "" if isinstance(job_id, tuple) else str(job_id)[:3]
+    return " ".join(part for part in (display, job_prefix) if part)
+
+
+def _list_columns(view, columns, prefix_width):
+    """Size the name and attribution columns around the displayed IDs and statuses."""
+    rows = [one[1] for one in view.jobs]
+    status = max((len(job_observation.index_status(record, seen)[0]) for _, seen, record in view.jobs), default=0)
+    # Selection marker (2), gap after the IDs (1), and column separators (7).
+    available = max(9, columns - prefix_width - 10 - status)
+    portion = max(1, available // 4)
+    project = max(1, min(max((len(one["project_name"]) for one in rows), default=1), portion))
+    team = max(1, min(max((len(one["team_name"]) for one in rows), default=1), portion))
+    return max(1, available - project - team), project, team
+
+
 def _list_blocks(state, view, columns):
     blocks, selected, highlights = [], None, []
     line_at = 0
     present = {one[0]: one for one in view.jobs}
+    prefixes = {key: _row_prefix(key, seen.get("work_display")) for key, seen, _ in view.jobs}
+    prefix_width = max(3, max(map(len, prefixes.values()), default=0))
+    name_width, project_width, team_width = _list_columns(view, columns, prefix_width)
     for index, job_id in enumerate(_entries(view.ids(), state.job_id, state.job_at)):
         mark = "> " if job_id == state.job_id else "  "
         if job_id == state.job_id:
@@ -369,27 +389,23 @@ def _list_blocks(state, view, columns):
         # identity. The compact Work ID comes FIRST when the row's Work has
         # one -- a Work row carries it alone, a Job row keeps the Job UUID
         # prefix after it as the secondary execution reference.
-        display = (held[1].get("work_display") or "") if held else ""
-        prefix = "" if isinstance(job_id, tuple) else str(job_id)[:3]
-        mark += (display + (" " if display and prefix else "") + prefix).ljust(3) + " "
+        prefix = prefixes[job_id] if held else _row_prefix(job_id, None)
+        mark += prefix.ljust(prefix_width) + " "
         if held is None:
             blocks.append([_cut(mark + str(job_id) + ABSENT, columns)])
             line_at += 1
             continue
         seen = held[1]
         headline, reason = job_observation.index_status(held[2], seen)
-        available = max(3, columns - len(mark) - len(headline) - 3)
-        # Each attribution column retains space even with a long Job name.
-        portion = max(1, (available - 6) // 4)
-        name_width = max(1, available - 6 - 2 * portion)
         name = seen["job_name"]
         suffix = " (" + str(job_id)[:8] + ")"
         if name.endswith(suffix) and len(name) > name_width and name_width > len(suffix):
             name = _cut(name[:-len(suffix)], name_width - len(suffix)) + suffix
         shown_name = _cut(name, name_width)
-        name = " | ".join((shown_name, _cut(seen["project_name"], portion), _cut(seen["team_name"], portion)))
-        gap = max(3, columns - len(mark) - len(name) - len(headline))
-        block = [_cut(mark + name + " " * gap + headline, columns)]
+        attribution = (_cut(seen["project_name"], project_width).ljust(project_width)
+                       + " | " + _cut(seen["team_name"], team_width).ljust(team_width))
+        block = [_cut(mark + shown_name.ljust(name_width) + "  " + attribution + "  "
+                      + headline, columns)]
         if seen.get("kind") == "work":
             block.append(_cut("    " + held[2]["work_id"], columns))
             highlights.extend((line_at, len(mark) + start, len(mark) + end)

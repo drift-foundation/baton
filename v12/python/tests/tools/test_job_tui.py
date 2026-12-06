@@ -1438,7 +1438,10 @@ class WorkIdentity(Case):
         original = copy.deepcopy(works)
         session = self.session(doc)
         read(session)
-        self.assertTrue(self.selected_line(session)[6:].startswith('Stored title |'))
+        # W211466647071854241437277679612267107710: `project | team` moved to
+        # shared right-hand columns before the status; the stored title is
+        # still literal and leftmost, now followed by column padding.
+        self.assertTrue(self.selected_line(session)[6:].startswith('Stored title '))
         identity = session.state.job_id
         self.fed.next = dict(doc, works=works)
         read(session)
@@ -1454,7 +1457,7 @@ class WorkIdentity(Case):
                 session.key('open')
                 session.key('next')
                 self.assertEqual(session.state.job_id, ('authority', work['work_id']))
-                self.assertTrue(self.selected_line(session)[6:].startswith(work['display_name'] + ' |'))
+                self.assertTrue(self.selected_line(session)[6:].startswith(work['display_name'] + ' '))
                 self.assertIn('PARKED', self.selected_line(session))
                 session.key('back')  # clear search
                 session.key('search')
@@ -1856,7 +1859,7 @@ class ConciseIndexStatus(Case):
                         session.key('text:' + query)
                         session.key('open')
                     painted = self.painted(session, columns=columns)
-                    self.assertTrue(painted.lines[painted.selected].endswith('   PARKED'))
+                    self.assertTrue(painted.lines[painted.selected].endswith('  PARKED'))
                     self.assertEqual(session.state.job_id, ('authority', 'W2'))
                     self.assertEqual(job_tui.search_hits(session.view, 'W2'), [('authority', 'W2')])
                     self.assertEqual(session.view.job(('authority', 'W2'))[2], work)
@@ -1966,3 +1969,170 @@ class ConciseIndexStatus(Case):
                                 self.assertIn('ARCHIVED', detail)
                         self.assertEqual(session.snapshot.document, before)
                         self.assertEqual(doc, before)
+
+
+class LayoutNomination(unittest.TestCase):
+    """W211466647071854241437277679612267107710: parked Work and Job rows show
+    `project | team` together on the right, immediately before the status.
+
+    The Work or Job name keeps the left of the row; the project and the team
+    sit in the same columns on every row, across short and long names and
+    narrow and wide terminals. Selection, identity, filters and search
+    highlighting are unchanged, including a stored title starting with Work.
+    Portable and deterministic: an in-memory exported snapshot, the production
+    frame code and the installed dispatcher's terminal entry; no live
+    instance, engine, provider or prepared virtual environment is assumed.
+    """
+
+    LONG = 'A very long stored backlog title that keeps going past the name column'
+
+    def setUp(self):
+        from baton_v12.job_manager import project_views, work_views
+        alpha = dict(schema=project_views.SCHEMA, state='bound', project_id='proj-a',
+                     team_id='team-a', project_name='Alpha', team_name='Blue team')
+        beta = dict(alpha, project_id='proj-b', project_name='Beta project', team_name='Crimson reviewers')
+        self.doc = document(
+            dict(queued_job('aaaa1111-0000-4000-8000-000000000001'), display_name='Short Job',
+                 project_binding=dict(alpha)),
+            dict(held_job('bbbb2222-0000-4000-8000-000000000002'),
+                 display_name='A Job whose display name runs much longer than its neighbours',
+                 project_binding=dict(beta)))
+        self.doc['project_catalog'] = dict(state='available', projects=[
+            dict(project_uuid=key) for key in ('proj-a', 'proj-b')])
+        self.doc['works'] = [
+            dict(authority_uuid='authority', work_id='f86a9f41-W1', display_name='Work',
+                 phase='parked', project_binding=dict(alpha)),
+            dict(authority_uuid='authority', work_id='f86a9f41-W2', display_name=self.LONG,
+                 phase='parked', project_binding=dict(schema=project_views.SCHEMA,
+                                                      state='unassigned', project_id=None)),
+            dict(authority_uuid='authority', work_id='f86a9f41-W3', display_name='Work in flight',
+                 phase='parked', job_id='pending-job', project_binding=dict(beta))]
+        self.doc['work_read'] = dict(schema=work_views.SCHEMA, state='available', observed_at=NOW)
+        for index, work in enumerate(self.doc['works'], 1):
+            work['display_id'] = f'W{2350 + index}'
+        self.doc['jobs'][0]['stages'][0]['work_id'] = 'f86a9f41-W1'
+        self.original = copy.deepcopy(self.doc)
+        self.fed = Fed(self.doc)
+        self.session = job_tui.Session(self.fed)
+        self.addCleanup(self.session.close)
+        read(self.session)
+
+    def shown_rows(self, columns, rows=24):
+        """The painted Work and Job rows, in the view's own order: body lines
+        that are not reason or Work-id continuations (content at column 4)."""
+        painted = self.session.frame(rows, columns)
+        body = painted.lines[3:rows - 1]
+        shown = [line for line in body
+                 if line.strip() and not (line.startswith('    ') and line[4] != ' ')]
+        return painted, shown
+
+    def test_mixed_rows_share_attribution_columns_across_widths(self):
+        view = self.session.view
+        self.assertEqual(len(view.jobs), 5)
+        for columns in (200, 120, 80, 60):
+            with self.subTest(columns=columns):
+                painted, shown = self.shown_rows(columns)
+                self.assertEqual(len(shown), len(view.jobs), painted.lines)
+                # One `project | team` separator column shared by every row.
+                self.assertEqual(len({line.index(' | ') for line in shown}), 1, shown)
+                starts = set()
+                for line, (job_id, seen, _) in zip(shown, view.jobs):
+                    self.assertLessEqual(len(line), columns)
+                    # The Work or Job name keeps the left of the row.
+                    self.assertTrue(line[12:].startswith(seen['job_name'][:4]), (columns, line))
+                    status = 'PARKED' if isinstance(job_id, tuple) else seen['labelled_headline']
+                    self.assertTrue(line.endswith(status), (columns, line))
+                    starts.add(len(line) - len(status))
+                # The status column is shared too: `project | team` sit
+                # immediately before it on every row.
+                self.assertEqual(len(starts), 1, (columns, shown))
+        self.assertEqual(self.doc, self.original)
+
+    def test_wide_rows_spell_project_and_team_in_full_before_the_status(self):
+        view = self.session.view
+        painted, shown = self.shown_rows(200)
+        project_width = max(len(seen['project_name']) for _, seen, _ in view.jobs)
+        team_width = max(len(seen['team_name']) for _, seen, _ in view.jobs)
+        sep = shown[0].index(' | ')
+        for line, (job_id, seen, _) in zip(shown, view.jobs):
+            self.assertTrue(line[12:].startswith(seen['job_name']), line)
+            self.assertEqual(line[sep - project_width:sep], seen['project_name'].ljust(project_width))
+            self.assertEqual(line[sep + 3:sep + 3 + team_width], seen['team_name'].ljust(team_width))
+            self.assertEqual(line[sep + 3 + team_width:sep + 5 + team_width], '  ')
+            status = 'PARKED' if isinstance(job_id, tuple) else seen['labelled_headline']
+            self.assertTrue(line.endswith(status), line)
+            self.assertEqual(len(line), sep + 5 + team_width + len(status))
+
+    def test_selection_identity_filters_search_and_nomination_are_preserved(self):
+        s = self.session
+        s.key('search')
+        s.key('text:Work')
+        s.key('open')
+        self.assertEqual(len(job_tui.search_hits(s.view, 'Work')), 2)
+        s.key('next')
+        self.assertEqual(s.state.job_id, ('authority', 'f86a9f41-W1'))
+        painted = s.frame(24, 120)
+        texts = [painted.lines[row][start:end] for row, start, end in painted.highlights]
+        self.assertIn('Work', texts)                      # the stored title itself
+        self.assertEqual(texts.count('Work'), 2)          # 'Work' and 'Work in flight'
+        s.key('next')
+        self.assertEqual(s.state.job_id, ('authority', 'f86a9f41-W3'))
+        # Identity, not a row number: the selection survives a reordered refresh.
+        self.fed.next = dict(self.doc, works=list(reversed(self.doc['works'])))
+        read(s)
+        self.assertEqual(s.state.job_id, ('authority', 'f86a9f41-W3'))
+        self.assertTrue(self.session.frame(24, 120).lines[
+            self.session.frame(24, 120).selected][12:].startswith('Work in flight '))
+        # A project filter keeps the shared columns within the filtered view.
+        self.fed.next = self.doc
+        read(s)
+        s.key('back')                                     # clear the search
+        self.assertEqual(s.state.query, '')
+        s.filter('proj-a')
+        self.assertEqual([one for one in s.view.ids()],
+                         ['aaaa1111-0000-4000-8000-000000000001', ('authority', 'f86a9f41-W1')])
+        painted, shown = self.shown_rows(120)
+        self.assertEqual(len({line.index(' | ') for line in shown}), 1, shown)
+        s.filter(None)
+        # Nomination continuation: the parked Work's admitted Job inherits the
+        # selection when the link is observed.
+        while s.state.job_id != ('authority', 'f86a9f41-W3'):
+            s.key('down')
+        after = copy.deepcopy(self.doc)
+        after['jobs'].append(queued_job('pending-job'))
+        self.fed.next = after
+        read(s)
+        self.assertEqual(s.state.job_id, 'pending-job')
+        self.assertEqual(self.doc, self.original)
+
+    def test_narrow_row_highlights_only_visible_title(self):
+        s = self.session
+        for columns in (60, 80):
+            for term in ('very', 'column'):
+                s.key('search')
+                s.key('text:' + term)
+                s.key('open')
+                s.key('next')
+                painted = s.frame(24, columns)
+                line = painted.lines[painted.selected]
+                self.assertTrue(line.startswith('> W2352'), line)
+                spans = [(start, end) for row, start, end in painted.highlights
+                         if row == painted.selected]
+                if term == 'very':
+                    self.assertIn(term, line)
+                    self.assertEqual(spans, [(line.index(term), line.index(term) + len(term))])
+                else:
+                    self.assertNotIn(term, line)
+                    self.assertEqual(spans, [])
+                s.key('back')
+
+    def test_terminal_entry_paints_the_rows_and_search(self):
+        # Real production dispatcher and curses over an exported fixture.
+        room = tempfile.TemporaryDirectory(prefix='layout-nomination-')
+        self.addCleanup(room.cleanup)
+        self.root = Path(room.name)
+        path = stack.snapshot_path(self.root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(self.doc))
+        LargeSnapshots.terminal(self, [], [(None, b'Work in flight'),
+            (b'/Work\n', b'2 hits'), (b'\x1b', b'/ search')])
