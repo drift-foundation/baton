@@ -499,8 +499,15 @@ class Proof:
         before = self.metadata.observe(self.config)
         context = self.adapter.run([self.adapter.engine, 'context', 'inspect', '--format', '{{json .Endpoints.docker.Host}}'], seconds=5)
         try:
-            if context['status'] or json.loads(context['stdout']) != 'unix://' + self.config['endpoints'][0]['socket']:
+            if context['status']:
                 unknown()
+            host = json.loads(context['stdout'])
+            pin = self.config['endpoints'][0]['socket']
+            if host != 'unix://' + pin:
+                if host != 'unix:///var/run/docker.sock' or pin != '/run/docker.sock':
+                    unknown()
+                if os.path.realpath('/var/run/docker.sock', strict=True) != pin:
+                    unknown()
         except (ValueError, KeyError):
             unknown()
         socket_regions = [region for e in self.config['endpoints'] for region in prospective_regions(e['socket'])]

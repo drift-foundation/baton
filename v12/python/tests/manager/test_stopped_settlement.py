@@ -752,6 +752,35 @@ class TrustScopedWriterProof(AttemptCase):
     def proof(self):
         return self.trust.Proof(self.adapter, self.config, self.metadata).observe([str(self.protected)])
 
+    def test_conventional_context_alias_requires_physical_match_to_primary_pin(self):
+        self.config['endpoints'][0]['socket'] = '/run/docker.sock'
+        alias = '/var/run/docker.sock'
+        host = 'unix://' + alias
+        realpath = os.path.realpath
+
+        def resolve(path, **kwargs):
+            if path == alias:
+                self.assertTrue(kwargs['strict'])
+                return destination
+            return realpath(path, **kwargs)
+
+        def engine(argv, **kwargs):
+            if argv[1] == 'context':
+                return dict(status=0, stdout=json.dumps(host), stderr='')
+            self.assertEqual(argv[1:3], ['--host', 'unix:///run/docker.sock'])
+            return self.engine(argv, **kwargs)
+
+        destination = '/run/docker.sock'
+        with mock.patch.object(self.trust.os.path, 'realpath', side_effect=resolve), mock.patch.object(self.adapter, 'run', side_effect=engine), mock.patch.object(self.trust, 'prospective_regions', side_effect=lambda path: [('fixture-device', path)]):
+            self.assertEqual(self.proof()['outcome'], 'absent')
+            destination = '/run/other.sock'
+            with self.assertRaises(ContractRefusal):
+                self.proof()
+            destination = '/run/docker.sock'
+            for host in ('unix:///run/other.sock', 'tcp://localhost:2375', 'unix:///elsewhere/docker.sock'):
+                with self.subTest(host=host), self.assertRaises(ContractRefusal):
+                    self.proof()
+
     def test_bind_aliases_both_directions_missing_tails_and_readonly(self):
         alias = self.root / 'alias'; alias.symlink_to(self.protected, target_is_directory=True)
         for path in (self.protected, self.root, self.protected / 'missing', alias / 'missing'):
