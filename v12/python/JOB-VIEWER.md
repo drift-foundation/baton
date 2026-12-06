@@ -604,3 +604,10 @@ Historical verifier operations remain separately labelled; missing records,
 missing or changed files, storage truncation and excerpt truncation are explicit.
 Older executions without stream-locator receipts report evidence unavailable;
 viewing them neither reruns verification nor reconstructs facts from log text.
+
+
+TUI Job headline typography is uppercase on both index and detail screens.
+It displays IN PROGRESS as PROGRESS, including MANUAL and ARCHIVED compounds,
+and uses DESIGN APPROVED and AWAITING DESIGN APPROVAL. This formatting does
+not change shared headline identities, label filter keys, stored lifecycle
+states, Job titles or explanatory text.

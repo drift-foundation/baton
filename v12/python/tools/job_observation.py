@@ -1243,6 +1243,11 @@ def attempt_lines(held, *, detail=False):
     return lines
 
 
+def tui_job_headline(headline):
+    """Presentation only: never feed this spelling into state or label matching."""
+    return headline.upper().replace("IN PROGRESS", "PROGRESS")
+
+
 def index_status(record, observed):
     """Index words only; preserve full observations and explanations for detail."""
     if observed.get("kind") == "work" and record.get("phase") == "parked":

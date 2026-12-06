@@ -483,3 +483,16 @@ registry entry is needed. Groups: `authority` and `tools-pure`. See
 upgrade command, compatibility behavior, fixture boundaries and evidence outputs.
 This supersedes the older stable-ID smoke's variable-length collision behavior:
 new references are fixed at three characters; old longer aliases remain usable.
+
+
+### Uppercase Job status smoke
+
+`sh v12/python/verify-uppercase-job-status.sh` runs deterministic TUI tests,
+including both screens, PROGRESS, DESIGN APPROVED, AWAITING DESIGN APPROVAL,
+MANUAL/ARCHIVED compound headlines, preserved titles and explanations, filters
+and decision navigation. Index assertions retain concise single-row statuses;
+detail assertions retain the fuller MANUAL/ARCHIVED wording. Formatting is presentation-only: the shared observation,
+stored states and label identities retain their original values. It requires
+worker Python and installed dependencies, but no engine, provider or network.
+The existing `tests.tools.test_job_tui` registry belongs to `tools-pure`.
+Set `BATON_UPPERCASE_STATUS_SUMMARY` to retain the accounting ledger.

@@ -416,7 +416,7 @@ class TheList(Case):
                     session = self.session(doc)
                     read(session)
                     row = self.selected_line(session, columns=60)
-                    self.assertTrue(row.endswith(job_observation.index_status(job, seen(doc, job["job_id"]))[0]))
+                    self.assertTrue(row.endswith(job_observation.tui_job_headline(job_observation.index_status(job, seen(doc, job["job_id"]))[0])))
                     if len(name) < 20:
                         self.assertTrue(row.startswith("> " + job["job_id"][:3] + " " + name))
 
@@ -431,7 +431,7 @@ class TheList(Case):
         rows = [line for line in lines if line[6:].startswith("job-")]
         self.assertEqual([row[6:].split()[0] for row in rows], ["job-run", "job-held", "job-wait"])
         for row, job_id in zip(rows, ("job-run", "job-held", "job-wait")):
-            self.assertTrue(row.rstrip().endswith(job_observation.index_status(next(job for job in doc["jobs"] if job["job_id"] == job_id), headlines[job_id])[0]), row)
+            self.assertTrue(row.rstrip().endswith(job_observation.tui_job_headline(job_observation.index_status(next(job for job in doc["jobs"] if job["job_id"] == job_id), headlines[job_id])[0])), row)
         reasons = [line.strip() for line in lines if line.startswith("    ")]
         self.assertEqual(reasons, [])
         session.key("down")
@@ -2155,3 +2155,66 @@ class LayoutNomination(unittest.TestCase):
         path.write_text(json.dumps(self.doc))
         LargeSnapshots.terminal(self, [], [(None, b'Work in flight'),
             (b'/Work\n', b'2 hits'), (b'\x1b', b'/ search')])
+
+
+class UppercaseJobStatus(Case):
+    """Cosmetic Job headlines leave the shared identities and facts untouched."""
+
+    def test_both_screens_preserve_facts_and_format_compound_headlines(self):
+        variants = [
+            (running_job('progress'), 'PROGRESS', 'PROGRESS'),
+            (dict(queued_job('awaiting'), design_approval=dict(epoch=1, design=dict(head='MixedCaseRevision'))), 'AWAITING DESIGN APPROVAL', 'AWAITING DESIGN APPROVAL'),
+            (dict(queued_job('approved'), design_approval=dict(epoch=1, receipt=dict(epoch=1))), 'DESIGN APPROVED', 'DESIGN APPROVED'),
+            (dict(running_job('compound'), mode='MANUAL', lifecycle='open', archived=True), 'MANUAL PROGRESS ARCHIVED', 'MANUAL OPEN   PROGRESS · ARCHIVED'),
+            (dict(queued_job('closed'), mode='MANUAL', lifecycle='closed', archived=True), 'MANUAL CLOSED ARCHIVED', 'MANUAL · CLOSED · ARCHIVED'),
+        ]
+        for job, index_headline, expected in variants:
+            with self.subTest(expected=expected):
+                job['display_name'] = 'Keep Mixed Case'
+                doc = document(job)
+                before = copy.deepcopy(doc)
+                observed = seen(doc, job['job_id'])
+                session = self.session(doc)
+                self.addCleanup(session.close)
+                read(session)
+                session.key('archive-filter')
+                session.key('archive-filter')
+                self.assertTrue(self.selected_line(session, columns=300).endswith(index_headline))
+                self.assertIn('Keep Mixed Case', self.selected_line(session, columns=300))
+                session.key('open')
+                self.assertTrue(self.painted(session, columns=300).lines[0].endswith(expected))
+                self.assertIn('Keep Mixed Case', self.painted(session, columns=300).lines[0])
+                if observed['headline_reason']:
+                    self.assertIn(observed['headline_reason'], self.text(session, columns=300))
+                self.assertEqual(session.view.job(job['job_id'])[1]['labelled_headline'], observed['labelled_headline'])
+                self.assertEqual(seen(doc, job['job_id']), observed)
+                self.assertEqual(doc, before)
+
+    def test_filters_and_decision_navigation_use_original_identities(self):
+        jobs = [running_job('progress'), held_job('decision'), dict(held_job('archived'), archived=True)]
+        for job in jobs:
+            job['labels'] = ['focus']
+            job['project_binding'] = dict(schema='baton.v12.job-project-view/1', state='unassigned', project_id=None)
+        doc = document(*jobs)
+        before = copy.deepcopy(doc)
+        session = self.session(doc)
+        self.addCleanup(session.close)
+        read(session)
+        session.filter('unassigned')
+        session.key('labels')
+        session.key('text:+focus')
+        session.key('open')
+        self.assertEqual(session.view.ids(), ['progress', 'decision'])
+        self.assertEqual(session.view.job('progress')[1]['headline'], 'IN PROGRESS')
+        self.assertIn('PROGRESS', self.selected_line(session, columns=300))
+        session.key('next')
+        self.assertEqual(session.state.job_id, 'decision')
+        session.key('open')
+        self.assertIn('DECISION NEEDED', self.painted(session, columns=300).lines[0])
+        session.key('back')
+        session.key('archive-filter')
+        self.assertEqual(session.view.ids(), ['archived'])
+        session.key('next')
+        self.assertEqual(session.state.job_id, 'archived')
+        self.assertTrue(self.selected_line(session, columns=300).endswith('DECISION NEEDED ARCHIVED'))
+        self.assertEqual(doc, before)

@@ -401,6 +401,8 @@ def _list_blocks(state, view, columns):
             continue
         seen = held[1]
         headline, reason = job_observation.index_status(held[2], seen)
+        if seen.get("kind") != "work":
+            headline = job_observation.tui_job_headline(headline)
         name = seen.get("work_name") or held[2].get("display_name")
         if not isinstance(name, str) or not name.strip():
             name = seen["job_name"]
@@ -512,7 +514,7 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None):
         else:
             seen, job = held[1], held[2]
             front = (seen.get("work_display") + " ") if seen.get("work_display") else ""
-            head = [_cut(front + seen["job_name"] + " | " + seen["project_name"] + "   " + seen["labelled_headline"], columns),
+            head = [_cut(front + seen["job_name"] + " | " + seen["project_name"] + "   " + job_observation.tui_job_headline(seen["labelled_headline"]), columns),
                     _cut(said, columns)]
             if seen["headline_reason"]:
                 head.append(_cut("  " + seen["headline_reason"], columns))
