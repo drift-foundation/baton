@@ -427,3 +427,17 @@ names, an empty project, catalog rename, All projects, Unassigned and unavailabl
 names. Selection and membership remain keyed by UUID; binding diagnostics remain
 visible. Prepared coverage is `tests.tools.test_job_tui.ProjectFilters` in
 `tools-pure`, in the existing execution registry.
+
+### Concise index status smoke
+
+`sh v12/python/verify-concise-index-status.sh` exercises deterministic TUI snapshots
+at narrow and wide widths. Parked Work index labels show only PARKED, while details retain prerequisite,
+nomination and hold explanations. Closed Jobs retain their read-model labels and
+reasons, including failure history, owner-marked DONE and integration outcomes.
+It also checks unchanged observations, identity, search, selection and filters,
+and preserves review holds, integration outcomes, owner questions and MANUAL
+and ARCHIVED markers on other rows.
+No live instance, provider or engine is used. The portable smoke uses the worker
+interpreter; prepared-interpreter coverage belongs to the existing `tools-pure`
+group in `tests.tools.test_job_tui`. Set `BATON_CONCISE_INDEX_SUMMARY` to retain
+the exact JSON accounting ledger with the log and source identity.

@@ -1109,8 +1109,9 @@ class WhatItIsBuiltOn(Case):
         for job_id in ("study-open", "study-closed"):
             view = seen(doc, job_id)
             self.assertTrue(view["labelled_headline"].startswith("MANUAL"), view["labelled_headline"])
+            self.assertIn(view["headline"], text)
             self.assertIn(view["labelled_headline"], text)
-        self.assertIn("    " + seen(doc, "study-closed")["headline_reason"], text)
+        self.assertIn(seen(doc, "study-closed")["headline_reason"], text)
         self.assertIn("never selected", seen(doc, "study-closed")["headline_reason"])
         session.key("down")
         session.key("open")
@@ -1724,7 +1725,7 @@ class WorkSearch(unittest.TestCase):
         self.assertIn('needle needle', painted.lines[painted.selected])
         s.key('next')
         self.assertEqual(s.state.job_id[1], 'f86a9f41-W1039')
-        self.assertIn('NOMINATED', '\n'.join(s.frame(10, 180).lines))
+        self.assertIn('PARKED', '\n'.join(s.frame(10, 180).lines))
         s.key('filter')
         s.key('filter')
         self.assertEqual(s.state.job_id, first)
@@ -1801,4 +1802,167 @@ class WorkSearch(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(self.doc))
         LargeSnapshots.terminal(self, [], [(None, b'needle'), (b'/W1039\n', b'1 hits'),
-            (b'n', b'NOMINATED'), (b'\x1b', b'labels'), (b'/absent\n', b'0 hits'), (b'\x1b', b'labels')])
+            (b'n', b'PARKED'), (b'\x1b', b'labels'), (b'/absent\n', b'0 hits'), (b'\x1b', b'labels')])
+
+
+class ConciseIndexStatus(Case):
+    """Index presentation leaves the complete observation and identity intact."""
+
+    def test_other_rows_keep_read_model_markers_and_reasons(self):
+        manual = dict(queued_job('manual'), mode='MANUAL', lifecycle='open')
+        archived = dict(queued_job('archived'), archived=True)
+        question = dict(queued_job('question'), owner_questions=[
+            dict(state='open', phase='implementation', question='Choose a direction')])
+        for job, marker in ((manual, 'MANUAL OPEN'), (archived, 'ARCHIVED'),
+                            (question, 'DECISION NEEDED'), (held_job(), 'DECISION NEEDED')):
+            for columns in (60, 220):
+                with self.subTest(job=job['job_id'], columns=columns):
+                    doc = document(job)
+                    session = self.session(doc)
+                    self.addCleanup(session.close)
+                    read(session)
+                    session.key('archive-filter')
+                    session.key('archive-filter')
+                    observed = seen(doc, job['job_id'])
+                    self.assertEqual(job_observation.index_status(job, observed),
+                                     (observed['labelled_headline'], observed['headline_reason']))
+                    self.assertIn(marker, self.selected_line(session, columns=columns))
+                    if columns == 220 and observed['headline_reason']:
+                        self.assertIn(observed['headline_reason'], self.text(session, columns=columns))
+                    session.key('open')
+                    self.assertIn(marker, self.text(session, rows=30, columns=columns))
+
+    def test_parked_prerequisite_and_nomination_variants(self):
+        from baton_v12.job_manager import project_views, work_views
+        variants = [({}, 'PARKED'),
+                    ({'dependency_view': {'ready': True, 'reason': ''}}, 'prerequisites complete; not nominated'),
+                    ({'dependency_view': {'ready': False, 'reason': 'waiting on prerequisite W1'}}, 'waiting on prerequisite W1'),
+                    ({'prerequisites': {'edges': ['W1']}}, 'prerequisite observation unavailable'),
+                    ({'job_id': 'pending-job', 'nomination': {'state': 'selected'}}, 'admission incomplete / join pending')]
+        for columns in (60, 220):
+            for extra, reason in variants:
+                with self.subTest(columns=columns, extra=extra):
+                    work = dict(authority_uuid='authority', work_id='W2', display_name='Task', phase='parked',
+                                status='open', gate='owner hold', labels=['focus'],
+                                project_binding=dict(schema=project_views.SCHEMA, state='unassigned', project_id=None), **extra)
+                    doc = dict(document(), works=[work], work_read=dict(schema=work_views.SCHEMA, state='available', observed_at=NOW))
+                    before = copy.deepcopy(doc)
+                    session = self.session(doc)
+                    self.addCleanup(session.close)
+                    read(session)
+                    session.filter('unassigned')
+                    for field, query in (('labels', '+focus'), ('search', 'Task')):
+                        session.key(field)
+                        session.key('text:' + query)
+                        session.key('open')
+                    painted = self.painted(session, columns=columns)
+                    self.assertTrue(painted.lines[painted.selected].endswith('   PARKED'))
+                    self.assertEqual(session.state.job_id, ('authority', 'W2'))
+                    self.assertEqual(job_tui.search_hits(session.view, 'W2'), [('authority', 'W2')])
+                    self.assertEqual(session.view.job(('authority', 'W2'))[2], work)
+                    self.assertIn(reason, session.view.job(('authority', 'W2'))[1]['headline'])
+                    session.key('open')
+                    detail = self.text(session, rows=30, columns=columns)
+                    self.assertIn('Status: open', detail)
+                    self.assertIn('Phase: parked', detail)
+                    self.assertIn('Gate: owner hold', detail)
+                    self.assertIn('Nomination:', detail)
+                    self.assertIn('Prerequisites:', detail)
+                    if columns == 220:
+                        self.assertIn(reason, detail)
+                    self.assertEqual(session.snapshot.document, before)
+                    self.assertEqual(doc, before)
+
+    def test_closed_owner_job_retains_failed_history_and_archive_filter(self):
+        from baton_v12.job_manager import project_views
+        job = queued_job('462-full-job-identity')
+        job.update(display_name='Task', control_mode='MANUAL', lifecycle='closed',
+                   project_binding=dict(schema=project_views.SCHEMA, state='unassigned', project_id=None),
+                   owner_closure=dict(recorded_by=dict(participant='owner'), recorded_at=NOW, comment='Keep the evidence'))
+        job['stages'][0].update(state='exceptional')
+        doc = document(job)
+        before = copy.deepcopy(doc)
+        for columns in (60, 220):
+            with self.subTest(columns=columns):
+                session = self.session(doc)
+                self.addCleanup(session.close)
+                read(session)
+                self.assertEqual(seen(doc, job['job_id'])['headline'], 'FAILED')
+                self.assertEqual(session.view.job(job['job_id'])[2], job)
+                observed = seen(doc, job['job_id'])
+                self.assertEqual(job_observation.index_status(job, observed),
+                                 (observed['labelled_headline'], observed['headline_reason']))
+                self.assertTrue(self.selected_line(session, columns=columns).endswith(observed['labelled_headline']))
+                index = self.text(session, columns=columns)
+                for marker in ('MANUAL', 'CLOSED', 'FAILED'):
+                    self.assertIn(marker, index)
+                if columns == 220:
+                    self.assertIn(observed['headline_reason'], index)
+                session.key('open')
+                self.assertEqual(session.state.job_id, job['job_id'])
+                detail = self.text(session, rows=30, columns=columns)
+                self.assertIn('MANUAL', detail)
+                self.assertIn('exceptional', detail)
+                if columns == 220:
+                    self.assertIn('FAILED', detail)
+                    self.assertIn('Keep the evidence', detail)
+                session.key('back')
+                session.key('archive-filter')
+                self.assertEqual(session.view.ids(), [])
+                session.key('archive-filter')
+                self.assertEqual(session.view.ids(), [job['job_id']])
+                observed = seen(doc, job['job_id'])
+                self.assertEqual(job_observation.index_status(job, observed),
+                                 (observed['labelled_headline'], observed['headline_reason']))
+                self.assertTrue(self.selected_line(session, columns=columns).endswith(observed['labelled_headline']))
+                self.assertEqual(session.snapshot.document, before)
+                self.assertEqual(doc, before)
+
+
+    def test_closed_job_outcomes_keep_read_model_labels_reasons_and_archives(self):
+        from tests.tools import test_job_observation as observations
+        fixture = observations.AllPhasesCompleteShowsOnlyItsOwnVerdict
+        variants = [({'mode': 'MANUAL', 'successful_done': True}, 'DONE', 'owner marked successful'),
+                    ({'integration': copy.deepcopy(fixture.RECEIPT)}, 'DONE', 'Integrated as'),
+                    ({'integration_declined': copy.deepcopy(fixture.DECLINED)}, 'NOT INTEGRATED', 'Owner declined')]
+        for extra, headline, reason in variants:
+            for archived in (False, True):
+                for columns in (60, 220):
+                    with self.subTest(headline=headline, extra=extra, archived=archived, columns=columns):
+                        job = queued_job(fixture.JOB)
+                        job.update(lifecycle='closed', archived=archived, display_name='Task', **extra)
+                        if 'mode' not in extra:
+                            job.update(control_mode='MANUAL', owner_closure=dict(
+                                recorded_by=dict(participant='owner'), recorded_at=NOW, comment='Retain outcome'))
+                        doc = document(job)
+                        before = copy.deepcopy(doc)
+                        observed = seen(doc, job['job_id'])
+                        self.assertEqual(observed['headline'], headline)
+                        self.assertIn(reason, observed['headline_reason'])
+                        self.assertEqual(job_observation.index_status(job, observed),
+                                         (observed['labelled_headline'], observed['headline_reason']))
+                        session = self.session(doc)
+                        self.addCleanup(session.close)
+                        read(session)
+                        self.assertEqual(session.view.ids(), [] if archived else [job['job_id']])
+                        session.key('archive-filter')
+                        self.assertEqual(session.view.ids(), [job['job_id']] if archived else [])
+                        session.key('archive-filter')
+                        self.assertEqual(session.view.ids(), [job['job_id']])
+                        line = self.selected_line(session, columns=columns)
+                        if columns == 220:
+                            self.assertTrue(line.endswith(observed['labelled_headline']))
+                            self.assertIn(reason, self.text(session, columns=columns))
+                        else:
+                            self.assertIn(observed['labelled_headline'][:20], line)
+                        session.key('open')
+                        self.assertEqual(session.state.job_id, job['job_id'])
+                        detail = self.text(session, rows=40, columns=columns)
+                        self.assertIn(observed['labelled_headline'][:20], detail)
+                        if columns == 220:
+                            self.assertIn(headline, detail)
+                            self.assertIn(reason, detail)
+                            if archived:
+                                self.assertIn('ARCHIVED', detail)
+                        self.assertEqual(session.snapshot.document, before)
+                        self.assertEqual(doc, before)

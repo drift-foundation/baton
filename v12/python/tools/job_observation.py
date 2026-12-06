@@ -1239,6 +1239,13 @@ def attempt_lines(held, *, detail=False):
     return lines
 
 
+def index_status(record, observed):
+    """Index words only; preserve full observations and explanations for detail."""
+    if observed.get("kind") == "work" and record.get("phase") == "parked":
+        return "PARKED", ""
+    return observed["labelled_headline"], observed["headline_reason"]
+
+
 def job_view(document, job, *, labels=None):
     """Interpret one Job without I/O; callers supply shared project display labels."""
     phases = [stage_view(stage, _mapping(document).get("observed_at"), job)

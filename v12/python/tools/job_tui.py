@@ -8,8 +8,8 @@ without touching execution.
 IT ADDS NO SOURCE OF TRUTH AND NO WORDS (DESIGN OBS-1, OBS-2). The only input is
 the status file `monitor` reads. The bounded read, the last-good retention and
 the DISCONNECTED state are `job_viewer.JobViewer`'s; every headline, reason,
-position and fact is the string `job_observation.job_view` returns. Nothing is
-re-derived here, and a value the read model gives as `unknown` is shown as
+position and fact comes from the shared read models.
+Detail retains the expanded explanation, and a value the read model gives as `unknown` is shown as
 `unknown`. No store, engine, network, child process, log or cache file.
 
 THE TERMINAL IS THE THIN PART. `settle`, `step` and `frame` are pure: a state
@@ -377,7 +377,7 @@ def _list_blocks(state, view, columns):
             line_at += 1
             continue
         seen = held[1]
-        headline = seen["labelled_headline"]
+        headline, reason = job_observation.index_status(held[2], seen)
         available = max(3, columns - len(mark) - len(headline) - 3)
         # Each attribution column retains space even with a long Job name.
         portion = max(1, (available - 6) // 4)
@@ -396,8 +396,8 @@ def _list_blocks(state, view, columns):
                               for start, end in occurrences(shown_name, state.query))
             highlights.extend((line_at + 1, 4 + start, 4 + end)
                               for start, end in occurrences(block[1][4:], state.query))
-        if seen["headline_reason"]:
-            block.append(_cut("    " + seen["headline_reason"], columns))
+        if reason:
+            block.append(_cut("    " + reason, columns))
         blocks.append(block)
         line_at += len(block)
     return blocks, selected, highlights
