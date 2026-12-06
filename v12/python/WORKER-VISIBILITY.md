@@ -285,7 +285,7 @@ way for that document to choose what lands in a log.
 
 | bound | value | why |
 |---|---|---|
-| snapshot input | 4 MiB (`job_viewer.MAX_SNAPSHOT_BYTES`) | **refuses** rather than truncating — a dropped tail would silently omit stages, which is the failure this view exists to fix |
+| snapshot input | 16 MiB (`job_viewer.MAX_SNAPSHOT_BYTES`) | **refuses** rather than truncating — a dropped tail would silently omit stages, which is the failure this view exists to fix |
 | reported text member | 256 bytes | an identity, participant, lane or digest is far inside this; a longer one is a document this view does not recognise rather than a value to republish |
 | instant text | 32 bytes, then the producer's frozen `0000-00-00T00:00:00.000Z` grammar **and** a real calendar date | a near-instant — a bare date, a naive time in no zone — is a value whose meaning this view would be choosing |
 | count domain | `0 ≤ n ≤ 2**53 - 1` | zero is inside the domain because the producer can observe one; a value outside it is `unknown`, checked before any conversion |

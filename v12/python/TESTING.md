@@ -340,6 +340,20 @@ executable temporary files. See [RESPONSE-PREFLIGHT.md](RESPONSE-PREFLIGHT.md)
 for the delivered command, limits and separate image rollout verification.
 Focused coverage belongs to `manager-pure` and `tools-pure`.
 
+### Large TUI snapshot smoke
+
+`sh v12/python/verify-large-tui-snapshot.sh` exercises a deterministic snapshot
+above 4 MiB through the production `baton-v12-stack tui` dispatcher in a private
+pseudo-terminal, including tail-Job detail and refresh. It also checks complete
+Job/Work retention, filters, full-identity selection, explicit finite limits and
+failed-refresh preservation/recovery. No engine, provider or live instance is
+used. The portable default uses the worker interpreter and source dispatcher;
+set `BATON_LARGE_TUI_COMMAND` to an absolute built `baton-v12-stack` executable
+to exercise the same checks against the frozen installed-layout command.
+The script uses `/scratch` when available to avoid small worker tmpfs limits.
+Prepared-interpreter coverage is `tests.tools.test_job_tui.LargeSnapshots` in the
+existing `tools-pure` group and execution registry; the smoke does not replace it.
+
 ### Historical prelaunch owner completion smoke
 
 `sh v12/python/verify-prelaunch-done.sh` exercises the installed owner command

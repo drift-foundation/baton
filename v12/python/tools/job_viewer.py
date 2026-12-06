@@ -53,7 +53,7 @@ __all__ = ["MAX_SNAPSHOT_BYTES", "MAX_LOCATOR_BYTES", "POLL_SECONDS",
 
 # THE DISPLAY BOUNDS. These bound WHAT THIS PROGRAM HOLDS AND SHOWS and are not
 # protocol limits: the manager's own input rules are untouched by anything here.
-MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024
+MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 MAX_LOCATOR_BYTES = 64 * 1024
 
 POLL_SECONDS = 1.0
@@ -141,7 +141,19 @@ class Snapshot:
         return list((self.document or {}).get("jobs") or [])
 
 
-def read_snapshot(source, *, received_at):
+def checked_snapshot_limit(value):
+    """A finite byte budget; no unbounded sentinel or implicit truncation."""
+    if type(value) is not int or not 1 <= value <= 1024 * 1024 * 1024:
+        _refuse("--max-snapshot-bytes must be an integer from 1 to 1073741824")
+    return value
+
+
+def snapshot_limit_argument(parser):
+    parser.add_argument("--max-snapshot-bytes", type=int, default=MAX_SNAPSHOT_BYTES,
+                        help="maximum complete snapshot bytes (default: 16777216; maximum: 1073741824); oversized reads fail without replacing the prior view")
+
+
+def read_snapshot(source, *, received_at, max_snapshot_bytes=MAX_SNAPSHOT_BYTES):
     """One status document, from bytes, text or an already-parsed mapping.
 
     OVERSIZE REFUSES RATHER THAN TRUNCATES. A view that quietly dropped the
@@ -149,10 +161,11 @@ def read_snapshot(source, *, received_at):
     cannot see is exactly the failure this Work exists to fix. So the honest
     answer to "too big" is to say so.
     """
+    limit = checked_snapshot_limit(max_snapshot_bytes)
     if isinstance(source, (bytes, bytearray)):
-        if len(source) > MAX_SNAPSHOT_BYTES:
+        if len(source) > limit:
             _refuse("this status document is " + str(len(source)) + " bytes "
-                    "and this view holds " + str(MAX_SNAPSHOT_BYTES) + "; "
+                    "and this view holds " + str(limit) + "; "
                     "refusing rather than showing an unknown subset of the "
                     "Jobs")
         try:
@@ -160,7 +173,7 @@ def read_snapshot(source, *, received_at):
         except (ValueError, UnicodeDecodeError):
             _refuse("this status document is not readable as one document")
     elif isinstance(source, str):
-        return read_snapshot(source.encode("utf-8"), received_at=received_at)
+        return read_snapshot(source.encode("utf-8"), received_at=received_at, max_snapshot_bytes=limit)
     elif isinstance(source, dict):
         held = source
     else:
@@ -571,7 +584,8 @@ class JobViewer:
     """
 
     def __init__(self, source, *, clock=time.monotonic, interval=POLL_SECONDS,
-                 sleeper=time.sleep, wall=time.time):
+                 sleeper=time.sleep, wall=time.time, max_snapshot_bytes=MAX_SNAPSHOT_BYTES):
+        self._max_snapshot_bytes = checked_snapshot_limit(max_snapshot_bytes)
         self._source = source
         self._clock = clock
         self._wall = wall
@@ -594,7 +608,7 @@ class JobViewer:
         """
         self.reads += 1
         try:
-            taken = read_snapshot(self._source(), received_at=self._clock())
+            taken = read_snapshot(self._source(), received_at=self._clock(), max_snapshot_bytes=self._max_snapshot_bytes)
         except Exception as failure:            # noqa: BLE001 -- reported
             # THE LAST GOOD READING IS KEPT AND MARKED, rather than replaced
             # by nothing. What it showed was true once, and saying when is more

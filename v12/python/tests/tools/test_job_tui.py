@@ -1402,3 +1402,180 @@ class WorkIdentity(Case):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class LargeSnapshots(unittest.TestCase):
+    """Deterministic large export through the installed command's TUI dispatch.
+
+    BATON_LARGE_TUI_COMMAND selects an actual built executable for the same
+    checks; the portable default runs its production dispatcher from source.
+    No manager, engine or provider is started.
+    """
+
+    def setUp(self):
+        from baton_v12.job_manager import project_views, work_views
+        self.room = tempfile.TemporaryDirectory(prefix='large-tui-')
+        self.addCleanup(self.room.cleanup)
+        self.root = Path(self.room.name)
+        self.path = stack.snapshot_path(self.root)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        jobs = []
+        for index in range(260):
+            job = queued_job(f'00000000-0000-4000-8000-{index:012d}')
+            job['display_name'] = f'large-job-{index:04d}'
+            job['project_binding'] = dict(schema=project_views.SCHEMA, state='bound', project_id='large-project', team_id='team')
+            job['archived'] = index == 0
+            job['stages'][0]['artifacts'] = [dict(output_name=f'evidence-{part}', bytes=10000,
+                content_digest='sha256:' + 'a' * 64, locator='/retained/' + 'e' * 1024 + f'/{index}/{part}') for part in range(16)]
+            jobs.append(job)
+        self.doc = document(*jobs)
+        self.doc['works'] = [dict(authority_uuid='authority', work_id=f'work-{i}', phase='parked',
+            display_name=f'large-work-{i}', objective=f'Preserved objective {i}',
+            project_binding=dict(schema=project_views.SCHEMA, state='unassigned', project_id=None)) for i in range(12)]
+        self.doc['work_read'] = dict(schema=work_views.SCHEMA, state='available', observed_at=NOW)
+        self.body = json.dumps(self.doc).encode()
+        self.assertGreater(len(self.body), 4 * 1024 * 1024)
+        self.assertLess(len(self.body), 16 * 1024 * 1024)
+        self.path.write_bytes(self.body)
+        self.target = jobs[-1]['job_id']
+
+    def session(self, limit=job_viewer.MAX_SNAPSHOT_BYTES):
+        session = job_tui.Session(job_tui.source_from(self.path, max_snapshot_bytes=limit), max_snapshot_bytes=limit)
+        self.addCleanup(session.close)
+        read(session)
+        return session
+
+    def test_complete_large_view_filters_full_identity_detail_and_refresh(self):
+        session = self.session()
+        self.assertTrue(session.snapshot.connected, session.snapshot.failure)
+        self.assertEqual(session.snapshot.document, self.doc)
+        self.assertEqual(len(session.view.ids()), 259 + 12)
+        session.filter('large-project')
+        session.key('end')
+        self.assertEqual(session.state.job_id, self.target)
+        session.key('open')
+        self.assertIn('large-job-0259', '\n'.join(session.frame(40, 180).lines))
+        self.assertEqual(session.view.job(self.target)[2], self.doc['jobs'][-1])
+        self.doc['jobs'].reverse()
+        self.doc['jobs'][0]['display_name'] = 'refreshed-tail-job'
+        self.path.write_text(json.dumps(self.doc))
+        read(session)
+        self.assertEqual(session.state.job_id, self.target)
+        self.assertIn('refreshed-tail-job', '\n'.join(session.frame(40, 180).lines))
+        session.key('back')
+        session.key('archive-filter')
+        self.assertEqual(session.view.ids(), [self.doc['jobs'][-1]['job_id']])
+        session.key('archive-filter')
+        self.assertEqual(len(session.view.ids()), 260)
+        session.filter('unassigned')
+        self.assertEqual(len(session.view.ids()), 12)
+        session.key('end')
+        session.key('open')
+        self.assertEqual(session.state.job_id, ('authority', 'work-11'))
+        self.assertIn('Preserved objective 11', '\n'.join(session.frame(40, 180).lines))
+
+    def test_failed_refresh_keeps_complete_view_and_recovers(self):
+        session = self.session(limit=len(self.body))
+        previous = session.snapshot.document
+        previous_view = session.view
+        for bad, message in ((self.body + b' ', 'refusing'), (b'{', 'not readable'),
+                             (json.dumps(dict(self.doc, jobs=[None])).encode(), 'every Job')):
+            self.path.write_bytes(bad)
+            read(session)
+            self.assertFalse(session.snapshot.connected)
+            self.assertIn(message, session.snapshot.failure)
+            self.assertIs(session.snapshot.document, previous)
+            self.assertIs(session.view, previous_view)
+            self.assertIn('DISCONNECTED', '\n'.join(session.frame(24, 180).lines))
+        self.path.unlink()
+        read(session)
+        self.assertFalse(session.snapshot.connected)
+        self.assertIs(session.snapshot.document, previous)
+        self.path.write_bytes(self.body)
+        read(session)
+        self.assertTrue(session.snapshot.connected)
+        self.assertEqual(session.snapshot.document, previous)
+
+    def test_limit_is_explicit_and_bounded_for_file_and_durable_bytes(self):
+        refused = self.session(4 * 1024 * 1024)
+        self.assertIsNone(refused.snapshot.document)
+        self.assertIn('4194304', refused.snapshot.failure)
+        # Same serialized bytes as job_status.source returns for an instance.
+        viewer = job_viewer.JobViewer(lambda: self.body, max_snapshot_bytes=len(self.body))
+        self.assertEqual(viewer.refresh().document, self.doc)
+        viewer = job_viewer.JobViewer(lambda: self.body, max_snapshot_bytes=len(self.body) - 1)
+        self.assertFalse(viewer.refresh().connected)
+        for limit in (0, -1, True, 1.5, 1024 * 1024 * 1024 + 1):
+            with self.assertRaises(job_viewer.ViewerRefusal):
+                job_tui.source_from(self.path, max_snapshot_bytes=limit)
+
+    def test_explicit_larger_budget_admits_a_complete_snapshot_above_default(self):
+        large = self.body + b' ' * (job_viewer.MAX_SNAPSHOT_BYTES + 1 - len(self.body))
+        self.path.write_bytes(large)
+        refused = self.session()
+        self.assertFalse(refused.snapshot.connected)
+        admitted = self.session(len(large))
+        self.assertTrue(admitted.snapshot.connected, admitted.snapshot.failure)
+        self.assertEqual(admitted.snapshot.document, self.doc)
+
+    def test_instance_entry_forwards_limit_to_the_shared_reader(self):
+        from tools import job_status
+        source = lambda: self.body
+        def run(place, **kwargs):
+            session = job_tui.Session(kwargs['source'], max_snapshot_bytes=kwargs['max_snapshot_bytes'])
+            self.addCleanup(session.close)
+            read(session)
+            self.assertTrue(session.snapshot.connected, session.snapshot.failure)
+            self.assertEqual(session.snapshot.document, self.doc)
+            return 0
+        from unittest import mock
+        with mock.patch.object(stack, 'configured', return_value='settings'), mock.patch.object(job_status, 'source', return_value=source) as reader, mock.patch.object(job_tui, 'run', side_effect=run), mock.patch.object(sys.stdin, 'isatty', return_value=True), mock.patch.object(sys.stdout, 'isatty', return_value=True):
+            self.assertEqual(stack.tui(self.root, interval=5, environ={stack.REQUIRED[0]: 'configured'}, max_snapshot_bytes=len(self.body)), 0)
+            reader.assert_called_once_with('settings')
+
+    def terminal(self, arguments, actions):
+        import fcntl
+        master, slave = pty.openpty()
+        self.addCleanup(lambda: [os.close(fd) for fd in (master, slave) if _open(fd)])
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 32, 180, 0, 0))
+        before = termios.tcgetattr(slave)
+        executable = os.environ.get('BATON_LARGE_TUI_COMMAND')
+        command = [executable] if executable else [sys.executable, '-B', '-m', 'tools.stack_command']
+        env = _environment(_terminal())
+        env['PYTHONPATH'] = os.pathsep.join((str(_PYTHON), str(_PYTHON / 'src')))
+        # Select only our disposable exported snapshot, never an installed instance.
+        env = {k: v for k, v in env.items() if not k.startswith('BATON_')}
+        child = subprocess.Popen(command + ['tui', '--root', str(self.root), '--interval', '3600'] + arguments,
+                                 stdin=slave, stdout=slave, stderr=slave, cwd='/', env=env, start_new_session=True)
+        def cleanup():
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=10)
+        self.addCleanup(cleanup)
+        transcript = bytearray()
+        for send, expect in actions:
+            if callable(send):
+                send = send()
+            if send:
+                os.write(master, send)
+            received = bytearray()
+            deadline = time.monotonic() + 25
+            while expect not in received and time.monotonic() < deadline:
+                if select.select([master], [], [], .1)[0]:
+                    received.extend(os.read(master, 65536))
+            transcript.extend(received)
+            self.assertIn(expect, received, transcript.decode(errors='replace'))
+        os.write(master, b'q')
+        self.assertEqual(child.wait(timeout=10), 0)
+        self.assertEqual(termios.tcgetattr(slave), before)
+
+    def test_production_entry_reproduces_old_bound(self):
+        self.terminal(['--max-snapshot-bytes', '4194304'], [(None, b'4194304')])
+
+    def test_production_entry_reaches_tail_detail_and_refresh(self):
+        def refresh():
+            self.doc['jobs'][-1]['display_name'] = 'UPDATED-TAIL'
+            self.path.write_text(json.dumps(self.doc))
+            return b'r'
+        self.terminal(['--project', 'large-project'], [(None, b'large-job-0001'),
+            (b'G', b'large-job-0259'), (b'\n', b'evidence-15'), (refresh, b'UPDATED-TAIL')])

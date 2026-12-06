@@ -512,10 +512,10 @@ def _refresh(viewer, previous, results):
 class Session:
     """UI-owned navigation and completed displays, with one background read."""
 
-    def __init__(self, source, *, clock=time.monotonic, wall=time.time, interval=INTERVAL_SECONDS, project=None, archive="visible"):
+    def __init__(self, source, *, clock=time.monotonic, wall=time.time, interval=INTERVAL_SECONDS, project=None, archive="visible", max_snapshot_bytes=job_viewer.MAX_SNAPSHOT_BYTES):
         self.interval = job_viewer.checked_interval(interval)
         self.viewer = job_viewer.JobViewer(source, clock=clock, wall=wall, interval=self.interval,
-                                           sleeper=lambda seconds: None)
+                                           sleeper=lambda seconds: None, max_snapshot_bytes=max_snapshot_bytes)
         self.clock, self.wall = clock, wall
         self.state = State(project=project, archive=archive)
         self.read_at = None
@@ -591,14 +591,16 @@ class Session:
         return painted
 
 
-def source_from(place):
+def source_from(place, *, max_snapshot_bytes=job_viewer.MAX_SNAPSHOT_BYTES):
     """The status file, opened read-only and read to the viewer's own bound."""
+    limit = job_viewer.checked_snapshot_limit(max_snapshot_bytes)
+
     class PublishedBytes(bytes):
         pass
 
     def read():
         with open(place, "rb") as handle:
-            taken = PublishedBytes(handle.read(job_viewer.MAX_SNAPSHOT_BYTES + 1))
+            taken = PublishedBytes(handle.read(limit + 1))
             taken.published_at = os.fstat(handle.fileno()).st_mtime
             return taken
     return read
@@ -629,11 +631,11 @@ class _Signalled(Exception):
         self.number = number
 
 
-def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None, archive="visible"):
+def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None, archive="visible", max_snapshot_bytes=job_viewer.MAX_SNAPSHOT_BYTES):
     """The curses loop: read keys, call the pure parts, paint. Returns the exit code."""
     import curses
 
-    session = Session(source_from(place) if source is None else source, interval=interval, project=project, archive=archive)
+    session = Session(source_from(place, max_snapshot_bytes=max_snapshot_bytes) if source is None else source, interval=interval, project=project, archive=archive, max_snapshot_bytes=max_snapshot_bytes)
 
     def signalled(number, _frame):
         raise _Signalled(number)
@@ -705,6 +707,7 @@ def main(argv=None, *, stream=None, source=None):
                         help="path to the published status document, as `monitor` reads it")
     parser.add_argument("--interval", type=float, default=INTERVAL_SECONDS,
                         help="seconds between reads of the snapshot")
+    job_viewer.snapshot_limit_argument(parser)
     project_views.arguments(parser)
     job_archive.arguments(parser)
     taken = parser.parse_args(argv)
@@ -713,6 +716,7 @@ def main(argv=None, *, stream=None, source=None):
     stream = sys.stderr if stream is None else stream
     try:
         interval = job_viewer.checked_interval(taken.interval)
+        job_viewer.checked_snapshot_limit(taken.max_snapshot_bytes)
     except job_viewer.ViewerRefusal as refusal:
         print("refused: " + str(refusal), file=stream)
         return 2
@@ -721,6 +725,8 @@ def main(argv=None, *, stream=None, source=None):
               "use `monitor` for a plain-text view", file=stream)
         return 2
     filters = {}
+    if taken.max_snapshot_bytes != job_viewer.MAX_SNAPSHOT_BYTES:
+        filters["max_snapshot_bytes"] = taken.max_snapshot_bytes
     if taken.project:
         filters["project"] = taken.project
     if taken.archive != "visible":

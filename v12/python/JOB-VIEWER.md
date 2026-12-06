@@ -262,7 +262,7 @@ is running" and "nobody looked".
 
 | bound | value | why |
 |---|---|---|
-| snapshot input | 4 MiB | **refuses** rather than truncating — a dropped tail would silently omit Jobs, which is the failure this viewer exists to fix |
+| snapshot input | 16 MiB | **refuses** rather than truncating — a dropped tail would silently omit Jobs, which is the failure this viewer exists to fix |
 | locator read | 64 KiB | bounded, on explicit detail only, and **visibly** truncated; there is no idle log tail |
 | poll | 1 s default, finite and > 0 | the loop sleeps between reads; a failed read does not become a hot retry, and a zero or non-finite interval is refused rather than spun on |
 | stale | 15 seconds | shared with status, independent of polling, applied **inclusively** at 15 seconds |
@@ -560,3 +560,29 @@ filterable and lookup failure is explicit. Without a catalog, an unseen UUID
 cannot be classified as empty. Low-level `job_manager status` accepts
 `--authority-store PATH` for this optional catalog read. No viewing operation
 creates, migrates, repairs or reassigns a binding.
+
+### Large TUI snapshots
+
+The installed TUI accepts complete snapshots up to 16 MiB by default. To select
+another finite reader budget, use:
+
+```sh
+baton-v12-stack tui --instance /path/to/instance.json --max-snapshot-bytes 33554432
+```
+
+`--max-snapshot-bytes` accepts an integer from 1 through 1,073,741,824. It applies
+to both normal instance reads and exported-file replay, before JSON parsing.
+File replay reads at most the limit plus one detection byte. The instance API
+still produces its complete serialized observation before the reader checks it;
+this option is not a bound on producer memory or total Python heap usage.
+Decoded objects and prepared views require additional memory. Choose a budget
+appropriate to the machine; it is never an unlimited-read switch.
+
+No Job or Work is discarded to fit the budget. Existing archive/project filters
+operate on the complete accepted snapshot; identities, detail and refresh retain
+their normal behavior. Oversize, malformed, unavailable or failed display reads
+remain explicit. A failed refresh keeps the previous complete view and its
+observation time, marked DISCONNECTED; a later successful read recovers normally.
+The option changes only this invocation's reader budget, not stored data or any
+instance configuration. The plain viewer and worker-visibility reader share the
+16 MiB default; their commands do not expose the TUI override.

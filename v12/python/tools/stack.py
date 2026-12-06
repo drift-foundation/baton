@@ -1376,20 +1376,21 @@ def monitor(root, *, interval, ticks, stream=sys.stdout, todo=False, environ=Non
                             "--ticks", str(ticks)] + (["--todo"] if todo else []) + project_views.argv(project) + job_archive.argv(archive), stream=stream)
 
 
-def tui(root, *, interval, environ=None, project=None, archive="visible"):
+def tui(root, *, interval, environ=None, project=None, archive="visible", max_snapshot_bytes=None):
     """W386308: the read-only terminal interface, over the same published snapshot.
 
     Like `monitor` it reads and nothing else; leaving it does not stop
     scheduling. Unlike `monitor` it does not need a snapshot to exist yet: it
     starts by saying nothing has been read and keeps looking.
     """
-    from tools import job_tui
+    from tools import job_tui, job_viewer
+    limit_args = [] if max_snapshot_bytes is None else ["--max-snapshot-bytes", str(max_snapshot_bytes)]
     from baton_v12.job_manager import project_views, job_archive
 
     if environ is None or not any(environ.get(name) for name in REQUIRED):
-        return job_tui.main(["--status", str(snapshot_path(root)), "--interval", str(interval)] + project_views.argv(project) + job_archive.argv(archive))
+        return job_tui.main(["--status", str(snapshot_path(root)), "--interval", str(interval)] + project_views.argv(project) + job_archive.argv(archive) + limit_args)
     from tools import job_status
-    return job_tui.main(["--interval", str(interval)] + project_views.argv(project) + job_archive.argv(archive), source=job_status.source(configured(environ)))
+    return job_tui.main(["--interval", str(interval)] + project_views.argv(project) + job_archive.argv(archive) + limit_args, source=job_status.source(configured(environ)))
 
 
 def repository(document, *, stream=sys.stdout):
@@ -1550,6 +1551,8 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
     watching.add_argument("--ticks", type=int, default=1000000,
                           help="bounded refreshes; Ctrl-C is the way out")
     terminal = commands.add_parser("tui")
+    from tools import job_viewer
+    job_viewer.snapshot_limit_argument(terminal)
     terminal.add_argument("--interval", type=float, default=5.0,
                           help="seconds between reads of the snapshot")
     from baton_v12.job_manager import project_views, job_archive
@@ -1636,7 +1639,7 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
                            # an explicit `--snapshot` replay the publisher file exactly as before.
                            environ=environ if taken.instance and not taken.snapshot else None)
         if taken.command == "tui":
-            return tui(root, interval=taken.interval, environ=environ, **dict({"project": taken.project} if taken.project else {}, **({"archive": taken.archive} if taken.archive != "visible" else {})))
+            return tui(root, interval=taken.interval, environ=environ, **({"max_snapshot_bytes": taken.max_snapshot_bytes} if taken.max_snapshot_bytes != job_viewer.MAX_SNAPSHOT_BYTES else {}), **dict({"project": taken.project} if taken.project else {}, **({"archive": taken.archive} if taken.archive != "visible" else {})))
         return publish(root, environ=environ)
     except StackRefusal as refusal:
         print("refused: " + str(refusal), file=stream)
