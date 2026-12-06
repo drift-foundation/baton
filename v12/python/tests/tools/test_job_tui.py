@@ -370,9 +370,10 @@ class RecordedNames(creation_tests.CreationCase, Case):
         ordered = [job["job_id"] for job in doc["jobs"]]
         lines = self.painted(session).lines
         for index, job_id in enumerate(ordered):
-            headline = seen(doc, job_id)["labelled_headline"]
+            headline = job_observation.index_status(next(job for job in doc["jobs"] if job["job_id"] == job_id), seen(doc, job_id))[0]
             self.assertEqual(lines[3 + index][2:6], job_id[:3] + " ")
-            self.assertIn(job_id[:8], lines[3 + index])
+            self.assertIn(name, lines[3 + index])
+            self.assertNotIn("(" + job_id[:8] + ")", lines[3 + index])
             self.assertTrue(lines[3 + index].endswith(headline))
             self.assertIn("Fixture project", lines[3 + index])
             self.assertNotIn(job_id, self.text(session))
@@ -415,7 +416,7 @@ class TheList(Case):
                     session = self.session(doc)
                     read(session)
                     row = self.selected_line(session, columns=60)
-                    self.assertTrue(row.endswith(seen(doc, job["job_id"])["labelled_headline"]))
+                    self.assertTrue(row.endswith(job_observation.index_status(job, seen(doc, job["job_id"]))[0]))
                     if len(name) < 20:
                         self.assertTrue(row.startswith("> " + job["job_id"][:3] + " " + name))
 
@@ -430,10 +431,12 @@ class TheList(Case):
         rows = [line for line in lines if line[6:].startswith("job-")]
         self.assertEqual([row[6:].split()[0] for row in rows], ["job-run", "job-held", "job-wait"])
         for row, job_id in zip(rows, ("job-run", "job-held", "job-wait")):
-            self.assertTrue(row.rstrip().endswith(headlines[job_id]["labelled_headline"]), row)
+            self.assertTrue(row.rstrip().endswith(job_observation.index_status(next(job for job in doc["jobs"] if job["job_id"] == job_id), headlines[job_id])[0]), row)
         reasons = [line.strip() for line in lines if line.startswith("    ")]
-        self.assertEqual(reasons, [view["headline_reason"] for view in headlines.values() if view["headline_reason"]])
-        self.assertEqual(len(reasons), 1)
+        self.assertEqual(reasons, [])
+        session.key("down")
+        session.key("open")
+        self.assertIn(headlines["job-held"]["headline_reason"], self.text(session, columns=200))
 
     def test_case_02_the_retained_a1_case_carries_exactly_the_read_models_strings(self):
         doc = document(held_job())
@@ -443,7 +446,7 @@ class TheList(Case):
         read(session)
         listed = self.painted(session, columns=120).lines
         self.assertIn(view["labelled_headline"], listed[3])
-        self.assertEqual(listed[4].strip(), view["headline_reason"])
+        self.assertEqual(listed[4], "")
         session.key("open")
         detail = self.painted(session, rows=30, columns=160).lines
         self.assertEqual(detail[0], "job-w385263-a1 | Binding unavailable   " + view["labelled_headline"])
@@ -478,7 +481,9 @@ class TheList(Case):
         self.assertEqual(session.state.job_id, "job-b")
         self.assertEqual(second.selected, first.selected)
         self.assertIn(seen(after, "job-b")["labelled_headline"], second.lines[second.selected])
-        self.assertEqual(second.lines[second.selected + 1].strip(), seen(after, "job-b")["headline_reason"])
+        self.assertEqual(second.lines[second.selected + 1], "")
+        session.key("open")
+        self.assertIn(seen(after, "job-b")["headline_reason"], self.text(session, columns=200))
         self.assertIn("1 needs a decision", second.lines[0])
 
     def test_case_04_the_selection_follows_its_job_through_insertion_and_reordering(self):
@@ -1109,9 +1114,12 @@ class WhatItIsBuiltOn(Case):
         for job_id in ("study-open", "study-closed"):
             view = seen(doc, job_id)
             self.assertTrue(view["labelled_headline"].startswith("MANUAL"), view["labelled_headline"])
-            self.assertIn(view["headline"], text)
-            self.assertIn(view["labelled_headline"], text)
-        self.assertIn(seen(doc, "study-closed")["headline_reason"], text)
+            job = opened if job_id == "study-open" else closed
+            self.assertIn(job_observation.index_status(job, view)[0], text)
+        self.assertNotIn(seen(doc, "study-closed")["headline_reason"], text)
+        session.key("down")
+        session.key("open")
+        self.assertIn(seen(doc, "study-closed")["headline_reason"], self.text(session, columns=200))
         self.assertIn("never selected", seen(doc, "study-closed")["headline_reason"])
         session.key("down")
         session.key("open")
@@ -1811,12 +1819,27 @@ class WorkSearch(unittest.TestCase):
 class ConciseIndexStatus(Case):
     """Index presentation leaves the complete observation and identity intact."""
 
+    def test_complete_review_status_remains_concise_without_claiming_integration(self):
+        observed = dict(headline='ALL PHASES COMPLETE · REVIEW ACCEPTED',
+                        labelled_headline='ALL PHASES COMPLETE · REVIEW ACCEPTED', headline_reason='Not integrated')
+        self.assertEqual(job_observation.index_status({}, observed), ('ALL PHASES COMPLETE', 'Not integrated'))
+        self.assertEqual(observed['headline'], 'ALL PHASES COMPLETE · REVIEW ACCEPTED')
+
+    def test_lifecycle_headline_spellings_are_preserved(self):
+        for headline in ('AWAITING ASSIGNMENT', 'CANCELLATION REQUESTED',
+                         'Awaiting design approval', 'Design approved',
+                         'WAITING FOR AN ANSWER', 'READY FOR INTEGRATION',
+                         'ALL PHASES COMPLETE'):
+            with self.subTest(headline=headline):
+                observed = dict(headline=headline, labelled_headline=headline, headline_reason='Detail only')
+                self.assertEqual(job_observation.index_status({}, observed), (headline, 'Detail only'))
+
     def test_other_rows_keep_read_model_markers_and_reasons(self):
         manual = dict(queued_job('manual'), mode='MANUAL', lifecycle='open')
         archived = dict(queued_job('archived'), archived=True)
         question = dict(queued_job('question'), owner_questions=[
             dict(state='open', phase='implementation', question='Choose a direction')])
-        for job, marker in ((manual, 'MANUAL OPEN'), (archived, 'ARCHIVED'),
+        for job, marker in ((manual, 'MANUAL'), (archived, 'ARCHIVED'),
                             (question, 'DECISION NEEDED'), (held_job(), 'DECISION NEEDED')):
             for columns in (60, 220):
                 with self.subTest(job=job['job_id'], columns=columns):
@@ -1827,11 +1850,10 @@ class ConciseIndexStatus(Case):
                     session.key('archive-filter')
                     session.key('archive-filter')
                     observed = seen(doc, job['job_id'])
-                    self.assertEqual(job_observation.index_status(job, observed),
-                                     (observed['labelled_headline'], observed['headline_reason']))
+                    self.assertEqual(job_observation.index_status(job, observed)[1], observed['headline_reason'])
                     self.assertIn(marker, self.selected_line(session, columns=columns))
                     if columns == 220 and observed['headline_reason']:
-                        self.assertIn(observed['headline_reason'], self.text(session, columns=columns))
+                        self.assertNotIn(observed['headline_reason'], self.text(session, columns=columns))
                     session.key('open')
                     self.assertIn(marker, self.text(session, rows=30, columns=columns))
 
@@ -1893,14 +1915,13 @@ class ConciseIndexStatus(Case):
                 self.assertEqual(seen(doc, job['job_id'])['headline'], 'FAILED')
                 self.assertEqual(session.view.job(job['job_id'])[2], job)
                 observed = seen(doc, job['job_id'])
-                self.assertEqual(job_observation.index_status(job, observed),
-                                 (observed['labelled_headline'], observed['headline_reason']))
-                self.assertTrue(self.selected_line(session, columns=columns).endswith(observed['labelled_headline']))
+                self.assertEqual(job_observation.index_status(job, observed)[1], observed['headline_reason'])
+                self.assertTrue(self.selected_line(session, columns=columns).endswith(job_observation.index_status(job, observed)[0]))
                 index = self.text(session, columns=columns)
-                for marker in ('MANUAL', 'CLOSED', 'FAILED'):
+                for marker in ('MANUAL', 'FAILED'):
                     self.assertIn(marker, index)
                 if columns == 220:
-                    self.assertIn(observed['headline_reason'], index)
+                    self.assertNotIn(observed['headline_reason'], index)
                 session.key('open')
                 self.assertEqual(session.state.job_id, job['job_id'])
                 detail = self.text(session, rows=30, columns=columns)
@@ -1915,9 +1936,8 @@ class ConciseIndexStatus(Case):
                 session.key('archive-filter')
                 self.assertEqual(session.view.ids(), [job['job_id']])
                 observed = seen(doc, job['job_id'])
-                self.assertEqual(job_observation.index_status(job, observed),
-                                 (observed['labelled_headline'], observed['headline_reason']))
-                self.assertTrue(self.selected_line(session, columns=columns).endswith(observed['labelled_headline']))
+                self.assertEqual(job_observation.index_status(job, observed)[1], observed['headline_reason'])
+                self.assertTrue(self.selected_line(session, columns=columns).endswith(job_observation.index_status(job, observed)[0]))
                 self.assertEqual(session.snapshot.document, before)
                 self.assertEqual(doc, before)
 
@@ -1942,8 +1962,7 @@ class ConciseIndexStatus(Case):
                         observed = seen(doc, job['job_id'])
                         self.assertEqual(observed['headline'], headline)
                         self.assertIn(reason, observed['headline_reason'])
-                        self.assertEqual(job_observation.index_status(job, observed),
-                                         (observed['labelled_headline'], observed['headline_reason']))
+                        self.assertEqual(job_observation.index_status(job, observed)[1], observed['headline_reason'])
                         session = self.session(doc)
                         self.addCleanup(session.close)
                         read(session)
@@ -1954,10 +1973,10 @@ class ConciseIndexStatus(Case):
                         self.assertEqual(session.view.ids(), [job['job_id']])
                         line = self.selected_line(session, columns=columns)
                         if columns == 220:
-                            self.assertTrue(line.endswith(observed['labelled_headline']))
-                            self.assertIn(reason, self.text(session, columns=columns))
+                            self.assertTrue(line.endswith(job_observation.index_status(job, observed)[0]))
+                            self.assertNotIn(reason, self.text(session, columns=columns))
                         else:
-                            self.assertIn(observed['labelled_headline'][:20], line)
+                            self.assertIn(job_observation.index_status(job, observed)[0], line)
                         session.key('open')
                         self.assertEqual(session.state.job_id, job['job_id'])
                         detail = self.text(session, rows=40, columns=columns)
@@ -2010,7 +2029,7 @@ class LayoutNomination(unittest.TestCase):
         self.doc['work_read'] = dict(schema=work_views.SCHEMA, state='available', observed_at=NOW)
         for index, work in enumerate(self.doc['works'], 1):
             work['display_id'] = f'W{2350 + index}'
-        self.doc['jobs'][0]['stages'][0]['work_id'] = 'f86a9f41-W1'
+        # These Jobs are independent of the three parked Works below.
         self.original = copy.deepcopy(self.doc)
         self.fed = Fed(self.doc)
         self.session = job_tui.Session(self.fed)
@@ -2039,8 +2058,8 @@ class LayoutNomination(unittest.TestCase):
                 for line, (job_id, seen, _) in zip(shown, view.jobs):
                     self.assertLessEqual(len(line), columns)
                     # The Work or Job name keeps the left of the row.
-                    self.assertTrue(line[12:].startswith(seen['job_name'][:4]), (columns, line))
-                    status = 'PARKED' if isinstance(job_id, tuple) else seen['labelled_headline']
+                    self.assertTrue(line[8:].startswith(seen['job_name'][:4]), (columns, line))
+                    status = job_observation.index_status(next(record for key, _, record in view.jobs if key == job_id), seen)[0]
                     self.assertTrue(line.endswith(status), (columns, line))
                     starts.add(len(line) - len(status))
                 # The status column is shared too: `project | team` sit
@@ -2055,11 +2074,11 @@ class LayoutNomination(unittest.TestCase):
         team_width = max(len(seen['team_name']) for _, seen, _ in view.jobs)
         sep = shown[0].index(' | ')
         for line, (job_id, seen, _) in zip(shown, view.jobs):
-            self.assertTrue(line[12:].startswith(seen['job_name']), line)
-            self.assertEqual(line[sep - project_width:sep], seen['project_name'].ljust(project_width))
-            self.assertEqual(line[sep + 3:sep + 3 + team_width], seen['team_name'].ljust(team_width))
+            self.assertTrue(line[8:].startswith(seen['job_name']), line)
+            self.assertEqual(line[sep - project_width:sep], seen['project_name'].rjust(project_width))
+            self.assertEqual(line[sep + 3:sep + 3 + team_width], seen['team_name'].rjust(team_width))
             self.assertEqual(line[sep + 3 + team_width:sep + 5 + team_width], '  ')
-            status = 'PARKED' if isinstance(job_id, tuple) else seen['labelled_headline']
+            status = job_observation.index_status(next(record for key, _, record in view.jobs if key == job_id), seen)[0]
             self.assertTrue(line.endswith(status), line)
             self.assertEqual(len(line), sep + 5 + team_width + len(status))
 
@@ -2082,7 +2101,7 @@ class LayoutNomination(unittest.TestCase):
         read(s)
         self.assertEqual(s.state.job_id, ('authority', 'f86a9f41-W3'))
         self.assertTrue(self.session.frame(24, 120).lines[
-            self.session.frame(24, 120).selected][12:].startswith('Work in flight '))
+            self.session.frame(24, 120).selected][8:].startswith('Work in flight '))
         # A project filter keeps the shared columns within the filtered view.
         self.fed.next = self.doc
         read(s)

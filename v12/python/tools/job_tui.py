@@ -32,6 +32,7 @@ import re
 import signal
 import sys
 import threading
+import textwrap
 import time
 
 from tools import job_observation, job_viewer
@@ -124,8 +125,9 @@ def view_of(snapshot, project=None, archive="visible"):
     except ValueError as exc:
         return View(failure=str(exc))
     # The compact Work ID follows the Work into its Job: the snapshot's works
-    # carry every assignment, and a Job row shows its Work's ID first with the
-    # Job identity second. Display only -- selection keys are unchanged.
+    # carry every assignment; Job identities remain in detail. Selection keys
+    # are unchanged.
+    works = {work.get("work_id"): work for work in document.get("works", [])}
     displays = {work.get("work_id"): work.get("display_id")
                 for work in document.get("works", []) if isinstance(work, dict)}
     for job in document.get("jobs", []):
@@ -135,7 +137,13 @@ def view_of(snapshot, project=None, archive="visible"):
         held = next((stage.get("work_id") for stage in (job.get("stages") or ())
                      if isinstance(stage, dict)), None)
         if displays.get(held):
-            seen = dict(seen, work_display=displays[held])
+            seen = dict(seen, work_display=displays[held], work_id=held, work_name=works[held].get("display_name"), work_alias=(works[held].get("capture") or {}).get("display_id"))
+            if seen["phases"]:
+                first, *rest = seen["phases"]
+                facts = ["Work: " + held, "Job UUID: " + str(job.get("job_id")), "Name: " + str(seen.get("work_name") or job.get("display_name"))]
+                if seen["headline_reason"]:
+                    facts.append("Reason: " + seen["headline_reason"])
+                seen["phases"] = [dict(first, facts=facts + first["facts"]), *rest]
         jobs.append((job.get("job_id"), seen, job))
     for work in work_views.backlog(document):
         jobs.append((work_views.identity(work), work_views.view(document, work), work))
@@ -156,8 +164,8 @@ def occurrences(text, query):
 
 
 def search_hits(view, query):
-    return [one[0] for one in view.jobs if one[1].get('kind') == 'work' and any(
-        occurrences(str(value), query) for value in (one[2].get('display_name', ''), one[2]['work_id']))]
+    return [key for key, seen, record in view.jobs if (seen.get('kind') == 'work' or seen.get('work_id')) and any(
+        occurrences(str(value), query) for value in (seen.get('work_name') or record.get('display_name', ''), record.get('work_id') or seen.get('work_id'), seen.get('work_display') or '', seen.get('work_alias') or (record.get('capture') or {}).get('display_id') or ''))]
 
 
 def _entries(present, selected, at):
@@ -215,7 +223,7 @@ def _moved(present, selected, at, key, page):
     return chosen, (present.index(chosen) if chosen in present else at)
 
 
-def _hidden(state, view, rows):
+def _hidden(state, view, rows, columns=None):
     """How many lines of the selected phase do not fit beneath its own first
     line on a screen of `rows`; 0 when it fits or the size is not known."""
     held = view.job(state.job_id)
@@ -225,10 +233,10 @@ def _hidden(state, view, rows):
     if phase is None:
         return 0
     head = 5 if held[1]["headline_reason"] else 4
-    return max(0, len(_phase_block(phase, True, 1 << 20)) - (rows - head - 1))
+    return max(0, len(_phase_block(phase, True, columns or (1 << 20))) - (rows - head - 1))
 
 
-def step(state, key, view, *, page=10, rows=None):
+def step(state, key, view, *, page=10, rows=None, columns=None):
     """One key. Unknown keys, and keys with nowhere to go, change nothing.
 
     `read` is not handled here: a read is the session's act, not a movement.
@@ -274,12 +282,12 @@ def step(state, key, view, *, page=10, rows=None):
     if key in ("up", "down", "pgup", "pgdn", "home", "end"):
         held = view.job(state.job_id)
         if held and held[1].get('kind') == 'work':
-            limit = max(0, len(held[1]['details']) - ((rows or 8) - 3))
+            limit = max(0, len(_detail_lines(held[1]['details'], columns or (1 << 20))) - ((rows or 8) - 3))
             line = {'up': state.stage_line - 1, 'down': state.stage_line + 1,
                     'pgup': state.stage_line - page, 'pgdn': state.stage_line + page,
                     'home': 0, 'end': limit}[key]
             return dataclasses.replace(state, stage_line=max(0, min(limit, line)))
-        hidden = _hidden(state, view, rows)
+        hidden = _hidden(state, view, rows, columns)
         line = min(state.stage_line, hidden)
         # WITHIN THE SELECTED PHASE FIRST. Its identity stays selected while its
         # lines move; only at its last (or first) line does the key leave it.
@@ -357,8 +365,7 @@ def _window(blocks, selected, top, height):
 
 
 def _row_prefix(job_id, display):
-    job_prefix = "" if isinstance(job_id, tuple) else str(job_id)[:3]
-    return " ".join(part for part in (display, job_prefix) if part)
+    return display or ("" if isinstance(job_id, tuple) else str(job_id)[:3])
 
 
 def _list_columns(view, columns, prefix_width):
@@ -385,10 +392,7 @@ def _list_blocks(state, view, columns):
         if job_id == state.job_id:
             selected = index
         held = present.get(job_id)
-        # Prefixes are display-only; selection and lookup retain the full
-        # identity. The compact Work ID comes FIRST when the row's Work has
-        # one -- a Work row carries it alone, a Job row keeps the Job UUID
-        # prefix after it as the secondary execution reference.
+        # Display references never replace full selection and lookup identities.
         prefix = prefixes[job_id] if held else _row_prefix(job_id, None)
         mark += prefix.ljust(prefix_width) + " "
         if held is None:
@@ -397,23 +401,18 @@ def _list_blocks(state, view, columns):
             continue
         seen = held[1]
         headline, reason = job_observation.index_status(held[2], seen)
-        name = seen["job_name"]
-        suffix = " (" + str(job_id)[:8] + ")"
-        if name.endswith(suffix) and len(name) > name_width and name_width > len(suffix):
-            name = _cut(name[:-len(suffix)], name_width - len(suffix)) + suffix
+        name = seen.get("work_name") or held[2].get("display_name")
+        if not isinstance(name, str) or not name.strip():
+            name = seen["job_name"]
         shown_name = _cut(name, name_width)
-        attribution = (_cut(seen["project_name"], project_width).ljust(project_width)
-                       + " | " + _cut(seen["team_name"], team_width).ljust(team_width))
+        attribution = (_cut(seen["project_name"], project_width).rjust(project_width)
+                       + " | " + _cut(seen["team_name"], team_width).rjust(team_width))
         block = [_cut(mark + shown_name.ljust(name_width) + "  " + attribution + "  "
                       + headline, columns)]
-        if seen.get("kind") == "work":
-            block.append(_cut("    " + held[2]["work_id"], columns))
-            highlights.extend((line_at, len(mark) + start, len(mark) + end)
-                              for start, end in occurrences(shown_name, state.query))
-            highlights.extend((line_at + 1, 4 + start, 4 + end)
-                              for start, end in occurrences(block[1][4:], state.query))
-        if reason:
-            block.append(_cut("    " + reason, columns))
+        highlights.extend((line_at, len(mark) + start, len(mark) + end)
+                          for start, end in occurrences(shown_name, state.query))
+        highlights.extend((line_at, 2 + start, 2 + end)
+                          for start, end in occurrences(prefix, state.query))
         blocks.append(block)
         line_at += len(block)
     return blocks, selected, highlights
@@ -446,8 +445,7 @@ def _phase_block(phase, chosen, columns, *, label=None, label_width=15):
         if "inbox_refused" in attempt:
             block.append(_cut("      inbox acknowledgement refused: " + str(attempt["inbox_refused"]) + " — fetch cursor unchanged; attempt " + str(attempt["attempt_id"]), columns))
     for fact in phase["facts"]:
-        block.append(_cut("      " + str(fact), columns))
-    import textwrap
+        block.extend("      " + part for part in textwrap.wrap(str(fact), width=max(1, columns - 6), replace_whitespace=False, drop_whitespace=False))
     for line in phase.get("verifier_details", []):
         block.extend("      " + part for part in textwrap.wrap(line, width=max(1, columns - 6), replace_whitespace=False, drop_whitespace=False))
     block.append(_cut("      " + str(phase["duration"]) + " · " + str(phase["timeout"])
@@ -456,6 +454,10 @@ def _phase_block(phase, chosen, columns, *, label=None, label_width=15):
     if phase["model_attribution"]:
         block.append(_cut("      " + str(phase["model_attribution"]), columns))
     return block
+
+
+def _detail_lines(details, columns):
+    return [part for line in details for part in textwrap.wrap(line, width=max(1, columns), replace_whitespace=False, drop_whitespace=False)]
 
 
 def frame(state, snapshot, now, wall_now, rows, columns, *, view=None):
@@ -503,8 +505,9 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None):
             front = (seen.get('work_display') + ' ') if seen.get('work_display') else ''
             head = [_cut(front + seen['job_name'] + ' | ' + seen['project_name'] + ' | ' + seen['team_name'] + '   ' + seen['headline'], columns), _cut(said, columns)]
             height = rows - len(head) - 1
-            top = min(state.stage_line, max(0, len(seen['details']) - height))
-            body = [_cut(line, columns) for line in seen['details'][top:top + height]]
+            details = _detail_lines(seen['details'], columns)
+            top = min(state.stage_line, max(0, len(details) - height))
+            body = details[top:top + height]
             at, keys = None, DETAIL_KEYS
         else:
             seen, job = held[1], held[2]
@@ -686,12 +689,12 @@ class Session:
         elif name == "read":
             self.read()
         elif name is not None:
-            self.state = step(self.state, name, self.view, page=page, rows=self.rows)
+            self.state = step(self.state, name, self.view, page=page, rows=self.rows, columns=getattr(self, "columns", None))
         return self.state
 
     def frame(self, rows, columns):
         painted = frame(self.state, self.snapshot, self.clock(), self.wall(), rows, columns, view=self.view)
-        self.state, self.rows = painted.state, rows
+        self.state, self.rows, self.columns = painted.state, rows, columns
         return painted
 
 

@@ -1,36 +1,16 @@
-"""The compact operator-facing Work ID: assigned with the Work, never renamed.
+"""Durable three-character Work references with exact legacy alias lookup.
 
-A full canonical Work identity is `<8 hex>-W<positive decimal>`, and the
-decimal a capture mints is a 128-bit integer -- correct as a namespace and
-unusable as a thing an operator types, says or compares. The compact ID is
-`W` plus the shortest unassigned prefix of that decimal, decided once inside
-the transaction that creates the Work and stored in `work_display`.
-
-TWO RULES CARRY THE WHOLE DESIGN. First, assignment extends the NEW Work's
-spelling on a collision and never touches a stored row, so an ID an operator
-has written down stays correct for the life of the deployment. Second,
-resolution is EXACT MATCH against stored IDs, never prefix search, so a
-compact ID has one meaning however many Works arrive later. The authority's
-own operations keep taking the full canonical identity; a compact reference
-is translated at the operator boundary through `resolve`, and the short
-spelling is display and selection syntax, never namespace validation.
-
-Works written by an earlier producer have no row here. They keep their full
-identity everywhere, read back `None`, and are deliberately not backfilled:
-minting IDs for historical rows at open time would date durable evidence by
-whichever process happened to open the store first.
+The writable schema upgrade reserves all issued references before allocating
+missing ones in canonical Work order. Read-only consumers never assign IDs.
+Historical receipts and longer work_display aliases remain immutable.
 """
 import re
+import itertools
 
 from .errors import Refusal, name_of
 from .identity import check_work_id
 
-__all__ = ["MIN_DIGITS", "assign", "display_of", "resolve"]
-
-# Four digits keeps the common spelling short while making a first-try
-# collision a 1-in-10000 event between two uniform captures; the extension
-# below absorbs the exceptions without renaming anything.
-MIN_DIGITS = 4
+__all__ = ["assign", "display_of", "resolve"]
 
 _COMPACT = re.compile(r"\AW[1-9][0-9]*(-[1-9][0-9]*)?\Z")
 _FULL = re.compile(r"\A[0-9a-f]{8}-W[1-9][0-9]*\Z")
@@ -41,35 +21,57 @@ def _table(core):
         "SELECT name FROM sqlite_master WHERE type='table' AND name='work_display'") is not None
 
 
-def assign(core, work_id, at):
-    """Mint and store this Work's compact ID, inside the creating transaction.
+ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
-    The candidates are the prefixes of the Work's own decimal from
-    `MIN_DIGITS` up to the whole of it, so the compact ID is always a prefix
-    of the identity it abbreviates. When even the full decimal is taken --
-    an earlier Work's compact ID can spell this Work's entire decimal -- a
-    counted suffix disambiguates rather than failing the capture, and the
-    earlier Work keeps its ID either way.
+
+def _short_table(core):
+    return core._store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='work_short_id'") is not None
+
+
+def _available(taken):
+    for chars in itertools.product(ALPHABET, repeat=3):
+        candidate = "".join(chars)
+        if candidate not in taken:
+            yield candidate
+
+
+def backfill(connection):
+    """Add missing references atomically during the writable schema upgrade.
+
+    Reserve existing three-character aliases first, including archived Works.
+    Exhaustion refuses the whole transaction; never extend or recycle an ID.
+    No synthetic event timestamp: these are identity mappings, not receipts.
     """
+    if connection.execute("SELECT name FROM sqlite_master WHERE name='work_short_id'").fetchone() is None:
+        return
+    existing = dict(connection.execute("SELECT work_id, display_id FROM work_short_id"))
+    aliases = dict(connection.execute("SELECT work_id, display_id FROM work_display"))
+    taken = set(existing.values()) | set(aliases.values())
+    candidates = _available(taken)
+    for (work_id,) in connection.execute("SELECT work_id FROM work ORDER BY work_id").fetchall():
+        if work_id in existing:
+            continue
+        alias = aliases.get(work_id)
+        chosen = alias if alias is not None and len(alias) == 3 else next(candidates, None)
+        if chosen is None:
+            raise Refusal("three-character Work ID space exhausted; no IDs were reassigned")
+        connection.execute("INSERT INTO work_short_id (work_id, display_id) VALUES (?, ?)", (work_id, chosen))
+
+
+def assign(core, work_id, at):
+    """Assign inside the Work creation transaction, reserving every old alias."""
     check_work_id(work_id)
     if not _table(core):
-        # A store whose schema predates the relation: behave as the producer
-        # that wrote it would have, and assign nothing rather than invent a
-        # table the schema in force does not declare.
         return None
-    decimal = work_id.split("-W", 1)[1]
-    taken = {row["display_id"] for row in core._store.all(
-        "SELECT display_id FROM work_display")}
-    candidates = ("W" + decimal[:length]
-                  for length in range(min(MIN_DIGITS, len(decimal)), len(decimal) + 1))
-    chosen = next((one for one in candidates if one not in taken), None)
+    taken = {row["display_id"] for row in core._store.all("SELECT display_id FROM work_display")}
+    if _short_table(core):
+        taken.update(row["display_id"] for row in core._store.all("SELECT display_id FROM work_short_id"))
+    chosen = next(_available(taken), None)
     if chosen is None:
-        count = 2
-        while "W%s-%d" % (decimal, count) in taken:
-            count += 1
-        chosen = "W%s-%d" % (decimal, count)
-    core._store.run("INSERT INTO work_display (work_id, display_id, at) VALUES (?, ?, ?)",
-                    work_id, chosen, at)
+        raise Refusal("three-character Work ID space exhausted; no IDs were reassigned")
+    core._store.run("INSERT INTO work_display (work_id, display_id, at) VALUES (?, ?, ?)", work_id, chosen, at)
+    if _short_table(core):
+        core._store.run("INSERT INTO work_short_id (work_id, display_id) VALUES (?, ?)", work_id, chosen)
     return chosen
 
 
@@ -78,6 +80,10 @@ def display_of(core, work_id):
     check_work_id(work_id)
     if not _table(core):
         return None
+    if _short_table(core):
+        row = core._store.get("SELECT display_id FROM work_short_id WHERE work_id=?", work_id)
+        if row is not None:
+            return row["display_id"]
     row = core._store.get("SELECT display_id FROM work_display WHERE work_id=?", work_id)
     return None if row is None else row["display_id"]
 
@@ -92,11 +98,15 @@ def resolve(core, reference):
     """
     if type(reference) is str and _FULL.match(reference):
         return reference
-    if type(reference) is not str or _COMPACT.match(reference) is None:
+    if type(reference) is not str or not (_COMPACT.fullmatch(reference) or re.fullmatch(r"[A-Z0-9]{3}", reference)):
         raise Refusal(
             f"a Work reference is {name_of(reference)}; it is either the full "
             f"canonical <8 hex>-W<positive> identity or an assigned compact "
             f"Work ID such as W1846")
+    if _short_table(core):
+        row = core._store.get("SELECT work_id FROM work_short_id WHERE display_id=?", reference)
+        if row is not None:
+            return row["work_id"]
     if _table(core):
         row = core._store.get("SELECT work_id FROM work_display WHERE display_id=?",
                               reference)

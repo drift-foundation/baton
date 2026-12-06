@@ -57,6 +57,7 @@ def view(document, work):
     # fact; the full canonical identity stays beside it on its own line.
     display = work.get('display_id')
     details = ['Work ID: ' + str(display or 'none (written by an earlier producer)'),
+               'Name: ' + str(work.get('display_name')), 'Reason: ' + state,
                'Prerequisites: ' + str(dependencies or work.get('prerequisites')), 'Authority: ' + work['authority_uuid'], 'Work: ' + work['work_id'],
                'Project: ' + str((work.get('project_binding') or {}).get('project_id')),
                'Team: ' + str((work.get('project_binding') or {}).get('team_id')),

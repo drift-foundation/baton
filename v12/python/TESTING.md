@@ -457,3 +457,15 @@ No live instance, provider or engine is used. The portable smoke uses the worker
 interpreter; prepared-interpreter coverage belongs to the existing `tools-pure`
 group in `tests.tools.test_job_tui`. Set `BATON_CONCISE_INDEX_SUMMARY` to retain
 the exact JSON accounting ledger with the log and source identity.
+
+### Three-character Work index smoke
+
+`sh v12/python/verify-three-char-work-index.sh` runs the deterministic legacy
+upgrade, alias/replay/restart, nomination/archive, publisher and TUI checks.
+It accounts the existing `tests.authority.test_work_display`,
+`tests.tools.test_stable_work_id` and `tests.tools.test_job_tui` modules; no new
+registry entry is needed. Groups: `authority` and `tools-pure`. See
+[THREE-CHAR-WORK-INDEX.md](THREE-CHAR-WORK-INDEX.md) for the explicit existing-store
+upgrade command, compatibility behavior, fixture boundaries and evidence outputs.
+This supersedes the older stable-ID smoke's variable-length collision behavior:
+new references are fixed at three characters; old longer aliases remain usable.

@@ -1247,7 +1247,19 @@ def index_status(record, observed):
     """Index words only; preserve full observations and explanations for detail."""
     if observed.get("kind") == "work" and record.get("phase") == "parked":
         return "PARKED", ""
-    return observed["labelled_headline"], observed["headline_reason"]
+    if observed.get("kind") == "work":
+        return "NOMINATED" if record.get("job_id") else str(record.get("phase", "unknown")).upper(), ""
+    headline = observed["headline"]
+    if record.get("owner_closure") and headline not in ("FAILED", "DONE", "NOT INTEGRATED"):
+        headline = "CLOSED"
+    # Verdicts belong in detail; keep the established lifecycle spelling.
+    if headline.startswith(ALL_PHASES_COMPLETE + " · REVIEW "):
+        headline = ALL_PHASES_COMPLETE
+    manual = record.get("mode") == "MANUAL" or record.get("control_mode") == "MANUAL"
+    words = (["MANUAL"] if manual and headline != "MANUAL" else []) + [headline]
+    if record.get("archived"):
+        words.append("ARCHIVED")
+    return " ".join(words), observed["headline_reason"]
 
 
 def job_view(document, job, *, labels=None):

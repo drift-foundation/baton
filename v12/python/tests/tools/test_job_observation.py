@@ -1273,7 +1273,8 @@ class AFrozenReviewWithoutAReportIsBlocked(unittest.TestCase):
             opened = "\n".join(session.frame(24, 120).lines)
         for text in (painted, opened):
             self.assertIn("BLOCKED", text)
-            self.assertIn("Review held: review report missing", text)
+        self.assertNotIn("Review held: review report missing", painted)
+        self.assertIn("Review held: review report missing", opened)
         self.assertIn("review          held", opened)
 
     def test_the_hold_survives_its_runtime_stopping_on_every_surface(self):
@@ -1301,8 +1302,10 @@ class AFrozenReviewWithoutAReportIsBlocked(unittest.TestCase):
                     opened = "\n".join(session.frame(24, 120).lines)
                 for text in (status, listed, detail, painted, opened):
                     self.assertIn("BLOCKED", text)
-                    self.assertIn("Review held: review report missing", text)
                     self.assertNotIn("UNKNOWN", text)
+                self.assertNotIn("Review held: review report missing", painted)
+                for text in (status, listed, detail, opened):
+                    self.assertIn("Review held: review report missing", text)
                 self.assertIn("review          " + row, opened)
         # A stopped review that never froze is no hold; genuine parallel work still leads.
         doc = self.job({"disposition": "unable", "review_report": "missing"})
@@ -1855,8 +1858,13 @@ class AllPhasesCompleteShowsOnlyItsOwnVerdict(unittest.TestCase):
                 view = model.job_view(doc, doc["jobs"][0])
                 self.assertEqual(view["headline"], "ALL PHASES COMPLETE · REVIEW ACCEPTED")
                 self.assertIn("Job closure has not been recorded", view["headline_reason"])
-                for text in self.surfaces(doc):
+                status, listed, detail, tui_list, tui_detail = self.surfaces(doc)
+                for text in (status, listed, detail, tui_list, tui_detail):
                     self.assertNotIn("READY FOR INTEGRATION", text)
+                    self.assertIn("ALL PHASES COMPLETE", text)
+                self.assertNotIn("REVIEW ACCEPTED", tui_list)
+                for text in (status, listed, detail, tui_detail):
+                    self.assertIn("REVIEW ACCEPTED", text)
 
     def test_M386415_after_the_owner_records_6540775d_reads_DONE_everywhere_with_the_verdict_still_readable(self):
         for publish in (True, False):
@@ -1868,8 +1876,11 @@ class AllPhasesCompleteShowsOnlyItsOwnVerdict(unittest.TestCase):
                 self.assertIn("Integrated as 6540775d5f29bea86f71756486c092be9d0a3ccd from accepted candidate 340f8674", view["headline_reason"])
                 self.assertEqual(view["review_verdict"], self.VERDICT if publish else None)
                 self.assertEqual([phase["state"] for phase in view["phases"]], ["completed", "completed"])
-                for text in self.surfaces(doc):
+                status, listed, detail, tui_list, tui_detail = self.surfaces(doc)
+                for text in (status, listed, detail, tui_list, tui_detail):
                     self.assertIn("DONE", text)
+                self.assertNotIn("6540775d5f29bea86f71756486c092be9d0a3ccd", tui_list)
+                for text in (status, listed, detail, tui_detail):
                     self.assertIn("6540775d5f29bea86f71756486c092be9d0a3ccd", text)
 
     # W386746 (owner ruling 2026-11-28): the owner's FINAL decision not to integrate the accepted candidate.
@@ -1901,7 +1912,9 @@ class AllPhasesCompleteShowsOnlyItsOwnVerdict(unittest.TestCase):
             self.assertNotIn("READY FOR INTEGRATION", text)
             self.assertNotIn("DONE", text)
         status_text, monitor_list, detail, tui_list, tui_detail = self.surfaces(doc)
-        for text in (status_text, detail, tui_list, tui_detail):
+        self.assertNotIn("340f867479024e6dcffec92345a2dfc5d0263189", tui_list)
+        self.assertNotIn("Probe only; the owner keeps main unchanged.", tui_list)
+        for text in (status_text, detail, tui_detail):
             self.assertIn("340f867479024e6dcffec92345a2dfc5d0263189", text)
             self.assertIn("Probe only; the owner keeps main unchanged.", text)
         self.assertEqual(doc, before, "interpretation must be pure")

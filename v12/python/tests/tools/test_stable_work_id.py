@@ -69,7 +69,7 @@ class CapturedAnnotationsSurviveNomination(StableWorkIdCase):
     def test_annotations_by_compact_id_then_nomination_keeps_them_uncopied(self):
         receipt = self.captures[1]
         self.assertEqual(receipt["display_id"], self.compact)
-        self.assertRegex(self.compact, r"\AW[1-9][0-9]*\Z")
+        self.assertRegex(self.compact, r"\A[A-Z0-9]{3}\Z")
         store, _ = self.rows()
         self.assertEqual(submission.job_rows(store), [])
 
@@ -167,8 +167,8 @@ class CapturedAnnotationsSurviveNomination(StableWorkIdCase):
                 operation_id=receipt["operation_id"])
             self.assertEqual(json.dumps(replayed, sort_keys=True),
                              json.dumps(receipt, sort_keys=True))
-            # A later capture that shares the leading digits extends ITS OWN
-            # spelling; the existing Work keeps the ID the operator wrote down.
+            # Shared canonical decimal prefixes get distinct fixed-width IDs;
+            # the existing reference remains unchanged.
             decimal = receipt["work_id"].split("-W", 1)[1]
             shared = uuid.UUID(int=int((decimal[:6] + "5" * 38)[:38]), version=4)
             added = authority.capture_work(
@@ -176,7 +176,7 @@ class CapturedAnnotationsSurviveNomination(StableWorkIdCase):
                 display_name="Colliding", objective="Collides on purpose",
                 labels=[], operation_id=str(shared))
             self.assertNotEqual(added["display_id"], receipt["display_id"])
-            self.assertTrue(added["display_id"].startswith("W" + decimal[:4]))
+            self.assertEqual(len(added["display_id"]), 3)
             self.assertEqual(authority.work_display_id(receipt["work_id"]),
                              receipt["display_id"])
         said = self.annotate("tags", work="W99999999999", expected=2)
@@ -207,26 +207,26 @@ class TheCompactIdLeadsEveryPresentation(StableWorkIdCase):
         painted = session.frame(24, 160)
         line = painted.lines[painted.selected]
         # FIRST on the row: the selection mark, then the compact Work ID.
-        self.assertTrue(line.startswith("> " + self.compact + " " + row["display_name"] + " |"), line)
+        self.assertTrue(line.startswith("> " + self.compact + " " + row["display_name"]), line)
         # A 60-column terminal cuts the tail, never the leading ID.
         narrow = session.frame(8, 60)
         self.assertTrue(narrow.lines[narrow.selected].startswith("> " + self.compact), narrow.lines)
         self.assertLessEqual(max(len(one) for one in narrow.lines), 60)
         session.key("open")
         painted = session.frame(24, 200)
-        self.assertTrue(painted.lines[0].startswith(self.compact + " " + row["display_name"] + " |"), painted.lines[0])
+        self.assertTrue(painted.lines[0].startswith(self.compact + " " + row["display_name"]), painted.lines[0])
         self.assertIn("Work ID: " + self.compact, "\n".join(painted.lines))
         session.key("back")
 
         # Through nomination: the Work's row becomes the Job's, the compact
-        # Work ID stays first and the Job UUID prefix follows as secondary.
+        # Work ID stays first and the Job UUID remains in detail.
         self.start()
         fed.next = self.snapshot_document()
         test_job_tui.read(session)
         self.assertEqual(session.state.job_id, self.job)
         painted = session.frame(24, 160)
         line = painted.lines[painted.selected]
-        self.assertTrue(line.startswith("> " + self.compact + " " + self.job[:3]), line)
+        self.assertTrue(line.startswith("> " + self.compact + " " + row["display_name"]), line)
         session.key("open")
         painted = session.frame(24, 200)
         self.assertTrue(painted.lines[0].startswith(self.compact + " "), painted.lines[0])
@@ -270,10 +270,224 @@ class TheCompactIdLeadsEveryPresentation(StableWorkIdCase):
         while session.state.job_id != target:
             session.key("down")
         painted = session.frame(24, 160)
-        self.assertTrue(painted.lines[painted.selected].startswith("> " + "".ljust(3) + " " + self.captures[1]["display_name"] + " |"))
+        self.assertTrue(painted.lines[painted.selected].startswith("> " + "".ljust(3) + " " + self.captures[1]["display_name"]))
         session.key("open")
         self.assertIn("Work ID: none (written by an earlier producer)",
                       "\n".join(session.frame(24, 200).lines))
+
+
+class ThreeCharacterLegacyIndex(StableWorkIdCase):
+    """Pre-734 schema and mixed issued references; real stores and publisher.
+
+    Only the installer's frozen-runtime identity and provider/engine boundaries
+    use the existing deterministic installed fixture. No live instance is used.
+    """
+    def setUp(self):
+        from unittest import mock
+        from baton_v12.authority import store as authority_store, display
+        from tests.tools import test_parked_work_nomination as nomination
+        old_schema = authority_store.SCHEMA.split('CREATE TABLE IF NOT EXISTS work_display')[0]
+        fixed = iter(uuid.UUID(value) for value in (
+            '10000000-0000-4000-8000-000000000001',
+            '10000000-0000-4000-8000-000000000002',
+            '20000000-0000-4000-8000-000000000001'))
+        with mock.patch.object(authority_store, 'SCHEMA', old_schema), mock.patch.object(nomination, 'uuid4', lambda: next(fixed)):
+            super().setUp()
+            # The same pre-734 store already holds a nominated, archived Job.
+            self.start()
+            self.owner_command('take-manual-control', operation='legacy-manual')
+            self.owner_command('close-job', operation='legacy-close', comment='Historical reason retained')
+            self.owner_command('archive-job', operation='legacy-archive')
+        self.archived_job = self.job
+        # A prior compact-ID producer added its table and issued these aliases.
+        # Include a previously issued three-character ID and overlapping longer
+        # aliases. No historical receipt is rewritten during the upgrade.
+        old_compact_schema = authority_store.SCHEMA.split('CREATE TABLE IF NOT EXISTS work_short_id')[0]
+        aliases = iter(('000', 'W12', 'W1234', 'W12345'))
+        def legacy_assign(core, work_id, at):
+            alias = next(aliases)
+            core._store.run('INSERT INTO work_display VALUES (?, ?, ?)', work_id, alias, at)
+            return alias
+        with mock.patch.object(authority_store, 'SCHEMA', old_compact_schema), mock.patch.object(display, 'assign', legacy_assign):
+            with Authority.open(self.owned['authority_store']) as authority:
+                for index, title in enumerate(('Exact title', 'Exact title', 'Work title', 'Legacy tail'), 3):
+                    self.captures.append(authority.capture_work(self.owner, project_uuid=self.creation_project,
+                        source=self.source, display_name=title, objective='Full objective for ' + title,
+                        labels=['backlog'], operation_id=f'10000000-0000-4000-8000-{index:012d}'))
+                authority.add_prerequisite(self.owner, work_id=self.captures[4]['work_id'],
+                    requires=self.captures[5]['work_id'], operation_id='30000000-0000-4000-8000-000000000001')
+        self.before = self.snapshot_document()
+
+    def owner_command(self, verb, **options):
+        from tools import job_manager
+        argv = [verb, '--instance', self.selector, '--job', self.job]
+        for key, value in options.items():
+            argv.extend(['--' + key.replace('_', '-'), value])
+        out = io.StringIO()
+        self.assertEqual(job_manager.main(argv, stream=out), 0, out.getvalue())
+        return json.loads(out.getvalue())
+
+    def published_session(self, document):
+        import subprocess
+        from tools import stack
+        settings = {'BATON_V12_JOB_STORE': self.owned['job_store'],
+                    'BATON_V12_CONTROL_STORE': self.owned['control_store'],
+                    'BATON_V12_AUTHORITY_UUID': self.owned['authority_uuid']}
+        # Transport boundary only: publisher consumes the real store projection.
+        def manager_status(argv, **kwargs):
+            self.assertIn('status', argv)
+            return subprocess.CompletedProcess(argv, 0, json.dumps(document), '')
+        self.assertTrue(stack.publish_once(self.root, settings, runner=manager_status))
+        session = job_tui.Session(lambda: stack.snapshot_path(self.root).read_bytes())
+        self.addCleanup(session.close)
+        test_job_tui.read(session)
+        session.key('archive-filter')
+        session.key('archive-filter')
+        return session
+
+    def test_upgrade_replay_restart_nomination_archive_and_subsequent_capture(self):
+        import os
+        import subprocess
+        import sys
+        old_receipts = json.loads(json.dumps(self.captures))
+        # Read-only publication left the old store unmigrated.
+        self.assertIsNone(self.before['works'][0]['display_id'])
+        upgraded = self.command(['upgrade-display-ids', '--instance', self.selector])
+        self.assertEqual(self.command(['upgrade-display-ids', '--instance', self.selector]), upgraded)
+        with Authority.open(self.owned['authority_store']) as authority:
+            assigned = {one['work_id']: authority.work_display_id(one['work_id']) for one in self.captures}
+            self.assertEqual(len(set(assigned.values())), len(assigned))
+            self.assertTrue(all(len(value) == 3 for value in assigned.values()))
+            self.assertEqual(assigned[self.captures[2]['work_id']], '000')
+            self.assertEqual(assigned[self.captures[3]['work_id']], 'W12')
+            for old in old_receipts:
+                if old['display_id']:
+                    self.assertEqual(authority.resolve_work(old['display_id']), old['work_id'])
+                self.assertEqual(authority.resolve_work(assigned[old['work_id']]), old['work_id'])
+                self.assertEqual(authority.resolve_work(old['work_id']), old['work_id'])
+                replay = authority.capture_work(self.owner, project_uuid=self.creation_project,
+                    source=self.source, display_name=old['display_name'], objective=old['objective'],
+                    labels=['backlog'], operation_id=old['operation_id'])
+                self.assertEqual(replay, old)
+        # Restart in another interpreter, not only another handle.
+        code = 'from baton_v12.authority import Authority; import json,sys\nwith Authority.open(sys.argv[1]) as a: print(json.dumps({w:a.work_display_id(w) for w in json.loads(sys.argv[2])}))'
+        replayed = subprocess.run([sys.executable, '-c', code, self.owned['authority_store'], json.dumps(list(assigned))],
+                                  check=True, text=True, capture_output=True)
+        self.assertEqual(json.loads(replayed.stdout), assigned)
+        after = self.snapshot_document()
+        # Exercise the publisher command/dispatcher too, against these stores.
+        # Only runtime observation is simulated: there are no admitted attempts.
+        from tools import stack, bootstrap
+        settings = {'BATON_V12_JOB_STORE': self.owned['job_store'],
+                    'BATON_V12_CONTROL_STORE': self.owned['control_store'],
+                    'BATON_V12_AUTHORITY_UUID': self.owned['authority_uuid'],
+                    'BATON_V12_STAGE_EXECUTION_CONFIG': bootstrap.layout(self.state)['configuration']}
+        from types import SimpleNamespace
+        from unittest import mock
+        from tools import stack_command
+        def manager_command(argv, **kwargs):
+            out, errors = io.StringIO(), io.StringIO()
+            observer = SimpleNamespace(observe_exchange=lambda stage: None, observe_integration=lambda stage: None)
+            with mock.patch('tools.stage_execution.observing_factory', return_value=observer), contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
+                code = stack_command.main(argv[argv.index('manager'):])
+            return subprocess.CompletedProcess(argv, code, out.getvalue(), errors.getvalue())
+        self.assertTrue(stack.publish_once(self.root, settings, runner=manager_command))
+        actual = json.loads(stack.snapshot_path(self.root).read_text())
+        self.assertEqual({work['work_id']: work['display_id'] for work in actual['works']}, assigned)
+        live_reader = job_tui.Session(job_tui.source_from(stack.snapshot_path(self.root)))
+        self.addCleanup(live_reader.close)
+        test_job_tui.read(live_reader)
+        self.assertEqual(len(live_reader.view.jobs), len(self.captures) - 1)
+        session = self.published_session(after)
+        frames = []
+        for columns in (60, 80, 200):
+            painted = session.frame(30, columns)
+            blocks, _, _ = job_tui._list_blocks(session.state, session.view, columns)
+            self.assertEqual(len(blocks), len(self.captures))
+            self.assertTrue(all(len(block) == 1 for block in blocks))
+            lines = [block[0] for block in blocks]
+            self.assertEqual(len({line.index(' | ') for line in lines}), 1)
+            for line, (_, seen, record) in zip(lines, session.view.jobs):
+                self.assertEqual(line[2:5], seen['work_display'])
+                title = seen.get('work_name') or record.get('display_name')
+                self.assertTrue(line[6:].startswith(title), line)
+                self.assertNotIn('Historical reason', line)
+                self.assertNotIn(self.archived_job, line)
+                self.assertNotIn(record.get('work_id', self.archived_job), line)
+                self.assertLessEqual(len(line), columns)
+            frames.append(f'AFTER {columns} columns\n' + '\n'.join(lines))
+        for old in old_receipts:
+            for query in (old['display_name'], old['work_id'], assigned[old['work_id']], *([old['display_id']] if old['display_id'] else [])):
+                hits = job_tui.search_hits(session.view, query)
+                target = self.archived_job if old == old_receipts[1] else (self.owned['authority_uuid'], old['work_id'])
+                self.assertIn(target, hits)
+        session.filter(self.creation_project)
+        session.key('labels'); session.key('text:+backlog'); session.key('open')
+        self.assertIn((self.owned['authority_uuid'], self.captures[0]['work_id']), job_tui.search_hits(session.view, assigned[self.captures[0]['work_id']]))
+        session = self.published_session(after)
+        # Detail by selection retains the Job UUID, canonical Work and reason.
+        for _ in range(len(session.view.jobs)):
+            if session.state.job_id == self.archived_job:
+                break
+            session.key('down')
+        self.assertEqual(session.state.job_id, self.archived_job)
+        session.key('open')
+        detail = '\n'.join(session.frame(40, 220).lines)
+        self.assertIn(self.archived_job, detail)
+        self.assertIn(self.captures[1]['work_id'], detail)
+        self.assertIn('Historical reason retained', detail)
+        # All identifiers and the complete reason remain reachable at minimum
+        # terminal size through the normal detail scrolling keys.
+        narrow = []
+        for _ in range(100):
+            narrow.extend(session.frame(8, 60).lines)
+            session.key('down')
+        self.assertIn(self.archived_job, '\n'.join(narrow))
+        self.assertIn(self.captures[1]['work_id'], '\n'.join(narrow))
+        self.assertIn('Historical reason retained', ''.join(line[6:] for line in narrow if line.startswith('      ')))
+        session.key('back')
+        target = (self.owned['authority_uuid'], self.captures[4]['work_id'])
+        for _ in range(len(session.view.jobs)):
+            if session.state.job_id == target:
+                break
+            session.key('down')
+        self.assertEqual(session.state.job_id, target)
+        session.key('open')
+        work_detail = '\n'.join(session.frame(40, 220).lines)
+        self.assertIn(self.captures[5]['work_id'], work_detail)
+        self.assertIn('Prerequisites:', work_detail)
+        session.key('back')
+        # Nominate a previously parked Work BY its upgraded ID.
+        self.job = '20000000-0000-4000-8000-000000000002'
+        self.start(work=assigned[self.captures[0]['work_id']], request_file=str(Path(self.root, 'second.json')))
+        self.owner_command('take-manual-control', operation='second-manual')
+        with Authority.open(self.owned['authority_store']) as authority:
+            fresh = authority.capture_work(self.owner, project_uuid=self.creation_project,
+                source=self.source, display_name='Later', objective='Later', labels=[],
+                operation_id='10000000-0000-4000-8000-000000000009')
+            self.assertNotIn(fresh['display_id'], assigned.values())
+            self.assertEqual(len(fresh['display_id']), 3)
+            self.assertEqual({work: authority.work_display_id(work) for work in assigned}, assigned)
+        nominated = self.published_session(self.snapshot_document())
+        row = nominated.view.job(self.job)
+        self.assertEqual(row[1]['work_display'], assigned[self.captures[0]['work_id']])
+        self.assertIn('MANUAL', row[1]['labelled_headline'])
+        for columns in (60, 80, 200):
+            blocks, _, _ = job_tui._list_blocks(nominated.state, nominated.view, columns)
+            self.assertEqual(len(blocks), len(self.captures) + 1)
+            self.assertTrue(all(len(block) == 1 for block in blocks))
+            self.assertEqual(len({block[0].index(' | ') for block in blocks}), 1)
+            for block, (_, seen, _) in zip(blocks, nominated.view.jobs):
+                self.assertEqual(block[0][2:5], seen['work_display'])
+                self.assertNotIn(self.job, block[0])
+        self.assertEqual(nominated.view.job(self.archived_job)[1]['work_display'], assigned[self.captures[1]['work_id']])
+        # Retain optional portable fixture exports for before/after evidence.
+        if os.environ.get('BATON_THREE_CHAR_FIXTURE'):
+            Path(os.environ['BATON_THREE_CHAR_FIXTURE']).write_text(json.dumps(dict(before=self.before, after=after), indent=2) + '\n')
+        if os.environ.get('BATON_THREE_CHAR_FRAMES'):
+            before_session = self.published_session(self.before)
+            before_lines = [block[0] for block in job_tui._list_blocks(before_session.state, before_session.view, 200)[0]]
+            Path(os.environ['BATON_THREE_CHAR_FRAMES']).write_text('LEGACY REFERENCES (current renderer, before store upgrade)\n' + '\n'.join(before_lines) + '\n\n' + '\n\n'.join(frames) + '\n')
 
 
 if __name__ == "__main__":

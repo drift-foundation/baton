@@ -6,13 +6,12 @@ There is no fake authority and no second journal. No deployment, no engine,
 no provider, no network, no model.
 
 WHAT IS PROVED, in the task's own words: each Work gets a compact unique
-operator-facing Work ID when it is created; a later collision extends the
-LATER Work's spelling and never renames an existing one; the compact spelling
+operator-facing Work ID when it is created; a later collision allocates another
+three-character reference and never renames an existing one; the compact spelling
 is accepted wherever this authority takes a Work reference and resolves by
 exact match, never by prefix guessing; threads, discussion and tags belong to
 the Work from capture, work by the compact ID while the Work is parked, and
-none of them nominates, schedules or changes phase; and a store an earlier
-producer wrote keeps every full identity readable with no invented compact ID.
+none of them nominates, schedules or changes phase; and a read-only legacy store stays unchanged until a writable upgrade.
 """
 
 import json
@@ -25,7 +24,7 @@ from unittest import mock
 from baton_v12.authority import Authority, Refusal, V12
 from baton_v12.authority import store as store_module
 from baton_v12.authority.catalog import _Owner
-from baton_v12.authority.display import MIN_DIGITS
+from baton_v12.authority import display
 from baton_v12.authority import tags as work_tags
 
 AUTHORITY = "0123456789abcdef0123456789abcdef"
@@ -74,7 +73,7 @@ class TheCompactIdIsAssignedAtCapture(DisplayCase):
     def test_capture_assigns_and_the_receipt_projection_and_replay_agree(self):
         operation = operation_with_decimal_prefix("1846")
         receipt = self.capture("A", operation)
-        self.assertTrue(receipt["display_id"].startswith("W" + "1846"[:MIN_DIGITS]))
+        self.assertEqual(receipt["display_id"], "000")
         projected = self.authority.project_work(receipt["work_id"])
         self.assertEqual(projected["display_id"], receipt["display_id"])
         self.assertEqual(self.authority.work_display_id(receipt["work_id"]),
@@ -87,22 +86,22 @@ class TheCompactIdIsAssignedAtCapture(DisplayCase):
     def test_every_creation_path_assigns_one_not_only_capture(self):
         made = self.authority.create_work("01234567-W905", "impl", contract=V12,
                                           operation_id="direct-create")
-        self.assertEqual(made["display_id"], "W905")
-        self.assertEqual(self.authority.resolve_work("W905"), "01234567-W905")
+        self.assertEqual(made["display_id"], "000")
+        self.assertEqual(self.authority.resolve_work("000"), "01234567-W905")
 
-    def test_a_later_collision_extends_the_later_work_and_renames_nothing(self):
+    def test_shared_decimal_prefixes_get_unique_fixed_width_references(self):
         first = self.capture("A", operation_with_decimal_prefix("1846"))
-        self.assertEqual(first["display_id"], "W1846")
+        self.assertEqual(first["display_id"], "000")
         second = self.capture("B", operation_with_decimal_prefix("18467"))
-        self.assertEqual(second["display_id"], "W18467")
+        self.assertEqual(second["display_id"], "001")
         third = self.capture("C", operation_with_decimal_prefix("184677"))
-        self.assertEqual(third["display_id"], "W184677")
+        self.assertEqual(third["display_id"], "002")
         # The earlier assignments are untouched by every later arrival.
         for receipt in (first, second):
             self.assertEqual(self.authority.work_display_id(receipt["work_id"]),
                              receipt["display_id"])
-        self.assertEqual(self.authority.resolve_work("W1846"), first["work_id"])
-        self.assertEqual(self.authority.resolve_work("W18467"), second["work_id"])
+        self.assertEqual(self.authority.resolve_work("000"), first["work_id"])
+        self.assertEqual(self.authority.resolve_work("001"), second["work_id"])
 
     def test_concurrent_clients_never_share_or_rename_a_compact_id(self):
         """Two handles on one store, interleaved like two racing captures."""
@@ -119,18 +118,28 @@ class TheCompactIdIsAssignedAtCapture(DisplayCase):
                 self.assertEqual(self.authority.work_display_id(receipt["work_id"]),
                                  receipt["display_id"])
 
-    def test_the_full_decimal_fallback_disambiguates_without_renaming(self):
+    def test_same_decimal_as_existing_prefix_does_not_rename(self):
         taken = self.capture("A", operation_with_decimal_prefix("1846"))
-        self.assertEqual(taken["display_id"], "W1846")
+        self.assertEqual(taken["display_id"], "000")
         # A Work whose ENTIRE decimal is the taken spelling cannot extend a
         # prefix; the counted suffix keeps capture working and renames nothing.
         made = self.authority.create_work("01234567-W1846", "impl", contract=V12,
                                           operation_id="exhausted-decimal")
-        self.assertEqual(made["display_id"], "W1846-2")
-        self.assertEqual(self.authority.resolve_work("W1846"), taken["work_id"])
-        self.assertEqual(self.authority.resolve_work("W1846-2"), "01234567-W1846")
+        self.assertEqual(made["display_id"], "001")
+        self.assertEqual(self.authority.resolve_work("000"), taken["work_id"])
+        self.assertEqual(self.authority.resolve_work("001"), "01234567-W1846")
         self.assertEqual(self.authority.resolve_work("01234567-W1846"),
                          "01234567-W1846")
+
+    def test_exhaustion_rolls_back_capture_instead_of_extending_or_reusing(self):
+        first = self.capture("Only reference")
+        with mock.patch.object(display, "ALPHABET", "0"):
+            with self.assertRaisesRegex(Refusal, "space exhausted"):
+                self.capture("Cannot assign", operation_with_decimal_prefix("2046"))
+        self.assertEqual(self.authority.work_display_id(first["work_id"]), "000")
+        # The refused creation left no receipt or Work behind; normal retry works.
+        retry = self.capture("Cannot assign", operation_with_decimal_prefix("2046"))
+        self.assertEqual(retry["display_id"], "001")
 
 
 class Resolution(DisplayCase):
@@ -138,15 +147,15 @@ class Resolution(DisplayCase):
         receipt = self.capture("A", operation_with_decimal_prefix("1846"))
         self.assertEqual(self.authority.resolve_work(receipt["work_id"]),
                          receipt["work_id"])
-        self.assertEqual(self.authority.resolve_work("W1846"), receipt["work_id"])
+        self.assertEqual(self.authority.resolve_work("000"), receipt["work_id"])
         with self.assertRaisesRegex(Refusal, "no Work carries the compact"):
             self.authority.resolve_work("W9999999")
         # Exact match, never prefix search: a shorter spelling of an assigned
         # ID is an unknown reference, not an abbreviation of one.
         longer = self.capture("B", operation_with_decimal_prefix("2046"))
-        self.assertEqual(longer["display_id"], "W2046")
-        with self.assertRaisesRegex(Refusal, "no Work carries the compact"):
-            self.authority.resolve_work("W204")
+        self.assertEqual(longer["display_id"], "001")
+        with self.assertRaises(Refusal):
+            self.authority.resolve_work("00")
         for malformed in ("", "1846", "W", "W01", "w1846", "work-1846", None, 7):
             with self.assertRaises(Refusal):
                 self.authority.resolve_work(malformed)
@@ -294,20 +303,29 @@ class AnEarlierProducersStore(unittest.TestCase):
             self.assertEqual(authority.resolve_work("01234567-W905"),
                              "01234567-W905")
             with self.assertRaisesRegex(Refusal, "earlier store keeps only"):
-                authority.resolve_work("W905")
+                authority.resolve_work("000")
             held = authority.work_discussion("01234567-W905")
             self.assertEqual((held["threads"], held["posts"]), ([], []))
             self.assertEqual(authority.work_tags("01234567-W905")["tags"], [])
 
-    def test_a_writable_reopen_assigns_to_new_works_and_renames_no_old_one(self):
-        with Authority.open(self.store) as authority:
+    def test_interrupted_upgrade_rolls_back_schema_and_mappings(self):
+        with mock.patch.object(display, "_available", return_value=iter(())):
+            with self.assertRaisesRegex(Refusal, "space exhausted"):
+                Authority.open(self.store)
+        with Authority.open_readonly(self.store) as authority:
             self.assertIsNone(authority.work_display_id("01234567-W905"))
+            self.assertEqual(authority.project_work("01234567-W905")["work_id"], "01234567-W905")
+        with Authority.open(self.store) as authority:
+            self.assertEqual(authority.work_display_id("01234567-W905"), "000")
+
+    def test_writable_upgrade_assigns_legacy_and_new_works(self):
+        with Authority.open(self.store) as authority:
+            self.assertEqual(authority.work_display_id("01234567-W905"), "000")
             fresh = authority.create_work("01234567-W906", "impl", contract=V12,
                                           operation_id="fresh-create")
-            self.assertEqual(fresh["display_id"], "W906")
-            self.assertIsNone(authority.work_display_id("01234567-W905"))
-            with self.assertRaisesRegex(Refusal, "no Work carries the compact"):
-                authority.resolve_work("W905")
+            self.assertEqual(fresh["display_id"], "001")
+            self.assertEqual(authority.work_display_id("01234567-W905"), "000")
+            self.assertEqual(authority.resolve_work("000"), "01234567-W905")
 
 
 if __name__ == "__main__":

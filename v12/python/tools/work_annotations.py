@@ -56,6 +56,9 @@ def main(argv=None, *, stream=None):
                              help="retained UUIDv4 operation identity; an exact "
                                   "retry replays, changed operands collide")
 
+    upgrade = verbs.add_parser("upgrade-display-ids", help="assign stable three-character references to the existing backlog")
+    upgrade.add_argument("--instance", required=True)
+
     opening = verbs.add_parser("open-thread", help="open one named discussion thread on one Work")
     shared(opening, acting=True)
     opening.add_argument("--thread", required=True)
@@ -102,7 +105,11 @@ def main(argv=None, *, stream=None):
         owner = project_catalog._authenticate(selector, taken.instance)
         with Authority.open(places["authority_store"],
                             expected_authority_uuid=selector["authority_uuid"]) as authority:
-            if taken.verb == "open-thread":
+            if taken.verb == "upgrade-display-ids":
+                say({"authority_uuid": selector["authority_uuid"], "works": [
+                    {"work_id": work["work_id"], "display_id": work["display_id"]}
+                    for work in authority.work_snapshot()["works"]]})
+            elif taken.verb == "open-thread":
                 say(authority.open_work_thread(owner, work=taken.work, thread=taken.thread,
                                                operation_id=taken.operation_id))
             elif taken.verb == "post":

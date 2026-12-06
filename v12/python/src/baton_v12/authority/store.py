@@ -698,6 +698,8 @@ def _apply_schema(connection):
     # was constructed with.
     if statement.strip():
         raise Refusal("the authority schema ends with an incomplete statement")
+    from .display import backfill
+    backfill(connection)
 
 
 def _write_meta(connection, key, value):

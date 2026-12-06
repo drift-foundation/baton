@@ -319,7 +319,7 @@ def main(argv=None):
         from tools import work_show
         return work_show.main(argv[1:])
     if argv and argv[0] in ("open-thread", "post", "discussion",
-                            "tag-work", "untag-work", "tags"):
+                            "tag-work", "untag-work", "tags", "upgrade-display-ids"):
         from tools import work_annotations
         return work_annotations.main(argv)
     parser = argparse.ArgumentParser(

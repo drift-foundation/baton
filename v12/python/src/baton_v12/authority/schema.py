@@ -771,10 +771,8 @@ CREATE TABLE IF NOT EXISTS work_prerequisite (
 CREATE UNIQUE INDEX IF NOT EXISTS work_prerequisite_active ON work_prerequisite(dependent, prerequisite) WHERE removal IS NULL;
 """
 
-# The compact operator-facing Work ID, assigned once with the Work row and
-# never renamed: a later capture that would collide takes a longer spelling
-# instead (`authority/display.py`). Works from a store written before this
-# table have no row and keep their full canonical identity; nothing backfills.
+# Issued compact references and historical aliases remain immutable. Current
+# index references live in work_short_id below; writable open backfills them.
 SCHEMA += """
 CREATE TABLE IF NOT EXISTS work_display (
     work_id TEXT PRIMARY KEY REFERENCES work(work_id),
@@ -814,5 +812,13 @@ CREATE TABLE IF NOT EXISTS work_tag (
     value TEXT NOT NULL,
     at TEXT NOT NULL,
     PRIMARY KEY (work_id, key)
+);
+"""
+
+# Stable three-character index reference; work_display retains issued aliases.
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS work_short_id (
+    work_id TEXT PRIMARY KEY REFERENCES work(work_id),
+    display_id TEXT NOT NULL UNIQUE CHECK(length(display_id) = 3)
 );
 """
