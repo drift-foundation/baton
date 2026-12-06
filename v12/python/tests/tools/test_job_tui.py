@@ -1367,6 +1367,53 @@ class ParkedVisibility(test_connected_creation.ConnectedCreationCase):
 
 
 class WorkIdentity(Case):
+    def test_parked_titles_are_literal_on_initial_read_and_refresh(self):
+        from baton_v12.job_manager import work_views, project_views
+        works = [dict(authority_uuid='authority', work_id=f'work-{i}', display_name=name,
+                      phase='parked', labels=['focus'],
+                      project_binding=dict(schema=project_views.SCHEMA, state='unassigned', project_id=None))
+                 for i, name in enumerate(('Stored title', 'Work planning', 'Work'))]
+        doc = dict(document(), works=works[:1],
+                   work_read=dict(schema=work_views.SCHEMA, state='available', observed_at=NOW))
+        original = copy.deepcopy(works)
+        session = self.session(doc)
+        read(session)
+        self.assertTrue(self.selected_line(session)[6:].startswith('Stored title |'))
+        identity = session.state.job_id
+        self.fed.next = dict(doc, works=works)
+        read(session)
+        self.assertEqual(session.state.job_id, identity)
+        session.filter('unassigned')
+        session.key('labels')
+        session.key('text:+focus')
+        session.key('open')
+        for work in works:
+            with self.subTest(title=work['display_name']):
+                session.key('search')
+                session.key('text:' + work['work_id'])
+                session.key('open')
+                session.key('next')
+                self.assertEqual(session.state.job_id, ('authority', work['work_id']))
+                self.assertTrue(self.selected_line(session)[6:].startswith(work['display_name'] + ' |'))
+                self.assertIn('PARKED', self.selected_line(session))
+                session.key('back')  # clear search
+                session.key('search')
+                session.key('text:' + work['display_name'])
+                session.key('open')
+                for _ in works:
+                    if session.state.job_id == ('authority', work['work_id']):
+                        break
+                    session.key('next')
+                painted = session.frame(24, 200)
+                self.assertTrue(any(painted.lines[row][start:end] == work['display_name']
+                                    for row, start, end in painted.highlights))
+                session.key('back')
+                session.key('open')
+                self.assertTrue(session.frame(24, 200).lines[0].startswith(work['display_name'] + ' |'))
+                self.assertIn(work['work_id'], self.text(session))
+                session.key('back')
+        self.assertEqual(works, original)
+
     def test_duplicate_names_reordering_old_schema_and_launch_filters(self):
         from baton_v12.job_manager import work_views, project_views
         from unittest import mock
@@ -1379,7 +1426,7 @@ class WorkIdentity(Case):
         read(session)
         session.key('end')
         self.assertEqual(self.selected_line(session)[2:6], '    ')
-        self.assertTrue(self.selected_line(session)[6:].startswith('Work Same name'))
+        self.assertTrue(self.selected_line(session)[6:].startswith('Same name'))
         self.assertEqual(session.state.job_id, ('authority-b', 'same-work'))
         self.fed.next = dict(doc, works=list(reversed(works)))
         read(session)

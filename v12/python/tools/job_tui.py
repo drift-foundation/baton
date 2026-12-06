@@ -367,7 +367,7 @@ def _list_blocks(state, view, columns):
         # Each attribution column retains space even with a long Job name.
         portion = max(1, (available - 6) // 4)
         name_width = max(1, available - 6 - 2 * portion)
-        name = ("Work " if seen.get("kind") == "work" else "") + seen["job_name"]
+        name = seen["job_name"]
         suffix = " (" + str(job_id)[:8] + ")"
         if name.endswith(suffix) and len(name) > name_width and name_width > len(suffix):
             name = _cut(name[:-len(suffix)], name_width - len(suffix)) + suffix
@@ -377,8 +377,8 @@ def _list_blocks(state, view, columns):
         block = [_cut(mark + name + " " * gap + headline, columns)]
         if seen.get("kind") == "work":
             block.append(_cut("    " + held[2]["work_id"], columns))
-            highlights.extend((line_at, len(mark) + 5 + start, len(mark) + 5 + end)
-                              for start, end in occurrences(shown_name[5:], state.query))
+            highlights.extend((line_at, len(mark) + start, len(mark) + end)
+                              for start, end in occurrences(shown_name, state.query))
             highlights.extend((line_at + 1, 4 + start, 4 + end)
                               for start, end in occurrences(block[1][4:], state.query))
         if seen["headline_reason"]:
@@ -466,7 +466,7 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None):
             body, at, top, keys = [], None, 0, ABSENT_KEYS
         elif held[1].get('kind') == 'work':
             seen = held[1]
-            head = [_cut('Work ' + seen['job_name'] + ' | ' + seen['project_name'] + ' | ' + seen['team_name'] + '   ' + seen['headline'], columns), _cut(said, columns)]
+            head = [_cut(seen['job_name'] + ' | ' + seen['project_name'] + ' | ' + seen['team_name'] + '   ' + seen['headline'], columns), _cut(said, columns)]
             height = rows - len(head) - 1
             top = min(state.stage_line, max(0, len(seen['details']) - height))
             body = [_cut(line, columns) for line in seen['details'][top:top + height]]
