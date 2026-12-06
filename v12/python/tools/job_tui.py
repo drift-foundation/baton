@@ -316,6 +316,8 @@ def _list_blocks(state, view, columns):
         mark = "> " if job_id == state.job_id else "  "
         if job_id == state.job_id:
             selected = index
+        # Prefixes are display-only; selection and lookup retain the full identity.
+        mark += ("" if isinstance(job_id, tuple) else str(job_id)[:3]).ljust(3) + " "
         held = present.get(job_id)
         if held is None:
             blocks.append([_cut(mark + str(job_id) + ABSENT, columns)])

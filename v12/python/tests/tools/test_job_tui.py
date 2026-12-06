@@ -302,6 +302,46 @@ class PhaseRowWording(Case):
         self.assertIn("admission unknown", seen(document(job), "job-a")["phases"][0]["row_position"])
 
 
+class JobUuidColumn(Case):
+    def test_unique_duplicate_and_colliding_prefixes_keep_full_selection(self):
+        from baton_v12.job_manager import project_views
+        ids = ["abc11111-1111-4111-8111-111111111111", "abc22222-2222-4222-8222-222222222222", "def33333-3333-4333-8333-333333333333"]
+        jobs = [dict(queued_job(identity), display_name=name, project_binding=dict(
+            schema=project_views.SCHEMA, state="bound", project_id=project,
+            project_name=project, team_id="team", team_name="Team"))
+            for identity, name, project in zip(ids, ("Unique", "Duplicate", "Duplicate"), ("p", "q", "q"))]
+        doc = document(*jobs)
+        doc["project_catalog"] = dict(state="available", projects=[dict(project_uuid=p) for p in ("p", "q")])
+        session = self.session(doc)
+        read(session)
+        for columns in (60, 100, 160):
+            lines = self.painted(session, columns=columns).lines
+            for index, identity in enumerate(ids):
+                self.assertEqual(lines[3 + index][2:6], identity[:3] + " ")
+                self.assertTrue(lines[3 + index][6:].startswith(jobs[index]["display_name"]))
+        for identity in ids:
+            self.assertEqual(session.state.job_id, identity)
+            session.key("open")
+            self.assertEqual(session.state.job_id, identity)
+            self.assertEqual(session.state.stage_id, identity + "/implementation")
+            session.key("back")
+            session.key("down")
+        session.key("home")
+        session.key("down")
+        self.fed.next = dict(doc, jobs=list(reversed(jobs)))
+        read(session)
+        self.assertEqual(session.state.job_id, ids[1])
+        session.filter("q")
+        self.assertEqual(session.state.job_id, ids[1])
+        self.assertEqual(self.selected_line(session)[2:6], "abc ")
+        session.key("open")
+        self.assertEqual(session.state.stage_id, ids[1] + "/implementation")
+        session.key("back")
+        session.filter("p")
+        self.assertEqual(session.state.job_id, ids[0])
+        self.assertEqual(self.selected_line(session)[2:6], "abc ")
+
+
 class RecordedNames(creation_tests.CreationCase, Case):
     def test_ordinary_duplicate_names_reach_published_snapshot_and_keep_identity(self):
         name = "Repair the Jobs viewer"
@@ -331,6 +371,7 @@ class RecordedNames(creation_tests.CreationCase, Case):
         lines = self.painted(session).lines
         for index, job_id in enumerate(ordered):
             headline = seen(doc, job_id)["labelled_headline"]
+            self.assertEqual(lines[3 + index][2:6], job_id[:3] + " ")
             self.assertIn(job_id[:8], lines[3 + index])
             self.assertTrue(lines[3 + index].endswith(headline))
             self.assertIn("Fixture project", lines[3 + index])
@@ -363,7 +404,7 @@ class TheList(Case):
                 job = dict(queued_job("legacy-job"), display_name=name)
                 session = self.session(document(job))
                 read(session)
-                self.assertTrue(self.selected_line(session).startswith("> Unnamed (legacy-job) "))
+                self.assertTrue(self.selected_line(session).startswith("> leg Unnamed (legacy-job) "))
 
     def test_names_preserve_status_and_supplied_spacing(self):
         for job in (queued_job("one"), running_job("two"), held_job("three")):
@@ -376,7 +417,7 @@ class TheList(Case):
                     row = self.selected_line(session, columns=60)
                     self.assertTrue(row.endswith(seen(doc, job["job_id"])["labelled_headline"]))
                     if len(name) < 20:
-                        self.assertTrue(row.startswith("> " + name))
+                        self.assertTrue(row.startswith("> " + job["job_id"][:3] + " " + name))
 
     def test_case_01_one_row_per_job_with_headline_reason_and_counts(self):
         doc = document(running_job("job-run"), held_job("job-held"), queued_job("job-wait"))
@@ -386,8 +427,8 @@ class TheList(Case):
         headlines = {job_id: seen(doc, job_id) for job_id in ("job-run", "job-held", "job-wait")}
         self.assertEqual(sum(view["headline"] == job_tui.DECISION_NEEDED for view in headlines.values()), 1)
         self.assertIn("3 Jobs · 1 needs a decision", lines[0])
-        rows = [line for line in lines if line[2:].startswith("job-")]
-        self.assertEqual([row[2:].split()[0] for row in rows], ["job-run", "job-held", "job-wait"])
+        rows = [line for line in lines if line[6:].startswith("job-")]
+        self.assertEqual([row[6:].split()[0] for row in rows], ["job-run", "job-held", "job-wait"])
         for row, job_id in zip(rows, ("job-run", "job-held", "job-wait")):
             self.assertTrue(row.rstrip().endswith(headlines[job_id]["labelled_headline"]), row)
         reasons = [line.strip() for line in lines if line.startswith("    ")]
@@ -452,7 +493,7 @@ class TheList(Case):
             read(session)
             self.assertEqual(session.state.job_id, "job-b")
             line = self.selected_line(session, rows=10)
-            self.assertTrue(line.startswith("> job-b "), line)
+            self.assertTrue(line.startswith("> job job-b "), line)
 
     def test_case_05_a_vanished_job_is_one_line_and_never_stale_content(self):
         first = document(queued_job("job-a"), held_job("job-b"), queued_job("job-c"))
@@ -463,10 +504,10 @@ class TheList(Case):
         read(session)
         self.assertEqual(session.state.job_id, "job-b")
         text = self.text(session)
-        self.assertEqual(self.selected_line(session), "> job-b" + job_tui.ABSENT)
+        self.assertEqual(self.selected_line(session), "> job job-b" + job_tui.ABSENT)
         self.assertNotIn("DECISION NEEDED", text)
         self.assertNotIn(seen(first, "job-b")["headline_reason"], text)
-        rows = [line[2:].split()[0] for line in self.painted(session).lines if line[2:].startswith("job-")]
+        rows = [line[6:].split()[0] for line in self.painted(session).lines if line[6:].startswith("job-")]
         self.assertEqual(rows, ["job-a", "job-b", "job-c"])       # it keeps its place until the operator moves
         session.key("open")
         detail = self.painted(session).lines
@@ -882,7 +923,7 @@ class Keys(Case):
             painted = self.painted(session, rows, columns)
             self.assertEqual(len(painted.lines), rows)
             self.assertTrue(all(len(line) <= columns for line in painted.lines), (rows, columns))
-            self.assertTrue(painted.lines[painted.selected].startswith("> job-25 "), (rows, columns))
+            self.assertTrue(painted.lines[painted.selected].startswith("> job job-25 "), (rows, columns))
             self.assertEqual(session.state.job_id, "job-25")
         session.key("end")
         narrow = self.painted(session, 24, 60)
@@ -899,7 +940,7 @@ class Keys(Case):
         self.assertEqual(small.lines[0], "terminal too small: needs 60x8")
         self.assertIsNone(small.selected)
         self.assertTrue(self.painted(session, 24, 59).lines[0].startswith("terminal too small"))
-        self.assertTrue(self.selected_line(session, 24, 100).startswith("> job-01 "))
+        self.assertTrue(self.selected_line(session, 24, 100).startswith("> job job-01 "))
 
 
 def _terminal():
@@ -1337,6 +1378,8 @@ class WorkIdentity(Case):
         session = self.session(doc)
         read(session)
         session.key('end')
+        self.assertEqual(self.selected_line(session)[2:6], '    ')
+        self.assertTrue(self.selected_line(session)[6:].startswith('Work Same name'))
         self.assertEqual(session.state.job_id, ('authority-b', 'same-work'))
         self.fed.next = dict(doc, works=list(reversed(works)))
         read(session)
