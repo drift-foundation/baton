@@ -372,6 +372,23 @@ It requires Python dependencies and Git, but no daemon or live provider. Focused
 prepared-interpreter coverage is `tests.tools.test_owner_phase_start.PrelaunchDone`
 and the existing owner completion/dependency tests in `tools-pure`.
 
+### TUI Work search smoke
+
+`sh v12/python/verify-tui-work-search.sh` drives deterministic exported snapshots
+through the production TUI session and curses dispatcher. It covers filtered
+Work name/canonical ID searches, repeated highlights, offscreen next/previous
+navigation, refresh identity, no hits and clearing. Fixtures use private temporary
+roots and never write worker response files. No live services are used. Prepared
+coverage is `tests.tools.test_job_tui` in `tools-pure`.
+
+In the index, `/` opens search and Enter commits it. While a nonempty search is
+active, `n`/`p` navigate matching Works in display order with wraparound; Esc clears
+search while retaining filters. `/` edits the query (Backspace erases characters;
+Enter on an empty query also clears). `L` edits space-separated label filters,
+for example `+focus` or `+focus -waiting`; an empty label expression clears only
+that filter. Project and archive filters remain independent. Search is literal
+and case-insensitive, uses Work names and Work IDs, and never matches Job UUIDs.
+
 ### Exact nomination commit smoke
 
 `sh v12/python/verify-nomination-commit.sh` exercises installed owner admission,

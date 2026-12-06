@@ -261,7 +261,7 @@ class BackgroundRefresh(Case):
         for name in ("keypad", "timeout", "erase", "refresh"):
             getattr(screen, name).side_effect = on_ui
         screen.getmaxyx.side_effect = lambda: (on_ui() or (24, 100))
-        screen.getch.side_effect = getch
+        screen.get_wch.side_effect = getch
         screen.addnstr.side_effect = lambda *args: (on_ui(), painted.append(args[2]))
         try:
             with ExitStack() as patches:
@@ -1579,3 +1579,120 @@ class LargeSnapshots(unittest.TestCase):
             return b'r'
         self.terminal(['--project', 'large-project'], [(None, b'large-job-0001'),
             (b'G', b'large-job-0259'), (b'\n', b'evidence-15'), (refresh, b'UPDATED-TAIL')])
+
+
+class WorkSearch(unittest.TestCase):
+    def setUp(self):
+        from baton_v12.job_manager import project_views, work_views
+        self.doc = document(held_job('not-a-work-uuid'))
+        self.doc['works'] = [dict(authority_uuid='authority', work_id=f'f86a9f41-W{1000+i}',
+            display_name='needle needle' if i in (0, 20, 39, 40) else f'ordinary {i}',
+            phase='parked', labels=['focus'] if i != 40 else [],
+            project_binding=dict(schema=project_views.SCHEMA, state='unassigned', project_id=None)) for i in range(41)]
+        self.doc['works'][39]['job_id'] = 'pending-job'
+        self.doc['work_read'] = dict(schema=work_views.SCHEMA, state='available', observed_at=NOW)
+        self.fed = Fed(self.doc)
+        self.session = job_tui.Session(self.fed)
+        self.addCleanup(self.session.close)
+        read(self.session)
+
+    def commit(self, text, field='search'):
+        self.session.key(field)
+        self.session.key('text:' + text)
+        self.session.key('open')
+
+    def test_filtered_hits_offscreen_both_directions_and_clear(self):
+        s = self.session
+        self.commit('+focus', 'labels')
+        s.filter('unassigned')
+        self.commit('needle')
+        self.assertEqual(len(s.view.ids()), 40)
+        self.assertEqual(len(job_tui.search_hits(s.view, s.state.query)), 3)
+        first = s.state.job_id
+        initial = s.frame(10, 180)
+        self.assertEqual(len(initial.highlights), 2)
+        s.key('next')
+        self.assertEqual(s.state.job_id[1], 'f86a9f41-W1020')
+        painted = s.frame(10, 180)
+        self.assertGreater(painted.state.job_top, 0)
+        self.assertIn('needle needle', painted.lines[painted.selected])
+        s.key('next')
+        self.assertEqual(s.state.job_id[1], 'f86a9f41-W1039')
+        self.assertIn('NOMINATED', '\n'.join(s.frame(10, 180).lines))
+        s.key('filter')
+        s.key('filter')
+        self.assertEqual(s.state.job_id, first)
+        self.assertEqual(s.frame(10, 180).state.job_top, 0)
+        s.key('filter')
+        self.assertEqual(s.state.job_id[1], 'f86a9f41-W1039')
+        s.key('back')
+        self.assertEqual((s.state.query, s.state.labels, s.state.project, s.state.archive), ('', '+focus', 'unassigned', 'visible'))
+        s.key('filter')
+        self.assertIsNone(s.state.project)
+
+    def test_name_full_and_short_id_no_hits_refresh_and_filter_changes(self):
+        s = self.session
+        for query in ('needle', 'f86a9f41-W1039', 'W1039'):
+            self.commit(query)
+            s.key('next')
+            self.assertIn(s.state.job_id, job_tui.search_hits(s.view, query))
+            s.key('back')
+        self.commit('not-a-work-uuid')
+        self.assertEqual(job_tui.search_hits(s.view, s.state.query), [])
+        before = s.state.job_id
+        s.key('next')
+        s.key('filter')
+        self.assertEqual(s.state.job_id, before)
+        self.assertIn('0 hits', '\n'.join(s.frame(10, 180).lines))
+        s.key('back')
+        self.commit('needle')
+        s.key('end')
+        excluded = s.state.job_id
+        self.commit('+focus', 'labels')
+        self.assertNotIn(excluded, s.view.ids())
+        s.key('next')
+        chosen = s.state.job_id
+        self.fed.next = dict(self.doc, works=list(reversed(self.doc['works'])))
+        read(s)
+        self.assertEqual(s.state.job_id, chosen)
+        s.key('next')
+        self.assertNotEqual(s.state.job_id, excluded)
+        s.key('archive-filter')
+        self.assertEqual(len(job_tui.search_hits(s.view, s.state.query)), 3)
+        s.key('back')
+        s.key('labels')
+        s.key('erase')
+        s.key('back')
+        self.assertEqual(s.state.labels, '+focus')
+        s.key('search')
+        s.key('open')
+        self.assertEqual(s.state.query, '')
+
+    def test_project_filter_recomputes_and_normal_next_binding_returns(self):
+        from baton_v12.job_manager import project_views
+        self.doc['works'][40]['project_binding'] = dict(schema=project_views.SCHEMA, state='bound', project_id='other', team_id='team')
+        self.fed.next = self.doc
+        read(self.session)
+        self.commit('needle')
+        self.assertEqual(len(job_tui.search_hits(self.session.view, 'needle')), 4)
+        self.session.key('project-filter')
+        self.assertEqual(self.session.state.project, 'unassigned')
+        self.assertEqual(len(job_tui.search_hits(self.session.view, 'needle')), 3)
+        for _ in range(5):
+            self.session.key('next')
+            self.assertNotEqual(self.session.state.job_id[1], 'f86a9f41-W1040')
+        self.session.key('back')
+        self.session.filter(None)
+        self.session.key('next')
+        self.assertEqual(self.session.state.job_id, 'not-a-work-uuid')
+
+    def test_terminal_search_entry_and_clear(self):
+        # Real production dispatcher/curses input, isolated exported fixture.
+        room = tempfile.TemporaryDirectory(prefix='work-search-')
+        self.addCleanup(room.cleanup)
+        self.root = Path(room.name)
+        path = stack.snapshot_path(self.root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(self.doc))
+        LargeSnapshots.terminal(self, [], [(None, b'needle'), (b'/W1039\n', b'1 hits'),
+            (b'n', b'NOMINATED'), (b'\x1b', b'labels'), (b'/absent\n', b'0 hits'), (b'\x1b', b'labels')])

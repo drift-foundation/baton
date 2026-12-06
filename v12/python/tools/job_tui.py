@@ -28,6 +28,7 @@ import copy
 import dataclasses
 import os
 import queue
+import re
 import signal
 import sys
 import threading
@@ -54,7 +55,7 @@ ABSENT = " — not in the current snapshot"
 
 LIST, DETAIL = "list", "detail"
 
-LIST_KEYS = " ↑↓ select   Enter open   p project   a archive filter   n decision   r read now   q quit"
+LIST_KEYS = " / search   L labels    ↑↓ select   Enter open   p project   a archive filter   n decision   r read now   q quit"
 DETAIL_KEYS = " ↑↓ phase   Esc back   r read now   q quit"
 # When the selected phase has more lines than the screen: ↑↓ move through its
 # lines first and reach the neighbouring phase only at its first or last line.
@@ -76,6 +77,10 @@ class State:
     stage_at: int = 0
     stage_top: int = 0
     stage_line: int = 0         # lines of the selected phase scrolled past, when it is taller than the screen
+    query: str = ""
+    labels: str = ""
+    editing: str = ""
+    draft: str = ""
     quit: bool = False
 
 
@@ -106,6 +111,7 @@ class Frame:
     lines: tuple                # exactly `rows` lines, each at most `columns` wide
     selected: object            # index into `lines` of the selected row, or None
     state: State                # the state with its scroll offset as painted
+    highlights: tuple = ()      # (row, start, end), rendered search occurrences
 
 
 def view_of(snapshot, project=None, archive="visible"):
@@ -125,6 +131,23 @@ def view_of(snapshot, project=None, archive="visible"):
         jobs.append((work_views.identity(work), work_views.view(document, work), work))
     transitions = tuple((work_views.identity(work), work['job_id']) for work in document.get('works', []) if work.get('job_id'))
     return View(jobs=tuple(jobs), transitions=transitions)
+
+
+def label_view(view, expression):
+    terms = expression.split()
+    def matches(one):
+        labels = one[2].get('labels', [])
+        return all((term[1:] not in labels if term.startswith('-') else term.lstrip('+') in labels) for term in terms)
+    return dataclasses.replace(view, jobs=tuple(one for one in view.jobs if matches(one))) if terms else view
+
+
+def occurrences(text, query):
+    return [(match.start(), match.start() + len(query)) for match in re.finditer('(?=' + re.escape(query) + ')', text, re.IGNORECASE)] if query else []
+
+
+def search_hits(view, query):
+    return [one[0] for one in view.jobs if one[1].get('kind') == 'work' and any(
+        occurrences(str(value), query) for value in (one[2].get('display_name', ''), one[2]['work_id']))]
 
 
 def _entries(present, selected, at):
@@ -203,6 +226,12 @@ def step(state, key, view, *, page=10, rows=None):
     screen is moved through line by line before the selection leaves it.
     """
     state = settle(state, view)
+    if state.screen == LIST and key == "search":
+        return dataclasses.replace(state, editing="search", draft=state.query)
+    if state.screen == LIST and key == "labels":
+        return dataclasses.replace(state, editing="labels", draft=state.labels)
+    if state.screen == LIST and key == "back" and state.query:
+        return dataclasses.replace(state, query="")
     if key == "quit":
         return dataclasses.replace(state, quit=True)
     ids = view.ids()
@@ -210,6 +239,14 @@ def step(state, key, view, *, page=10, rows=None):
         if key in ("up", "down", "pgup", "pgdn", "home", "end"):
             job_id, job_at = _moved(ids, state.job_id, state.job_at, key, max(1, page))
             return dataclasses.replace(state, job_id=job_id, job_at=job_at)
+        if state.query and key in ('next', 'filter'):
+            hits = search_hits(view, state.query)
+            if not hits:
+                return state
+            here = ids.index(state.job_id) if state.job_id in ids else state.job_at
+            candidates = [identity for identity in hits if (ids.index(identity) > here if key == 'next' else ids.index(identity) < here)]
+            chosen = (candidates[0] if candidates else hits[0]) if key == 'next' else (candidates[-1] if candidates else hits[-1])
+            return dataclasses.replace(state, job_id=chosen, job_at=ids.index(chosen))
         if key == "next":
             waiting = [one[0] for one in view.jobs if one[1]["headline"] == DECISION_NEEDED]
             if not waiting:
@@ -310,7 +347,8 @@ def _window(blocks, selected, top, height):
 
 
 def _list_blocks(state, view, columns):
-    blocks, selected = [], None
+    blocks, selected, highlights = [], None, []
+    line_at = 0
     present = {one[0]: one for one in view.jobs}
     for index, job_id in enumerate(_entries(view.ids(), state.job_id, state.job_at)):
         mark = "> " if job_id == state.job_id else "  "
@@ -321,6 +359,7 @@ def _list_blocks(state, view, columns):
         held = present.get(job_id)
         if held is None:
             blocks.append([_cut(mark + str(job_id) + ABSENT, columns)])
+            line_at += 1
             continue
         seen = held[1]
         headline = seen["labelled_headline"]
@@ -332,13 +371,21 @@ def _list_blocks(state, view, columns):
         suffix = " (" + str(job_id)[:8] + ")"
         if name.endswith(suffix) and len(name) > name_width and name_width > len(suffix):
             name = _cut(name[:-len(suffix)], name_width - len(suffix)) + suffix
-        name = " | ".join((_cut(name, name_width), _cut(seen["project_name"], portion), _cut(seen["team_name"], portion)))
+        shown_name = _cut(name, name_width)
+        name = " | ".join((shown_name, _cut(seen["project_name"], portion), _cut(seen["team_name"], portion)))
         gap = max(3, columns - len(mark) - len(name) - len(headline))
         block = [_cut(mark + name + " " * gap + headline, columns)]
+        if seen.get("kind") == "work":
+            block.append(_cut("    " + held[2]["work_id"], columns))
+            highlights.extend((line_at, len(mark) + 5 + start, len(mark) + 5 + end)
+                              for start, end in occurrences(shown_name[5:], state.query))
+            highlights.extend((line_at + 1, 4 + start, 4 + end)
+                              for start, end in occurrences(block[1][4:], state.query))
         if seen["headline_reason"]:
             block.append(_cut("    " + seen["headline_reason"], columns))
         blocks.append(block)
-    return blocks, selected
+        line_at += len(block)
+    return blocks, selected, highlights
 
 
 def _phase_label(phase, job_id):
@@ -383,7 +430,7 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None):
         said = _cut("terminal too small: needs %dx%d" % (MIN_COLUMNS, MIN_ROWS), max(1, columns))
         return Frame(tuple([said] + [""] * max(0, rows - 1))[:max(1, rows)], None, state)
     if view is None:
-        view = view_of(snapshot, state.project, state.archive)
+        view = label_view(view_of(snapshot, state.project, state.archive), state.labels)
     state = settle(state, view)
     said = banner(snapshot, now, wall_now)
     if view.failure:
@@ -399,13 +446,19 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None):
         if work_count or 'work_read' in (snapshot.document or {}):
             head[0] = _cut(head[0] + ' · %d Works' % work_count, columns)
         head[2] = _cut(head[2] + '; ' + work_views.availability(snapshot.document or {}), columns)
-        blocks, selected = _list_blocks(state, view, columns)
+        if state.labels:
+            head.append(_cut('Labels: ' + state.labels + ' (L edit)', columns))
+        if state.editing:
+            head.append(_cut(('Search: ' if state.editing == 'search' else 'Labels (+include -exclude): ') + state.draft, columns))
+        elif state.query:
+            head.append(_cut('Search: ' + state.query + ' — %d hits' % len(search_hits(view, state.query)), columns))
+        blocks, selected, matches = _list_blocks(state, view, columns)
         if not blocks:
             blocks = [["  no Jobs in this filter" if state.project else "  no Jobs in this snapshot" if snapshot.document is not None
                        else "  no snapshot has been read"]]
         body, at, top = _window(blocks, selected, state.job_top, rows - len(head) - 1)
         state = dataclasses.replace(state, job_top=top)
-        keys = LIST_KEYS
+        keys = " Enter commit | Esc cancel | Backspace edit" if state.editing else " n next | p previous | Esc clear | / edit | L labels | P project" if state.query else LIST_KEYS
     else:
         held = view.job(state.job_id)
         if held is None:
@@ -460,7 +513,9 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None):
     lines = head + body
     lines += [""] * (rows - 1 - len(lines))
     lines.append(_cut(keys, columns))
-    return Frame(tuple(lines[:rows]), (len(head) + at if at is not None else None), state)
+    highlights = tuple((len(head) + row - top, start, end) for row, start, end in matches
+                       if top <= row < top + len(body)) if state.screen == LIST else ()
+    return Frame(tuple(lines[:rows]), (len(head) + at if at is not None else None), state, highlights)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -531,7 +586,7 @@ class Session:
 
     @property
     def view(self):
-        return self._display.view(self.state.project, self.state.archive)
+        return label_view(self._display.view(self.state.project, self.state.archive), self.state.labels)
 
     def read(self):
         """Request a refresh; overlapping requests coalesce into the active read."""
@@ -560,7 +615,7 @@ class Session:
 
     def filter(self, project):
         project_views.select(self.snapshot.document or {}, project)
-        view = self._display.view(project, self.state.archive)
+        view = label_view(self._display.view(project, self.state.archive), self.state.labels)
         state = dataclasses.replace(self.state, project=project, job_top=0)
         if state.job_id not in view.ids():
             state = dataclasses.replace(state, job_id=None, job_at=0, screen=LIST, stage_id=None)
@@ -570,11 +625,24 @@ class Session:
         return not self._closed and self._reader is None and (self.read_at is None or self.clock() - self.read_at >= self.interval)
 
     def key(self, name, *, page=10):
-        if name == "archive-filter":
+        if self.state.editing:
+            if name == 'open':
+                field = 'query' if self.state.editing == 'search' else 'labels'
+                self.state = dataclasses.replace(self.state, **{field: self.state.draft}, editing='', draft='')
+                self.filter(self.state.project)
+            elif name == 'back':
+                self.state = dataclasses.replace(self.state, editing='', draft='')
+            elif name == 'erase':
+                self.state = dataclasses.replace(self.state, draft=self.state.draft[:-1])
+            elif name and name.startswith('text:'):
+                self.state = dataclasses.replace(self.state, draft=self.state.draft + name[5:])
+        elif name == 'filter' and self.state.query and self.state.screen == LIST:
+            self.state = step(self.state, name, self.view)
+        elif name == "archive-filter":
             archive = job_archive.MODES[(job_archive.MODES.index(self.state.archive) + 1) % len(job_archive.MODES)]
             self.state = dataclasses.replace(self.state, archive=archive, job_id=None, job_at=0, job_top=0, stage_id=None, screen=LIST)
             self.state = settle(self.state, self.view)
-        elif name == "filter":
+        elif name in ("filter", "project-filter"):
             doc = self.snapshot.document or {}
             choices = [None, "unassigned"] + project_views.project_ids(doc)
             current = choices.index(self.state.project) if self.state.project in choices else -1
@@ -606,7 +674,7 @@ def source_from(place, *, max_snapshot_bytes=job_viewer.MAX_SNAPSHOT_BYTES):
     return read
 
 
-_NAMED = {"a": "archive-filter", "p": "filter", "k": "up", "j": "down", "g": "home", "G": "end", "n": "next", "r": "read",
+_NAMED = {"/": "search", "L": "labels", "P": "project-filter", "a": "archive-filter", "p": "filter", "k": "up", "j": "down", "g": "home", "G": "end", "n": "next", "r": "read",
           "q": "quit", "\n": "open", "\r": "open", "l": "open", "h": "back",
           "\x1b": "back", "\x7f": "back", "\x08": "back", "\x03": "quit"}
 
@@ -661,7 +729,7 @@ def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None, archive=
             rows, columns = screen.getmaxyx()
             # THE REAL DIMENSIONS decide the layout; a 60-column terminal is 60 columns.
             painted = session.frame(rows, columns)
-            if (painted.lines, painted.selected) != shown:
+            if (painted.lines, painted.selected, painted.highlights) != shown:
                 screen.erase()
                 for row, line in enumerate(painted.lines):
                     try:
@@ -671,9 +739,25 @@ def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None, archive=
                         # Writing the bottom-right cell cannot advance the cursor and
                         # reports that; the character itself has been written.
                         pass
+                for row, start, end in painted.highlights:
+                    try:
+                        screen.addstr(row, start, painted.lines[row][start:end], curses.A_BOLD | curses.A_UNDERLINE | (curses.A_REVERSE if row == painted.selected else 0))
+                    except curses.error:
+                        pass
                 screen.refresh()
-                shown = (painted.lines, painted.selected)
-            code = screen.getch()
+                shown = (painted.lines, painted.selected, painted.highlights)
+            try:
+                code = screen.get_wch()
+            except curses.error:
+                continue
+            if isinstance(code, str):
+                if session.state.editing and code.isprintable():
+                    session.key('text:' + code)
+                    continue
+                code = ord(code)
+            if session.state.editing and code in (8, 127, curses.KEY_BACKSPACE):
+                session.key('erase')
+                continue
             if code in (-1, curses.KEY_RESIZE):
                 continue
             session.key(key_name(code, curses), page=max(1, rows - 6))
