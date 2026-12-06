@@ -4,13 +4,15 @@ The installer fixture supplies an inert runtime; no provider or engine runs.
 """
 import io
 import json
+from pathlib import Path
 from unittest import mock
 from uuid import uuid4
 
 from baton_v12.contracts import ContractRefusal
-from baton_v12.job_manager import JobStore, job_archive, manual, read_status
-from tools import instance, job_manager, job_tui, job_viewer
+from baton_v12.job_manager import JobStore, job_archive, manual, read_status, submission, successful_done
+from tools import instance, job_manager, job_tui, job_viewer, prerequisite_command
 from tests.tools import test_connected_creation
+from tests.tools import test_parked_work_nomination as nomination
 
 NOW = "2026-11-30T00:00:00.000Z"
 
@@ -124,6 +126,12 @@ class TerminalJobArchive(test_connected_creation.ConnectedCreationCase):
         self.assertEqual(after, before)
         self.assertEqual(cancellation.request(store, job_id=job, reason="Retired before admission"), cancelled)
 
+    def test_owner_marked_done_is_not_minted_by_archive(self):
+        self.command("archive-job", self.ids[0], "archive-one")
+        store, _ = self.rows()
+        for job in self.ids:
+            self.assertIsNone(successful_done.receipt_of(store, job))
+
     def test_stack_filters_and_owner_authentication(self):
         from tools import stack
         self.command("archive-job", self.ids[0], "archive-one")
@@ -138,3 +146,72 @@ class TerminalJobArchive(test_connected_creation.ConnectedCreationCase):
             with self.assertRaises(ContractRefusal):
                 self.command("restore-job", self.ids[0], "unauthenticated")
         self.assertTrue(self.read()["jobs"][0]["archived"])
+
+
+class OwnerMarkedDoneArchive(nomination.NominationCase):
+    """A committed successful owner.mark-done receipt is the Job's authoritative
+    completion fact, so the exact owner-marked Job archives and restores like
+    every other terminal disposition, through the real owner commands."""
+
+    def read(self):
+        return read_status(self.owned["job_store"], authority_uuid=self.owned["authority_uuid"],
+                           incarnation="archive-reader", clock=lambda: NOW)
+
+    def command(self, command, job, operation):
+        out = io.StringIO()
+        self.assertEqual(job_manager.main([command, "--instance", self.selector, "--job", job,
+                                          "--operation", operation], clock=lambda: NOW, stream=out), 0)
+        return json.loads(out.getvalue())
+
+    def mark(self, job, request):
+        out = io.StringIO()
+        self.assertEqual(prerequisite_command.main(["mark-done", "--job", job, "--request", request,
+                                                    "--reason", "Owner confirms successful completion",
+                                                    "--instance", self.selector], stream=out), 0)
+        return json.loads(out.getvalue())
+
+    def archived_of(self, job):
+        return next(row for row in self.read()["jobs"] if row["job_id"] == job)["archived"]
+
+    def test_owner_marked_done_archives_restores_and_open_job_refuses(self):
+        self.start()
+        done_job = self.start(work=self.captures[0]["work_id"], job_id=str(uuid4()),
+                              request_file=str(Path(self.root, "a-start.json")))["job_id"]
+        request = str(uuid4())
+        done = self.mark(done_job, request)
+        store, _ = self.rows()
+        history = submission.stages_of(store, done_job)
+        completion = successful_done.receipt_of(store, done_job)
+        self.assertEqual(completion, dict(kind="owner-marked", receipt=done))
+        receipt = self.command("archive-job", done_job, "archive-done")
+        self.assertTrue(receipt["archived"])
+        # The exact retry replays the committed receipt rather than re-deciding.
+        self.assertEqual(receipt, self.command("archive-job", done_job, "archive-done"))
+        doc = self.read()
+        marked = next(row for row in doc["jobs"] if row["job_id"] == done_job)
+        self.assertEqual(marked["successful_done"]["kind"], "owner-marked")
+        self.assertTrue(marked["archived"])
+        snap = job_viewer.Snapshot(doc, received_at=0, connected=True)
+        self.assertEqual(job_tui.view_of(snap).ids(), [self.job])
+        self.assertEqual(job_tui.view_of(snap, archive="archived").ids(), [done_job])
+        self.assertEqual(set(job_tui.view_of(snap, archive="all").ids()), {self.job, done_job})
+        self.assertEqual([row["job_id"] for row in job_archive.select(doc, "archived")["jobs"]], [done_job])
+        restored = self.command("restore-job", done_job, "restore-done")
+        self.assertFalse(restored["archived"])
+        self.assertEqual(set(job_tui.view_of(job_viewer.Snapshot(self.read(), received_at=0)).ids()),
+                         {self.job, done_job})
+        # A delayed exact retry returns its receipt without overwriting the newer restore.
+        self.assertEqual(self.command("archive-job", done_job, "archive-done"), receipt)
+        self.assertFalse(self.archived_of(done_job))
+        # An open Job without a terminal receipt still refuses, before and after.
+        for operation in ("open-refused-before", "open-refused-after"):
+            with self.assertRaises(ContractRefusal):
+                self.command("archive-job", self.job, operation)
+        self.assertFalse(self.archived_of(self.job))
+        # Completion and attempt history survive archive and restore unchanged.
+        self.assertEqual(submission.stages_of(store, done_job), history)
+        self.assertEqual(successful_done.receipt_of(store, done_job), completion)
+        self.assertEqual(self.mark(done_job, request), done)
+        # Restoring does not make the next independent archive request a replay.
+        self.command("archive-job", done_job, "archive-again")
+        self.assertTrue(self.archived_of(done_job))

@@ -1775,7 +1775,9 @@ WAL/sidecar configuration is not required. No custom snapshot reader is required
 merely to avoid SQLite-managed filesystem effects.
 
 Owner decision carried forward 2026-11-30: the owner may archive an individual
-closed or retired Job by UUID and restore normal visibility. Archive state is
+closed or retired Job by UUID and restore normal visibility. The owner clarified
+on 2026-12-06 that every successfully DONE Job qualifies, whether completion
+is recorded by integration or an authenticated owner mark-done receipt. Archive state is
 durable on the Job across restart and shared across operator views. Default
 lists hide archived Jobs and retain unarchived terminal Jobs; explicit filters
 select archived or all Jobs. Direct lookup, history, receipts and terminal

@@ -33,14 +33,18 @@ def change(store, job_id, *, archived, operation_id, actor, operations):
     job = next((job for job in document["jobs"] if job["job_id"] == job_id), None)
     if job is None:
         raise ContractRefusal("refused", "precondition", "unknown Job UUID: " + job_id)
+    # `successful_done` is the committed successful owner.mark-done receipt,
+    # the Job's authoritative completion fact; an owner-marked DONE Job is as
+    # terminal as a closed, integrated, declined or retired one.
     terminal = (job.get("lifecycle") == "closed" or job.get("integration") is not None
-                or job.get("integration_declined") is not None or (job.get("cancellation") or {}).get("shutdown") == "complete")
+                or job.get("integration_declined") is not None or job.get("successful_done") is not None
+                or (job.get("cancellation") or {}).get("shutdown") == "complete")
     identity = job_integration._phase_identity(store, job_id)
 
     def apply(connection):
         job_integration._recheck_current(store, job_id, identity)
         if archived and not terminal:
-            raise ContractRefusal("refused", "precondition", "only a closed or retired Job may be archived")
+            raise ContractRefusal("refused", "precondition", "only a closed, owner-marked DONE, integrated or retired Job may be archived")
         return dict(job_id=job_id, archived=archived, operation_id=operation_id,
                     recorded_at=store._now(), recorded_by=actor)
 

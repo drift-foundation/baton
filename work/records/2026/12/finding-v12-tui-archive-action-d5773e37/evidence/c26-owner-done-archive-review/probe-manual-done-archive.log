@@ -1,0 +1,11 @@
+# K probe on tree 1020a28067343303bbabc18a364e8cfe1e691b83 (head 5535944d8da9a7fb877b08fde2e6df06e504dee6); disposable clone work/scratch/k-c26, origin removed
+# packet SHA256SUMS: review.patch OK, check.log OK, check.sh OK; git diff --full-index 417331816 HEAD == review.patch (cmp identical)
+2026-12-06T05:13:32Z
+test_manual_owner_marked_done_archives (tests.k_probe.probe_manual_done_archive.ManualOwnerMarked.test_manual_owner_marked_done_archives) ... ok
+----------------------------------------------------------------------
+Ran 1 test in 0.380s
+OK
+mark outcome: success work_id: None
+manual row: lifecycle open mode MANUAL successful_done kind/outcome: success
+open MANUAL refusal: only a closed, owner-marked DONE, integrated or retired Job may be archived
+MANUAL owner-marked: archived, replayed, restored; receipt unchanged
