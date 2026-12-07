@@ -11,8 +11,10 @@ baton-v12-stack manager drain-status --instance /instance/instance.json
 baton-v12-stack manager prepare-stop --instance /instance/instance.json --operation-id maintenance-stop --reason maintenance
 ```
 
-A committed drain receipt acknowledges the admission fence immediately. New
-valid requests remain accepted and pending; admitted Jobs continue. A prepare-stop
+A committed drain receipt acknowledges the first-dispatch fence immediately.
+New valid submissions still complete and return their durable Job IDs; the
+created Jobs stay QUEUED with zero attempts until resume, while already
+underway Jobs continue. A prepare-stop
 reply with `state: accepted` is only a retained request: the serving manager must
 install its stop epoch under instance ownership before stop is acknowledged.
 `drain-status` exposes pending stop requests, the committed fence and the separate
@@ -89,7 +91,10 @@ and the normalized submission in that file before calling the installed owner
 intake. It authenticates and checks store/instance correspondence through the
 same adapter as the submit command; packet fields do not grant authority.
 
-A held admission remains queued under that request ID and starts no supervision.
+An admission held by an eligibility hold (for example a serving manager owning
+the instance guard) remains queued under that request ID and starts no
+supervision. Drain holds no admission: the submission completes with its Job ID
+and only first dispatch waits for resume.
 Resume the original request through the serving manager; never replace its UUID
 or source pin. Packets without `admission` can replay an already admitted
 submission but cannot create a new unassociated Job.

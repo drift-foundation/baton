@@ -2355,12 +2355,25 @@ separate work.
 
 ### Admission drain and lossless stop — approved queue ruling
 
+**Owner ruling for 00W (2026-12).** The API assigns and durably stores the Job
+ID at successful submission, whether the Scheduler is serving, draining or
+stopped. A retry with the same request and operands returns the same Job ID.
+Clients submit, claim or report through the API according to role; scheduling
+is a consumer role. Drain gates first dispatch of newly queued Jobs; already
+underway Jobs can finish. Resume dispatches each eligible queued Job once.
+This supersedes the earlier design wherever it queued only a creation request
+until resume. API authorization and existing Job pins are preserved; the
+ruling grants a launcher no new privileges.
+
 [Admission drain](ADMISSION-DRAIN.md) defines separate request acceptance,
-Job admission and execution boundaries. Drain continues accepting valid requests
-with their original identity and frozen source, holds new Job permits and resumes
-eligible requests exactly once. Invalid requests refuse before a permit; terminal
-refusals replay and leave the pending queue. Internal review, correction and
-integration Work of an admitted Job continue while admission is drained.
+Job submission and dispatch boundaries under that ruling. Submission completes
+during drain with its original identity and frozen source; the drain epoch,
+owned by the Job store, holds only the first dispatch of Jobs that have never
+reserved a worker, and the level-triggered scheduler dispatches each eligible
+queued Job exactly once after resume. Invalid requests refuse through existing
+validation; terminal refusals replay and leave the pending queue. Internal
+review, correction and integration episodes of an underway Job continue while
+admission is drained.
 
 Execution stop is separate from admission drain. Safe stop requires positive
 cessation and retained queue, source, journals and context; no-runtime alone is
