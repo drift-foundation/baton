@@ -213,8 +213,39 @@ def validate_research(response, files):
 
 def preflight(root, outcomes):
     response, files = collect(root, outcomes)
-    validate_body(response, files)
+    try:
+        validate_body(response, files)
+    except Refusal as failure:
+        failure.files.update(files)
+        raise
     return response
+
+
+REPAIR_NAME = ".response-repair.json"
+
+
+def repair_spent(root):
+    return os.path.lexists(os.path.join(root, REPAIR_NAME))
+
+
+def reserve_repair(root, error):
+    """Persist intent before dispatch; exclusive creation bounds replay too."""
+    with opened(root, os.O_RDONLY | os.O_DIRECTORY) as parent:
+        with opened(REPAIR_NAME, os.O_WRONLY | os.O_CREAT | os.O_EXCL, parent) as fd:
+            data = json.dumps({"schema": "baton.response-repair/1", "error": error}).encode()
+            with os.fdopen(fd, "wb", closefd=False) as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(fd)
+        os.fsync(parent)
+
+
+def repair_instruction(error):
+    return ("\nYour provider turn ended without a valid final phase response. "
+            "This is your only repair turn on the same attempt and candidate. "
+            "Preserve the work and repair the response using the original phase contract above. "
+            "The actual response preflight error is:\n" + error + "\n"
+            "Write the corrected response and finish this turn.\n")
 
 
 def main(argv=None):

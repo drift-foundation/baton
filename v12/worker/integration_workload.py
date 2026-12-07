@@ -1438,7 +1438,7 @@ def _integrate(*, agent, fixed, launch, bundle_root, target_root, scratch,
             # nothing, so an integrator whose Job configured a provider ceiling
             # ran under the image default.
             answer = agent.invoke_provider(prompt=prompt, room=target_root,
-                                           seen=launch)
+                                           seen=launch, outcomes=("integration",))
             if type(answer) is not dict or "ok" not in answer:
                 _hold("provider-uncertain",
                       "the provider turn did not answer this deployment's "
@@ -1449,7 +1449,8 @@ def _integrate(*, agent, fixed, launch, bundle_root, target_root, scratch,
                 # closed vocabulary rather than the provider's prose.
                 _hold("provider-failed",
                       f"the provider turn did not complete "
-                      f"({answer.get('failure_reason')})")
+                      f"({answer.get('failure_reason')})"
+                      + (": " + answer["response_error"] if answer.get("response_error") else ""))
             report = _report(report_place,
                              {"assignment_digest":
                                   correlated["envelope"]["assignment_digest"],

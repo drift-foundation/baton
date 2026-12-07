@@ -340,7 +340,11 @@ Focused prepared-interpreter coverage belongs to `authority`, `manager-pure`,
 
 `sh v12/python/verify-response-preflight.sh` exercises the production response
 collector and phase validators, including deterministic in-turn corrections
-through real worker and settlement paths. It needs no network, engine or
+and one post-turn repair on the same attempt. Selected Claude and Codex fixtures
+exercise the progress-only/missing-response case through real worker and settlement
+paths, successful repair, BLOCKED repeat failure, attribution, phase contracts,
+replay exclusion and original deadlines. Set `BATON_RESPONSE_PREFLIGHT_SUMMARY`
+to retain its exact JSON accounting ledger. It needs no network, engine or
 executable temporary files. See [RESPONSE-PREFLIGHT.md](RESPONSE-PREFLIGHT.md)
 for the delivered command, limits and separate image rollout verification.
 Focused coverage belongs to `manager-pure` and `tools-pure`.

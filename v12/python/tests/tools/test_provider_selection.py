@@ -193,6 +193,37 @@ class SelectedBase(existing.ComposedOneJobCase):
 
 
 class SelectedCase(SelectedBase):
+    def test_both_claude_turns_need_selected_model_participation(self):
+        from baton_v12.provider_policy import attribution
+        selected, binding = fake.identities()
+        delivery = {'contract': self.config['provider_contract'], 'attempt_id': 'attempt', 'home_identity': {'job_id': 'job'}}
+        good = fake.terminal(selected['reported_identity'])
+        wrong = fake.terminal('another-model')
+        for raw, expected in ((good + good, 'matched'), (good + wrong, 'conflicting'),
+                              (wrong + good, 'conflicting'), (good + b'{}', 'missing'),
+                              (good + good + good, 'missing')):
+            with self.subTest(raw=raw):
+                record = attribution.record(delivery, phase='review', evidenced_build=selected['cli_build'], raw=raw)
+                self.assertEqual(record['outcome'], expected)
+
+    def test_response_repair_preserves_selected_claude_attribution(self):
+        original = self.write_provider_response
+        calls = []
+        def missing_once(cwd, edits):
+            original(cwd, edits)
+            if 'review-report.json' in (edits or {}):
+                calls.append(cwd)
+                if len(calls) == 1:
+                    import claude_agent
+                    Path(claude_agent.worker_response.ROOT, 'response.json').unlink()
+        with mock.patch.object(self, 'write_provider_response', side_effect=missing_once):
+            held = self.reviewed()
+        self.drive(held.job, held.composed, 'review', 'completed')
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(set(calls)), 1)
+        self.assertEqual(model_attribution.assessment_of(held.control, held.review)['outcome'], 'matched')
+        self.assertIn('response file is missing', self.turns()[-1][-1])
+
     def test_rotated_current_credential_on_same_job_home_and_review_launch(self):
         """Production composition with simulated engine/provider, no engine proof."""
         held = self.reviewed("changes-requested")
@@ -2098,6 +2129,54 @@ class NativeCodexReview(CodexToClaude):
         projected = status(job, composed, observed_at=fixtures.NOW)
         selected = next(one for one in projected["jobs"] if one["job_id"] == "job-a")
         return {one["kind"]: one["state"] for one in selected["stages"]}
+
+    def response_repair_review(self, fail):
+        original = self.write_provider_response
+        calls = []
+        def missing_once(cwd, edits):
+            original(cwd, edits)
+            if 'review-report.json' in (edits or {}):
+                calls.append(cwd)
+                import claude_agent
+                path = Path(claude_agent.worker_response.ROOT, 'response.json')
+                if len(calls) == 1:
+                    path.unlink()
+                elif fail:
+                    document = json.loads(path.read_text())
+                    document['body'] = {'invalid': True}
+                    path.write_text(json.dumps(document))
+        with mock.patch.object(self, 'write_provider_response', side_effect=missing_once):
+            held = SelectedCase.reviewed(self)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(set(calls)), 1)
+        self.assertIn('response file is missing', self.invocations[-1][-1])
+        invocations = len(self.invocations)
+        # Replay the real worker entry before settlement: its command receipt
+        # must not turn the repair allowance into another provider invocation.
+        self.assertEqual(self.turn(held.control, 'review', held.review,
+            self.mounted(held.composed, 'review', held.review),
+            edits={'review-report.json': json.dumps({'schema': 'baton.review-report/1',
+                'verdict': 'accepted', 'findings': 'replayed input'})}), 0)
+        self.assertEqual(len(self.invocations), invocations)
+        if not fail:
+            self.drive(held.job, held.composed, 'review', 'completed')
+            self.assertEqual(model_attribution.assessment_of(held.control, held.review)['outcome'], 'matched')
+        else:
+            for _ in range(24):
+                sweep(held.job, held.composed, now=fixtures.NOW)
+            from baton_v12.job_manager import status
+            from tools.job_observation import job_view
+            snapshot = status(held.job, held.composed, observed_at=fixtures.NOW)
+            view = job_view(snapshot, next(one for one in snapshot['jobs'] if one['job_id'] == 'job-a'))
+            self.assertEqual(view['headline'], 'BLOCKED', repr(view))
+            self.assertIn('invalid review body', json.dumps(view))
+        self.assertEqual(len(calls), 2)
+
+    def test_00w_codex_missing_review_response_is_repaired(self):
+        self.response_repair_review(False)
+
+    def test_00w_codex_repeat_failure_is_blocked_with_final_error(self):
+        self.response_repair_review(True)
 
     def test_codex_review_records_exact_checkpoint_without_waiting_for_claude(self):
         from baton_v12.job_manager import scheduler

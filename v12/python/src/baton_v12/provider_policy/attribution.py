@@ -18,34 +18,47 @@ def _pairs(pairs):
     return result
 
 
+def _terminals(raw):
+    decoder = json.JSONDecoder(object_pairs_hook=_pairs,
+        parse_constant=lambda value: (_ for _ in ()).throw(ValueError()))
+    text = raw.decode("utf-8").strip()
+    values = []
+    while text:
+        value, end = decoder.raw_decode(text)
+        values.append(value)
+        text = text[end:].lstrip()
+    return values
+
+
 def contributors(raw, sources, *, partial=False):
     if partial or type(raw) is not bytes or len(raw) > MAX_OUTPUT:
         return {}
     try:
-        value = json.loads(raw, object_pairs_hook=_pairs,
-                           parse_constant=lambda value: (_ for _ in ()).throw(ValueError()))
-        # This parser supports the qualified terminal-result family only.
-        # Configuration echoes, text, tools and errors have no participation.
-        if (type(value) is not dict or value.get("type") != "result"
-                or value.get("subtype") != "success" or value.get("is_error") is not False):
+        values = _terminals(raw)
+        # One normal turn and at most one response repair. Both must carry
+        # genuine terminal participation evidence; configuration is not proof.
+        if not 1 <= len(values) <= 2 or any(type(value) is not dict
+                or value.get("type") != "result" or value.get("subtype") != "success"
+                or value.get("is_error") is not False for value in values):
             return {}
         found = {}
-        for source in sources:
-            field = source["field"]
-            at = value
-            for member in field.split("."):
-                at = at.get(member) if type(at) is dict else None
-            if at is None:
-                continue
-            if source["kind"] == "keys" and type(at) is dict:
-                names = list(at)
-            elif source["kind"] == "value" and type(at) is str:
-                names = [at]
-            else:
-                return {}
-            for name in names:
-                _text(name, "reported contributor")
-                found.setdefault(name, set()).add(field)
+        for value in values:
+            for source in sources:
+                field = source["field"]
+                at = value
+                for member in field.split("."):
+                    at = at.get(member) if type(at) is dict else None
+                if at is None:
+                    continue
+                if source["kind"] == "keys" and type(at) is dict:
+                    names = list(at)
+                elif source["kind"] == "value" and type(at) is str:
+                    names = [at]
+                else:
+                    return {}
+                for name in names:
+                    _text(name, "reported contributor")
+                    found.setdefault(name, set()).add(field)
         return {name: sorted(found[name]) for name in sorted(found)}
     except (ValueError, UnicodeError, RecursionError, KeyError, TypeError):
         return {}
@@ -67,8 +80,10 @@ def record(delivery, *, phase, evidenced_build, raw, partial=False,
             _text(evidenced_build, "evidenced build")
         except ValueError:
             evidenced_build = None
+    each_turn_matched = bool(reported) and all(selected["reported_identity"] in
+        contributors(json.dumps(value).encode(), sources) for value in _terminals(raw))
     outcome = ("missing" if not reported or evidenced_build is None else
-               "matched" if selected["reported_identity"] in reported and evidenced_build == selected["cli_build"] else "conflicting")
+               "matched" if each_turn_matched and evidenced_build == selected["cli_build"] else "conflicting")
     answer = {"schema": SCHEMA, "attempt_id": delivery["attempt_id"],
             "job_id": delivery["home_identity"]["job_id"], "phase": phase,
             "provider": selected["provider"], "selected_cli_build": selected["cli_build"],

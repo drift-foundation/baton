@@ -2100,7 +2100,7 @@ class ClaudeAgent:
 
     # -- the provider turn, for a workload this adapter does not own ---------
 
-    def invoke_provider(self, *, prompt, room, seen=None):
+    def invoke_provider(self, *, prompt, room, seen=None, outcomes=None):
         """One provider turn, under this adapter's existing rules.
 
         W110935. ADDITIVE, AND IT OWNS NO NEW MECHANISM. Everything that makes
@@ -2114,6 +2114,9 @@ class ClaudeAgent:
         name so the integration workload does not grow a second copy of those
         rules -- which is the only way two workloads stay under one credential
         boundary.
+
+        An explicit outcomes tuple also enables bounded phase-response repair.
+        The caller still owns final collection, binding and settlement.
 
         WHAT IT DOES NOT DECIDE. It runs a turn and reports how the turn
         ended. It reads no target, imports nothing, and its answer is a claim
@@ -2161,7 +2164,7 @@ class ClaudeAgent:
         held, self._seen = self._seen, seen
         try:
             return self._provider(None, room, scratch,
-                                  environments["provider"], prompt=prompt)
+                                  environments["provider"], prompt=prompt, outcomes=outcomes)
         finally:
             self._seen = held
 
@@ -2500,7 +2503,8 @@ class ClaudeAgent:
             provider = self._provider(
                 task, candidate, scratch, environments["provider"],
                 prompt=(_handoff_prompt(task, handoff_context)
-                        if handoff_context is not None else None))
+                        if handoff_context is not None else None),
+                outcomes=("proposal", "request") if handoff_room is not None else ("proposal",))
             # THE PROVIDER OWNED THIS TREE, so it is held to the staged tree's
             # own rules before anything reads or copies it. Review [P1]: the
             # source check ran before Claude and nothing ran after, so a link
@@ -2549,6 +2553,8 @@ class ClaudeAgent:
             # question -- and it is only ever yielded on the prepared line,
             # because the retained head the question names is the line's.
             requested = None
+            if not provider["ok"] and provider.get("response_error"):
+                provider = {**provider, "why": provider["response_error"]}
             if provider["ok"]:
                 outcomes = ("proposal", "request") if handoff_room is not None else ("proposal",)
                 try:
@@ -2841,9 +2847,9 @@ class ClaudeAgent:
             raise TaskRefusal("research input exceeds the prompt bound")
         scratch = self._scratch()
         room = self._new_directory(scratch, "research")
-        provider = self._provider(task, room, scratch, self._child_environments(scratch)["provider"], prompt=prompt)
+        provider = self._provider(task, room, scratch, self._child_environments(scratch)["provider"], prompt=prompt, outcomes=("research",))
         if not provider["ok"]:
-            raise TaskRefusal("research provider did not finish successfully")
+            raise TaskRefusal(provider.get("response_error") or "research provider did not finish successfully")
         try:
             response = self._provider_response("research")
             try:
@@ -2963,7 +2969,7 @@ class ClaudeAgent:
                     if response_context is not None
                     else _review_prompt(task, source, worker_response.PATH,
                                         checked)),
-            supervised=supervised)
+            supervised=supervised, outcomes=("reply",) if response_context is not None else ("review",))
         if supervised is not None:
             # THE ACCOUNT IS READ AFTER THE PROVIDER'S SUPERVISOR ANSWERED,
             # so every command it adopted has been ended and recorded. The
@@ -2977,7 +2983,7 @@ class ClaudeAgent:
                 "descendants_gone": account["descendants_gone"]
                 and account["provider"] is not None}
         response = report = None
-        report_detail = None
+        report_detail = provider.get("response_error")
         report_state = "not-read"
         if provider["ok"]:
             try:
@@ -4740,7 +4746,7 @@ class ClaudeAgent:
         return tuple(descriptor for _name, descriptor in directories)
 
     def _provider(self, task, candidate, scratch, environment, prompt=None,
-                  supervised=None):
+                  supervised=None, outcomes=None):
         """One provider turn, over a closed argv and a closed environment.
 
         THE ENVIRONMENT IS COMPOSED, NEVER INHERITED. `os.environ` is not
@@ -4754,6 +4760,17 @@ class ClaudeAgent:
         provider's credential, which stays exactly where `_prepared_home` puts
         it and is the one thing this turn cannot run without.
         """
+        bound = self._resolved_bound(self._seen, "provider_turn", PROVIDER_SECONDS)
+        # The response namespace belongs to this attempt, including across
+        # worker retries. A spent repair is never another dispatch permission.
+        if outcomes is not None and worker_response.repair_spent(worker_response.ROOT):
+            try:
+                worker_response.preflight(worker_response.ROOT, outcomes)
+            except worker_response.Refusal as failure:
+                why = str(failure)
+            else:
+                why = "response repair was already dispatched; its ending must be reconciled"
+            return {"ok": False, "status": None, "failure_reason": UNCLASSIFIED, **bound, "why": why[:MAX_RECAP], "response_error": why[:MAX_RECAP]}
         contextual = self._context_bound()
         if prompt is None:
             prompt = _prompt(task, self._context_feedback(contextual))
@@ -4794,15 +4811,13 @@ class ClaudeAgent:
         # `_bound_activity`: the baseline is proved by construction, so binding
         # it costs the provider nothing.
         self._bound_activity(scratch)
-        # W321528: RESOLVED ONCE, BEFORE THE CHILD, AND CARRIED ON EVERY
-        # ANSWER. The number below is what `_ran_provider` is given AND what
+        # W321528: RESOLVED ONCE ABOVE, BEFORE THE CHILD, AND CARRIED ON
+        # EVERY ANSWER. The number is what `_ran_provider` is given AND what
         # the publishers report; there is no second resolution and no constant
         # spelled at a publication site. The timeout branch reads it off this
         # same mapping rather than asking `_bound` again, which is how its
         # sentence and its `seconds_bound` member came to disagree with each
         # other in the first place.
-        bound = self._resolved_bound(self._seen, "provider_turn",
-                                     PROVIDER_SECONDS)
         # W385695 C2: A REQUIRED REVIEW'S PROVIDER RUNS INSIDE WHAT IS LEFT OF
         # THE ONE INVOCATION DEADLINE, read now -- after the setup and the
         # check, immediately before the launch -- and never a fresh allowance.
@@ -4846,6 +4861,7 @@ class ClaudeAgent:
             argv = [COMMAND_SUPERVISOR, "--exec", "--seconds", str(seconds),
                     "--deadline", repr(ending), "--label", "provider",
                     "--ledger", supervised["ledger"], "--", *argv]
+        provider_deadline = time.monotonic() + seconds
         try:
             status, record, partial = self._ran_provider(
                 argv, cwd=candidate,
@@ -4876,6 +4892,67 @@ class ClaudeAgent:
                     "failure_reason": PROVIDER_START_ERROR, **bound,
                     "why": f"the provider could not be started: "
                            f"{type(failed).__name__}"}
+        attribution_raw = record
+        response_error = None
+        # A clean process ending is not a phase response. Give the same
+        # configured agent the original task and the actual contract error,
+        # on this candidate and attempt, once. No verification or publication
+        # has run yet. The deadline and supervisor remain the original ones.
+        if outcomes is not None and self.provider_terminal(status, record, partial=partial)["ok"]:
+            try:
+                worker_response.preflight(worker_response.ROOT, outcomes)
+            except worker_response.Refusal as failure:
+                worker_response.reserve_repair(worker_response.ROOT, str(failure))
+                repair_prompt = prompt + worker_response.repair_instruction(str(failure))
+                repair_argv = [*argv[:-1], repair_prompt]
+                if contextual is not None and "--session-id" in repair_argv:
+                    repair_argv[repair_argv.index("--session-id")] = "--resume"
+                remaining = int(provider_deadline - time.monotonic())
+                if supervised is not None:
+                    remaining = min(remaining, int(supervised["deadline"] - COMMAND_END_GRACE_SECONDS - time.monotonic()))
+                    repair_argv[repair_argv.index("--seconds") + 1] = str(remaining)
+                    repair_argv[repair_argv.index("--label") + 1] = "repair"
+                try:
+                    if remaining < 1:
+                        raise subprocess.TimeoutExpired(repair_argv, remaining)
+                    first_record, first_partial = record, partial
+                    status, record, partial = self._ran_provider(
+                        repair_argv, cwd=candidate,
+                        seconds=remaining if supervised is None else remaining + COMMAND_END_GRACE_SECONDS + COMMAND_SUPERVISOR_SLACK_SECONDS,
+                        scratch=scratch, env=launched, umask=PROVIDER_UMASK)
+                    argv = repair_argv
+                    # Claude participation is checked against the complete
+                    # retained stream, including both process results.
+                    if self.provider_program == "claude":
+                        attribution_raw = first_record + record
+                        partial = partial or first_partial or len(attribution_raw) > MAX_PROVIDER_RECORD
+                        self._provider_raw_digest = "sha256:" + hashlib.sha256(attribution_raw).hexdigest() if not partial else None
+                    if supervised is not None:
+                        ended = _commands_account(supervised["ledger"])["repair"]
+                        if time.monotonic() > supervised["deadline"] or (ended is not None and ended["outcome"] == "timed-out"):
+                            raise subprocess.TimeoutExpired(repair_argv, remaining)
+                        if ended is None:
+                            raise TaskRefusal("response repair supervisor returned without a completion record")
+                except (subprocess.TimeoutExpired, OSError, TaskRefusal) as error:
+                    why = "response repair did not complete: " + type(error).__name__
+                    try:
+                        worker_response.preflight(worker_response.ROOT, outcomes)
+                    except worker_response.Refusal as final_error:
+                        response_error = str(final_error)[:MAX_RECAP]
+                        why = response_error + "; " + why
+                        if final_error.files:
+                            self._response_manifest = worker_response.manifest(final_error.files)
+                    return {"ok": False, "status": None, "failure_reason": UNCLASSIFIED, **bound,
+                            "why": why[:MAX_RECAP],
+                            **({"response_error": response_error} if response_error is not None else {})}
+                # Final collection below remains authoritative and retains the
+                # malformed bytes on repeat failure. Never dispatch recursively.
+                try:
+                    worker_response.preflight(worker_response.ROOT, outcomes)
+                except worker_response.Refusal as final_error:
+                    response_error = str(final_error)[:MAX_RECAP]
+                    if final_error.files:
+                        self._response_manifest = worker_response.manifest(final_error.files)
         if selected is not None:
             from provider_policy import attribution
             invocation = None
@@ -4892,7 +4969,7 @@ class ClaudeAgent:
                 if log_room is None or log_format is None or captured._lost:
                     invocation = None
             self._attribution = attribution.record(selected, phase=self._seen["role"],
-                evidenced_build=evidenced_build, raw=record, partial=partial,
+                evidenced_build=evidenced_build, raw=attribution_raw, partial=partial,
                 raw_digest=self._provider_raw_digest, log_retained=self._provider_log_retained,
                 invocation=invocation)
         if contextual is not None:
@@ -4900,6 +4977,7 @@ class ClaudeAgent:
             if self._context_receipt["complete"] is not True:
                 return {"ok": False, "status": status, "failure_reason": PROVIDER_START_ERROR, **bound, "why": "provider context terminal identity is unproved"}
         return {**self.provider_terminal(status, record, partial=partial), **bound,
+                **({"response_error": response_error} if response_error is not None else {}),
                 **({"attribution": self._attribution} if selected is not None else {})}
 
     def _context_bound(self):
@@ -7301,8 +7379,8 @@ def _supervisor_ready():
 def _commands_account(ledger):
     """What the supervisors under `ledger` recorded, as this adapter read it.
 
-    `provider` and `check` are the single records of those two labels, or
-    None. The rest are the provider's shell-tool commands: how many were
+    `provider`, `repair` and `check` are the single records of those labels,
+    or None. The rest are the provider's shell-tool commands: how many were
     supervised, how many were ended at their bound, how many STARTED AND LEFT
     NO FINISH RECORD, and whether every finished one saw its descendants
     gone. Nothing here is taken from the provider's report.
@@ -7310,7 +7388,7 @@ def _commands_account(ledger):
     import bounded_command
 
     records = bounded_command.account(ledger)
-    single = {"provider": None, "check": None}
+    single = {"provider": None, "check": None, "repair": None}
     tools, unfinished, gone = [], 0, True
     for stem, document in records.items():
         label = stem.split("-", 1)[0]
@@ -7320,7 +7398,7 @@ def _commands_account(ledger):
         if label in single:
             if usable:
                 single[label] = document
-            elif label == "provider":
+            elif label in ("provider", "repair"):
                 unfinished += 1
             continue
         if not usable:
@@ -7328,8 +7406,9 @@ def _commands_account(ledger):
             continue
         tools.append(document)
         gone = gone and document.get("descendants_gone") is True
-    if single["provider"] is not None:
-        gone = gone and single["provider"].get("descendants_gone") is True
+    for label in ("provider", "repair"):
+        if single[label] is not None:
+            gone = gone and single[label].get("descendants_gone") is True
     return {**single, "supervised": len(tools),
             "timed_out": len([each for each in tools
                               if each.get("outcome") == "timed-out"]),

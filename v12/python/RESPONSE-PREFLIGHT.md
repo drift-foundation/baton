@@ -35,6 +35,32 @@ Two field reproductions covered by the portable smoke:
 Missing referenced files report the indexed field and path; write the named
 file or remove its reference. A clean response prints its validated outcome.
 
+## One repair after a provider turn ends
+
+The runner also calls the same production preflight after a successful provider
+process ending. Valid responses, including a valid `unable`, take no repair turn.
+Missing files, malformed envelopes, invalid attachments and invalid phase bodies
+receive one repair invocation on the same adapter, selection, home, candidate and
+attempt. The prompt carries the original task and the actual validation error.
+Fresh-context adapters receive that full prompt again; an already contextual
+Claude invocation uses its existing conversation ID. This does not claim new
+cross-attempt context-reuse qualification.
+
+The runner persists `.response-repair.json` in the private attempt response
+namespace before dispatch. Replay cannot grant another repair, even through a
+new adapter object. Interrupted dispatch stays uncertain rather than being
+reissued. The repair consumes the original remaining provider/invocation time;
+a supervised reviewer also retains its command limits and records the repair
+supervisor separately. Failed processes and exhausted deadlines do not obtain
+another turn. Final collection still retains and validates the response bytes.
+On repeat contract failure, Job detail shows BLOCKED and the final error.
+
+Both provider streams remain retained. Claude attribution requires the selected
+identity in both terminal records, and Codex retains its checked final invocation
+and observation. No candidate verification, publication or review verdict occurs
+between the initial turn and response repair. The ordinary phase owners still
+check candidate and assignment bindings; structural preflight is not acceptance.
+
 ## Offline verification
 
 From a source checkout in an existing worker:
@@ -44,13 +70,16 @@ sh v12/python/verify-response-preflight.sh
 ```
 
 This uses production code and deterministic providers through real worker
-exchange, response collection, custody and Job settlement. Each malformed
-review/reply is corrected before its single provider invocation ends, yielding
-one verdict/answer. A successful preflight followed by invalid final bytes yields
+exchange, response collection, custody and Job settlement. The fixtures cover both in-turn correction and the 00W progress-only ending
+with no response file: successful and failed repair through real worker entry
+and settlement paths for selected Claude and Codex, plus the phase-contract
+matrix, retry latch and original deadline. A successful preflight followed by invalid final bytes yields
 no verdict. The smoke also covers clean responses, wrong-phase rejection and
 missing files. It requires installed Python dependencies and Git, but no network,
 engine, live model, prepared host environment or executable temporary files.
-Affected focused groups: `manager-pure` and `tools-pure`.
+Affected focused groups: `manager-pure` and `tools-pure`. Set
+`BATON_RESPONSE_PREFLIGHT_SUMMARY` to retain the smoke accounting ledger.
+The log includes interpreter, validator, collected/executed counts and duration.
 
 ## Image rollout and delivered-byte verification
 

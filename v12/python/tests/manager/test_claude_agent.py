@@ -3191,6 +3191,11 @@ class ReviewCase(AdapterCase):
     def runner(self, *, report=..., status=0, timeout=False, missing=False,
                after=None):
         """Real version control for the observation, an injected provider."""
+        # Each helper invocation represents a fresh fixture attempt. Real
+        # workers receive a fresh response mount; these subtests reuse a root.
+        marker = os.path.join(claude_agent.worker_response.ROOT, claude_agent.worker_response.REPAIR_NAME)
+        if os.path.lexists(marker):
+            os.unlink(marker)
         self.calls = []
 
         def run(argv, **options):
@@ -3202,6 +3207,11 @@ class ReviewCase(AdapterCase):
                 raise subprocess.TimeoutExpired(argv, 1)
             if missing:
                 raise OSError("no such file")
+            # Unsafe-path fixtures deliberately leave their invalid response
+            # untouched on the bounded repair. Do not open their FIFO as a
+            # scripted writer: the production collector must reject it.
+            if after is not None and len(self.calls) > 1 and 'only repair turn' in argv[-1]:
+                return subprocess.CompletedProcess(argv, status, None, None)
             if report is not None:
                 raw = self.report() if report is ... else report
                 try:

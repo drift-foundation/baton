@@ -798,6 +798,15 @@ collection and diagnostics. Readers MUST inspect the one declared response path,
 never search other filenames, source trees or provider transcripts for an answer.
 Missing, malformed, unsupported or oversized responses MUST produce actionable
 diagnostics naming that path and the failed requirement, with retained evidence.
+When a provider turn ends with a missing or invalid phase response, the runner
+MUST deliver the actual contract error to the same agent for exactly one repair
+turn on the same attempt and candidate, within the original limits. A valid
+initial response proceeds immediately. Revalidate repaired bytes; success follows
+the ordinary settlement path, while repeat failure leaves the Job BLOCKED with
+the final validation error in Job detail. Preserve the one-turn bound across
+retries. This applies to all supported providers and phase contracts; repair is
+not a new execution attempt or a waiver of attribution, custody or verification.
+
 Referenced attachments MUST be canonical relative paths beneath `attachments/`,
 regular files reached without following symlinks, with at most 100 attachments
 per response, 1 MiB per attachment and 4 MiB across all attachments.

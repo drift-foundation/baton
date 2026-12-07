@@ -52,7 +52,7 @@ class ImportingAgent:
         # container paths is a test that never runs.
         self.bundle_root = bundle_root or contract.BUNDLE_TARGET
 
-    def invoke_provider(self, *, prompt, room, seen=None):
+    def invoke_provider(self, *, prompt, room, seen=None, outcomes=None):
         """Import the approved rows into `room`, and report what was done.
 
         THE ANSWER IS THE CLOSED DOCUMENT THE WORKLOAD READS: a dictionary

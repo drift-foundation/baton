@@ -1092,6 +1092,121 @@ class ResponsePreflight(unittest.TestCase):
         self.assertIn('mcp__baton__submit', channel.instruction('research'))
         self.assertNotIn('--check', channel.instruction('research'))
 
+    def test_all_phase_contracts_repair_once_and_replay_never_dispatches(self):
+        import contextlib
+        import pathlib
+        import tempfile
+        import claude_agent
+        import codex_agent
+        channel = claude_agent.worker_response
+        bodies = {'proposal': {}, 'request': REQUEST, 'reply': ANSWER,
+                  'review': composed.TheComposedJobTraversesReviewAndAcceptance.REPORT,
+                  'research': {}, 'integration': {
+                      'schema': 'baton.integration-report/1', 'assignment_digest': 'sha256:' + 'a' * 64,
+                      'bundle_digest': 'sha256:' + 'b' * 64, 'outcome': 'imported', 'phase': 'verification',
+                      'paths': ['harness.py'], 'verification': {'argv': ['true'], 'status': 0}, 'code': None}}
+        codex_record = (pathlib.Path(__file__).parents[1] / 'manager/fixtures/codex-0.169.0/turn-success.sanitized.jsonl').read_bytes()
+        for adapter in (claude_agent.ClaudeAgent, codex_agent.CodexAgent):
+            phases = bodies if adapter is claude_agent.ClaudeAgent else ('proposal', 'request', 'review', 'reply')
+            for phase in phases:
+                for initial in ('missing', 'malformed', 'valid', 'unable'):
+                    with self.subTest(provider=adapter.provider_program, phase=phase, initial=initial), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                        root = pathlib.Path(directory)
+                        stack.enter_context(mock.patch.object(channel, 'ROOT', directory))
+                        agent = adapter()
+                        agent._seen = None
+                        for name, value in (('_context_bound', None), ('_provider_selection', None),
+                                            ('_bound_activity', None), ('_revalidated_environment', {}),
+                                            ('_resolved_bound', {'seconds_bound': 60})):
+                            stack.enter_context(mock.patch.object(agent, name, return_value=value))
+                        stack.enter_context(mock.patch.object(agent, 'provider_argv', side_effect=lambda prompt: [agent.provider_program, prompt]))
+                        calls = []
+                        def provider(argv, **options):
+                            calls.append((argv, options))
+                            response = {'schema': channel.SCHEMA, 'outcome': phase,
+                                        'body': bodies[phase], 'attachments': []}
+                            if phase == 'research':
+                                (root / 'attachments').mkdir(exist_ok=True)
+                                (root / 'attachments/report.txt').write_text('findings')
+                                response['attachments'] = ['attachments/report.txt']
+                            if initial == 'unable':
+                                response.update(outcome='unable', body={'reason': 'cannot finish'}, attachments=[])
+                            path = root / channel.NAME
+                            if len(calls) == 1 and initial == 'missing':
+                                pass  # progress-only provider turn, no response
+                            elif len(calls) == 1 and initial == 'malformed':
+                                path.write_text('{')
+                            else:
+                                path.write_text(json.dumps(response))
+                            return 0, codex_record if agent.provider_program == 'codex' else b'', False
+                        stack.enter_context(mock.patch.object(agent, '_ran_provider', side_effect=provider))
+                        options = dict(prompt=channel.instruction(phase), outcomes=(phase,))
+                        result = agent._provider(None, directory, directory, {}, **options)
+                        self.assertTrue(result['ok'], result)
+                        channel.preflight(directory, (phase,))
+                        expected = 1 if initial in ('valid', 'unable') else 2
+                        self.assertEqual(len(calls), expected)
+                        if expected == 2:
+                            self.assertIn('only repair turn', calls[1][0][-1])
+                            self.assertEqual(calls[0][1]['cwd'], calls[1][1]['cwd'])
+                            self.assertEqual(calls[0][1]['env'], calls[1][1]['env'])
+                            self.assertLessEqual(calls[1][1]['seconds'], calls[0][1]['seconds'])
+                            (root / channel.NAME).write_text('{')
+                            # A new object sees the same persisted attempt latch.
+                            other = adapter()
+                            with mock.patch.object(other, '_ran_provider') as dispatch:
+                                replay = other._provider(None, directory, directory, {}, **options)
+                            self.assertFalse(replay['ok'])
+                            self.assertIn('expected bounded UTF-8 JSON', replay['why'])
+                            dispatch.assert_not_called()
+
+
+    def test_repair_keeps_original_deadline_and_accounts_its_supervisor(self):
+        import contextlib
+        import pathlib
+        import tempfile
+        import claude_agent
+        channel = claude_agent.worker_response
+        for supervised in (False, True):
+            for elapsed in (2, 61):
+                with self.subTest(supervised=supervised, elapsed=elapsed), tempfile.TemporaryDirectory() as root, contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(channel, 'ROOT', root))
+                    clock = stack.enter_context(mock.patch.object(claude_agent.time, 'monotonic', return_value=0))
+                    agent = claude_agent.ClaudeAgent()
+                    agent._seen = None
+                    for name, value in (('_context_bound', None), ('_provider_selection', None),
+                                        ('_bound_activity', None), ('_revalidated_environment', {}),
+                                        ('_resolved_bound', {'seconds_bound': 60})):
+                        stack.enter_context(mock.patch.object(agent, name, return_value=value))
+                    stack.enter_context(mock.patch.object(claude_agent, '_supervisor_ready'))
+                    account = stack.enter_context(mock.patch.object(claude_agent, '_commands_account',
+                        return_value={'provider': {'outcome': 'passed'}, 'repair': {'outcome': 'passed'}}))
+                    calls = []
+                    def provider(argv, **options):
+                        calls.append((argv, options))
+                        if len(calls) == 1:
+                            clock.return_value = elapsed
+                        else:
+                            pathlib.Path(root, channel.NAME).write_text(json.dumps({
+                                'schema': channel.SCHEMA, 'outcome': 'proposal', 'body': {}, 'attachments': []}))
+                        return 0, b'', False
+                    stack.enter_context(mock.patch.object(agent, '_ran_provider', side_effect=provider))
+                    result = agent._provider(None, root, root, {}, prompt=channel.instruction('proposal'), outcomes=('proposal',),
+                        supervised={'deadline': 60, 'seconds': 10, 'ledger': root} if supervised else None)
+                    if elapsed > 60:
+                        self.assertFalse(result['ok'])
+                        self.assertEqual(len(calls), 1)
+                    else:
+                        self.assertTrue(result['ok'])
+                        self.assertEqual(len(calls), 2)
+                        self.assertLess(calls[1][1]['seconds'], calls[0][1]['seconds'])
+                        if supervised:
+                            argv = calls[1][0]
+                            self.assertEqual(argv[argv.index('--label') + 1], 'repair')
+                            self.assertEqual(argv[argv.index('--deadline') + 1], calls[0][0][calls[0][0].index('--deadline') + 1])
+                            self.assertEqual(account.call_count, 2)
+
+
 
 class ResponsePreflightDuringTurn(HandoffJobCase):
     """Deterministic providers; real worker exchange, custody and settlement."""
@@ -1106,6 +1221,19 @@ class ResponsePreflightDuringTurn(HandoffJobCase):
         if response['outcome'] != getattr(self, 'checking_phase', None):
             return
         self.checked_calls += 1
+        mode = getattr(self, 'repair_mode', None)
+        if mode is not None:
+            self.repair_candidates.append(cwd)
+            if self.checked_calls == 1:
+                if mode.startswith('missing'):
+                    path.unlink()  # 00W: a progress message, no final response.
+                else:
+                    response['body'] = {'invalid': True}
+                    path.write_text(json.dumps(response))
+            elif mode.endswith('failed'):
+                response['attachments'] = ['missing.log']
+                path.write_text(json.dumps(response))
+            return
         phase = self.checking_phase
         if phase == 'review':
             attachment = pathlib.Path(channel.ROOT, 'attachments/depth-smoke.log')
@@ -1172,8 +1300,72 @@ class ResponsePreflightDuringTurn(HandoffJobCase):
         for _ in range(12):
             from baton_v12.job_manager import sweep
             sweep(held.job, held.composed, now=fixtures.NOW)
-        self.assertEqual(self.checked_calls, 1)
+        self.assertEqual(self.checked_calls, 2)
         self.assertEqual(len(self.attempts_of(held, 'review')), 1)
         deployment = self.deployment_of(held)
         self.assertIsNone(review_cycles.integration_checkpoint(deployment.control, self.line(held)['line_id']))
         self.assertEqual(deployment.control._connection.execute('SELECT count(*) FROM checkpoint_verdicts').fetchone()[0], 0)
+
+    def test_00w_missing_review_response_gets_one_repair_and_one_verdict(self):
+        self.checking_phase, self.checked_calls = 'review', 0
+        self.repair_mode, self.repair_candidates = 'missing-success', []
+        held = self.review_turn()
+        self.drive(held.job, held.composed, 'integration', 'claimed', ticks=12)
+        self.assertEqual(self.checked_calls, 2)
+        self.assertEqual(len(set(self.repair_candidates)), 1)
+        self.assertIn('response file is missing', self.prompts[-1])
+        self.assertIn('only repair turn', self.prompts[-1])
+        self.assertEqual(len(self.attempts_of(held, 'review')), 1)
+        deployment = self.deployment_of(held)
+        self.assertEqual(deployment.control._connection.execute('SELECT count(*) FROM checkpoint_verdicts').fetchone()[0], 1)
+
+    def test_00w_failed_repair_retains_final_error_without_another_turn(self):
+        self.checking_phase, self.checked_calls = 'review', 0
+        self.repair_mode, self.repair_candidates = 'missing-failed', []
+        held = self.review_turn()
+        for _ in range(24):
+            from baton_v12.job_manager import sweep
+            sweep(held.job, held.composed, now=fixtures.NOW)
+        self.assertEqual(self.checked_calls, 2)
+        self.assertEqual(len(set(self.repair_candidates)), 1)
+        self.assertEqual(len(self.attempts_of(held, 'review')), 1)
+        deployment = self.deployment_of(held)
+        self.assertEqual(deployment.control._connection.execute('SELECT count(*) FROM checkpoint_verdicts').fetchone()[0], 0)
+        # Retained worker recap contains the final error, not the initial
+        # missing-response error. The monitor consumes this same detail.
+        attempt = self.only_attempt(held.composed, 'review')
+        roots = self.mounted(held.composed, 'review', attempt)
+        import pathlib
+        reports = list(pathlib.Path(roots['workspace']).rglob('*.json'))
+        retained = '\n'.join(path.read_text() for path in reports)
+        self.assertIn('missing.log', retained)
+
+    def test_invalid_reply_is_repaired_on_the_same_attempt(self):
+        self.checking_phase, self.checked_calls = 'reply', 0
+        self.repair_mode, self.repair_candidates = 'invalid-success', []
+        held = self.answered(self.yielded())
+        self.resumed(held)
+        self.assertEqual(self.checked_calls, 2)
+        self.assertEqual(len(set(self.repair_candidates)), 1)
+        self.assertEqual(len(self.attempts_of(held, 'review')), 1)
+        self.assertIn('only repair turn', self.prompts[-1])
+
+    def test_implementation_repair_keeps_the_same_candidate(self):
+        self.checking_phase, self.checked_calls = 'proposal', 0
+        self.repair_mode, self.repair_candidates = 'missing-success', []
+        held = self.started()
+        self.assertEqual(self.turn(held.control, 'implementation', held.attempt_id, held.roots,
+                                   edits={'harness.py': "print('retained candidate')\n"}), 0)
+        self.drive(held.job, held.composed, 'review', 'waiting', ticks=12)
+        self.assertEqual(self.checked_calls, 2)
+        self.assertEqual(len(set(self.repair_candidates)), 1)
+        self.assertEqual(len(self.attempts_of(held, 'implementation')), 1)
+
+    def test_request_repair_yields_one_request(self):
+        self.checking_phase, self.checked_calls = 'request', 0
+        self.repair_mode, self.repair_candidates = 'invalid-success', []
+        held = self.yielded()
+        self.assertEqual(self.checked_calls, 2)
+        self.assertEqual(len(set(self.repair_candidates)), 1)
+        self.assertEqual(len(self.messages()), 1)
+        self.assertEqual(len(self.attempts_of(held, 'implementation')), 1)

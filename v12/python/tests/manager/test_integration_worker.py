@@ -1301,7 +1301,7 @@ class TheEndingIsConservative(WorldCase):
         self.bundle(operation="add")
         result = self.ending(self.entry(target=self.target(), **operands),
                              "held", reason)
-        self.assertEqual(len(self.commands), 1)
+        self.assertEqual(len(self.commands), 2 if reason in ("report-missing", "report-unreadable") else 1)
         return result
 
     def test_a_provider_that_did_not_complete_is_held(self):
@@ -1495,7 +1495,7 @@ class TheEndingIsConservative(WorldCase):
 
     def test_an_agent_that_answers_something_else_is_held(self):
         class Elsewhere:
-            def invoke_provider(self, *, prompt, room):
+            def invoke_provider(self, *, prompt, room, seen=None, outcomes=None):
                 return "not this deployment's document"
 
         self.bundle(operation="add")

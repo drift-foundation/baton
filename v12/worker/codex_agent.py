@@ -77,10 +77,10 @@ class CodexAgent(ClaudeAgent):
             raise TaskRefusal("Codex has no realization for the selected service tier") from failure
         return [self.provider_program, *self.provider_arguments, "--model", model, *extra, prompt]
 
-    def invoke_provider(self, *, prompt, room, seen=None):
+    def invoke_provider(self, *, prompt, room, seen=None, outcomes=None):
         # R1 applies before even preparing a home, not just at argv creation.
         prompt_operand(prompt)
-        return super().invoke_provider(prompt=prompt, room=room, seen=seen)
+        return super().invoke_provider(prompt=prompt, room=room, seen=seen, outcomes=outcomes)
 
     def provider_terminal(self, status, record, *, partial):
         # ok permits verification/publication only. It is not a task verdict;
