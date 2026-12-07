@@ -358,3 +358,45 @@ def provision():
     write_json(RUN / 'evidence/provisioning.json', {'authority': facts, 'documents': hashes,
                'submitted': False, 'provider': 'synthetic standalone-ab-v1'})
     return hashes
+
+def admit_submission():
+    """Explicit scenario host admission; the real catalog, permit and guard.
+
+    This disposable scenario provisions its own owner endpoint. It is not an
+    installed field instance and never borrows a field owner's credentials.
+    """
+    from types import SimpleNamespace
+    from uuid import UUID as UUIDValue
+    from hashlib import sha256
+    def named_uuid(label):
+        return str(UUIDValue(bytes=sha256((UUID + label).encode()).digest()[:16], version=4))
+    from baton_v12.authority.catalog import _Owner
+    from baton_v12.job_manager import JobStore, submit
+    from baton_v12.worker_manager import ControlStore
+    from tools.creation_ports import ProjectAdmission
+    from tools.fresh_attempt_ports import InstanceOwnership
+    from tools.job_manager import _utc_clock
+    from tools.request_file import retain
+    project = named_uuid('scenario-project')
+    team = named_uuid('scenario-team')
+    request = named_uuid('scenario-document-request')
+    source = str(RUN / 'source')
+    document = json.loads((CONFIG / 'submission.json').read_text())
+    retain(str(RUN / 'admission-request.json'), dict(request_id=request, project_uuid=project,
+        source_commit=BASE, instance=str(RUN), route='proof-impl-a', document=document))
+    clock = _utc_clock()
+    with Authority.open(str(RUN / 'authority.sqlite3')) as authority, \
+         JobStore.open(str(RUN / 'jobs.sqlite3'), authority_uuid=UUID, incarnation=UUID, clock=clock) as jobs, \
+         ControlStore.open(str(RUN / 'control.sqlite3'), incarnation=UUID, clock=clock) as control:
+        participant = 'scenario.owner'
+        authority.bind_endpoint(participant, 'principal:' + UUID + '-owner')
+        owner = _Owner(UUID, participant, 'principal:' + UUID + '-owner', os.getuid(), (source,))
+        authority.register_team(owner, team, 'Scenario', operation_id='scenario-team')
+        authority.register_project(owner, project, 'A/B source', team, source, operation_id='scenario-project')
+        port = object.__new__(ProjectAdmission)
+        port.authority, port.owner, port.instance_id = authority, owner, str(RUN)
+        port.project_uuid, port.source = project, source
+        port.authorization = SimpleNamespace(_route='proof-impl-a', _producers=[ACTORS['impl-a']])
+        ownership = InstanceOwnership(control, str(RUN / 'storage'), identity=dict(root=str(RUN)))
+        return submit(jobs, document, request_id=request, project_uuid=project, source_commit=BASE,
+                      project_admission=port, ownership=ownership)

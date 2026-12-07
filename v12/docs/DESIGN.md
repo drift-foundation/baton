@@ -2352,3 +2352,17 @@ readable. Existing clocks and correction counters do not reset. Historical evide
 must survive any format change through explicit forward-only conversion, never a
 runtime legacy migration. General withdrawal/closure and live rollout remain
 separate work.
+
+### Admission drain and lossless stop — approved queue ruling
+
+[Admission drain](ADMISSION-DRAIN.md) defines separate request acceptance,
+Job admission and execution boundaries. Drain continues accepting valid requests
+with their original identity and frozen source, holds new Job permits and resumes
+eligible requests exactly once. Invalid requests refuse before a permit; terminal
+refusals replay and leave the pending queue. Internal review, correction and
+integration Work of an admitted Job continue while admission is drained.
+
+Execution stop is separate from admission drain. Safe stop requires positive
+cessation and retained queue, source, journals and context; no-runtime alone is
+insufficient. Resume preserves identities, clocks and uncertain-effect holds.
+A different instance cannot claim readiness without validated transfer evidence.

@@ -15,6 +15,7 @@ deployment calls that module's parameterized halves rather than a copy of them
 for them to drift.
 """
 
+from tests.job_manager.fixtures import admitted_submit as admitted_document
 import copy
 import json
 import os
@@ -776,7 +777,8 @@ class ComposedLifecycleCase(DriverCase):
 
     def setUp(self):
         super().setUp()
-        from baton_v12.job_manager import JobStore, submit
+        from baton_v12.job_manager import JobStore
+        from tests.job_manager.fixtures import admitted_submit as submit
         from baton_v12.worker_manager import create_line, retain_manifest
         from baton_v12.worker_manager.source_boundary import nominate_source
         from tests.job_manager.test_review_driver import one_work_submission
@@ -2518,7 +2520,8 @@ class ComposedLifecycleCase(DriverCase):
 
     def setUp(self):
         super().setUp()
-        from baton_v12.job_manager import JobStore, submit
+        from baton_v12.job_manager import JobStore
+        from tests.job_manager.fixtures import admitted_submit as submit
         from baton_v12.worker_manager import create_line, retain_manifest
         from baton_v12.worker_manager.source_boundary import nominate_source
         from tests.job_manager.test_review_driver import one_work_submission
@@ -4231,7 +4234,8 @@ class TheObservationSurfaceIsSeparateAndReadOnly(ServingCase):
         self.assertEqual(asked, ["review-worker", "implementation-worker"])
 
     def reserved(self, job, kind):
-        from baton_v12.job_manager import episodes, scheduler, submit
+        from baton_v12.job_manager import episodes, scheduler
+        from tests.job_manager.fixtures import admitted_submit as submit
         from tests.job_manager.test_review_driver import one_work_submission
         if not self.submitted:
             submit(job, one_work_submission())
@@ -4841,7 +4845,7 @@ class ComposedOneJobCase(ServingCase):
         serving loop would not is RUN THE CONTAINER, which is the one boundary
         this build has no daemon for.
         """
-        from baton_v12.job_manager import submit as submit_jobs
+        from tests.job_manager.fixtures import admitted_submit as submit_jobs
 
         job, control, composed = self.serving()
         submit_jobs(job, self.submission)
@@ -5309,7 +5313,8 @@ class TheComposedEndingIsOrderedAndSettledFromItsOwnRecord(ComposedOneJobCase):
         after it. The runtime is destroyed, the writer is revoked, the two
         roots are gone, and the obligation is registered and open.
         """
-        from baton_v12.job_manager import submit as submit_jobs, sweep as tick
+        from tests.job_manager.fixtures import admitted_submit as submit_jobs
+        from baton_v12.job_manager import sweep as tick
         from baton_v12.worker_manager import attempt_runtime_of
         from tests.job_manager import fixtures
 
@@ -6033,7 +6038,8 @@ class OrdinaryTerminalLifecycle(ComposedOneJobCase):
         credentials = os.path.join(self.root, "integration-credentials")
         os.mkdir(credentials, 0o700)
         self.write(os.path.join(credentials, "claude"), "not-a-credential\n")
-        with patch.object(claude_agent, "CREDENTIAL_ROOT", credentials):
+        room = os.path.join(delivery.root, "response")
+        with patch.object(claude_agent, "CREDENTIAL_ROOT", credentials), patch.object(claude_agent.worker_response, "ROOT", room), patch.object(claude_agent.worker_response, "PATH", os.path.join(room, "response.json")):
             return integration_entry.main(
                 agent=claude_agent.ClaudeAgent(run=runner, home=agent_home),
                 launch_place=launch_place, assignment_root=delivery.assignment_root,
@@ -6415,7 +6421,8 @@ class OrdinaryTerminalLifecycle(ComposedOneJobCase):
             self.assertEqual(self.states(held.job, held.composed)["integration"], "answering")
 
     def test_committed_handoff_recovers_before_local_acknowledgement(self):
-        from baton_v12.job_manager import ending, submit
+        from baton_v12.job_manager import ending
+        from tests.job_manager.fixtures import admitted_submit as submit
         from baton_v12.worker_manager import review_cycles
 
         job, control, composed = self.serving()
@@ -7127,7 +7134,7 @@ class OneRefusedClaimLeavesEveryOtherJobAlone(ComposedOneJobCase):
 
     def carried(self):
         """Job A at its wrong-route review claim, with Job B owed beside it."""
-        from baton_v12.job_manager import submit as submit_jobs
+        from tests.job_manager.fixtures import admitted_submit as submit_jobs
         from tests.job_manager import fixtures
 
         held = self.wrong_route()
@@ -7339,7 +7346,8 @@ class TwoIndependentlyBoundWorkersShareOneSweep(SingleWorkerCase):
     def serving_pair(self):
         """Both workers, one pool, one manager surface, two submitted Jobs."""
         from baton_v12.authority import Authority
-        from baton_v12.job_manager import scheduler, submit
+        from baton_v12.job_manager import scheduler
+        from tests.job_manager.fixtures import admitted_submit as submit
         from baton_v12.job_manager.scheduler import PooledManagerOperations
         from tests.job_manager import fixtures
         from .test_single_worker import Engine
@@ -8329,7 +8337,8 @@ class EachJobBindsItsOwnDeploymentAndLine(ComposedOneJobCase):
     def test_the_worker_for_a_stage_is_the_scheduler_s_allocation(self):
         """Actual allocation evidence selects a worker; list order never
         does."""
-        from baton_v12.job_manager import scheduler, submit
+        from baton_v12.job_manager import scheduler
+        from tests.job_manager.fixtures import admitted_submit as submit
 
         job, _control, composed = self.serving_two()
         submit(job, self.submission)
@@ -8385,7 +8394,7 @@ class EveryJobRoleIsValidatedBeforeAllocation(EachJobBindsItsOwnDeploymentAndLin
 
     def submitted(self, **members):
         """Both Jobs, submitted against their own inputs and Works."""
-        from baton_v12.job_manager import submit
+        from tests.job_manager.fixtures import admitted_submit as submit
 
         job, control, composed = self.serving_two(**members)
         submit(job, self.second_submission())
@@ -8411,7 +8420,7 @@ class EveryJobRoleIsValidatedBeforeAllocation(EachJobBindsItsOwnDeploymentAndLin
 
     def offered(self, job_store, jobs):
         """These Jobs, in ONE submission -- what a deployment receives."""
-        from baton_v12.job_manager import submit
+        from tests.job_manager.fixtures import admitted_submit as submit
         from tests.job_manager import fixtures
 
         return submit(job_store, fixtures.submission(jobs=list(jobs)))
@@ -9398,7 +9407,7 @@ class TheHeterogeneousPoolTraversesTheSameLifecycle(
         deployment actually did: refused, reserved nothing, and wrote no
         receipt.
         """
-        from baton_v12.job_manager import submit as submit_jobs
+        from tests.job_manager.fixtures import admitted_submit as submit_jobs
         from tests.job_manager import fixtures
         from .test_single_worker import Engine
 
@@ -9423,7 +9432,7 @@ class TheHeterogeneousPoolTraversesTheSameLifecycle(
     def test_the_same_pool_with_that_member_intact_is_admitted(self):
         """The control, so the refusal above is about the moved member and not
         about anything else this composition happens to do."""
-        from baton_v12.job_manager import submit as submit_jobs
+        from tests.job_manager.fixtures import admitted_submit as submit_jobs
         from tests.job_manager import fixtures
         from .test_single_worker import Engine
 
@@ -9727,7 +9736,7 @@ class TwoBoundJobsTraverseServingAndCorrection(
         each Job's implementation stage waiting on its OWN producer at the
         same instant -- neither queued behind the other's capacity.
         """
-        from baton_v12.job_manager import submit
+        from tests.job_manager.fixtures import admitted_submit as submit
 
         job, control, composed = self.serving_two(
             **self.traversing(**members))
@@ -10595,7 +10604,7 @@ class TwoBoundJobsTraverseServingAndCorrection(
 
     def factory_coding(self, **members):
         """`coding`, over the literal-factory composition."""
-        from baton_v12.job_manager import submit
+        from tests.job_manager.fixtures import admitted_submit as submit
 
         job, control, composed = self.factory_serving(
             **self.two_jobs(**self.traversing(**members)))
@@ -10959,8 +10968,8 @@ class TwoBoundJobsTraverseServingAndCorrection(
             os.makedirs(places[name], exist_ok=True)
         self.write(os.path.join(places["credentials"], "claude"),
                    "not-a-credential\n")
-        with patch.object(claude_agent, "CREDENTIAL_ROOT",
-                          places["credentials"]):
+        room = os.path.join(delivery.root, "response")
+        with patch.object(claude_agent, "CREDENTIAL_ROOT", places["credentials"]), patch.object(claude_agent.worker_response, "ROOT", room), patch.object(claude_agent.worker_response, "PATH", os.path.join(room, "response.json")):
             return integration_entry.main(
                 agent=claude_agent.ClaudeAgent(run=runner,
                                                home=places["agent"]),
@@ -12248,7 +12257,7 @@ class ANewJobCreatedAfterAFollowsTheAdvancedTarget(
     # advancing again to B's own candidate -- while Job A's retained
     # delivery sits untouched beside B's, each adopting back as itself.
     def test_the_successor_materializes_publishes_and_completes(self):
-        from baton_v12.job_manager import submit
+        from tests.job_manager.fixtures import admitted_submit as submit
         from baton_v12.job_manager.scheduler import allocation_of
         from tests.job_manager import fixtures
 
@@ -12542,7 +12551,7 @@ class AAcceptedPRSeedsTheSuccessorOnTheSameStores(
 
     def test_the_accepted_candidate_seeds_job_b_on_the_same_stores(self):
         from baton_v12.contracts import job_input_identity
-        from baton_v12.job_manager import submit
+        from tests.job_manager.fixtures import admitted_submit as submit
         from baton_v12.job_manager.scheduler import allocation_of
         from tests.job_manager import fixtures
 
@@ -13898,7 +13907,7 @@ class OwnerPacedResearchTurns(ComposedOneJobCase):
             authority.dispose()
         self.attach()
         from baton_v12.job_manager import manual
-        manual.create(self.job, "study", {"scope": ["worker-task.txt"], "wall_seconds": 100})
+        admitted_manual(self.job, "study", {"scope": ["worker-task.txt"], "wall_seconds": 100})
         installed = self.composed.deployment.given["workers"][-1]["deployment"]
         self.descriptors = {}
         for phase, work_id in [("routing", fixtures.WORK_A), ("storage", fixtures.WORK_B)]:
@@ -14544,7 +14553,7 @@ class AnsweredImplementationRecovery(unittest.TestCase):
         inputs = json.loads(Path(places["install_inputs"]).read_bytes())
         instance.publish(places["install_inputs"], dict(inputs, owner_participant="fixture.owner"))
         jobs, _, ops = case.serving()
-        submission.submit(jobs, case.submission)
+        admitted_document(jobs, case.submission)
         original, = [one for one in submission.stages_of(jobs, "job-a") if one["kind"] == "implementation"]
         ops.close()
         argv, engine, image, _ = case.image_upgrade_engine(places, old, provider="codex")
@@ -15051,3 +15060,6 @@ class InventoryEngine:
         if argv[1:2] == ["info"]:
             return answer(json.dumps(self._root()))
         return self.engine(argv, seconds=seconds)
+
+
+from tests.job_manager.fixtures import admitted_manual

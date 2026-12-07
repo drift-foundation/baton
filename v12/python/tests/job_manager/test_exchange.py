@@ -31,6 +31,8 @@ else:
 
 from baton_v12.job_manager.episodes import identities
 
+from tests.job_manager.fixtures import admitted_submit as submit
+
 STAGE = "job-a/implementation"
 
 

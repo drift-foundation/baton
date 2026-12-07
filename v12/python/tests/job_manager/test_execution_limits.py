@@ -28,6 +28,8 @@ from baton_v12.job_manager import projection, schema, submission as rows
 
 from .fixtures import JobManagerCase, NOW, UUID, job, stage, submission
 
+from tests.job_manager.fixtures import admitted_submit as submit
+
 
 def limited(**settings):
     """A /2 submission whose one Job states exactly these settings."""

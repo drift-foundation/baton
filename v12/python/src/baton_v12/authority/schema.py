@@ -120,13 +120,26 @@ STORE_KIND = "baton.v12.python.authority"
 # authority. The retention consequence applies unchanged: a retained store at
 # 6 becomes unreadable by this build, is refused read-only, and is not
 # migrated; an instance is reinstalled rather than reopened.
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 9
 
 META_STORE_KIND = "store_kind"
 META_SCHEMA_VERSION = "schema_version"
 META_AUTHORITY_UUID = "authority_uuid"
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS admission_drains (
+    instance_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL CHECK (epoch > 0),
+    drain TEXT NOT NULL,
+    resume TEXT,
+    PRIMARY KEY (instance_id, epoch)
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS admission_drain_open ON admission_drains(instance_id) WHERE resume IS NULL;
+CREATE TABLE IF NOT EXISTS admission_permits (
+    job_id TEXT PRIMARY KEY,
+    instance_id TEXT NOT NULL,
+    receipt TEXT NOT NULL
+) STRICT;
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL

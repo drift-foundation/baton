@@ -14,6 +14,8 @@ from tests.job_manager.test_job_control import at, controlled
 from tests.job_manager import test_scheduling as scheduling
 from baton_v12.job_manager import scheduler
 
+from tests.job_manager.fixtures import admitted_submit as submit
+
 
 class OfferFixture(JobManagerCase):
     def setUp(self):

@@ -1535,7 +1535,7 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
     converting = commands.add_parser(
         "job-store",
         help="convert a STOPPED instance's Job store forward, once, from "
-             "schema 16 to 17: convert, verify, cutover, show")
+             "schema 17 to 18: convert, verify, cutover, show")
     steps = converting.add_subparsers(dest="step", required=True)
     step = steps.add_parser("convert")
     step.add_argument("--settled-status", required=True,

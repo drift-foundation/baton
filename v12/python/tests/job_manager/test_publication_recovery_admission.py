@@ -69,6 +69,8 @@ from tests.job_manager import test_role_capability as capability_case
 from tests.job_manager.fixtures import NOW, UUID, WORK_A
 from tests.manager import disk_roots, input_roots
 
+from tests.job_manager.fixtures import admitted_submit as submit
+
 OWNER = "baton.slaw"
 OWNER_PRINCIPAL = "principal:slawomir"
 INTRUDER = "baton.claude"
@@ -233,6 +235,10 @@ class WorkPort:
 
     def instance(self):
         return self._identity or CURRENT.get("identity")
+
+    def admission_permit(self, **operands):
+        from baton_v12.authority import drain
+        return drain.recovery_permit(self._authority._core, instance_id=self.instance()["root"], **operands)
 
     def work_of(self, work_id):
         from baton_v12.authority import Refusal

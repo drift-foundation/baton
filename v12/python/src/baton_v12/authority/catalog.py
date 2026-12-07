@@ -154,7 +154,7 @@ def select_project(core, owner, project_uuid, source):
 
 
 def create_project_work(core, owner, *, project_uuid, source, job_id, work_id,
-                        request_digest, route, contract, labels, operation_id):
+                        request_digest, route, contract, labels, operation_id, instance_id=None):
     actor = _owner(core, owner)
     _uuid(job_id)
     _uuid(project_uuid)
@@ -165,9 +165,21 @@ def create_project_work(core, owner, *, project_uuid, source, job_id, work_id,
                     contract=contract, labels=list(labels), actor=actor)
     at = core._now()
 
+    # An already committed pre-drain operation retains its original signature.
+    # Only exact historical operands replay; new requests always bind the instance.
+    historical = core._store.operation_row(binding_operation)
+    if historical is not None and historical["signature"] == signature_of("project-work-create", operands):
+        return core._store.replay(binding_operation, signature_of("project-work-create", operands),
+                                  lambda: (_ for _ in ()).throw(Refusal("historical admission is not committed")), at=at)
+    if instance_id is not None:
+        operands["instance_id"] = instance_id
+
     def act():
         # Selection, Work minting and association share the Authority transaction.
         selected = select_project(core, owner, project_uuid, source)
+        from .drain import permit
+        permit(core, instance_id=instance_id, job_id=job_id, request_digest=request_digest,
+               operation_id=binding_operation, work_id=work_id)
         if core.work_creation(work_id) is not None:
             raise Refusal("project creation cannot adopt an existing unbound Work")
         core.create_work(work_id, route, contract=contract, labels=labels,

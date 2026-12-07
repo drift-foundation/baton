@@ -211,8 +211,26 @@ class RetryLineageCase(ServingCase):
                     "exclusion": self.exclusion,
                     "authorization": FakeAuthorization(),
                     "binding": self.binding, "ownership": FakeOwnership()}
+        association = operands["authorization"].recovery_association
+        operands["authorization"].recovery_association = lambda **kw: dict(association(**kw), authority_uuid=held["jobs"].authority_uuid, source=held["installed"]["nominated_source"])
+        deployment = held["composed"].deployment
+        original = deployment.binding_for(operands["prior_job_id"])
+        operands["source_commit"] = original["line_declared_base"]
         operands.update(named)
-        return fresh_attempt.admit(held["jobs"], held["composed"], **operands)
+        answer = retry_fixtures.admit(held["jobs"], held["composed"], **operands)
+        # This fixture's binding port records publication instead of editing an
+        # installation. Reflect its retained source in the serving fixture too.
+        bindings = deployment.given["job_bindings"]
+        if len(bindings) == 1 and bindings[0]["job_id"] is None:
+            from baton_v12.job_manager import submission
+            bindings[:] = [dict(original, job_id=row["job_id"]) for row in submission.job_rows(held["jobs"])]
+        for index, bound in enumerate(bindings):
+            if bound["job_id"] == answer["job_id"]:
+                bindings[index] = dict(bound, project_source=creation.project_source_of(held["jobs"], answer["job_id"]))
+                break
+        else:
+            bindings.append(dict(original, job_id=answer["job_id"], project_source=creation.project_source_of(held["jobs"], answer["job_id"])))
+        return answer
 
     def task_of(self, held, job_id):
         return creation.job_task_of(held["jobs"], job_id)
@@ -374,7 +392,7 @@ class TheRetriedJobIsServedItsOwnTask(RetryLineageCase):
             said.append(sweep(held["jobs"], held["composed"],
                               now=fixtures.NOW))
         self.assertEqual(self.stages(held["jobs"], held["composed"],
-                                     fresh)["implementation"], "exceptional")
+                                     fresh)["implementation"], "exceptional", said)
         acts = [one for report in said for one in report["acts"]
                 if one["stage_id"].startswith(fresh)]
         self.assertTrue(acts)
@@ -1277,7 +1295,7 @@ class TheLineageRefusesWhatItCannotRead(RetryLineageCase):
 
     def test_a_lineage_whose_origin_was_never_created_answers_none(self):
         """The legacy path: a retry of a hand-submitted Job has no own task."""
-        from baton_v12.job_manager import submit
+        from tests.job_manager.fixtures import admitted_submit as submit
 
         held = self.failing_pool()
         submit(held["jobs"], fixtures.submission(

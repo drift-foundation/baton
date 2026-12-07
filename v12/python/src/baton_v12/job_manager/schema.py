@@ -102,14 +102,14 @@ def check_authority(value, *, what):
 # constraint was the only thing that moved.
 # Seventeen indexes committed operations by kind and Job. It is the first
 # format reached by an explicit converter rather than by migrating on open.
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 # W197661 review 2026-09-18T02-59-56Z [R2]: `deferrals` was in `SCHEMA` and in
 # the migration and NOT here, and `JobStore`'s required-table validation reads
 # exactly this tuple -- so a schema-7 store missing the new relation would have
 # opened as valid and then faulted at the first deferral. A relation the build
 # creates is a relation the build requires.
-TABLES = ("meta", "operations", "submissions", "jobs",
+TABLES = ("admission_legacy_roots", "meta", "operations", "submissions", "jobs",
           "job_execution_limits", "stages", "episodes",
           "receipts", "deferrals", "fresh_attempts", "template_jobs",
           "pool_generations",
@@ -956,3 +956,14 @@ SCHEMA += "\n" + _OPERATIONS_BY_KIND_STATE
 _OPERATIONS_BY_KIND_JOB = ("CREATE INDEX operations_by_kind_job ON operations(kind, json_extract(result, '$.job_id')) "
                            "WHERE state='committed';")
 SCHEMA += "\n" + _OPERATIONS_BY_KIND_JOB
+
+# The explicit 17 -> 18 converter reconciles original root receipts here.
+# New admissions never write legacy roots.
+ADMISSION_SCHEMA = """
+CREATE TABLE admission_legacy_roots (
+  job_id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  receipt TEXT NOT NULL
+);
+"""
+SCHEMA += ADMISSION_SCHEMA

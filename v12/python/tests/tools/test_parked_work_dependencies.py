@@ -3,6 +3,7 @@
 Runtime/provider work uses the connected fixture's deterministic engine, never
 live models. Receipts are created by real owner APIs, not forged by fixtures.
 """
+from tests.job_manager.fixtures import admitted_submit as admitted_document
 import io
 import json
 import subprocess
@@ -164,7 +165,7 @@ class Dependencies(nomination.NominationCase):
         from baton_v12.job_manager.delegation import Unobserved
         from tools import job_observation
         store, _ = self.rows()
-        manual.create(store, 'manual-report', dict(scope=['v12'], wall_seconds=600))
+        admitted_manual(store, 'manual-report', dict(scope=['v12'], wall_seconds=600))
         manual.add_phase(store, 'manual-report', 'report', dict(kind='research', statement='Report', scope=['v12'], depends_on=[],
             work_id=self.captures[0]['work_id'], profile_name='research', profile_digest='sha256:'+'a'*64,
             input_digest='sha256:'+'b'*64, policy_digest='sha256:'+'c'*64))
@@ -212,7 +213,7 @@ class Dependencies(nomination.NominationCase):
         for stage in document['jobs'][0]['stages']:
             for dependency in stage.get('depends_on', []):
                 dependency['job_id'] = 'generic-alias'
-        submission.submit(store, document)
+        admitted_document(store, document)
         self.refresh(store)
         self.assertFalse(work_dependencies.gate(store, 'generic-alias')['open'])
         row = submission.stages_of(store, 'generic-alias')[0]
@@ -345,7 +346,7 @@ class Dependencies(nomination.NominationCase):
     def test_legacy_generic_recovers_after_authority_becomes_available(self):
         from tests.job_manager import fixtures
         store, _ = self.rows()
-        submission.submit(store, fixtures.submission())
+        admitted_document(store, fixtures.submission())
         with mock.patch.object(Authority, 'work_capture', side_effect=OSError('unavailable')):
             self.refresh(store)
         self.assertFalse(work_dependencies.gate(store, 'job-a')['open'])
@@ -587,3 +588,6 @@ class JoinedDependencies(nomination.JoinedNomination):
         self.assertIsNone(job_integration.receipt_of(held['jobs'], a))
         self.assertIsNone(job_integration.declined_of(held['jobs'], a))
         self.assertEqual(successful_done.receipt_of(held['jobs'], a)['kind'], 'owner-marked')
+
+
+from tests.job_manager.fixtures import admitted_manual

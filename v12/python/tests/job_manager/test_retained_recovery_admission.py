@@ -240,6 +240,29 @@ class WorkPort:
     def instance(self):
         return self._identity or CURRENT.get("identity")
 
+    def recovery_association(self, *, project_uuid, source_commit):
+        # Deterministic source-authentication port; Authority catalog/permit
+        # transactions remain real. This unit fixture's candidate is synthetic.
+        from baton_v12.authority.catalog import _Owner
+        from tests.job_manager.project_fixture import PROJECT, TEAM
+        root = self.instance()["root"]
+        owner = _Owner(self._authority.authority_uuid, "fixture.owner", "principal:owner", 0, (root,))
+        self._authority.select_job_project(owner, project_uuid, root)
+        return dict(project_uuid=project_uuid, source=root, revision=source_commit,
+                    authority_uuid=self._authority.authority_uuid, instance_id=root)
+
+    def work_project(self, work_id):
+        return self._authority.work_project(work_id)
+
+    def admission_permit(self, **operands):
+        from baton_v12.authority import drain
+        from baton_v12.authority.catalog import _Owner
+        root = self.instance()["root"]
+        owner = _Owner(self._authority.authority_uuid, "fixture.owner", "principal:owner", 0, (root,))
+        from baton_v12.authority import Authority
+        with Authority.open(self.instance()["authority_store"]) as authority:
+            return drain.recovery_permit(authority._core, instance_id=root, owner=owner, **operands)
+
     def work_of(self, work_id):
         from baton_v12.authority import Refusal
 
@@ -333,6 +356,11 @@ class RecoveryCase(stage_a.AnalysisCase):
             "authority_store": os.path.realpath(self.authority_path),
             "authority_uuid": self.AUTHORITY}
         os.makedirs(CURRENT["identity"]["root"], exist_ok=True)
+        from baton_v12.authority.catalog import _Owner
+        from tests.job_manager.project_fixture import PROJECT, TEAM
+        actor = _Owner(self.AUTHORITY, "fixture.owner", "principal:owner", 0, (CURRENT["identity"]["root"],))
+        authority.register_team(actor, TEAM, "Fixture", operation_id="fixture-team")
+        authority.register_project(actor, PROJECT, "Fixture", TEAM, CURRENT["identity"]["root"], operation_id="fixture-project")
         self.addCleanup(CURRENT.clear)
 
     # -- the installed command ----------------------------------------------
@@ -376,7 +404,9 @@ class RecoveryCase(stage_a.AnalysisCase):
         so the refusal cannot be passing for another reason.
         """
         expected = dict(read["expected"])
-        held = {"decision-id": decision_id, "participant": participant,
+        from tests.job_manager.project_fixture import PROJECT
+        held = {"project": PROJECT, "source-commit": expected["candidate_base"],
+                "decision-id": decision_id, "participant": participant,
                 "expect-failure-digest": expected["failure_digest"],
                 "expect-report-digest": expected["report_digest"],
                 "expect-candidate-base": expected["candidate_base"],
@@ -1526,8 +1556,9 @@ class NothingHereRedispatchesImplementationOrTouchesTheOriginal(RecoveryCase):
         self.assertEqual(
             retained_recovery.successor_disposition(self.jobs, "D1"),
             "decided")
+        from tests.job_manager.project_fixture import PROJECT
         retained_recovery.admit_successor(
-            self.jobs, self.control, decision_id="D1",
+            self.jobs, self.control, decision_id="D1", project_uuid=PROJECT, source_commit=self.item["expected"]["candidate_base"],
             exclusion=FakeExclusion(identity=CURRENT["identity"]),
             authorization=WorkPort(self.authority,
                                    identity=CURRENT["identity"]),

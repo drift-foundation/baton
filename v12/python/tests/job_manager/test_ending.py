@@ -31,6 +31,8 @@ from baton_v12.job_manager import ending
 from baton_v12.job_manager.episodes import end_episode, open_next
 from baton_v12.job_manager.store import job_signature
 
+from tests.job_manager.fixtures import admitted_submit as submit
+
 if __package__:
     from .fixtures import (LATER, NOW, SOON, UUID, WHO, WORK_A, WORK_B,
                            FakeOperations, JobManagerCase, job, stage,

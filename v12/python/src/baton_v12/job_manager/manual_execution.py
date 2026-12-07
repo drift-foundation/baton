@@ -1,6 +1,6 @@
 """Bridge owner selections to the ordinary single-stage execution and its custody."""
 from ..contracts import ContractRefusal
-from . import cancellation, documents, job_control, manual, research, submission
+from . import cancellation, documents, job_control, manual, research, submission, request_acceptance
 
 
 def submitted(store, execution):
@@ -55,6 +55,7 @@ def prepare(store, operations, now):
                 continue
             prepare_phase = getattr(operations, "prepare_research", None)
             try:
+                request_acceptance.require_manual_lineage(store, execution)
                 if prepare_phase is None:
                     raise ContractRefusal("refused", "precondition", "deployment lacks a research worker capability")
                 document = prepare_phase(execution, phase["document"])
@@ -62,6 +63,8 @@ def prepare(store, operations, now):
                 if owned != research.prepare_submission(execution, phase["document"]):
                     raise ContractRefusal("integrity", "schema", "research submission differs from the pinned phase contract")
                 submission._submit_owned(store, owned, manual_execution=execution)
+            except request_acceptance.AdmissionPending:
+                continue
             except ContractRefusal as exc:
                 # Concurrent materialization can already have succeeded.
                 if not submitted(store, execution):

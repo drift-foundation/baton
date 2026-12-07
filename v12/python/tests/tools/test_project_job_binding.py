@@ -100,10 +100,12 @@ class ProjectJobBinding(test_connected_creation.ConnectedCreationCase):
         with mock.patch("tools.stage_execution.observation_from", return_value=observer):
             self.assertEqual({row["project_binding"]["project_id"] for row in job_status.read(settings)["jobs"]}, set(self.projects))
         session = job_tui.Session(read, project=self.projects[0])
-        session.read()
+        from tests.tools.test_job_tui import read as read_session
+        read_session(session)
         session.key("down")
         chosen = session.state.job_id
-        session.read()
+        from tests.tools.test_job_tui import read as read_session
+        read_session(session)
         self.assertEqual(session.state.job_id, chosen)
         self.assertEqual(len(job_tui.view_of(session.snapshot, self.projects[0]).jobs), 2)
         with mock.patch.object(Authority, "open_readonly", side_effect=OSError("unavailable")):
@@ -253,7 +255,7 @@ class ProjectJobBinding(test_connected_creation.ConnectedCreationCase):
         owner = project_catalog._authenticate(instance.read(self.selector), self.selector)
         job_id = str(uuid4())
         work_id = creation.generated_work_id(self.owned["authority_uuid"], job_id)
-        operands = dict(project_uuid=self.projects[0], source=self.source, job_id=job_id,
+        operands = dict(instance_id=self.source, project_uuid=self.projects[0], source=self.source, job_id=job_id,
                         work_id=work_id, request_digest="sha256:" + "a" * 64,
                         route="impl", contract="v12-assignment-1", labels=["invalid label"], operation_id="ordinary-create")
         with Authority.open(self.owned["authority_store"]) as authority:
@@ -319,13 +321,52 @@ class ProjectJobBinding(test_connected_creation.ConnectedCreationCase):
         from baton_v12.job_manager import project_views
         self.assertEqual(project_views.binding(store, receipt["job_id"])["state"], "unavailable")
 
+    def test_pre_drain_creation_replay_at_three_cut_points_keeps_request(self):
+        from baton_v12.authority import catalog, drain
+        from tools.creation_ports import ProjectAdmission
+        original_signature = catalog.signature_of
+        original_bind = ProjectAdmission.bind
+        def old_signature(kind, operands):
+            return original_signature(kind, {key: value for key, value in operands.items() if key != 'instance_id'})
+        for cut in ('reservation', 'authority', 'completed'):
+            with self.subTest(cut=cut):
+                job = str(uuid4())
+                def old_bind(port, operands):
+                    if cut == 'reservation':
+                        raise RuntimeError('legacy interruption')
+                    result = original_bind(port, operands)
+                    if cut == 'authority':
+                        raise RuntimeError('legacy interruption')
+                    return result
+                # The old catalog transaction had no permit and signed only
+                # these historical operands. All receipts still come from its owner.
+                with mock.patch.object(catalog, 'signature_of', old_signature), mock.patch.object(drain, 'permit', return_value=None), mock.patch.object(ProjectAdmission, 'bind', old_bind):
+                    if cut == 'completed':
+                        original = self.answered(job_id=job)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'legacy interruption'):
+                            self.created(job_id=job)
+                store, _ = self.rows()
+                before = creation_requests.status(store, job)
+                result = self.answered(job_id=job)
+                after = creation_requests.status(store, job)
+                self.assertEqual(after['request_id'], before['request_id'])
+                self.assertEqual(after['request_digest'], before['request_digest'])
+                self.assertEqual(result, self.answered(job_id=job))
+                if cut == 'completed':
+                    self.assertEqual(result, original)
+                with Authority.open_readonly(self.owned['authority_store']) as authority:
+                    permits = [p for p in authority.admission_permits(self.state) if p['job_id'] == job]
+                    self.assertEqual(len(permits), 1 if cut == 'reservation' else 0)
+
     def test_original_unbound_receipt_replays_without_historical_binding(self):
         from baton_v12.job_manager import submission
         legacy = json.loads(Path(__file__).with_name("legacy_project_creation.json").read_text())
         store, _ = self.rows()
         # Import a retained baseline store record, not a newly invented receipt.
         row = legacy["reservation"]
-        submission.submit(store, json.loads(row["resolution"])["submission"])
+        from tests.job_manager.fixtures import admitted_submit
+        admitted_submit(store, json.loads(row["resolution"])["submission"])
         with store._connection:
             store._connection.execute("INSERT INTO template_jobs (" + ",".join(row) + ") VALUES (" + ",".join("?" for _ in row) + ")", tuple(row.values()))
         operation = legacy["operation"]

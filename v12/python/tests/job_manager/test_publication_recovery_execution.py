@@ -3069,7 +3069,7 @@ class TheShippedOwnersRunOnABootstrappedInstance(_InstalledFixture):
                     profile_digest=self.submitted["profile_digest"],
                     depends_on=[{"job_id": "job-a",
                                  "kind": "implementation"}])])
-        submit(self.jobs, {"schema": documents.SUBMISSION_SCHEMA,
+        admitted_submit(self.jobs, {"schema": documents.SUBMISSION_SCHEMA,
                            "submission_id": "sub-1", "jobs": [held]})
         self.job_id = "job-a"
         self.stage_id = documents.stage_id("job-a", "implementation")
@@ -4193,6 +4193,8 @@ class OneInstalledPublisherServesRecoveriesOnTwoWorks(_InstalledFixture):
         pathlib.Path(self.places["install_inputs"]).write_text(
             json.dumps(self.install_document, indent=2, sort_keys=True),
             encoding="utf-8")
+        from tests.job_manager.fixtures import installed_selector
+        installed_selector(self.state, self.uuid)
         self.authority = Authority.open(self.places["authority_store"],
                                         expected_authority_uuid=self.uuid)
         self.addCleanup(self.authority.dispose)
@@ -5621,7 +5623,7 @@ class APooledProducersFailedOutputIsReadThroughItsLine(_ComposedProducerCase):
         from baton_v12.job_manager import submit
 
         jobs, control, operations = self.serving()
-        submit(jobs, self.submission)
+        admitted_submit(jobs, self.submission)
         self.drive(jobs, operations, "implementation", "waiting")
         attempt = self.only_attempt(operations, "implementation")
         self.assertEqual(
@@ -5943,6 +5945,8 @@ class TheConnectedRecoveryFromARealPooledProducer(
             json.dumps(document))
         self.authority_path = self.places["authority_store"]
         self.config["authority_store"] = self.authority_path
+        from tests.job_manager.fixtures import installed_selector
+        installed_selector(self.state, self.config["authority_uuid"])
 
     def test_read_only_status_binds_publication_to_its_own_input(self):
         from tools import job_manager, stage_execution
@@ -6058,9 +6062,23 @@ class TheConnectedRecoveryFromARealPooledProducer(
                                incarnation="manager-1",
                                clock=lambda: self.now):
             pass
+        from baton_v12.authority import Authority
+        from baton_v12.job_manager import JobStore
+        from tools import instance, project_catalog
+        from tests.job_manager.project_fixture import PROJECT, TEAM
+        from uuid import uuid4
+        with JobStore.open(self.places["job_store"], authority_uuid=self.config["authority_uuid"], incarnation="fixture", clock=lambda: self.now):
+            pass
+        path = instance.layout(self.state)["instance"]
+        actor = project_catalog._authenticate(instance.read(path), path)
+        source = next(w["deployment"]["nominated_source"] for w in self.installed["configuration"]["workers"] if w["role"] == "implementation")
+        with Authority.open(self.authority_path) as authority:
+            authority.register_team(actor, TEAM, "Publication team", operation_id="publication-team")
+            authority.register_project(actor, PROJECT, "Publication project", TEAM, source, operation_id="publication-project")
         code, answer = self.cli(
             "--store", self.places["job_store"], "--incarnation", "cli-1",
             "--authority-uuid", self.config["authority_uuid"], "create",
+            "--project", PROJECT, "--job-id", str(uuid4()), "--request-file", os.path.join(self.root, "creation-request.json"),
             "--instance", self.state,
             "--control", self.places["control_store"],
             "--authority", self.places["authority_store"],
@@ -6339,6 +6357,10 @@ class TheConnectedRecoveryFromARealPooledProducer(
         self.write(os.path.join(credentials, "claude"), "not-a-credential\n")
         held = []
         for module, name, value in (
+                (claude_agent.worker_response, "ROOT", os.path.join(
+                    self.config["launch_home"], "responses", attempt_id)),
+                (claude_agent.worker_response, "PATH", os.path.join(
+                    self.config["launch_home"], "responses", attempt_id, "response.json")),
                 (baton_worker, "INPUT_ROOT", roots["inputs"]),
                 (baton_worker, "OUTPUT_ROOT", roots["workspace"]),
                 (claude_agent, "INPUT_ROOT", roots["inputs"]),
@@ -7821,3 +7843,5 @@ class ThisCheckpointIsPartialEvidenceAndNeverResumeSupported(
         self.assertEqual(publication_recovery.PROVENANCE["max_entries"], 1)
         self.assertEqual(publication_recovery.PROVENANCE["link_policy"],
                          "forbid")
+
+from tests.job_manager.fixtures import admitted_submit

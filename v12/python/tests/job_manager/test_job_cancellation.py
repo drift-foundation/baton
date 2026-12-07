@@ -24,6 +24,8 @@ from baton_v12.job_manager.projection import owed_acts, stage_states
 from tests.job_manager import test_fresh_attempt as fresh
 from tests.job_manager import test_scheduling as scheduling
 
+from tests.job_manager.fixtures import admitted_submit as submit
+
 if __package__:
     from .fixtures import (LATER, NOW, UUID, FakeOperations, JobManagerCase,
                            job, stage, submission)

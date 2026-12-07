@@ -246,7 +246,7 @@ class HandoffJobCase(composed.ComposedOneJobCase):
     # -- the composed rounds -------------------------------------------------
 
     def started(self):
-        from baton_v12.job_manager import submit as submit_jobs
+        from tests.job_manager.fixtures import admitted_submit as submit_jobs
 
         job, control, serving = self.serving()
         submit_jobs(job, self.submission)
@@ -836,7 +836,7 @@ class AnUnconfiguredDeploymentRefusesBeforeATurnIsSpent(HandoffJobCase):
     ROUTING = None
 
     def test_the_preparation_refuses_and_no_runtime_starts(self):
-        from baton_v12.job_manager import submit as submit_jobs
+        from tests.job_manager.fixtures import admitted_submit as submit_jobs
         from baton_v12.job_manager import sweep as tick
         from baton_v12.worker_manager import attempt_runtime_of, attempts
 

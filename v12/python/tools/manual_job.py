@@ -100,6 +100,11 @@ def main(argv, *, clock=None, stream=None):
         sub.add_argument("--instance", required=True, help="installed instance.json selector")
         if command == "create":
             sub.add_argument("--mode", choices=["manual"], required=True)
+            sub.add_argument("--request-id", required=True, help="client-retained UUIDv4")
+            sub.add_argument("--request-file", required=True, help="retain exact operands before dispatch")
+            sub.add_argument("--project", required=True)
+            sub.add_argument("--source-commit", required=True)
+            sub.add_argument("--route", required=True)
         else:
             sub.add_argument("--job", required=True)
         if command in ("add-phase", "start-phase", "finish-phase"):
@@ -128,7 +133,23 @@ def main(argv, *, clock=None, stream=None):
     with JobStore.open(selector["job_store"], authority_uuid=selector["authority_uuid"],
                        incarnation="manual-operator", clock=clock or _utc_clock()) as store:
         if args.command == "create":
-            answer = manual.create(store, document.pop("job_id"), document)
+            from types import SimpleNamespace
+            from baton_v12.worker_manager import ControlStore, workspaces
+            from baton_v12.job_manager import request_acceptance
+            from tools.job_manager import _document_request
+            from tools.request_file import retain
+            retain(args.request_file, dict(request_id=args.request_id, project_uuid=args.project,
+                   source_commit=args.source_commit, instance=selector["destination"], route=args.route, document=document))
+            places = instance.layout(selector["destination"])
+            taken = SimpleNamespace(store=selector["job_store"], control=selector["control_store"],
+                                    authority=places["authority_store"], authority_uuid=selector["authority_uuid"])
+            with ControlStore.open_readonly(selector["control_store"], incarnation="manual-acceptance", clock=clock or _utc_clock()) as control:
+                try:
+                    answer = _document_request(taken, store, control, document, request_id=args.request_id,
+                        project_uuid=args.project, source_commit=args.source_commit, root=selector["destination"],
+                        route=args.route, manual_container=True)
+                except workspaces.ManagerActive:
+                    answer = request_acceptance.status(store, args.request_id)
         elif args.command == "add-phase":
             document = _phase_document(selector, store, args.job, args.phase, document)
             answer = manual.add_phase(store, args.job, args.phase, document)

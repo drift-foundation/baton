@@ -25,6 +25,8 @@ from baton_v12.job_manager.episodes import (end_episode, identities, live_of,
                                             open_next)
 from baton_v12.job_manager.projection import receipts_of
 
+from tests.job_manager.fixtures import admitted_submit as submit
+
 if __package__:
     from .fixtures import (LATER, NOW, UUID, FakeOperations, JobManagerCase, job,
                            stage, submission)

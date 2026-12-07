@@ -12,7 +12,8 @@ from unittest import mock
 
 from baton_v12.authority import Authority
 from baton_v12.contracts import ContractRefusal
-from baton_v12.job_manager import episodes, job_control, main_thread, submit, worker_inbox
+from baton_v12.job_manager import episodes, job_control, main_thread, worker_inbox
+from tests.job_manager.fixtures import admitted_submit as submit
 from tests.job_manager import fixtures
 from tests.tools import test_native_handoffs as native
 from tools import instance, job_manager, stage_execution
@@ -1557,26 +1558,8 @@ class InstalledFieldShape(unittest.TestCase):
         self.addCleanup(case.doCleanups)
         case.setUp()
         self.enterContext(mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(Path(case.root, 'local-state'))}))
-        # Ordinary creation now requires the installed selector and project
-        # catalog. Supply those real prerequisites before the older recovery
-        # fixture calls create; keep the original binding-failure assertion.
-        from baton_v12.job_manager import JobStore
-        from tests.job_manager.project_fixture import PROJECT, TEAM
-        from tools import project_catalog
-        places = instance.layout(case.state)
-        Path(places['destination']).chmod(0o700)
-        Path(places['distro']).mkdir(exist_ok=True)
-        Path(places['command']).write_text('fixture installed source entry point\n')
-        instance.publish(places['instance'], instance.emit(case.state, authority_uuid=case.config['authority_uuid'],
-                         identity={'fixture': True}, runtime=instance.manifest(places['distro']), now=1))
-        with JobStore.open(places['job_store'], authority_uuid=case.config['authority_uuid'], incarnation='fixture-project', clock=lambda: fixtures.NOW):
-            pass
-        actor = project_catalog._authenticate(instance.read(places['instance']), places['instance'])
-        configuration = json.loads(Path(places['deployment']).read_text())
-        source = next(w['deployment']['nominated_source'] for w in configuration['workers'] if w['role'] == 'implementation')
-        with Authority.open(places['authority_store']) as authority:
-            authority.register_team(actor, TEAM, 'Fixture team', operation_id='fixture-team')
-            authority.register_project(actor, PROJECT, 'Fixture project', TEAM, source, operation_id='fixture-project')
+        # The shared recovery fixture already installs the selector and catalog.
+        from tests.job_manager.project_fixture import PROJECT
         # Select finite heavy-native limits through the ordinary create CLI.
         created = case.created
         def create():

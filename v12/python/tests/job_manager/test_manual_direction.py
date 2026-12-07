@@ -1,4 +1,6 @@
 """Offline input-to-review boundary: same validator used before owner admission."""
+
+from tests.job_manager.fixtures import admitted_submit
 import json
 import unittest
 
@@ -72,7 +74,7 @@ class ProviderEligibility(unittest.TestCase):
         for worker in document['workers']:
             worker['provider'] = 'independent' if worker['worker_id'] == 'review-b' else 'producer'
         case.activate(document, scheduling.principals(document, {'baton.review-a': 'principal:impl-a'}))
-        submit(case.jobs, fixtures.submission())
+        admitted_submit(case.jobs, fixtures.submission())
         producer = case.attempting(case.jobs)
         scheduler.reserve(case.jobs, producer)
         stage = next(row for row in submission.stages_of(case.jobs, 'job-a') if row['kind'] == 'review')
@@ -93,7 +95,7 @@ class ProviderEligibility(unittest.TestCase):
         for worker in document['workers']:
             worker['provider'] = worker['worker_id']
         case.activate(document)
-        submit(case.jobs, fixtures.submission())
+        admitted_submit(case.jobs, fixtures.submission())
         stage = case.attempting(case.jobs, 'job-a/review')
         stage = fixtures.planned(case.jobs, stage)
         allocated = scheduler.reserve(case.jobs, stage)

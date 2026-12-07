@@ -184,7 +184,7 @@ def work_operation_id(job_id):
 
 def admit(store, operations, *, prior_job_id, exclusion, authorization,
           binding, ownership, job_id=None, work_id=None,
-          submission_id=None):
+          submission_id=None, project_uuid=None, source_commit=None):
     """Admit one fresh attempt at `prior_job_id`, or replay having done so.
 
     Answers a `fresh-attempt.admitted` document. Every refusal here names the
@@ -271,14 +271,20 @@ def admit(store, operations, *, prior_job_id, exclusion, authorization,
     # the lock that answers who is acting right now, and two concurrent calls
     # under one manager incarnation are one of the cases it decides.
     with ownership.held() as owner, ownership.invocation(job_id):
+        from . import recovery_admission
+        reserved = store.operation_record(intent_operation_id(job_id)) is not None
+        association = recovery_admission.accept_association(store, authorization, operation_id=admit_operation_id(job_id),
+            prior_job_id=prior_job_id, document=document,
+            reserved=reserved, persist=reserved,
+            project_uuid=project_uuid, source_commit=source_commit)
         return _owned(store, operations, prior=prior, operands=operands,
                       document=document, exclusion=exclusion,
                       authorization=authorization, binding=binding,
-                      owner=owner)
+                      owner=owner, association=association)
 
 
 def _owned(store, operations, *, prior, operands, document, exclusion,
-           authorization, binding, owner):
+           authorization, binding, owner, association=None):
     """Everything that happens while this process owns the instance."""
     job_id = operands["job_id"]
     work_id = operands["work_id"]
@@ -296,7 +302,13 @@ def _owned(store, operations, *, prior, operands, document, exclusion,
     #    performed on behalf of an operation that was never admitted. Nothing
     #    outside this store is touched until this returns, and what it
     #    returns is the operands this store agreed to.
-    _reserved(store, operands, prior, document)
+    _reserved(store, operands, prior, document, association=association)
+
+    from . import recovery_admission
+    admission = recovery_admission.admit(store, authorization, operation_id=admit_operation_id(job_id),
+        prior_job_id=prior_job_id, document=document, work_id=work_id)
+    if admission["state"] != "admitted":
+        return admission
 
     # -- AND THE EFFECTS ARE OWNED BY EXACTLY ONE RUNNER. Review R5: the
     #    reservation says the identity is spoken for and says nothing about
@@ -324,7 +336,7 @@ def _owned(store, operations, *, prior, operands, document, exclusion,
     # own answer and it follows the retry lineage, so a retry of a retry is
     # the same read.
     from . import creation
-    bound = _bound(binding, job_id=job_id, prior_job_id=prior_job_id,
+    bound = _bound(binding, project_source=creation.project_source_of(store, job_id), job_id=job_id, prior_job_id=prior_job_id,
                    work_id=work_id, document=document, reserved=job_id,
                    task=creation.job_task_of(store, prior_job_id))
 
@@ -669,22 +681,20 @@ def _authorized(authorization, work_id, job_id, *, reserved=None):
     """
     found = authorization.work_of(work_id)
     if found is None:
-        created = authorization.create_work(work_id,
-                                            operation_id=work_operation_id(
-                                                job_id))
-        return {"work_id": work_id, "disposition": "created",
-                "status": (created or {}).get("status")}
+        raise _refusing("admission permit has no committed selected Work", reserved)
     status = found.get("status")
     if status != "open":
         raise _refusing(
             f"Work {name_value(work_id)} is {name_value(status)} and a fresh "
             f"attempt runs under an open authorization; reopening somebody "
             f"else's Work is not this operation's to do", reserved)
-    return {"work_id": work_id, "disposition": "reused", "status": status}
+    minted_by = getattr(authorization, "minted_by", lambda identity: None)(work_id)
+    created = minted_by is not None and minted_by.get("operation_id") == work_operation_id(job_id)
+    return {"work_id": work_id, "disposition": "created" if created else "reused", "status": status}
 
 
 def _bound(binding, *, job_id, prior_job_id, work_id, document,
-           reserved=None, task=None):
+           reserved=None, task=None, project_source=None):
     """The deployment binds the fresh Job, and a worker can serve every stage.
 
     `task` IS THE TASK THIS FRESH JOB WILL BE DELIVERED, and W364834 is that
@@ -712,7 +722,8 @@ def _bound(binding, *, job_id, prior_job_id, work_id, document,
            "policy_digest": entry["policy_digest"]}
     held = binding.binding_of(job_id)
     if held is None:
-        held = binding.bind(job_id, like=prior_job_id, work_id=work_id)
+        held = (binding.bind_recovery(job_id, like=prior_job_id, work_id=work_id, project_source=project_source)
+                if project_source is not None and hasattr(binding, "bind_recovery") else binding.bind(job_id, like=prior_job_id, work_id=work_id))
         disposition = "added"
     else:
         disposition = "already configured"
@@ -775,7 +786,7 @@ def _composed(store, prior, *, job_id, work_id, submission_id):
 
 # -- the two durable cuts in this store --------------------------------------
 
-def _reserved(store, operands, prior, document):
+def _reserved(store, operands, prior, document, *, association=None):
     """CUT A: the fresh identity is spoken for, durably, inside the lock.
 
     The PRIMARY KEY is what makes two concurrent requests one admission, and
@@ -948,6 +959,8 @@ def _reserved(store, operands, prior, document):
                 (operands["prior_job_id"],)).fetchone()
             raise _forked(operands["prior_job_id"],
                           won[0] if won is not None else None) from None
+        from .recovery_admission import journal_association
+        journal_association(store, connection, association)
         return _intent(operands, prior, state="intended")
 
     return store.transact(intent_operation_id(operands["job_id"]),

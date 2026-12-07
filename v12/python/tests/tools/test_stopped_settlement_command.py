@@ -8,7 +8,8 @@ from unittest import TestCase, mock
 
 from baton_v12.authority import Authority
 from baton_v12.contracts import ContractRefusal
-from baton_v12.job_manager import episodes, scheduler, submission, submit
+from baton_v12.job_manager import episodes, scheduler, submission
+from tests.job_manager.fixtures import admitted_submit as submit
 from baton_v12.worker_manager import attempts, exchange, stopped_settlement as owner, tokens
 from tools import instance, job_manager, single_worker, stopped_settlement as command
 from .test_stage_execution import ServingCase

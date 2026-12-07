@@ -35,8 +35,11 @@ from baton_v12.worker_manager import attempts as manager_attempts  # noqa: E402
 from baton_v12.job_manager import (JobStore, TICK_SECONDS, serve,
                                     submit)   # noqa: E402
 
+from baton_v12.job_manager import reading as durable_reading
 from tools import job_manager                                  # noqa: E402
 from tools.job_manager import main                              # noqa: E402
+
+from tests.job_manager.fixtures import admitted_submit as submit
 
 if __package__:
     from .fixtures import (LATER, NOW, UUID, FakeOperations, JobManagerCase,
@@ -52,7 +55,10 @@ class ToolCase(JobManagerCase):
 
     def run_tool(self, *argv):
         stream = io.StringIO()
-        code = main(list(argv), clock=self.clock, stream=stream)
+        # This CLI unit fixture supplies the host admission port. Installed
+        # authentication/association is exercised by project and drain tests.
+        with mock.patch.object(job_manager, "submit", submit):
+            code = main(list(argv), clock=self.clock, stream=stream)
         self.assertEqual(code, 0)
         return json.loads(stream.getvalue())
 
@@ -646,7 +652,7 @@ class TheStatusSurfaceOpensBothStoresReadOnly(ToolCase):
         """
         self.submitted()
         self.assertEqual(sorted(os.listdir(self.root)),
-                         ["jobs.sqlite3", "submission.json"])
+                         ["document-admission-fixture-" + UUID, "jobs.sqlite3", "submission.json"])
         # The precondition is the one that matters, asserted rather than
         # assumed: a WAL store with no sidecars. A rollback-mode store would
         # have read all along and would prove nothing.
@@ -1082,14 +1088,14 @@ class TheStatusSurfaceMayReadIntegrationAndStillActOnNothing(unittest.TestCase):
 
     def test_a_factory_without_the_integration_read_still_composes(self):
         """The compatibility rule, at the one place that enforces it."""
-        self.assertIsNone(job_manager._integration_read(
+        self.assertIsNone(durable_reading._integration_read(
             self.WithExchangeOnly()))
 
     def test_the_read_is_taken_by_name_and_nothing_else_travels(self):
         held = self.WithBoth()
         # THE SAME FUNCTION BOUND TO THE SAME OBJECT. `assertIs` would compare
         # two freshly created bound-method wrappers, which are never identical.
-        taken = job_manager._integration_read(held)
+        taken = durable_reading._integration_read(held)
         self.assertIs(taken.__func__, self.WithBoth.observe_integration)
         self.assertIs(taken.__self__, held)
 

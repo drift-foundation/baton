@@ -317,6 +317,8 @@ def activate_pool(store, document, resolved_principals):
         # observation: another manager may have activated something between
         # that read and this transaction, and the ACTIVE generation is what
         # decides whether this call is a revalidation or a new act.
+        from .admission_drain import validate_pool
+        validate_pool(store, pool, principals)
         found = connection.execute(
             "SELECT * FROM pool_generations ORDER BY generation DESC LIMIT 1"
         ).fetchone()
@@ -540,6 +542,8 @@ def reserve(store, stage, *, excluded=None):
 
     def perform(connection):
         from .same_job_recovery import require_dispatch
+        from .admission_drain import require_execution
+        require_execution(store)
         require_dispatch(store, stage["job_id"])
         _still_planned(connection, store, stage, assignment_id)
         from . import manual_takeover
@@ -618,6 +622,10 @@ def reserve(store, stage, *, excluded=None):
             if not available:
                 raise ContractRefusal("refused", "precondition", "bound worker unavailable; wait or explicitly reassign this Job role")
         else:
+            from .admission_drain import allows_first_assignment
+            available = [worker for worker in available if allows_first_assignment(store, worker["worker_id"])]
+            if not available:
+                raise ContractRefusal("refused", "precondition", "all eligible workers are closed to new assignments")
             last = {row["worker_id"]: row["last_assigned"] for row in connection.execute(
                 "SELECT worker_id, MAX(assigned_at) AS last_assigned FROM assignment_history GROUP BY worker_id")}
             # Historical stores have no assignment_history rows. Their first
@@ -1290,10 +1298,14 @@ class PooledManagerOperations:
             return answer
 
     def launch(self, stage, job):
-        return self._worker(stage).launch(stage, job)
+        from . import admission_drain
+        with admission_drain.effect(self.store, stage, "launch"):
+            return self._worker(stage).launch(stage, job)
 
     def dispatch(self, stage, job):
-        return self._worker(stage).dispatch(stage, job)
+        from . import admission_drain
+        with admission_drain.effect(self.store, stage, "dispatch"):
+            return self._worker(stage).dispatch(stage, job)
 
     def conclude(self, stage, job):
         return self._worker(stage).conclude(stage, job)
@@ -1344,6 +1356,9 @@ def reassign(store, *, operation_id, job_id, role, worker_id, expected_worker_id
     boundaries.document(actor, "authenticated owner", required=("participant", "principal", "uid", "authority_uuid"))
     def perform(connection):
         from .submission import stages_of
+        from .admission_drain import allows_first_assignment
+        if not allows_first_assignment(store, worker_id):
+            _refuse("reassignment target is closed or retired")
         if expected_generation is not None and active_generation(store)["generation"] != expected_generation:
             raise ContractRefusal("refused", "precondition", "pool changed during reassignment; revalidate target eligibility")
         stages = [s for s in stages_of(store, job_id) if s["kind"] == role]

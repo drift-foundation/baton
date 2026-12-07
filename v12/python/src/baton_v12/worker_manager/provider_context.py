@@ -719,6 +719,11 @@ def context_of(control, context_id):
     return context_use_of(control, admitted["payload"]["attempt_id"])
 
 
+def contexts(control):
+    """All retained contexts, validated through the existing custody reader."""
+    return [context_of(control, identity) for identity in sorted(_history(control))]
+
+
 def _job_attempt(jobs, attempt_id):
     matches = [(stage, episode) for stage in submission.stage_rows(jobs) for episode in episodes.episodes_of(jobs, stage["stage_id"]) if episode["attempt_id"] == attempt_id]
     if len(matches) != 1 or matches[0][0]["kind"] != "implementation":

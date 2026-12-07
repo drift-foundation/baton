@@ -1,4 +1,6 @@
 """W333485: prospective fixed-envelope permission, fake engine/controlled time."""
+
+from tests.job_manager.fixtures import admitted_submit
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -214,7 +216,7 @@ class ProductionLaunch(SingleWorkerCase):
         job, control = self.stores('envelope-launch')
         self.submission['schema'] = 'baton.v12.job-submission/2'
         self.submission['jobs'][0]['execution_limits'] = {'provider_turn_seconds': 3600, 'verification_command_seconds': 30}
-        submit(job, self.submission)
+        admitted_submit(job, self.submission)
         value = packet()
         value['submission']['job_id'] = 'job-a'
         value['bounds']['total_seconds'] = 4800

@@ -255,6 +255,8 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
     """The list view: every Job, and how old this reading is."""
     lines = [_banner(snapshot, now, wall_now=wall_now,
                      stale_seconds=stale_seconds)]
+    from baton_v12.job_manager.admission_drain import summary
+    lines.extend(summary(snapshot.document or {}))
     jobs = job_archive.select(snapshot.document or {}, (snapshot.document or {}).get("archive_filter", "visible"))["jobs"]
     if (snapshot.document or {}).get("project_filter"):
         lines.append(project_views.filter_label(snapshot.document, snapshot.document["project_filter"]))

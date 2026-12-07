@@ -3134,6 +3134,12 @@ def admit_publication(jobs, control, *, decision_id, exclusion, authorization,
         # -- re-ask the host, because cut A took time and a reservation is not
         #    a lock on somebody else's store.
         evidence = _required_cessation(exclusion, failed, reserved=job_id)
+        from . import recovery_admission
+        recovery_admission.admit(jobs, authorization, operation_id=admit_operation_id(decision_id),
+            prior_job_id=decision["job_id"], document=document, work_id=decision["work_id"],
+            continuation=dict(kind="REC-9", decision_id=decision_id, decision_digest=digest(decision),
+                              predecessor=dict(job_id=decision["job_id"], attempt_id=decision["attempt_id"]),
+                              retained_input=reservation["recovery_input_digest"]))
         # -- CUT B.
         released = _ended_prior(jobs, ending, decision=decision,
                                 failed=failed, evidence=evidence,

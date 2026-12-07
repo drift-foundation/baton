@@ -295,7 +295,8 @@ class AdmittedDefaultsReachTheProvider(job_fixtures.JobManagerCase):
 
     def check_admission(self, generation, requested, expected):
         from unittest.mock import patch
-        from baton_v12.job_manager import submit, projection
+        from baton_v12.job_manager import projection
+        from tests.job_manager.fixtures import admitted_submit as submit
 
         store = self.store()
         document = job_fixtures.submission()
@@ -743,7 +744,8 @@ class TheDirectIntegrationCarriesItsJobsOwnCeiling(unittest.TestCase):
         second Job over the world's own Work would make the world's real
         admission ambiguous.
         """
-        from baton_v12.job_manager import documents, submit
+        from baton_v12.job_manager import documents
+        from tests.job_manager.fixtures import admitted_submit as submit
         from tests.job_manager import fixtures
 
         held = json.loads(json.dumps(fixtures.submission())
@@ -2711,7 +2713,7 @@ class TheComposedHostVerificationUsesTheJobsCeiling(unittest.TestCase):
         """Three Jobs submitted, coded and accepted on one deployment."""
         from types import SimpleNamespace
 
-        from baton_v12.job_manager import submit
+        from tests.job_manager.fixtures import admitted_submit as submit
 
         self._third_work()
         job, control, composed = self.case.serving_two(**self._three_jobs())
@@ -3087,7 +3089,8 @@ class TheTwoReadersResolveOneJobIdentically(unittest.TestCase):
 
     def setUp(self):
         from tests.job_manager import fixtures as job_fixtures
-        from baton_v12.job_manager import JobStore, documents, submit
+        from baton_v12.job_manager import JobStore, documents
+        from tests.job_manager.fixtures import admitted_submit as submit
 
         self.root = tempfile.mkdtemp(prefix="v12-w156162-observe-")
         self.addCleanup(shutil.rmtree, self.root, True)
@@ -4522,7 +4525,7 @@ class TheJobOwnerAnswersOneBoundaryWithoutADelivery(
     """
 
     def setUp(self):
-        from baton_v12.job_manager import submit
+        from tests.job_manager.fixtures import admitted_submit as submit
 
         super().setUp()
         self.held = self.store()

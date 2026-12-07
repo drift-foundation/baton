@@ -63,6 +63,8 @@ else:
 # development line and the correction helpers this recovery needs.
 from .test_review_driver import WRITER, DriverCase
 
+from tests.job_manager.fixtures import admitted_submit as submit
+
 STAGE = "job-a/implementation"
 FIRST_OFFER, FIRST_ATTEMPT = identities(UUID, STAGE, 1)
 SECOND_OFFER, _SECOND_ATTEMPT = identities(UUID, STAGE, 2)

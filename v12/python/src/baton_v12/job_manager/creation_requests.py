@@ -46,6 +46,30 @@ def _snapshot(row):
             "answer": None if row["answer"] is None else json.loads(row["answer"])}
 
 
+def _current(store, row):
+    result = _snapshot(row)
+    result["acceptance"] = dict(schema="baton.v12.request-accepted/1", request_id=row["request_id"],
+                                job_id=row["job_id"], request_digest=row["request_digest"],
+                                authority_uuid=store.authority_uuid, at=row["recorded_at"])
+    holds = [json.loads(item[0]) for item in store._connection.execute(
+        "SELECT result FROM operations WHERE kind='template_job.request-hold' AND state='committed' AND json_extract(result, '$.job_id')=? ORDER BY rowid DESC LIMIT 1", (row["job_id"],))]
+    result["source"] = json.loads(row["document"]).get("source")
+    result["hold"] = holds[0] if holds and row["state"] == "pending" else None
+    return result
+
+
+def hold(store, held, *, code, message):
+    """A changing eligibility observation beside the immutable acceptance."""
+    kind = "template_job.request-hold"
+    operands = dict(job_id=held["job_id"], request_id=held["request_id"], attempt=held["attempts"], code=code, message=message)
+    def perform(connection):
+        row = _row(connection, held["job_id"])
+        if row is None or row["state"] != "pending" or row["attempts"] != held["attempts"]:
+            _refuse("request is no longer pending")
+        return dict(operands, at=store._now())
+    return store.transact(kind + ":" + digest(operands)[7:], kind, job_signature(kind, operands), perform)
+
+
 def _row(connection, job_id):
     return connection.execute("SELECT * FROM creation_requests WHERE job_id=?", (job_id,)).fetchone()
 
@@ -59,7 +83,7 @@ def _place(place):
     return held
 
 
-def record(store, request, place):
+def record(store, request, place, *, source=None):
     """Record what was asked, or find it. Answers the request's snapshot.
 
     The row binds the UUID to the original intent in every state. A refused
@@ -79,10 +103,14 @@ def record(store, request, place):
         _refuse(f"Job {name_value(intent['job_id'])} already has a recorded creation request for a DIFFERENT intent "
                 f"({name_value(held['request_digest'])}; this one is {name_value(intent['request_digest'])}). Nothing was "
                 f"recorded. Create the changed intent under another Job identity")
+    if held is not None and source is not None and held.get("source") is not None and held["source"] != source:
+        _refuse("the request has a different frozen source; repeat the original operands")
     if held is not None and held["state"] != "refused":
         return attempt_status(store, intent["job_id"], named, held["attempts"], place=place)
+    if held is not None and held.get("source") is not None:
+        source = held["source"]
     attempt = 1 if held is None else held["attempts"] + 1
-    document = canonical_text({"request": intent["request"], "place": place})
+    document = canonical_text({"request": intent["request"], "place": place, **({"source": source} if source is not None else {})})
 
     def perform(connection):
         now = store._now()
@@ -97,6 +125,10 @@ def record(store, request, place):
             _refuse(f"Job {name_value(intent['job_id'])} is already the creation of a DIFFERENT request "
                     f"({name_value(made['request_digest'])}); nothing was recorded. Create the changed intent under "
                     f"another Job identity")
+        if row is not None and json.loads(row["document"]).get("source") is not None:
+            retained_source = json.loads(row["document"])["source"]
+            if source is not None and source != retained_source:
+                _refuse("the request has a different frozen source")
         if attempt == 1 and row is None:
             connection.execute("INSERT INTO creation_requests (request_id, job_id, request_digest, document, state, attempts, recorded_at) "
                                "VALUES (?,?,?,?,'pending',1,?)", (named, intent["job_id"], intent["request_digest"], document, now))
@@ -118,10 +150,10 @@ def attempt_status(store, job_id, named, attempt, *, place=None):
     """Read this submission attempt even if a retry has replaced its row."""
     row = _row(store._connection, job_id)
     if row is not None and (row["request_id"], row["attempts"]) == (named, attempt):
-        if place is not None and row["state"] == "pending" and json.loads(row["document"])["place"] != place:
+        if place is not None and json.loads(row["document"])["place"] != place:
             _refuse(f"creation request {name_value(named)} is pending with different instance operands or Work route; "
                     "repeat the recorded command")
-        return _snapshot(row)
+        return _current(store, row)
 
     # An exact requeue (or a historical replacement) must not hide an earlier
     # attempt's immutable refusal receipt.
@@ -138,12 +170,12 @@ def status(store, job_id):
     """The one request recorded for this Job identity, or `None`. A reader."""
     boundaries.identity(job_id, "a Job id")
     row = _row(store._connection, job_id)
-    return None if row is None else _snapshot(row)
+    return None if row is None else _current(store, row)
 
 
 def pending(store):
     """Every request the serving manager has not answered, oldest first."""
-    return [dict(_snapshot(row), **json.loads(row["document"])) for row in store._connection.execute(
+    return [dict(_current(store, row), **json.loads(row["document"])) for row in store._connection.execute(
         "SELECT * FROM creation_requests WHERE state='pending' ORDER BY recorded_at, request_id")]
 
 

@@ -1860,6 +1860,29 @@ class TheJoinedAcceptanceRunsTheShippedOwnersOnABootstrappedInstance(
                                          incarnation="joined-1",
                                          clock=self.clock)
         self.addCleanup(self.control.close)
+        # Explicit host association for new successors. This fixture's candidate
+        # IDs are synthetic; only commit lookup is simulated. Catalog, owner
+        # authentication, permits, binding and execution remain real.
+        from tools import instance, project_catalog
+        from baton_v12.authority import Authority
+        from tests.job_manager.project_fixture import PROJECT, TEAM
+        from tools.creation_ports import ProjectAdmission
+        from unittest.mock import patch
+        selector = instance.layout(self.state)["instance"]
+        distro = pathlib.Path(instance.layout(self.state)["distro"])
+        distro.mkdir()
+        (distro / "fixture").write_text("simulated runtime")
+        instance.create(selector, instance.emit(self.state, authority_uuid=self.uuid,
+            identity={"fixture": "simulated runtime"}, runtime=instance.manifest(distro), now=NOW))
+        actor = project_catalog._authenticate(instance.read(selector), selector)
+        source = next(one["deployment"]["nominated_source"] for one in self.installed["configuration"]["workers"] if one["role"] == "implementation")
+        with Authority.open(self.places["authority_store"]) as authority:
+            authority.register_team(actor, TEAM, "Recovery team", operation_id="rec8-team")
+            authority.register_project(actor, PROJECT, "Recovery project", TEAM, source, operation_id="rec8-project")
+        source_lookup = patch.object(ProjectAdmission, "nomination_source", lambda port, commit:
+            dict(project_uuid=port.project_uuid, source=port.source, revision=commit))
+        source_lookup.start()
+        self.addCleanup(source_lookup.stop)
         # THE JOB'S OWN OPERANDS, TAKEN FROM THE WORKERS THIS INSTANCE
         # CONFIGURED. `stage_execution.servable_workers` is the selector the
         # admission asks, and what it compares is the submitted input, the
@@ -1891,7 +1914,7 @@ class TheJoinedAcceptanceRunsTheShippedOwnersOnABootstrappedInstance(
                              depends_on=[{"job_id": "job-a",
                                           "kind": "implementation"}])])
         held["control"] = {"profile": job_control.NATIVE_HANDOFF_PROFILE}
-        submit(self.jobs, {"schema": documents.SUBMISSION_CONTROL_SCHEMA,
+        admitted_submit(self.jobs, {"schema": documents.SUBMISSION_CONTROL_SCHEMA,
                            "submission_id": "sub-1", "jobs": [held]})
         self.custody = os.path.join(self.state, "retained-custody")
         os.makedirs(self.custody)
@@ -2103,6 +2126,10 @@ class TheJoinedAcceptanceRunsTheShippedOwnersOnABootstrappedInstance(
     # -- the SHIPPED owner commands, with no `--owners` operand --------------
 
     def argv(self, command, *extra):
+        if command == "recovery-decide":
+            from tests.job_manager.project_fixture import PROJECT
+            extra = ("--project=" + PROJECT, "--source-commit=" + getattr(self, "base", driver_base()), *extra)
+
         return [command,
                 "--store", self.places["job_store"],
                 "--authority-uuid", self.uuid,
@@ -2628,13 +2655,11 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
         stage['attempt_id'] = attempt_id
         return worker._job_execution(stage)
 
-    def nominate_recovery_job(self, *, finite_control=False):
+    def prepare_recovery_project(self):
         """Real capture, nomination, activation and creation on disposable stores."""
-        from uuid import uuid4
         from baton_v12.authority import Authority
         from tools import instance, project_catalog, job_manager
         from tests.job_manager.project_fixture import PROJECT, TEAM
-        self.stores('nomination-preparation')
         selector = instance.layout(self.state)['instance']
         distro = pathlib.Path(instance.layout(self.state)['distro'])
         distro.mkdir()
@@ -2646,6 +2671,16 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
         with Authority.open(self.authority_path) as authority:
             authority.register_team(actor, TEAM, 'Recovery team', operation_id='rec8-team')
             authority.register_project(actor, PROJECT, 'Recovery project', TEAM, source, operation_id='rec8-project')
+        return selector, actor, source
+
+    def nominate_recovery_job(self, *, finite_control=False):
+        from uuid import uuid4
+        from baton_v12.authority import Authority
+        from tools import job_manager
+        from tests.job_manager.project_fixture import PROJECT
+        self.stores('nomination-preparation')
+        selector, actor, source = self.prepare_recovery_project()
+        with Authority.open(self.authority_path) as authority:
             capture = authority.capture_work(actor, project_uuid=PROJECT, source=source,
                 display_name='Retained candidate', objective='Verify retained Git candidate', operation_id=str(uuid4()))
         job_id = str(uuid4())
@@ -2684,7 +2719,8 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
         original_job = self.nominate_recovery_job(finite_control=review_only and recovery_cut != 'clock-expiry') if nominated else "job-a"
         jobs, control, operations = self.serving()
         if not nominated:
-            submit(jobs, self.submission)
+            self.prepare_recovery_project()
+            admitted_submit(jobs, self.submission)
         self.drive(jobs, operations, "implementation", "waiting")
         attempt = self.only_attempt(operations, "implementation")
         self.assertEqual(self.turn(control, "implementation", attempt,
@@ -2722,6 +2758,14 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
         code, item = owner.command(self, *argv, clock=lambda: self.now)
         self.assertEqual(code, 0)
         expected = item["expected"]
+        if getattr(self, "drain_before_recovery", False):
+            from baton_v12.authority import Authority
+            from tools import instance, project_catalog
+            path = instance.layout(self.state)["instance"]
+            owner_actor = project_catalog._authenticate(instance.read(path), path)
+            with Authority.open(self.authority_path) as authority:
+                self.permits_before_drain = authority.admission_permits(self.state)
+                authority.drain_admissions(owner_actor, instance_id=self.state, operation_id="fixture-drain", reason="maintenance")
         flags = ["--approve", "--decision-id=D1", "--participant=" + INSTANCE_OWNER,
                  "--profile=" + item["profile"]["profile"], "--profile-digest=" + item["profile"]["digest"],
                  "--context-digest=" + retained_verification.context_digest(self.context)]
@@ -2735,12 +2779,17 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
                      if managed else ["python3", "-c", "print('corrected verifier')"])
         if nominated:
             corrected = expected['original_argv']
+        else:
+            from tests.job_manager.project_fixture import PROJECT
+            flags.extend(["--project=" + PROJECT, "--source-commit=" + expected["candidate_base"]])
         flags.extend("--corrected-verification=" + arg for arg in corrected)
         flags.extend("--stage=" + stage for stage in retained_recovery.FULL_STAGES)
         if recovery_cut == 'old-reservation':
             from unittest import mock
-            from baton_v12.job_manager import same_job_recovery
-            with mock.patch.object(same_job_recovery, 'selected', return_value=False), mock.patch.object(retained_recovery, '_bound', side_effect=ContractRefusal('refused', 'precondition', 'simulated stop after old reservation')):
+            from baton_v12.job_manager import same_job_recovery, recovery_admission
+            # Historical CUT A had no Authority permit. Stop at that boundary,
+            # before the new permit call, rather than constructing an admitted successor.
+            with mock.patch.object(same_job_recovery, 'selected', return_value=False), mock.patch.object(recovery_admission, 'admit', side_effect=ContractRefusal('refused', 'precondition', 'simulated stop after old reservation')):
                 code, refused = owner.command(self, *owner.argv(self, "recovery-decide", *flags), clock=lambda: self.now)
             self.assertEqual(code, 1, refused)
             old_intent = retained_recovery.successor_intent_of(jobs, 'D1')
@@ -3325,3 +3374,5 @@ class ManagedFailureRetainedExecution(ManagedRetainedExecution):
             failure_analysis.classified_failure(self.control, attempt)
         return {"attempt_id": attempt, "manifest": kept, "document": document, "custody": place,
                 "content": content, "result_id": document["result_id"], "payload": payload}
+
+from tests.job_manager.fixtures import admitted_submit

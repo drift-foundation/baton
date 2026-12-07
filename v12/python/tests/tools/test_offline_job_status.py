@@ -122,7 +122,7 @@ class OfflineJobStatus(test_connected_creation.ConnectedCreationCase,
         self.composed = stage_execution.operations_from(self.configuration(), self.job, self.control, engine_run=self.engine,
             credential_provider=lambda *_: self.secret, clock=self.now, checkout=self.checkout)
         self.addCleanup(self.composed.close)
-        manual.create(self.job, 'study', {'scope': ['worker-task.txt'], 'wall_seconds': 100})
+        admitted_manual(self.job, 'study', {'scope': ['worker-task.txt'], 'wall_seconds': 100})
         installed = self.composed.deployment.given['workers'][-1]['deployment']
         descriptor = dict(kind='research', statement='Summarize routing', scope=['worker-task.txt'], source_commit=self.base,
                           depends_on=[], work_id=self.work, policy_digest=installed['policy_digest'],
@@ -375,3 +375,6 @@ class MissingStatusStores(unittest.TestCase):
         self.assertFalse(Path(control).parent.exists())
         self.assertEqual({str(p) for p in Path(root).rglob('*') if not p.name.endswith(('-wal', '-shm'))},
                          {p for p in before if not p.endswith(('-wal', '-shm'))})
+
+
+from tests.job_manager.fixtures import admitted_manual

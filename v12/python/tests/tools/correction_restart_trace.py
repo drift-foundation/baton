@@ -18,7 +18,8 @@ from unittest import mock
 
 from baton_v12.contracts import digest, digest_of_bytes
 from baton_v12.authority import Authority
-from baton_v12.job_manager import submit, sweep, ending, episodes, submission
+from baton_v12.job_manager import sweep, ending, episodes, submission
+from tests.job_manager.fixtures import admitted_submit as submit
 from baton_v12.job_manager.integration_capacity import integration_capacity_of
 from baton_v12.worker_manager import provider_context as context, context_delivery as custody
 from baton_v12.worker_manager import frozen_output_of, load_manifest, assignment_of, review_cycles

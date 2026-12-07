@@ -631,6 +631,7 @@ class ProjectAdmission:
         from baton_v12.authority import Refusal
         self.authorization = authorization
         self.authority = authorization._authority
+        self.instance_id = instance_identity(root)["root"]
         try:
             path = instance.layout(root)["instance"]
             selector = instance.read(path)
@@ -702,13 +703,18 @@ class ProjectAdmission:
                 raise Refusal(f"route {auth._route!r} resolves to none of this deployment's configured implementation workers ({', '.join(auth._producers)})")
             if "capture" in operands:
                 return self.authority.reserve_work_job(self.owner, capture=operands["capture"],
+                    instance_id=self.instance_id,
                     source=self.source, job_id=operands["job_id"], request_digest=operands["request_digest"],
                     route=auth._route, producers=auth._producers)
             return self.authority.create_project_work(
-                self.owner, project_uuid=operands["project_uuid"], source=self.source,
+                self.owner, instance_id=self.instance_id, project_uuid=operands["project_uuid"], source=self.source,
                 job_id=operands["job_id"], work_id=operands["work_id"],
                 request_digest=operands["request_digest"], route=auth._route,
                 contract=ASSIGNMENT_CONTRACT, labels=operands.get("labels") or (),
                 operation_id=creation.work_operation_id(operands["job_id"], operands["work_id"]))
         except Refusal as exc:
+            # Drain is an eligibility observation, never a closed-contract
+            # refusal or a terminal answer in the Job journal.
+            if exc.code == "held-drain":
+                raise
             raise ContractRefusal("refused", "precondition", str(exc)) from exc

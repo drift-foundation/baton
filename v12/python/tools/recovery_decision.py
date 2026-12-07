@@ -329,7 +329,7 @@ def _decide(taken, clock, stream):
                 exclusion=held["exclusion"],
                 authorization=held["authorization"],
                 binding=held["binding"], ownership=held["ownership"],
-                now=clock())
+                now=clock(), project_uuid=taken.project, source_commit=taken.source_commit)
         except ContractRefusal as refusal:
             # THE OWNER'S ACT HAPPENED AND THE ADMISSION DID NOT, and an
             # operator is owed BOTH facts. A bare refusal on stderr would
@@ -343,7 +343,7 @@ def _decide(taken, clock, stream):
             _say(answer, stream)
             return _refused(f"{refusal.category}/{refusal.code}: "
                             f"{refusal.message}")
-        answer["admitted"] = True
+        answer["admitted"] = answer["successor"].get("state") not in ("held-drain", "held-association", "held-lineage")
         return _say(answer, stream)
 
 
@@ -431,6 +431,8 @@ def main(argv, *, clock=None, stream=None):
                               "and whichever fence closed it")
 
     deciding = parser.add_argument_group("recovery-decide")
+    deciding.add_argument("--project", default=None)
+    deciding.add_argument("--source-commit", default=None)
     deciding.add_argument("--decision-id", default=None,
                           help="the owner's own operation key. The same key "
                                "with the same operands replays the committed "

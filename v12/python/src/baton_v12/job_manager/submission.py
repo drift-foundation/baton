@@ -38,7 +38,7 @@ def operation_id(submission_id):
     return f"{_KIND}:{submission_id}"
 
 
-def submit(store, document):
+def submit(store, document, *, request_id=None, project_uuid=None, source_commit=None, project_admission=None, ownership=None):
     """Record one submission, or replay the outcome of recording it.
 
     Answers a `submission.recorded` document naming the stage ids this
@@ -50,6 +50,10 @@ def submit(store, document):
         raise ContractRefusal("refused", "precondition", "research submissions require a MANUAL phase selection through the serving manager")
     for job in owned["jobs"]:
         job_control.require_ordinary_profile(job.get("control"))
+    if any(value is not None for value in (request_id, project_uuid, source_commit, project_admission, ownership)):
+        from .request_acceptance import submit_document
+        return submit_document(store, owned, request_id=request_id, project_uuid=project_uuid,
+                               source_commit=source_commit, project_admission=project_admission, ownership=ownership)
     return _submit_owned(store, owned)
 
 
@@ -65,20 +69,8 @@ def _submit_owned(store, owned, *, manual_execution=None):
 
     def act(connection):
         from . import manual
-        for job in owned["jobs"]:
-            job_id = job["job_id"]
-            from .same_job_recovery import require_dispatch
-            require_dispatch(store, job_id)
-            from .creation import require_nomination_admission
-            require_nomination_admission(connection, job_id)
-            if manual_execution is None:
-                manual.refuse_reserved(connection, job_id, submission_id)
-            else:
-                gate = manual.execution_gate(connection, job_id, store._now())
-                if (gate is None or manual_execution != job_id or submission_id != job_id
-                        or gate["state"] != "selected" or gate["timing"] != "trusted" or gate["expired"]):
-                    raise ContractRefusal("refused", "precondition", "research submission requires a current MANUAL selection")
-        _unclaimed(connection, submission_id, owned, signature)
+        validate_available(store, connection, owned, signature, manual_execution=manual_execution)
+        _require_admission(store, owned, signature, manual_execution)
         recorded_at = store._now()
         connection.execute(
             "INSERT INTO submissions (submission_id, signature, document, "
@@ -98,6 +90,50 @@ def _submit_owned(store, owned, *, manual_execution=None):
             recorded_at=recorded_at)
 
     return store.transact(operation_id(submission_id), _KIND, signature, act)
+
+
+def validate_available(store, connection, owned, signature, *, manual_execution=None):
+    """Validate every store-dependent submission guard before spending a permit."""
+    submission_id = owned["submission_id"]
+    from . import manual
+    for job in owned["jobs"]:
+        job_id = job["job_id"]
+        from .same_job_recovery import require_dispatch
+        require_dispatch(store, job_id)
+        from .creation import require_nomination_admission
+        require_nomination_admission(connection, job_id)
+        if manual_execution is None:
+            manual.refuse_reserved(connection, job_id, submission_id)
+        else:
+            gate = manual.execution_gate(connection, job_id, store._now())
+            if (gate is None or manual_execution != job_id or submission_id != job_id
+                    or gate["state"] != "selected" or gate["timing"] != "trusted" or gate["expired"]):
+                raise ContractRefusal("refused", "precondition", "research submission requires a current MANUAL selection")
+    _unclaimed(connection, submission_id, owned, signature)
+
+
+def _require_admission(store, owned, signature, manual_execution):
+    from . import creation, request_acceptance, recovery_admission, same_job_recovery
+    for job in owned["jobs"]:
+        same_job_recovery.require_dispatch(store, job["job_id"])
+    bound = request_acceptance.document_binding(store, owned["submission_id"]) or recovery_admission.bound(store, owned["submission_id"])
+    if bound is not None:
+        if bound["signature"] != signature:
+            raise ContractRefusal("refused", "precondition", "document differs from its admission receipt")
+        return
+    for job in owned["jobs"]:
+        if creation.project_binding_of(store, job["job_id"]) is not None:
+            continue
+        if manual_execution == job["job_id"]:
+            # Root lineage and explicit phase selection are checked in the same lock.
+            request_acceptance.require_manual_lineage(store, manual_execution)
+            continue
+        # Recovery writers must retain exact document lineage before reaching
+        # this atomic recorder. A reservation alone is not an admission.
+        lineage = request_acceptance.document_binding(store, owned["submission_id"])
+        if lineage is None:
+            raise ContractRefusal("refused", "precondition",
+                "new document submission requires request UUID, explicit project UUID, source commit and installed host authority; no admission lineage is journalled")
 
 
 # THE RESERVATION RELATIONS, as one statement. Both tables carry the same
@@ -136,6 +172,14 @@ def _unclaimed(connection, submission_id, owned, signature):
     concurrent submission can insert between this check and the inserts below.
     """
     wanted = [job["job_id"] for job in owned["jobs"]]
+    for row in connection.execute("SELECT result FROM operations WHERE kind='admission.document-reserved' AND state='committed'"):
+        held = json.loads(row[0])
+        # A completed reservation is historical lineage. Existing submission
+        # replay and the settled Job-identity check below own its conflicts.
+        if connection.execute("SELECT 1 FROM submissions WHERE submission_id=?", (held["submission_id"],)).fetchone() is not None:
+            continue
+        if (held["submission_id"] == submission_id or set(held["job_ids"]) & set(wanted)) and (held["submission_id"] != submission_id or held["signature"] != signature):
+            raise ContractRefusal("refused", "precondition", "document or member identity is reserved by another admission request")
     # W358969 review R6: AND THE IDENTITIES A FRESH ATTEMPT HAS RESERVED.
     #
     # ONE IDENTITY HAS ONE OWNER, and until now this knew about only half of

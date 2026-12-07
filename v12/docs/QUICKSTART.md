@@ -73,7 +73,7 @@ pair and appends the verb).
 | `monitor --instance $DEST/instance.json [--interval 3] [--ticks N]` | the read-only list view: each stage's kind, state, elapsed, activity and reason. Ctrl-C leaves it; leaving it does not stop scheduling |
 | `stop --instance $DEST/instance.json` | only the processes this deployment owns |
 | `repository --instance $DEST/instance.json` | what this instance's own configured repository is; it needs the selector and refuses without it |
-| `manager --store $DEST/db/jobs.sqlite3 --incarnation <yours> --authority-uuid 19b4f1459c2442e4aec8c7cd23e92312 submit --document <submission.json>` | admit the prepared two-stage submission, once |
+| `manager --store $DEST/db/jobs.sqlite3 --incarnation <yours> --authority-uuid 19b4f1459c2442e4aec8c7cd23e92312 submit --document <submission.json> --instance "$DEST" --control "$DEST/db/control.sqlite3" --authority "$DEST/db/authority.sqlite3" --request-id <retained-UUIDv4> --project <project-UUID> --source-commit <full-commit> --route <implementation-route>` | admit the prepared two-stage submission, once |
 | `manager <the same three operands> status --control $DEST/db/control.sqlite3 --observe tools.stage_execution:observing_factory` | the status projection as JSON, which is the document the publisher writes |
 | `manager <the same three operands> fresh-attempt --prior-job <job> --control $DEST/db/control.sqlite3 --authority $DEST/db/authority.sqlite3 --instance $DEST` | admit a fresh attempt at a Job **whose execution failed** — see the boundary below |
 | `view --status $DEST/state/status.json --job quickstart-d` | one Job in detail: stage state, work, episode, offer, **attempt**, runtime, assignment, and the frozen result locators |
@@ -136,7 +136,11 @@ Use a second document with its own statement and scope for the storage assignmen
 stack="$DEST/distro/baton-v12-stack"
 instance="$DEST/instance.json"
 job=project-survey
-"$stack" manager create --instance "$instance" --mode manual --document research-job.json
+# Set request_id to a retained UUIDv4, project to the registered project UUID,
+# source_commit to its exact commit, and route to the implementation route.
+"$stack" manager create --instance "$instance" --mode manual --document research-job.json \
+  --request-id "$request_id" --request-file research-request.json \
+  --project "$project" --source-commit "$source_commit" --route "$route"
 "$stack" manager add-phase --instance "$instance" --job "$job" --phase routing --document routing.json
 "$stack" manager add-phase --instance "$instance" --job "$job" --phase storage --document storage.json
 "$stack" manager start-phase --instance "$instance" --job "$job" --phase routing

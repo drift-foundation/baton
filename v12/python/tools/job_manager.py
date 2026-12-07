@@ -34,6 +34,7 @@ rather than being adopted or projected.
 """
 
 import importlib
+from pathlib import Path
 import json
 import os
 import sys
@@ -752,8 +753,42 @@ def _emit(document, stream):
 
 def _submit(taken, clock, stream):
     with _job_store(taken, clock) as store:
-        return _emit(submit(store, read_submission(_read(taken.document))),
-                     stream)
+        document = read_submission(_read(taken.document))
+        if taken.request_id is None:
+            return _emit(submit(store, document), stream)
+        from baton_v12.worker_manager import workspaces
+        from baton_v12.job_manager import request_acceptance
+        try:
+            with ControlStore.open_readonly(taken.control, incarnation=taken.incarnation, clock=clock) as control:
+                answer = _document_request(taken, store, control, document, request_id=taken.request_id,
+                                           project_uuid=taken.project, source_commit=taken.source_commit,
+                                           root=taken.instance, route=taken.route)
+        except workspaces.ManagerActive:
+            answer = request_acceptance.status(store, taken.request_id)
+        return _emit(answer, stream)
+
+
+def _document_request(taken, store, control, document, *, request_id, project_uuid, source_commit, root, route, manual_container=False):
+    from tools.creation_ports import InstanceOwnership, NewJobBinding, WorkAuthorization, ProjectAdmission, instance_identity
+    identity = instance_identity(root)
+    from tools.fresh_attempt_ports import _agreeing
+    for key, supplied in (("job_store", taken.store), ("control_store", taken.control), ("authority_store", getattr(taken, "authority", identity["authority_store"]))):
+        _agreeing(key, supplied, key, identity)
+    deployment = NewJobBinding(root, stream=sys.stderr, identity=identity)
+    configuration = deployment.configuration()
+    ownership = InstanceOwnership.of(control, configuration, identity=identity)
+    authorization = WorkAuthorization.opened(identity["authority_store"], authority_uuid=taken.authority_uuid,
+        route=_first_work_route(route), identity=identity, producers=_producers_of(configuration))
+    try:
+        port = ProjectAdmission(root, authorization, configuration, dict(project_uuid=project_uuid))
+        if manual_container:
+            from baton_v12.job_manager.request_acceptance import create_manual
+            return create_manual(store, document["job_id"], {key: value for key, value in document.items() if key != "job_id"}, request_id=request_id, project_uuid=project_uuid,
+                                 source_commit=source_commit, project_admission=port, ownership=ownership)
+        return submit(store, document, request_id=request_id, project_uuid=project_uuid, source_commit=source_commit,
+                      project_admission=port, ownership=ownership)
+    finally:
+        authorization.dispose()
 
 
 def _fresh_attempt(taken, clock, stream):
@@ -814,7 +849,7 @@ def _fresh_attempt(taken, clock, stream):
                                                deployment.configuration(),
                                                identity=identity),
                 job_id=taken.job_id, work_id=taken.work_id,
-                submission_id=taken.submission_id), stream)
+                submission_id=taken.submission_id, project_uuid=taken.project, source_commit=taken.source_commit), stream)
 
 
 def _create(taken, clock, stream):
@@ -894,13 +929,30 @@ def _create(taken, clock, stream):
         project_catalog._authenticate(instance.read(selector_path), selector_path)
         if "project_uuid" not in request:
             raise ContractRefusal("refused", "precondition", "new ordinary Jobs require --project UUID")
-        held = dict(creation_requests.record(store, request, place),
-                    request=request)
+        prior = creation_requests.status(store, creation.intent_of(request)["job_id"])
+        source = prior.get("source") if prior else None
+        if source is None:
+            from tools.creation_ports import NewJobBinding, WorkAuthorization, ProjectAdmission
+            identity = _instance_of(taken, place)
+            deployment = NewJobBinding(place["instance"], stream=sys.stderr, identity=identity)
+            authorization = WorkAuthorization.opened(place["authority"], authority_uuid=taken.authority_uuid,
+                route=_first_work_route(place["route"]), identity=identity,
+                producers=_producers_of(deployment.configuration(), worker_id=request.get("implementation_worker")))
+            try:
+                admission = ProjectAdmission(place["instance"], authorization, deployment.configuration(), request)
+                admission.validate(request["project_uuid"])
+                source = (admission.nomination_source(request["source_commit"]) if "capture" in request
+                          else deployment.source_binding(request["project_uuid"], admission.source))
+            finally:
+                authorization.dispose()
+        held = dict(creation_requests.record(store, request, place, source=source), request=request)
         try:
             with ControlStore.open_readonly(taken.control,
                                             incarnation=taken.incarnation,
                                             clock=clock) as control:
-                _performed(taken, store, control, held, place)
+                answer = _performed(taken, store, control, held, place)
+            if answer is None:
+                return _requested(taken, stream, store, request, held)
             # ONE RECEIPT ON EVERY PATH: the creation's own journalled answer,
             # which a retry, a serving manager and a replay all print.
             return _emit(creation.recorded_creation(store, request)[1],
@@ -944,12 +996,17 @@ def _performed(taken, store, control, held, place):
                     raise ImplementationWorkerRequired(refusal["message"])
                 raise ContractRefusal(refusal["category"], refusal["code"], refusal["message"])
             answer = _created(taken, store, control, held["request"], place, identity, deployment, ownership)
+            if answer.get("schema") == creation_requests.REQUEST_SCHEMA:
+                return None
         except workspaces.ManagerActive:
             raise
         except (ContractRefusal, BindingRefusal) as refusal:
             # If replaced, report this attempt's recorded refusal, leaving
             # the next attempt free to proceed.
             current = creation_requests.attempt_status(store, held["job_id"], held["request_id"], held["attempts"], place=place)
+            if getattr(refusal, "code", None) == "held-drain":
+                creation_requests.hold(store, held, code="held-drain", message=str(refusal))
+                return None
             if current["state"] == "pending":
                 creation_requests.settle(store, held, "refused", {
                     "category": getattr(refusal, "category", "refused"),
@@ -1296,10 +1353,17 @@ def _serve(taken, clock, stream):
                 if taken.once:
                     return _emit(reconcile(store, operations, now=clock()),
                                  stream)
-                from baton_v12.job_manager import creation_requests, owner_phase_start, owner_settlement, manual_takeover, start_withdrawal
+                from baton_v12.job_manager import creation_requests, owner_phase_start, owner_settlement, manual_takeover, start_withdrawal, request_acceptance, recovery_admission
+
+                admission_seen = [([], [])]
+
+                def admission_signal():
+                    configuration = getattr(operations, "configuration", {})
+                    return _admission_signal(store, configuration)
 
                 def asked():
-                    return bool(start_withdrawal.queued(store)) or bool(manual_takeover.queued(store)) or creation_requests.has_pending(store) or bool(owner_phase_start.queued(store)) or bool(owner_settlement.queued(store))
+                    from baton_v12.job_manager import admission_drain
+                    return bool(admission_drain.pending_execution_resumes(store)) or bool(admission_drain.pending_lossless_stops(store)) or bool(admission_drain.pending_stops(store)) or bool(start_withdrawal.queued(store)) or bool(manual_takeover.queued(store)) or admission_signal() != admission_seen[0] or bool(owner_phase_start.queued(store)) or bool(owner_settlement.queued(store))
 
                 class Asked(Exception):
                     """A creation request arrived while the loop waited."""
@@ -1315,12 +1379,14 @@ def _serve(taken, clock, stream):
                     # in slices short enough to notice one or a stop.
                     ends = time.monotonic() + seconds
                     while running[0]:
-                        if asked():
-                            raise Asked()
                         left = ends - time.monotonic()
                         if left <= 0:
+                            if creation_requests.has_pending(store) or request_acceptance.pending(store) or recovery_admission.pending(store):
+                                raise Asked()
                             return
                         time.sleep(min(_REQUEST_POLL_SECONDS, left))
+                        if asked():
+                            raise Asked()
                 # W275774: AND THE EXPIRY PASS IS SUPPLIED, not defaulted away.
                 # A deployment whose factory composes its own pass wins, because it
                 # may know more about its adapters than this tool does; otherwise
@@ -1330,8 +1396,7 @@ def _serve(taken, clock, stream):
                     try:
                         report = serve(
                             store, operations, clock=clock, sleep=wait,
-                            should_continue=lambda: running[0]
-                            and not asked(), interval=taken.interval,
+                            should_continue=lambda: running[0], interval=taken.interval,
                             reclaim=getattr(operations, "reclaim", None)
                             or _reclaiming(control, taken.engine,
                                            _engine_runner,
@@ -1343,6 +1408,11 @@ def _serve(taken, clock, stream):
                     # W386365: THE SOLE MANAGER PERFORMS WHAT WAS ASKED OF
                     # ITS INSTANCE, between two runs of the loop and never
                     # inside a sweep.
+                    from tools import admission_control
+                    admission_control.answer_stop_requests(store, control)
+                    admission_control.answer_lossless_requests(store, control, resume=True)
+                    if admission_control.answer_lossless_requests(store, control):
+                        return _emit(report, stream)
                     from tools import manual_takeover as takeover_command
                     takeover_command.answer_requests(store, control, clock=clock)
                     from tools import start_withdrawal as withdrawal_command
@@ -1351,7 +1421,10 @@ def _serve(taken, clock, stream):
                     start_command.answer_requests(store, control, clock=clock)
                     from tools import owner_settlement as settlement_command
                     settlement_command.answer_requests(store, control, clock=clock)
-                    ownership = _answer_requests(taken, store, control)
+                    configuration = getattr(operations, "configuration", {})
+                    root = str(Path(configuration["state_root"]).parent) if configuration.get("state_root") else None
+                    ownership = _answer_requests(taken, store, control, instance_id=root)
+                    admission_seen[0] = admission_signal()
                     if ownership is None:
                         continue
                     # A CREATED JOB IS ADOPTED WITHOUT THE PROCESS ENDING. A
@@ -1377,7 +1450,25 @@ def _serve(taken, clock, stream):
                     _release(operations, stream)
 
 
-def _answer_requests(taken, store, control):
+def _admission_signal(store, configuration):
+    """Wake for changed intake or drain state, not for an unchanged held row."""
+    from baton_v12.authority import Authority
+    from baton_v12.job_manager import creation_requests, request_acceptance, recovery_admission
+    creations = creation_requests.pending(store)
+    documents = request_acceptance.pending(store)
+    recoveries = recovery_admission.pending(store)
+    identities = ([('creation', item['request_id'], item['attempts']) for item in creations]
+                  + [('document', item['request_id']) for item in documents]
+                  + [('recovery', item['operation_id']) for item in recoveries])
+    drains = []
+    if identities and configuration.get('authority_store') and configuration.get('state_root'):
+        root = str(Path(configuration['state_root']).parent)
+        with Authority.open_readonly(configuration['authority_store']) as authority:
+            drains.append(authority.admission_drain_state(root))
+    return identities, drains
+
+
+def _answer_requests(taken, store, control, *, instance_id=None):
     """Perform every recorded creation request. Answers the instance's
     ownership port when a Job was created, and `None` otherwise.
 
@@ -1396,44 +1487,99 @@ def _answer_requests(taken, store, control):
                                       NewJobBinding, instance_identity)
 
     adopted = None
+    from baton_v12.job_manager import request_acceptance, recovery_admission
+    queue = []
+    for current in request_acceptance.pending(store):
+        accepted = current["acceptance"]
+        if accepted["workflow"] == request_acceptance.MANUAL_WORKFLOW or accepted["workflow"].startswith("baton.v12.job-submission/"):
+            queue.append((accepted["sequence"], accepted["request_id"], "document", current))
     for held in creation_requests.pending(store):
-        place = held["place"]
+        operation = f"{creation_requests.REQUEST_KIND}:{held['request_id']}:{held['attempts']}"
+        row = store._connection.execute("SELECT rowid FROM operations WHERE operation_id=?", (operation,)).fetchone()
+        queue.append((row[0], held["request_id"], "creation", held))
+    for held in recovery_admission.pending(store):
+        queue.append((held["acceptance_sequence"], held["operation_id"], "recovery", held))
+    for sequence, request_id, kind, held in sorted(queue, key=lambda row: row[:2]):
         try:
-            answer = _performed(taken, store, control, held, place)
+            if kind == "document":
+                accepted = held["acceptance"]
+                answer = _document_request(taken, store, control, accepted["intent"], request_id=accepted["request_id"],
+                    project_uuid=accepted["project_uuid"], source_commit=accepted["source_commit"],
+                    root=accepted["instance_id"], route=accepted["scope"]["route"],
+                    manual_container=accepted["workflow"] == request_acceptance.MANUAL_WORKFLOW)
+                if request_acceptance.status(store, request_id)["state"] == "admitted":
+                    adopted = dict(instance=accepted["instance_id"])
+            elif kind == "recovery":
+                association = recovery_admission.association_of(store, request_id)
+                if association is None:
+                    if instance_id is None:
+                        continue  # No declared host endpoint; retain the request.
+                    association = dict(instance_id=instance_id)
+                answer = _perform_recovery_request(taken, store, control, held, association)
+                if answer.get("state") not in ("held-drain", "held-association"):
+                    adopted = dict(instance=association["instance_id"])
+            else:
+                answer = _performed(taken, store, control, held, held["place"])
+                if answer is not None:
+                    adopted = held["place"]
         except (ContractRefusal, BindingRefusal) as refusal:
-            print(f"creation request {held['request_id']} for Job "
-                  f"{held['job_id']!r} refused: {refusal}", file=sys.stderr,
-                  flush=True)
-            continue
+            # An eligibility hold never consumes the acceptance or starves
+            # another request. The owning admission retains any partial effect.
+            if kind == "document":
+                if request_acceptance.status(store, request_id)["state"] not in ("refused", "admitted", "withdrawn"):
+                    request_acceptance.observation(store, request_id, "held-eligibility", reason=dict(code=refusal.code, message=str(refusal)))
+            elif kind == "creation":
+                if creation_requests.status(store, held["job_id"])["state"] == "pending":
+                    creation_requests.hold(store, held, code=getattr(refusal, "code", "precondition"), message=str(refusal))
+            else:
+                recovery_admission.observe_hold(store, held, code=refusal.code, message=str(refusal))
+            print(f"admission request {request_id} held: {refusal}", file=sys.stderr, flush=True)
         except Exception as fault:
-            # ONE REQUEST MUST NOT BE ABLE TO STOP THE INSTANCE'S ONLY
-            # MANAGER, now or at every restart after. A fault that is not a
-            # refusal is answered as the uncertain outcome it is: whatever
-            # the creation had published remains, and the same command
-            # resumes it. The fault itself is in this manager's log.
             import traceback
-
             traceback.print_exc(file=sys.stderr)
-            creation_requests.settle(store, held, "refused", {
-                "category": "ambiguous", "code": "operation",
-                "message": f"the creation stopped on an unexpected fault "
-                           f"({type(fault).__name__}: {fault}). Whatever it "
-                           f"had already published remains; run the same "
-                           f"command again to resume it"})
-            print(f"creation request {held['request_id']} for Job "
-                  f"{held['job_id']!r} stopped on a fault: {fault!r}",
-                  file=sys.stderr, flush=True)
-            continue
-        print(f"creation request {held['request_id']} created Job "
-              f"{answer['job_id']!r}", file=sys.stderr, flush=True)
-        adopted = place
+            message = (f"the creation stopped on an unexpected fault ({type(fault).__name__}: {fault}). "
+                       "Whatever it had already published remains; run the same command again to resume it")
+            if kind == "creation":
+                creation_requests.settle(store, held, "refused", dict(category="ambiguous", code="operation", message=message))
+            elif kind == "document":
+                request_acceptance.observation(store, request_id, "held-eligibility", reason=dict(code="operation", message=message))
+            else:
+                recovery_admission.observe_hold(store, held, code="operation", message=message)
     if adopted is None:
         return None
     identity = instance_identity(adopted["instance"])
-    return InstanceOwnership.of(
-        control, NewJobBinding(adopted["instance"], stream=sys.stderr,
-                               identity=identity).configuration(),
-        identity=identity)
+    return InstanceOwnership.of(control, NewJobBinding(adopted["instance"], stream=sys.stderr,
+        identity=identity).configuration(), identity=identity)
+
+
+def _perform_recovery_request(taken, store, control, held, association):
+    from tools.fresh_attempt_ports import DeploymentBinding, HostExclusion, InstanceOwnership, WorkAuthorization, instance_identity
+    from baton_v12.job_manager import fresh_attempt, retained_recovery
+    identity = instance_identity(association["instance_id"])
+    if held.get("recovery_kind") == "publication":
+        from tools import publication_decision
+        from baton_v12.job_manager import publication_recovery
+        ports = publication_decision.owners(dict(instance=identity["root"], job_store=store.database,
+            control=control.database, control_handle=control, authority=identity["authority_store"],
+            authority_uuid=store.authority_uuid, participant=None, stream=sys.stderr))
+        try:
+            return publication_recovery.admit_publication(store, control, decision_id=held["decision_id"],
+                **{key: ports[key] for key in ("exclusion", "authorization", "binding", "ownership", "host", "source", "ending")}, now=store._now())
+        finally:
+            ports["release"]()
+    deployment = DeploymentBinding(identity["root"], stream=sys.stderr, identity=identity)
+    configuration = deployment.configuration()
+    authorization = WorkAuthorization.opened(identity["authority_store"], authority_uuid=store.authority_uuid,
+        route=association.get("work_route"), identity=identity, producers=_producers_of(configuration))
+    try:
+        operands = dict(exclusion=HostExclusion(control, identity=identity), authorization=authorization,
+            binding=deployment, ownership=InstanceOwnership.of(control, configuration, identity=identity))
+        if "decision_id" in held:
+            return retained_recovery.admit_successor(store, control, decision_id=held["decision_id"], now=store._now(), **operands)
+        return fresh_attempt.admit(store, _ReadOnly(control), prior_job_id=held["prior_job_id"], job_id=held["job_id"],
+            work_id=held["work_id"], submission_id=held["submission_id"], **operands)
+    finally:
+        authorization.dispose()
 
 
 def _first_work_route(named):
@@ -1472,6 +1618,9 @@ def _producers_of(configuration, *, worker_id=None):
 
 
 def main(argv, *, clock=None, stream=None):
+    from tools import admission_control
+    if argv and argv[0] in admission_control.COMMANDS:
+        return admission_control.main(argv, clock=clock, stream=stream)
     import argparse
     if argv and argv[0] in ("archive-job", "restore-job"):
         from tools import job_archive_command
@@ -1573,6 +1722,13 @@ def main(argv, *, clock=None, stream=None):
         "submit", help="record one versioned multi-Job submission")
     submitting.add_argument("--document", required=True,
                             help="the submission JSON, or - for stdin")
+    submitting.add_argument("--request-id", help="client-retained UUIDv4 for a new document")
+    submitting.add_argument("--project", help="explicit registered project UUID")
+    submitting.add_argument("--source-commit", help="exact retained source commit")
+    submitting.add_argument("--instance")
+    submitting.add_argument("--authority")
+    submitting.add_argument("--control")
+    submitting.add_argument("--route")
     submitting.set_defaults(run=_submit)
 
     # W358969 / DESIGN REC-7: the supported retry, as one manager operation.
@@ -1615,6 +1771,8 @@ def main(argv, *, clock=None, stream=None):
     retrying.add_argument("--submission-id", default=None,
                           help="the submission identity; derived from the "
                                "fresh Job id when omitted")
+    retrying.add_argument("--project", default=None, help="explicit registered project for an unbound historical root")
+    retrying.add_argument("--source-commit", default=None, help="exact retained source commit")
     retrying.set_defaults(run=_fresh_attempt)
 
     # W361912 / DESIGN SCH-1a: ORDINARY CREATION, AND NOTE WHAT IS ABSENT.

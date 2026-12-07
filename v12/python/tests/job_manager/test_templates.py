@@ -39,6 +39,8 @@ from baton_v12.job_manager.templates import (CANDIDATE_OUTPUT,
                                              check_template,
                                              resolution_digest, resolve)
 
+from tests.job_manager.fixtures import admitted_submit as submit
+
 if __package__:
     from .fixtures import NOW, FakeOperations, JobManagerCase
 else:

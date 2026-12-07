@@ -829,7 +829,7 @@ class TheBoundedDocumentContractRefusesWhatItMustRefuse(unittest.TestCase):
 class TheSchemaBoundaryIsExplicit(MessageCase):
 
     def test_this_build_speaks_the_version_that_carries_the_message(self):
-        self.assertEqual(SCHEMA_VERSION, 7)
+        self.assertEqual(SCHEMA_VERSION, 9)
 
     def test_the_two_relations_exist_and_are_separate(self):
         import sqlite3

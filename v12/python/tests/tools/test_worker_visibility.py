@@ -35,7 +35,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))))
 
 from baton_v12.contracts import ContractRefusal                 # noqa: E402
-from baton_v12.job_manager import Unobserved, submit, sweep      # noqa: E402
+from baton_v12.job_manager import Unobserved, sweep
+from tests.job_manager.fixtures import admitted_submit as submit
 from baton_v12.job_manager import episodes, scheduler            # noqa: E402
 from baton_v12.job_manager.projection import status              # noqa: E402
 from baton_v12.job_manager.store import JobStore                 # noqa: E402

@@ -15,7 +15,8 @@ from unittest import mock
 
 from baton_v12.contracts import (ContractRefusal, digest, digest_of_bytes,
                                  job_input_identity)
-from baton_v12.job_manager import submit, sweep, ending, submission, episodes
+from baton_v12.job_manager import sweep, ending, submission, episodes
+from tests.job_manager.fixtures import admitted_submit as submit
 from baton_v12.worker_manager import provider_context as context, context_delivery as custody
 from baton_v12.worker_manager import launch
 from baton_v12.worker_manager import oci, frozen_output_of, load_manifest

@@ -360,6 +360,35 @@ class WorkAuthorization:
     def instance(self):
         return self._identity
 
+    def existing_admission_permit(self, job_id):
+        return next((row for row in self._authority.admission_permits(self._identity["root"]) if row["job_id"] == job_id), None)
+
+    def recovery_association(self, *, project_uuid, source_commit):
+        from tools.creation_ports import ProjectAdmission
+        port = ProjectAdmission(self._identity["root"], self, {}, {"project_uuid": project_uuid})
+        port.validate(project_uuid)
+        selected = port.nomination_source(source_commit)
+        return dict(selected, authority_uuid=self._authority.authority_uuid, instance_id=self._identity["root"])
+
+    def work_project(self, work_id):
+        return self._authority.work_project(work_id)
+
+    def admission_permit(self, **operands):
+        from baton_v12.authority import drain
+        from baton_v12.job_manager import fresh_attempt
+        if operands["operation_id"] == "admission:" + fresh_attempt.admit_operation_id(operands["job_id"]):
+            if self.existing_admission_permit(operands["job_id"]) is None and self.work_of(operands["work_id"]) is None:
+                self._validate_creation_route()
+            operands["work_creation"] = dict(route=(operands.get("association") or {}).get("work_route", self._route), contract=ASSIGNMENT_CONTRACT,
+                operation_id=fresh_attempt.work_operation_id(operands["job_id"]))
+        from tools import instance, project_catalog
+        path = instance.layout(self._identity["root"])["instance"]
+        selector = instance.read(path)
+        instance.verify(selector)
+        owner = project_catalog._authenticate(selector, path)
+        with Authority.open(self._identity["authority_store"], expected_authority_uuid=self._authority.authority_uuid) as authority:
+            return drain.recovery_permit(authority._core, owner=owner, instance_id=self._identity["root"], **operands)
+
     def work_of(self, work_id):
         try:
             return self._authority.project_work(work_id)
@@ -390,6 +419,19 @@ class WorkAuthorization:
         instant. Nothing is normalized, deduplicated or bounded here: a second
         opinion about a label is a second grammar.
         """
+        self._validate_creation_route()
+        # UNDER THE V12 ASSIGNMENT CONTRACT, as `bootstrap` creates a bound
+        # Job's Work (W321608): a Work created without it answers its claim
+        # with no assignment generation, and the serving composition refuses
+        # that answer -- "the claim answer's generation is a whole assignment
+        # generation ... this is none" -- so the first Job never dispatches.
+        self._authority.create_work(work_id, self._route,
+                                    operation_id=operation_id,
+                                    contract=ASSIGNMENT_CONTRACT,
+                                    labels=tuple(labels))
+        return self._authority.project_work(work_id)
+
+    def _validate_creation_route(self):
         if self._producers and not any(
                 self._authority.handles_route(self._route, one)
                 for one in self._producers):
@@ -401,16 +443,6 @@ class WorkAuthorization:
                 f"never be claimed, so no Work and no Job was created. The "
                 f"deployment registers its implementation workers on the "
                 f"route its bootstrap names; omit --route to create there")
-        # UNDER THE V12 ASSIGNMENT CONTRACT, as `bootstrap` creates a bound
-        # Job's Work (W321608): a Work created without it answers its claim
-        # with no assignment generation, and the serving composition refuses
-        # that answer -- "the claim answer's generation is a whole assignment
-        # generation ... this is none" -- so the first Job never dispatches.
-        self._authority.create_work(work_id, self._route,
-                                    operation_id=operation_id,
-                                    contract=ASSIGNMENT_CONTRACT,
-                                    labels=tuple(labels))
-        return self._authority.project_work(work_id)
 
     def dispose(self):
         """Give back the Authority handle `opened` took. W386365."""
@@ -512,6 +544,11 @@ class DeploymentBinding:
         with self._publishing():
             return self._bind(job_id, like=like, work_id=work_id)
 
+    def bind_recovery(self, job_id, *, like, work_id, project_source):
+        """Carry the successor's journalled association into its inert binding."""
+        with self._publishing():
+            return self._bind(job_id, like=like, work_id=work_id, project_source=project_source)
+
     @contextmanager
     def _publishing(self, *, image_upgrade=False, policy_transition=False):
         """ONE WRITER AT A TIME over this instance's configuration.
@@ -540,7 +577,7 @@ class DeploymentBinding:
         finally:
             os.close(descriptor)
 
-    def _bind(self, job_id, *, like, work_id):
+    def _bind(self, job_id, *, like, work_id, project_source=None):
         import sys
 
         from tools import bootstrap
@@ -561,12 +598,16 @@ class DeploymentBinding:
                     f"{job_id!r} on Work {fresh.get('work_id')!r} and this "
                     f"fresh attempt runs under {work_id!r}; nothing was "
                     f"changed")
+            if project_source is not None and fresh.get("project_source") != project_source:
+                raise BindingRefusal("retained recovery binding has a different project source")
             document = dict(document, jobs=jobs)
         else:
             fresh = dict(prior, job_id=job_id, work_id=work_id)
             # A linked continuation reuses the Work, not the original Job's
             # nomination receipt. Keep that receipt only on its original binding.
             fresh.pop("work_selection", None)
+            if project_source is not None:
+                fresh["project_source"] = project_source
             document = dict(document, jobs=jobs + [fresh])
         # THE INPUT FILE IS WRITTEN FIRST, and that ordering is the recovery
         # story. `prepare` publishes the configuration; if this process dies

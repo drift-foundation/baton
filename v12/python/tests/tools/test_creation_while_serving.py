@@ -452,7 +452,8 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
         status = os.path.join(self.root, "status.json")
         Path(status).write_text(said.getvalue())
         session = job_tui.Session(job_tui.source_from(status))
-        session.read()
+        from tests.tools.test_job_tui import read as read_session
+        read_session(session)
         painted = "\n".join(session.frame(30, 140).lines)
         for name in ("serve-one", "serve-two", "serve-four"):
             self.assertIn(name, painted)
@@ -460,6 +461,51 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
         self.assertEqual(set(shown), set(held.stages))
         states = sorted(stage["state"] for job in shown.values() for stage in job["stages"] if stage["kind"] == "implementation")
         self.assertEqual(states, ["queued", "queued", "waiting"], shown)
+
+
+class AdmissionDrainServing(ServingCase):
+    def test_held_intake_sleeps_and_changed_intake_and_resume_wake_once(self):
+        from baton_v12.authority import Authority
+        from tools import instance, project_catalog
+        self.pool()
+        selector = instance.layout(self.state)['instance']
+        owner = project_catalog._authenticate(instance.read(selector), selector)
+        with Authority.open(self.owned['authority_store']) as authority:
+            authority.drain_admissions(owner, instance_id=self.state, operation_id='drain-serving', reason='fixture')
+        calls = []
+        original = job_manager._answer_requests
+        def answer(*args, **kwargs):
+            result = original(*args, **kwargs)
+            calls.append(time.monotonic())
+            return result
+        def wait_for(predicate):
+            deadline = time.monotonic() + 15
+            while not predicate():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
+        def operator():
+            self.assertEqual(self.command('held-one', 'First held task', '--no-wait').code, 0)
+            wait_for(lambda: len(calls) >= 1)
+            count = len(calls)
+            time.sleep(0.4)
+            self.assertEqual(len(calls), count, 'unchanged held request woke the serving loop')
+            self.assertEqual(self.command('held-two', 'Second held task', '--no-wait').code, 0)
+            wait_for(lambda: len(calls) > count)
+            self.assertFalse(self.recorded().stages)
+            with Authority.open(self.owned['authority_store']) as authority:
+                self.assertEqual(authority.admission_permits(self.state), [])
+                authority.resume_admissions(owner, instance_id=self.state, operation_id='resume-serving', epoch=1)
+            wait_for(lambda: len(self.recorded().stages) == 2)
+            for suffix, statement in [('held-one', 'First held task'), ('held-two', 'Second held task')]:
+                self.assertEqual(self.command(suffix, statement).code, 0)
+            with Authority.open_readonly(self.owned['authority_store']) as authority:
+                self.assertEqual(len(authority.admission_permits(self.state)), 2)
+            self.assertEqual(len(self.bindings()), 2)
+            from tests.tools.test_single_worker import launching
+            wait_for(lambda: any(launching(vector) for vector in self.engine.vectors))
+            self.assertEqual(sum(launching(vector) for vector in self.engine.vectors), 1)
+        with mock.patch.object(job_manager, '_answer_requests', answer):
+            self.serve(operator)
 
 
 class OneRequestCannotStopTheManager(ServingCase):

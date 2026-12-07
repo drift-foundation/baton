@@ -19,6 +19,8 @@ from baton_v12.job_manager import JobStore, job_integration, status, submit
 from baton_v12.job_manager.delegation import Unobserved
 from tools import job_observation
 
+from tests.job_manager.fixtures import admitted_submit as submit
+
 if __package__:
     from .fixtures import NOW, UUID, JobManagerCase, submission
 else:

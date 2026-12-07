@@ -1,0 +1,111 @@
+# Admission drain operations
+
+Admission, execution stop and worker closure are independent durable controls.
+All mutating commands authenticate the installed host owner. Retain each
+operation ID and its operands before dispatch; retry the same ID after a lost
+reply. These examples describe operator actions, not actions performed by tests.
+
+```sh
+baton-v12-stack manager drain-admissions --instance /instance/instance.json --operation-id maintenance-drain --reason maintenance
+baton-v12-stack manager drain-status --instance /instance/instance.json
+baton-v12-stack manager prepare-stop --instance /instance/instance.json --operation-id maintenance-stop --reason maintenance
+```
+
+A committed drain receipt acknowledges the admission fence immediately. New
+valid requests remain accepted and pending; admitted Jobs continue. A prepare-stop
+reply with `state: accepted` is only a retained request: the serving manager must
+install its stop epoch under instance ownership before stop is acknowledged.
+`drain-status` exposes pending stop requests, the committed fence and the separate
+safe-to-stop answer. Unknown runtime, dispatch or context evidence blocks safety.
+A read-only safety answer is an observation, never reusable shutdown authority.
+
+After observing an open stop epoch, select lossless stop separately:
+
+```sh
+baton-v12-stack manager lossless-stop --instance /instance/instance.json --operation-id maintenance-lossless --epoch 1
+```
+
+This operation revalidates runtime, preparation, context and journal evidence
+under instance ownership. Unsafe or changing evidence refuses before any effect.
+While the manager serves, an accepted request is answered between sweeps; success
+ends its serving loop and releases ownership. Read `lossless_stop_history` and
+`lossless_stop_answers` in drain-status for the result. A refused asynchronous
+request requires a new operation ID after its blockers are resolved. A successful
+receipt binds the epoch, actor, observation time and both store revisions. Exact
+replay returns that historical event; later resume or work makes its observation
+stale. This command never kills or cancels runtimes.
+
+`stack stop` remains supervisor control. Its exit status resolves only the
+supervisor records it owns, and its runtime-boundary report describes what is
+unresolved. It neither creates a stop fence nor produces a lossless receipt.
+
+```sh
+baton-v12-stack manager resume-execution --instance /instance/instance.json --operation-id maintenance-execute --epoch 1
+baton-v12-stack manager resume-admissions --instance /instance/instance.json --operation-id maintenance-admit --epoch 1
+baton-v12-stack manager close-worker worker-id --instance /instance/instance.json --operation-id worker-close --reason maintenance
+baton-v12-stack manager reopen-worker worker-id --instance /instance/instance.json --operation-id worker-open
+baton-v12-stack manager retire-worker worker-id --instance /instance/instance.json --operation-id worker-retire
+```
+
+Execution resume also hands off to the serving owner when its instance guard is
+held; an accepted response is not a completed resume. Pending requests and
+refusal answers remain visible in drain-status. Unknown dispatch effects are
+reconciled only from positive runtime cessation and released resource evidence.
+
+Use observed epochs, not the example number. Neither resume opens the other
+fence. Closure prevents first assignments but retains sticky bindings. Retirement
+requires reconciled cessation and no outstanding binding; it removes no storage.
+Pool activation refuses omitted or incompatible bound workers. Explicit image
+mappings must cover each affected stage while preserving worker identity and
+immutable allocation profiles; mappings are not context compatibility evidence.
+
+Ordinary creation, document submission and MANUAL creation retain client UUIDs,
+explicit registered project selections and exact source pins. Documents retain
+their original schemas and member IDs. MANUAL phases require durable selection
+and admitted container lineage, not another Job admission permit. Independent
+recovery successors retain their existing decision/reservation IDs and require an
+explicit project and source pin when the original Job is unbound. On a bound
+root, optional operands assert equality. A previously reserved unpermitted
+request can receive a write-once association companion; its frozen reservation
+is never rewritten. Explicit alternate Work selection is preserved: a new
+selected Work commits project-bound with its permit, while a historical unbound
+Work remains unbound. Validated review/publication continuations use root lineage.
+
+For a same-instance switch, `drain-status --target-file target.json` evaluates an
+explicit target against original Authority, Job and control stores, pool bindings
+and retained context profiles. Missing or incompatible evidence blocks readiness.
+Cross-instance transfer is not implemented. Context reuse after restart still
+requires the context owner's exact generation and profile qualification; a missing
+save holds execution instead of silently starting a fresh session.
+
+## Forward-only format conversion
+
+The current formats are Authority 9 and Job store 18. Existing-format conversion
+is explicit and stopped; ordinary store opening never migrates data. Preserve the
+old engine's settled status, stores, sidecars and conversion evidence.
+
+The installed Job-store sequence remains:
+
+```sh
+baton-v12-stack --instance /instance/instance.json job-store convert --settled-status /evidence/settled-status.json
+baton-v12-stack --instance /instance/instance.json job-store verify
+baton-v12-stack --instance /instance/instance.json job-store cutover
+```
+
+The 17-to-18 converter copies and verifies historical rows and rowids, derives
+historical MANUAL lineage only from committed create receipts, preserves access
+metadata and uses verified atomic cutover. It retains the source as schema 17.
+The prior 16-to-17 converter is retained in
+`python/release-records/job-store-conversion-16-17.py`; it is not a runtime fallback.
+
+Authority conversion uses the prepared new-build interpreter from `v12/python`:
+
+```sh
+python -m tools.admission_conversion --instance /instance/instance.json --destination /evidence/authority-schema-9.sqlite3
+```
+
+It requires the stopped instance lock, copies schema 8 to a separate destination,
+checks every original row and rowid plus schema/integrity and access metadata,
+and reports the source and destination digests. It leaves the source untouched.
+This command produces a verified conversion copy; it does not select deployment
+or replace the running Authority. Retain its JSON report with the copy and source.

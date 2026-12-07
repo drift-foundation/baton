@@ -38,6 +38,8 @@ from baton_v12.job_manager import (POOL_SCHEMA, PooledManagerOperations,
                                    allocation_rows, submit, sweep)
 from baton_v12.job_manager import scheduler
 
+from tests.job_manager.fixtures import admitted_submit as submit
+
 if __package__:
     from .fixtures import (LATER, NOW, PROFILE, UUID, FakeOperations,
                            JobManagerCase, job, stage, submission)
@@ -410,7 +412,7 @@ class _OwnerPorts:
         return {"operation_id": operation_id}
 
     def operation_record(self, operation_id):
-        return {"operation_id": operation_id, "state": "committed"}
+        return {"operation_id": operation_id, "state": "committed", "kind": "fixture-owner-custody"}
 
 
 class _SettlesCurrentEpisode(_SettlesOnConclude):

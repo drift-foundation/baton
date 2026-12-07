@@ -1474,7 +1474,7 @@ def _review_only_evidence(store, control, key, lineage, *, candidate,
 # -- 10. the successor admission ---------------------------------------------
 
 def admit_successor(store, control, *, decision_id, exclusion,
-                    authorization, binding, ownership, now=None):
+                    authorization, binding, ownership, now=None, project_uuid=None, source_commit=None):
     """Admit THE one linked verification/review-only successor of one approved
     owner decision, or replay having done so.
 
@@ -1581,12 +1581,20 @@ def admit_successor(store, control, *, decision_id, exclusion,
                          submission_id=operands["submission_id"])
 
     with ownership.held() as owner, ownership.invocation(job_id):
+        association = None
+        if tuple(decision["stages"]) == FULL_STAGES:
+            from . import recovery_admission
+            reserved = successor_intent_of(store, decision_id) is not None
+            association = recovery_admission.accept_association(store, authorization,
+                operation_id=admit_operation_id(decision_id), prior_job_id=prior["job_id"], document=document,
+                reserved=reserved, persist=reserved,
+                project_uuid=project_uuid, source_commit=source_commit)
         return _owned(store, prior=prior, decision=decision,
                       operands=operands, document=document,
                       candidate=candidate, admitted_at=admitted_at,
                       fence=fence, exclusion=exclusion,
                       authorization=authorization, binding=binding,
-                      owner=owner)
+                      owner=owner, association=association)
 
 
 def _agreeing_control(control, exclusion):
@@ -1720,7 +1728,7 @@ def _composed(prior, decision, *, job_id, submission_id):
 
 def _owned(store, *, prior, decision, operands, document,
            candidate, admitted_at, fence, exclusion, authorization, binding,
-           owner):
+           owner, association=None):
     """Everything that happens while this process owns the instance."""
     job_id = operands["job_id"]
     key = operands["failure_key"]
@@ -1734,12 +1742,26 @@ def _owned(store, *, prior, decision, operands, document,
                              admitted_at=admitted_at,
                              stages=decision["stages"])
     _reserved(store, operands, decision, candidate=candidate,
-              bounds=bounds, document=document)
+              bounds=bounds, document=document, association=association)
 
     # -- re-ask, because cut A took time and a reservation is not a lock on
     #    somebody else's store.
     evidence = _excluded(exclusion, prior["attempt_ids"], when="after",
                          reserved=job_id)
+
+    from . import recovery_admission
+    continuation = None
+    if tuple(decision["stages"]) == REVIEW_ONLY_STAGES:
+        continuation = dict(kind="REC-8-review-only", decision_id=decision["decision_id"],
+                            decision_digest=digest(decision), predecessor=decision["lineage"], candidate=candidate)
+    admission = recovery_admission.admit(store, authorization,
+        operation_id=admit_operation_id(decision["decision_id"]), prior_job_id=prior["job_id"],
+        document=document, work_id=operands["work_id"], continuation=continuation)
+    if admission["state"] != "admitted":
+        return admission
+    # A held reservation starts no successor clock. The admitted bounds are
+    # computed for this admission, separately from the original intent bytes.
+    bounds = admitted_bounds(resolved_profile(decision["profile"]), admitted_at=store._now(), stages=decision["stages"])
 
     # -- CUT B: the Work authorization, then the binding, both AFTER the
     #    reservation and both idempotent.
@@ -1918,7 +1940,9 @@ def _bound(binding, store, *, job_id, prior_job_id, work_id, document,
            "policy_digest": entry["policy_digest"]}
     held = binding.binding_of(job_id)
     if held is None:
-        held = binding.bind(job_id, like=prior_job_id, work_id=work_id)
+        source = creation.project_source_of(store, job_id)
+        held = (binding.bind_recovery(job_id, like=prior_job_id, work_id=work_id, project_source=source)
+                if source is not None and hasattr(binding, "bind_recovery") else binding.bind(job_id, like=prior_job_id, work_id=work_id))
         disposition = "added"
     else:
         disposition = "already configured"
@@ -1949,7 +1973,7 @@ def _bound(binding, store, *, job_id, prior_job_id, work_id, document,
             "job_work_id": work_id, "serving": serving}
 
 
-def _reserved(store, operands, decision, *, candidate, bounds, document):
+def _reserved(store, operands, decision, *, candidate, bounds, document, association=None):
     """CUT A: the successor identity is spoken for, durably, inside the lock.
 
     THE OPERATION IDENTITY IS WHAT MAKES TWO CONCURRENT REQUESTS ONE
@@ -2032,6 +2056,8 @@ def _reserved(store, operands, decision, *, candidate, bounds, document):
                 f"change it: this recovery needs a new owner decision "
                 f"identity. Nothing was reserved and no Work or binding was "
                 f"touched")
+        from .recovery_admission import journal_association
+        journal_association(store, connection, association)
         return record
 
     return store.transact(intent_operation_id(operands["decision_id"]),

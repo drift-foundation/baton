@@ -30,6 +30,8 @@ from baton_v12.job_manager import (CANONICAL_OPERATIONS, INTENT_OPERANDS,
                                    stage_intent, stage_rows, submit)
 from baton_v12.worker_manager import accept_offer
 
+from tests.job_manager.fixtures import admitted_submit as submit
+
 if __package__:
     from .fixtures import NOW, WORK_A, JobManagerCase, job, submission
 else:

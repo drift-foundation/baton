@@ -121,9 +121,10 @@ def refresh(store, authority):
         job_id = job['job_id']
         binding = creation.project_binding_of(store, job_id)
         try:
-            if binding is None:
-                from . import same_job_recovery
-                binding = same_job_recovery.review_nomination(store, job_id)
+            from . import same_job_recovery
+            continuation = same_job_recovery.review_nomination(store, job_id)
+            if continuation is not None:
+                binding = continuation
             if binding is not None and 'prerequisites' not in binding:
                 continue  # A historical binding predates edges; additions after selection refuse.
             if binding is None:

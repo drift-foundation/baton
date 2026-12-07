@@ -186,7 +186,8 @@ class TheCommandTableServesAndDispatchesIt(unittest.TestCase):
 
 from unittest.mock import patch
 from baton_v12.contracts import ContractRefusal
-from baton_v12.job_manager import status, submit
+from baton_v12.job_manager import status
+from tests.job_manager.fixtures import admitted_submit as submit
 from baton_v12.job_manager import delegation, documents, execution_limits
 from baton_v12.worker_manager import accept_offer, record_attempt, failure_cause
 from tests.job_manager.fixtures import (JobManagerCase, NOW, UUID, WORK_A, PROFILE,

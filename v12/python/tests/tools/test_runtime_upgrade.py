@@ -226,7 +226,7 @@ class EndedExecutionCanKeepItsWorkflowHold(Fixture):
         # are simulated. Never manufacture a live receipt or edit a database.
         from types import MethodType
         from tests.tools import test_stage_execution
-        from baton_v12.job_manager import submit
+        from tests.job_manager.fixtures import admitted_submit as submit
 
         fixture = cls.job_fixture = test_stage_execution.ComposedOneJobCase()
         cls.addClassCleanup(fixture.doCleanups)

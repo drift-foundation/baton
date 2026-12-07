@@ -1,4 +1,5 @@
 """SCH-3a deterministic admission, allocation and correction proofs. No live providers."""
+from tests.job_manager.fixtures import admitted_submit as admitted_document
 import copy
 import json
 import threading
@@ -23,7 +24,7 @@ class Allocation(scheduling.PoolCase):
         review = fixtures.stage('review', 'work:one')
         if diversity:
             review['provider_diversity'] = diversity
-        submission.submit(self.jobs, fixtures.submission(jobs=[
+        admitted_document(self.jobs, fixtures.submission(jobs=[
             fixtures.job('one', stages=[fixtures.stage('implementation', 'work:one'), review]),
             fixtures.job('two', stages=[fixtures.stage('implementation', 'work:two'), fixtures.stage('review', 'work:two')]),
             fixtures.job('three', stages=[fixtures.stage('implementation', 'work:three')])]))
@@ -308,7 +309,7 @@ class Correction(lifecycle.ComposedOneJobCase):
         reviewer = scheduler.role_assignment(held.job, 'job-a', 'review')
         self.assertNotEqual(first['canonical_principal'], reviewer['canonical_principal'])
         # Deterministic capacity blocker, reserved through the real scheduler.
-        submission.submit(held.job, fixtures.submission(submission_id='busy-submission', jobs=[
+        admitted_document(held.job, fixtures.submission(submission_id='busy-submission', jobs=[
             fixtures.job('busy', stages=[fixtures.stage('implementation', 'work:busy')])]))
         from baton_v12.job_manager import episodes
         stage = submission.stages_of(held.job, 'busy')[0]
@@ -368,7 +369,7 @@ class DesignAssignments(scheduling.PoolCase):
         for stage in stages:
             if stage['kind'] in ('design-review', 'review'):
                 stage['provider_diversity'] = diversity
-        submission.submit(self.jobs, fixtures.submission(jobs=[fixtures.job('one', stages=stages)]))
+        admitted_document(self.jobs, fixtures.submission(jobs=[fixtures.job('one', stages=stages)]))
         return {stage['kind']: self.attempting(self.jobs, 'one/' + stage['kind']) for stage in stages}
 
     def test_required_code_excludes_sticky_reviewer_provider(self):

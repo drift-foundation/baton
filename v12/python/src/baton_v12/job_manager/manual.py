@@ -91,6 +91,8 @@ def _phase_rows(connection, job_id):
 
 def refuse_reserved(connection, job_id, submission_id):
     """Ordinary creation, fresh attempts and submission share the same names."""
+    if connection.execute("SELECT 1 FROM operations WHERE kind='admission.manual-reserved' AND state='committed' AND json_extract(result,'$.job_id')=?", (job_id,)).fetchone():
+        raise ContractRefusal("refused", "precondition", "identity is reserved by a MANUAL acceptance request")
     if connection.execute(
             "SELECT 1 FROM manual_jobs WHERE job_id=? UNION ALL "
             "SELECT 1 FROM manual_phases WHERE execution_job_id IN (?, ?) LIMIT 1",
@@ -99,6 +101,9 @@ def refuse_reserved(connection, job_id, submission_id):
 
 
 def _require_available(connection, job_id, submission_id=None):
+    for row in connection.execute("SELECT result FROM operations WHERE kind='admission.document-reserved' AND state='committed'"):
+        if job_id in json.loads(row[0])["job_ids"]:
+            raise ContractRefusal("refused", "precondition", "identity is reserved by a document acceptance request")
     if connection.execute(
             "SELECT 1 FROM jobs WHERE job_id=? UNION ALL "
             "SELECT 1 FROM fresh_attempts WHERE job_id=? OR submission_id=? UNION ALL "
@@ -110,7 +115,7 @@ def _require_available(connection, job_id, submission_id=None):
         _refuse("research submission identity already has a recorded operation")
 
 
-def create(store, job_id, document):
+def create_document(job_id, document, *, now):
     doc = boundaries.document(document, "a MANUAL Job", required=("scope", "wall_seconds"), optional=("job_id",))
     if doc.pop("job_id", job_id) != job_id:
         _refuse("MANUAL Job identity differs from its creation request")
@@ -118,7 +123,19 @@ def create(store, job_id, document):
         _refuse("MANUAL Job name occupies the reserved phase execution namespace")
     _scope(doc["scope"])
 
+    boundaries.deadline(now, doc["wall_seconds"], "the MANUAL wall budget")
+    return doc
+
+
+def create(store, job_id, document):
+    doc = create_document(job_id, document, now=store._now())
+
     def apply(connection, now):
+        from .request_acceptance import manual_binding
+        bound = manual_binding(store, job_id)
+        signature = job_signature("manual.create", dict(job_id=job_id, document=doc))
+        if bound is None or bound.get("signature") != signature:
+            raise ContractRefusal("refused", "precondition", "new MANUAL container requires request UUID, explicit project UUID, source commit and installed host authority")
         boundaries.deadline(now, doc["wall_seconds"], "the MANUAL wall budget")
         _require_available(connection, job_id)
         connection.execute("INSERT INTO manual_jobs(job_id, document, created_at) VALUES (?,?,?)",

@@ -33,6 +33,8 @@ or an execution state -- and one case proves that by comparing the whole
 control store's bytes across the entire path.
 """
 
+from tests.job_manager.fixtures import admitted_submit
+
 import contextlib
 import hashlib
 import json
@@ -50,6 +52,8 @@ from baton_v12.worker_manager import failure_cause, retain_manifest
 from tests.job_manager import fixtures
 from tests.job_manager import test_review_driver as driver
 from tests.job_manager.fixtures import NOW, WORK_A, job, stage
+
+from tests.job_manager.fixtures import admitted_submit as submit
 
 WRITER = driver.WRITER
 OWNER = "baton.slaw"
@@ -167,7 +171,7 @@ class AnalysisCase(driver.ReviewResultCase):
             authority_uuid=self.AUTHORITY, incarnation="jobs-analysis-1",
             clock=self.clock)
         self.addCleanup(self.jobs.close)
-        submit(self.jobs, self.submission())
+        admitted_submit(self.jobs, self.submission())
         self.custody = os.path.join(self.storage, "custody")
         os.mkdir(self.custody)
         self.declaration = analysis_declaration()
@@ -893,7 +897,7 @@ class TheWrongBindingIsRefusedBeforeAnythingIsWritten(AnalysisCase):
             authority_uuid="0000000b" + "0" * 24,
             incarnation="jobs-foreign", clock=self.clock)
         self.addCleanup(foreign.close)
-        submit(foreign, self.submission())
+        admitted_submit(foreign, self.submission())
         self.assertIn("one store's records are one Authority's",
                       str(self.refusal(self.observed, failed, store=foreign)))
 

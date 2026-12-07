@@ -28,6 +28,8 @@ from tests.job_manager import test_fresh_attempt as fresh
 from tests.job_manager import test_job_cancellation as cancelling
 from tests.job_manager import test_scheduling as scheduling
 
+from tests.job_manager.fixtures import admitted_submit as submit
+
 if __package__:
     from .fixtures import (NOW, UUID, JobManagerCase, job, signature_of,
                            stage, submission)
@@ -1298,7 +1300,7 @@ class ManualSelectionAndBudget(JobManagerCase):
         from baton_v12.job_manager import manual
         self.manual = manual
         self.jobs = self.store()
-        self.manual.create(self.jobs, "research", {"scope": ["docs"], "wall_seconds": 100})
+        admitted_manual(self.jobs, "research", {"scope": ["docs"], "wall_seconds": 100})
 
     def add(self, phase, depends=()):
         return self.manual.add_phase(self.jobs, "research", phase, {
@@ -1467,7 +1469,7 @@ class ManualSelectionAndBudget(JobManagerCase):
         with self.assertRaises(ContractRefusal):
             self.manual.add_phase(self.jobs, "research", "routing", dict(doc, statement="changed"))
         with self.assertRaisesRegex(ContractRefusal, "reserved"):
-            self.manual.create(self.jobs, self.manual.execution_job_id("research", "routing"),
+            admitted_manual(self.jobs, self.manual.execution_job_id("research", "routing"),
                                {"wall_seconds": 5, "scope": ["docs"]})
 
     def test_subsecond_portions_accumulate_across_idle_and_restart(self):
@@ -1509,3 +1511,6 @@ class ManualSelectionAndBudget(JobManagerCase):
                           ("invalid", dict(generated, work_origin="other"))):
             with self.subTest(name=name), self.assertRaisesRegex(ContractRefusal, "identity"):
                 self.manual.add_phase(self.jobs, "research", name, doc)
+
+
+from tests.job_manager.fixtures import admitted_manual

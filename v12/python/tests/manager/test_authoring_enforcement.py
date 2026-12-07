@@ -450,7 +450,8 @@ class UnboundLaunch(LaneFixture):
 
 class SelectedJob(unittest.TestCase):
     def test_attempt_selection_uses_real_job_episodes_and_excludes_siblings(self):
-        from baton_v12.job_manager import JobStore, submit
+        from baton_v12.job_manager import JobStore
+        from tests.job_manager.fixtures import admitted_submit as submit
         from tests.job_manager.fixtures import UUID, submission
         with tempfile.TemporaryDirectory() as root:
             with JobStore.open(str(Path(root)/'jobs.sqlite3'), authority_uuid=UUID, incarnation='selection', clock=lambda:NOW) as job:

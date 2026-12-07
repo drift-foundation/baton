@@ -17,7 +17,7 @@ def read(settings, *, clock=None):
     return read_status(settings['BATON_V12_JOB_STORE'],
         authority_uuid=settings['BATON_V12_AUTHORITY_UUID'], incarnation='v12-status-reader',
         clock=clock or (lambda: datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')),
-        authority_store=document["authority_store"],
+        authority_store=document["authority_store"], instance_id=str(Path(document["state_root"]).parent) if "state_root" in document else None,
         control_store=settings['BATON_V12_CONTROL_STORE'],
         observation_factory=lambda jobs, control: stage_execution.observation_from(document, jobs, control))
 

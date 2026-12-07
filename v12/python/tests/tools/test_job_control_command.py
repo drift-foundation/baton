@@ -13,9 +13,8 @@ from pathlib import Path
 from unittest import mock
 
 from baton_v12.contracts import ContractRefusal
-from baton_v12.job_manager import (JobStore, cancellation, documents,
-                                   job_control, review_driver, scheduler,
-                                   submit, sweep)
+from baton_v12.job_manager import JobStore, cancellation, documents, job_control, review_driver, scheduler, sweep
+from tests.job_manager.fixtures import admitted_submit as submit
 from baton_v12.worker_manager import ControlStore, oci
 from baton_v12.worker_manager.failure_cause import attempt_cessation_outcome_of
 from tools import instance, stack_command, stage_execution

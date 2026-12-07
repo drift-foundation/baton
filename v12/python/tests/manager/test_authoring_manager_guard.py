@@ -240,7 +240,8 @@ def fixture_main():
         raise AssertionError('independent manager admitted')
 
     def workload(argv, *, compose, shutdown=None):
-        from baton_v12.job_manager import submit, reconcile
+        from baton_v12.job_manager import reconcile
+        from tests.job_manager.fixtures import admitted_submit as submit
         with JobStore.open(value['deployment']['job_store'], authority_uuid=value['deployment']['authority_uuid'], incarnation='author', clock=e.utc) as job, ControlStore.open(value['deployment']['control_store'], incarnation='author', clock=e.utc) as control:
             operations = compose(value, job, control, sys.stderr)
             try:

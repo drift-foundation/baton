@@ -5788,7 +5788,7 @@ class ClaudeImplementationCapacity(unittest.TestCase):
                 case.activate(document)
                 review = fixtures.stage("review", "work:one")
                 review["provider_diversity"] = diversity
-                submission.submit(case.jobs, fixtures.submission(jobs=[
+                fixtures.admitted_submit(case.jobs, fixtures.submission(jobs=[
                     fixtures.job("one", stages=[fixtures.stage("implementation", "work:one"), review]),
                     fixtures.job("busy", stages=[fixtures.stage("review", "work:busy")])]))
                 producer = scheduler.reserve(case.jobs, case.attempting(case.jobs, "one/implementation"))

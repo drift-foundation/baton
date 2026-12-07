@@ -21,7 +21,8 @@ import unittest
 
 from types import SimpleNamespace
 
-from baton_v12.job_manager import allocation_of, submit
+from baton_v12.job_manager import allocation_of
+from tests.job_manager.fixtures import admitted_submit as submit
 from baton_v12.job_manager.scheduler import reserve
 from baton_v12.contracts import ContractRefusal, job_input_identity
 from baton_v12.worker_manager import agent_sessions_of
@@ -2241,7 +2242,8 @@ class TheComposedOwnersSupplyAuthorizedTransitions(unittest.TestCase):
 
     def four_job_deployment(self, *, own_workers, ticks=3):
         """Four submitted Jobs on one live deployment, ticked three times."""
-        from baton_v12.job_manager import submit, sweep
+        from baton_v12.job_manager import sweep
+        from tests.job_manager.fixtures import admitted_submit as submit
         from tests.job_manager import fixtures
 
         self.four_works()
@@ -2450,7 +2452,8 @@ class TheComposedOwnersSupplyAuthorizedTransitions(unittest.TestCase):
 
     def served(self, given):
         """Submit the four Jobs onto this configuration and tick."""
-        from baton_v12.job_manager import submit, sweep
+        from baton_v12.job_manager import sweep
+        from tests.job_manager.fixtures import admitted_submit as submit
         from tests.job_manager import fixtures
 
         job, control, composed = self.case.serving_two(**given)

@@ -27,6 +27,8 @@ a question is not a changes-requested verdict, and resuming on one would be
 forging the verdict nobody gave.
 """
 
+from tests.job_manager.fixtures import admitted_submit
+
 import contextlib
 import json
 import os
@@ -49,6 +51,8 @@ from baton_v12.worker_manager.source_boundary import nominate_source
 
 from tests.job_manager import test_review_driver as driver
 from tests.job_manager.fixtures import NOW, PROFILE, WORK_A, job, stage
+
+from tests.job_manager.fixtures import admitted_submit as submit
 
 WRITER = driver.WRITER
 REVIEWER = driver.REVIEWER
@@ -195,7 +199,7 @@ class HandoffCase(driver.ReviewResultCase):
             authority_uuid=self.AUTHORITY, incarnation="jobs-3",
             clock=self.clock)
         self.addCleanup(self.jobs.close)
-        submit(self.jobs, self.submission())
+        admitted_submit(self.jobs, self.submission())
         self.template_job()
         self.authority = Authority.create(
             os.path.join(self.root, "authority.sqlite3"),

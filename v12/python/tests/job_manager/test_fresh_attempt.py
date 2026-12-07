@@ -27,7 +27,7 @@ from tools import stage_execution
 
 from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import fresh_attempt, submit
-from baton_v12.job_manager.fresh_attempt import (admit, fresh_attempt_of,
+from baton_v12.job_manager.fresh_attempt import (admit as _admit, fresh_attempt_of,
                                                  successor_of, successors_of)
 from baton_v12.worker_manager import attempts
 
@@ -40,6 +40,8 @@ else:
 
 from tests.tools.test_stage_execution import StageCase
 from tests.tools.test_bootstrap import ValidFixture
+
+from tests.job_manager.fixtures import admitted_submit as submit
 
 PRIOR = "quickstart-c"
 FRESH = "quickstart-c-retry-2"
@@ -59,6 +61,15 @@ STAND_IN = {"root": "/disposable/instance",
             "control_store": "/disposable/instance/db/control.sqlite3",
             "authority_store": "/disposable/instance/db/authority.sqlite3",
             "authority_uuid": UUID}
+
+
+def admit(*args, **kwargs):
+    # Explicit selection supplied by this deterministic host request fixture.
+    # Missing-association preconditions are covered in RequestAcceptance.
+    from tests.job_manager.project_fixture import PROJECT
+    kwargs.setdefault("project_uuid", PROJECT)
+    kwargs.setdefault("source_commit", getattr(kwargs.get("authorization"), "_fixture_pin", "f" * 40))
+    return _admit(*args, **kwargs)
 
 
 class FakeExclusion:
@@ -114,6 +125,21 @@ class FakeAuthorization:
         self.created.append((work_id, operation_id))
         self.known = True
         return {"work_id": work_id, "status": "open", "phase": "queued"}
+
+    def recovery_association(self, *, project_uuid, source_commit):
+        return dict(project_uuid=project_uuid, revision=source_commit, source=self.instance()["root"],
+                    authority_uuid=UUID, instance_id=self.instance()["root"])
+
+    def admission_permit(self, **operands):
+        # Deterministic authorization boundary; real transactional coverage is
+        # in test_admission_drain and the connected retry fixture.
+        if not self.known:
+            self.create_work(operands["work_id"], operation_id="fresh_attempt.admit:work:" + operands["job_id"])
+        association = operands["association"]
+        return dict(operands, project_binding=dict(association, schema="baton.v12.project-job-binding/1", team_uuid="a8ad3e07-5824-46c5-86a6-3eb14529162b", job_id=operands["job_id"], work_id=operands["work_id"]))
+
+    def minted_by(self, work_id):
+        return next((dict(operation_id=operation) for work, operation in self.created if work == work_id), None)
 
 
 class FakeBinding:
@@ -258,7 +284,7 @@ class FreshAttemptCase(JobManagerCase):
         return document
 
     def admitted(self, **named):
-        held = {"prior_job_id": PRIOR, "exclusion": self.exclusion,
+        held = {"project_uuid": "16deba50-f82b-405a-89b1-874fe829240b", "source_commit": "f" * 40, "prior_job_id": PRIOR, "exclusion": self.exclusion,
                 "authorization": self.authorization, "binding": self.binding,
                 "ownership": self.ownership}
         held.update(named)
@@ -1105,6 +1131,31 @@ class TheConnectedRetry(ValidFixture):
                 self.places["configuration"]).read_text()),
             identity=self.bound)
 
+        from baton_v12.authority.catalog import _Owner
+        from baton_v12.authority import drain
+        from tests.job_manager.project_fixture import PROJECT, TEAM
+        self.recovery_project = PROJECT
+        self.recovery_pin = self.document["jobs"][0]["line_declared_base"]
+        self.recovery_authorization(self.authorization)
+
+    def recovery_authorization(self, authorization):
+        from baton_v12.authority.catalog import _Owner
+        from baton_v12.authority import drain
+        from tests.job_manager.project_fixture import PROJECT, TEAM
+        authority = authorization._authority
+        authorization._fixture_pin = self.recovery_pin
+        self.recovery_owner = _Owner(self.uuid, "fixture.owner", "fixture-owner", 0, (self.source,))
+        if not authority.catalog_projects():
+            authority.register_team(self.recovery_owner, TEAM, "Fixture", operation_id="recovery-team")
+            authority.register_project(self.recovery_owner, PROJECT, "Fixture", TEAM, self.source, operation_id="recovery-project")
+        authorization.recovery_association = lambda **kw: dict(project_uuid=kw["project_uuid"], revision=kw["source_commit"],
+            source=self.source, authority_uuid=self.uuid, instance_id=self.state)
+        def permit(**operands):
+            return drain.recovery_permit(authority._core, owner=self.recovery_owner, instance_id=self.state,
+                work_creation=dict(route="baton.impl", contract="v12-assignment-1", operation_id=fresh_attempt.work_operation_id(operands["job_id"])), **operands)
+        authorization.admission_permit = permit
+        return authorization
+
     def clock(self):
         return self.instants[-1]
 
@@ -1152,7 +1203,7 @@ class TheConnectedRetry(ValidFixture):
                 "policy_digest": by_role["implementation"]["policy_digest"]}
 
     def admit(self, store=None, **named):
-        held = {"prior_job_id": "job-a", "exclusion": self.exclusion,
+        held = {"project_uuid": self.recovery_project, "source_commit": self.recovery_pin, "prior_job_id": "job-a", "exclusion": self.exclusion,
                 "authorization": self.authorization,
                 "binding": self.binding, "ownership": self.ownership}
         held.update(named)
@@ -1290,10 +1341,10 @@ class TheConnectedRetry(ValidFixture):
                     return ("admitted", self.admit(
                         job_id=job_id, store=store,
                         exclusion=Synchronized(identity=self.bound),
-                        authorization=WorkAuthorization.opened(
+                        authorization=self.recovery_authorization(WorkAuthorization.opened(
                             self.places["authority_store"],
                             authority_uuid=self.uuid, route="baton.impl",
-                            identity=self.bound),
+                            identity=self.bound)),
                         binding=DeploymentBinding(
                             self.state, stream=io.StringIO(),
                             identity=self.bound))["job_id"])
@@ -1911,9 +1962,13 @@ class TheJournalOwnsTheSubmissionIdentity(FreshAttemptCase):
         records nothing, which is exactly the shape the review reproduced.
         """
         self.prior()
-        with self.assertRaises(ContractRefusal) as caught:
-            submit(self.jobs, submission(submission_id=f"sub-{FRESH}",
-                                         jobs=[job(PRIOR)]))
+        from unittest.mock import patch
+        from baton_v12.job_manager import submission as recorder
+        # Reproduce the historical durable refusal through its original
+        # recorder. The pre-cut intake had no association-reservation gate.
+        self.jobs._connection.execute("DELETE FROM operations WHERE kind='admission.document-reserved'")
+        with patch.object(recorder, "_require_admission", lambda *args: None), self.assertRaises(ContractRefusal) as caught:
+            recorder.submit(self.jobs, submission(submission_id=f"sub-{FRESH}", jobs=[job(PRIOR)]))
         self.assertTrue(caught.exception.durable)
         self.assertIsNone(self.jobs._connection.execute(
             "SELECT submission_id FROM submissions WHERE submission_id = ?",
@@ -2187,9 +2242,9 @@ class TheHostIsThisInstanceS(TheConnectedRetry):
         identity = self.identity()
         answer = self.admit(
             exclusion=HostExclusion(self.control_store, identity=identity),
-            authorization=WorkAuthorization.opened(
+            authorization=self.recovery_authorization(WorkAuthorization.opened(
                 self.places["authority_store"], authority_uuid=self.uuid,
-                route="baton.impl", identity=identity),
+                route="baton.impl", identity=identity)),
             binding=DeploymentBinding(self.state, stream=io.StringIO(),
                                       identity=identity),
             ownership=InstanceOwnership.of(self.control_store,

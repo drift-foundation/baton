@@ -142,6 +142,22 @@ class Authority:
         from . import catalog
         return catalog.create_project_work(self._core, owner, **operands)
 
+    def drain_admissions(self, owner, **operands):
+        from . import drain
+        return drain.drain_admissions(self._core, owner, **operands)
+
+    def resume_admissions(self, owner, **operands):
+        from . import drain
+        return drain.resume_admissions(self._core, owner, **operands)
+
+    def admission_drain_state(self, instance_id):
+        from . import drain
+        return self._core._store.read_snapshot(lambda: drain.state(self._core, instance_id))
+
+    def admission_permits(self, instance_id):
+        from . import drain
+        return self._core._store.read_snapshot(lambda: drain.permits(self._core, instance_id))
+
     def capture_work(self, owner, *, project_uuid, source, display_name, objective,
                      operation_id, labels=()):
         from . import capture

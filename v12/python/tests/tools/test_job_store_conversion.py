@@ -1,8 +1,8 @@
-"""The one-time, forward-only Job store conversion from schema 16 to 17.
+"""The one-time, forward-only Job store conversion from schema 17 to 18.
 
 DETERMINISTIC AND OFFLINE, like `test_runtime_upgrade`: a stand-in runtime of
 ordinary files, a real Job store built by this build and then given the exact
-schema-16 shape (the per-Job index removed and the stamp put back, which the
+schema-17 shape (the admission lineage table removed and the stamp put back, which the
 converter's pinned shape digest checks), and a status reader over the Job
 store alone. The settled status is read before the store is given its older
 shape, as the old engine would read it, and the store's modification time is
@@ -11,7 +11,7 @@ set back to before that read.
 What is proved is the contract: the source is only read; a partial or
 unverified file is never at the store's own path and cutover refuses it; every
 step is rerun to continue; and the converted store is the source's rows, rowids,
-receipts and dependency answers, with the index.
+receipts and dependency answers, plus reconciled admission lineage.
 """
 import errno
 import hashlib
@@ -75,14 +75,14 @@ class Fixture(unittest.TestCase):
         self.settled = str(self.root / "settled.json")
         self.settled_document = reader(instance.settings(self.document))
         Path(self.settled).write_text(json.dumps(self.settled_document, sort_keys=True))
-        self.give_schema_16()
+        self.give_schema_17()
 
     def build_store(self):
         """Historical rows: Jobs with and without observations, a fallback, refusals, other kinds."""
         store = JobStore.open(self.store_path, authority_uuid=UUID, incarnation="serving-1",
                               clock=lambda: fixtures.NOW)
         try:
-            submission.submit(store, fixtures.submission(jobs=[
+            fixtures.admitted_submit(store, fixtures.submission(jobs=[
                 fixtures.job("job-a"), fixtures.job("job-b", stages=[fixtures.stage(work_id=fixtures.WORK_B)]),
                 fixtures.job("job-c", stages=[fixtures.stage(work_id=fixtures.WORK_C)])]))
             def observe(operation_id, value):
@@ -98,12 +98,12 @@ class Fixture(unittest.TestCase):
         finally:
             store.close()
 
-    def give_schema_16(self, *spoil):
+    def give_schema_17(self, *spoil):
         connection = sqlite3.connect(self.store_path, isolation_level=None)
         try:
             connection.execute("PRAGMA journal_mode = DELETE")
-            connection.execute("DROP INDEX IF EXISTS operations_by_kind_job")
-            connection.execute("UPDATE meta SET value = '16' WHERE key = 'schema_version'")
+            connection.execute("DROP TABLE IF EXISTS admission_legacy_roots")
+            connection.execute("UPDATE meta SET value = '17' WHERE key = 'schema_version'")
             for statement in spoil:
                 connection.execute(statement)
         finally:
@@ -147,6 +147,29 @@ class Fixture(unittest.TestCase):
             connection.close()
 
 
+class HistoricalManualLineage(Fixture):
+    def build_store(self):
+        super().build_store()
+        from baton_v12.job_manager import request_acceptance
+        with JobStore.open(self.store_path, authority_uuid=UUID, incarnation="legacy-manual", clock=lambda: fixtures.NOW) as store:
+            fixtures.admitted_manual(store, "research", dict(scope=["docs"], wall_seconds=3600))
+            # Reconstruct the pre-cut format: its manual.create receipt was
+            # the complete root admission. No post-cut binding exists there.
+            store._connection.execute("DELETE FROM operations WHERE operation_id=?", (request_acceptance.MANUAL_BIND + ":research",))
+
+    def test_original_create_receipt_becomes_legacy_lineage_without_backfill(self):
+        from baton_v12.job_manager import request_acceptance, creation, manual
+        for step in ("convert", "verify", "cutover"):
+            code, said = self.run_step(step)
+            self.assertEqual(code, 0, said)
+        with JobStore.open(self.store_path, authority_uuid=UUID, incarnation="after-cut", clock=lambda: fixtures.NOW) as store:
+            bound = request_acceptance.manual_binding(store, "research")
+            self.assertIsNotNone(bound["legacy_receipt"])
+            self.assertIsNone(bound["binding"])
+            self.assertIsNone(creation.project_binding_of(store, "research"))
+            self.assertEqual(manual.snapshot(store)[0]["job_id"], "research")
+
+
 class TheStoreIsCarriedForwardWhole(Fixture):
 
     def test_convert_verify_cutover_carries_every_row_and_receipt(self):
@@ -164,26 +187,27 @@ class TheStoreIsCarriedForwardWhole(Fixture):
         self.assertEqual((lookups["observed_jobs"], lookups["unobserved_jobs"], lookups["fallback_jobs"]), (2, 1, 1))
         self.assertEqual(set(lookups["plans"]), {"hit", "miss"})
         self.assertEqual(lookups["plans"]["miss"]["job_id"], "job-b")
-        self.assertEqual(record["verification"]["replays"], {"committed": 5, "refused": 1})
+        self.assertEqual(record["verification"]["replays"], {"committed": 9, "refused": 1})
         self.assertSourceIntact()
         code, said = self.run_step("cutover")
         self.assertEqual(code, 0, said)
-        # The source is kept, byte for byte, under its retired name; the store's own name is schema 17.
+        # The source is kept, byte for byte, under its retired name; the store's own name is schema 18.
         self.assertEqual(self.bytes(self.names["retired"]), self.source)
         self.assertFalse(os.path.lexists(self.names["record"]))
         after = self.rows(self.store_path)
         meta = lambda rows: sorted((key, value) for _, key, value in rows["meta"])
-        self.assertEqual({k: v for k, v in after.items() if k != "meta"}, {k: v for k, v in before.items() if k != "meta"})
-        self.assertEqual(dict(meta(after)), dict(meta(before), schema_version="17"))
+        self.assertEqual({k: v for k, v in after.items() if k not in ("meta", conversion.ADMISSION_TABLE)}, {k: v for k, v in before.items() if k != "meta"})
+        self.assertEqual(after[conversion.ADMISSION_TABLE], [])
+        self.assertEqual(dict(meta(after)), dict(meta(before), schema_version="18"))
         [history] = (Path(self.destination) / conversion.HISTORY).read_text().splitlines()
         history = json.loads(history)
-        self.assertEqual((history["state"], history["from_version"], history["to_version"]), ("cut-over", 16, 17))
+        self.assertEqual((history["state"], history["from_version"], history["to_version"]), ("cut-over", 17, 18))
         self.assertEqual(history["converter"]["shapes"], {str(k): v for k, v in conversion.SHAPE_DIGESTS.items()})
         # The new engine's read of the cut-over store at the settled instant is the settled read.
         self.assertEqual(reader(instance.settings(self.document)), self.settled_document)
         # THE NEW ENGINE serves it: indexed hits and misses, the fallback, replay, then a new write.
         with JobStore.open(self.store_path, authority_uuid=UUID, incarnation="serving-2", clock=lambda: fixtures.NOW) as store:
-            self.assertEqual(store.schema_version, 17)
+            self.assertEqual(store.schema_version, 18)
             self.assertEqual(work_dependencies.observation(store, "job-a"),
                              {"job_id": "job-a", "ready": False, "reason": "evidence unavailable"})
             self.assertEqual(work_dependencies._latest(store, OBSERVE, "job-a", lambda value: "graph" in value),
@@ -217,28 +241,27 @@ class TheStoreIsCarriedForwardWhole(Fixture):
                 stream = io.StringIO()
                 code = stack.main(["--instance", self.places["instance"], "job-store"] + argv, stream=stream)
                 self.assertEqual(code, 0, stream.getvalue())
-        self.assertEqual(json.loads(stream.getvalue())["schema_version"], "17")
+        self.assertEqual(json.loads(stream.getvalue())["schema_version"], "18")
 
 
 class ASourceItCannotCarryIsRefusedUntouched(Fixture):
 
     def test_a_non_json_committed_result_is_refused_before_any_copy(self):
-        self.give_schema_16("INSERT INTO operations (operation_id, kind, signature, state, result, refusal, "
-                            "settled_at) VALUES ('foreign', 'sample', 'x', 'committed', 'not json', NULL, "
-                            "'2026-09-02T00:00:00.000Z')")
-        self.assertIn("not JSON (foreign)", self.refused("convert"))
-        self.assertSourceIntact()
-        self.assertFalse(any(os.path.lexists(self.names[key]) for key in ("partial", "converted", "record")))
+        before = Path(self.store_path).read_bytes()
+        with self.assertRaisesRegex(sqlite3.OperationalError, "malformed JSON"):
+            self.give_schema_17("INSERT INTO operations (operation_id, kind, signature, state, result, refusal, settled_at) VALUES ('foreign', 'sample', 'x', 'committed', 'not json', NULL, '2026-09-02T00:00:00.000Z')")
+        self.assertFalse(Path(self.names["converted"]).exists())
+        self.assertEqual(Path(self.store_path).read_bytes(), before)
 
-    def test_a_shape_that_is_not_schema_16_is_refused(self):
+    def test_a_shape_that_is_not_schema_17_is_refused(self):
         for spoil, named in (("DROP INDEX operations_by_kind_state", "operations_by_kind_state"),
                              ("CREATE TABLE extra (x)", "extra"),
-                             ("CREATE INDEX operations_by_kind_job ON operations(kind)", "operations_by_kind_job")):
+                             ("CREATE TABLE admission_legacy_roots (unexpected TEXT)", "admission_legacy_roots")):
             with self.subTest(named=named):
                 self.setUp()
-                self.give_schema_16(spoil)
+                self.give_schema_17(spoil)
                 said = self.refused("convert")
-                self.assertIn("are not schema 16's", said)
+                self.assertIn("are not schema 17's", said)
                 self.assertIn(named, said)
                 self.assertSourceIntact()
 
@@ -247,10 +270,10 @@ class ASourceItCannotCarryIsRefusedUntouched(Fixture):
         connection.execute("UPDATE meta SET value = '15' WHERE key = 'schema_version'")
         connection.close()
         os.utime(self.store_path, (0, 0))
-        self.assertIn("is schema 15. This converter requires schema 16. Use the documented forward conversion "
+        self.assertIn("is schema 15. This converter requires schema 17. Use the documented forward conversion "
                       "for your source version.", self.refused("convert"))
         connection = sqlite3.connect(self.store_path, isolation_level=None)
-        connection.execute("UPDATE meta SET value = '16' WHERE key = 'schema_version'")
+        connection.execute("UPDATE meta SET value = '17' WHERE key = 'schema_version'")
         connection.execute("UPDATE meta SET value = ? WHERE key = 'authority_uuid'", ("1" * 31 + "b",))
         connection.close()
         os.utime(self.store_path, (0, 0))
@@ -367,7 +390,7 @@ class AnInterruptionIsContinuedForward(Fixture):
         self.run_step("verify")
         with self.crash(conversion.os, "replace"), self.assertRaises(KeyboardInterrupt):
             self.run_step("cutover")
-        # The store's own name still names the whole schema-16 source.
+        # The store's own name still names the whole schema-17 source.
         self.assertEqual(self.bytes(self.store_path), self.source)
         with self.assertRaises(ContractRefusal) as raised:
             JobStore.open(self.store_path, authority_uuid=UUID, incarnation="early", clock=lambda: fixtures.NOW)
@@ -379,7 +402,7 @@ class AnInterruptionIsContinuedForward(Fixture):
         self.assertEqual(self.bytes(self.names["retired"]), self.source)
         with JobStore.open_readonly(self.store_path, authority_uuid=UUID, incarnation="after",
                                     clock=lambda: fixtures.NOW) as store:
-            self.assertEqual(store.schema_version, 17)
+            self.assertEqual(store.schema_version, 18)
 
     def test_a_wal_mode_source_is_the_same_source_with_or_without_its_empty_sidecars(self):
         """What a WAL-mode store that stopped cleanly leaves: an empty `-wal` and a `-shm`. A stop
@@ -415,7 +438,7 @@ class AnInterruptionIsContinuedForward(Fixture):
         self.assertFalse(os.path.lexists(self.store_path + "-wal"))
         with JobStore.open_readonly(self.store_path, authority_uuid=UUID, incarnation="after",
                                     clock=lambda: fixtures.NOW) as store:
-            self.assertEqual(store.schema_version, 17)
+            self.assertEqual(store.schema_version, 18)
 
     def test_a_stop_after_the_switch_is_finished_by_rerunning(self):
         self.run_step("convert")
@@ -431,7 +454,7 @@ class AnInterruptionIsContinuedForward(Fixture):
         self.assertEqual(code, 0, said)
         self.assertEqual(self.bytes(self.store_path), converted)
         self.assertEqual(len((Path(self.destination) / conversion.HISTORY).read_text().splitlines()), 1)
-        self.assertEqual(json.loads(self.run_step("show")[1])["next"], "none: the store is schema 17")
+        self.assertEqual(json.loads(self.run_step("show")[1])["next"], "none: the store is schema 18")
 
 
 class AnEarlierPassIsWithdrawnBeforeVerifyingAgain(Fixture):
@@ -455,7 +478,7 @@ class AnEarlierPassIsWithdrawnBeforeVerifyingAgain(Fixture):
     def finishes_after_a_new_pass(self):
         self.assertEqual(self.run_step("verify")[0], 0)
         self.assertEqual(self.run_step("cutover")[0], 0)
-        self.assertEqual(json.loads(self.run_step("show")[1])["next"], "none: the store is schema 17")
+        self.assertEqual(json.loads(self.run_step("show")[1])["next"], "none: the store is schema 18")
 
     def test_a_refused_reverification_withdraws_the_earlier_pass(self):
         self.passed_once()
@@ -601,7 +624,7 @@ class TheCopyKeepsTheStoresAccess(Fixture):
         self.assertEqual(self.run_step("cutover")[0], 0)
         self.assertEqual(self.access(self.store_path), expected)
         self.assertEqual(self.access(self.names["retired"]), expected)
-        with JobStore.open(self.store_path, authority_uuid=UUID, incarnation="serving-17",
+        with JobStore.open(self.store_path, authority_uuid=UUID, incarnation="serving-18",
                            clock=lambda: fixtures.NOW) as store:
             store.transact("first-write", "sample", job_signature("sample", {"n": 1}), lambda c: {"job_id": "job-a"})
             for suffix in ("-wal", "-shm"):
@@ -706,15 +729,15 @@ class TheConverterIsBoundToTheFormatsItWasWrittenFor(unittest.TestCase):
 
     def test_the_pinned_shapes_are_this_builds_and_differ_only_by_the_step(self):
         shapes = conversion._shapes()
-        self.assertEqual(set(shapes[17]) - set(shapes[16]), {conversion.STEP_INDEX})
-        self.assertEqual({k: v for k, v in shapes[17].items() if k != conversion.STEP_INDEX}, shapes[16])
+        self.assertEqual(set(shapes[18]) - set(shapes[17]), {conversion.ADMISSION_TABLE})
+        self.assertEqual({k: v for k, v in shapes[18].items() if k != conversion.ADMISSION_TABLE}, shapes[17])
 
     def test_a_drifted_build_refuses_to_convert(self):
-        with mock.patch.dict(conversion.SHAPE_DIGESTS, {17: "0" * 64}):
+        with mock.patch.dict(conversion.SHAPE_DIGESTS, {18: "0" * 64}):
             with self.assertRaises(conversion.ConversionRefusal) as raised:
                 conversion._shapes()
         self.assertIn("not the converter's pinned", str(raised.exception))
-        with mock.patch.object(conversion.schema, "SCHEMA_VERSION", 18):
+        with mock.patch.object(conversion.schema, "SCHEMA_VERSION", 19):
             with self.assertRaises(conversion.ConversionRefusal):
                 conversion._shapes()
 

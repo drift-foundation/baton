@@ -490,6 +490,7 @@ PARALLEL_MODULES = ("tests.job_manager.test_accepted_offer_retirement",
     # registry below, unchanged.
     "tests.authority.test_dossier",
     "tests.job_manager.test_creation",
+    "tests.job_manager.test_admission_drain",
     "tests.job_manager.test_fresh_attempt",
     # W385331: the host's side of one native handoff -- classification before
     # publication, the yield that is not a completed stage, the response that

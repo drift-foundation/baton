@@ -11,7 +11,8 @@ from unittest import mock
 from baton_v12 import provider_policy as policy
 from baton_v12.contracts import digest
 from baton_v12.contracts.manifest import job_input_identity
-from baton_v12.job_manager import submit, sweep
+from baton_v12.job_manager import sweep
+from tests.job_manager.fixtures import admitted_submit as submit
 from baton_v12.worker_manager import launch, model_attribution, provider_home
 from tests.job_manager import fixtures
 from tests.manager import provider_fixtures as fake

@@ -7,14 +7,26 @@ from .projection import status
 from . import review_verdicts
 
 
-def read_status(job_store, *, authority_uuid, incarnation, clock, control_store=None, observation_factory=None, authority_store=None):
+def read_status(job_store, *, authority_uuid, incarnation, clock, control_store=None, observation_factory=None, authority_store=None, instance_id=None):
     from . import project_views
     document = _read_status(job_store, authority_uuid=authority_uuid, incarnation=incarnation, clock=clock,
                             control_store=control_store, observation_factory=observation_factory)
     if authority_store is None:
         return document
     with JobStore.open_readonly(job_store, authority_uuid=authority_uuid, incarnation=incarnation, clock=clock) as jobs:
-        return project_views.catalog(document, authority_store, authority_uuid, jobs)
+        document = project_views.catalog(document, authority_store, authority_uuid, jobs)
+        if instance_id is not None:
+            from contextlib import ExitStack
+            from baton_v12.authority import Authority, Refusal
+            from . import admission_drain
+            try:
+                with ExitStack() as stack:
+                    authority = stack.enter_context(Authority.open_readonly(authority_store, expected_authority_uuid=authority_uuid))
+                    control = None if control_store is None else stack.enter_context(ControlStore.open_readonly(control_store, incarnation=incarnation, clock=clock))
+                    document["admission_control"] = admission_drain.report(jobs, control, authority, instance_id, authority_store=authority_store)
+            except (OSError, Refusal, ContractRefusal) as exc:
+                document["admission_control"] = dict(instance_id=instance_id, unavailable=str(exc))
+        return document
 
 
 def _read_status(job_store, *, authority_uuid, incarnation, clock, control_store=None, observation_factory=None):

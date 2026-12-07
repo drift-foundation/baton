@@ -3357,6 +3357,15 @@ def standing_preparation(control, assignment_id):
     return standing
 
 
+
+def outstanding_preparations(control):
+    """Read all admitted host writers, including those with no runtime yet."""
+    identities = {json.loads(row[0])["attempt_id"] for row in control._connection.execute(
+        "SELECT result FROM operations WHERE kind=? AND state='committed'", (PREPARING_KIND,))}
+    return [dict(attempt_id=attempt, ordinal=ordinal) for attempt in sorted(identities)
+            for ordinal, record in standing_preparation(control, attempt)]
+
+
 def _mints_of(control):
     """This STORE's own live set of preparation ownerships, created on first mint.
 

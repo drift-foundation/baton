@@ -24,6 +24,8 @@ from baton_v12.worker_manager import (AuthorityPort, accept_offer,
                                       attempt_preparation_failure_of,
                                       attempt_start_failure_of, record_attempt)
 
+from tests.job_manager.fixtures import admitted_submit as submit
+
 if __package__:
     from .fixtures import (NOW, PROFILE, SOON, UUID, WORK_A, FakeOperations,
                            JobManagerCase, fake_claim_signature, job,

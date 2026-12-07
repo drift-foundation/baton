@@ -1,0 +1,598 @@
+"""Durable execution stop and worker closure controls.
+
+Admission is owned by Authority. These independent controls serialize with
+the scheduler in the Job journal. No control deletes storage or settles a
+runtime. Unknown evidence never supplies a safety answer.
+"""
+import json
+import os
+import threading
+from contextlib import contextmanager
+
+from ..authority.catalog import _Owner
+from ..contracts import ContractRefusal
+from ..worker_manager import boundaries
+from .store import job_signature
+
+KIND = "instance.execution-control"
+WORKER_KIND = "worker.assignment-control"
+EFFECT_KIND = "instance.dispatch-intent"
+END_KIND = "instance.dispatch-returned"
+
+
+def _refuse(message):
+    raise ContractRefusal("refused", "precondition", message)
+
+
+def _owner(store, owner):
+    if type(owner) is not _Owner or owner.authority_uuid != store.authority_uuid:
+        _refuse("control requires authenticated installed owner authority")
+    return dict(participant=owner.participant, principal=owner.principal, uid=owner.uid, authority_uuid=owner.authority_uuid)
+
+
+def _records(connection, kind):
+    return [json.loads(row[0]) for row in connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (kind,))]
+
+
+def execution_state(store):
+    history = _records(store._connection, KIND)
+    current = history[-1] if history else None
+    return dict(open=current if current and current["action"] == "prepare-stop" else None, history=history)
+
+
+def require_execution(store):
+    held = execution_state(store)["open"]
+    if held is not None:
+        _refuse(f"execution held by stop epoch {held['epoch']}; explicit resume-execution required")
+
+
+def request_stop(store, owner, *, operation_id, instance_id, reason):
+    actor = _owner(store, owner)
+    boundaries.text(instance_id, "instance identity")
+    boundaries.text(reason, "stop reason")
+    if not reason.strip():
+        _refuse("stop requires a nonblank reason")
+    operands = dict(operation_id=operation_id, instance_id=instance_id, reason=reason, actor=actor)
+    kind = "instance.stop-request"
+    found, result = store.replay(kind + ":" + operation_id, job_signature(kind, operands), kind=kind)
+    if found:
+        return result
+    completed = dict(action="prepare-stop", instance_id=instance_id, actor=actor, reason=reason)
+    found, result = store.replay(operation_id, job_signature(KIND, completed), kind=KIND)
+    if found:
+        return result
+    def perform(connection):
+        opened = execution_state(store)["open"]
+        if opened is not None:
+            _refuse(f"stop epoch {opened['epoch']} is already open")
+        pending = pending_stops(store)
+        if pending:
+            _refuse(f"stop request {pending[0]['operation_id']} is already pending")
+        return dict(schema="baton.v12.stop-request/1", state="accepted", **operands)
+    return store.transact(kind + ":" + operation_id, kind, job_signature(kind, operands), perform)
+
+
+def pending_stops(store):
+    return [row for row in _records(store._connection, "instance.stop-request") if store.operation_record(row["operation_id"]) is None]
+
+
+def prepare_stop(store, owner, *, operation_id, instance_id, reason):
+    actor = _owner(store, owner)
+    boundaries.text(instance_id, "instance identity")
+    boundaries.text(reason, "stop reason")
+    if not reason.strip():
+        _refuse("stop requires a nonblank reason")
+    operands = dict(action="prepare-stop", instance_id=instance_id, actor=actor, reason=reason)
+    def perform(connection):
+        held = execution_state(store)
+        if held["open"] is not None:
+            _refuse(f"stop epoch {held['open']['epoch']} is already open")
+        epoch = 1 + max((item["epoch"] for item in held["history"]), default=0)
+        return dict(schema="baton.v12.execution-stop/1", operation_id=operation_id, epoch=epoch, at=store._now(), **operands)
+    return store.transact(operation_id, KIND, job_signature(KIND, operands), perform)
+
+
+def resume_execution(store, owner, *, operation_id, instance_id, epoch):
+    actor = _owner(store, owner)
+    if type(epoch) is not int or epoch < 1:
+        _refuse("execution resume requires a positive stop epoch")
+    operands = dict(action="resume-execution", instance_id=instance_id, actor=actor, epoch=epoch)
+    def perform(connection):
+        held = execution_state(store)["open"]
+        if held is None or held["epoch"] != epoch or held["instance_id"] != instance_id:
+            _refuse("stop epoch is closed, unknown or belongs to another instance")
+        if pending_effects(store):
+            _refuse("dispatch effects require reconciliation before execution resume")
+        return dict(schema="baton.v12.execution-resume/1", operation_id=operation_id, at=store._now(), **operands)
+    return store.transact(operation_id, KIND, job_signature(KIND, operands), perform)
+
+
+LOSSLESS_KIND = "instance.lossless-stop"
+LOSSLESS_REQUEST = "instance.lossless-stop-request"
+LOSSLESS_ANSWER = "instance.lossless-stop-answer"
+
+
+def _lossless_operands(store, owner, instance_id, epoch):
+    actor = _owner(store, owner)
+    boundaries.text(instance_id, "instance identity")
+    if type(epoch) is not int or epoch < 1:
+        _refuse("lossless stop requires the observed positive stop epoch")
+    return dict(instance_id=instance_id, epoch=epoch, actor=actor)
+
+
+def _require_epoch(store, instance_id, epoch):
+    opened = execution_state(store)["open"]
+    if opened is None or opened["epoch"] != epoch or opened["instance_id"] != instance_id:
+        _refuse("lossless stop requires an open prepare-stop epoch for this instance")
+
+
+def request_lossless_stop(store, owner, *, operation_id, instance_id, epoch):
+    operands = _lossless_operands(store, owner, instance_id, epoch)
+    found, result = store.replay(LOSSLESS_REQUEST + ":" + operation_id, job_signature(LOSSLESS_REQUEST, operands), kind=LOSSLESS_REQUEST)
+    if found:
+        return result
+    found, result = store.replay(operation_id, job_signature(LOSSLESS_KIND, operands), kind=LOSSLESS_KIND)
+    if found:
+        return result
+    def perform(connection):
+        _require_epoch(store, instance_id, epoch)
+        return dict(schema="baton.v12.lossless-stop-request/1", operation_id=operation_id,
+                    state="accepted", **operands)
+    return store.transact(LOSSLESS_REQUEST + ":" + operation_id, LOSSLESS_REQUEST,
+                          job_signature(LOSSLESS_REQUEST, operands), perform)
+
+
+def request_resume_execution(store, owner, *, operation_id, instance_id, epoch):
+    operands = _lossless_operands(store, owner, instance_id, epoch)
+    kind = "instance.execution-resume-request"
+    found, result = store.replay(kind + ":" + operation_id, job_signature(kind, operands), kind=kind)
+    if found:
+        return result
+    found, result = store.replay(operation_id, job_signature(KIND, dict(action="resume-execution", **operands)), kind=KIND)
+    if found:
+        return result
+    def perform(connection):
+        _require_epoch(store, instance_id, epoch)
+        return dict(schema="baton.v12.execution-resume-request/1", operation_id=operation_id,
+                    state="accepted", **operands)
+    return store.transact(kind + ":" + operation_id, kind, job_signature(kind, operands), perform)
+
+
+def pending_execution_resumes(store):
+    return [row for row in _records(store._connection, "instance.execution-resume-request")
+            if store.operation_record(row["operation_id"]) is None
+            and store.operation_record("instance.execution-resume-answer:" + row["operation_id"]) is None]
+
+
+def pending_lossless_stops(store):
+    return [row for row in _records(store._connection, LOSSLESS_REQUEST)
+            if store.operation_record(row["operation_id"]) is None
+            and store.operation_record(LOSSLESS_ANSWER + ":" + row["operation_id"]) is None]
+
+
+def lossless_stop(store, control, owner, *, operation_id, instance_id, epoch, ownership):
+    """Claim lossless quiescence, never signal or cancel a runtime.
+
+    The serving owner borrows its guard at a sweep boundary. An offline caller
+    acquires that same guard. The receipt is a revision-stamped event, not a
+    reusable shutdown authorization or a claim about supervisor processes.
+    """
+    operands = _lossless_operands(store, owner, instance_id, epoch)
+    signature = job_signature(LOSSLESS_KIND, operands)
+    found, receipt = store.replay(operation_id, signature, kind=LOSSLESS_KIND)
+    if found:
+        return receipt
+    with ownership.held():
+        _require_epoch(store, instance_id, epoch)
+        reconcile_effects(store, control)
+        observed = safety(store, control)
+        if not observed["safe_to_stop"]:
+            raise ContractRefusal("refused", "precondition", "lossless stop unsafe: " + "; ".join(observed["blockers"]))
+        # Runtime-owner I/O is outside the Job transaction. The instance guard
+        # excludes its writers; the transaction below serializes resume and
+        # all host-preparation/dispatch intents with the claim.
+        if revision(control) != observed["runtime_revision"]:
+            _refuse("runtime evidence changed before lossless stop")
+        def perform(connection):
+            _require_epoch(store, instance_id, epoch)
+            if revision(store) != observed["job_revision"] or pending_effects(store):
+                _refuse("owner evidence changed before lossless stop")
+            return dict(schema="baton.v12.lossless-stop/1", operation_id=operation_id,
+                        observed_at=observed["observed_at"], job_revision=observed["job_revision"],
+                        runtime_revision=observed["runtime_revision"], **operands)
+        return store.transact(operation_id, LOSSLESS_KIND, signature, perform)
+
+
+def answer_lossless_refusal(store, request, refusal, *, kind=LOSSLESS_ANSWER):
+    value = dict(operation_id=request["operation_id"], state="refused",
+                 code=refusal.code, blockers=str(refusal))
+    return store.transact(kind + ":" + request["operation_id"], kind,
+                          job_signature(kind, request), lambda connection: value)
+
+
+def worker_state(store, worker_id):
+    history = [row for row in _records(store._connection, WORKER_KIND) if row["worker_id"] == worker_id]
+    current = history[-1] if history else None
+    return dict(worker_id=worker_id, closed=bool(current and current["action"] != "reopen"),
+                retired=bool(current and current["action"] == "retire"), current=current, history=history)
+
+
+def allows_first_assignment(store, worker_id):
+    state = worker_state(store, worker_id)
+    return not state["closed"] and not state["retired"]
+
+
+def _worker_change(store, owner, *, operation_id, worker_id, action, reason=None):
+    actor = _owner(store, owner)
+    boundaries.identity(worker_id, "worker identity")
+    operands = dict(action=action, worker_id=worker_id, actor=actor, reason=reason)
+    if action == "close" and (type(reason) is not str or not reason.strip()):
+        _refuse("worker closure requires a nonblank reason")
+    def perform(connection):
+        if connection.execute("SELECT 1 FROM pool_workers WHERE worker_id=?", (worker_id,)).fetchone() is None:
+            _refuse("unknown worker identity")
+        held = worker_state(store, worker_id)
+        if held["retired"]:
+            _refuse("worker is permanently retired")
+        if (action == "close" and held["closed"]) or (action == "reopen" and not held["closed"]):
+            _refuse("worker already has the requested closure state")
+        return dict(schema="baton.v12.worker-control/1", operation_id=operation_id, at=store._now(), **operands)
+    return store.transact(operation_id, WORKER_KIND, job_signature(WORKER_KIND, operands), perform)
+
+
+def close_worker(store, owner, *, operation_id, worker_id, reason):
+    return _worker_change(store, owner, operation_id=operation_id, worker_id=worker_id, action="close", reason=reason)
+
+
+def reopen_worker(store, owner, *, operation_id, worker_id):
+    return _worker_change(store, owner, operation_id=operation_id, worker_id=worker_id, action="reopen")
+
+
+def outstanding_bindings(store, worker_id=None):
+    from . import owner_closure, job_integration, successful_done
+    rows = store._connection.execute("SELECT * FROM role_assignments ORDER BY job_id, role").fetchall()
+    result = []
+    for row in rows:
+        if worker_id is not None and row["worker_id"] != worker_id:
+            continue
+        if (owner_closure.receipt_in(store._connection, row["job_id"]) is not None
+                or successful_done.receipt_of(store, row["job_id"]) is not None
+                or job_integration.declined_of(store, row["job_id"]) is not None):
+            continue
+        result.append(dict(row))
+    return result
+
+
+def validate_pool(store, pool, principals):
+    """Pure own-store checks, called inside the activation transaction."""
+    from . import scheduler, submission, profile_choices
+    from .stage_roles import assignment_role
+
+    def covered(stage, worker, *, allocation=False):
+        change = pool.get("stage_image_upgrades", {}).get(stage["stage_id"], {})
+        applicable = change.get("kind") == stage["kind"] and ("worker_ids" in change or
+            (change.get("original_name"), change.get("original_digest")) == (stage["profile_name"], stage["profile_digest"]))
+        if allocation and not applicable:
+            return False
+        return (scheduler.upgrade_allows(change, worker["worker_id"], worker["profile_name"], worker["profile_digest"])
+                and profile_choices.matches(scheduler.effective_stage(stage, pool), worker["profile_name"], worker["profile_digest"]))
+    proposed = {w["worker_id"]: dict(w, canonical_principal=principals[w["participant"]]) for w in pool["workers"]}
+    for worker_id in proposed:
+        if worker_state(store, worker_id)["retired"]:
+            _refuse("proposed pool contains retired worker " + worker_id)
+    required = []
+    for binding in outstanding_bindings(store):
+        rows = store._connection.execute("SELECT * FROM pool_workers WHERE worker_id=? AND participant=? AND canonical_principal=? ORDER BY generation DESC LIMIT 1",
+                                        (binding["worker_id"], binding["participant"], binding["canonical_principal"])).fetchall()
+        if not rows:
+            _refuse("outstanding binding has no retained worker: " + binding["job_id"] + "/" + binding["role"])
+        stages = [stage for stage in submission.stages_of(store, binding["job_id"]) if assignment_role(stage["kind"]) == binding["role"]]
+        required.append((dict(rows[0]), binding["job_id"] + "/" + binding["role"], stages, False))
+    for allocation in scheduler.allocation_rows(store):
+        if allocation["allocation_state"] != "released":
+            old = next(w for w in scheduler.pool_workers(store, allocation["generation"]) if w["worker_id"] == allocation["worker_id"])
+            stages = [stage for stage in submission.stage_rows(store) if stage["stage_id"] == allocation["stage_id"]]
+            required.append((old, allocation["assignment_id"], stages, True))
+    for old, blocker, stages, allocation in required:
+        new = proposed.get(old["worker_id"])
+        incompatible = new is None or any(new[key] != old[key] for key in ("participant", "canonical_principal", "lane")) or not set(json.loads(old["eligible_kinds"])) <= set(new["eligible_kinds"])
+        if not incompatible and any(new[key] != old[key] for key in ("profile_name", "profile_digest")):
+            incompatible = not stages or not all(covered(stage, new, allocation=allocation) for stage in stages)
+        if incompatible:
+            _refuse("pool would strand worker " + old["worker_id"] + " bound to " + blocker + "; wait or explicitly reassign after settlement")
+
+
+_EFFECT_CALLS = threading.local()
+
+
+def _reset_effect_calls():
+    _EFFECT_CALLS.active = ()
+
+
+os.register_at_fork(after_in_child=_reset_effect_calls)
+
+
+def _settled_runtime(item):
+    runtime, token = item["runtime"], item["token"]
+    return (runtime["execution_runtime"] in ("quiescent", "destroyed")
+            and runtime["cleanup"] in ("complete", "retained")
+            and token is not None and token.get("returned") is True and not token.get("activating", True))
+
+
+def _unsettled_offers(control, runtimes):
+    from ..worker_manager import offers
+    settled = {item["attempt_id"] for item in runtimes if _settled_runtime(item)}
+    # A claimed offer is immutable claim history, not evidence that its exact
+    # runtime outlives the positive cleanup/resource-owner settlement.
+    return [item for item in offers.outstanding_offers(control)
+            if item["state"] != "claimed" or item["runtime_attempt_id"] not in settled]
+
+
+@contextmanager
+def effect(store, stage, action):
+    """Nested manager/adapter calls share the one admitted in-flight effect.
+
+    Once its intent commits, a racing stop accounts it as potentially launched.
+    A second inner fence must not strand that same call. Other threads, stores
+    and invocations still acquire their own journal gate.
+    """
+    key = (id(store), stage["attempt_id"], action)
+    active = getattr(_EFFECT_CALLS, "active", ())
+    if key in active:
+        yield
+        return
+    intent = begin_effect(store, stage, action)
+    _EFFECT_CALLS.active = active + (key,)
+    try:
+        yield
+    except BaseException:
+        # A thrown adapter call is not proof that an external effect ended.
+        raise
+    else:
+        end_effect(store, intent)
+    finally:
+        _EFFECT_CALLS.active = active
+
+
+def reconcile_effects(store, control):
+    """Close uncertain calls only from positive runtime-owner settlement.
+
+    Caller holds instance ownership. No cancellation, expiry or runtime action
+    is performed here, and absence of a runtime never supplies evidence.
+    """
+    from ..worker_manager import attempts, workspaces
+    before = revision(control)
+    runtimes = {item["attempt_id"]: item for item in attempts.runtime_recovery_inventory(control)}
+    offered = {item["runtime_attempt_id"] for item in _unsettled_offers(control, runtimes.values())}
+    preparing = {item["attempt_id"] for item in workspaces.outstanding_preparations(control)}
+    ended = []
+    for intent in pending_effects(store):
+        attempt = intent["attempt_id"]
+        observed = runtimes.get(attempt)
+        if observed is None or attempt in offered | preparing:
+            continue
+        if _settled_runtime(observed):
+            ended.append(intent)
+    if revision(control) != before:
+        _refuse("runtime evidence changed during effect reconciliation")
+    for intent in ended:
+        end_effect(store, intent)
+    return ended
+
+
+def begin_effect(store, stage, action):
+    operands = dict(attempt_id=stage["attempt_id"], job_id=stage["job_id"], action=action)
+    suffix = action + ":" + stage["attempt_id"]
+    operation = EFFECT_KIND + ":" + suffix
+    # A later returned-call retry is a new in-flight observation. Reusing an
+    # already-ended intent would hide that call from a racing stop. An
+    # unresolved call keeps its original identity for reconciliation.
+    ordinal = 1
+    while store.operation_record(END_KIND + ":" + suffix) is not None:
+        ordinal += 1
+        suffix = action + ":" + stage["attempt_id"] + ":" + str(ordinal)
+        operation = EFFECT_KIND + ":" + suffix
+    def perform(connection):
+        require_execution(store)
+        return dict(operands, operation_id=operation, at=store._now())
+    # A replay is evidence of an old effect, not permission to start one while stopped.
+    require_execution(store)
+    return store.transact(operation, EFFECT_KIND, job_signature(EFFECT_KIND, operands), perform)
+
+
+def end_effect(store, intent):
+    operation = END_KIND + intent["operation_id"][len(EFFECT_KIND):]
+    return store.transact(operation, END_KIND, job_signature(END_KIND, intent), lambda connection: intent)
+
+
+def pending_effects(store):
+    ended = {row["operation_id"] for row in _records(store._connection, END_KIND)}
+    return [row for row in _records(store._connection, EFFECT_KIND) if row["operation_id"] not in ended]
+
+
+def safety(store, control):
+    """Read owner evidence outside transactions; a changing read is unknown.
+
+    The execution fence closes the set of possible new dispatchers. Existing
+    runtimes and incomplete intents still require positive settlement. A bare
+    scheduler reservation is provably unstarted only when neither the offer
+    owner nor the dispatch journal records an effect for that attempt.
+    """
+    from ..worker_manager import attempts, provider_context, workspaces
+    from . import scheduler
+    before = revision(store)
+    stopped = execution_state(store)
+    blockers = []
+    from pathlib import Path
+    for owner_store in (store, control):
+        if owner_store is not None and not Path(owner_store.database).is_file():
+            blockers.append("durable owner storage is missing: " + str(owner_store.database))
+    if stopped["open"] is None:
+        blockers.append("no active execution stop fence")
+    if control is None:
+        blockers.append("runtime and context evidence unavailable")
+        runtimes, live_offers, contexts = [], [], []
+        runtime_before = None
+    else:
+        runtime_before = revision(control)
+        runtimes = attempts.runtime_recovery_inventory(control)
+        live_offers = _unsettled_offers(control, runtimes)
+        contexts = provider_context.contexts(control)
+        blockers.extend("outstanding host preparation: " + item["attempt_id"] for item in workspaces.outstanding_preparations(control))
+    unsettled = pending_effects(store)
+    blockers.extend("unsettled dispatch: " + item["operation_id"] for item in unsettled)
+    blockers.extend("outstanding offer: " + item["offer_id"] for item in live_offers)
+    for item in runtimes:
+        runtime, token = item["runtime"], item["token"]
+        if runtime["execution_runtime"] not in ("quiescent", "destroyed") or runtime["cleanup"] not in ("complete", "retained"):
+            blockers.append("live or uncertain runtime: " + item["attempt_id"])
+        if token is None or token.get("returned") is not True or token.get("activating", True):
+            blockers.append("unsettled resource use: " + item["attempt_id"])
+    blockers.extend("context retention incomplete: " + item["context_id"] for item in contexts if item["status"] not in ("ready", "retired"))
+    known_attempts = {item["attempt_id"] for item in runtimes}
+    offered = {item["runtime_attempt_id"] for item in live_offers}
+    effects = {item["attempt_id"] for item in _records(store._connection, EFFECT_KIND)}
+    held_unstarted = []
+    for row in scheduler.allocation_rows(store):
+        if row["allocation_state"] == "released":
+            continue
+        attempt = row["assignment_id"]
+        if row["allocation_state"] == "reserved" and attempt not in known_attempts | offered | effects and control is not None:
+            held_unstarted.append(attempt)
+        else:
+            blockers.append("unsettled allocation: " + attempt)
+    if before != revision(store) or (control is not None and runtime_before != revision(control)):
+        blockers.append("owner evidence changed during observation")
+    return dict(safe_to_stop=not blockers, blockers=blockers, stop=stopped,
+                job_revision=before, runtime_revision=runtime_before, observed_at=store._now(),
+                held_unstarted=held_unstarted, contexts=contexts)
+
+
+def revision(store):
+    return store._connection.execute("SELECT COALESCE(MAX(rowid), 0) FROM operations").fetchone()[0]
+
+
+def worker_safety(store, control, worker_id):
+    from . import scheduler
+    state = worker_state(store, worker_id)
+    allocations = [item for item in scheduler.allocation_rows(store) if item["worker_id"] == worker_id and item["allocation_state"] != "released"]
+    bindings = outstanding_bindings(store, worker_id)
+    instance = safety(store, control)
+    # Until all attributed runtime/context evidence is settled, the broader
+    # instance hold is conservative; another worker's activity cannot supply
+    # a positive cessation fact for this one.
+    idle = not allocations and not [item for item in instance["blockers"] if item != "no active execution stop fence"]
+    reboot = idle and execution_state(store)["open"] is not None
+    retire = reboot and state["closed"] and not bindings
+    classification = "SAFE TO RETIRE" if retire else "SAFE TO REBOOT" if reboot else "ACTIVE" if allocations else "IDLE" if idle else "UNKNOWN"
+    return dict(**state, classification=classification, safe_to_reboot=reboot, safe_to_retire=retire,
+                allocations=allocations, outstanding_bindings=bindings, blockers=instance["blockers"],
+                job_revision=instance["job_revision"], runtime_revision=instance["runtime_revision"])
+
+
+def retire_worker(store, control, owner, *, operation_id, worker_id, ownership):
+    actor = _owner(store, owner)
+    operands = dict(action="retire", worker_id=worker_id, actor=actor, reason=None)
+    signature = job_signature(WORKER_KIND, operands)
+    found, result = store.replay(operation_id, signature, kind=WORKER_KIND)
+    if found:
+        return result
+    with ownership.held():
+        observed = worker_safety(store, control, worker_id)
+        if not observed["safe_to_retire"]:
+            bindings = ", ".join(row["job_id"] + "/" + row["role"] for row in observed["outstanding_bindings"])
+            _refuse("worker is not safe to retire; wait or explicitly reassign settled bindings: " + bindings)
+        if revision(control) != observed["runtime_revision"]:
+            _refuse("runtime evidence changed before retirement")
+        def perform(connection):
+            if revision(store) != observed["job_revision"] or outstanding_bindings(store, worker_id) or not worker_state(store, worker_id)["closed"]:
+                _refuse("worker ownership changed before retirement")
+            return dict(schema="baton.v12.worker-control/1", operation_id=operation_id, at=store._now(), **operands)
+        return store.transact(operation_id, WORKER_KIND, signature, perform)
+
+
+def switch_readiness(store, control, authority, instance_id, *, target=None, authority_store=None):
+    """Evaluate an explicit same-instance target against retained owner facts.
+
+    The target is a host-selected format/pool contract, not a transfer receipt.
+    Cross-instance moves have no implementation and always remain blocked.
+    """
+    from . import schema, scheduler
+    from ..authority import schema as authority_schema
+    observed = safety(store, control)
+    blockers = list(observed["blockers"])
+    if target is None:
+        blockers.append("no validated target selected")
+    elif target.get("instance_id") != instance_id:
+        blockers.append("cross-instance transfer is not supported; retain the original queue and stores")
+    else:
+        if target.get("job_schema") != schema.SCHEMA_VERSION or target.get("authority_schema") != authority_schema.SCHEMA_VERSION:
+            blockers.append("target formats require explicit verified conversion")
+        expected = dict(jobs=store.database, control=None if control is None else control.database, authority=authority_store)
+        if authority_store is None or target.get("stores") != expected:
+            blockers.append("target does not retain the original authoritative stores")
+        try:
+            validate_pool(store, target["pool"], target["principals"])
+        except (KeyError, ContractRefusal, TypeError, ValueError):
+            blockers.append("target pool is missing or incompatible with retained bindings")
+        from ..worker_manager import provider_context
+        for context in observed["contexts"]:
+            try:
+                invocation = provider_context.context_invocation_of(control, context["attempt_id"])
+                profile = invocation["profile_digest"]
+                provider_context.context_profile_of(control, profile)
+                if target.get("context_profiles", {}).get(context["context_id"]) != profile:
+                    raise ValueError("target profile differs")
+            except (ContractRefusal, KeyError, TypeError, ValueError):
+                blockers.append("target adapter/context compatibility requires qualification evidence: " + context["context_id"])
+    return dict(ready_to_switch=not blockers, blockers=blockers, target=target,
+                observed_at=observed["observed_at"], job_revision=observed["job_revision"], runtime_revision=observed["runtime_revision"])
+
+
+def report(store, control, authority, instance_id, *, target=None, authority_store=None):
+    from . import scheduler, request_acceptance, creation_requests, recovery_admission
+    from .projection import status
+    from .delegation import Unobserved
+    result = status(store, Unobserved(), observed_at=store._now())
+    drain = authority.admission_drain_state(instance_id)
+    permits = authority.admission_permits(instance_id)
+    pending = request_acceptance.pending(store)
+    observations = {row["request_id"]: row for row in _records(store._connection, recovery_admission.HOLD)}
+    recovery = [dict(row, status=observations.get(row["operation_id"])) for row in recovery_admission.pending(store)]
+    workers = sorted({row[0] for row in store._connection.execute("SELECT DISTINCT worker_id FROM pool_workers")})
+    return dict(instance_id=instance_id, observed_at=store._now(), drain=drain,
+                stop=execution_state(store), pending_stops=pending_stops(store), safety=safety(store, control),
+                lossless_stop_history=_records(store._connection, LOSSLESS_KIND),
+                pending_execution_resumes=pending_execution_resumes(store),
+                execution_resume_answers=_records(store._connection, "instance.execution-resume-answer"),
+                pending_lossless_stops=pending_lossless_stops(store), lossless_stop_answers=_records(store._connection, LOSSLESS_ANSWER),
+                switch=switch_readiness(store, control, authority, instance_id, target=target, authority_store=authority_store),
+                requests=pending, creation_requests=creation_requests.pending(store), recovery_requests=recovery,
+                permits=permits, jobs=result["jobs"],
+                workers=[worker_safety(store, control, worker_id) for worker_id in workers])
+
+
+def summary(document):
+    """Shared compact read-only presentation; no safety inference in viewers."""
+    held = document.get("admission_control")
+    if held is None:
+        return []
+    if "unavailable" in held:
+        return ["Admission control: unknown (owner evidence unavailable)"]
+    drain = held["drain"]["open"]
+    stop = held["stop"]["open"]
+    pending = len(held["requests"]) + len(held["creation_requests"]) + len(held["recovery_requests"])
+    lines = ["Admission: " + ("drained epoch " + str(drain["epoch"]) if drain else "open")
+             + "; execution: " + ("stopped epoch " + str(stop["epoch"]) if stop else "open") + "; pending: " + str(pending),
+             "Safe to stop: " + ("yes" if held["safety"]["safe_to_stop"] else "no/unknown")
+             + "; ready to switch: " + ("yes" if held["switch"]["ready_to_switch"] else "no/unknown")]
+    for worker in held["workers"]:
+        lines.append(worker["worker_id"] + ": " + worker["classification"] + ("; closed" if worker["closed"] else "")
+                     + "; outstanding bindings: " + str(len(worker["outstanding_bindings"])))
+    for request in held["requests"]:
+        lines.append(request["request_id"] + ": " + request["state"])
+    for request in held["creation_requests"]:
+        lines.append(request["request_id"] + ": " + ((request.get("hold") or {}).get("code") or request["state"]))
+    for request in held["recovery_requests"]:
+        lines.append(request["operation_id"] + ": " + ((request.get("status") or {}).get("state") or "accepted"))
+    return lines

@@ -12,7 +12,8 @@ import unittest
 from unittest import mock
 
 from baton_v12.contracts import ContractRefusal, digest
-from baton_v12.job_manager import JobStore, submit
+from baton_v12.job_manager import JobStore
+from tests.job_manager.fixtures import admitted_submit as submit
 from baton_v12.job_manager import episodes, submission
 from baton_v12.worker_manager import (AuthorityPort, ControlStore, accept_offer, activate_assignment, certify_profile, create_line, grant_writer, issue_offer, record_attempt, submit_claim)
 from baton_v12.worker_manager import provider_context as context

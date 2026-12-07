@@ -15,6 +15,8 @@ against a fake line would be proving this suite's idea of `correction-ready`
 rather than the one `record_verdict` actually writes.
 """
 
+from tests.job_manager.fixtures import admitted_submit
+
 import copy
 import json
 import os
@@ -149,7 +151,7 @@ class DriverCase(unittest.TestCase):
                                   authority_uuid=UUID, incarnation="jobs-1",
                                   clock=self.clock)
         self.addCleanup(self.jobs.close)
-        submit(self.jobs, one_work_submission())
+        admitted_submit(self.jobs, one_work_submission())
         self.line = create_line(self.control, source=nominate_source(self.source),
                                 declared_base=BASE, profile=self.profile,
                                 authority_uuid=UUID, work_id=WORK_A)
@@ -384,7 +386,7 @@ class ACorrectionIsRefusedBeforeItWritesAnything(DriverCase):
         stored rows, so a caller cannot avoid it by describing them otherwise.
         """
         first = self.round(1, "changes-requested")
-        submit(self.jobs, {"schema": "baton.v12.job-submission/1",
+        admitted_submit(self.jobs, {"schema": "baton.v12.job-submission/1",
                            "submission_id": "sub-2",
                            "jobs": [job("job-b", stages=[
                                stage("implementation", WORK_A),
@@ -396,7 +398,7 @@ class ACorrectionIsRefusedBeforeItWritesAnything(DriverCase):
 
     def test_a_job_that_is_not_a_pair_has_no_round(self):
         first = self.round(1, "changes-requested")
-        submit(self.jobs, {"schema": "baton.v12.job-submission/1",
+        admitted_submit(self.jobs, {"schema": "baton.v12.job-submission/1",
                            "submission_id": "sub-3",
                            "jobs": [job("job-c", stages=[
                                stage("implementation", WORK_A)])]})
@@ -1544,7 +1546,7 @@ class ReviewResultCase(DriverCase):
             authority_uuid=self.AUTHORITY, incarnation="jobs-2",
             clock=self.clock)
         self.addCleanup(self.jobs.close)
-        submit(self.jobs, one_work_submission())
+        admitted_submit(self.jobs, one_work_submission())
         self.line = create_line(
             self.control, source=nominate_source(self.source),
             declared_base=self.line_base(), profile=self.profile,
@@ -3353,6 +3355,8 @@ class TheTwoResumesShareOneEvidenceContract(DriverCase):
 from tests.manager.test_output import POLICY as _CUSTODY_POLICY
 from tests.integration.test_driver import LinePublisher
 from baton_v12.integration import driver as integration_driver
+
+from tests.job_manager.fixtures import admitted_submit as submit
 
 PROPOSAL_SCHEMA = "baton.worker-manifest/proposal"
 

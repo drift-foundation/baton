@@ -26,7 +26,7 @@ def _eligible(core, work_id, phase):
     return work
 
 
-def reserve_work_job(core, owner, *, capture, source, job_id, request_digest, route, producers):
+def reserve_work_job(core, owner, *, capture, source, job_id, request_digest, route, producers, instance_id=None):
     actor = _owner(core, owner)
     _uuid(job_id)
     check_text(request_digest, 'nomination intent digest')
@@ -41,6 +41,14 @@ def reserve_work_job(core, owner, *, capture, source, job_id, request_digest, ro
     operands = dict(capture=capture, source=source, job_id=job_id, request_digest=request_digest,
                     route=route, producers=list(producers), actor=actor)
     at = core._now()
+    # An already committed pre-drain operation retains its original signature.
+    # Only exact historical operands replay; new requests always bind the instance.
+    historical = core._store.operation_row(operation)
+    if historical is not None and historical["signature"] == signature_of("work-job-select", operands):
+        return core._store.replay(operation, signature_of("work-job-select", operands),
+                                  lambda: (_ for _ in ()).throw(Refusal("historical admission is not committed")), at=at)
+    if instance_id is not None:
+        operands["instance_id"] = instance_id
     def act():
         if work_capture(core, work_id) != capture:
             raise Refusal('nomination requires the original capture receipt and objective revision')
@@ -49,6 +57,9 @@ def reserve_work_job(core, owner, *, capture, source, job_id, request_digest, ro
         if winner is not None:
             raise Refusal('Work already selected by Job ' + winner['selection']['job_id'])
         _eligible(core, work_id, 'parked')
+        from .drain import permit
+        permit(core, instance_id=instance_id, job_id=job_id, request_digest=request_digest,
+               operation_id=operation, work_id=work_id)
         if not producers or not any(core.authorize(p, route=route, scope=core._work(work_id)["scope"]) for p in producers):
             raise Refusal('nomination route has no configured implementation worker')
         receipt = dict(schema='baton.v12.project-work-job-binding/1', authority_uuid=core.authority_uuid,

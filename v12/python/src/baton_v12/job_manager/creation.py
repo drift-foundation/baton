@@ -225,6 +225,29 @@ def create_template_job(store, operations, *, request, derivation,
     if found:
         return value
 
+    # Request identity is retained before admission preparation, on API calls
+    # as well as on the installed command's serving-manager path.
+    from . import creation_requests
+    instance = ownership.instance()
+    place = dict(instance=instance["root"], authority=instance["authority_store"],
+                 route=asked["request"].get("work_route"))
+    if project_admission is not None and "project_uuid" in asked["request"]:
+        project_admission.validate(asked["request"]["project_uuid"])
+        prior_acceptance = creation_requests.status(store, asked["job_id"])
+        frozen_source = prior_acceptance.get("source") if prior_acceptance else None
+        if frozen_source is None:
+            snapshot_kind = START_SNAPSHOT if asked["request"].get("capture") else SOURCE_SNAPSHOT
+            snapshot = store.operation_record(f"{snapshot_kind}:{asked['job_id']}")
+            if snapshot is not None:
+                frozen_source = json.loads(json.loads(snapshot["result"])["derived"]).get("project_source")
+            elif asked["request"].get("capture"):
+                frozen_source = project_admission.nomination_source(asked["request"].get("source_commit"))
+            elif hasattr(binding, "source_binding"):
+                frozen_source = binding.source_binding(asked["request"]["project_uuid"], project_admission.source)
+        accepted = creation_requests.record(store, asked["request"], place, source=frozen_source)
+    else:
+        accepted = None
+
     with ownership.held() as owner, ownership.invocation(operands["job_id"]):
         found, value = _recorded(store, operands)
         if found:
@@ -251,7 +274,9 @@ def create_template_job(store, operations, *, request, derivation,
             # Select the source before task/manifest derivation: their frozen
             # identity must describe the same base the line will materialize.
             # Replays above keep the original snapshot, including old tasks.
-            if nomination is not None:
+            if accepted is not None and accepted.get("source") is not None:
+                project_source = accepted["source"]
+            elif nomination is not None:
                 project_source = project_admission.nomination_source(asked["request"].get("source_commit"))
             else:
                 project_source = (binding.source_binding(asked["request"]["project_uuid"], project_admission.source)
@@ -290,9 +315,19 @@ def create_template_job(store, operations, *, request, derivation,
             held["capture"] = nomination
         if "implementation_worker" in asked["request"]:
             held["implementation_worker"] = asked["request"]["implementation_worker"]
-        return _owned(store, resolution=resolution, operands=held,
-                      derived=derived, authorization=authorization,
-                      binding=binding, owner=owner, project_admission=project_admission)
+        from ..authority.errors import Refusal
+        try:
+            answer = _owned(store, resolution=resolution, operands=held,
+                            derived=derived, authorization=authorization,
+                            binding=binding, owner=owner, project_admission=project_admission)
+        except (ContractRefusal, Refusal) as failure:
+            if getattr(failure, "code", None) != "held-drain" or accepted is None:
+                raise
+            creation_requests.hold(store, accepted, code="held-drain", message=str(failure))
+            return creation_requests.status(store, asked["job_id"])
+        if accepted is not None:
+            creation_requests.settle(store, accepted, "created", dict(job_id=asked["job_id"], operation_id=create_operation_id(asked["job_id"])))
+        return answer
 
 
 def _identity_of(asked):
@@ -385,8 +420,8 @@ def _owned(store, *, resolution, operands, derived, authorization,
     # A LABELLED CREATION AGAINST WORK IT DID NOT MAKE REFUSES BEFORE THE
     # RESERVATION (W385292 review): the identity is not spent on a request
     # that can never succeed, and the refusal's own guidance -- add the
-    # labels as their own act, then repeat without --label -- stays runnable
-    # under this Job identity. An identity ALREADY reserved is left to the
+    # labels as their own act, then submit without --label under a new
+    # acceptance identity. An identity ALREADY reserved is left to the
     # reservation and to `_authorized`, which report the reservation that
     # exists rather than denying it.
     if "capture" not in operands:
@@ -1188,7 +1223,8 @@ def _relabel_refused(store, authorization, operands):
     _refuse(_relabel_sentence(operands, held,
                               _minted_by(authorization, operands["work_id"]))
             + ". Nothing was reserved by this request, no Work or binding "
-            "was touched and no submission was recorded",
+            "was touched and no submission was recorded. The accepted request keeps its original "
+            "operands; use a new Job identity for a request without --label",
             category="refused", code="precondition")
 
 
@@ -1803,7 +1839,11 @@ def project_pool_of(store, job_id):
     snapshots = [store.operation_record(f"{kind}:{job_id}") for kind in (SOURCE_SNAPSHOT, START_SNAPSHOT)]
     snapshots = [row for row in snapshots if row is not None]
     if not snapshots:
-        from . import same_job_recovery
+        from . import same_job_recovery, recovery_admission
+        for row in store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed'", (recovery_admission.KIND,)):
+            receipt = json.loads(row[0])
+            if receipt.get("job_id") == job_id:
+                return receipt["root"].get("project_pool", False) is True
         nomination = same_job_recovery.review_nomination(store, job_id)
         return project_pool_of(store, nomination['job_id']) if nomination else False
     if len(snapshots) != 1 or snapshots[0]["state"] != "committed":
@@ -1819,7 +1859,12 @@ def project_source_of(store, job_id):
     if not snapshots:
         from . import same_job_recovery
         nomination = same_job_recovery.review_nomination(store, job_id)
-        return project_source_of(store, nomination['job_id']) if nomination else None
+        if nomination:
+            return project_source_of(store, nomination['job_id'])
+        binding = project_binding_of(store, job_id)
+        if binding is not None and binding.get("revision") is not None:
+            return {key: binding[key] for key in ("project_uuid", "source", "revision")}
+        return None
     if len(snapshots) != 1 or snapshots[0]["state"] != "committed":
         _refuse("the Job source admission snapshot is inconsistent")
     derived = json.loads(json.loads(snapshots[0]["result"])["derived"])

@@ -16,6 +16,8 @@ from .fixtures import (NOW, PROFILE, UUID, FakeSession, JobManagerCase,
                        _unobserved, fake_claim_signature, job, stage,
                        submission)
 
+from tests.job_manager.fixtures import admitted_submit as submit
+
 
 def worker(worker_id, lane, participant, kinds):
     return {"worker_id": worker_id, "lane": lane,
@@ -53,6 +55,16 @@ class PoolCase(JobManagerCase):
         return activate_pool(self.jobs, document,
                              resolved if resolved is not None
                              else principals(document))
+
+    def activate_legacy(self, document, resolved):
+        # Reconstruct a pre-drain generation for the existing recovery tests.
+        # The current writer must refuse this omission before we seed history.
+        from unittest.mock import patch
+        from baton_v12.job_manager import admission_drain
+        with self.assertRaisesRegex(ContractRefusal, "pool would strand worker"):
+            self.activate(document, resolved)
+        with patch.object(admission_drain, "validate_pool", lambda *args: None):
+            return self.activate(document, resolved)
 
     def attempts(self, jobs):
         submit(self.jobs, submission(jobs=jobs))
@@ -127,6 +139,8 @@ class PoolDocuments(PoolCase):
             receipts.append(reserve(self.jobs, attempt))
             updates[attempt["stage_id"]] = dict(kind=attempt["kind"], original_name="reference",
                                                 original_digest=PROFILE, worker_ids=members)
+        updates["one/review"] = dict(kind="review", original_name="reference",
+                                    original_digest=PROFILE, worker_ids=["review-a", "review-b"])
         for w in document["workers"]:
             if w["worker_id"] in ("designer", "review-a", "review-b"):
                 w["profile_digest"] = new_profile
@@ -155,6 +169,37 @@ class PoolDocuments(PoolCase):
                                                  ["implementation"])])
         with self.assertRaises(ContractRefusal):
             self.activate(document)
+
+    def test_upgrade_mapping_must_cover_future_shared_review_role(self):
+        from baton_v12.job_manager import submission as submissions, profile_choices
+        document = pool()
+        for entry in document["workers"]:
+            if entry["lane"] == "review":
+                entry["eligible_kinds"].append("design-review")
+        document["workers"].append(worker("designer", "implementation", "baton.designer", ["design"]))
+        self.activate(document)
+        submit(self.jobs, submission(jobs=[job("one", stages=[stage(kind, "work:one") for kind in ("design", "design-review", "implementation", "review")])]))
+        review = self.attempting(self.jobs, "one/design-review")
+        allocation = reserve(self.jobs, review)
+        old_rows = pool_workers(self.jobs)
+        for entry in document["workers"]:
+            if entry["lane"] == "review":
+                entry["profile_digest"] = "sha256:" + "6" * 64
+        document["stage_image_upgrades"] = {"one/design-review": dict(kind="design-review",
+            original_name="reference", original_digest=PROFILE, worker_ids=["review-a", "review-b"])}
+        future = next(s for s in submissions.stages_of(self.jobs, "one") if s["kind"] == "review")
+        self.assertIsNotNone(episodes.live_of(self.jobs, future["stage_id"]))
+        self.assertEqual(allocation_rows(self.jobs, future["stage_id"]), [])
+        proposed_worker = next(w for w in document["workers"] if w["worker_id"] == allocation["worker_id"])
+        self.assertFalse(profile_choices.matches(scheduler.effective_stage(future, document), proposed_worker["profile_name"], proposed_worker["profile_digest"]))
+        with self.assertRaisesRegex(ContractRefusal, "review-a bound to one/review"):
+            self.activate(document)
+        self.assertEqual(pool_workers(self.jobs), old_rows)
+        document["stage_image_upgrades"][future["stage_id"]] = dict(kind="review",
+            original_name="reference", original_digest=PROFILE, worker_ids=["review-a", "review-b"])
+        self.activate(document)
+        self.assertEqual(allocation_of(self.jobs, review["attempt_id"]), allocation)
+        self.assertTrue(profile_choices.matches(scheduler.effective_stage(future, document), proposed_worker["profile_name"], proposed_worker["profile_digest"]))
 
 
 class Capacity(PoolCase):
@@ -485,7 +530,7 @@ class TheReviewedSchedulerGaps(PoolCase):
             job("old", stages=[stage("implementation", "work:old")])])[0]
         reserve(self.jobs, attempt)
         new = self.one_worker_pool("replacement", "new", "baton.new")
-        self.activate(new, {"baton.new": "principal:new"})
+        self.activate_legacy(new, {"baton.new": "principal:new"})
         operations = {(1, "old"): _ClaimingStub("baton.old", "principal:old"),
                       (2, "new"): _ClaimingStub("baton.new", "principal:new")}
         # THE ACTIVE GENERATION IS UNCHANGED and only the live prior one moved.
@@ -549,7 +594,7 @@ class TheReviewedSchedulerGaps(PoolCase):
         attempt = self.attempts([
             job("job-old", stages=[stage("implementation", "work:old")])])[0]
         reserve(self.jobs, attempt)
-        self.activate(self.one_worker_pool("advanced", "other",
+        self.activate_legacy(self.one_worker_pool("advanced", "other",
                                            "baton.other"),
                       {"baton.other": "principal:other"})
         with self.assertRaises(ContractRefusal) as caught:
@@ -919,7 +964,7 @@ class FourEffectiveClaimsAreLiveTogether(PoolCase):
             job("one", stages=[stage("implementation", "work:i1")])]))
         held = self.attempting(self.jobs, "one/implementation")
         reserve(self.jobs, held)
-        self.activate(second_pool, {"baton.alias-b": "principal:one"})
+        self.activate_legacy(second_pool, {"baton.alias-b": "principal:one"})
         submit(self.jobs, submission("sub-2", jobs=[
             job("two", stages=[stage("implementation", "work:i2")])]))
         other = self.attempting(self.jobs, "two/implementation")
@@ -1061,7 +1106,7 @@ class PoolComposition(PoolCase):
         reserve(self.jobs, old_attempt)
         replacement = pool("replacement", workers=[worker(
             "new", "implementation", "baton.new", ["implementation"])])
-        self.activate(replacement, {"baton.new": "principal:new"})
+        self.activate_legacy(replacement, {"baton.new": "principal:new"})
         submit(self.jobs, submission("sub-2", jobs=[
             job("new", stages=[stage("implementation", "work:new")])]))
         new_attempt = self.attempting(self.jobs, "new/implementation")

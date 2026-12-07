@@ -368,7 +368,7 @@ class ProjectCatalog(unittest.TestCase):
         owner = self.capture_setup()
         with Authority.open(self.places['authority_store']) as authority:
             direct = authority.create_work('0123abcd-W7', 'impl', operation_id='direct')
-            args = dict(project_uuid=self.first, source=self.source, job_id=str(uuid4()),
+            args = dict(instance_id=self.source, project_uuid=self.first, source=self.source, job_id=str(uuid4()),
                         work_id='0123abcd-W8', request_digest='sha256:original', route='impl',
                         contract=V12, labels=[], operation_id='ordinary')
             bound = authority.create_project_work(owner, **args)

@@ -22,6 +22,8 @@ from baton_v12.job_manager import (JobStore, RefreshUnavailable, owed_acts,
 from baton_v12.job_manager import episodes, manager, projection
 from baton_v12.job_manager.episodes import identities
 
+from tests.job_manager.fixtures import admitted_submit as submit
+
 if __package__:
     from .fixtures import (LATER, NOW, UUID, FakeOperations, JobManagerCase, job,
                            stage, submission)
@@ -955,7 +957,7 @@ class ManualSweep(SweepCase):
         self.descriptor = dict(kind="research", statement="Inspect the declared sources", scope=["src"],
                                depends_on=[], work_id=WORK_A, profile_name="reference", profile_digest=PROFILE,
                                input_digest=INPUT_DIGEST, policy_digest=POLICY_DIGEST)
-        manual.create(self.jobs, "research", {"wall_seconds": 120, "scope": ["src"]})
+        admitted_manual(self.jobs, "research", {"wall_seconds": 120, "scope": ["src"]})
 
     def add(self, name, **changes):
         self.manual.add_phase(self.jobs, "research", name, dict(self.descriptor, **changes))
@@ -1042,3 +1044,6 @@ class ManualSweep(SweepCase):
         with self.assertRaisesRegex(ContractRefusal, "new named phase"):
             fresh_attempt._prior(self.jobs, child)
         self.assertEqual(episodes.live_of(self.jobs, stage_id)["episode"], 1)
+
+
+from tests.job_manager.fixtures import admitted_manual

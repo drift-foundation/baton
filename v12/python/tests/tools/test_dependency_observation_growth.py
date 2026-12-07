@@ -15,6 +15,7 @@ The aged history is seeded with the exact pre-correction writer
 operation id and `observed_at`), so it reproduces what an instance served
 by the uncorrected build has already stored.
 """
+from tests.job_manager.fixtures import admitted_submit as admitted_document
 import json
 import sys
 import time
@@ -150,7 +151,7 @@ class ServingSweepsDoNotGrowObservations(nomination.JoinedNomination):
         latest_a = next(value for value in reversed(history) if value["job_id"] == self.a)
         self.assertEqual(history[-1]["job_id"], self.job)
         missing = str(uuid4())
-        submission.submit(store, fixtures.submission(jobs=[fixtures.job(missing)]))
+        admitted_document(store, fixtures.submission(jobs=[fixtures.job(missing)]))
         misses, miss_seconds = self.decoded(
             lambda: self.assertIsNone(work_dependencies.gate(store, missing)))
         hits, hit_seconds = self.decoded(

@@ -41,6 +41,8 @@ to reject), so nothing here changes it; it is recorded so the next runner
 reads the refusal as an environment operand rather than as a failure of this
 subject.
 """
+
+from tests.job_manager.fixtures import admitted_submit
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -257,7 +259,7 @@ class NativeProductionLaunch(SingleWorkerCase):
         selected = {'provider_turn_seconds': 3600,
                     'verification_command_seconds': 900}
         self.submission['jobs'][0]['execution_limits'] = selected
-        submit(job, self.submission)
+        admitted_submit(job, self.submission)
         engine = LaunchEngine()
         # THE REAL COMPOSER, NOT A MOCK, carrying the REAL native policy.
         operations = single_worker.operations_from(
@@ -301,7 +303,7 @@ class NativeProductionLaunch(SingleWorkerCase):
         self.submission['jobs'][0]['execution_limits'] = {
             'provider_turn_seconds': 3600,
             'verification_command_seconds': 900}
-        submit(job, self.submission)
+        admitted_submit(job, self.submission)
         engine = LaunchEngine()
         operations = single_worker.operations_from(
             self.config, job, control, engine_run=engine,
@@ -633,7 +635,7 @@ class TheOwnerFailureReachesTheReportThroughStatus(NativeComposedCase):
 
     def running(self):
         """One real composed attempt with its container started, no turn run."""
-        from baton_v12.job_manager import submit as submit_jobs
+        from tests.job_manager.fixtures import admitted_submit as submit_jobs
 
         job, control, composed = self.serving()
         submit_jobs(job, self.submission)

@@ -214,7 +214,7 @@ raise SystemExit(job_manager.main(sys.argv[1:]))
         self.assertEqual(result['requests'][0]['decision']['message_id'], result['rulings'][-1]['message_id'])
 
     def test_replacement_refuses_foreign_nonruling_and_missing_message_ids(self):
-        from baton_v12.job_manager import submit
+        from tests.job_manager.fixtures import admitted_submit as submit
         from tests.job_manager import fixtures
         submit(self.jobs, fixtures.submission(submission_id='other', jobs=[fixtures.job('other')]))
         foreign = main_thread.ruling(self.jobs, self.authority, 'other', 'foreign', actor=self.actor, operation_id='r')
@@ -320,7 +320,7 @@ raise SystemExit(job_manager.main(sys.argv[1:]))
             job_id='job-a', kind=original['kind'], body=original['body'], handoff_digest=original['handoff_digest'],
             task_digest=original['task_digest'], checkpoint_ref=original['checkpoint_ref'],
             continuation_digest=original['continuation_digest'], destination=fixture.REVIEWER))
-        from baton_v12.job_manager import submit
+        from tests.job_manager.fixtures import admitted_submit as submit
         from tests.job_manager import fixtures
         submit(self.jobs, fixtures.submission(submission_id='second-job', jobs=[fixtures.job('wrong-job')]))
         before = self.conversation()
@@ -338,7 +338,7 @@ raise SystemExit(job_manager.main(sys.argv[1:]))
 
     def test_empty_manual_job_also_has_one_implicit_main(self):
         from baton_v12.job_manager import manual
-        manual.create(self.jobs, 'study', {'scope': ['worker-task.txt'], 'wall_seconds': 100})
+        admitted_manual(self.jobs, 'study', {'scope': ['worker-task.txt'], 'wall_seconds': 100})
         before = main_thread.read(self.jobs, self.authority, 'study')
         self.assertEqual(before['name'], 'main')
         self.assertEqual(before['entries'], [])
@@ -481,3 +481,6 @@ class TheResumedProviderIsToldTheOwnerDecision(composed_fixture.HandoffJobCase):
         prompt = self.prompts[-1]
         self.assertNotIn("THE OWNER'S DECISION", prompt)
         self.assertIn("the requirements and the verification command are unchanged", prompt)
+
+
+from tests.job_manager.fixtures import admitted_manual

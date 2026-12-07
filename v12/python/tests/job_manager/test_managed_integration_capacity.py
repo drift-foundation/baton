@@ -17,6 +17,8 @@ observed `destroyed` runtime axis for one that did. The two cases that corrupt
 persisted evidence say so in their own words and explain why no owner can be
 made to emit it.
 """
+
+from tests.job_manager.fixtures import admitted_submit
 import json
 import os
 import unittest
@@ -116,7 +118,7 @@ class CapacityCase(fixtures.JobManagerCase):
         document = pool()
         scheduler.activate_pool(store, document, principals(document))
         from baton_v12.job_manager import submit
-        submit(store, fixtures.submission(jobs=[fixtures.job(
+        admitted_submit(store, fixtures.submission(jobs=[fixtures.job(
             "job-a", stages=[
                 fixtures.stage("integration", fixtures.WORK_A)])]))
         stage = self.integration_stage(store)
@@ -3256,7 +3258,7 @@ class ThePreparationIsAdmittedBeforeTheParentOffer(CapacityCase):
         scheduler.activate_pool(store, document, principals(document))
         from baton_v12.job_manager import submit
 
-        submit(store, fixtures.submission(jobs=[fixtures.job(
+        admitted_submit(store, fixtures.submission(jobs=[fixtures.job(
             "job-a", stages=[
                 fixtures.stage("integration", fixtures.WORK_A)])]))
         stage = self.integration_stage(store)

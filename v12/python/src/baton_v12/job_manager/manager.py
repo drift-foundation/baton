@@ -494,9 +494,12 @@ def _converse(store, operations, held):
         stage_id = attempt["stage_id"]
         job = submission.job_of(store, attempt["job_id"])
         try:
-            performed = (operations.dispatch(attempt, job)
-                         if act == "dispatch"
-                         else operations.conclude(attempt, job))
+            from . import admission_drain
+            if act == "dispatch":
+                with admission_drain.effect(store, attempt, "dispatch"):
+                    performed = operations.dispatch(attempt, job)
+            else:
+                performed = operations.conclude(attempt, job)
         except _CHECKPOINT_REFUSAL as refusal:
             # A CHECKPOINT PROFILE'S OWN REFUSAL IS A CONDITION TOO, and it
             # reaches here as its own type. W197661 c200000 measured this:
@@ -736,7 +739,9 @@ def _launch(store, operations, held):
             continue
         job = submission.job_of(store, attempt["job_id"])
         try:
-            answer = operations.launch(attempt, job)
+            from . import admission_drain
+            with admission_drain.effect(store, attempt, "launch"):
+                answer = operations.launch(attempt, job)
         except ContractRefusal as refusal:
             detail = {"category": refusal.category, "code": refusal.code,
                       "message": refusal.message}
@@ -1382,7 +1387,9 @@ def _delegate(store, operations, owed, stage, job):
         try:
             from . import manual_takeover
             manual_takeover.require_start(store, stage)
-            _perform(operations, owed["act"], stage, job)
+            from . import admission_drain
+            with admission_drain.effect(store, stage, owed["act"]):
+                _perform(operations, owed["act"], stage, job)
         except ContractRefusal as refusal:
             # AN ORDINARY REFUSAL IS AN ANSWER, NOT A FAILURE. `submit_claim`
             # refuses an offer the worker has not accepted yet, and that is

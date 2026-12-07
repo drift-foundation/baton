@@ -305,3 +305,42 @@ class ScenarioEarlyFailures(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ScenarioAdmission(unittest.TestCase):
+    def test_both_drivers_admit_through_real_request_and_permit_owners(self):
+        for scenario, variable, image_file in [('standalone_ab', 'BATON_AB_RUN_ROOT', 'synthetic-images.json'),
+                                               ('live_ab', 'BATON_LIVE_AB_RUN_ROOT', 'live-images.json')]:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(prefix='ab-admission-') as temporary:
+                root = Path(temporary)
+                directory = REPO / 'v12/python/tests/scenarios' / scenario
+                source = root / 'source'
+                shutil.copytree(directory / 'fixtures/baseline', source)
+                for args in (['init', '-q'], ['add', '.'], ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture']):
+                    subprocess.run(['git', '-C', str(source), *args], check=True, capture_output=True)
+                commit = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+                images = (json.loads((directory / image_file).read_text()) if scenario == 'live_ab' else
+                          {'base': 'sha256:' + 'c' * 64, 'images': {'provider': 'sha256:' + 'd' * 64, 'integration': 'sha256:' + 'e' * 64}})
+                settings = dict(authority_uuid='ab123456000000000000000000000002', base=commit,
+                    tree='b' * 40, created_at='2026-09-12T15:30:00.000Z', provider_base=images['base'],
+                    images=images['images'], credential_registry=str(root / 'unused-credentials.json'))
+                (root / 'settings.json').write_text(json.dumps(settings))
+                (root / 'image-context-manifest.json').write_text('{}\n')
+                script = '''import sys
+sys.path.insert(0, sys.argv[1])
+import deployment as d
+from baton_v12.job_manager import JobStore, submission
+facts = d.bootstrap(d.RUN / 'authority.sqlite3')
+d.CONFIG.mkdir()
+d.documents(d.CONFIG, d.SETTINGS['images'], facts)
+first = d.admit_submission()
+assert d.admit_submission() == first
+with d.Authority.open_readonly(str(d.RUN / 'authority.sqlite3')) as authority:
+    assert len(authority.admission_permits(str(d.RUN))) == 1
+with JobStore.open_readonly(str(d.RUN / 'jobs.sqlite3'), authority_uuid=d.UUID, incarnation='reader', clock=lambda: d.CREATED) as jobs:
+    assert len(submission.job_rows(jobs)) == 2
+'''
+                result = subprocess.run([sys.executable, '-c', script, str(directory)], cwd=REPO / 'v12/python',
+                    env=dict(os.environ, **{variable: str(root)}, PYTHONPATH='src:.', PYTHONDONTWRITEBYTECODE='1'),
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr)

@@ -19,6 +19,8 @@ from baton_v12.job_manager import (episodes_of, job_rows, jobs_of, live_of,
                                    submission_rows, submit)
 from baton_v12.job_manager.episodes import identities
 
+from tests.job_manager.fixtures import admitted_submit as submit
+
 if __package__:
     from .fixtures import (NOW, UUID, WORK_A, WORK_B, JobManagerCase, job,
                            submission)

@@ -1,38 +1,39 @@
-"""The one-time, forward-only conversion of a Job store from schema 16 to 17.
+"""The one-time, forward-only conversion of a Job store from schema 17 to 18.
 
 OWNER POLICY, 2026-12-03. Baton upgrades move forward. The serving engine
 opens only the current store format, so format-specific knowledge of an older
 store lives here, in a converter an operator runs once against a STOPPED and
 SETTLED instance, and not in the runtime. There is no downgrade, reverse
 conversion, dual writing or post-cutover restore: once the new engine accepts
-writes, schema 17 is authoritative.
+writes, schema 18 is authoritative.
 
-WHAT 16 -> 17 IS. One index, `operations_by_kind_job`, and the version stamp.
+WHAT 17 -> 18 IS. One additive admission lineage table and the version stamp.
+Original MANUAL create receipts supply historical root lineage; original rows stay unchanged.
 No row is transformed, so the conversion is a consistent SQLite copy (the
 backup API copies pages, so every rowid -- and with it the journal order -- is
-the source's) followed by the index and the stamp, in one transaction, in a
+the source's) followed by the lineage table and the stamp, in one transaction, in a
 SEPARATE file. The source is only ever read.
 
 THREE STEPS, each rerunnable, each under the stack's admission lock and only
 while the manager and publisher are stopped:
 
-  convert   checks the source (kind, version 16, Authority, exact schema-16
+  convert   checks the source (kind, version 17, Authority, exact schema-17
             shape, integrity, JSON results) and the settled status document the
-            OLD engine wrote, then writes `<store>.to-17.partial`, converts it,
-            records `<store>.to-17.json` and only then renames the file to
-            `<store>.to-17`.
+            OLD engine wrote, then writes `<store>.to-18.partial`, converts it,
+            records `<store>.to-18.json` and only then renames the file to
+            `<store>.to-18`.
   verify    the NEW engine opens the converted store read-only and proves its
             shape, rows (rowid included), operation receipts, the indexed
             newest-qualifying dependency lookups, and a status read equal to
             the old engine's settled document; the record is then marked
             verified.
-  cutover   links the source to `<store>.schema-16`, moves its idle sidecars
+  cutover   links the source to `<store>.schema-17`, moves its idle sidecars
             beside it, and atomically replaces `<store>` with the verified
             file; the record is appended to `job-store-conversions.jsonl`.
 
 A partial or unverified file is never at the store's own path and cutover
-refuses it. A stop at any point leaves either the untouched schema-16 store or
-the verified schema-17 store at that path; rerunning the same step continues.
+refuses it. A stop at any point leaves either the untouched schema-17 store or
+the verified schema-18 store at that path; rerunning the same step continues.
 """
 import datetime
 import errno
@@ -50,22 +51,17 @@ from baton_v12.job_manager.schema import STORE_KIND, check_authority
 from tools import instance, runtime_upgrade, stack
 
 RECORD_SCHEMA = "baton.v12.job-store-conversion/1"
-SOURCE_VERSION = 16
-TARGET_VERSION = 17
+SOURCE_VERSION = 17
+TARGET_VERSION = 18
 # THE STEP, held here rather than read from a migration table the runtime no
 # longer has. `_shapes` proves it is exactly the difference between the two
 # formats this build knows.
-STEP = ("CREATE INDEX operations_by_kind_job ON operations(kind, json_extract(result, '$.job_id')) "
-        "WHERE state='committed';")
+STEP = schema.ADMISSION_SCHEMA
 STEP_INDEX = "operations_by_kind_job"
-# Normalized-shape digests of the two formats, pinned so that a build whose
-# schema drifted from them refuses to convert instead of converting to a
-# shape nobody reviewed.
-# The schema-16 digest is also what 78017b2b and 4f8de539 create fresh, and
-# what a store those builds migrated up from schema 1 holds.
+ADMISSION_TABLE = "admission_legacy_roots"
 SHAPE_DIGESTS = {
-    16: "05981137e064f3cfa8d16d90eba09f37d8dfcbc70c97c82418f6780d359cb340",
     17: "6f1bfa7815a4e52961a37c9fed8b16cc17a82d4b5b60dc7e42f220bddce707d9",
+    18: "e86bb9ed3c6028b79048228f48e27dba18ce4fb898629a7af0bdf2b894549229",
 }
 HISTORY = "job-store-conversions.jsonl"
 SUFFIXES = ("-wal", "-shm", "-journal")
@@ -87,9 +83,9 @@ def _now():
 
 def names(job_store):
     store = str(job_store)
-    return {"store": store, "partial": store + ".to-17.partial",
-            "converted": store + ".to-17", "record": store + ".to-17.json",
-            "status": store + ".to-17.status.json",
+    return {"store": store, "partial": store + ".to-18.partial",
+            "converted": store + ".to-18", "record": store + ".to-18.json",
+            "status": store + ".to-18.status.json",
             "retired": store + ".schema-" + str(SOURCE_VERSION)}
 
 
@@ -214,11 +210,28 @@ def _restricted(place, access):
             + json.dumps(access, sort_keys=True) + "); nothing was changed.")
 
 
+def _legacy_receipts(connection):
+    return [(json.loads(row[0])["job_id"], "manual.create", row[0]) for row in connection.execute(
+        "SELECT result FROM operations WHERE kind='manual.create' AND state='committed' ORDER BY rowid")
+        if connection.execute("SELECT 1 FROM manual_jobs WHERE job_id=?", (json.loads(row[0])["job_id"],)).fetchone()]
+
+
+def _legacy_roots(connection):
+    connection.executemany("INSERT INTO admission_legacy_roots VALUES (?, ?, ?)", _legacy_receipts(connection))
+
+
+def _verify_legacy_roots(connection):
+    expected = _legacy_receipts(connection)
+    actual = [tuple(row) for row in connection.execute("SELECT job_id,kind,receipt FROM admission_legacy_roots ORDER BY rowid")]
+    if expected != actual:
+        raise ConversionRefusal("legacy admission reconciliation differs from original create receipts")
+
+
 def _shapes():
     """Both formats' normalized shapes, derived from this build's SCHEMA."""
     if schema.SCHEMA_VERSION != TARGET_VERSION:
         raise ConversionRefusal(
-            "this converter carries schema 16 to 17 and this build's Job store "
+            "this converter carries schema 17 to 18 and this build's Job store "
             "format is " + str(schema.SCHEMA_VERSION) + "; it is the wrong "
             "converter for this build. Nothing was changed.")
     beside = sqlite3.connect(":memory:")
@@ -231,17 +244,15 @@ def _shapes():
     step = sqlite3.connect(":memory:")
     try:
         step.row_factory = sqlite3.Row
-        step.execute("CREATE TABLE operations (operation_id TEXT, kind TEXT, "
-                     "state TEXT, result TEXT)")
         step.execute(STEP)
-        index = JobStore._schema_shape(step)[STEP_INDEX]
+        index = JobStore._schema_shape(step)[ADMISSION_TABLE]
     finally:
         step.close()
-    if whole.get(STEP_INDEX) != index:
+    if whole.get(ADMISSION_TABLE) != index:
         raise ConversionRefusal(
-            "this build's schema-17 index " + STEP_INDEX + " is not the "
+            "this build's schema-18 admission table " + ADMISSION_TABLE + " is not the "
             "converter's step; nothing was changed.")
-    source = {name: shape for name, shape in whole.items() if name != STEP_INDEX}
+    source = {name: shape for name, shape in whole.items() if name != ADMISSION_TABLE}
     shapes = {SOURCE_VERSION: source, TARGET_VERSION: whole}
     for version, shape in shapes.items():
         if _shape_digest(shape) != SHAPE_DIGESTS[version]:
@@ -494,8 +505,8 @@ def _source_checks(places, authority_uuid, shapes):
         found = JobStore._schema_shape(connection)
         if found != shapes[SOURCE_VERSION]:
             raise ConversionRefusal(
-                store + " says it is schema 16 and its objects are not schema "
-                "16's (" + ", ".join(sorted(
+                store + " says it is schema 17 and its objects are not schema "
+                "17's (" + ", ".join(sorted(
                     set(found) ^ set(shapes[SOURCE_VERSION])
                     | {name for name in set(found) & set(shapes[SOURCE_VERSION])
                        if found[name] != shapes[SOURCE_VERSION][name]}))
@@ -513,7 +524,7 @@ def _source_checks(places, authority_uuid, shapes):
         if malformed:
             raise ConversionRefusal(
                 store + " has committed results that are not JSON ("
-                + ", ".join(malformed) + "); the schema-17 index cannot cover "
+                + ", ".join(malformed) + "); the schema-18 index cannot cover "
                 "them. Nothing was changed.")
         tables, meta = _contents(connection)
         return {"tables": tables, "meta": meta,
@@ -545,7 +556,7 @@ def convert(place, settled_status, *, stream, now=_now):
         if os.path.isfile(places["store"]) and record is None:
             done = _cut_over(document, _sha256(places["store"]))
             if done is not None:
-                print("already cut over: " + places["store"] + " is schema 17; "
+                print("already cut over: " + places["store"] + " is schema 18; "
                       "there is nothing to convert", file=stream)
                 return 0
         status, status_digest = _settled(document, settled_status, places)
@@ -591,13 +602,14 @@ def convert(place, settled_status, *, stream, now=_now):
                 written.execute("BEGIN IMMEDIATE")
                 try:
                     written.execute(STEP)
+                    _legacy_roots(written)
                     stamped = written.execute(
                         "UPDATE meta SET value = ? WHERE key = 'schema_version' "
                         "AND value = ?", (str(TARGET_VERSION),
                                           str(SOURCE_VERSION))).rowcount
                     if stamped != 1:
                         raise ConversionRefusal("the copy's version stamp was "
-                                                "not 16; nothing was changed.")
+                                                "not 17; nothing was changed.")
                     written.execute("COMMIT")
                 except BaseException:
                     written.execute("ROLLBACK")
@@ -633,8 +645,8 @@ def convert(place, settled_status, *, stream, now=_now):
         _publish(places["record"], record)
         os.rename(places["partial"], places["converted"])
         _fsync_directory(places["converted"])
-        print("converted " + places["store"] + " (schema 16) -> "
-              + places["converted"] + " (schema 17), sha256 " + converted[:16]
+        print("converted " + places["store"] + " (schema 17) -> "
+              + places["converted"] + " (schema 18), sha256 " + converted[:16]
               + "; the source is unchanged. Next: `job-store verify`",
               file=stream)
         return 0
@@ -781,7 +793,7 @@ def verify(place, *, stream, now=_now, reader=None):
                 + "); rerun `job-store convert`.")
         settled = _recorded_status(record)
         clock = lambda: record["settled_status"]["observed_at"]
-        # THE NEW ENGINE'S OWN READ-ONLY OPENER: exactly schema 17, this
+        # THE NEW ENGINE'S OWN READ-ONLY OPENER: exactly schema 18, this
         # product's kind, this instance's Authority.
         with JobStore.open_readonly(places["converted"],
                                     authority_uuid=authority_uuid,
@@ -790,7 +802,7 @@ def verify(place, *, stream, now=_now, reader=None):
             connection = store._connection
             if JobStore._schema_shape(connection) != shapes[TARGET_VERSION]:
                 raise ConversionRefusal("the converted store's objects are not "
-                                        "schema 17's.")
+                                        "schema 18's.")
             checked = [row[0] for row in connection.execute(
                 "PRAGMA integrity_check")]
             if checked != ["ok"]:
@@ -799,7 +811,8 @@ def verify(place, *, stream, now=_now, reader=None):
             tables, meta = _contents(connection)
             expected_meta = dict(record["source"]["meta"],
                                  schema_version=str(TARGET_VERSION))
-            if tables != record["source"]["tables"] or meta != expected_meta:
+            historical_tables = {key: value for key, value in tables.items() if key != ADMISSION_TABLE}
+            if historical_tables != record["source"]["tables"] or meta != expected_meta:
                 raise ConversionRefusal(
                     "the converted store's rows are not the source's: "
                     + ", ".join(sorted(name for name in set(tables)
@@ -809,6 +822,7 @@ def verify(place, *, stream, now=_now, reader=None):
             if _foreign_keys(connection) != record["source"]["foreign_key_check"]:
                 raise ConversionRefusal("the converted store's foreign-key "
                                         "check differs from the source's.")
+            _verify_legacy_roots(connection)
             replays = _replays(store)
             lookups = _dependency_lookups(store)
         settings = dict(instance.settings(document),
@@ -834,7 +848,7 @@ def verify(place, *, stream, now=_now, reader=None):
                                     "status": "equal",
                                     "status_sha256": _sha256(places["status"])})
         _publish(places["record"], record)
-        print("verified  " + places["converted"] + ": schema 17, "
+        print("verified  " + places["converted"] + ": schema 18, "
               + str(record["verification"]["rows"]) + " rows in "
               + str(len(tables)) + " tables with their rowids, "
               + str(replays["committed"] + replays["refused"]) + " receipts "
@@ -852,6 +866,7 @@ def _comparable(status):
     writes; `status --json` takes it after the Job read, so no re-read at the
     settled instant reproduces it. The Works themselves are compared in full.
     """
+    status = {key: value for key, value in status.items() if key != "admission_control"}
     work_read = status.get("work_read")
     if type(work_read) is not dict or "observed_at" not in work_read:
         return status
@@ -873,7 +888,7 @@ def cutover(place, *, stream, now=_now):
                 if os.path.isfile(places["store"]) else None
             done = _cut_over(document, current)
             if done is not None:
-                print("already cut over: " + places["store"] + " is the schema-17 "
+                print("already cut over: " + places["store"] + " is the schema-18 "
                       "store converted at " + done["converted_at"], file=stream)
                 return 0
             raise ConversionRefusal(
@@ -936,8 +951,8 @@ def cutover(place, *, stream, now=_now):
                 appending.flush()
                 os.fsync(appending.fileno())
         os.unlink(places["record"])
-        print("cut over  " + places["store"] + " is schema 17 (sha256 "
-              + target[:16] + "); the schema-16 file is kept as a record at "
+        print("cut over  " + places["store"] + " is schema 18 (sha256 "
+              + target[:16] + "); the schema-17 file is kept as a record at "
               + places["retired"] + " and is not a restore path. Next: "
               "`upgrade-runtime`, then `start`.", file=stream)
         return 0
@@ -966,7 +981,7 @@ def show(place, *, stream):
             same = False
         said["settled_status"] = "accepted" if same else "replaced or missing"
     if version == str(TARGET_VERSION) and record is None:
-        said["next"] = "none: the store is schema 17"
+        said["next"] = "none: the store is schema 18"
     elif record is not None and record.get("state") == "verified":
         # Verification already compared the accepted bytes; what happens to
         # that file afterwards does not change the verified store.

@@ -484,6 +484,8 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None):
         if work_count or 'work_read' in (snapshot.document or {}):
             head[0] = _cut(head[0] + ' · %d Works' % work_count, columns)
         head[2] = _cut(head[2] + '; ' + work_views.availability(snapshot.document or {}), columns)
+        from baton_v12.job_manager.admission_drain import summary
+        head.extend(_cut(line, columns) for line in summary(snapshot.document or {}))
         if state.labels:
             head.append(_cut('Labels: ' + state.labels + ' (L edit)', columns))
         if state.editing:

@@ -15,7 +15,8 @@ from pathlib import Path
 from unittest import mock
 
 from baton_v12.contracts import ContractRefusal
-from baton_v12.job_manager import JobStore, cancellation, submit, sweep
+from baton_v12.job_manager import JobStore, cancellation, sweep
+from tests.job_manager.fixtures import admitted_submit as submit
 from baton_v12.worker_manager import ControlStore, attempts, oci
 from baton_v12.worker_manager.failure_cause import attempt_cessation_outcome_of
 from tools import instance, job_manager, stack_command
@@ -505,7 +506,30 @@ class ManualOperatorCommands(InstalledCancellation):
 
     def test_create_append_select_and_close_over_installed_command(self):
 
+        from uuid import uuid4
+        import subprocess
+        from baton_v12.authority import Authority
+        from tools import project_catalog
+        project, team = str(uuid4()), str(uuid4())
+        source = Path(self.root) / 'manual-source'
+        source.mkdir()
+        for argv in (['init', '-q'], ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture']):
+            subprocess.run(['git', '-C', str(source), *argv], check=True, capture_output=True)
+        commit = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+        self.deployment_document['workers'][0]['deployment']['nominated_source'] = str(source)
+        Path(self.places['deployment']).write_text(json.dumps(self.deployment_document))
+        Path(self.places['install_inputs']).write_text(json.dumps({'owner_participant': 'baton.slaw'}))
+        with Authority.open(self.authority_path) as authority:
+            authority.bind_endpoint('baton.slaw', 'principal:installed-owner')
+            owner = project_catalog._authenticate(instance.read(self.places['instance']), self.places['instance'])
+            authority.register_team(owner, team, 'Manual fixture', operation_id='manual-team')
+            authority.register_project(owner, project, 'Manual fixture', team, str(source), operation_id='manual-project')
+
         def run(command, *operands):
+            if command == 'create':
+                request_id = str(uuid4())
+                operands += ('--request-id', request_id, '--request-file', str(Path(self.root) / (request_id + '.json')),
+                             '--project', project, '--source-commit', commit, '--route', fixtures.ROUTE)
             output = io.StringIO()
             with redirect_stdout(output), mock.patch.object(job_manager, "_utc_clock", return_value=lambda: fixtures.NOW):
                 code = stack_command.main(["manager", command, "--instance", self.places["instance"], *operands])

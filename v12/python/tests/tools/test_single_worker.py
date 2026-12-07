@@ -41,8 +41,8 @@ from baton_v12.authority import Authority
 from baton_v12.contracts import (ContractRefusal, digest, digest_of_bytes,
                                  forget_secret, job_input_identity,
                                  live_secret, remember_secret)
-from baton_v12.job_manager import (JobStore, reconcile, status, submit,
-                                   sweep)
+from baton_v12.job_manager import JobStore, reconcile, status, sweep
+from tests.job_manager.fixtures import admitted_submit as submit
 from baton_v12.worker_manager import (ControlStore,
                                       attempt_activity_of,
                                       attempt_preparation_failure_of,

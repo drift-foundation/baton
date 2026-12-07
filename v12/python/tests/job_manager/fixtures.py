@@ -682,3 +682,95 @@ class FakeOperations:
             raise held
         self.committed(act, stage["offer_id"], result, intent=intent)
         return None
+
+
+def admitted_submit(store, document):
+    """Explicit fixture host association for recorder/scheduler unit tests.
+
+    Catalog, request, permit and submission are real. The source-selection
+    boundary is deterministic: these synthetic Jobs use a fixed source pin.
+    Tests of source validation use real Git through the installed adapter.
+    """
+    import json
+    from pathlib import Path
+    from uuid import uuid4
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from baton_v12.authority import Authority
+    from baton_v12.job_manager import documents, submission as recorder, request_acceptance
+    from tests.job_manager.project_fixture import ProjectAdmission, PROJECT
+    owned = documents.owned_submission(document)
+    # Preserve old recorder tests' exact replay and collision boundary.
+    from baton_v12.job_manager.store import job_signature
+    signature = job_signature(recorder._KIND, owned)
+    found, answer = store.replay(recorder.operation_id(owned['submission_id']), signature, kind=recorder._KIND)
+    if found:
+        return answer
+    root = Path(store.database).parent / ('document-admission-fixture-' + store.authority_uuid)
+    root.mkdir(exist_ok=True)
+    port = object.__new__(ProjectAdmission)
+    port.path = str(root / 'project-authority.sqlite3')
+    port.source = str(root)
+    if not Path(port.path).exists():
+        port = ProjectAdmission(root, store.authority_uuid)
+    else:
+        from baton_v12.authority.catalog import _Owner
+        port.owner = _Owner(store.authority_uuid, 'fixture.owner', 'fixture-owner', 0, (port.source,))
+    port.instance_id = port.source
+    port.authorization = SimpleNamespace(_route='impl')
+    port.nomination_source = lambda commit: dict(project_uuid=PROJECT, source=port.source)
+    accepted = [json.loads(row[0]) for row in store._connection.execute(
+        "SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (request_acceptance.ACCEPT,))]
+    prior = next((item for item in accepted if item['intent'].get('submission_id') == owned['submission_id']), None)
+    request_id = prior['request_id'] if prior else str(uuid4())
+    ownership = SimpleNamespace(instance=lambda: dict(root=port.source), held=nullcontext, invocation=lambda identity: nullcontext())
+    with Authority.open(port.path) as authority:
+        port.authority = authority
+        return recorder.submit(store, document, request_id=request_id, project_uuid=PROJECT,
+            source_commit='f' * 40, project_admission=port, ownership=ownership)
+
+
+def admitted_manual(store, job_id, document):
+    """Explicit synthetic host/source selection; real container admission."""
+    from pathlib import Path
+    from uuid import uuid4
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from baton_v12.authority import Authority
+    from baton_v12.authority.catalog import _Owner
+    from baton_v12.job_manager import manual, request_acceptance
+    from tests.job_manager.project_fixture import ProjectAdmission, PROJECT
+    manual.create_document(job_id, document, now=store._now())
+    root = Path(store.database).parent / ('manual-admission-fixture-' + store.authority_uuid)
+    root.mkdir(exist_ok=True)
+    port = object.__new__(ProjectAdmission)
+    port.path = str(root / 'project-authority.sqlite3')
+    port.source = str(root)
+    if not Path(port.path).exists():
+        port = ProjectAdmission(root, store.authority_uuid)
+    else:
+        port.owner = _Owner(store.authority_uuid, 'fixture.owner', 'fixture-owner', 0, (port.source,))
+    port.instance_id = port.source
+    port.authorization = SimpleNamespace(_route='impl')
+    port.nomination_source = lambda commit: dict(project_uuid=PROJECT, source=port.source)
+    prior = request_acceptance.manual_binding(store, job_id)
+    request_id = prior['request_id'] if prior else str(uuid4())
+    ownership = SimpleNamespace(instance=lambda: dict(root=port.source), held=nullcontext, invocation=lambda identity: nullcontext())
+    with Authority.open(port.path) as authority:
+        port.authority = authority
+        return request_acceptance.create_manual(store, job_id, document, request_id=request_id,
+            project_uuid=PROJECT, source_commit='f' * 40, project_admission=port, ownership=ownership)
+
+
+def installed_selector(root, authority_uuid):
+    """Retain a real selector for a source-run, simulated installed fixture."""
+    from pathlib import Path
+    from tools import instance
+    places = instance.layout(root)
+    if not Path(places["instance"]).exists():
+        distro = Path(places["distro"])
+        distro.mkdir(exist_ok=True)
+        (distro / "fixture-runtime").write_text("simulated runtime; tests execute source")
+        instance.create(places["instance"], instance.emit(root, authority_uuid=authority_uuid,
+            identity={"fixture": "simulated runtime"}, runtime=instance.manifest(distro), now=NOW))
+    return places["instance"]

@@ -24,7 +24,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))), "job_manager"))
 
-from baton_v12.job_manager import Unobserved, submit            # noqa: E402
+from baton_v12.job_manager import Unobserved
+from tests.job_manager.fixtures import admitted_submit as submit
 from baton_v12.job_manager.projection import status             # noqa: E402
 from baton_v12.job_manager.store import JobStore                # noqa: E402
 
@@ -766,7 +767,10 @@ class TheViewerPerformsNoAct(ViewerCase):
                 names.add(node.module)
         self.assertEqual(names, {"argparse", "datetime", "json", "os", "stat",
                                  "sys", "time", "baton_v12.job_manager", "tools",
-                                 "tools.job_observation"})
+                                 "tools.job_observation", "baton_v12.job_manager.admission_drain"})
+        drain_imports = [node for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.ImportFrom) and node.module == "baton_v12.job_manager.admission_drain"]
+        self.assertEqual([[item.name for item in node.names] for node in drain_imports], [["summary"]])
         # THE IDENTIFIERS, NOT THE PROSE. A text search here is satisfied --
         # or defeated -- by the very paragraph that promises the absence: the
         # module docstring says "no submit, claim, cancel, serve", so grepping

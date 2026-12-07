@@ -1,7 +1,7 @@
 """One reviewed W71879 submission and ordinary CLI serve, with a deadline guard.
 
 Read-only Authority owners and Docker observations measure the run. There is
-no receipt/claim/transition API in this script. Failure/deadline containment
+no receipt/claim/transition API in the observation loop. Admission uses the scenario host owner. Failure/deadline containment
 terminates this script's serving process and stops only this Authority's
 labelled containers, retaining all state for diagnosis. No retry or repair.
 """
@@ -19,7 +19,7 @@ from accounting import Alarm, BoundJudges, BudgetExpired, BudgetWake, evaluate, 
 from failure_observation import first_failure, provider_diagnostic
 from target_posture import manager_git_environment
 from final_view import verify_view
-from deployment import ACTORS, BASE, CONFIG, HERE, REPO, RUN, TREE, UUID, WORKS, baseline, git_read, sha, write_json
+from deployment import ACTORS, BASE, CONFIG, HERE, REPO, RUN, TREE, UUID, WORKS, baseline, git_read, sha, write_json, admit_submission
 
 PYTHON = '/usr/bin/python3'
 CWD = REPO / 'v12/python'
@@ -159,7 +159,7 @@ def main():
     previous_alarm = signal.signal(signal.SIGALRM, alarm)
     alarm.whole()
     try:
-        response = command(PREFIX + ['submit', '--document', str(CONFIG / 'submission.json')])
+        response = json.dumps(admit_submission(), sort_keys=True) + "\n"
         (evidence / 'submit.json').write_text(response)
         record['submitted'] = True
         authority = Authority.open_readonly(str(RUN / 'authority.sqlite3'), expected_authority_uuid=UUID)

@@ -1015,12 +1015,11 @@ class WhatItRefusesBeforeAnyEffect(CreationCase):
                     continue
                 self.assertIsNotNone(piece.type,
                                       f"{node.name} holds a bare except")
-                named = (piece.type.attr if type(piece.type) is ast.Attribute
-                         else getattr(piece.type, "id", None))
-                self.assertIn(named,
-                              ("ContractRefusal", "IntegrityError", "ValueError",
-                               "Refusal"),
-                              f"{node.name} catches {named}")
+                types = piece.type.elts if isinstance(piece.type, ast.Tuple) else [piece.type]
+                for caught in types:
+                    named = caught.attr if isinstance(caught, ast.Attribute) else getattr(caught, "id", None)
+                    self.assertIn(named, ("ContractRefusal", "IntegrityError", "ValueError", "Refusal"),
+                                  f"{node.name} catches {named}")
 
     def test_owners_answering_for_two_instances_refuse(self):
         caught = self.refused(binding=FakeBinding(
@@ -1369,7 +1368,7 @@ class OneIdentityHasOneOwnerAcrossEveryEntryPoint(CreationCase):
             from . import test_fresh_attempt as retry
         else:
             import test_fresh_attempt as retry
-        from baton_v12.job_manager import admit_fresh_attempt
+        from tests.job_manager.test_fresh_attempt import admit as admit_fresh_attempt
 
         # A FAILED PRIOR JOB FOR THE RETRY TO REPEAT, built by that suite's
         # own helper shape: an implementation stage whose freeze was `unable`,
@@ -1704,9 +1703,9 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
         self.assertEqual(self.authorization.created, [])
         self.assertEqual(self.authorization.labels, ["v12"])
         self.assertEqual(self.rows(), [])
-        # AND THE GUIDANCE IS RUNNABLE AS WRITTEN, under this same identity.
+        # The accepted request remains immutable; changed intent has a new ID.
         held = self.created(authorization=self.authorization,
-                            request=request())
+                            request=request(task={"task_id": "unlabelled", "statement": STATEMENT}))
         self.assertEqual(held["work"]["state"], "created")
         self.assertEqual(held["work"]["requested_labels"], [])
         self.assertEqual(self.authorization.labels, ["v12"])
@@ -1735,7 +1734,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
             with self.subTest(carried=carried, asked=asked):
                 self.authorization = FakeAuthorization(labels=carried)
                 caught = self.refused(authorization=self.authorization,
-                                      request=request(labels=asked))
+                                      request=request(labels=asked, task={"task_id": "labels-" + "-".join(asked), "statement": STATEMENT}))
                 self.assertIn("was not made by this creation",
                               caught.message)
                 self.assertIn("work label-work", caught.message)
@@ -1765,7 +1764,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
         self.assertEqual(len(self.authorization.created), 1)
         self.assertEqual(len(self.rows()), 1)
         # WITHOUT LABELS THE SECOND JOB REUSES IT, as every creation has.
-        held = self.created(request=request(task=second))
+        held = self.created(request=request(task=dict(second, task_id="second-unlabelled", job_id=fixture_uuid("second-unlabelled"))))
         self.assertEqual(held["work"]["state"], "created")
         self.assertEqual(held["work"]["requested_labels"], [])
         self.assertEqual(len(self.rows()), 2)
@@ -1807,8 +1806,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
         self.refused(binding=self.stopped_at_the_binding(),
                      request=request(labels=["v12"]))
         caught = self.refused(request=request(labels=["hot"]))
-        self.assertIn("already recorded with a different kind or signature",
-                      caught.message)
+        self.assertIn("DIFFERENT intent", caught.message)
         self.assertNotIn("work label-work", caught.message)
         self.assertEqual(self.authorization.labels, ["v12"])
         self.assertEqual(len(self.authorization.created), 1)
@@ -1852,8 +1850,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
         # THE RETRY THE FIRST CORRECTION SUGGESTED COLLIDES: the reserved
         # intent names the labels, and that protection is untouched.
         caught = self.refused(request=request())
-        self.assertIn("already recorded with a different kind or signature",
-                      caught.message)
+        self.assertIn("DIFFERENT intent", caught.message)
         self.assertEqual([one["state"] for one in self.rows()], ["intended"])
         # FOLLOWING THE GUIDANCE FINISHES IT: the act it names, then the
         # same request -- `_incomplete`'s promise, kept.
@@ -1978,8 +1975,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
         self.assertEqual([one["state"] for one in self.rows()], ["intended"])
         caught = self.refused(authorization=self.authorization,
                               request=request())
-        self.assertIn("already recorded with a different kind or signature",
-                      caught.message)
+        self.assertIn("DIFFERENT intent", caught.message)
         second = {"task_id": "second-job", "statement": STATEMENT}
         held = self.created(authorization=self.authorization,
                             request=request(task=second))
@@ -2347,15 +2343,15 @@ class ARequestRecordedForTheServingManager(CreationCase):
                                  {"category": "refused", "code": "precondition", "message": "no such attempt"})
 
     def test_a_request_under_an_identity_a_creation_already_holds_is_checked_against_it(self):
-        """A creation made without a request row holds its identity too."""
+        """Direct creation and queued requests share durable acceptance."""
         self.created()
         with self.assertRaises(ContractRefusal) as caught:
             self.requests.record(self.jobs, request(task={"task_id": TASK, "statement": "Changed."}), self.PLACE)
-        self.assertIn("DIFFERENT request", caught.exception.message)
-        self.assertIsNone(self.requests.status(self.jobs, JOB))
-        # THE SAME INTENT IS RECORDED, and the creation's replay answers it.
-        held = self.requests.record(self.jobs, request(), self.PLACE)
-        self.assertEqual(held["state"], "pending")
+        self.assertIn("DIFFERENT intent", caught.exception.message)
+        self.assertEqual(self.requests.status(self.jobs, JOB)["state"], "created")
+        # The same intent replays its completed acceptance.
+        held = self.requests.record(self.jobs, request(), {"instance": self.stand_in["root"], "authority": self.stand_in["authority_store"]})
+        self.assertEqual(held["state"], "created")
         self.assertTrue(creation.recorded_creation(self.jobs, request())[0])
 
     def test_a_refused_request_retains_its_original_uuid_operands(self):
@@ -2392,6 +2388,8 @@ class ARequestRecordedForTheServingManager(CreationCase):
 
 # Import the module, not its TestCase classes: one registry owns each case.
 from tests.tools import test_connected_creation as connected_creation
+
+from tests.job_manager.fixtures import admitted_submit as submit
 
 
 class OrdinaryUUID(connected_creation.ConnectedCreationCase):
@@ -2721,7 +2719,7 @@ class ProfileAwareCreation(CreationCase):
         self.derivation.answer['verification_profiles'] = configured
         wanted = request(schema='baton.v12.project-job-request/2', verification_profile={'name': 'baton-python'})
         # The ordinary queue validates/preserves the same creation operands.
-        queued = creation_requests.record(self.jobs, wanted, {"instance": self.root, "authority": self.root + "/authority"})
+        queued = creation_requests.record(self.jobs, wanted, {"instance": self.stand_in["root"], "authority": self.stand_in["authority_store"]})
         first = self.created(request=wanted)
         self.assertEqual(first['verification_profile']['origin'], 'job')
         configured['project_default'] = None

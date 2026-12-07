@@ -1827,7 +1827,8 @@ class _OrdinaryAdmissionWorld:
         from baton_v12.worker_manager import (authorize_cleanup, decide_retention, freeze_checkpoint,
             observe, reconcile_runtime, request_freeze, request_intake)
         from baton_v12.integration import IntegrationStore, activate_target
-        from baton_v12.job_manager import JobStore, submit
+        from baton_v12.job_manager import JobStore
+        from tests.job_manager.fixtures import admitted_submit as submit
         from .fixtures import target
 
         self.case = case

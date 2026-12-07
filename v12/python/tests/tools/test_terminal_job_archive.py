@@ -26,7 +26,7 @@ class TerminalJobArchive(test_connected_creation.ConnectedCreationCase):
         store, _ = self.rows()
         self.closures = []
         for job in self.ids:
-            manual.create(store, job, dict(scope=["v12"], wall_seconds=100))
+            admitted_manual(store, job, dict(scope=["v12"], wall_seconds=100))
             self.closures.append(manual.close_job(store, job))
         store.close()
 
@@ -93,7 +93,7 @@ class TerminalJobArchive(test_connected_creation.ConnectedCreationCase):
     def test_open_unknown_and_non_uuid_refused(self):
         store, _ = self.rows()
         opened = str(uuid4())
-        manual.create(store, opened, dict(scope=["v12"], wall_seconds=100))
+        admitted_manual(store, opened, dict(scope=["v12"], wall_seconds=100))
         for job in (opened, str(uuid4()), "display-name"):
             with self.assertRaises(ContractRefusal):
                 self.command("archive-job", job, "refuse-" + job)
@@ -111,7 +111,8 @@ class TerminalJobArchive(test_connected_creation.ConnectedCreationCase):
             self.assertNotIn((linked["authority_uuid"], "linked"), view.ids())
 
     def test_retired_ordinary_job_keeps_cancellation_and_stage_history(self):
-        from baton_v12.job_manager import cancellation, submit
+        from baton_v12.job_manager import cancellation
+        from tests.job_manager.fixtures import admitted_submit as submit
         from tests.job_manager import fixtures
         store, _ = self.rows()
         job = str(uuid4())
@@ -215,3 +216,6 @@ class OwnerMarkedDoneArchive(nomination.NominationCase):
         # Restoring does not make the next independent archive request a replay.
         self.command("archive-job", done_job, "archive-again")
         self.assertTrue(self.archived_of(done_job))
+
+
+from tests.job_manager.fixtures import admitted_manual

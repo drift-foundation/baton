@@ -63,7 +63,7 @@ class InboxAcceptance(fixture.HandoffCase):
         import json
         from pathlib import Path
         from baton_v12.contracts import ContractRefusal
-        from baton_v12.job_manager import submit
+        from tests.job_manager.fixtures import admitted_submit as submit
         from tests.job_manager.fixtures import job, stage, submission
         from baton_v12.worker_manager import exchange
         # Both Jobs use the same real Authority and Job owners, with services stopped.

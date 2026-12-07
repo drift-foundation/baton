@@ -529,7 +529,8 @@ class HostComposition(unittest.TestCase):
 
 
     def diagnostic_job(self, *, modern=False):
-        from baton_v12.job_manager import JobStore, submit, status, Unobserved
+        from baton_v12.job_manager import JobStore, status, Unobserved
+        from tests.job_manager.fixtures import admitted_submit as submit
         from tests.job_manager import fixtures
         from tests.verification_profiles import modern as profile_request
         self.jobs = JobStore.open(str(self.root / 'jobs.sqlite'), authority_uuid=fixtures.UUID, incarnation='diagnostics', clock=lambda: fixtures.NOW)
