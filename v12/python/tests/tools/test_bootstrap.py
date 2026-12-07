@@ -2070,7 +2070,7 @@ def guide_example():
     to be runnable, and the way to keep it runnable is to run THAT ONE rather
     than a copy of it that can drift.
     """
-    guide = (_DISTRIBUTION.parent / "STACK.md").read_text()
+    guide = (_DISTRIBUTION.parent / "docs" / "STACK.md").read_text()
     heading = "### A fresh installation has zero Jobs"
     block = guide.split(heading, 1)[1].split("```json", 1)[1]
     return json.loads(block.split("```", 1)[0])
@@ -2867,7 +2867,7 @@ class AFreshInstallHasZeroJobs(ValidFixture):
         required and is sealed to an identity that does not exist yet. The
         guide now says that about itself rather than being contradicted by it.
         """
-        guide = (_DISTRIBUTION.parent / "STACK.md").read_text()
+        guide = (_DISTRIBUTION.parent / "docs" / "STACK.md").read_text()
         heading = "### A fresh installation has zero Jobs"
         self.assertIn(heading, guide)
         block = guide.split(heading, 1)[1].split("```json", 1)[1]

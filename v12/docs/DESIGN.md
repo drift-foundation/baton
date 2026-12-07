@@ -1,0 +1,2325 @@
+# Baton v12 — normative system design
+
+Status: owner-selected v12 specification. Author: baton.prompt, 2026-09-26.
+Independent review status, findings and exact document digests belong in the
+[design record](../../work/records/2026/09/finding-v12-normative-design/PLAN.md).
+
+## 1. Purpose, scope and authority
+
+This document specifies **Baton v12**: the system we intend to build and follow.
+It does not describe the v11 deployment currently used to coordinate development,
+and does not certify the existing v12 code as conforming. Implementation must
+converge on this specification. Existing code, passing tests and historical
+acceptances cannot silently redefine it.
+
+The v12 outcome is useful independent parallel Jobs in isolated Docker workers,
+durable reviewed results, safe recovery, working context reuse and a lightweight
+read-only Job monitor. Initial adoption may use supported fresh contexts before
+reuse is complete; reuse remains a v12 deliverable before moving to v13.
+
+`MUST` and `MUST NOT` identify requirements. Concrete wire formats and algorithms
+live in versioned component contracts and bounded implementation plans. This
+document fixes their responsibilities, safety invariants and observable behavior;
+it does not invent compatibility for a schema that has not been revised.
+
+An owner-approved change MUST update this specification and append the decision
+and explicit supersession to its owning finding before dependent implementation.
+A conflict or missing product decision MUST be brought to the owner, not resolved
+by choosing whichever historical text or current code is convenient. Section 19
+records the selected enforcement policies and the parameters that a concrete
+implementation/profile must pin; it does not supply guessed defaults.
+
+The records have distinct purposes:
+
+| Record | Responsibility |
+| --- | --- |
+| This DESIGN | Current v12 requirements and component boundaries |
+| Job PLAN and checkpoint | Selected scope, next milestone, owned paths, current evidence and blockers |
+| FINDING | Chronological observations, decisions, rationale and explicit supersessions |
+| Author PROGRESS | Attributable implementation account |
+| Append-only review | Independent assessment of exact candidate bytes and evidence |
+| Baton authority | Current Work relationships, routing, claims, gates and disposition |
+
+## Primary v12 Job lifecycle — owner selection 2026-09-28
+
+The selected fresh-job path is exactly:
+
+1. **Prepare on the host.** Under exclusive attempt ownership, prepare private
+   folders, inputs and initial permissions. Finish preparation before launch.
+2. **Start one job container under a lease.** Bind the lease and launch record
+   to the exact Docker execution. All running job writers, including agent tools
+   and subprocesses, are confined to that container. The host does not continue
+   preparation writes alongside it; this path starts no maintenance/helper container.
+3. **Confirm it ended.** Observe natural termination, or stop it on expiry,
+   cancellation or failure, and positively confirm the exact container stopped.
+   Under this confinement, that confirms its job writers stopped. A sent stop
+   request, provider exit or expired lease alone is insufficient. Do not require
+   a separate hypothetical-writer proof after confirmed Docker termination.
+4. **Record execution status and release the gate.** Durably record the exact
+   container's observed termination/exit status (including unknown exit status
+   honestly), preserve the workspace as it is, and release that attempt's
+   execution ownership. No output scan, permission check, manifest/digest
+   validation or quality judgment is a prerequisite. A successful container exit
+   means execution ended successfully, not that its output is correct, complete,
+   reviewed or accepted for integration. Output inspection and acceptance belong
+   to the human integrator or an independently selected reviewer/consumer when
+   they use the result. Report access or validation failures at that point.
+   Preservation does not authorize deletion, overwrite or silent writable reuse.
+
+If Docker cannot confirm the execution state, or an outstanding create/start can
+still produce a running container, retain the gate and report that concrete
+uncertainty. Evidence of an actual writer outside the selected confinement is
+an invariant violation to account for, not a new routine writer-discovery phase.
+Restart reconciles these same four steps and their persisted identities/outcomes;
+it must not duplicate execution or introduce a second recovery lifecycle.
+All filesystem and Docker I/O remains outside DB transactions. Durable identity,
+conditional admission, replay and honest status requirements remain in force.
+
+This sequence supersedes earlier mandatory normalization receipts, per-root
+maintenance generations and maintenance/custody launches as completion or
+recovery prerequisites for this path. No automatic permission repair, retention
+copy, deletion or reset is selected. Retain output in its private existing storage;
+record where the workspace remains without claiming output validation, a copy
+or a freeze that did not occur. Separately selected future maintenance cannot become a gate
+on completing this lifecycle. The remaining sections specify its invariants,
+not additional mandatory containers or speculative completion phases.
+
+## 2. System shape
+
+The trusted host is Python. Provider-specific SDKs, CLIs and model adapters live
+inside worker images and may use their appropriate language. A provider's module
+layout or SDK objects MUST NOT become host protocol vocabulary.
+
+```mermaid
+flowchart TB
+    U[Human and interactive copilot] --> C[V12 command and query surfaces]
+    C --> A[Work authority]
+    C --> J[Job manager and scheduler]
+    J --> A
+    J --> H[Host Worker Manager]
+    H --> T[Durable token and operation ownership]
+    H --> E[Docker engine adapter]
+    E --> D[One controlled execution container]
+    D --> R[Inside-container manager / task runner]
+    R --> P[Provider adapter and agent tools]
+    I[Read-only declared input] --> D
+    D --> O[Private writable output and context use]
+    H --> K[Immutable result and private context custody]
+    K --> V[Independent review execution]
+    V --> U
+    J --> M[Read-only Job monitor]
+```
+
+The host manager orchestrates resource ownership and physical enforcement. The
+inside-container manager runs the assigned task and supervises its local agent
+and tools. They are separate responsibilities even if a small deployment starts
+several host components in one process. Neither can substitute its observations
+for facts owned by another component.
+
+The deployment boundary is one active Host Worker Manager per managed
+workspace/DB. Many independent host managers MAY run on the same machine, each
+with its own database and managed workspace. Two independent host managers do
+not govern the same writable workspace through separate coordination stores.
+Parallel workers, attempts and host operations within one instance MUST use that
+instance's authoritative ownership state and obey the token and resource-conflict
+rules below. This is per-instance exclusivity, not a machine-wide singleton.
+
+| Component | Owns | Must not claim |
+| --- | --- | --- |
+| Work authority | Work identity, route, claim, assignment generation, authorization and durable workflow gates | That a process has stopped merely because a claim ended |
+| Job manager/scheduler | Submitted intent, stages, eligibility, capacity allocation, corrections and ending obligations | That a reserved worker executed, or a producer result was accepted |
+| Host Worker Manager | Exact attempts, token ownership, launch journal, runtime reconciliation, delivery, custody and cleanup coordination | Git semantics, provider inference, self-authored reviewer verdicts, or unobserved runtime death |
+| Docker adapter | Closed create/start/inspect/stop/destroy operations and correlated engine observations | Work authorization or candidate acceptance |
+| Optional separately selected maintenance executor | An explicitly selected future resource operation; not part of the primary Job lifecycle or its completion gate | Automatic launch for normalization/retention/reset, authority DB access, token grants or acceptance of its own output |
+| Inside-container manager | Validate delivered assignment, receipt commands, invoke provider, supervise tools, publish bounded events and completion | Host lifecycle authority, direct DB access, token grants or self-renewal |
+| Provider adapter/agent | Conversation, reasoning and authorized task/tool work within confinement | Authority inferred from prose or tool success |
+| Source/artifact driver | Format-specific acquisition, Git or other payload interpretation, explicit result consumption | Generic Worker Manager authority |
+| Reviewer | Independent verdict and evidence on exact retained candidate | Owner approval or official-mainline integration |
+| Human and copilot | Select outcomes, resolve product questions, inspect proposals and coordinate owner decisions | A managed claim or runtime proof merely from conversation |
+
+## 3. Work, Jobs, identities and agents
+
+**ID-1.** Work is durable coordination identity. A Job is a bounded executable
+deliverable with explicit inputs, scope, acceptance and result policy. Campaigns
+roll up Jobs; they are not one indefinitely growing implementation assignment.
+Containment expresses organization; explicit dependencies express execution order.
+
+Terminology:
+
+| Term | Meaning |
+| --- | --- |
+| Job specification | What needs doing: sources and other inputs, requested outcome, shared constraints, acceptance criteria and result policy. |
+| Execution specification | How a selected execution will handle the Job: provider, role-specific instructions, runtime/profile/image and applicable execution settings, within the Job's constraints. The runtime/input manifest describes this setup; it is not the execution itself. |
+| Attempt | One actual run under an execution specification, with its own identity, lifecycle and attributed results. |
+
+The Job specification remains stable while the process of handling it can vary.
+Different providers, execution configurations or retries do not by themselves
+change the Job specification. Changes to its inputs, requested outcome or shared
+constraints change that specification and must not silently reinterpret earlier
+attempts or their evidence. These terms distinguish intent, execution setup and
+actual execution; they do not prescribe additional schema objects or manifests.
+
+Owner ruling 2026-11-28 (M386851), ordinary creation: the client MUST
+create a UUIDv4 using operating-system cryptographic randomness and durably
+retain that UUID and the original creation operands before first dispatch.
+The manager MUST require that UUID and a nonblank display name. Distinct UUIDs
+may share a name; a name neither reserves nor selects a Job. Exact retries,
+including after a lost reply or restart, MUST resolve the same Job and Work
+and return the full original durable receipt without additional effects.
+Changed intent under that UUID MUST refuse before additional effects. An
+interrupted reservation MUST resume under exclusive instance ownership.
+Document-level multi-Job submission replay remains independent. Store migration,
+existing-name backfill and general UUID cutover are separately selected work.
+
+**ID-2.** Route, Handler and Next answer different questions: who may claim, who
+currently holds the claim, and where the result should go. Only a successful
+atomic claim authorizes assignment execution. Ready, offered, reserved, heartbeating
+and an agent saying “working” are not claims.
+
+**ID-3.** Durable assignment identity includes authority UUID, full Work identity,
+participant and an authority-minted monotonically increasing per-Work generation.
+Offer, attempt, provider session, process incarnation and event sequence are
+separate identities. None substitutes for assignment generation.
+
+**ID-4.** Every physical execution has a fresh attempt identity, exact role and
+principal, selected runtime/profile/image provenance and its original assignment
+binding. Reattachment observes that same execution; replacement is a new attempt.
+Different authorities MUST NOT collide merely because local Job labels match.
+
+Owner clarification 2026-09-28: one Job may fan out to N providers (for example,
+Claude, Codex and Gemini), including providers performing the same role. Sources,
+requested task and shared constraints define the common Job input identity;
+provider, image, runtime configuration and role-specific instructions belong to
+each execution. Each execution has its own attempt, token binding and attributed
+results, subject to the existing resource-exclusion rules. Different runtime
+identities do not create different Jobs. Compare Job inputs with Job inputs and
+bind each execution to its exact runtime configuration; do not require runtime
+identity equality across executions. This specifies the distinction, not a new
+manifest format or permission to weaken identity checks.
+
+The tool-permission and environment policy a Job is admitted under is
+provider-neutral and shared by every execution of the Job. Each execution's
+provider-specific command and environment configuration is bound to its own
+adapter identity and MUST implement that shared policy. Different provider
+commands are allowed; a different policy or an adapter that does not implement
+it MUST be refused.
+
+
+Owner clarification 2026-11-24: for Jobs under explicit model-attribution
+composition, publication recovery MUST carry and validate the original producing
+attempt's contributor evidence, bound to that attempt and the exact retained
+candidate. The requested model MUST appear in the validated contributor set.
+Missing, conflicting or invalid evidence MUST prevent candidate acceptance and
+handoff to review, with an honest held/refused outcome for the owner; retained
+output remains preserved. A provider-free publication worker transports the
+candidate and MUST NOT replace its producer attribution. Existing legacy
+admissions retain their existing behavior. See the [owner ruling](../../work/records/2026/11/finding-v12-native-provider-selection/ASSIGNMENT-N1N2-OWNER-B-2026-11-24.md).
+
+Owner ruling 2026-11-25 — bounded Codex configured-model acceptance:
+for the explicitly selected Codex adapter/build, acceptance MAY use a labelled
+configured-model evidence basis instead of requiring actual contributor evidence.
+This exception supersedes the contributor-presence requirement above only for
+that selected Codex path; other providers retain their stronger participation
+evidence requirements. It MUST NOT silently apply to another provider or an
+unqualified build, or reinterpret an earlier record as accepted.
+
+The configured-model record MUST identify the requested model, exact executed
+invocation and relevant configuration, CLI build and immutable image identity,
+bound to the producing attempt and exact retained candidate. The host MUST
+validate those bindings against retained execution evidence; a requested profile
+alone is insufficient. Credentials and private prompt content MUST NOT enter
+public records; exact private invocation evidence may be retained through a
+content-bound safe reference. Missing, invalid or conflicting required evidence,
+or an observed model mismatch or reroute, MUST hold/refuse acceptance and handoff.
+Successful CLI completion alone MUST NOT satisfy these requirements.
+
+Records, diagnostics and review handoffs MUST label the basis as configured-model
+acceptance and actual model participation as unknown unless separately evidenced.
+Configuration MUST NOT be inserted into the contributor set or described as
+independently attested backend identity. Where the retained observations contain
+no reroute indication, report "no reroute observed", never "rerouting proved
+absent"; incomplete observations MUST remain explicitly incomplete. Publication
+recovery MUST preserve and revalidate the original producer's evidence basis,
+record and candidate binding, without promoting its evidence strength. All other
+acceptance, independent review and runtime qualification requirements remain.
+See the [owner ruling and amendment plan](../../work/records/2026/11/finding-v12-native-provider-selection/evidence/attribution-amendment-386131/AMENDMENT.md).
+
+Native worker instruction delivery MUST explicitly identify the execution as a
+Baton native worker and name its assigned role, with that context bound to the
+execution contract and visible in the instructions delivered to the agent.
+Docker placement, current directory and source-file prose alone do not select
+this context. A worker may read repository AGENTS.md; delivered applicability
+must distinguish host-only coordination procedures from applicable project
+coding/testing guidance. This label does not grant authority or relax task or
+protected-main boundaries. See the [instruction-context ruling](../../work/records/2026/11/finding-host-worker-instruction-separation/FINDING.md).
+
+**ID-5.** Principals are distinct from team-scoped role bindings. Capacity and
+review independence resolve actual principals rather than counting aliases as
+different workers. Organizational hierarchy does not imply shared repositories,
+Work containment or dependency. Authorization resolution must be inspectable and
+fail closed on ambiguity. Rich hierarchy/inheritance policy is separately scoped.
+
+Owner ruling 2026-11-29, catalog slice of design checkpoint `03bd0ace`
+(design Job `abcdaf9e-2596-4071-92ea-e3ec7e705c39`): Authority owns the project
+catalog. Each project MUST have a UUIDv4 stable across rename and restart, a
+required nonblank display name (duplicates allowed), exactly one stable registered
+owning team assigned at registration, and an explicit allowed installed source.
+Multiple projects MAY share both team and repository. Slawomir alone registers
+projects and performs audited rename by UUID, through authenticated owner authority,
+never a caller-supplied actor name. The host copilot MAY submit owner-approved Jobs
+but gains no catalog stewardship. Supported host operations MUST provide registration,
+rename, readback and minimal team provisioning, with durable exact replay returning
+the original receipt and conflicting reuse refusing without effects. Rename MUST
+preserve registration receipts and durable history. This slice excludes team transfer,
+archive/delete, Job admission changes, worker-originated creation, parked Work, TUI,
+live migration and deployment. Additive catalog storage MUST preserve existing store
+records and their replay contracts; no existing Job or Work is reinterpreted.
+
+**ID-6.** Roles describe intent: design, implementation, research, review, tuning,
+integration and approval. Providers/models are independently configured runtime
+capabilities. A capable worker may serve multiple intents serially. Implementation and review each retain their assigned worker for the Job under SCH-3a.
+Release execution capacity between attempts when settlement permits it. Required independent review
+is a hard separation constraint.
+
+**ID-7.** The interactive copilot collaborates with the human; background workers
+consume their configured assignments. A deployment MUST NOT run hidden duplicate
+consumers under one participant. One claim and its capacity cannot authorize two
+concurrent mutable executions.
+
+### Ordinary Job project ownership — owner ruling 2026-11-29
+
+Each newly created ordinary Job and its Work MUST bind to one explicitly
+selected registered project UUID, its owning team and its allowed installed
+source. Creation is host-initiated only: Slawomir or the host copilot acting on
+owner approval. Team membership and worker messages grant no creation authority.
+No name, source match or singleton may supply an omitted project selection.
+This selects slice B of PROJECT-OWNERSHIP-PLAN and supersedes its proposed
+ordinary-actor project creation grants for this path.
+
+The client MUST retain the project UUID with its original Job UUID and creation
+operands before dispatch. Direct commands and serving-manager admission MUST
+validate the same selection. Authority owns the immutable Work association; the
+Job store retains its admission receipt before runnable submission. Recoverable
+operations MUST preserve these identities across interruption and concurrent
+exact requests. Completed retries return the original complete receipt.
+Existing unbound Jobs and their original receipts remain readable and exactly
+replayable; no historical project association may be invented. Parked Work start,
+views/filters, catalog stewardship extensions and live migration are not selected.
+
+### Parked Work capture — owner approval 2026-11-29
+
+Approved design `c1d15c2e`, after independent verdict
+`verdict-8129f1b5a81d11cbcbc9bc5a00d4e6720e2b37b62bf7683094d2338d6d202750`:
+an authenticated installed owner may capture a nonblank name, immutable objective
+revision 1, a registered project and optional ordinary labels as one durable open
+parked Work. The client MUST retain a cryptographically random UUIDv4 capture
+operation and its operands before dispatch. Exact replay, races and lost replies
+MUST resolve the same Work and original typed receipt; changed intent under that
+operation MUST refuse without additional effects. Duplicate display names are
+valid. Project/source validation and all capture writes belong to one Authority
+transaction. Capture creates no Job identity, allocation or runtime launch and
+parked Works remain unclaimable even with idle workers.
+
+Later nomination permits one automatic Job on the same Work and project.
+Same-intent interrupted starts resume; visible holds do not expire. Withdrawal,
+automatic repark and manual-mode expansion are deferred. Legacy unassigned Works
+remain readable and initially cannot be nominated. Planned host surfaces are
+`work capture`, `manager start-work` and a read-only Backlog tab. The first slice
+selects only Authority capture, persistence, replay and public reads; nomination,
+CLI, scheduler, read model, TUI and field migration remain later slices. Existing
+ordinary creation and historical Work/project reads and receipts retain their
+meaning and bytes.
+
+### Parked Work nomination — owner selection 2026-11-30
+
+The selected nomination slice of [PARKED-WORK-PLAN](PARKED-WORK-PLAN.md)
+supersedes the capture-only deferral above for `manager start-work`. The
+installed authenticated owner MAY select one captured, project-bound parked
+Work by its full identity and supply ordinary automatic template operands.
+The original Work, project, owning team, immutable objective revision and labels
+MUST be preserved. Implementation and independent review receive that Work and
+project; nomination MUST NOT generate a replacement Work. Direct ordinary
+creation retains its existing behavior and historical receipts.
+
+Owner decision 2026-12-04 supersedes optional nomination pins: the caller MUST
+supply a full exact Git commit at nomination. Omitted, unresolved, unavailable
+commits and moving references MUST refuse before Job creation or Work reservation.
+Verify the commit in the registered project source, expose it in the owner receipt,
+and bind the identical commit in the task and worker checkout. Parked Work remains
+revision-free. Exact retries replay the original Job; changing the commit under
+the same request identity refuses. Successive nominations MAY select different
+commits without instance restart or reconfiguration; existing Job pins remain
+unchanged. The installed default and HEAD MUST NOT supply a nomination pin.
+
+The client MUST retain the Job UUID, full Authority/capture association and
+executable operands before dispatch. Direct and queued requests use the same
+instance ownership, permission checks and admission composition. The Job store
+reserves identity and retains the resolved inputs before Authority elects one
+permanent first-start winner. Selection leaves Work parked until its inert
+binding is published and validated. Authority activation queues that exact Work;
+the manager journals activation before submission. Incomplete selection or
+activation authorizes no scheduler reservation, offer or launch. Generic Job
+submission and phase Start MUST NOT bypass this selection.
+
+Exact replay, concurrent clients and restart MUST converge on the original
+complete receipt, one Job and one submission, without another implementation
+launch. A different UUID for the selected Work or conflicting intent under the
+same UUID MUST refuse. Pending admission retains its identity and resolved
+inputs; changed eligibility, permission or source holds it without expiry,
+reparking or replacement. Capture and selection alone start no execution budget;
+the ordinary accepted-creation and stage-admission clock origins remain in force.
+Ordinary independent review, correction and explicit supported recovery keep
+the original line. Withdrawal, later nomination epochs, MANUAL expansion,
+backlog/TUI views, live providers and deployment remain outside this slice.
+
+### Captured Work prerequisites — owner selection 2026-12-01
+
+The accepted [dependency design](PARKED-WORK-DEPENDENCIES.md) selects durable
+same-Authority, same-project captured Work ordering. B requires A means B MUST
+wait until A's selected fully admitted Job has successful canonical DONE, backed
+by its integration receipt or explicit authenticated owner successful disposition.
+Every remaining prerequisite MUST satisfy this condition. Review acceptance,
+phase completion, failure, cancellation, archive and closure comments alone do
+not satisfy it. Owner marking retains the entire original execution history,
+requires settled runtime and cleanup, and fences further execution. It does not
+fabricate integration or review evidence.
+
+Edges MAY be added only while B is parked and unselected. Graph mutation and
+nomination serialize in Authority; self and transitive cycles MUST refuse.
+The owner MAY remove an exact edge while B is parked or nominated but before
+its first allocation. A durable removal intent serializes with allocation;
+restart resumes that same intent and retains removal history. Removing B→A
+changes neither A nor other dependents. Removed edges are not blockers.
+
+Nomination remains separate. Unselected Work stays parked even when all edges
+are satisfied or removed. Nominated blocked Work reserves no worker, role,
+offer or runtime. Level-triggered evaluation reads durable selections and DONE
+facts outside write transactions and retains observation provenance. Projection
+and allocation both gate on readiness; missing new-feature coverage fails closed.
+Historical bindings retain explicit no-edge compatibility. Existing cancellation,
+deadline, stage and review gates still apply. Races and replay MUST converge on
+one initial execution, and read-only status MUST never schedule or mutate Work.
+Ordering supplies no source, artifact, integration or input binding.
+
+Dependency observations MUST journal changes to the current facts only. An
+unchanged evaluation MUST NOT append an observation or refresh its `observed_at`:
+that timestamp means when the current facts were first recorded, not the latest
+poll time. A transition from A to B and back to A MUST record both changes.
+Unavailable evidence and recovery MUST remain observable transitions. Current
+gate reads MUST avoid repeatedly decoding historical observations on aged stores,
+while preserving that history. The Job store indexes journal operations by kind
+and state, and committed operations by kind and Job. Schema 17 differs from 16
+only by the per-Job index; a schema-16 store reaches 17 through the one-time
+converter described under DEP-3. Pending removal fences, restart recovery and the fresh allocation-time dependency recheck
+MUST remain in force; a retained observation is not a substitute for that recheck.
+
+## 4. Database use and authoritative facts
+
+**DB-1. No external I/O while holding a database lock or transaction.** A transaction
+may read/write its own database and perform bounded in-memory validation. Filesystem
+operations—including `stat`, `open`, traversal, hashing, copying and deletion—
+Docker calls, subprocesses, network requests, sleeps, application logging sinks,
+and calls into another store MUST occur after transaction exit. Database/library
+internal I/O is the exception. Read transactions are not an escape from this rule.
+
+**DB-2.** Transactions are short atomic decisions. Do not hold a transaction over
+an adapter callback, lazy iterator, context-manager exit, exception cleanup or
+profile hook that can perform external I/O. Preloading a callback does not make
+its eventual execution safe. State transitions and tests must expose the actual
+transaction boundary.
+
+**DB-3.** A resource operation follows: atomically check eligibility and reserve
+its token/operation; commit; perform controlled I/O; then atomically settle the
+exact operation and token generation. The token preserves exclusivity between
+transactions. Moving I/O outside a transaction without durable ownership is not
+a fix.
+
+**DB-4.** Each fact has one owning store/API. Work authorization, Job scheduling,
+runtime/resource control and immutable bytes have different owners. Multiple
+stores MUST NOT pretend to share an atomic transaction. Compose them through
+durable intents, idempotent operations and explicit incomplete states; never call
+another store while retaining the first store's transaction.
+
+**DB-5.** Evidence obtained before a transaction is not automatically current.
+Admission and settlement must compare the relevant recorded versions, identity
+and reservations. A cross-store race must leave a safe held/reconciling state,
+not an unrecorded effect or premature reallocation. The implementation plan must
+show where stale authorization is fenced before writes and publication.
+
+**DB-6.** Use explicit usable store capabilities with the expected authority and
+store identity. A closed or wrong-thread connection is a typed refusal. Do not
+guess an alternate store from paths, open descriptors or `/proc`, or reopen a
+connection implicitly to complete an operation whose authority is uncertain.
+Public owner APIs, not raw SQL or private row edits, are the operational boundary.
+
+**DB-7.** Stable operation IDs bind the complete canonical operands and durable
+outcome. Same ID/same operands replays; changed operands refuse. Retiring a pending
+operation must prevent delayed execution, not merely note that no result was seen.
+A timeout or absent row is not proof that an external request never took effect.
+
+Owner ruling 2026-12-05: operation documents permit depth 16 inclusive,
+counting the root at zero and each object field value or array element as one
+additional level. Validation, canonicalization and participating durable
+readers/writers MUST agree and clearly refuse depth 17. Previously admitted
+documents retain identical canonical bytes, digests and exact replay behavior.
+
+Owner clarification2026-11-18 (W384870): after resource-token revocation, an exact
+same-operation/same-canonical-operands retry may return its already committed
+record without restoring permission or repeating effects. This supersedes any
+interpretation of revocation as requiring refusal of every committed replay;
+new or uncommitted acts and changed operands still refuse. Token state remains
+revoked, effects remain prohibited, and replay creates no new generation,
+binding or deadline. The accepted stopped-execution settlement fence retains
+priority and refuses acting-operation replay. Owner/operation/generation
+correlation and renewal-decision integrity remain required; this is not a
+blanket bypass of ownership or other lifecycle guards.
+Decision: [revoked replay ruling](../../work/records/2026/10/finding-v12-controlled-test-groups/OWNER-REVOKED-REPLAY-20261118.md).
+
+## 5. The resource token: Baton's exclusive permission to act
+
+Three mechanisms MUST stay distinct:
+
+| Mechanism | Meaning | Expiry/end consequence |
+| --- | --- | --- |
+| Offer acceptance token/reservation | One bounded opportunity to obtain a claim | No claim or execution is authorized by an expired offer |
+| Work claim and assignment generation | Current workflow authority | Stale generation loses mutation/publication authority; physical execution still requires reconciliation |
+| Resource token (“baton”) | Exclusive expiring permission for a controlled execution to act on a governed resource/conflict domain | Revoke, stop the bound Docker execution, prove cessation, settle effects, then permit reset/reassignment |
+
+**TOK-1.** Resource ownership is durable and shared across threads, processes and
+manager restarts. Acquisition atomically checks the current operation, resource
+identity/checkpoint, existing holds and all conflicting ownership. Aliases and
+overlapping resources must resolve to the same conflict domain. Unrelated resources
+may progress concurrently; this is not one global lock serializing all Jobs.
+
+**TOK-2.** A token binds its unique identity, monotonically increasing resource
+generation, resource/conflict domain, exact authorized operation and limits,
+owner/principal, assignment and attempt where applicable, expiry and controlled
+runtime identity. Image digest is provenance; the exact container instance is the
+object that can be stopped. A Docker image name alone cannot fence a writer.
+
+The trusted host is the grant authority and enforcer; the bound container
+execution is the permission holder. Its inside-container manager may receive
+and use that permission for the declared operation and its supervised descendants.
+It cannot issue or renew permission, delegate it to another execution, or use
+container-local time to redefine expiry. Before binding, the reservation names
+the one intended execution and grants no permission for resource effects.
+
+**TOK-3.** The lifecycle below is a required semantic model, not a new wire enum:
+
+```text
+available -> reserved -> bound/active -> returning -> released
+                 |            |             |
+                 +------------+-------------+-> revoking / held-unknown
+                                                   |
+                                    positive cessation + effect settlement
+                                                   |
+                                          safely released/resettable
+```
+
+Reserved, active, returning, revoking and uncertain ownership all exclude
+conflicting acquisition. Expiry never changes a token directly to available.
+The exact persisted representation should reuse existing lifecycle machinery
+where it can implement this contract; renaming a flag is insufficient.
+
+**TOK-4.** Reserve before launch. A container ID may not yet exist. Journal the
+fixed launch operation, correlate its eventual container, and bind that execution
+before exposing the governed resource for effects. A late launch cannot escape
+revocation because its start reply arrived after expiry. Launch uncertainty
+blocks conflicting replacement until the outstanding launch is conclusively
+settled and any resulting container is stopped.
+
+**TOK-5.** Normal return is conditional on the exact token/generation and completed
+operation. **V12 requires confirmed termination of the exact outgoing container
+before resource ownership passes to another execution, including normal handoff.**
+Apply this to implementation, custody/maintenance, review and correction handoffs.
+A naturally exited container qualifies only after the same exact positive
+termination/exclusion checks. Record and settle the old operation while retaining
+any unresolved effects; stop success alone does not make its output acceptable.
+
+Normal completion must save the required workspace/result and provider context
+to the declared durable storage before graceful shutdown. The host performs
+bounded stop and positive confirmation outside DB transactions. A “done” or
+“returned” message, a detached mount or a sent stop request is insufficient.
+Unknown termination keeps the resource held. Token settlement and replay must not
+repeat the external effect; stale return/completion cannot clear a later token.
+
+The outgoing execution MUST NOT be restarted with writable access after handoff.
+A later correction uses a new attempt/container and token generation, restoring
+the retained workspace and qualified context. Renewal within the same active
+assignment is not handoff and does not require stopping after each tool call,
+database operation or heartbeat. Independent resources may still run in parallel.
+
+**TOK-6. Expiry requires Docker shutdown.** Record revocation and block further
+admission; stop the exact bound container outside all DB transactions; positively
+confirm termination (which proves job-writer cessation under the primary path's confinement); settle known effects
+and retain uncertain ones; only then allow reset or a new token generation.
+Sending `stop`, seeing a provider exit, or passing a deadline is not that proof.
+The holder's voluntary polling is not the enforcement mechanism.
+
+**TOK-7. Writer placement.** The primary lifecycle defines two non-overlapping
+writer phases: trusted host preparation, then the one leased job container.
+The single Host manager prepares a fresh private attempt: directories, source
+mountpoints, task/input/assignment files and initial permissions. Preparation
+requires exclusive ownership and current claim/eligibility, finishes before
+container launch, and is durably recorded. A failed or interrupted preparation
+cannot launch partial inputs; reconcile its actual state before retry. Do not
+start detached host writers that can outlive this preparation phase unaccounted.
+
+During job execution all job writes occur inside its confined container. No
+maintenance container is required for preparation, completion, access checking
+or status settlement. After confirmed termination the host preserves the private storage and records
+its authoritative execution outcome. Output inspection is a later consumer act,
+not a completion requirement. That control record is not a worker's
+self-acceptance and does not require a filesystem normalization receipt.
+
+Other filesystem mutations, such as an eventual retention copy, permission
+repair, deletion or reset, require separate explicit selection and bounded
+ownership. They are not automatic epilogues or v12 completion prerequisites.
+Previously specified container-bound mechanisms remain historical implementation
+options, not authority to launch them on this path. This supersedes the former
+blanket maintenance-container requirement. Docker lifecycle and control-store
+operations remain host duties; all external I/O obeys DB-1.
+
+Owner clarification 2026-10-28 (W371074): the manager provides an explicit,
+replayable settlement operation for a failed execution whose exact confined
+runtime has positively ceased. It durably fences that execution's permission,
+records its failure and returns only its bound resource generation, preserving
+private storage and outstanding result-consumption evidence. Settlement does not
+require output inspection, a successful review verdict, Authority assignment
+closure, normalization or resource destruction. Unknown launch, activation,
+writer or engine-effect state keeps ownership held. A committed settlement remains
+recoverable across independent Authority disposition without affecting a replacement
+assignment or generation. This development work targets fresh current-schema
+instances; backward compatibility and old-store migration are not required.
+Decision: [W371074 owner ruling](../../work/records/2026/10/finding-v12-workflow-fragility-assessment/findings/finding-stopped-failed-settlement-plan/FINDING.md).
+
+**TOK-8.** Authority fences and physical cessation are complementary. A stale
+container cannot publish a result, but it may still damage a mounted workspace;
+therefore a DB fence alone is not adequate for filesystem reuse. Conversely,
+container termination does not decide whether its partial output is a valid
+checkpoint. Cessation, settlement and acceptance remain separate facts.
+
+**TOK-9.** Heartbeats report liveness; they do not implicitly extend a token.
+The trusted host's clock/deadline owner decides expiry for every holder, including
+an inside-container manager using the container's token. Local runner timers may
+stop work earlier; they cannot delay host revocation. Persist enough timing and
+execution identity to reconcile restart; never reuse a monotonic timestamp across
+boots or reset a timer merely because the manager restarted. Ambiguous timing
+means hold/reconcile.
+
+The host MAY explicitly renew a still-unexpired, unrevoked token for the same
+resource, generation, operation and execution under the selected bounded policy.
+Renewal is an atomic conditional control-store decision with a durable operation
+ID, expected deadline revision and recorded new deadline. It does not create a
+new writer or reset Job execution limits. Same-operation replay returns the
+recorded renewal without extending again. A lost renewal reply grants nothing
+beyond the committed authority state.
+
+Renewal and expiry compete against that same current state. A stale expiry
+observation cannot revoke a later successfully renewed deadline. Once expiry or
+revocation wins, renewal MUST refuse; no heartbeat, late renewal request or
+clock adjustment revives the token. Follow TOK-6 before admitting replacement.
+
+**Owner clarification 2026-10-21 — lease policy must support the selected execution.**
+A fixed 900-second lease is not a v12 requirement and MUST NOT be an incidental
+ceiling that repeatedly interrupts an otherwise authorized longer Job. Select and
+record bounded permission durations compatible with the Job's execution limits
+and required cleanup reserve. A shorter renewable lease is valid only when the
+actual execution path supplies timely eligible renewal; an unused renewal API
+does not establish that support. Correct the deployed execution path or its
+bounded initial-duration policy rather than repeatedly truncating development
+at an arbitrary profile constant. Do not reset or exceed selected Job limits,
+disable cancellation/expiry enforcement, revive expired permission, or silently
+reinterpret existing tokens. Historical 900-second/four-renewal profile bounds
+may be revised through the owned correction and independent verification; they
+are not immutable product requirements. Decision: W333485 FINDING, owner
+lease-policy correction, 2026-10-21.
+
+**TOK-10.** Failed or unavailable Docker control leaves an actionable held state.
+The manager must continue trying the supported termination/reconciliation path
+under its recovery policy and report the exact unresolved execution. It must not
+claim a hard shutdown deadline was met when its enforcement service was unavailable.
+Restart recovery processes overdue and uncertain tokens before admitting conflicts.
+
+**TOK-11.** Cessation evidence is typed and bound to the exact token generation,
+launch operation and runtime instance. A stopped generation 1 cannot release an
+active generation 2. Revoked or superseded reservations cannot acquire a late
+container binding. String truthiness, a caller's boolean assertion, or an old
+cleanup receipt cannot substitute for the trusted adapter's correlated evidence.
+
+**TOK-12. Reset is separate work.** The primary Job lifecycle does not perform
+an automatic repair/reset and does not require a fresh maintenance generation
+before reporting the outcome and releasing stopped execution ownership. Preserve
+failed output and report its error. Any later reset/deletion requires explicit
+selection, exact resource identity, proven cessation and protection of retained
+evidence and unrelated holds. The historical per-root maintenance reset sequence
+is not a current completion/recovery gate. No reset mechanism is selected here.
+
+## 6. Host manager and Docker lifecycle
+
+**HOST-1.** Implement the primary four-step lifecycle. Validate selected
+contract/profile, inputs and resource policy; reserve eligible capacity and
+settle the canonical claim; finish exclusive host preparation; then admit the
+lease and bind/launch one exact task container. Admission rechecks prepared
+resource/checkpoint identity. An expired offer or lost claim authorizes no new
+preparation or task launch. On ending, confirm exact Docker termination, record
+the observed execution status and release execution ownership with its exact identity.
+Use one shared completion check/record across the selected ending paths while
+preserving each caller's authorization and replay rules. Neither normal completion
+nor failure recovery requires an automatic maintenance execution.
+
+**HOST-2.** Host orchestration is persistent and recoverable. A restart reconciles
+the recorded attempt, token, launch operation, engine object, command receipt and
+custody state. It does not redispatch because its process-local map is empty. A
+healthy execution may be reattached only with exact matching evidence and current
+permission; an expired execution must follow TOK-6.
+
+**HOST-3.** Docker operations use closed trusted configuration and exact object
+identity. The selected final image is digest-pinned; mutable tags and container
+names are not durable identity. Launch records bind platform, image, adapter,
+profile, mounts, network, effective limits and trusted execution identity.
+
+**HOST-4.** Each execution is confined: no privileged container, host PID/device
+access, host Docker socket, writable authority DB, writable canonical repository,
+or sibling writable workspace. Input/credential mounts are read-only. Drop
+unneeded capabilities and apply declared process, memory, CPU and network policy.
+Broad freedom inside the container does not imply host-root authority.
+
+**HOST-5.** A trusted configured host/container UID/GID arrangement is permitted.
+Validate its declared structure and report actual access failures; do not invent
+mandatory startup probe containers or recursive permission normalization. Shared
+UID/GID is an access arrangement, not the isolation boundary.
+
+Jobs must create files with the configured shared group and modes sufficient
+for required host access. No proactive permission scan is required to complete
+an execution. If a later consumer encounters inaccessible output, report the
+permission error at that operation and preserve the files. Do not repair permissions, run a helper,
+or claim successful collection. Once exact Docker termination is confirmed under
+the primary path's confinement, permission failure alone does not retain execution
+ownership. Any separate resource hold must name a concrete unresolved condition;
+it must not disguise automatic normalization as a prerequisite to release.
+
+**HOST-6.** Record cleanup as an owed operation with exact runtime, resource and
+retention bindings. Cleanup failure does not erase a valid retained result, release
+uncertain capacity, or authorize destructive retries against a different object.
+Never repair foreign roots, permissions, store contents or ownership behind the
+operator's back to make adoption succeed.
+
+**HOST-7.** The deployment owns manager supervision and overdue-token enforcement.
+The serving loop must not depend on agent cooperation or a user opening status to
+notice expiry. A manager outage cannot free its resources. Safety is maintained
+by retained holds; recovery must expose and resolve lost enforcement availability.
+
+**HOST-8.** Only one Host Worker Manager may be active for a managed workspace/DB.
+A second manager configured for that same instance MUST refuse startup with a
+clear configuration error before dispatching work or mutating managed resources.
+It MUST NOT wait as standby or take over from the active manager. Independent
+managers with separate databases and workspaces MAY run on the same machine.
+The exclusivity guard MUST NOT hold a DB transaction or DB lock across manager
+execution or external I/O. The guard MUST use an exclusive, nonblocking OS file
+lock for the instance, with its descriptor held for the manager lifetime and
+released on exit or process death. Child processes MUST NOT retain that descriptor.
+Aliases for the same instance MUST resolve to the same guard; a held guard file
+MUST NOT be unlinked or replaced. File existence, PID metadata and heartbeat age
+are not ownership authority. Restart after the prior manager has stopped still
+requires the reconciliation and retained-hold behavior in HOST-2 and HOST-7;
+release of the manager guard does not release worker tokens or prove cessation.
+
+## 7. Inside-container manager and agent execution
+
+**RUN-1.** The inside-container manager is the task runner between host control and
+the provider. Before dispatch it validates exact attempt, assignment, input,
+command, profile and operation bindings. Provider-specific code sees only its
+declared task and capabilities; host secrets and store handles are not exposed.
+
+**RUN-2.** Receipt of a command is durably recorded before provider dispatch.
+Exact replay must not start a second provider invocation. A receipt with no terminal
+result after a crash is uncertain, not permission to rerun. Host commands and worker
+events have distinct protected namespaces; the worker cannot replace a command.
+
+**RUN-3.** The runner owns the local agent loop, available tool execution, bounded
+provider I/O, timeouts, child supervision, progress and final envelope publication.
+A CLI-backed agent and a direct model API adapter are both allowed. An API-only
+model needs a runner supplying tools/conversation; an inference API is not itself
+a complete coding agent. Capabilities must be declared honestly.
+
+**RUN-4.** Inside the certified container the agent may use available shells,
+compilers, tests and destructive tools against its private writable area without
+per-command human approval. The container's confinement is the security boundary.
+Host approval policy is not copied into the inner task loop. The provider CLI MUST run with its inner approval and sandbox bypass activated; no additional agent sandbox or command/tool approval allowlist is imposed inside the container. The owner selects available tools through the released worker image and access through the Docker configuration. This does not expand container access or the assigned Work scope.
+
+**RUN-5.** On cancellation or loss of permission the runner stops dispatching and
+drains/terminates its descendants as supported. These are useful cooperative
+actions; host Docker shutdown and positive cessation remain the final enforcement.
+An exit code or terminal provider frame cannot release a resource token.
+
+The runner may request continued permission; only the host can commit renewal
+under TOK-9. Silence, a local deadline estimate or a sent request is not a grant.
+The host enforces the current committed deadline even if the runner is hung or
+ignores cancellation. Maintenance runners obey this same holder/enforcer split.
+
+**RUN-6.** Agent prose and worker files are untrusted claims. The worker can report
+completed, unable, plan-rejected or a typed failure, but cannot mint acceptance,
+owner approval, cleanup evidence or manager observations. Plan rejection requires
+a revised selected plan before the same rejected work is automatically offered
+again; it must not become an endless retry loop.
+
+## 8. Input, workspace, output and custody
+
+**ART-1.** The generic outer contract is artifact-neutral:
+
+```text
+/input/                  read-only throughout execution
+  input.json             staged input and consumption description
+  assignment.json        exact successful assignment and input binding
+/output/                 private writable result/workspace until quiescence
+  output.json            worker completion envelope, published last
+```
+
+Private scratch is runtime capacity, not a third generic artifact role. Explicit
+credential, command-exchange and private-context deliveries have separate closed
+capabilities; they are not arbitrary extra mounts selected by agent input.
+
+### Uniform worker response — owner selection 2026-12-04
+
+Every provider role, phase, continuation, retry and outcome MUST receive the
+identical instruction: “Write your response to /baton/out/response.json. State
+the outcome in JSON. List each attachment relative to /baton/out/, including the
+attachments/ prefix. For example, if you write /baton/out/attachments/notes.md,
+put "attachments": ["attachments/notes.md"] in response.json. If you have no
+files, use "attachments": []. Do not embed file contents in JSON.” The response surface is
+distinct from the runner-authored completion envelope and the source workspace.
+The runtime MUST supply a private attempt-specific writable mount at `/baton/out`;
+retries MUST NOT inherit a prior response or attachments, even when they reuse
+the development line or provider context.
+
+One shared versioned definition MUST govern prompt rendering, provider adapters,
+collection and diagnostics. Readers MUST inspect the one declared response path,
+never search other filenames, source trees or provider transcripts for an answer.
+Missing, malformed, unsupported or oversized responses MUST produce actionable
+diagnostics naming that path and the failed requirement, with retained evidence.
+Referenced attachments MUST be canonical relative paths beneath `attachments/`,
+regular files reached without following symlinks, with at most 100 attachments
+per response, 1 MiB per attachment and 4 MiB across all attachments.
+The compact UTF-8 JSON manifest of file names and SHA-256 digests (including
+response.json) MUST fit in 60 KiB. Check this before opening any attachment so
+an oversized list produces a publishable hold bound to the response bytes.
+Collection MUST retain and bind the exact response and attachment bytes to
+their producing attempt before a typed
+outcome can be consumed. File contents belong in attachments, not JSON strings.
+
+Proposal, clarification/finding request, answer/escalation, review verdict,
+review uncertainty and unsuccessful outcomes remain distinct claims. The common
+surface grants no new authority: attribution, candidate binding, verification,
+writer cessation, custody and independent review remain required. Historical
+sealed results and their readers retain their original contracts and bytes;
+there is no automatic adoption or conversion of old files found elsewhere.
+Research receives one local submission tool in its otherwise tool-free provider profile. It may publish a bounded findings attachment or declare inability, using only the current attempt’s response directory. Source access remains read-only.
+
+MANUAL adoption of historical files remains separately parked. Rollout requires
+matching worker images and collector support; this selection does not authorize
+a live field deployment.
+
+**ART-2.** The host validates generic shape, containment, identity and integrity.
+It does not interpret payload instructions, run Git, clone source, choose a base,
+or understand artifact semantics. A source stager/worker/driver owns those tasks.
+For nominated source mounts the core manager MUST NOT walk, copy or hash the
+source tree. The selected source contract must state how the exact accepted input
+is fixed; a read-only bind mount alone does not make a host-mutating source immutable.
+
+**ART-3.** Compose the input and assignment manifests before exposing the root,
+and prove their binding before runtime effects. The input digest fixed before the
+claim is not rewritten after claim. The post-claim assignment manifest conveys
+the minted generation; a path or environment string cannot substitute for it.
+Preparing/digesting the pre-claim input manifest in memory is distinct from
+installing it in a governed filesystem root. Installation/staging follows TOK-7
+and HOST-1: the host stages these files before launch, after the required claim.
+It must not become a pre-claim task launch.
+
+**ART-4.** A development line may retain one private disk-backed workspace across
+serial correction attempts. At most one writer owns it. Review receives an exact
+immutable/read-only checkpoint after confirmed outgoing-container termination;
+review output is separately writable. No whole-tree copy is required merely to
+change roles, and no writable attachment may coexist with review of that mutable
+line. V12 does not use live-container mount detach as the handoff proof.
+
+**ART-5.** Validate object identity and containment, not path spelling alone.
+Reject unsupported file types, symlink/traversal escapes, substituted roots and
+overlapping mounts under the selected profile. Resource identity checks and
+filesystem inspection occur outside transactions under the token contract.
+Free-space estimates or declared capacity must not be advertised as enforced quotas.
+
+**ART-6.** The worker publishes its completion envelope last, atomically, naming
+declared result paths and generic digests. Required artifacts must actually exist.
+A commit/hash/URI without retained resolvable content is not a durable result.
+Partial publication is incomplete even if a filename exists or the process exits 0.
+
+**ART-7. Execution completion is not output acceptance.** After confirmed
+producer-container termination, record its execution status and workspace locator
+in trusted control state, preserve existing files and release execution ownership.
+No result/permission/digest scan, normalization receipt, retention copy or helper
+launch is required for this transition. Do not claim output bytes were validated,
+retained as an accepted artifact or approved merely because the container exited.
+
+The human integrator or independently selected reviewer/consumer later checks
+required output, access, identity, declared digests and fitness for its intended
+use. Any accepted-result record must bind the actual inspected candidate and
+support its claims; missing/inaccessible/invalid output fails that consumption or
+acceptance, not the already-proven execution termination. ART-6's publication
+contract and independent review requirements apply to claiming a valid result,
+not to releasing the execution gate. Preserve material from writable reuse while
+it is offered for inspection. This owner selection supersedes earlier ART-7
+requirements for proactive host output validation at completion as well as
+mandatory maintenance-container retention.
+
+Owner clarification 2026-11-25 — phase ending and substantive judgment:
+An observed invocation or phase ending is an execution fact, not an equivalent
+of task-success exit code zero. Provider exit codes and structured terminal
+signals MAY describe execution; they MUST NOT establish substantive task success.
+Generated prose, activity-event types and inferred model status MUST NOT decide
+whether the work satisfies its objective. Adapters MUST NOT require a catalogue
+of ordinary editing/tool activity events merely to recognize that execution ended.
+The worker's disposition is a claim, not the review verdict.
+
+After the existing handoff, containment, identity, attribution and custody checks,
+the independent reviewer MUST inspect the exact retained artifacts and relevant
+verification evidence and judge them against the task. If that judgment is
+uncertain, the reviewer MUST send the uncertainty and evidence to the operator
+for decision rather than guessing acceptance. Missing or invalid artifacts and
+explicit execution/protocol faults remain recorded honestly; this rule does not
+waive structural checks or turn a timeout, reroute or verification failure into
+success. A reviewer verdict likewise requires validation and binding to the
+reviewed candidate; review-phase termination alone is not acceptance.
+See the [owner clarification](../../work/records/2026/11/finding-v12-native-provider-selection/evidence/phase-ending-owner-ruling/RULING.md).
+
+**ART-8.** Normal result publication occurs under the appropriate live generation
+and ending contract. Revoked/late output is retained or quarantined as evidence;
+it is not published on behalf of a dead assignment. A later authorized consumer
+may explicitly adopt useful evidence without pretending the old execution succeeded.
+
+**ART-9.** Retention decisions distinguish accepted candidates, rejected revisions,
+partial output, logs, private context and disposable scratch. Preserve existing
+output and immutable historical evidence; execution-gate release does not authorize
+deletion or overwrite. Any later deletion/copy/reset is a separately selected
+operation with exact resource and retention authority. It is not required for
+Job completion, and no automatic maintenance container is selected for it.
+A digest by itself is not a recovery backup.
+
+## 9. Context reuse and correction continuity
+
+**CTX-1.** Provider conversation, process, container, attempt and writable workspace
+are separate lifetimes. V12 preserves qualified conversation state and the private
+workspace across handoffs, while the outgoing container/process stops and the
+next execution restores that state. Keeping the live process across a mount
+detach/reattach is deferred; required context reuse remains a v12 deliverable.
+
+**CTX-2.** A reusable context is bound to the actual producer, purpose, Job/Work
+line, provider/model/profile and protected context identity. Reuse must be backed
+by supported provider evidence. A requested session ID or copied log is not proof
+that the provider resumed the intended conversation.
+
+**CTX-3.** Admit only one mutable use of a context. Before restoration, positively
+confirm termination of the previous container and settle its use. Preserve immutable context
+generations outside worker mounts; expose only the new use's private working state.
+Fresh attempts retain fresh execution identities even when they reuse conversation.
+Never overwrite the sole accepted context generation during a correction. Stopping
+a container MUST NOT erase the sole reusable context or private workspace. A failed
+or incomplete final save must remain an explicit recovery condition; do not claim
+successful reuse by silently starting a fresh conversation.
+
+**CTX-4.** Restore context only with its corresponding retained workspace/checkpoint
+and actual correction handoff. Compare the expected generation, profile, principal,
+source and result provenance. Unknown previous invocation, replaced resource,
+missing generation or incompatible profile must refuse explicitly. Do not silently
+start fresh while claiming reuse worked.
+
+**CTX-5.** Private conversation state is protected custody, not an ordinary artifact
+for reviewers or public logs. Retention uses a qualified positive inclusion contract
+that excludes credentials. Do not copy an entire provider HOME or infer private
+state layout from an unrelated CLI mode. Reviewers get the candidate and selected
+evidence, not the producer's mutable context.
+
+**CTX-6.** Routine in-scope review corrections proceed to implementation with the
+exact verdict and candidate checkpoint; accepted delivery returns to the owner.
+Concrete product/scope decisions return to the owner without fabricating acceptance.
+Explicit owner sequencing can override the ordinary next route. Voluntary turn end
+or partial progress does not create a new approval requirement.
+
+**CTX-7.** Before supported compaction or context replacement, persist a concise
+continuation checkpoint: accepted facts, remaining outcome, exact owned paths,
+candidate/evidence, current token/runtime/claim and pending obligations. Never reset
+an active context or launch a duplicate consumer to obtain more room. Ordinary
+end-of-turn is not evidence of provider exhaustion.
+
+## 10. Scheduling, parallelism and dependencies
+
+**SCH-1.** Submission pins one normalized Job contract: objective, inputs, scope,
+stage requirements, worker capabilities, limits, test expectations and terminal
+policy. Same submission identity replays exactly; changed intent requires a new
+explicit revision/operation. Mutable configuration must not reinterpret active Jobs.
+
+**SCH-1a. Versioned template creation (owner 2026-10-24).** Ordinary Job creation
+MUST accept an explicit template selection, task, source, scope, acceptance
+criteria and permitted explicit overrides. Resolve, record and show the exact
+template version and resolved selection. A configured default may save typing
+but MUST NOT hide that selection or reinterpret an already submitted Job.
+The reusable template defines stages/roles, dependencies and consumed results,
+input/output contracts including candidate, verification evidence and review
+findings, completion/correction/failure rules, and default execution/verification
+limits with permitted overrides. Start with implementation followed by independent
+review, not a general workflow framework. Deployment supplies workers, credentials
+and capacity; these are not operator-authored per-Job manifests.
+
+The Job manager owns validation and admission of the instantiated workflow through
+the existing owning APIs. The CLI requests the operation and reports its result.
+Ordinary creation MUST NOT require operator-authored manifests or bespoke launch
+packets, nor duplicate admission, uniqueness or recovery in a helper. Preserve
+source/result provenance, independent review and the resolved limits. SCH-1,
+DB-3 through DB-7, REC-7 and OBS-0/OBS-0a continue to apply. This extends SCH-1;
+it does not authorize live execution, deployment or authority cutover. Decision:
+[template-first creation](../../work/records/2026/10/finding-v12-development-coordination-pilot/FINDING.md#2026-10-24t003647z--template-based-job-creation-follows-accepted-retry).
+
+**Creation on a serving instance (owner 2026-11-26).** The same ordinary
+creation command MUST work whether or not the instance's manager is serving.
+While it serves, that manager is the instance's sole owner: the command MUST
+durably record the request without taking manager ownership or performing any
+creation effect, and the serving manager MUST perform it through the same owning
+APIs, record the answer or the typed refusal, and serve the created Job without a
+restart. By default the command waits up to 30 seconds for the answer; it MAY be
+told to return once the request is recorded. A request not yet answered MUST be
+reported as pending with its request identity, and repeating the same request
+MUST report its status without creating a second Job or Work. Running and stopped
+managers MUST honor one durable intent: a recorded request reserves its Job
+identity before any creation effect, so a different request under that identity
+is refused before anything is created, and the recorded request still recovers
+exactly one Job and one Work with the same receipt. Every ordinary Job
+MUST be created under its own Work, so independent Jobs never share a claim; Jobs
+created earlier keep the Work they recorded. Decision:
+[submission while serving](../../work/records/2026/11/finding-v12-submission-while-serving/FINDING.md).
+
+**Development role-contract admission (owner 2026-10-28).**
+A versioned development template MUST bind its supported task/source and
+role-specific consumed and produced result contracts, including concrete output
+declarations and results required for successful stage consumption. Before fresh
+creation effects, the Job manager MUST validate that contract against trusted,
+versioned capabilities of the installed role adapters and the actual composed
+inputs. The selected contract and capabilities MUST be retained with the Job's
+resolved provenance and checked against the selected execution before dispatch.
+Unsupported or changed contracts MUST refuse without silently reinterpreting
+admitted Jobs. Shared optional declarations MUST NOT waive role-required result
+validation. This compatibility validation uses closed data and owning APIs,
+without provider imports into the generic host or external callbacks inside
+database transactions. Job-scoped identity and per-execution runtime identity
+remain distinct; execution cessation is not result acceptance.
+Decision: [selected admission contract](../../work/records/2026/10/finding-v12-workflow-fragility-assessment/findings/finding-template-adapter-admission-plan/FINDING.md).
+
+**Ordinary creation while serving (owner 2026-10-28, W371075).**
+Ordinary creation MUST work while the single instance manager serves, through
+shared direct/queued admission ownership. Before new admission effects, retain
+the complete owned request and its validated immutable selected contract and
+configuration snapshot. Direct and queued entrypoints share eligibility, replay
+and permanent retirement of pending request identities; a retired identity MUST
+NOT later execute. A wait timeout does not cancel the request. Partial creation
+effects recover under their original identities and selections rather than
+rederiving changed defaults. Admission, configuration publication and dispatch
+use a common ownership fence; while serving, configuration changes are limited
+to unrelated additive Job bindings that preserve existing selections. HOST-8's
+single-manager exclusion and the role-contract checks above remain required.
+This development targets fresh supported schemas, with no migration or
+backward-compatibility work; replay and identity safety within the supported
+schema remain mandatory. Decision: [joined startup ruling](../../work/records/2026/10/finding-v12-workflow-fragility-assessment/findings/finding-routine-startup-prerequisites-plan/FINDING.md).
+
+**SCH-2.** Persistent scheduling advances eligible stages without a human manually
+driving each ordinary handoff. Admission reserves real principal capacity and checks
+stage gates atomically. Capacity uncertainty remains occupied; liveness timeout
+alone cannot release it. Unrelated healthy Jobs remain observable and can progress
+when one Job is held.
+
+**SCH-2m. Owner-paced MANUAL Jobs (owner 2026-11-25).** The operator may opt a Job into MANUAL advancement. Each named phase needs its own durable explicit selection before admission. Only ready phases may be selected. Concurrent independent selections are permitted within existing capacity and isolation boundaries. A new selection cannot arise from predecessor completion or manager restart. The Job wall budget counts the union of intervals beginning at selection, including capacity waits. End each interval at the attempt’s verifiable frozen-result time when available, otherwise at settlement. An authenticated owner can finish a held phase by Job and phase name with success or failure. Preserve the worker evidence and record the authenticated identity on the final decision. After final disposition and confirmation that the same attempt’s runtime stopped, return its worker capacity automatically while retaining the evidence and decision. Replay an exact retry and refuse a conflicting decision. On explicit closure show MANUAL · CLOSED with counts of completed, failed and never-selected phases. Intervals with no outstanding selection cost zero. Restart preserves charged time, active selections and attempt identity. Provider, phase and verification limits still apply. Publish mode and open/closed state beside the Job headline. Display each phase's actual progress, dependencies and retained results. An open idle Job remains on the operator's to-do list, including when all planned phases have finished. Permit further scoped assignments and require explicit owner closure. Routine idle waiting does not require an owner decision item. The first MANUAL assignment contract is report-only research over pinned, scoped inputs. Completion retains the findings and attempt evidence. Closing a Job settles no outstanding selection and preserves unselected phases as unrun. See the [owner ruling](../../work/records/2026/11/finding-v12-owner-paced-manual-jobs/FINDING.md).
+
+**Ordinary Job manual takeover (owner selection 2026-11-30).** The authenticated
+owner may take manual control of an ordinary Job on the same UUID and Work,
+including an ended failed Job. Acknowledgment durably fences automatic phase
+admission across dispatch races and manager restart. Identify attempts whose
+admission has already started and allow those exact attempts to finish. Each
+later phase requires an explicit owner selection, with optional instructions.
+Preserve phase outcomes, evidence, independent review requirements and receipts;
+takeover neither supplies acceptance nor rewrites the original failure. Show the
+control mode on reads. Takeover alone does not close the Job. The separately
+selected early-closure Work depends on takeover and provides explicit closure
+with an owner comment. Existing ordinary execution limits and safety gates still
+apply; takeover does not convert the Job into a research-only MANUAL container.
+
+**MANUAL phase direction (owner 2026-12-05).** This work takes priority now;
+waiting for the nine-worker pool is superseded. An authenticated owner MUST be
+able to give one reason/message, exact retained candidate and externally obtained
+verification evidence, and select the next declared phase and eligible provider
+on the same Job. A held verification-failed implementation may advance directly
+to substantive independent review without another implementation or analyst turn.
+The manager validates attempt, base/head, retained bytes, command, evidence digest,
+producer attribution, settled runtime and writer exclusion before admitting review.
+External evidence is explicitly owner-supplied, never adapter-observed verification
+or independent acceptance. Preserve its supplier, original failure and candidate,
+owner reason, and all prior receipts. A prepared correction remains attributed input;
+it never silently changes the candidate covered by verification. Exact operation
+replay returns the original result; stale or conflicting inputs refuse actionably.
+Provider selection cannot waive role eligibility, immutable profiles, principal
+separation or review independence. Normal Docker execution and custody apply.
+An open Job under manual control has MANUAL as its headline, with failed phases
+still visible. Owner closure is distinct from successful integration. This extends
+ART-8 and REC-8 for explicit owner adoption; automatic recovery remains unchanged.
+Decision record: [manual direction](../../work/records/2026/12/finding-v12-manual-phase-direction).
+
+**Ordinary Job owner closure (owner selection 2026-12-01).** Early closure
+requires an explicit existing manual takeover; direct closure of an automatic
+Job refuses without effects. The authenticated owner may close the same Job UUID
+and Work with a nonblank comment once execution and runtime cleanup have ended,
+including failed implementation with review never started. Persist the exact
+comment, owner and timestamp separately from original outcomes and receipts.
+Exact replay returns that receipt; conflicting reuse refuses. Closure fences
+future dispatch and owner phase starts across restart and scheduling races.
+Show closure alongside execution history and make it eligible for the separate
+archive/restore visibility actions. Existing MANUAL Jobs retain their lifecycle.
+
+**SCH-2n. Owner approval of a reviewed design.** Select the design-to-code workflow by frozen template version at Job creation. It carries design, independent design review, owner approval, code implementation and independent code review with correction. Existing ordinary template versions retain their bytes and outcomes. Only an opted-in Job with a matching accepted design verdict shows “Awaiting design approval” and the reviewed revision.
+
+Through v12, show the proposed implementation assignment and accept approval from the authenticated owner. Bind the Job and its Work, design checkpoint, head and tree, exact accepted independent verdict ID for that design, owner identity, implementation work scope, test scope and verification, and the ID and content digest of each active owner ruling. Commit the receipt and one pending continuation together in a single Job Store transaction. The decision identity is the Job and the continuation’s approval epoch, which starts at zero. The rest of the binding is the decision’s content. Only an authenticated owner request reaches the lookup, which runs in this order. An existing decision under that identity with identical content returns its original receipt and leaves launch eligibility unchanged, even after its epoch is superseded. Different content under an existing identity refuses and names the recorded decision. With no decision recorded under that identity, a stale or unknown epoch refuses. Otherwise refuse a stale design revision, a foreign or unaccepted verdict, or a ruling digest that is no longer current; else commit, rechecking the epoch inside the transaction. No refusal changes a receipt, the epoch or eligibility.
+
+Deliver the approved design bytes, scope, verification and frozen ruling snapshot to the code worker. New rulings arrive through the inbox. Before launch, invalidation follows the recorded replacement chain from each ruling message bound by the latest approval. The chain is that message, the message recorded as replacing it, the message replacing that one, and so on. Each recorded replacement or withdrawal event on a chain advances the epoch once and holds dispatch until a fresh owner approval at the new epoch binds the current snapshot. Identify an event by its recorded replacement or withdrawal message, not its text. Replaying or redelivering an event, including after restart, returns the recorded hold without advancing the epoch again. A ruling outside every chain is a new ruling delivered through the inbox. It does not advance the epoch, even if its text matches a bound ruling. For example, R0 binds message A0, B1 replaces A0, and A2 restores A0’s text by replacing B1. Each replacement advances the epoch once, leaving it at 2. A delayed approval for epoch 1 is refused at epoch 2. Replaying R0 returns R0 and keeps dispatch held. Only a fresh approval at epoch 2 binding A2 makes the continuation eligible. Launch authorization requires a committed approval at the current epoch whose bound rulings are all current. Retain every receipt and the same continuation. Replaying an earlier receipt cannot reinstate a superseded approval. After restart between approval commit and dispatch, the eligible continuation launches exactly one implementation attempt on the original Job and Work. Preserve the design verdict while the code candidate receives its own independent review. The owner retains integration authority. See the [owner ruling and acceptance case](../../work/records/2026/11/finding-v12-approved-design-continuation/FINDING.md).
+
+Owner amendment 2026-12-05 (finding-v12-manual-phase-direction): a native
+reviewer response MUST support up to and including 65,536 UTF-8 bytes PER FIELD
+for both `body` (the answer) and `rationale`, simultaneously. The emitting
+adapter, manager validation, durable persistence/replay and continuation delivery
+MUST preserve both fields intact. Bounds apply to decoded UTF-8 text, not character
+counts or JSON escaping. Response instructions and field refusals MUST name the
+field and the inclusive 65,536-byte limit. Response transport envelopes MUST allow
+JSON escaping and metadata overhead for both fields together; unrelated request,
+evidence, escalation, attachment and other outcome limits remain unchanged.
+
+**SCH-2a. Native handoffs and discovery (owner 2026-11-20).** Configurable routing and ownership transitions are system-enforced; agents choose permitted destinations. Routine implementation, review and correction handoffs MUST NOT require a human courier or mandatory coordinator-agent intermediary. Durable Work/Job messages carry decisions, questions and candidate/evidence references; a message alone does not transfer execution ownership. Clarification requests, submission for review and requests for correction are distinct transitions. A clarification answer does not itself approve code or silently revise the specification.
+
+The first discovery slice permits an implementer to yield a retained candidate and continuation with a finding needing disposition, distinct from completion or failure. An authorized reviewer classifies it: continue within scope; record/link nonblocking Work and resume; record/link a blocking prerequisite and hold; or request an authorized design decision. Blocking disposition MUST coherently record the prerequisite relationship and dependency gate so the affected execution waits without losing its continuation. Only the required satisfying accepted outcome makes it eligible to resume; rejection or cancellation cannot silently satisfy that gate. Containment alone is not a dependency. Filing Work does not launch a Job. Retries/restarts preserve attribution, messages, dispositions and ownership without duplicate Work or effects. Existing cessation, admission, accepted-base and human integration requirements remain. Worker discovery initially returns through the worker/host protocol, not direct host-store access. See [owner decision](../../work/records/2026/11/finding-v12-native-agent-handoffs-discovery/FINDING.md).
+
+Owner clarification: ordinary pipeline transitions and design-resolvable questions MUST proceed without human relay or renewed confirmation. The responsible agent resolves them within accepted design and delegated authority. Escalate to the human only a concrete decision that those sources do not determine, or an explicitly reserved owner action, with evidence, options and a recommendation. Status remains observable without demanding acknowledgment. This does not transfer human Git ownership or expand selected execution authority.
+
+**SCH-3.** The intended useful parallel configuration supports at least two coder
+and two independent reviewer lanes. Smaller pools are valid configurations but
+do not prove that target. Contention on one resource serializes that resource;
+independent Jobs may share an immutable base and run concurrently.
+
+Owner selection, 2026-12-02 UTC. The Baton-v12 project pool target is nine distinct workers. Each of the codex-default, codex-pushcoin and Claude subscriptions backs one designer, one implementer and one reviewer per project. Design phases select from designers. Each worker has its own ID, context and serial execution capacity. Independent workers may execute concurrently on the same subscription. Smaller configured pools remain supported. [Decision record](../../work/records/2026/12/finding-v12-nine-project-workers-79800f5a/FINDING.md).
+
+Owner-approved nine-worker workflow, 2026-12-03 (reviewed design at
+`48abfea211309f18f67f053820ae671f371c1161`). `design-code/2` MUST declare
+separate design, design-review, implementation and code-review stages. Their
+assignment roles are design, review, implementation and review respectively.
+One independent sticky reviewer serves both phases; corrections retain the
+relevant producer and that reviewer. `design-code/1` remains the legacy workflow
+with one implementation assignment producing both design and code. New design
+Jobs without eligible designers wait or report missing eligibility, never fall
+back to implementation workers.
+
+Each worker MUST have a distinct canonical principal, private writable home,
+execution checkout and provider context. Context identity includes Authority,
+Job and exact worker; neither a subscription nor a phase transition permits
+sibling context inheritance. Review independence excludes every design, code
+and publication-recovery producer. Rank review diversity against the candidate
+being reviewed. With required diversity, code assignment MUST exclude the
+sticky reviewer's provider and wait if none qualifies. With preferred diversity,
+the existing reviewer remains assigned even if the code producer uses the same
+provider. Two Codex subscriptions never constitute provider diversity. Preserve
+accepted design verdicts, exact approved bytes, scopes, verification, rulings,
+epoch invalidation and exactly-once continuation across the phase boundary.
+
+**SCH-3a. First assignment and continuity (owner 2026-11-30).** At first assignment for a Job role, consider available project workers satisfying the Job’s allowed profiles and all hard independence requirements. For review, prefer a provider different from the implementer’s. Distinct subscriptions to the same provider count as one provider for this comparison. If only same-provider reviewers are available, select one when the Job permits it. A hard cross-provider requirement waits for a qualifying reviewer. Within the highest eligible rank, select the worker least recently given a new assignment, considering never-assigned workers first. Break an exact tie by ascending stable worker ID. Continuing an existing assignment does not count as a new assignment.
+
+
+Owner selection 2026-12-02: an unpinned Job MUST freeze its registered project
+source, starting revision and eligible role profiles independently of execution
+worker identity. Ordinary creation and parked-Work nomination MUST NOT require a
+worker name merely because several qualified workers exist. First dispatch MUST
+atomically reserve one available qualified project worker; all eligible workers
+busy means wait without taking an assignment. A worker's configured checkout is
+not the Job's input: delivery and private line materialization MUST use the exact
+frozen project source and revision, never an unrelated checkout with matching
+profile or commit bytes. Different workers may serve that input in distinct
+private workspaces. Keep hard independence, provider diversity, and recovery holds.
+Multiple distinct workers in a project may use the same provider or subscription;
+neither identity substitutes for worker ID. A sticky role retains that exact
+worker's context; sibling workers MUST NOT inherit or share it. Provider identity
+remains separate for diversity ranking.
+Explicit worker pins constrain first assignment. Authenticated owner reassignment
+after safe settlement changes execution selection without changing project input.
+
+Compatibility: existing sticky assignments remain authoritative. Existing queued
+Jobs with explicit worker pins retain those pins. Historical admissions without
+an explicit durable record of pool selection retain their original source-worker
+restriction; absence of a pin in ambiguous historical data MUST NOT be interpreted
+as permission to widen eligibility. Restart and exact creation retries reuse the
+recorded selection and frozen source, rather than deriving them from today's pool.
+
+Persist the chosen worker for that Job and role across handoffs, corrections and manager restarts. When the assigned worker is unavailable, the attempt waits until that worker is available or the authenticated owner explicitly reassigns the role. Execution capacity is serialized per worker. Independent workers may execute concurrently using the same subscription. Context restoration remains subject to CTX-2 and CTX-3.
+
+**SCH-4.** Dependencies name the stage they constrain: an outcome needed for all
+useful work, implementation eligibility, or later acceptance/integration. Planning
+may proceed ahead when its inputs are already valid. Recheck the gate at admission.
+Containment, filesystem ancestry or a role name cannot supply a dependency.
+
+**SCH-5.** A dependent Job that requires integrated predecessor changes waits for
+the accepted base containing those exact results. Producer termination or even
+technical review alone does not supply that base. Record omitted/rejected results
+honestly. Private retained directories are not implicit inputs for later Jobs.
+
+**SCH-6.** Pool/profile changes are explicit immutable configuration generations.
+Existing allocations keep their original identities and recovery obligations;
+new policy affects new admissions. After worker failure, offering the assigned role to another worker requires
+explicit owner reassignment under SCH-3a and safe resolution of the old offer or execution.
+
+A stopped instance may explicitly replace one configured provider worker’s image and CLI build while retaining its Jobs. Match the selected image’s installed adapter and entrypoint to the provider contract. New admissions for affected stages use the selected worker profile. Existing attempts remain bound to their original generation, and an interrupted replacement is safe to retry. A reserved or recovery-required allocation on the selected worker holds replacement before any write and identifies the stage and attempt to the operator. Other workers keep their configured images.
+
+## 11. Review, acceptance and integration
+
+**REV-1.** Verification, independent technical review, owner acceptance and target
+integration are separate acts, each tied to exact retained content and provenance.
+An agent's confidence, a passing exit status, or a green test subset cannot stand
+in for another act. Failed, absent and unrun tests remain visible.
+
+**REV-2.** An independent reviewer receives a frozen candidate, selected requirement
+and test contract, actual evidence and relevant history. It must not share the
+producer's mutable workspace/context. Compare actual worker/participant/principal
+identity; satisfy any explicitly selected provider/model separation. A verdict
+must enumerate limitations and bind the candidate digest/checkpoint it assessed.
+
+**REV-3.** A changes-requested result records concrete defects within the selected
+scope. Routine repairs may iterate directly. Materially distinct unstarted work
+becomes a separately selected bounded Job rather than an endless enlarged thread.
+Earlier review journals remain immutable; a changed candidate requires a new
+review disposition for those exact bytes.
+
+Native Codex review qualification (2026-11-30): a separately configured Codex
+worker MAY perform ordinary review on the same Job's exact frozen checkpoint,
+including a Codex-produced candidate when the frozen selection permits
+same-provider review. It MUST use a distinct participant/principal, allocation,
+review runtime profile, credential reference and fresh private context. Use the
+existing worker pool, review report, attribution and verdict owners; account
+names confer no capability. Declare and deliver the review role through the
+shared adapter policy and worker instructions. Configured-model attribution
+retains its stated limitations for both roles.
+
+Capacity pressure MUST NOT change frozen review requirements or installed
+selections. A Job bound to a provider-diverse reviewer remains ineligible for
+Codex reviewing Codex, even with a different subscription. Exact review profile
+eligibility and all hard identity/context separations remain mandatory. A pool's
+descriptive provider-diversity label is not a per-Job grant or a fallback policy.
+Deterministic qualification MUST exercise ordinary composition, worker protocol,
+checkpoint/verdict binding and actual allocation with Claude capacity occupied;
+live credentials, provider behavior and deployed image qualification remain
+separate operational selections.
+
+**REV-4.** The default delivered product is an independently reviewed PR-like
+proposal: actual retained artifact/commits, exact base, changed paths, test evidence,
+review and provenance. Hosting-service PR creation is optional. Completion means
+that the selected reviewed proposal is durably available, not silently merged.
+
+**REV-5.** Human plus copilot may inspect and combine proposals. In this project
+Slawomir alone owns the canonical Git index, commits, branches and mainline changes.
+Certified isolated Git workers may create their own private output commits when
+their Job contract permits; that does not authorize host repository Git mutations.
+
+**REV-6.** An integration Job is optional ordinary isolated work: consume selected
+proposals against a named base, resolve the specified conflicts, verify and return
+a new proposal for independent review and human acceptance. No permanent singleton
+integrator or automatic integration stage is required after every producer.
+Generic manager code remains Git-neutral.
+
+**REV-7.** Git-aware consumers use ordinary commit ancestry and preserved object
+transport. Producer model attribution is manager-bound provenance; Git names and
+trailers are useful display metadata, not authority. Import only reviewed content
+after checking base, target, path ownership and drift. Never improvise a correction
+while claiming it is the already-reviewed candidate.
+
+**REV-8.** Owner amendment 2026-11-28 (W386746, declined integration): for an
+ordinary Job whose accepted, importable candidate the owner deliberately does not
+import, the owner records a final `decline-integration` disposition bound to the
+Job, that accepted candidate and the owner's reason. It is final for the Job: one
+owner integration disposition per Job, either the integration receipt or the
+decline, never both. If `record-integration` and `decline-integration` race,
+exactly one succeeds; an identical retry returns the original receipt, also after
+restart, and a conflicting decision is refused naming the disposition that exists.
+Status, monitor and TUI show NOT INTEGRATED with the candidate and reason, also
+with every service stopped. The accepted review, its verdict and the candidate
+stay readable; no stage, attempt, line, custody or verdict changes.
+
+**REV-9.** Owner ruling 2026-11-30 (VCS-independent ordinary Job integration):
+`record-integration` and DONE remain the owner operation and resulting status.
+The Job manager binds the current exact accepted verdict/candidate to a selected
+opaque target identity/revision and proof issued by its configured trusted adapter.
+Caller-asserted proof is not evidence. Repository object syntax, commands,
+ancestry and delta semantics belong inside that adapter. Existing Git exact-tree
+receipts, CLI usage, old data and exact retries remain compatible. A native
+non-Git proof can use opaque references without introducing a production backend.
+
+For Git advanced-target proof, retained trusted evidence establishes immutable
+reviewed base/candidate, possibly in a different repository. The selected branch
+must list the named target revision. Owner-approved correction 2026-12-01:
+whole-file preimages may differ only for regular text files with unchanged mode
+and type, where every exact reviewed change has uniquely located unchanged
+context and intervening edits are provably disjoint. Overlap, missing or ambiguous
+context and drifted binary/mode/type preimages MUST refuse. Otherwise the adapter
+verifies unchanged whole-file preimages, exact additions/removals/modes/content
+and preservation of all unrelated target content by comparing the reconstructed complete result
+to the actual target. Unsupported or ambiguous histories refuse without a receipt.
+The operation never mutates the target repository or performs merge automation.
+One final disposition, owner authentication and byte-identical replay after restart
+continue to apply.
+
+### Carrying reviewed work to a newer base (owner ruling 2026-12-01)
+
+**CARRY-1, CARRY-2.** Development-line bases are immutable. Only the authenticated owner may select a successor Work and Job on an exact upstream revision. A worker may request a carry. The predecessor retains its line, custody, checkpoints and verdicts.
+
+**CARRY-3, CARRY-4.** Carry only a frozen checkpoint with exact base, head and tree, while the predecessor has no running attempt. The successor starts at the selected upstream revision. Its first commit contains the carried change with recorded provenance. Final review covers the entire delta above that upstream base.
+
+**CARRY-3 extension and CARRY-8 disposition (owner ruling 2026-12-06).** A settled predecessor attempt may also supply an exact recoverable Git commit when its proposal was never sealed. Bind the Work, Job, producing attempt, base, head and tree and supply the commit as unreviewed input. The derived Work has its own stable ID. Its worker may resolve port conflicts on the selected base. The resulting delta requires verification and independent review. Keep the predecessor open until a durable takeover receipt establishes admission of the derived Job on that base and availability of the exact carried input to its worker. Then record the predecessor as DISMISSED with a link to the derived Work. Replay converges on the same successor and disposition.
+
+**CARRY-7.** Reuse of an approval or verdict requires byte identity of the carried material it certified and a recorded justification. A doc-only design always qualifies. Changed material requires fresh approval or review.
+
+**CARRY-9.** Bind a stable owner operation ID to the actor, predecessor Job, Work, line and checkpoint, successor base, delta and bundle digests, port outcome and approval reuse. Exact replay returns the original receipt, conflicting reuse refuses, and recovery converges on one successor. [Owner carry decision](../../work/records/2026/12/finding-v12-work-carry-over/FINDING.md).
+
+## 12. Failure, cancellation and recovery
+
+**REC-1.** Keep workflow, runtime, permission, provider invocation, artifact,
+verification, review and cleanup axes separate. A failed Job may still own a live
+container. A stopped container may have an unresolved result. A retained reviewed
+candidate may still have cleanup owed. Status must show these combinations.
+
+**REC-2.** Cancellation revokes the exact assignment/permission and installs the
+required exclusion gate. Docker termination and positive absence discharge physical
+ownership. Workflow claim release and resource/capacity release are not equivalent;
+no next conflicting execution bypasses unresolved runtime or launch uncertainty.
+
+**REC-3.** Every external-effect boundary has durable before/after intent and a
+defined recovery observation: before launch, after possible launch with lost reply,
+before dispatch, after receipt with unknown provider outcome, during freeze,
+during retention, after verdict, during handoff, and during cleanup. The plan must
+show how restart resumes or holds each cut without repeating an uncertain effect.
+
+**REC-4.** A stopped executor can leave partial effects. After cessation, reset or
+repair acts under new explicit exclusive authority and a known recovery input;
+it does not clear all holds or erase original evidence. “Unknown” is an actionable
+state with exact operation/resource references, not a synonym for “safe to retry”.
+
+**REC-5.** Reattach only supported exact executions. Otherwise use a fresh isolated
+attempt from known inputs after exclusion, preserving earlier output and context
+evidence. Lost transport does not authorize a second provider turn or automatic
+session re-prompt. Fresh recovery remains supported alongside context reuse.
+
+**REC-6.** Endings are owed durable work: quiescence, result disposition, freeze,
+intake, retention, authorized routing and cleanup. Their exact ordering follows
+the selected normal or cancellation contract. A partial ending cannot manufacture
+a passed review or erase an allocation. Each substep has its own stable replay.
+
+Owner decision 2026-11-26 (W386413): each Job has a durable default thread named main, with stable identity and implicit selection in ordinary clients. Notes carry no scheduling effect. An owner reply identifies one open request, its Job, phase and checkpoint. Clients can record and read the reply with instance services stopped. The manager reconciles that answer once across retries and restarts, delivering it to the requesting phase; other requests remain open. Status exposes outstanding owner questions, and clients use the same library API. [Decision and field case](../../work/records/2026/11/finding-v12-job-main-thread/FINDING.md).
+
+Owner amendment 2026-11-26 (M386423, worker inbox): a native worker of either provider reads its own Job's main thread through one provider-independent, Job-scoped read interface backed by the shared library API. Phase start delivers the relevant main-thread entries and the last sequence delivered. During the same turn the worker can fetch entries after a sequence without a restart, and its delivered instructions tell it to check before handing off a candidate or verdict. Entries posted later remain available to the next attempt. The interface never exposes another Job's thread, Authority or control-plane state. The last sequence fetched by each attempt is recorded and shown in status and TUI as delivery evidence only; it implies neither comprehension nor action. Notes keep no scheduling effect; targeted owner answers keep the W386413 semantics. [Ruling](../../work/records/2026/11/finding-v12-job-main-thread/FINDING.md).
+
+Owner amendment 2026-11-26 (M386442, inbox publication order): inbox sequences follow first-publication order within each Job. Gaps are valid; a store-wide counter is fine. Once sequence N is visible, no entry for that Job may later become visible at or below N. Retries reuse the original sequence. Each attempt fetches its own Job after its cursor. Keep existing main-thread display order. [Ruling](../../work/records/2026/11/finding-v12-job-main-thread/FINDING.md).
+
+Owner amendment 2026-11-27 (W386530, standing rulings): a Job-scoped owner ruling stays available to every later implementation and review attempt of that Job until the owner supersedes it. Resuming a held attempt is a separate matter: only a targeted owner answer to the matching request, phase and checkpoint can do that. A standing ruling never resumes or releases anything by itself. Supersession is explicit. An owner ruling may name one or more earlier owner rulings of the same Job, each by its stable message ID. The named rulings stay readable as history and are marked superseded. Every other standing ruling stays active. A replacement should state the full rule that now applies. If active rulings conflict and no explicit replacement exists, the attempt asks the owner. Supersession alone has no scheduling effect. The owner can publish a standalone ruling or explicitly designate a targeted answer as standing. [Ruling](../../work/records/2026/11/finding-v12-job-main-thread/findings/finding-v12-owner-decision-continuity/FINDING.md).
+
+**REC-7. Manager-owned fresh-attempt admission (owner 2026-10-23).**
+Routine fresh-attempt retry MUST be a supported deterministic Job manager operation
+exposed through the CLI, without a model preparing the run. A new Job identity is
+permitted; preserve the selected Job specification and link the fresh execution to
+the prior failed attempt and its retained evidence. The manager MUST allocate or
+validate Job identity uniqueness atomically at its owning store boundary and own
+admission, replay and binding consistency. Compose Work authorization and host
+runtime/resource exclusion through their owning APIs under DB-3 through DB-5;
+this does not imply a cross-store transaction or transfer physical runtime facts
+to the scheduler. Unknown prior execution must not permit conflicting effects.
+The CLI requests the operation and reports its outcome. Script-side prechecks
+cannot substitute for manager enforcement or require copied/directly inspected
+live databases. Resolve current credentials through the supported launch boundary.
+Reuse installed configuration; no per-retry installation or bespoke packet is
+required. This supersedes completing a pilot script's duplicate admission checks
+before implementing the manager operation. Exact syntax is an implementation
+choice; preserve deterministic verification and independent acceptance.
+
+**REC-8. Retained verification-failure recovery (owner 2026-11-22).**
+A failed required verification with successful provider output and a validated
+retained candidate MUST produce one attributable analysis per execution failure
+and an owner-facing diagnosis, options and decision item. The analysis role uses
+declared worker/profile configuration, without binding the role to a provider
+or model, and may inspect evidence and author its report;
+it cannot change the candidate, verifier or execution, or authorize recovery.
+Analysis failure, expiry or cancellation retains partial evidence and goes directly to the owner, without
+automatic retry or recursive analysis. Duplicate ending delivery is not a new
+failure and MUST NOT create another analysis or decision item.
+
+A candidate failing identity or digest validation MUST be reported and is not
+recovery input. Verification output MUST NOT become a new candidate.
+
+The owner approves the exact verifier correction and independent review scope
+against the retained candidate identity and digest. For the same Work and scope,
+the manager MUST admit a fresh isolated verification attempt in the original
+Job under its existing nomination. Preserve the original task, failed attempt,
+candidate and historical evidence. Implementation is never redispatched by this
+operation. Successful verification hands the same candidate and attributable
+evidence to independent substantive review automatically. Before advancing
+review, the manager MUST confirm that the verification attempt, candidate and
+approved request are still current for this action. A superseded result remains
+in history. Unrelated comments and priority changes do not invalidate the result.
+Renewed verification failure produces one new analysis and owner item. A further
+attempt requires a new owner decision.
+
+When an earlier recovery already reserved a successor Job identity for the same
+decision, reconcile the existing intent before admission. If the reservation
+has produced no admission or launch and competing effects have been excluded,
+consume the existing approval on the original Job and durably retire the old
+reservation from dispatch. Restart and replay MUST converge on one verification
+attempt and one review handoff. Unknown or already-started execution requires
+reconciliation before the manager can launch another verifier.
+
+Expiry after successful verification but before review completion MUST preserve
+that evidence and hold an owner item, not trigger verification-failure analysis
+or automatic retry. The owner may authorize a new linked review-only execution
+against still-valid exact candidate/verification evidence. Neither implementation
+nor verification is repeated while that evidence remains valid; invalid or unknown
+evidence requires explicit disposition, not blind re-verification. Old deadlines
+remain unchanged. Analysis and recovery profiles MUST be owner-selected before
+use, with immutable identities/digests; the owner selects any subsequent change.
+
+Admission, effects and handoffs MUST preserve exact input/decision bindings and
+stable replay identities across restart, with intent before external effects.
+Compose authority, custody and runtime/resource exclusion through their owners
+under DB-3 through DB-5 and REC-1 through REC-6. Cancellation and unknown prior
+cessation cannot authorize conflicting execution. Persist explicit finite limits
+and clock origins for each new admission under LIM-5; do not reset or extend old
+admitted deadlines or silently change a phase plan. General exceptional-ending
+classification remains a separately delivered capability, not an expansion of
+this first verification-failure trigger.
+
+Decision record: [W9901 Stage 1 rulings](../../work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-team-hierarchy-shared-approvers/FINDING.md#owner-selected-stage-1-analysis-role--2026-11-22),
+including retained recovery, post-verification expiry and approved finite profiles. The [2026-12-05 owner decision on same-Job verification](../../work/records/2026/11/finding-v12-retained-recovery-verification/FINDING.md#2026-12-05--owner-decision-on-same-job-verification-recovery) supersedes the separate Job requirement for same-Work, same-scope verification.
+
+**REC-9. Owner-approved retained-output publication recovery.** After completed implementation fails at output publication, the owner MUST be able to inspect the failure and retained output, approve an exact corrective publication disposition, and resume publication, collection and independent substantive review without redispatching implementation. The original Job, accepted task identity, admitted inputs, terminal, deadlines and historical evidence MUST remain unchanged. A new linked recovery Job reuses the original open Work and effective scope, with fresh execution assignments and separately selected finite limits. It MUST NOT publish as the stopped producer or claim that the failed Job succeeded.
+
+The trust root is the original attempt output held by the host owner, resolved from that attempt and read through its owner under positive writer cessation and exclusion. Dossier or other copies MAY be used only after byte-for-byte agreement with that original is established. A missing, unreadable, substituted or unverifiable original MUST hold recovery; an agent-authored manifest or copied artifact MUST NOT become the sole trust root. Original bytes MUST be protected from writable reuse and delivered read-only to the new execution.
+
+The owner decision MUST bind the exact failed execution/command, candidate and output bytes, adapter-attributed producer verification and context, corrective output declaration, selected stages, profile identity/digest and reviewer requirements. Producer verification evidence is valid for reuse only when the adapter's command from the read-only task and exit status from process wait are attributable to the exact candidate and context. It is producer evidence, NEVER independent acceptance. Reuse means the recovery pipeline does not repeat that producer verifier. The substantive reviewer MUST still perform required independent verification and investigation, including tests, under the selected command and invocation limits.
+
+The manager MUST validate owner authority, exact evidence, positive cessation and resource exclusion through their respective owning APIs. A separately selected deterministic publication worker uses no provider and invokes neither implementation nor the producer verifier. It adopts exact retained bytes under its own fresh assignment and declaration, preserving original producer and recovery provenance. Normal completion, custody and collection checks apply to this new execution. Review MUST remain non-runnable until attributable publication custody and the exact candidate handoff are validated; it MUST then proceed automatically to the configured independent substantive reviewer. Structural checks or reused producer evidence MUST NOT establish acceptance.
+
+Admission and all effects MUST have stable replay identities, durable intent and defined restart reconciliation. Cancellation, expired authority, uncertain cessation, invalid or unknown evidence MUST prevent new conflicting effects and be reported explicitly. Old clocks MUST NOT reset. Failed/expired recovery retains evidence and returns an owner item without automatic retry or recursive analysis. Status MUST distinguish original failure, recovery progress, custody and review outcome. ART-7 execution release remains independent of result acceptance; ART-8 explicit adoption, DB-3 through DB-5 and REC-1 through REC-6 continue to apply.
+
+Owner clarification (W385695, 2026-11-23): for this recovery only, the development-line owner MAY freeze the exact owner-approved recovered candidate as a review checkpoint for the original writer although that writer was never released, under a separately typed recovery fence. Required before the freeze: the original attempt's runtime is positively absent with settled cleanup, read through the control owner; no later writer was granted on the line; the line is still at the checkpoint that writer was granted on; the candidate head equals the approved original's and its base equals the line's declared base. The old writer is revoked in the same owner operation that establishes the fence and checkpoint, with atomic exclusion; a retry returns the same committed checkpoint without new effects. Unknown or conflicting evidence MUST hold. Checkpoint readers MUST validate this fence kind explicitly. The original failure and the existing Authority-side assignment ending are preserved; no producer disposition or success is fabricated. This adds one recovery proof beside ART-4's released-writer proof and does not weaken ordinary checkpoint rules.
+
+Decision record: [W385695 R1 approval](../../work/records/2026/11/finding-v12-output-publication-recovery/FINDING.md), section "2026-11-23 — owner approves R1 recovered line checkpoint (M385914)".
+
+Decision record: [W385695 consolidated owner selection](../../work/records/2026/11/finding-v12-output-publication-recovery/FINDING.md#consolidated-owner-selection--2026-11-22).
+
+**REC-10. A settled removal ends its episode (owner amendment 2026-11-28, W386766).**
+A settlement removal (`settlement-remove`) of a positively stopped attempt destroys
+its runtime and settles its cleanup; that episode is over and MUST NOT be offered,
+dispatched or reported as starting again, also across restart. An attempt with no
+readable exchange stays `starting` only while its runtime can still be coming up.
+Before the removal takes the attempt's exchange, the Worker Manager MUST retain the
+attempt-bound terminal facts when they are readable (ending, fault code, answered
+operations, disposition, manifest, command and sequence identity); first write wins
+and a replay never overwrites them. Known outcomes are preserved: a completed
+attempt stays completed. For a removal that predates this retention only what the
+product recorded is reported: `Stopped — runtime removed by settlement. Original
+ending unknown.` When a fault was retained, the phase shows that fault and the
+settlement reason. A recorded failure keeps FAILED priority, with the Job's
+cancellation shown separately, whatever the cancellation target history (an
+`ended-before-request` or a `ceased` target); a legacy unknown ending whose Job
+cancellation has completed reads CANCELLED. A removal is reported as done
+("Runtime removed by settlement") only once the attempt's runtime record confirms
+it: runtime `destroyed` with its cleanup settled. A removal that has only been
+declared shows the recorded runtime and cleanup state, and the attempt's current
+fault and runtime evidence stay visible (owner follow-up 2026-11-28, M386780). [Ruling](../../work/records/2026/11/finding-v12-settled-attempt-phase-state/FINDING.md).
+
+Owner amendment 2026-12-02: for the exact attempt and runtime ID, quiescent,
+destroyed or absent execution, or committed settlement/removal intent, fences
+dispatch as exceptional on ordinary sweeps and restart, including before the
+runtime state update. Missing exchange or uncertainty alone retains existing
+behavior; known outcomes and genuine startup remain unchanged. The reservation
+stays held until safe settlement. A dispatch refusal becomes historical only
+when cleanup is settled and its allocation released, including pre-amendment
+episodes; retain the refusal as history. The dispatch guard remains mandatory.
+
+### Standalone owner settlement — owner selection 2026-11-30
+
+The authenticated installed owner may request `manager settle-attempt` for a
+Job, declared phase and exact attempt, immediately and while the manager serves.
+Eligibility follows execution facts for any phase, including an answered `unable`
+review with sealed evidence, no accepted verdict, an exited exact container and
+an outstanding unexpired token. Settlement MUST prove exact termination, retire
+the stopped runtime through the engine, verify absence and writer exclusion,
+preserve terminal facts and sealed evidence, and return the exact token before
+releasing its reservation. Missing proof MUST name the failing check and retain
+the reservation. Recovery-required allocations and provider health/eligibility
+holds remain separate and MUST NOT be cleared by settlement.
+
+The action MUST journal attributable intent and a durable receipt. Exact retries,
+concurrent callers and interruption/restart converge without duplicate effects
+or release of a later assignment. It MUST NOT choose a verdict, alter prior phase
+outcomes, reopen/start a phase, cancel a Job or discard evidence. A later deliberate
+`start-phase` remains a separate owner operation. This extends the stopped and
+already-absent settlement paths; token expiry and manager shutdown are not
+prerequisites for this action.
+
+### Ended-attempt writer proof — owner selection 2026-12-01
+
+The approved [carried design](ENDED-ATTEMPT-WRITER-PROOF.md) and
+[binding addendum](ENDED-ATTEMPT-WRITER-PROOF-ADDENDUM.md) target base
+`81f018fd19abfcd9a16454ee44f5542ff09c47e7`. Owner ruling
+`main.ruling:515f209aa19cba969e5f0469e5904cdded1b57054dd2e4dee2525d6ea791469f`
+applies C1–C3. Claude uses `mounted-readonly`; Codex uses `seeded-retained`.
+Fresh Claude launches MUST deliver refreshed credentials read-only at the consumer
+path without copying credentials into the writable home.
+
+For this explicit recovery path, absence means no surviving writer an untrusted
+actor could construct under SEC-1. All containers, including stopped, foreign and
+lost-create containers, MUST be inventoried. Physical aliases and prospective
+missing tails count. Baton-labelled writable mounts MUST resolve fully. Only an
+unlabelled mount beneath physically checked all-root-owned ancestry with no
+effective group/other write access may receive the administrator-controlled
+classification; inaccessible protected roots never qualify. Unknown metadata,
+ACLs, accounts, topology, inventory or attribution MUST hold.
+
+The selected profile is a systemd-managed local Linux host Docker service.
+The manager UID MUST be able to observe bounded systemd MainPID, executable,
+active/sub-state and socket Listen projections, world-readable process status,
+and public Unix/TCP listener tables. Packaged preflight MUST verify this prerequisite
+as that UID; configuration alone is not evidence. Root-owned dockerd status,
+root-owned sockets under root-only ancestry, the host service projection, matching
+pinned engine identity and physically resolved engine-root backing establish
+profile correspondence. Ptrace-gated executable, descriptor and namespace links
+are not prerequisites. Configured daemon hosts and socket-unit listeners MUST
+account for every pinned endpoint. Configured TCP endpoints, missing listeners,
+and unaccounted observed listeners at configured/engine locations hold. This
+proves no configured TCP endpoint, not absence of hidden root-created endpoints.
+Unavailable projections mean an unsupported profile and unknown proof. Simulated
+metadata tests do not establish actual unprivileged host observability.
+The host context check MUST compare bounded, nonempty mountinfo projections
+(including mount IDs and roots) for the manager, PID 1 and dockerd, and require
+initial identity UID maps for all three, before and after observation. Differences,
+unreadable evidence or changes hold. Retain only the projection digest. Matching
+mountinfo corroborates the qualified host-context assumption; it is not a general
+proof of namespace identity or protection against administrator substitution.
+An active socket unit may be listening or running. API endpoints MUST be derived
+from the closed service/socket/daemon configuration and corroborated by physical
+socket and listener observations. A runtime-directory prefix alone never exempts
+an API endpoint. Unrelated listeners, including internal Docker sockets not named
+by that configuration, are not API endpoints merely because of their names;
+unpinned docker*.sock alternatives in an endpoint directory still hold.
+Local `files` and stock `files systemd` NSS are supported only with successful
+account/group enumeration, per-account effective group lookup and process access
+checks. Other or incomplete lookup evidence holds. These bounded observations
+remain subject to the qualified local-host and trusted-administrator assumptions.
+
+Versioned administrator-owned configuration pins engine identities, endpoints,
+managed roots and trusted administrator identities. Bounded unprivileged metadata
+observation MUST check daemon listeners, socket ownership, permissions and ACLs,
+accounts and effective process memberships, context overrides, and socket exposure
+through all container mounts (including read-only and parent-directory aliases).
+Projected metadata only may be retained; no raw process arguments, environments,
+service files, inspect documents, secrets or recursive endpoint discovery. An
+endpoint manifest is a checked trust assumption, not an attestation. Unsupported,
+inaccessible or incomplete observations MUST hold without privilege escalation.
+
+Actual launch mounts define physical reservation and reuse domains, including
+nested writable provider directories and read-only single-file credential binds.
+Intentional nesting within one attempt is allowed; cross-attempt writable overlap
+is fenced atomically before preparation and create, surviving restart and uncertain
+launches. Inherited regions require a fresh proof before preparation, followed by
+applicable custody checks. Historical release evidence never authorizes reuse.
+Fresh endpoint/inventory/root evidence and exact runtime absence are required
+immediately before cleanup commitment. Observed changes invalidate uncommitted
+proof; interrupted proof is repeated. Disjoint Jobs remain independent.
+
+Settlement order is fresh proof, cleanup commitment, exact token return,
+attributable ending of the exact Authority Work/participant/generation, then
+scheduler capacity release. If the current claim differs, its historical ending
+MUST be verified through `assignment_events`; any legitimate ending owner counts.
+Missing evidence holds and newer claims MUST remain untouched. Replay resumes
+committed owner transitions without rewriting history or clearing health holds.
+
+Administrator actions between observations are outside this guarantee; double
+scans do not fence root. Reuse detects surviving observable aliases, while existing
+custody seals cover only their declared bytes. This rule adds no output acceptance,
+automatic retry, credential refresh, permission repair or live qualification.
+Independent code review and separately selected engine/field qualification remain
+required before retirement of the field workaround.
+
+### Owner-directed Start phase — owner selection 2026-11-29
+
+The authenticated host CLI MUST support an explicit Start action selecting a
+declared phase of an existing Job, optionally with an instruction and exact
+candidate and evidence references. Each admitted deliberate invocation creates
+a fresh attempt on the SAME Job and Work. Exact replay MUST return the original
+receipt and attempt across restart and concurrent callers. Ordinary thread notes
+MUST NOT schedule work. With no instruction, the selected phase uses its normal
+role, inputs, process and output contract. An optional instruction MUST reach the
+Job thread/inbox, bound to the selected attempt, before its provider starts.
+
+Start MUST use actual manager dispatch, the phase-specific worker, Authority
+assignment, writer exclusion, verification and independent review gates. Read-only
+operator views MUST expose the selection, fresh attempt and state. Historical
+results, failures, approvals and verdicts remain readable and unchanged. MANUAL
+support and existing-store read/upgrade compatibility MUST be preserved.
+
+Owner rerun ruling 2026-11-29: the new phase overrides the previous outcome,
+positive or negative. At committed Start the new attempt is current and the old
+result is historical. Dependent dispatch and integration MUST wait while the new
+outcome is pending or unresolved; only the new outcome decides the next transition.
+An unintegrated exact checkpoint MAY receive a fresh independent review with new
+instructions/evidence after any verdict. Preserve every old attempt, message,
+verdict and receipt unchanged and attributable. A stale verdict or receipt MUST
+NOT authorize a new effect. Completed owner integrations and final dispositions
+are immutable: Start MUST refuse to undo them, including when the decisions race.
+Ordinary owner selection MUST work while the instance serves, through the existing
+single manager and durable operations; stopping a supervisor is not a routine
+Start prerequisite. Active or uncertain conflicting phases/writers still exclude
+Start. These rules supersede the initial one-verdict-per-checkpoint restriction.
+
+For a settled failed publication with retained candidate and no manifest, normal
+review remains blocked. A previously recorded publication approval MUST remain
+historical evidence without admitting a conflicting successor. A selected
+implementation attempt MUST have a supported, identity-validated way to access
+the original retained Git commit, a prepared correction and separate evidence.
+Unsafe or ambiguous imports and conflicting execution or approvals MUST refuse.
+After corrected handoff, native independent review receives the exact smaller
+candidate on the original Job. Ordinary output caps remain unchanged; bulky test
+logs belong in worker evidence areas, with concise references in the proposal.
+
+Start admission retains the original Job and stage deadlines and clock origins
+under LIM-5. It passes the unchanged Job-control gate; expired, cancelled,
+fenced, uncertain or writer-unsafe Jobs refuse without launch. Exact committed
+replay returns before re-evaluating admission. No new budget or profile is
+created. Subsequent review uses the same Job budget and its stage's earliest
+execution-admission origin. Any deadline exception requires a separate explicit
+owner ruling; none is selected here.
+
+Deliberate owner Starts have their own journal operation kind and do not consume
+automatic correction rounds or continuation allowances. They introduce no counted
+allowance pool and do not modify historical controls, fences or limits.
+
+### Withdrawal of an unadmitted owner Start — approved 2026-12-02
+
+An authenticated owner with scoped `start-phase` authority and explicit ordinary
+manual takeover MAY permanently withdraw one exact unadmitted Start by original
+caller operation and Job. The approved [recovery contract](REFUSED-START-RECOVERY.md)
+is normative. A durable withdrawal intent fences that Start against admission in
+the same Job Store decision transaction. Shared instance ownership excludes
+cross-owner preparation/routing effects. A separate completion receipt requires
+accounting for all historical runtime, token, allocation, writer, checkpoint and
+routing effects. Preserve safe forward effects; uncertain effects hold. Never
+rerun checkpoint validation or launch the obsolete selection to abandon it.
+
+Incomplete withdrawal remains a scheduling, integration and closure blocker.
+Only the completed receipt removes this exact Start from effective pending
+selections. Retain original intent, inputs, refusals, attempts, verdicts and
+routing history. Retirement binds the Start operation and intent digest, never
+its prospective attempt ID. Admitted Starts cannot be withdrawn. Exact recovery
+replay returns the original receipt after restart, closure and archive; conflicting
+operands or competing recovery identities refuse. Retired Start replay cannot
+prepare, route, admit or dispatch. Reads expose withdrawal history without effects.
+
+Withdrawal neither closes the Job nor proves successful delivery. Existing
+commented owner closure and archive retain all guards and remain separate actions.
+No live repair, failed implementation resumption, research MANUAL change or new
+budget is implied.
+
+## 13. Security, credentials and trust
+
+**SEC-1.** This v12 deployment uses trusted selected worker images with strict
+cross-Job and host confinement. It does not claim protection against a malicious
+kernel or engine administrator. Agent tools may damage their private attempt;
+they must not acquire authority or writable access outside the declared boundary.
+
+**SEC-2.** Provider credentials are selected through a trusted registry of logical
+slots and exact host files. The single-operator profile may bind the exact existing
+provider credential file read-only for one container. Never mount the containing
+host state directory or bake credentials into an image. Teardown removes exposure,
+not the provider-owned host cache.
+
+Owner ruling 2026-12-01 (Claude credential binding): every fresh or resumed
+Claude implementation/review attempt MUST receive the currently selected source
+read-only at the exact provider consumer path. Host login/refresh ownership
+remains on the host; retained context and writable adjacent session state survive.
+Under exclusive home custody, preparation MUST reconcile the legacy correct slot
+symlink or stale regular credential leaf without following unexpected components
+or reading/logging stale secrets. The consumer file and its parent state directory
+MUST be mount-protected against replacement. Before provider invocation the adapter
+MUST validate the read-only delivered source and consumer mounts and their common
+file identity. Incompatible old manager/image pairs MUST refuse explicitly, never
+fall back to a writable credential. This supersedes Claude's legacy symlink
+realization; Codex's selected seeded-retained behavior below is unchanged.
+
+For a selected seeded-retained provider credential, configure the source once.
+The host manager MUST automatically initialize each Job/worker home once, retain
+provider-refreshed credentials across restart without reading the original
+source, and preserve that home for separately supported resume. Missing
+credentials after initialization or incomplete lifecycle evidence MUST produce
+an explicit recovery condition, never automatic reseeding. Qualification
+launchers MUST automate the selected copy under the same rule. No copy is
+written back to the source; credential access and live execution still require
+explicit selection. See the [credential lifecycle ruling](../../work/records/2026/11/finding-v12-native-provider-selection/FINDING.md).
+
+Explicit audited recovery MAY withdraw a failed first-initialization receipt
+only when retained evidence establishes that initialization never succeeded,
+the home is verified unchanged, and no runtime can write to it. Otherwise the
+hold and evidence MUST be retained. Withdrawal MUST preserve the original
+receipt and the recovery decision as audit history; it is not automatic reset,
+reseeding, or authorization to access credentials or launch a runtime.
+
+Subscription-login credential files MUST use a consistent maximum of 1,048,576
+bytes across selected copy paths, including qualification launchers. Accepted
+files MUST preserve exact bytes, without text decoding, normalization or
+re-encoding. The bound counts bytes, including multibyte content; over-limit
+refusals MUST be secret-free. Existing legacy token limits remain unchanged.
+
+**SEC-3.** Secret bytes, bearer tokens and private transcripts do not belong in
+argv, labels, public events, persisted protocol operands, ordinary artifacts or
+logs. Closed context deliveries exclude credentials from snapshots. A read-only
+credential that requires refresh yields an actionable failure; it does not grant
+permission to mutate host credentials.
+
+**SEC-4.** Same-UID processes inside one credential-bearing container are not
+separate kernel security domains. HOME separation alone must not be described as
+credential isolation from arbitrary code in that container. Independent review and
+cross-Job secrecy rely on their separate runtime and delivery boundaries.
+
+**SEC-5.** Validate all external documents, worker events and artifact references
+against closed versions, size limits and exact identities. Unknown versions or
+unsupported required capabilities refuse; do not optimistically downgrade or
+reinterpret data under another contract. Discovery proposals enter trusted intake,
+not direct authority mutation by the worker.
+
+## 14. Limits, clocks and resource accounting
+
+**LIM-1.** Per-Job provider-turn and verification-command timeouts are distinct
+positive per-invocation limits, with explicit units and effective runner values.
+Use Job-wide overrides initially and preserve the selected versioned runner
+defaults when omitted. Corrections/restarts keep their original resolved settings.
+Do not impose a universal five-minute total-working-time limit.
+
+Owner ruling 2026-12-02 (Work f86a9f41-W110529270421642282022911999812729168220):
+new Jobs omitting `provider_turn_seconds` MUST pin compatibility generation 2,
+whose unpinned default is 7200 seconds for each provider invocation. Admission, status,
+launch delivery and the actual provider runner MUST agree on that effective
+value. Generations 0 and 1 remain frozen at 3600 seconds; existing Jobs, reopen
+and exact submission replay retain their admitted generation and explicit
+settings. Explicit Job overrides remain authoritative. Verification defaults
+(900 ordinary, 1800 integration, 300 host seconds) and stage/overall Job ceilings
+are separate and unchanged. This supersedes the previous default for new
+admissions only, not historical records or explicitly selected control profiles.
+
+The context-free worker fallback (`claude_agent.PROVIDER_SECONDS`, also inherited
+by the Codex adapter) remains 3600 seconds for legacy launches without Job
+context. It is not the default for newly admitted Jobs: those carry their resolved
+limits. Opt-in `job_control.PROFILES`, including `native-handoff/1` and
+`native-handoff-heavy/1`, retain their explicit provider, stage and Job limits;
+profile selection is distinct from omission of a Job provider limit. This ruling
+selects no field deployment.
+
+Owner clarification 2026-12-02 (W154601309775194903127514179320037994051),
+option B: for generation 2, an omitted provider-turn setting resolves from the
+immutable selected control profile when present, otherwise to 7200 seconds.
+Admission materializes that profile pin in the stored execution settings and
+launch carrier, while preserving the original creation/submission operands for
+exact replay. A matching explicit setting is accepted; a conflicting explicit
+setting is refused. No immutable profile revision changes. Historical generations
+retain their exact stored settings, resolution bytes and replay behavior.
+Verification-command defaults and overrides, stage deadlines and overall Job
+limits remain separate and unchanged.
+
+
+**LIM-2.** Offer expiry, claim settlement, resource-token expiry, provider timeout,
+test timeout, engine-client timeout, heartbeat freshness and OCI capacity are
+different mechanisms. Expiring any budget does not prove process death or release
+a token. Resource-token expiry specifically requires the shutdown sequence in
+section 5; older report-only liveness policy cannot weaken that rule.
+
+**LIM-3.** Cumulative budgets, independent role pools, token/currency accounting and
+advanced shared-capacity scheduling require separately selected contracts. Seconds
+are not monetary cost; repeated per-command ceilings are not a cumulative ceiling.
+Measured, estimated and unknown usage must remain distinguishable.
+
+**LIM-4.** Safety supervision, stopping, evidence retention and settlement remain
+owed on task timeout. A timed-out test is not passing evidence. Ordinary development
+verification accounting must not become an extra owner gate merely because an
+old cumulative stopwatch allowance is exhausted or historically unknown.
+
+**LIM-5. Finite native Job control (owner 2026-10-29, W321608).**
+A versioned per-Job contract MUST persist the admitted correction-round allowance
+and stage/Job wall deadlines. The selected first documentation profile permits
+one implementation and one independent review with zero correction rounds,
+4800 seconds per stage, 9960 seconds per Job, 3600 seconds per provider invocation
+and 900 seconds per verification command. Stage time starts at execution admission,
+before preparation; Job time starts at durable accepted creation and includes
+queue time. These explicitly selected limits may end an otherwise valid long
+invocation earlier than its native resource-token expiry; they do not enlarge or
+replace that expiry. A changes-requested verdict remains a verdict, not acceptance
+or authority to open a prohibited successor. Reuse existing correction-policy
+owners where applicable.
+
+An explicit cancellation that observed the exact implementation episode may retire its attribution-held, frozen `unable` result when custody and retention are verified and the line has no new candidate. The manager fences the exact assignment, excludes all remaining writers, releases the implementation line, and finishes governed cleanup against the original reservation. Uncertain identity or writer safety holds settlement across restart. The frozen failure and prior review verdict remain readable. This retirement publishes no candidate and schedules no further work.
+
+The retained-proposal cancellation assignment (2026-11-29, Work
+94f6c0a9-W167218635092623103689962756918744341401) extends that ending to an
+unfinished proposal from the same frozen `unable` turn. Before releasing its
+writer, prove the exact retained envelope, output custody, proposal base and
+head, bundle correspondence and original line ownership under writer exclusion.
+An advanced head is preserved as failed-turn evidence, without checkpointing,
+acceptance or integration. Replay settles the original reservation once and
+preserves the timeout, attribution failure, prior checkpoint and review history.
+The unchanged-entry no-proposal ending remains supported.
+
+Owner 2026-11-22 additionally selects immutable `native-handoff-heavy/1` for
+future implementation/review Jobs: 7200 seconds per provider invocation,
+9000 seconds per stage and 21600 seconds per Job including queue time; ordinary
+verification remains 900 seconds. Preserve the existing clock origins, zero
+correction rounds, one resolved clarification continuation, retry and shutdown
+policies. Select the matching per-Job provider override through existing
+admission; do not change verification defaults or reinterpret any old admission.
+The existing `native-handoff/1` and Stage 1 recovery profiles remain unchanged.
+Decision: [approved heavy profile](../../work/records/2026/11/finding-v12-heavy-native-profile/FINDING.md).
+
+The first deadline or explicit cancellation MUST durably fence future admission
+and order cessation of the exact active execution through existing owning APIs.
+Expose installed instance/Job-addressed cancellation: pending/queued cancellation
+retires admission; active cancellation targets the exact generation. Persist stable
+request identity and fences before external effects. Replay, late launch replies,
+concurrent admission and restart MUST NOT reopen cancelled work or stop a
+replacement generation. Supervisor stop is not cancellation.
+
+Allow 120 seconds for a bounded shutdown attempt after the trigger, reported
+separately. If cessation cannot be proved, report unresolved shutdown, retain the
+hold and continue supported reconciliation. Neither that interval nor a manager
+outage proves cessation, frees capacity, deletes output or supplies a hard shutdown
+guarantee. Persist trusted elapsed-time evidence across restart and correction;
+never reset admitted deadlines. Ambiguous timing or runtime state holds admission
+and reports uncertainty. Independent review, human acceptance, retained results
+and stopped-failure settlement remain distinct.
+
+This explicitly selects bounded aggregate Job control under LIM-3, superseding
+its previously unselected status for this contract only. General cumulative cost
+accounting, role pools and advanced shared-capacity scheduling remain separately
+scoped. It authorizes development, not build, installation, live execution or
+cutover. Decision: [W321608 owner ruling](../../work/records/2026/10/finding-v12-development-coordination-pilot/FINDING.md#2026-10-29--owner-selects-finite-native-job-control-e383183).
+
+## 15. Operator surfaces and durable records
+
+**OBS-0. Routine task startup (owner 2026-10-20).** Routine preparation and
+startup MUST take at most 60 seconds from receiving the task description and
+selected input files to the assigned agent starting substantive task work.
+The routine path MUST NOT require script authoring, test writing or bespoke
+execution-packet engineering. Task thinking, coding and verification after
+startup are separate and may take 30 minutes. Do not exclude per-run packet
+engineering by calling it task work. Acceptance measures the whole routine
+path, including input handling, configuration, validation and launch, rather
+than only helper runtime. Report interval endpoints and supported-environment
+assumptions explicitly; do not hide preparation outside the interval.
+This supersedes an interpretation that a reusable preparer alone meets the
+startup outcome while routine runs still require programming. Existing
+isolation, enforcement, execution selection and independent acceptance remain
+required. Decision: [rapid startup](../../work/records/2026/10/finding-v12-standard-next-run-path/OWNER-RAPID-START-20261020.md).
+
+**OBS-0a. Install once, automatic preflight and recovery (owner 2026-10-21).**
+Privileged account, credential, ACL, storage and narrow admission provisioning
+MUST be handled by installation tooling as one-time installation. Routine
+starts, failures and retries MUST NOT require operator-authored shell/Python
+procedures, repeated account creation, credential copying, ACL setup or sudoers
+editing. The launcher MUST create and validate required output directories and
+other launch prerequisites before consuming a run selection. Supported recovery
+MUST preserve evidence and isolation without repeating installation. Routine
+preparation remains input-only and subject to OBS-0's whole-path 60-second limit.
+Further manual reprovisioning requirements are product defects, not normal
+operator steps. Historical manual provisioning acceptance does not establish
+this product outcome. This supersedes interpreting those procedures as the
+routine workflow; it does not authorize a live invocation, clearing consumed
+receipts or weakening isolation. Decision: [install once](../../work/records/2026/10/finding-v12-standard-next-run-path/OWNER-INSTALL-ONCE-20261021.md).
+
+Owner clarification 2026-10-28 (W371075): fresh installation prepares and
+validates the configured launch/storage prerequisites and initializes required
+stores through their owning APIs before reporting success. Existing-instance
+prerequisite validation is application-read-only and reports failures without
+repair or implicit migration. Standalone observation accepts the installed
+instance selection without operator-authored environment setup; conflicting
+selections refuse. Whole-path startup measurement includes work before queue
+insertion and ends only at attributable substantive task activity. Dispatch,
+receipt and query timestamps alone are insufficient; absent endpoints remain
+unknown, and simulated evidence does not certify live startup latency. These
+requirements preserve OBS-0's 60-second bound and OBS-1's SQLite sidecar allowance.
+Decision: [joined startup ruling](../../work/records/2026/10/finding-v12-workflow-fragility-assessment/findings/finding-routine-startup-prerequisites-plan/FINDING.md).
+
+**OBS-1.** Structured command/JSON surfaces own mutation. The initial v12 monitor
+is read-only and shows Jobs, stages, workers, attempts, tokens/expiry, gates,
+activity, results, diagnostics and outstanding cleanup. Merely viewing status
+must not claim, renew, reconcile, acknowledge, retry or delete anything.
+
+Owner clarification 2026-10-18 (W316915, 01:24:52Z) supersedes the earlier
+filesystem-no-writes clarification: status opens existing databases through
+validated SQLite read-only connections and does not change application data or
+schema, initialize or migrate stores, or fall back to writable access. SQLite's
+normal sidecar and locking behavior is acceptable. If read-only access fails,
+report the failure clearly; successful reading of every filesystem permission or
+WAL/sidecar configuration is not required. No custom snapshot reader is required
+merely to avoid SQLite-managed filesystem effects.
+
+Owner decision carried forward 2026-11-30: the owner may archive an individual
+closed or retired Job by UUID and restore normal visibility. The owner clarified
+on 2026-12-06 that every successfully DONE Job qualifies, whether completion
+is recorded by integration or an authenticated owner mark-done receipt. Archive state is
+durable on the Job across restart and shared across operator views. Default
+lists hide archived Jobs and retain unarchived terminal Jobs; explicit filters
+select archived or all Jobs. Direct lookup, history, receipts and terminal
+disposition remain available and unchanged. Owner writes use the CLI; the TUI
+only views and filters. Parked Work visibility is unaffected.
+
+**OBS-2.** Separate configured/reported activity from manager-observed evidence.
+Show reserved, starting, command-published, receipted, running, answering and
+retained-result states with observation time and freshness. A live container or
+claimed Work alone must not be rendered as proof the model is doing useful work.
+
+Owner clarification 2026-11-19 (W385263): the installed publisher's versioned
+JSON snapshot is the shared observation interface for status, monitor and the
+future TUI. Their shared read model owns interpretation and freshness; readers
+do not independently collect Job activity. The selected first increment reuses
+existing schemas and sources, keeps CLI execution and existing service-health
+checks, and adds no telemetry collector or TUI. Snapshot observations at least
+15 seconds old are stale, independent of UI refresh frequency. Reads do not
+refresh timestamps; publication time does not refresh old activity. Preserve
+attempt attribution, known zero versus unknown, and distinct snapshot/activity
+ages. This selects Option A, not the original full-envelope migration or later
+CLI event parsing/metrics proposals. Decision and bounds:
+[shared liveness approval](../../work/records/2026/11/finding-v12-shared-work-liveness/FINDING.md).
+
+Owner selection 2026-11-25 (W386308): a single-instance read-only TUI is the
+first operator interface built on that snapshot and shared read model. It reads
+the published document only, takes every word from the read model, and performs
+no act; leaving it does not affect execution. Decision:
+[read-only operator TUI](../../work/records/2026/11/finding-v12-readonly-operator-tui/FINDING.md).
+
+Owner revision 2026-11-26 (W321608) supersedes the periodic file as the normal client interface selected by W385263 and W386308. The shared read model still owns interpretation and freshness, including the 15-second staleness threshold. Observation remains read-only. Retire the periodic publisher only after accounting for its remaining consumers and service readiness checks. The shared library MUST expose durable Job state through a read-only API with all instance services stopped. CLI and TUI query that API for normal operation. A caller may serialize the same read as versioned JSON on demand or replay a retained export. Reads must preserve original observation times, report unknown live activity honestly, and never start services or execute work. The acceptance case includes a newly queued Job and prior results with no published status file. [Owner ruling and adoption plan](../../work/records/2026/10/finding-v12-development-coordination-pilot/FINDING.md).
+
+Owner clarification (W385263): operator surfaces MUST distinguish a
+planned phase from an admitted attempt. An identity that exists only
+because a phase was planned MUST NOT be presented as an attempt or as
+execution. A phase's plan position is reported from the plan and its gates
+and is independent of execution evidence.
+
+Admission is reported only from recorded evidence of an admission act.
+Where the reader's evidence is insufficient the answer is `unknown`;
+absence of evidence MUST NOT be reported as never admitted or never
+started, and a reported state alone MUST NOT stand in for that evidence.
+
+Every fact reported about an attempt MUST be bound to that exact attempt
+by recorded evidence. Surfaces keep these facts distinct and report each
+only from its own evidence: a runtime was recorded; a command was
+accepted; execution started; a provider invocation started. An attempt
+MUST NOT be described as started or running before its execution start is
+attributably recorded; a recorded runtime or an accepted command is not
+execution start. Provider start is reported only where a provider
+invocation is recorded. Phases that execute without a provider are
+reported from their own execution evidence, and the absence of provider
+evidence MUST NOT be reported as execution not having started. Observed
+activity and recorded output are observations and MUST NOT by themselves
+be presented as proof that a model ran.
+
+A requested or ordered stop is reported as stopping. An attempt is
+reported as stopped only when its cessation is positively recorded. An
+attempt fenced before its execution began is reported as cancelled before
+start, which describes that attempt and not the cancellation of its Job.
+An exceptional execution ending without such evidence is reported as
+failed, with its recorded reason.
+
+Decision record: [W385263 A1 approval](../../work/records/2026/11/finding-v12-shared-work-liveness/FINDING.md).
+
+**OBS-3.** Failures have a bounded typed cause, exact attempt/operation, originating
+component, observed time and safe diagnostic locator. Missing authority, engine
+unavailability, malformed worker output, provider failure and genuine code defects
+must not all become an unexplained “failed”. The manager must report failures even
+when the agent cannot send a final message.
+
+**OBS-3a.** Known role-adapter declaration failures cross the current matched
+worker/host boundary as a closed versioned payload: declaration-set-invalid,
+declaration-name-unsupported, role-output-missing or other-role-output-required.
+Bind the payload to the exact commanded operation and validated attempt history;
+arbitrary exception text, provider content and rejected values never become public
+diagnostic prose or identifiers. Existing attempt diagnostics and read-only reports
+expose this evidence separately from cessation, token release, cleanup and acceptance.
+Observation time is not failure occurrence time. Missing evidence stays absent or
+unavailable; unsupported formats refuse without downgrade. This delivery targets
+fresh development instances with independently evidenced current worker/host pairs,
+not legacy execution, historical-format compatibility or migration. Existing artifact
+identity and release evidence bind the matched pair; no separate general qualification
+framework is required. A refusal report neither proves cessation nor authorizes retry,
+resource release, acceptance or success.
+
+**OBS-4.** New v12 dossiers are a flat set of stable canonical locations. Work
+containment, dependency, promotion and routing live in authority, not directory
+ancestry. Existing permanent records retain their locators. Disposable navigation
+indexes are views, never lifecycle state. A dossier has one owning Work.
+
+**OBS-5.** After resume, read the current canonical scope, checkpoint, handoff,
+latest review and new discussion/obligations. Expand into history when those are
+stale or contradictory. Human-owned WIP commits are useful after major accepted
+milestones and before context replacement; recommend them with a useful message.
+They are recovery aids, not acceptance evidence or mandatory continuation gates.
+
+Job headlines aggregate the published phase facts. Failure has first priority,
+then a pending owner decision (with its cause on the following line), a recorded
+cancellation request, active work, confirmed admission and ready work, in that
+order. ADMITTED applies when admission is the furthest confirmed progress.
+BLOCKED requires a closed dependency path from each unfinished phase to a named
+external dependency. Each phase retains its own position,
+dependency and attempt cessation evidence. A stopped attempt alone does not
+imply a pending owner decision. When every phase of an ordinary Job is done, the
+headline is ALL PHASES COMPLETE (owner 2026-11-26, W385263). It replaces the
+earlier UNKNOWN for that case. When a durable review verdict is bound to this
+Job's own review attempt and to the candidate checkpoint the review examined,
+which is still its line's current checkpoint, show the verdict beside it, for
+example ALL PHASES COMPLETE · REVIEW ACCEPTED. A missing, ambiguous or unreadable
+verdict, or one for another attempt or checkpoint, shows no verdict and never
+yields REVIEW ACCEPTED. The [M386422 headline ruling](../../work/records/2026/11/finding-v12-shared-work-liveness/FINDING.md) (owner 2026-11-26) adds two headlines
+for an ordinary implementation and review delivery:
+- READY FOR INTEGRATION applies when all required phases have finished, the
+  exact current candidate is retained and importable (the line's
+  integration-eligible accepted checkpoint), its matching verdict is accepted,
+  no blocking hold remains, and no integration disposition has been recorded.
+  ALL PHASES COMPLETE stays the fallback when only
+  completion is established.
+- DONE applies once the owner records integration of the Job's accepted
+  candidate through the shared API or CLI (`manager record-integration`).
+  REV-9 defines the adapter proof for the selected target revision. An exact
+  retry returns the original receipt. The recorded disposition replaces READY
+  FOR INTEGRATION with DONE for an integration receipt or NOT INTEGRATED for
+  a decline. REV-8 governs conflicting dispositions.
+  The verdict and phase evidence stay readable.
+
+Neither headline is produced by phase completion alone. MANUAL Jobs keep their
+owner-close rules (SCH-2m). Status, monitor and TUI read the verdict and the
+receipt through the one shared read API, also with services stopped. Snapshot
+freshness qualifies the entire observation (W385263).
+
+A review held for no usable report MUST expose the worker's closed observation
+(missing, empty, malformed, unclassified, usable or not-read), read only from
+sealed and re-measured review-log evidence. Status, monitor list and monitor
+detail MUST share their phase-row wording. Missing, empty and malformed have
+specific sentences; unclassified and qualifying historical logs show
+"Review held: no usable report". Unbound evidence stays unknown and supplies no
+sentence. The held conclusion carries the same typed observation and words.
+Attribution holds keep priority, with both evidenced facts visible when present.
+This observation changes no verdict, retry, owner item, cleanup authorization or
+Job headline (owner ruling M386301, 2026-11-25).
+
+## 16. Deployment and compatibility
+
+**DEP-1.** Separate installed code/images, mutable operational stores, managed
+workspace/context/custody and source checkouts. Select explicit absolute config
+and storage roots and exact authority identity. Do not derive live deployment
+paths from a guessed source-tree location or rewrite old deployments in place.
+
+Every Baton development worker image, including Codex, Claude and future specialized workers such as Drift, supplies Python with working venv and pip bootstrap and a pinned just executable usable by the non-root worker. Project dependencies come from the selected checkout. [Worker image baseline ruling](../../work/records/2026/11/finding-v12-approved-design-continuation/FINDING.md).
+
+**DEP-2.** Pin coherent host package, worker image, adapter, profile and contract
+versions. Image records include upstream base digest, architecture, OS/runtime,
+provider package and build provenance. Base-image changes are deliberate updates,
+not consequences of a moving tag. Current vendor/model versions are deployment
+selections rather than architectural constants in this specification.
+
+**DEP-3.** Store/document evolution has explicit compatibility and migration
+contracts. Refuse unsupported versions without silent repair. Preserve operation
+signatures, immutable evidence and original attempt identities across migration;
+an upgrade cannot turn an unresolved old runtime into free capacity.
+
+Owner policy 2026-12-03 (Job store): upgrades move forward. The serving engine
+(manager, status reads, publisher, TUI and owner commands) opens only the
+current Job store format. It refuses an older store unchanged and neither
+migrates on open nor reads older formats. For the immediately preceding format
+it names the converter; for an older one it says the converter requires that
+preceding format and to use the documented forward conversion for the store's
+own version. Moving a store to the next format is an explicit operator action.
+The existing build stops the instance and shows it settled in a complete status
+view. A one-time converter shipped with the new build then writes a separate
+store, created from the outset with the source's permission bits, owner, group
+and access ACL. Before cutover, the new engine validates it: its shape, every
+row with its rowid, receipt replay, indexed reads, its access, and a status
+equal to the settled read whose exact bytes the conversion accepted. A
+verification run first withdraws any earlier pass, durably, so a refusal or an
+interruption requires a new successful verification before cutover. Cutover
+atomically puts the validated store at the store's path and keeps the source as
+a record. An interruption during the
+upgrade is recovered by rerunning the same step. A stop before validation
+leaves the source authoritative and the partial output ineligible. A stop after
+validation leaves either the untouched source or the validated store at the
+path. Rollback after the upgrade is not supported: once the new engine accepts
+writes, the new format is authoritative. There is no downgrade command, reverse
+converter, dual writing or post-cutover restore. Historical formats and their
+converters are retained as release records. Other stores keep their own
+contracts.
+
+**DEP-4.** Rollout and authority cutover are explicit operational decisions.
+This v12 design neither prescribes the running v11 architecture nor authorizes
+a migration, backlog copy, deployment replacement or live execution. A v12 Job
+store is not a second source of truth for the same Work authorization.
+
+## 17. Conformance and verification
+
+Requirements are proved at real owner boundaries with disposable stores, controlled
+clocks and deterministic provider/engine adapters by default. Mocks must not write
+authority receipts or invent quiescence for the implementation under test. Use
+real Docker/provider execution only for a selected question that needs that boundary;
+label simulated and live evidence accurately and reuse applicable accepted proof.
+
+| Boundary | Required focused evidence |
+| --- | --- |
+| DB exclusion | External-I/O probe observes every affected transaction already exited, including refusal, exception, cleanup and replay paths; another connection can make unrelated progress |
+| Token admission | Two real callers/processes compete for one resource; one wins; aliases/overlap conflict; unrelated resources proceed; changed checkpoint/resource refuses |
+| Token return/handoff | Every normal role/resource handoff, including maintenance, waits for confirmed exact outgoing-container termination and settlement; done/output/detach/stop-request alone refuse; unknown/stale termination and surviving writers keep the hold; replay returns once without repeating effects |
+| Expiry | Still-live container cannot be replaced; exact stop and positive cessation precede reset/new acquisition; delayed launch, engine failure and unknown helpers remain held |
+| Renewal | Valid same-execution renewal is recorded once; competing expiry/renewal serialize; stale expiry cannot defeat a committed renewal; expired/revoked/stale/cross-execution renewal refuses; lost reply/replay does not extend twice |
+| Primary completion/recovery | Host preparation completes before one leased job container; exact Docker termination and durable execution status permit release with workspace preserved; result/access checks happen at later consumption, not as a release gate; zero maintenance/helper launches; restart reconciles the same lifecycle |
+| Recovery | Manager restart at each selected external-effect cut preserves identities, unknowns and custody, with no duplicate container/provider dispatch |
+| Workspace/review | Writer and reviewer cannot overlap on mutable line; review binds exact retained checkpoint; changed bytes/identity refuse |
+| Context | Useful correction in a new container restores the qualified conversation and retained workspace after confirmed old-container shutdown; fresh execution/token identity, competing-use/wrong-profile refusal, failed-save visibility and credential exclusion remain proved |
+| Result | Partial/missing/malformed output cannot pass; byte custody survives ordinary cleanup; dead generations cannot publish as current |
+| Parallel Jobs | Actual independent concurrent admissions and progress; correct capacity/principal accounting; one held Job does not falsely succeed or corrupt another |
+| Review/delivery | Exact independent verdict and required test evidence, reviewed proposal handback, explicit accepted base for dependent work; no automatic mainline success |
+| Observation | Read-only status leaves state unchanged; stale/unknown, received commands and measured activity remain distinguishable |
+
+A passing subset supports only its named claim. A source audit cannot certify
+all dynamic paths; a fake provider cannot certify authentication or real session
+restoration; old candidate hashes do not prove current code. Pin exact candidate,
+commands, environment, results and limitations in the owning Work. Keep ordinary
+verification focused, with sensible per-run termination and cleanup boundaries.
+
+
+### Declared verification context
+
+**VER-1.** The selected dogfood verification-context contract is task `/3`;
+previous task `/2` remains frozen with its source-profile/base semantics. New
+context and command outcomes use fresh, explicitly versioned proposal/evidence
+contracts rather than widening old result shapes. Both holders agree on closed
+members, types and path grammar; unsupported/new semantics refuse under older
+versions. Preserve source provenance and declared-base checks.
+
+**VER-2.** The task declares verification argv, repository-relative working
+directory, candidate destination, named immutable inputs and their destinations,
+required paths and Python import roots. Paths are canonical, contained and
+relative; absolute/escaping paths, duplicate destinations and candidate/input
+overlap refuse before materialization or provider work. Python import roots
+derive the same closed PYTHONPATH at both holders; no arbitrary environment map
+or ambient import inheritance is admitted.
+
+**VER-3.** Worker and independent operator each materialize a fresh private
+verification view from the exact candidate and sealed declared inputs. Candidate
+changes and deletions are reflected exactly. Verification cannot modify retained
+candidate bytes or sealed inputs, nor add fixtures to proposal output. Governed
+source-driver preparation follows ART/TOK requirements; this adds no generic
+manager recursive copier or mandatory maintenance container. Preflight declared
+inputs, paths, cwd and import roots before running the command.
+
+**VER-4.** Durable context outcome is `ready` or `refused`; refusal carries one
+closed cause: `missing-input`, `invalid-layout`, `materialization` or
+`start-failure`. Command outcome is `not-run`, `passed`, `failed` or `timed-out`.
+An exit status exists only when supplied by the child. Only `passed` or `failed`
+from a command started in a ready context supplies a candidate verdict. Refused,
+not-run and timed-out preserve the candidate without asserting correctness.
+Durable results contain safe structural facts, never child output, credentials,
+absolute host paths or arbitrary exception prose. Timeout, start failure and
+partial materialization clean up owned derived views while retaining source and
+candidate evidence.
+
+**VER-5.** Acceptance proves paired worker/operator context construction, version
+agreement and refusal, path/overlap and missing-input refusal, independence from
+ambient imports, exact candidate mutation/deletion handling, preservation and
+cleanup, and safe durable outcomes. The selected historical 102-test credential
+gate must pass in both independently materialized views with no skips or context
+errors; a different passing subset does not substitute for that obligation.
+
+## 18. Delivery boundary and change discipline
+
+V12 must deliver reliable parallel useful Jobs, Docker confinement and enforced
+token exclusion, durable reviewed result collection, actionable failure/recovery,
+working context reuse through shutdown/restoration handoffs and an honest read-only
+monitor. Known work loss, duplicate
+effects, isolation failures and false success are v12 defects, not deferred merely
+by naming them hardening.
+
+Broad stress/performance campaigns, advanced scheduling and shared capacity,
+distributed execution, additional engine coverage, generalized operator replacement
+and a richer command-capable TUI belong to separately selected later work. Existing
+interfaces should allow extension without making unproved features delivery claims.
+
+**Owner clarification 2026-10-22 — bounded native coordination versus generalized
+operator replacement.** The native v12 coordination workflow needed to prepare,
+execute, inspect and independently accept useful parallel Jobs is part of the
+current v12 adoption target. The temporary v11-to-v12 preparation and result
+collection bridge is transitional, not the target workflow. "Generalized operator
+replacement" above means broader workflow, organizational and UI capabilities
+beyond that bounded path; it does not defer native v12 coordination itself.
+This supersedes any interpretation of that phrase that postpones the bounded
+native cutover. Use an explicit supported cutover preserving one coordination
+authority and existing Work/evidence; this requirement alone authorizes neither
+migration nor deployment. Minor polish and broader hardening must not become
+adoption gates; concrete correctness, isolation, recovery, attribution and
+false-success defects needed by the selected path remain blockers. Decision:
+[normative design finding](../../work/records/2026/09/finding-v12-normative-design/FINDING.md).
+
+Live-container workspace detach/reattach is deferred from v12 as a later handoff
+optimization. Preserve the independently accepted experiment and its provenance;
+the mechanism was demonstrated, not disproved. Reconsider adoption only through
+a separately selected change with measured benefit and complete isolation/recovery
+proof. Historical retained/restored turnaround observations were separately timed,
+not a matched performance comparison. V12 does not require that optimization to
+deliver useful parallel Jobs or working context reuse.
+
+Translate code/spec gaps into bounded Jobs with exact ownership and acceptance.
+First make a useful end-to-end path true, then extend it. Do not perfect speculative
+matrices while the integrated path is broken, and do not waive a concrete safety
+defect to call that path working. A spec review signs the specification; it does
+not sign off implementation, deployments or historical experiments.
+
+### Named verifier profiles — approved checkpoint 520cfe384a (2026-12-05)
+
+The approved [Python verifier design](PYTHON-VERIFIER-PROFILE.md) specifies the
+provider-independent `baton-python` revision 1 contract. New profile-aware Jobs
+MUST freeze explicit Job selection, then template default, then project default,
+including configuration identity, origin, immutable image/toolchain, environment,
+source context and limits. Unknown explicit selections MUST refuse without
+fallback. Historical unselected Jobs retain their original contracts.
+
+Before each coding invocation (including corrections and MANUAL implementation),
+a separately identified, journalled base preflight MUST prepare and probe the
+exact selected input in the actual selected verifier sandbox. It MUST resolve the
+prepared project interpreter, independently validate its exact lock and metadata,
+and execute a real just Bash shebang recipe on executable disk-backed scratch.
+Missing tools, incompatible Python, unprepared dependencies and failed scratch or
+shebang probes MUST hold coding with actionable setup diagnostics. Only positive
+runtime cessation and unchanged source/profile/invocation/authority permit
+consumption. Unknown dispatches MUST reconcile without speculative retries.
+
+Candidate verification MUST repeat preparation and probes in a fresh private
+sandbox against the exact retained candidate's lock and metadata before running
+the admitted command. Base readiness is not candidate verification or acceptance.
+Setup refusal MUST remain separate from a started test failure and MUST NOT
+schedule a coding correction. Offline wheels, non-root user, closed environment,
+no credentials/network/engine socket, bounded evidence and existing clocks apply.
+Whole-path startup timing includes preparation, probes and settlement under OBS-0.
+Deployment and live provider qualification remain separately selected operations.
+
+## 19. Selected enforcement policy and remaining implementation parameters
+
+Owner selection, 2026-09-26, resolves the first draft's open choices:
+
+1. **Primary four-step lifecycle (owner 2026-09-28).** Host preparation, one leased
+   job container, confirmed Docker termination, then durable execution status and
+   execution-gate release. No automatic maintenance/helper launch, normalization
+   receipt or repair-generation chain. Permission errors preserve files and report
+   failure; they are not evidence of a running writer. This supersedes earlier
+   blanket container-only mutation and mandatory post-job maintenance policies.
+2. **Host enforcement and renewable permission.** The host grants, explicitly
+   renews, revokes and enforces tokens using its trusted deadline authority. The
+   inside-container manager can use the execution's granted token but cannot
+   extend it. Renewal is permitted only while the same token/execution remains
+   valid. Expiry requires Docker shutdown and proven cessation before replacement.
+3. **Recovery reconciles the same lifecycle.** Recover exact preparation, lease,
+   launch, Docker state and outcome records without duplicate execution. Keep a
+   gate for concrete uncertain runtime/launch state, not missing repair receipts.
+   Automatic reset is deferred; a future selected reset is separate work.
+4. **Shutdown on every ownership handoff.** Confirm termination of the exact
+   outgoing container before normal resource/role transfer, as well as on expiry
+   or revocation. Preserve durable state and restore context in a new execution.
+   This explicitly narrows the earlier normal-return wording, which only required
+   exclusion of writable capability without selecting termination. Live-runtime
+   mount handoff remains deferred; healthy same-assignment renewal remains allowed.
+
+Numerical token durations, renewal policy bounds, stop grace periods and versioned
+token/maintenance schemas are concrete implementation/profile selections to pin
+before execution, not invented defaults in this consolidation. The policy must
+state exactly when renewal is allowed; merely receiving heartbeats is insufficient.
+Deferred organizational inheritance and advanced budget/scheduling designs are
+not prerequisites invented by this document. A newly discovered product choice
+still requires an explicit owner decision under section 1.
+
+## 20. Decision provenance and supersession map
+
+These are canonical historical sources for this v12 specification. Read the latest
+owner decision when a source contains several chronological positions. Proposals
+in those records are not automatically requirements.
+
+| Source | Current rule carried here; superseded interpretation |
+| --- | --- |
+| [V12 owner decision history](../../work/records/2026/08/finding-v12-isolated-agent-workers/FINDING.md) | Python host, inside-worker provider code, one claimed execution, artifact-neutral control, pooled agents, stage gates, parallel Jobs; older Node-host, consent-container and core Git-aware designs are superseded |
+| [Assignment contract](../../work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-assignment-state-machine/SPEC.md) | Full identity, monotonic generations, distinct owners and replay; transition-era v11 selectors are not the v12 design |
+| [Worker-control/manifests](../../work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-worker-contract/findings/finding-worker-control-api-manifests/SPEC.md) | Read-only input pair, worker completion versus custody receipt, generic payload boundary; pre-claim consent wording is superseded by the later one-runtime ruling |
+| [Token-baton owner decision](../../work/records/2026/09/finding-v12-workspace-removal-outside-locks/OWNER-TOKEN-BATON-20260926.md) | Short DB transactions, exclusive resource ownership and mandatory Docker cessation on expiry; token polling, mere expiry and report-only liveness cannot supply this guarantee |
+| [Consolidated design owner decisions](../../work/records/2026/09/finding-v12-normative-design/FINDING.md) | September 28 primary four-step lifecycle supersedes mandatory maintenance preparation/normalization/retention/reset gates; host preparation, one leased job container, confirmed shutdown, execution status and release; later consumer output acceptance; explicit renewal only before expiry |
+| [Live-session detach and restoration evidence](../../work/records/2026/09/finding-v12-live-session-workspace-detach/FINDING.md) | Preserve independently accepted live-process detach/reattach and separate new-process restoration proofs; live-runtime handoff is deferred from v12, with no matched speed comparison or implicit production adoption |
+| [Container permission boundary](../../work/records/2026/09/finding-v12-container-is-the-agent-security-boundary/FINDING.md) | Broad tools inside confinement; per-command approval inside an accepted worker is superseded |
+| [Trusted identity ruling](../../work/records/2026/09/finding-v12-workspace-shared-identity/OWNER-TRUSTED-IDENTITY-20260917.md) | Deliberately configured UID/GID; automatic identity-probe lifecycle is superseded |
+| [Flat dossiers](../../work/records/2026/08/finding-v12-flat-dossier-storage/FINDING.md) | Stable record set; filesystem nesting as v12 Work hierarchy is superseded |
+| [Per-Job limits decision history](../../work/records/2026/09/finding-v12-per-job-budgets/FINDING.md) | Owner-selected per-invocation Job overrides and retained defaults; cumulative accounting and role pools deferred |
+| [Context design](../../work/records/2026/09/finding-v12-context-reuse-design/DESIGN.md) | Protected generations, actual provider qualification and serial use; proposed field names/layouts are not universal wire requirements |
+| [Required reuse](../../work/records/2026/08/finding-v12-isolated-agent-workers/OWNER-REQUIRED-REUSE-20260923.md) | Reuse required for v12, initial adoption allowed on fresh contexts; optional-reuse final-delivery reading superseded |
+| [Reviewed proposal handback](../../work/records/2026/09/finding-v12-initial-claude-worker-pool/OWNER-HANDOFF-PR-JOBS-2026-09-20T11-02-49Z.md) | Human/copilot integration is an ongoing selected workflow; mandatory automatic per-Job integration/singleton integrator superseded |
+| [Source/workspace boundary](../../work/records/2026/09/finding-v12-standalone-multi-job-pipeline/findings/finding-source-workspace-mounts/FINDING.md) | Exact nominated source mounted read-only, persistent private disk workspace, worker-owned format acquisition; mandatory host source-tree copy/hash superseded |
+| [Project agent policy](../../AGENTS.md) | Durable decisions, exact ownership, focused deterministic checks, continuity, independent acceptance and human Git ownership |
+
+The current [deployment guide](../python/DEPLOYMENT.md) and
+[review-cycle guide](../python/REVIEW-CYCLES.md) document component behavior and
+operations. They supply implementation references, not authority to weaken this
+target. Align them through owned documentation changes when the relevant code
+conforms; do not relabel old behavior as compliance by editing this specification.
+
+### Codex launch evidence — owner amendment W386257 (2026-11-25)
+
+For new selected Codex turns the worker MUST observe the framed provider stream
+during the invocation and retain a small, attempt-bound launch record with the
+actual invocation, status and observation. The host MUST validate that record
+against the frozen producer claim, admitted selection and observed image before
+handoff or recovery. Diagnostic stdout size MUST NOT gate this validation.
+Incomplete, missing, mismatched, rerouted or faulted evidence MUST hold the
+implementation. A launcher observing that hold MUST promptly surface its reason.
+Configured-model acceptance leaves actual contributors unknown. Existing Claude
+participation requirements and historical decisions retain their evidence basis.
+
+W386542 (2026-11-27), REC-6. An owner may explicitly select the exact answered implementation attempt, completion digest and candidate head for recovery on its original line. A destroyed runtime alone is insufficient. Establish exclusive writer cessation, exact reservation, generation, base checkpoint and unchanged measured output. Preserve the destroyed runtime observation. Reuse ordinary attribution, intake, publication, checkpoint and review. Interruption and replay must converge on one checkpoint and one review without another implementation turn. Uncertain evidence leaves the reservation held.
+
+### Same-Job failed implementation input — approved design cb715f3a
+
+An authenticated owner Start of implementation MAY recover the unique latest
+settled, sealed verification-failed producer pinned by that Start's prior episodes
+on the existing Job. This selects a fresh implementation attempt, not a successful
+publication or a verification-only attempt. The complete contract and focused
+acceptance matrix are in [FAILED-IMPLEMENTATION-RECOVERY.md](FAILED-IMPLEMENTATION-RECOVERY.md).
+
+Recovery MUST bind current authority, scope, approved design/continuation and owner
+rulings, original producer attribution, actual failed verification, declared base,
+historical checkpoint, exact failed head/tree, immutable custody and positive
+settlement. The source profile MUST prove clean exact correspondence, ancestry and
+durable retention of both object graphs before writable reuse. Foreign, dirty,
+missing or uncertain evidence refuses; no reset, cleanup or replacement import is
+authorized. Filesystem and engine effects stay outside database transactions.
+
+The failed revision is a typed implementation input. The historical checkpoint,
+design approval, verdicts, receipts and original Start/refusal remain unchanged.
+Writer admission MUST consume only the binding for its exact successor; no general
+validation bypass is allowed. Review, design selection and integration MUST NOT
+inherit eligibility from either head. Corrected output must pass ordinary
+publication, verification, attribution and independent review on its own identity.
+
+Replay of an original pending/refused Start MUST preserve its operands and reserved
+successor, adding a separate recovery binding. Stable effect identities, exclusive
+custody and conditional commits MUST converge on one successor and launch across
+interruption and races. Current closure, cancellation, deadline, provider and final
+disposition gates apply before new effects and admission; committed replay remains
+readable. Existing clocks and correction counters do not reset. Historical evidence
+must survive any format change through explicit forward-only conversion, never a
+runtime legacy migration. General withdrawal/closure and live rollout remain
+separate work.

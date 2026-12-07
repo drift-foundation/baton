@@ -528,7 +528,7 @@ def held(document):
             "and cannot be derived -- " + ", ".join(sorted(absent))
             + ". These are production selections; nothing here invents one, and "
               "a fixture digest, proof task or disposable credential is not a "
-              "production selection. See v12/STACK.md.")
+              "production selection. See v12/docs/STACK.md.")
 
     faults = []
     if not os.path.isabs(document["state_root"]):
@@ -3812,7 +3812,7 @@ def main(argv=None, *, stream=sys.stdout, runner=None):
             document = json.loads(Path(taken.inputs).read_bytes())
         except FileNotFoundError:
             raise BootstrapRefusal("there is no input document at " + taken.inputs
-                                   + ". See v12/STACK.md for what it names.")
+                                   + ". See v12/docs/STACK.md for what it names.")
         except ValueError as failure:
             raise BootstrapRefusal(taken.inputs + " is not one JSON document: "
                                    + str(failure))

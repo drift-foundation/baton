@@ -44,9 +44,7 @@ VECTORS = ("sha256:fcc19dbdf021246c61d516987e5672c93053ab57a2e151af6bb66b6e"
            "6c6a9903")
 VECTOR_BYTES = 19351
 VECTOR_NAME = "worker-control-api-manifest-vectors"
-PIN_PATH = ("work/records/2026/08/finding-v12-isolated-agent-workers/findings/"
-            "finding-v12-worker-contract/findings/"
-            "finding-worker-control-api-manifests/evidence/vectors.json")
+PIN_PATH = "v12/python/tests/fixtures/worker-control/vectors.json"
 BASE = "bbdacb5d38f6cf2d2461e9da103d28f9ab30cc6c"
 
 # The literal argv the acceptance obligation names, abbreviated to its first

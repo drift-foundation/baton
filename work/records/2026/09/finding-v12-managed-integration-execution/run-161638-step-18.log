@@ -1,6 +1,0 @@
-$ env PYTHONPATH=src:tools:. python3 -m unittest tests.manager.test_reconciliation_worker
-..........................
-----------------------------------------------------------------------
-Ran 26 tests in 0.101s
-
-OK

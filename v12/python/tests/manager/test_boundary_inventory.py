@@ -73,12 +73,7 @@ SURROGATE = "\ud800"
 # W19784: the contract record's own published vectors, so the input pair a
 # witness composes is the one the finding published rather than one written to
 # pass this file's own rules.
-CONTRACT_VECTORS = (pathlib.Path(__file__).resolve().parents[4] / "work"
-                    / "records" / "2026" / "08"
-                    / "finding-v12-isolated-agent-workers" / "findings"
-                    / "finding-v12-worker-contract" / "findings"
-                    / "finding-worker-control-api-manifests" / "evidence"
-                    / "vectors.json")
+CONTRACT_VECTORS = pathlib.Path(__file__).resolve().parents[1] / "fixtures/worker-control/vectors.json"
 # W6629: two digests the intake probes carry, and neither is ever dereferenced
 # -- which is the point of a policy consumed by identity.
 # W19784 review [P0]: `compose_input_root` now takes the manager's OWN live

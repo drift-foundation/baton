@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[4]
-HERE = REPO / 'v12/testing/standalone_ab'
+HERE = REPO / 'v12/python/tests/scenarios/standalone_ab'
 spec = importlib.util.spec_from_file_location('synthetic_ab_provider', HERE / 'provider.py')
 provider = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(provider)

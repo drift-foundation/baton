@@ -85,7 +85,7 @@ BASE = "c" * 40
 HEAD = "5bc260b6dcbe970c8729424fa826b88dbc1a9d0f"
 CHANGED = ["v12/python/src/baton_v12/job_manager/publication_recovery.py",
            "v12/python/tools/publication_decision.py"]
-UNCHANGED = "v12/DESIGN.md"
+UNCHANGED = "v12/docs/DESIGN.md"
 
 # WHICH DISPOSABLE INSTANCE THE STAND-IN PORTS ANSWER FOR, set by each case to
 # its own temporary root and its own real store paths. W359719 R17/R18 made

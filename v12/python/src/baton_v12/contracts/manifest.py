@@ -58,7 +58,7 @@ ARTIFACT_REF_MEMBERS = ("artifact_id", "media_type", "bytes", "content_digest",
 CONTENT_MANIFEST_MEMBERS = ("entries", "entry_count", "total_bytes",
                             "tree_digest")
 
-# THE GRAMMAR, as literal patterns. `fixtures/uri-vectors.json` is the
+# THE GRAMMAR, as literal patterns. `python/tests/fixtures/uri-vectors.json` is the
 # authority for what they must accept and refuse, and both runtimes read it.
 _SCHEME = re.compile(r"\A[a-z][a-z0-9+.-]*\Z")
 
@@ -151,7 +151,7 @@ def check_uri(uri, what="a uri"):
     readers can disagree about, which is the failure §3.3 exists to prevent.
 
     So both runtimes enforce this smaller grammar over the ORIGINAL TEXT, and
-    `fixtures/uri-vectors.json` is the authority for both -- not two
+    `python/tests/fixtures/uri-vectors.json` is the authority for both -- not two
     implementations that agree today. Every clause below is literally checkable
     with no parse and no reconstruction:
 
@@ -615,7 +615,7 @@ def _check_input_manifest(owned, what):
     # destinations do not overlap.
     #
     # `check_uri` itself is untouched and still guards artifact locators below,
-    # so `fixtures/uri-vectors.json` remains the authority for that grammar.
+    # so `python/tests/fixtures/uri-vectors.json` remains the authority for that grammar.
     # What ended is this manager reading a source's acquisition locator, not
     # the grammar for locators it still receives.
     return owned

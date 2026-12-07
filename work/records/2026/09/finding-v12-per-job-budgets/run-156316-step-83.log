@@ -1,6 +1,0 @@
-$ env PYTHONPATH=src:tools:. python3 -m unittest tests.tools.test_execution_limits
-...........................................................
-----------------------------------------------------------------------
-Ran 59 tests in 3.241s
-
-OK

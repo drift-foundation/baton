@@ -52,7 +52,7 @@ edits establish actual file ownership; coordinate overlap rather than overwritin
 
 ## Product scope and development workflow
 
-Read [v12/DESIGN.md](v12/DESIGN.md) before planning, implementing or reviewing v12
+Read [v12/docs/DESIGN.md](v12/docs/DESIGN.md) before planning, implementing or reviewing v12
 changes. It is the normative target, not a description of running v11 or a current
 code inventory. Align acceptance with it; report concrete code/spec gaps instead
 of weakening the spec to match implementation. Owner-approved specification

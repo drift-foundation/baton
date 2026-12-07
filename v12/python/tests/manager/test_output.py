@@ -54,11 +54,7 @@ AUTHORITY = "43c55d4b1234567890abcdef12345678"
 JOB = "43c55d4b-W1439"
 
 REPOSITORY = pathlib.Path(__file__).resolve().parents[4]
-VECTORS = (REPOSITORY / "work" / "records" / "2026" / "08"
-           / "finding-v12-isolated-agent-workers" / "findings"
-           / "finding-v12-worker-contract" / "findings"
-           / "finding-worker-control-api-manifests" / "evidence"
-           / "vectors.json")
+VECTORS = REPOSITORY / "v12/python/tests/fixtures/worker-control/vectors.json"
 
 POLICY = "sha256:" + "2" * 64
 # The worker completion envelope a completed receipt binds. W14251's split

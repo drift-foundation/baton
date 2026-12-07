@@ -1,6 +1,6 @@
 """The shared resource token — Baton's exclusive expiring permission to act.
 
-W275617 / audit G1, under `v12/DESIGN.md`
+W275617 / audit G1, under `v12/docs/DESIGN.md`
 7f504a5edbb46acae739cab0727173fc1c51098300ae8048d25b56bba274cee0. ONE owner for
 every resource token, so that allocation, custody, removal, context and review all
 ask the same authority rather than each carrying a lease of its own.

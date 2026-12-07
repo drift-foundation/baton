@@ -1,7 +1,0 @@
-# Keep the Job index compact
-
-On 2026-12-01 the owner broadened the existing integration-line cleanup. This supersedes the capture objective's instruction to preserve all other index messages. Give each Job one index row. Keep the headline status, including pending integration and owner decision indicators. Show receipt prose, owner closure attribution, timestamps, comments, commit identities and extended explanations in Job detail.
-
-For a dependency block, show what the item is waiting on using a compact named prerequisite on the row, as in v11. Use recorded dependency facts; other block causes must not appear as prerequisite relationships. When space is limited, leave the full list and reasons to detail. Apply the same index rule across project and archive filters. Cover owner-closed and integrated Jobs, decision-needed and dependency-blocked rows, and the continued availability of the full detail.
-
-Owner clarification, 2026-12-01. On the index, render only the short status label in the status column for every Job and parked Work. A parked Work reads `PARKED` whether it has zero, one or several open prerequisites. Put the prerequisite names, counts, nomination state and reasons in Details. This supersedes the earlier direction in dependency-display.md to show a prerequisite name and overflow marker on the index. Verify that changing the prerequisite count leaves the parked status cell identical and that Details still identifies each blocker.

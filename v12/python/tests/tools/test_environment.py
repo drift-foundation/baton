@@ -415,7 +415,7 @@ class TheInterpreterOverrideIsExecutable(unittest.TestCase):
     def test_the_runbook_says_the_wrong_spelling_is_wrong(self):
         """The one place it may still appear is a warning, so an operator who
         already learned the broken form is told rather than left guessing."""
-        runbook = (_DISTRIBUTION.parent / "STACK.md").read_text()
+        runbook = (_DISTRIBUTION.parent / "docs" / "STACK.md").read_text()
         self.assertIn("just setup PY=", runbook)
         # The warning is a sentence, not a line, so the paragraph is what is
         # read -- a line-by-line check would be asserting about line wrapping.
@@ -745,7 +745,7 @@ class TheBootstrapRecipeReachesTheHelper(unittest.TestCase):
         self.assertIn("pip|install -r x.txt", refused.read_text())
 
     def test_the_guide_shows_that_form_and_not_the_broken_one(self):
-        runbook = (_DISTRIBUTION.parent / "STACK.md").read_text()
+        runbook = (_DISTRIBUTION.parent / "docs" / "STACK.md").read_text()
         self.assertIn('just bootstrap /path/to/inputs.json /srv/baton-v12 "" '
                       '"--no-repositories"', runbook)
         # The form that binds as DISTRO must not be recommended anywhere.
@@ -768,7 +768,7 @@ class TheBootstrapRecipeReachesTheHelper(unittest.TestCase):
         that directory and required to exist in this checkout, so the two forms
         cannot drift into each other again.
         """
-        runbook = (_DISTRIBUTION.parent / "STACK.md").read_text()
+        runbook = (_DISTRIBUTION.parent / "docs" / "STACK.md").read_text()
         lines = runbook.splitlines()
         examples, standing = 0, None
         for index, line in enumerate(lines):
@@ -1008,7 +1008,7 @@ class AnInterruptedSetupResumes(Fixture):
 
 class TheRecipesUseIt(unittest.TestCase):
     """The four stack commands resolve the prepared interpreter, and install
-    nothing. `just install` stays the Node proof's."""
+    nothing."""
 
     def bodies(self):
         """Each recipe's own INDENTED body, keyed by the recipe's name.
@@ -1046,13 +1046,11 @@ class TheRecipesUseIt(unittest.TestCase):
                            "pip install", "venv"):
                 self.assertNotIn(banned, bodies[name], name + "/" + banned)
 
-    def test_setup_is_its_own_recipe_and_the_node_install_is_untouched(self):
+    def test_setup_is_its_own_recipe_and_prototype_recipes_are_absent(self):
         bodies = self.bodies()
         self.assertIn("tools.environment", bodies["setup"])
         self.assertIn("setup", bodies["setup"])
-        # The Node proof's recipe is a different one and stays as it was.
-        self.assertIn("npm ci", bodies["install"])
-        self.assertNotIn("venv", bodies["install"])
+        self.assertTrue({"install", "proof", "state", "state-clean"}.isdisjoint(bodies))
 
     def test_the_bootstrap_test_recipe_carries_the_reviewed_bounds(self):
         """The command the review specified, made memorable rather than

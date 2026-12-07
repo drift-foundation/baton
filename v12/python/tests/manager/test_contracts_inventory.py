@@ -50,12 +50,7 @@ WORK_REF = {"authority_uuid": UUID, "work_id": UUID[:8] + "-W4"}
 MANIFEST = {"entries": [], "entry_count": 0, "total_bytes": 0,
             "tree_digest": "sha256:" + __import__("hashlib").sha256(
                 b"[]").hexdigest()}
-CONTRACT_VECTORS = (pathlib.Path(__file__).resolve().parents[4] / "work"
-                    / "records" / "2026" / "08"
-                    / "finding-v12-isolated-agent-workers" / "findings"
-                    / "finding-v12-worker-contract" / "findings"
-                    / "finding-worker-control-api-manifests" / "evidence"
-                    / "vectors.json")
+CONTRACT_VECTORS = pathlib.Path(__file__).resolve().parents[1] / "fixtures/worker-control/vectors.json"
 INPUT_MANIFEST = next(
 	case["document"]
 	for case in json.loads(CONTRACT_VECTORS.read_text(encoding="utf-8"))["valid"]

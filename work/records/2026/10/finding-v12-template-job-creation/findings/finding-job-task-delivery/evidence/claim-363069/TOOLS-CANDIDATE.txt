@@ -1,3 +1,0 @@
-Ran 883 tests in 269.715s
-FAILED (failures=1, errors=17)
-exit=1

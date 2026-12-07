@@ -36,56 +36,10 @@ list-test-groups:
 test-all LOG JOBS='':
 	just --justfile "{{justfile_directory()}}/python/justfile" test-all "{{LOG}}" "{{JOBS}}"
 
-# Resolve the pinned runtime from the committed lockfile. Nothing else
-# is fetched, and the prototype's dependencies never enter the v11 tree.
-install:
-	npm ci --no-fund --no-audit
-
-# The whole live proof, from a fresh disposable authority, with every
-# assertion. It needs Docker, the deployed v11 executable, the ACP
-# adapter tree and a readable Claude credential — the runner prints and
-# checks its own prerequisites. Evidence lands under the external state
-# root; retain a pack by copying it into `evidence/<label>`.
-proof LABEL="run":
-	./scripts/run-proof.sh "{{LABEL}}"
-
-# Where the disposable state actually is, read from poc.json rather than
-# assumed. Everything below this one directory is recreated by a proof
-# run; nothing under it is evidence until somebody copies it here.
-state:
-	node src/placement.mjs state --config poc.json
-
-# Remove all of it.
-#
-# Round-1 review: this read the raw `state_root` and excluded only `/`,
-# `$HOME` and this directory. Round-2 review: path shape cannot prove a
-# directory is ours — `/var/log` and `/usr/local` pass any denylist and
-# any depth rule. So `placement.mjs state` now demands POSITIVE ownership
-# evidence: an existing root reaches `chmod -R` and `rm -rf` only when it
-# carries this prototype's marker naming that exact root, which only the
-# recipe that CREATED the root writes. There is no local denylist here to
-# drift from the one authority.
-state-clean:
-	#!/usr/bin/env bash
-	set -euo pipefail
-	STATE="$(node src/placement.mjs state --config poc.json)"
-	chmod -R u+w "$STATE" 2>/dev/null || true
-	rm -rf "$STATE"
-	echo "removed $STATE"
-
-# -- the persistent v12 stack, beside a running v11 (W183883) -----------------
-#
-# `proof` above is the DISPOSABLE Node proof and its throwaway state. These
-# four recipes are the opposite: a persistent Python scheduler and its
-# read-only monitor, over stores the operator names, that an operator starts
-# once and leaves running.
-#
-# They share nothing with v11 -- no service, store, configuration or port --
-# and none of them submits a Job, calls a provider, or touches Git. Starting
-# the stack selects no work; it makes a stack that CAN be given work.
+# Persistent v12 stack
 #
 # One-time setup and the four environment variables these need are in
-# v12/STACK.md. Nothing is defaulted into the checkout: runtime state lives
+# v12/docs/STACK.md. Nothing is defaulted into the checkout: runtime state lives
 # under BATON_V12_STACK_ROOT, outside the tree, which is the whole point of an
 # external state root.
 #
@@ -165,7 +119,7 @@ build OUT="build":
 # preserves what is there and refuses a conflicting existing binding rather
 # than moving a Job's Work, line or target.
 #
-# The input document's members are in v12/STACK.md.
+# The input document's members are in v12/docs/STACK.md.
 # INSTALLING is the second half, and it is what makes a deployment
 # independent: name an absolute DESTINATION outside this checkout and the
 # DISTRO that `just build` produced, and the runtime is COPIED there beside the

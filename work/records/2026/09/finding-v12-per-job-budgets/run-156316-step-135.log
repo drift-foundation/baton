@@ -1,6 +1,0 @@
-$ env PYTHONPATH=src:tools:. python3 -m unittest tests.tools.test_execution_limits.AFreshProcessAdoptsBothJobsConfiguredLaunches
-.
-----------------------------------------------------------------------
-Ran 1 test in 0.336s
-
-OK

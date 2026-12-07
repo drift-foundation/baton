@@ -550,7 +550,7 @@ class ControlStore:
         coordinator read-only openers. The database connection is mode=ro,
         never immutable and never reopened with write access on a refusal.
 
-        W316915, owner clarification 2026-10-18T01:24:52Z and `v12/DESIGN.md`
+        W316915, owner clarification 2026-10-18T01:24:52Z and `v12/docs/DESIGN.md`
         OBS-1 as it now reads: SQLite's ordinary sidecar and locking behaviour
         IS the accepted boundary of this opener, and a status reached through it
         is not required to read every filesystem permission or WAL/sidecar

@@ -1,9 +1,0 @@
-test_claude_image_bytes_qualify_for_both_distinct_roles_and_drift_refuses (tests.manager.test_claude_agent.ClaudeImplementationCapacity.test_claude_image_bytes_qualify_for_both_distinct_roles_and_drift_refuses) ... ok
-test_claude_producer_prefers_codex_review_and_can_use_independent_claude (tests.manager.test_claude_agent.ClaudeImplementationCapacity.test_claude_producer_prefers_codex_review_and_can_use_independent_claude) ... ok
-test_composed_additional_claude_dispatch_preserves_existing_review (tests.manager.test_claude_agent.ClaudeImplementationCapacity.test_composed_additional_claude_dispatch_preserves_existing_review) ... ok
-test_real_claude_turn_and_independent_same_provider_review (tests.manager.test_claude_agent.ClaudeImplementationCapacity.test_real_claude_turn_and_independent_same_provider_review) ... ok
-
-----------------------------------------------------------------------
-Ran 4 tests in 2.620s
-
-OK

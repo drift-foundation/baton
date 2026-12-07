@@ -13,7 +13,7 @@ verification contract and finite limits. Preserve admitted task identity across
 clarification, correction and continuation. Read the delivered current checkpoint,
 review findings and relevant project instructions before acting. Do not silently
 expand scope, alter acceptance or reinterpret prior results. For Baton product
-changes, read the applicable normative `v12/DESIGN.md`; report a conflict rather
+changes, read the applicable normative `v12/docs/DESIGN.md`; report a conflict rather
 than weakening the specification to match code. Escalate only a concrete decision
 that accepted design and delegated authority cannot resolve.
 

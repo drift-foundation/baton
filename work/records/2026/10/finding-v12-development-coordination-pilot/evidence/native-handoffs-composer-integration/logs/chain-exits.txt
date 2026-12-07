@@ -1,3 +1,0 @@
-job_manager exit=1
-tools-pure exit=1
-packaging exit=0

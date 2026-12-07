@@ -362,7 +362,7 @@ class TheStatusSurfaceOpensBothStoresReadOnly(ToolCase):
     These hold the corrected surface to the openers' own contracts.
 
     AND TO THE BOUNDARY THE OWNER SELECTED, 2026-10-18T01:24:52Z, now carried
-    by `v12/DESIGN.md` OBS-1. The question these cases were first written
+    by `v12/docs/DESIGN.md` OBS-1. The question these cases were first written
     against -- whether a status must also write NOTHING to the filesystem,
     SQLite's own sidecars included -- was settled the other way: status opens
     through a validated SQLite read-only connection, changes no application

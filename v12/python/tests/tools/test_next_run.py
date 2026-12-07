@@ -17,7 +17,7 @@ from tools import next_run as nr
 from tools import authoring_baseline as baseline
 
 ROOT = Path(__file__).resolve().parents[4]
-VECTORS = ROOT / 'work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-worker-contract/findings/finding-worker-control-api-manifests/evidence/vectors.json'
+VECTORS = ROOT / 'v12/python/tests/fixtures/worker-control/vectors.json'
 
 
 class NextRun(unittest.TestCase):

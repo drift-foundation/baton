@@ -1,6 +1,0 @@
-{
-  "command": "export TMPDIR=/scratch BATON_V12_VENV=/scratch/venv; umask 022; cd v12; just setup && just test-one tests.tools.test_project_source_scaling tests.tools.test_project_job_binding tests.tools.test_parked_work_nomination",
-  "returncode": 0,
-  "seconds": 38.69345165998675,
-  "umask": "022"
-}

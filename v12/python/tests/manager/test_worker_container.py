@@ -454,11 +454,7 @@ WORK_REF = {"authority_uuid": "0123456789abcdef0123456789abcdef",
 ASSIGNMENT_REF = {"work_ref": WORK_REF,
                   "participant": "baton.claude", "generation": 1}
 
-VECTORS = (pathlib.Path(__file__).resolve().parents[4] / "work" / "records"
-           / "2026" / "08" / "finding-v12-isolated-agent-workers" / "findings"
-           / "finding-v12-worker-contract" / "findings"
-           / "finding-worker-control-api-manifests" / "evidence"
-           / "vectors.json")
+VECTORS = pathlib.Path(__file__).resolve().parents[1] / "fixtures/worker-control/vectors.json"
 
 
 def _resealed(document):

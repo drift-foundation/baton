@@ -349,7 +349,7 @@ class JobStore:
         A read-only connection to a database in WAL mode maps the wal-index and
         CREATES the `-shm` when it is absent, so this opener is read-only over
         the DATABASE and not over the directory holding it. The owner settled
-        that boundary on 2026-10-18T01:24:52Z and `v12/DESIGN.md` OBS-1 now
+        that boundary on 2026-10-18T01:24:52Z and `v12/docs/DESIGN.md` OBS-1 now
         carries it: SQLite's ordinary sidecar and locking behaviour is
         acceptable, a status is not required to read every permission and
         WAL/sidecar configuration, and no custom snapshot reader is wanted

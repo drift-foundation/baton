@@ -105,11 +105,7 @@ PROFILE = "sha256:" + "b" * 64
 
 # The canonical input manifest the contract record publishes. A fixture I wrote
 # by hand is a document built to pass my own reader; this one is not.
-VECTORS = (pathlib.Path(__file__).resolve().parents[4] / "work" / "records"
-           / "2026" / "08" / "finding-v12-isolated-agent-workers" / "findings"
-           / "finding-v12-worker-contract" / "findings"
-           / "finding-worker-control-api-manifests" / "evidence"
-           / "vectors.json")
+VECTORS = pathlib.Path(__file__).resolve().parents[1] / "fixtures/worker-control/vectors.json"
 
 
 def canonical_input(declarations):

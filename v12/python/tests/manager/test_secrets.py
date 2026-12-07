@@ -2599,11 +2599,7 @@ class TheAgentSessionProfileIsWalked(SecretCase):
 
 # -- helpers -----------------------------------------------------------------
 
-_VECTORS = (pathlib.Path(__file__).resolve().parents[4] / "work" / "records"
-            / "2026" / "08" / "finding-v12-isolated-agent-workers"
-            / "findings" / "finding-v12-worker-contract" / "findings"
-            / "finding-worker-control-api-manifests" / "evidence"
-            / "vectors.json")
+_VECTORS = pathlib.Path(__file__).resolve().parents[1] / "fixtures/worker-control/vectors.json"
 
 
 def _published_input():

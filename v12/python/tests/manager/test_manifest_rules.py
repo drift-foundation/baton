@@ -42,13 +42,9 @@ REPOSITORY = HERE.parents[4]
 # The conformance vectors the worker-contract finding published. A manifest I
 # wrote by hand is a document built to pass my own rules; this one is not.
 # The shared locator corpus, read by BOTH runtimes.
-VECTOR_FILE = (REPOSITORY / "v12" / "fixtures" / "uri-vectors.json")
+VECTOR_FILE = (HERE.parents[1] / "fixtures" / "uri-vectors.json")
 
-VECTORS = (REPOSITORY / "work" / "records" / "2026" / "08"
-           / "finding-v12-isolated-agent-workers" / "findings"
-           / "finding-v12-worker-contract" / "findings"
-           / "finding-worker-control-api-manifests" / "evidence"
-           / "vectors.json")
+VECTORS = REPOSITORY / "v12/python/tests/fixtures/worker-control/vectors.json"
 
 
 def sealed(**members):
@@ -219,7 +215,7 @@ class ExportedSemanticRulesOwnTheirCallers(unittest.TestCase):
     def test_the_shared_vectors_are_the_authority_for_both_runtimes(self):
         """ONE LIST, TWO IMPLEMENTATIONS.
 
-        The ruling makes `fixtures/uri-vectors.json` the authority for this
+        The ruling makes `python/tests/fixtures/uri-vectors.json` the authority for this
         grammar rather than two implementations that agree today. The frozen
         Node contracts module reads the same file and runs the same assertions;
         neither side may drift without the other's gate saying so.
@@ -447,7 +443,7 @@ class TheCanonicalVectorIsTheBaseline(unittest.TestCase):
         rule that no longer exists asserts nothing; this stands in their place.
 
         `check_uri` is deliberately NOT gone. It still guards artifact
-        locators, and `fixtures/uri-vectors.json` is still the authority for
+        locators, and `python/tests/fixtures/uri-vectors.json` is still the authority for
         that grammar -- what ended is this manager reading a SOURCE's
         acquisition locator, not the grammar for locators it still receives.
         """

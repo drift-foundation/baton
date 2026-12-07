@@ -1,6 +1,0 @@
-$ env PYTHONPATH=src:tools:. /home/sl/src/baton/.venv/bin/python3 -m unittest tests.integration.test_managed_storage
-........................................................
-----------------------------------------------------------------------
-Ran 56 tests in 0.273s
-
-OK

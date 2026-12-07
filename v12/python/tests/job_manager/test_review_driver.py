@@ -1503,11 +1503,7 @@ def _result_vector():
     """One published result-manifest vector, so this suite composes no second
     idea of a valid frozen result."""
     import pathlib
-    place = (pathlib.Path(__file__).resolve().parents[4] / "work" / "records"
-             / "2026" / "08" / "finding-v12-isolated-agent-workers"
-             / "findings" / "finding-v12-worker-contract" / "findings"
-             / "finding-worker-control-api-manifests" / "evidence"
-             / "vectors.json")
+    place = pathlib.Path(__file__).resolve().parents[1] / "fixtures/worker-control/vectors.json"
     for case in json.loads(place.read_text(encoding="utf-8"))["valid"]:
         document = case.get("document")
         if isinstance(document, dict) \

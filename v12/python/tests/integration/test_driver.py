@@ -865,11 +865,7 @@ from baton_v12.worker_manager import (ControlStore, load_manifest,
 
 
 REPOSITORY = pathlib.Path(__file__).resolve().parents[4]
-VECTORS = (REPOSITORY / "work" / "records" / "2026" / "08"
-           / "finding-v12-isolated-agent-workers" / "findings"
-           / "finding-v12-worker-contract" / "findings"
-           / "finding-worker-control-api-manifests" / "evidence"
-           / "vectors.json")
+VECTORS = REPOSITORY / "v12/python/tests/fixtures/worker-control/vectors.json"
 
 # Hex with LETTERS in it, deliberately: an all-digit name cannot tell an
 # upper-case spelling apart from its own, and the case rule is one of the

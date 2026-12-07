@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[4]
-HERE = REPO / 'v12/testing/live_ab'
+HERE = REPO / 'v12/python/tests/scenarios/live_ab'
 
 
 class LiveProviderPreparation(unittest.TestCase):
@@ -84,7 +84,7 @@ d.documents(d.CONFIG,d.SETTINGS['images'],facts)
         spec.loader.exec_module(scenario)
         selected = json.loads((HERE / 'live-images.json').read_text())
         with tempfile.TemporaryDirectory(prefix='live-ab-drift-test-') as temporary:
-            with patch.object(scenario.json, 'loads', side_effect=[selected, {'v12/testing/live_ab/scenario.py': 'wrong'}]), \
+            with patch.object(scenario.json, 'loads', side_effect=[selected, {'v12/python/tests/scenarios/live_ab/scenario.py': 'wrong'}]), \
                     patch.object(scenario, 'command') as engine:
                 with self.assertRaisesRegex(RuntimeError, 'prepared live input changed'):
                     scenario.images(Path(temporary))

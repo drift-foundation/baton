@@ -26,11 +26,7 @@ from baton_v12.contracts import digest
 from baton_v12.worker_manager.workspaces import (assignment_workspace,
                                                  compose_input_root)
 
-VECTORS = (pathlib.Path(__file__).resolve().parents[3] / ".." / "work"
-           / "records" / "2026" / "08" / "finding-v12-isolated-agent-workers"
-           / "findings" / "finding-v12-worker-contract" / "findings"
-           / "finding-worker-control-api-manifests" / "evidence"
-           / "vectors.json").resolve()
+VECTORS = pathlib.Path(__file__).resolve().parents[1] / "fixtures/worker-control/vectors.json"
 
 
 def _sealed(document):

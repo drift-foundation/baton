@@ -723,7 +723,7 @@ CONSUMED_INPUTS = (
      "consumers": ("tests.job_manager.test_role_capability",)},
     {"path": _ADMISSION_PLAN + "/ROLE-CONTRACT.proposed.json",
      "consumers": ("tests.job_manager.test_role_contract",)},
-    {"path": _WORKER_CONTRACT + "/finding-worker-control-api-manifests/evidence/vectors.json",
+    {"path": "v12/python/tests/fixtures/worker-control/vectors.json",
      "consumers": ("tests.manager.verification_fixtures and the manifest, workspace, secrets, image, "
                    "container, output, driver, stage-execution, review-driver and next-run cases",
                    "tests.tools.test_parked_work_nomination (via the installed creation and startup fixtures)",

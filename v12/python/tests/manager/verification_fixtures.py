@@ -14,11 +14,7 @@ property under test.
 NOTHING HERE MATERIALIZES A VIEW. This builds a candidate tree, a declaration
 and a seal; the views are built by `claude_agent` and `dogfood_operator`.
 
-THE LAYOUT IS THE PACKET'S, RESOLVED. `tests/manager/input_roots.py` resolves
-its one immutable fixture through `parents[3] / ".."` from its own file, so with
-`working_directory` at `candidate/v12/python` that path lands at
-`candidate/work/records/.../vectors.json` -- INSIDE the candidate. No
-declaration can move it; only a product edit could. So the fixture is handled
+The gate reads tests/fixtures/worker-control/vectors.json from the candidate. So the fixture is handled
 as BOTH: a `candidate.pins` entry at the exact digest, which is the bytes the
 gate actually reads, and a declared sealed input at a destination DISJOINT from
 the candidate, which is the independent reference both holders materialize from
@@ -35,10 +31,8 @@ import shutil
 REPOSITORY = pathlib.Path(__file__).resolve().parents[4]
 DISTRIBUTION = REPOSITORY / "v12" / "python"
 
-# The one immutable input the named gate reads, at its canonical record path.
-VECTORS = ("work/records/2026/08/finding-v12-isolated-agent-workers/findings/"
-           "finding-v12-worker-contract/findings/"
-           "finding-worker-control-api-manifests/evidence/vectors.json")
+# The one immutable input the named gate reads, at its repository-relative fixture path.
+VECTORS = "v12/python/tests/fixtures/worker-control/vectors.json"
 
 # THE NAMED ACCEPTANCE OBLIGATION, as LITERAL argv and nothing else. VER-5
 # names this gate and says a different passing subset does not substitute for
@@ -75,7 +69,7 @@ def digest_of(place):
 def gate_candidate(root, *, name="candidate"):
     """The candidate tree the named gate runs over, at `candidate/`.
 
-    `src`, `tests` AND `tools`, plus the one immutable record path, because
+    `src`, `tests` AND `tools`, including the pinned fixture, because
     that is what the gate resolves. `tools` is not optional and leaving it out
     was this fixture's first defect: the named gate drives `dogfood_operator`,
     which lives there, so a view without it fails for a context reason wearing
@@ -90,9 +84,6 @@ def gate_candidate(root, *, name="candidate"):
                         os.path.join(candidate, "v12", "python", one),
                         ignore=shutil.ignore_patterns("__pycache__"),
                         symlinks=False)
-    landing = os.path.join(candidate, VECTORS)
-    os.makedirs(os.path.dirname(landing), exist_ok=True)
-    shutil.copyfile(REPOSITORY / VECTORS, landing)
     return candidate
 
 

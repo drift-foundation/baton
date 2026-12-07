@@ -66,11 +66,7 @@ def establish_target_posture(case, place, gid):
 
 
 REPOSITORY = pathlib.Path(__file__).resolve().parents[4]
-VECTORS = (REPOSITORY / "work" / "records" / "2026" / "08"
-           / "finding-v12-isolated-agent-workers" / "findings"
-           / "finding-v12-worker-contract" / "findings"
-           / "finding-worker-control-api-manifests" / "evidence"
-           / "vectors.json")
+VECTORS = REPOSITORY / "v12/python/tests/fixtures/worker-control/vectors.json"
 
 
 # W275774: the one revision a direct integration's proposal and canonical target
