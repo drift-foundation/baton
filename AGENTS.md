@@ -295,6 +295,13 @@ or a mandatory release gate. Any import checks independently reviewed exact
 candidate bytes, base, path set, target drift and ownership. Never correct or
 redesign content while claiming to import the accepted candidate.
 
+Before starting an integration or a planned batch of integrations, record the
+target commit and check `git status --short --untracked-files=all`. Start clean
+unless the owner explicitly includes existing uncommitted changes in the batch.
+The owner may combine several candidates on an integration branch, resolve
+conflicts, verify the combined result and commit once. The recorded starting
+commit is the comparison and rollback point for the whole batch.
+
 When selected as managed integrator, read and follow the complete
 [host integration procedure](docs/HOST-INTEGRATION.md) before any write. Its
 whole-path authority, exact-byte review, test-path and target-mode preflight
