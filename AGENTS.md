@@ -217,7 +217,7 @@ not an exclusive file-edit list. Verification is outcome-based; suggested comman
 are optional unless an actual execution boundary applies. Continue through
 focused verification instead of routinely returning partial edits.
 
-## Permanent records and decisions
+## Work records and durable decisions
 
 Baton discussion is coordination evidence, not the durable specification. Pin
 confirmed product, UX, protocol and operational rulings in the owning FINDING
@@ -229,13 +229,12 @@ not memory or a subject line. Log a Baton defect before any workaround, distingu
 misuse from a defect, label a stopgap and retain the real correction. Privileged
 source/store access is not a substitute for supported user operations.
 
-Dossiers are permanent canonical `work/records/YYYY/MM/finding-<stable-name>/`
-records, created once and never moved, renamed, archived or deleted by lifecycle.
-Bindings and handoffs use configured repository identity plus that relative
-canonical path, never absolute paths, `work/open/` or a commit as primary locator.
-`work/open/` relative symlinks are optional human navigation, not protocol state;
-unlinking one never removes its record. Do not create new legacy `work/finding-*`
-folders. Preserve existing records and explicit forwarding history.
+Use version-local dossiers such as `v12/work/records/YYYY/MM/finding-<stable-name>/`
+for ongoing work and short-term history. Keep their relative paths stable while
+an active handoff needs them. They may be retired after that. A clean checkout
+must build, run and test with the entire development records tree absent.
+Promote lasting decisions to versioned documentation and required inputs to
+maintained source or fixtures before retiring the dossier.
 
 Each dossier has exactly one corresponding authoritative Work. Create both
 together, or bind a research-created dossier immediately before further work or

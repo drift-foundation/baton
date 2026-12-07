@@ -20,16 +20,15 @@ their durable storage locator, content digest, purpose and retrieval steps.
 Verify retrieval before relying on that copy. Credentials belong in an
 appropriate secret store, with setup instructions in the repository.
 
-`work/records/` contains permanent dossiers. Generated-looking files there can
-be immutable review candidates, acceptance evidence or executable test inputs.
-Do not blanket-ignore databases, archives, logs or whole dossier directories.
-Assess their references and recovery value before deciding their disposition;
-preserve uncertain files. Existing tracked evidence is not disposable merely
-because a similar artifact could be generated again.
+Work dossiers support ongoing work and short-term history. They may be
+removed. Product code, builds, test collection, test runners and verification
+must work with all development dossiers and past run output absent. If a test
+needs an independently reviewed reference, keep the required bytes with the
+version's test fixtures. Generate ordinary setup data inside the test's own
+workspace. Preserve lasting product decisions in versioned documentation.
 
-Before a checkpoint, identify all changed and untracked source and test inputs,
-including inputs loaded from dossiers. Include the required inputs and their
-recovery instructions together. Label unfinished work honestly. Slawomir owns
+Before a checkpoint, identify changed and untracked source and test inputs
+and include required recovery instructions. Label unfinished work honestly. Slawomir owns
 staging, commits and transfers through Git; agents prepare and verify changes.
 A clean status alone does not prove recoverability, since ignored files can
 still contain accidental dependencies.
