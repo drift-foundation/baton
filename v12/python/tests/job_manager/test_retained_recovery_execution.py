@@ -2760,7 +2760,7 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
         expected = item["expected"]
         if getattr(self, "drain_before_recovery", False):
             from baton_v12.authority import Authority
-            from baton_v12.job_manager import JobStore, admission_drain
+            from baton_v12.job_manager import admission_drain
             from tools import instance, project_catalog
             path = instance.layout(self.state)["instance"]
             selector = instance.read(path)
