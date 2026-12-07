@@ -319,6 +319,9 @@ class DeploymentDerivation:
             answer = dict(entries[0], eligible_profiles=entries)
         if kind == "review" and diversity is not None:
             answer["provider_diversity"] = diversity
+        from baton_v12.job_manager import worker_resources
+        bounds = [worker_resources.caps(one["deployment"].get("resource_bounds", worker_resources.DEFAULT)) for one in found]
+        answer["resource_bounds"] = {key: min(bound[key] for bound in bounds) for key in worker_resources.MEMBERS}
         return answer
 
     def _profile(self, kind, found):

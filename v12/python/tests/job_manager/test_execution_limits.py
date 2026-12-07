@@ -202,6 +202,9 @@ class TheSubmissionCarriesThemOnlyWhereItsVersionSaysSo(unittest.TestCase):
         self.assertIn("job-submission/2", caught.exception.message)
 
 
+RESOURCE_DEFAULTS = {"implementation": {"cpu_millis": 2000, "memory_bytes": 4 * 1024**3}}
+
+
 class TheStoreKeepsWhatTheJobAskedFor(JobManagerCase):
     """Persistence, replay, conflict and the read-only status, over the real
     store and the real submission owner."""
@@ -222,14 +225,14 @@ class TheStoreKeepsWhatTheJobAskedFor(JobManagerCase):
         self.assertEqual(
             rows.execution_limits_of(store, "job-a"),
             {"requested": {"provider_turn_seconds": 60,
-                           "verification_command_seconds": 45},
+                           "verification_command_seconds": 45, "worker_resources": RESOURCE_DEFAULTS},
              "compatibility_generation": limits.CURRENT_GENERATION})
         # AND A JOB THAT CONFIGURED NOTHING STILL PINS ITS GENERATION, because
         # the preserved defaults are as much a part of its admitted
         # configuration as an override is.
         self.assertEqual(
             rows.execution_limits_of(store, "job-b"),
-            {"requested": {},
+            {"requested": {"worker_resources": RESOURCE_DEFAULTS},
              "compatibility_generation": limits.CURRENT_GENERATION})
 
     def test_an_exact_replay_keeps_the_settings_and_writes_nothing_new(self):
@@ -240,7 +243,7 @@ class TheStoreKeepsWhatTheJobAskedFor(JobManagerCase):
         self.assertEqual(first, again)
         self.assertEqual(
             rows.execution_limits_of(store, "job-a")["requested"],
-            {"provider_turn_seconds": 60})
+            {"provider_turn_seconds": 60, "worker_resources": RESOURCE_DEFAULTS})
         self.assertEqual(
             store._connection.execute(
                 "SELECT COUNT(*) FROM job_execution_limits").fetchone()[0], 1)
@@ -254,7 +257,7 @@ class TheStoreKeepsWhatTheJobAskedFor(JobManagerCase):
             submit(store, limited(provider_turn_seconds=61))
         self.assertEqual(
             rows.execution_limits_of(store, "job-a")["requested"],
-            {"provider_turn_seconds": 60})
+            {"provider_turn_seconds": 60, "worker_resources": RESOURCE_DEFAULTS})
 
     def test_a_version_one_job_resolves_to_every_preserved_default(self):
         store = self.store()
@@ -277,7 +280,7 @@ class TheStoreKeepsWhatTheJobAskedFor(JobManagerCase):
         [entry] = [one for one in held["jobs"] if one["job_id"] == "job-a"]
         answer = entry["execution_limits"]
         self.assertEqual(answer["requested"],
-                         {"verification_command_seconds": 120})
+                         {"verification_command_seconds": 120, "worker_resources": RESOURCE_DEFAULTS})
         self.assertEqual(answer["units"], "seconds")
         self.assertEqual(answer["scope"], "per-invocation")
         self.assertEqual(

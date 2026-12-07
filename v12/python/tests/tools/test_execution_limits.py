@@ -313,7 +313,10 @@ class AdmittedDefaultsReachTheProvider(job_fixtures.JobManagerCase):
         entry = next(one for one in status["jobs"] if one["job_id"] == "job-a")
         configuration = entry["execution_limits"]
         self.assertEqual(configuration["compatibility_generation"], generation)
-        self.assertEqual(configuration["requested"], requested or {})
+        expected_request = dict(requested or {})
+        if generation >= 3:
+            expected_request["worker_resources"] = {kind: {"cpu_millis": 2000, "memory_bytes": 4 * 1024**3} for kind in ("implementation", "review")}
+        self.assertEqual(configuration["requested"], expected_request)
         self.assertEqual(configuration["boundaries"]["provider_turn"]["seconds"], expected)
         self.assertEqual(
             {name: value["seconds"] for name, value in configuration["boundaries"].items()
@@ -342,8 +345,8 @@ class AdmittedDefaultsReachTheProvider(job_fixtures.JobManagerCase):
         self.assertEqual(captured, [expected])
 
     def test_new_omitted_limit_reaches_status_and_runner_after_reopen(self):
-        self.assertEqual(limits.CURRENT_GENERATION, 2)
-        self.check_admission(2, None, 7200)
+        self.assertEqual(limits.CURRENT_GENERATION, 3)
+        self.check_admission(3, None, 7200)
 
     def test_generation_one_replay_keeps_3600_after_reopen(self):
         self.check_admission(1, None, 3600)

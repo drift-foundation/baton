@@ -846,7 +846,7 @@ def _derived(derivation, selection=None):
     for kind in profiles:
         one = boundaries.document(profiles[kind],
                                   f"the derived {kind} runtime profile",
-                                  required=PROFILE_MEMBERS, optional=("eligible_profiles", "provider_diversity"))
+                                  required=PROFILE_MEMBERS, optional=("eligible_profiles", "provider_diversity", "resource_bounds"))
         for member in PROFILE_MEMBERS:
             boundaries.text(one[member], f"a derived {member}")
     if present:

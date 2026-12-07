@@ -59,6 +59,9 @@ WORK_SCOPE = ("v12/python/src/baton_v12/job_manager/templates.py",)
 TEST_SCOPE = ("v12/python/tests/job_manager/test_templates.py",)
 
 
+RESOURCE_DEFAULTS = {kind: {"cpu_millis": 2000, "memory_bytes": 4 * 1024**3} for kind in ("implementation", "review")}
+
+
 def configuration(profiles=None, **named):
     """One deployment's half: which template, and which installed profiles.
 
@@ -388,9 +391,7 @@ class TheOverrides(ResolverCase):
         self.assertEqual(boundaries["ordinary_verification"]["seconds"], 900)
         for one in boundaries.values():
             self.assertEqual(one["origin"], execution_limits.COMPATIBILITY)
-        self.assertEqual(held["submission"]["jobs"][0].get("execution_limits"),
-                         None)
-        self.assertNotIn("execution_limits", held["submission"]["jobs"][0])
+        self.assertEqual(held["submission"]["jobs"][0]["execution_limits"]["worker_resources"], RESOURCE_DEFAULTS)
 
     def test_an_explicit_ceiling_moves_its_boundary_and_says_so(self):
         """AND THE ORIGIN IS WHERE THE OVERRIDE'S PROVENANCE LIVES.
@@ -460,7 +461,7 @@ class TheOverrides(ResolverCase):
         held = self.resolved(overrides={})
         self.assertEqual(held["overrides"], {})
         self.assertEqual(held["submission"]["schema"],
-                         documents.SUBMISSION_SCHEMAS[0])
+                         documents.SUBMISSION_SCHEMA)
 
     def test_a_present_null_override_is_not_an_omitted_one(self):
         """THE CORRECTION `documents._job` ALREADY CARRIES, one level up.
@@ -852,7 +853,7 @@ class TheConsumerBoundary(JobManagerCase):
         held = self.resolved()["submission"]
         self.assertEqual(owned_submission(held), held)
         self.assertEqual(list(held), ["schema", "submission_id", "jobs"])
-        self.assertEqual(list(held["jobs"][0]), list(documents.JOB_MEMBERS))
+        self.assertEqual(list(held["jobs"][0]), list(documents.JOB_MEMBERS) + ["execution_limits"])
 
     def test_the_submission_survives_a_round_trip_through_text(self):
         """BECAUSE THAT IS HOW THE CLI ACTUALLY DELIVERS ONE.
@@ -925,7 +926,7 @@ class TheConsumerBoundary(JobManagerCase):
         submit(self.jobs, held["submission"])
         self.assertEqual(
             execution_limits_of(self.jobs, JOB),
-            {"requested": {"provider_turn_seconds": 5400},
+            {"requested": {"provider_turn_seconds": 5400, "worker_resources": RESOURCE_DEFAULTS},
              "compatibility_generation":
                  execution_limits.CURRENT_GENERATION})
         self.assertEqual(boundary_seconds(self.jobs, JOB, "provider_turn"),
@@ -933,27 +934,18 @@ class TheConsumerBoundary(JobManagerCase):
         self.assertEqual(
             boundary_seconds(self.jobs, JOB, "ordinary_verification"), 900)
 
-    def test_a_resolution_without_a_ceiling_submits_as_a_legacy_document(self):
-        """A `/1` DOCUMENT IS STILL A `/1` DOCUMENT.
-
-        A request that overrides nothing resolves to the exact schema and the
-        exact member set this pipeline already admits -- the member is absent
-        rather than present and empty, which is the distinction
-        `documents._job` keeps. The store still pins the generation it
-        admitted the Job under, because "the preserved DEFAULTS are as much a
-        part of a Job's admitted configuration as an override is".
-        """
+    def test_a_resolution_without_an_override_pins_resource_defaults(self):
+        """New resolutions materialize resources even without overrides."""
         from baton_v12.job_manager.submission import (boundary_seconds,
                                                       execution_limits_of)
 
         held = self.resolved()
         self.assertEqual(held["submission"]["schema"],
-                         documents.SUBMISSION_SCHEMAS[0])
-        self.assertNotIn(documents.JOB_LIMIT_MEMBER,
-                         held["submission"]["jobs"][0])
+                         documents.SUBMISSION_SCHEMA)
+        self.assertEqual(held["submission"]["jobs"][0][documents.JOB_LIMIT_MEMBER], {"worker_resources": RESOURCE_DEFAULTS})
         submit(self.jobs, held["submission"])
         self.assertEqual(execution_limits_of(self.jobs, JOB),
-                         {"requested": {},
+                         {"requested": {"worker_resources": RESOURCE_DEFAULTS},
                           "compatibility_generation":
                               execution_limits.CURRENT_GENERATION})
         self.assertEqual(boundary_seconds(self.jobs, JOB, "provider_turn"),

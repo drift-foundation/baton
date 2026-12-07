@@ -751,6 +751,7 @@ class Adapting(Configured):
         self._launches += 1
         home = os.path.join(self.home, f"launch-{self._launches}")
         os.makedirs(home, exist_ok=True)
+        os.makedirs(os.path.join(home, "responses", attempt_id), exist_ok=True)
         return launch.materialize(
             home, attempt_id=attempt_id, session=f"session-{attempt_id}",
             contract="exercise the constrained OCI adapter",
@@ -2094,6 +2095,7 @@ class StableLineLaunch(unittest.TestCase):
         self.launch_number += 1
         home = os.path.join(self.fixture.temporary.name, f"launch-{self.launch_number}")
         os.mkdir(home)
+        os.makedirs(os.path.join(home, "responses", labels["runtime_attempt_id"]))
         delivery = launch.materialize(home, attempt_id=labels["runtime_attempt_id"],
                                       session="session-1", contract="initial access",
                                       role="implementer")

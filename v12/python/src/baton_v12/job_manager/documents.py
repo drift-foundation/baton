@@ -612,7 +612,7 @@ def _generation_shape(job_id, owned, schema):
 
 def _stage(job_id, entry, schema=SUBMISSION_SCHEMA):
     taken = boundaries.document(entry, f"a stage of Job {job_id}",
-                                required=STAGE_MEMBERS, optional=("eligible_profiles", "provider_diversity"))
+                                required=STAGE_MEMBERS, optional=("eligible_profiles", "provider_diversity", "resource_bounds"))
     if taken["kind"] not in STAGE_KINDS:
         _refuse(f"a stage kind is one of {', '.join(STAGE_KINDS)}; this is "
                 f"{name_value(taken['kind'])}")

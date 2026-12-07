@@ -2586,3 +2586,11 @@ their own durable mount reservations, include every endpoint/container regardles
 of state, and retain unknown evidence as a hold. No daemon, account, group, ACL or
 credential modification is performed. An administrator can still change mounts
 between observations; this is outside the trust-scoped guarantee.
+
+## Execution worker resource caps
+
+New Jobs default to 2 CPUs and 4 GiB RAM. See
+[WORKER-RESOURCE-CAPS.md](WORKER-RESOURCE-CAPS.md) for per-phase/template requests,
+profile ceilings, inspection, historical retry pins and the matched host/image
+rollout. Pool composition supports `--cpu-millis` and `--memory-bytes`; neither
+setting is Docker's RAM-plus-swap limit.

@@ -261,6 +261,14 @@ def _job(connection, store, submission_id, ordinal, job):
     # reinterpret it -- which is the exact defect the probe demonstrated.
     requested = execution_limits.admission_requested(
         job.get(documents.JOB_LIMIT_MEMBER), job.get(documents.JOB_CONTROL_MEMBER))
+    if execution_limits.CURRENT_GENERATION >= 3:
+        from . import worker_resources
+        selections = requested.get("worker_resources", {})
+        if set(selections) - {stage["kind"] for stage in job["stages"]}:
+            raise ContractRefusal("integrity", "schema", "resource request names an absent phase")
+        requested["worker_resources"] = {
+            stage["kind"]: worker_resources.resolve(selections.get(stage["kind"]), stage.get("resource_bounds"))
+            for stage in job["stages"]}
     connection.execute(
         "INSERT INTO job_execution_limits (job_id, requested, "
         "compatibility_generation) VALUES (?, ?, ?)",
@@ -394,7 +402,13 @@ def job_execution_context(store, job_id, *, attempt_id,
     unable to reinterpret it.
     """
     held = execution_limits_of(store, job_id)
-    return {"job_id": boundaries.identity(job_id, "a Job id"),
+    phase = store._connection.execute("SELECT stages.kind FROM episodes JOIN stages USING(stage_id) WHERE episodes.attempt_id=? AND stages.job_id=?", (attempt_id, job_id)).fetchone()
+    phase_pins = {}
+    if phase is not None and held["compatibility_generation"] >= 3:
+        from . import worker_resources
+        stage = next(entry for entry in stages_of(store, job_id) if entry["kind"] == phase["kind"])
+        phase_pins = {"stage_kind": phase["kind"], "resource_bounds": stage.get("resource_bounds", worker_resources.defaults(held["compatibility_generation"]))}
+    return {**phase_pins, "job_id": boundaries.identity(job_id, "a Job id"),
             "attempt_id": boundaries.identity(attempt_id,
                                               "a runtime attempt id"),
             "job_input_digest": job_of(store, job_id)["input_digest"],

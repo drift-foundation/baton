@@ -191,7 +191,7 @@ RESTRICTIONS = (
     # above the table and `_network` below.
     ("--network", NETWORK_NONE),
     ("--pids-limit", "512"),
-    ("--memory", "2g"),
+    ("--memory", "4294967296"),
     ("--cpus", "2"),
     # `/tmp` and `/dev/shm` exist because ordinary tools need them, and both are
     # small, private and non-executable.
@@ -1346,7 +1346,7 @@ def run_vector(engine, *, image_digest, labels, assignment_roots, posture,
                logs_delivered=None, scratch_delivered=None,
                integration_delivered=None, context_delivered=None, provider_home_delivered=None, provider_selection=None,
                name, workspace_group=None, network=NETWORK_NONE,
-               interactive=False, activation=ACTIVATE_IMMEDIATELY):
+               interactive=False, activation=ACTIVATE_IMMEDIATELY, resource_caps=None):
     """The closed argv that STARTS one runtime, restrictions and all.
 
     The image is named BY DIGEST. A tag is a name somebody can move, and a
@@ -1498,6 +1498,8 @@ def run_vector(engine, *, image_digest, labels, assignment_roots, posture,
     legacy_scratch = tuple(
         f"{target}:rw,noexec,nosuid,nodev,size={size >> 20}m"
         for target, size in source_boundary.SCRATCH_MOUNTS)
+    from ..job_manager import worker_resources
+    effective_caps = worker_resources.caps(worker_resources.DEFAULT if resource_caps is None else resource_caps)
     emitted = 0
     for flag, value in RESTRICTIONS:
         if flag == "--tmpfs" and value in legacy_scratch and selected:
@@ -1511,6 +1513,11 @@ def run_vector(engine, *, image_digest, labels, assignment_roots, posture,
                 emitted += 1
                 continue
         argv.append(flag)
+        if flag == "--memory":
+            value = str(effective_caps["memory_bytes"])
+        if flag == "--cpus":
+            whole, fraction = divmod(effective_caps["cpu_millis"], 1000)
+            value = f"{whole}.{fraction:03d}".rstrip("0").rstrip(".")
         if flag == "--network":
             value = network
         if flag == "--user" and identity is not None:
@@ -2291,7 +2298,15 @@ class OciAdapter:
                  source_delivery=None, integration_delivery=None, context_delivery=None, provider_home_delivery=None,
                  scratch_delivery=None, context_execution=None,
                  workspace_group=None, network=NETWORK_NONE,
-                 interactive=False, writer_trust=None, writer_instance=None, control_store=None, attempt_id=None):
+                 interactive=False, resource_bounds=None, writer_trust=None, writer_instance=None, control_store=None, attempt_id=None):
+        from ..job_manager import worker_resources
+        payload = launch.payload_of(launch_delivery.document) if launch_delivery else {}
+        execution = payload.get("job_execution", {})
+        # The sealed Job generation is authoritative; recovery never uses a
+        # newly installed default to reinterpret a historical launch.
+        phase = execution.get("stage_kind", payload.get("role", "implementation"))
+        self.resource_caps = worker_resources.for_execution(execution.get("execution_limits"), phase, execution.get("resource_bounds"))
+        self.resource_bounds = resource_bounds if resource_bounds is not None else execution.get("resource_bounds")
         self.writer_trust = writer_trust
         self.writer_instance = writer_instance
         self.control_store = control_store
@@ -2695,6 +2710,10 @@ class OciAdapter:
         Without `bind` the historical single act is unchanged, because an
         assignment governed by no resource token has nothing to bind to.
         """
+        # Changed pool ceilings cannot prevent inspection/stop of an old
+        # runtime. They constrain only a new launch, before engine effects.
+        from ..job_manager import worker_resources
+        worker_resources.resolve(self.resource_caps, self.resource_bounds)
         if bind is not None:
             boundaries.capability(bind, "an activation binding")
         # W194457, owner decision 2026-09-17 (OWNER-TRUSTED-IDENTITY): THERE IS
@@ -2893,6 +2912,7 @@ class OciAdapter:
                 self.engine, image_digest=self.image_digest, labels=labels,
                 assignment_roots=self.assignment_roots, posture=self.posture,
                 mounts=self.mounts, credentials_delivered=delivered,
+                resource_caps=self.resource_caps,
                 launch_delivered=(self.launch_delivery.mount()
                                   if self.launch_delivery is not None
                                   else None),

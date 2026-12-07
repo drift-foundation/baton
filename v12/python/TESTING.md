@@ -498,3 +498,16 @@ stored states and label identities retain their original values. It requires
 worker Python and installed dependencies, but no engine, provider or network.
 The existing `tests.tools.test_job_tui` registry belongs to `tools-pure`.
 Set `BATON_UPPERCASE_STATUS_SUMMARY` to retain the accounting ledger.
+
+### Worker resource caps smoke
+
+`sh v12/python/verify-worker-resource-caps.sh` checks CPU/RAM resolution through
+real admission, launch preparation and Docker argument construction at a
+simulated engine boundary. It covers profile ceilings, phase/template settings,
+invalid values, generation 0–2 historical retries, new defaults and restart.
+No live daemon/provider is selected. `BATON_RESOURCE_CAPS_SUMMARY` retains the
+accounted ledger and before/after source identity beside it. The log identifies
+the interpreter, validator and measured duration. Groups: `job_manager`,
+`manager-pure`, `tools-pure`; the new module `tests.tools.test_worker_resource_caps`
+has one parallel registry entry. See [WORKER-RESOURCE-CAPS.md](WORKER-RESOURCE-CAPS.md)
+for configuration, compatibility and installed-pool rollout.

@@ -322,7 +322,11 @@ def _held(document, *, roles=("implementation",)):
         + (("verifier_layout",) if layout_selecting else ())
         + (("provider_contract", "provider_home_root") if said in (PROVIDER_CONFIG_SCHEMA, WRITER_CONFIG_SCHEMA) else ())
         + (("writer_trust", "writer_instance") if said in (WRITER_CONFIG_SCHEMA, WRITER_LAYOUT_CONFIG_SCHEMA) else ())
-        + (("execution_policy_selection",) if "execution_policy_selection" in document else ())))
+        + (("execution_policy_selection",) if "execution_policy_selection" in document else ())
+        + (("resource_bounds",) if "resource_bounds" in document else ())))
+    from baton_v12.job_manager import worker_resources
+    if "resource_bounds" in given:
+        given["resource_bounds"] = worker_resources.caps(given["resource_bounds"])
     from tools import pool_policy
     pool_policy.selection(given)
     contextual = (said == CONTEXT_CONFIG_SCHEMA
@@ -407,6 +411,9 @@ def _held(document, *, roles=("implementation",)):
             provider_policy.validate_execution(binding["adapter"], given["launch_role"], given.get("provider_context"))
             provider_policy.validate_credential_slots(binding["adapter"], given["credential_slots"], given["credential_profile"])
             profile = binding["runtime_profile"]
+            from baton_v12.job_manager import worker_resources
+            if profile.get("resource_bounds", worker_resources.DEFAULT) != given.get("resource_bounds", worker_resources.DEFAULT):
+                raise ValueError("worker resource bounds disagree with its runtime profile")
             if (digest(profile) != given["profile_digest"]
                     or profile.get("schema") != "baton.single-implementation-runtime-profile/2"
                     or profile.get("model") != selected["requested_model"]
@@ -1501,6 +1508,11 @@ class _SingleWorker:
     def admit(self, perform, stage, job):
         """Bind the one admissible intent before its bearer can be minted."""
         self._matches(stage, job)
+        execution = self._job_execution(stage)
+        if execution is not None:
+            from baton_v12.job_manager import worker_resources
+            given = self._given_for(stage)
+            worker_resources.for_execution(execution["execution_limits"], stage["kind"], given.get("resource_bounds", worker_resources.DEFAULT))
         if self.expected_offer is not None:
             _refuse("one single-worker offer delivery is already in progress",
                     category="refused", code="precondition")
@@ -2139,6 +2151,7 @@ class _SingleWorker:
             credential_home=self.credential_home,
             credential_orphan=orphan,
             launch_delivery=launched, workspace_group=self.group,
+            resource_bounds=given.get("resource_bounds", {"cpu_millis": 2000, "memory_bytes": 4 * 1024**3}),
             # W325695: THE SELECTED TOPOLOGY, or `None` for a legacy
             # deployment. The adapter binds it to its own resolved identity
             # and `run_vector` refuses a document naming another execution

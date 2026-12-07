@@ -41,10 +41,9 @@ __all__ = ["BOUNDARIES", "CHECKOUT_SECONDS", "CHECKOUT_STEPS",
            "owned_execution_limits", "owned_generation", "requested_from_row",
            "resolved"]
 
-# The two settings a Job may state. CLOSED, so a document that grows a third
-# is refused rather than half-read -- the same rule the submission itself
-# follows, for the same reason.
-LIMIT_MEMBERS = ("provider_turn_seconds", "verification_command_seconds")
+# Invocation-time settings plus the separately typed phase resource map.
+# Resource caps are not seconds and are validated by their own owner.
+LIMIT_MEMBERS = ("provider_turn_seconds", "verification_command_seconds", "worker_resources")
 
 # Every ceiling this build hands to a command, and the runner default each one
 # keeps when the Job says nothing. These are the historical generation 0/1 values,
@@ -96,12 +95,15 @@ GENERATIONS = {
         "integration_verification": 1800, "host_verification": 300},
 }
 
+# Generation 3 adds pinned worker CPU/RAM without changing time ceilings.
+GENERATIONS[3] = dict(GENERATIONS[2])
+
 # Which generation Jobs admitted before this feature belong to, and which one
 # this build admits new Jobs under. A default change adds a generation and moves
 # CURRENT; it never edits an existing entry, because an edited entry is exactly
 # the reinterpretation this structure exists to prevent.
 LEGACY_GENERATION = 0
-CURRENT_GENERATION = 2
+CURRENT_GENERATION = 3
 
 # Where an effective value came from, as a closed vocabulary of two. A reader
 # that cannot tell a Job's own choice from a preserved default cannot tell
@@ -164,7 +166,11 @@ def owned_execution_limits(value):
     held = {}
     for member in LIMIT_MEMBERS:
         if member in taken:
-            held[member] = _seconds(taken[member], member)
+            if member == "worker_resources":
+                from .worker_resources import requests
+                held[member] = requests(taken[member])
+            else:
+                held[member] = _seconds(taken[member], member)
     return held
 
 

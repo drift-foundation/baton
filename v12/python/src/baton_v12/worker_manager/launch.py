@@ -376,7 +376,7 @@ def _job_execution(given):
     its own member could never be recomputed by the reader checking it.
     """
     taken = boundaries.document(given, "a launch document's job execution",
-                                required=JOB_EXECUTION_MEMBERS)
+                                required=JOB_EXECUTION_MEMBERS, optional=("stage_kind", "resource_bounds"))
     held = {"job_id": boundaries.identity(taken["job_id"], "a Job id"),
             "attempt_id": boundaries.identity(taken["attempt_id"],
                                               "a runtime attempt id")}
@@ -392,6 +392,14 @@ def _job_execution(given):
                 f"{name_value(declared)} and its configuration digests to "
                 f"{name_value(sealed)}; a worker handed a ceiling whose seal "
                 f"does not match has been handed a number nobody agreed to")
+    if "resource_bounds" in taken:
+        from ..job_manager.worker_resources import caps
+        held["resource_bounds"] = caps(taken["resource_bounds"])
+    if "stage_kind" in taken:
+        from ..job_manager.worker_resources import KINDS
+        if taken["stage_kind"] not in KINDS:
+            _refuse("unknown resource phase")
+        held["stage_kind"] = taken["stage_kind"]
     held["execution_limits"] = limits
     held["execution_limits_digest"] = declared
     return held

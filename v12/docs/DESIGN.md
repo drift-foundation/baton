@@ -685,6 +685,26 @@ or sibling writable workspace. Input/credential mounts are read-only. Drop
 unneeded capabilities and apply declared process, memory, CPU and network policy.
 Broad freedom inside the container does not imply host-root authority.
 
+**HOST-4a. CPU and RAM caps (owner task, 2026-12-07).** New execution
+admissions MUST default to 2 CPUs and 4 GiB RAM. Worker profiles declare CPU
+and RAM ceilings; each task template or phase MAY request its own caps,
+including different implementation/review caps within one Job and different
+caps for the same role in different templates. Precedence is explicit phase
+request, then template role setting, then versioned default, independently for
+each resource. The effective values MUST be validated at admission against the
+profile ceiling, persisted for inspection, and passed to Docker. Excessive or
+invalid values MUST refuse, never clamp. CPU uses integer millicpus and RAM
+uses integer bytes. RAM is distinct from Docker's total RAM-plus-swap limit;
+this selection does not introduce a swap policy.
+
+Historical admissions MUST retain their 2 CPU / 2 GiB defaults and explicit
+pins on replay, restart and retry. A new default MUST NOT rewrite an existing
+Job, launch or runtime. Missing resource declarations in older profiles have
+an explicit compatibility rule; they MUST NOT mean unlimited resources.
+Installed pool rollout must preserve workers needed by existing profile pins.
+This selection supersedes the fixed 2 GiB execution default for new admissions;
+it does not change invocation-time budgets or select live deployment.
+
 **HOST-5.** A trusted configured host/container UID/GID arrangement is permitted.
 Validate its declared structure and report actual access failures; do not invent
 mandatory startup probe containers or recursive permission normalization. Shared

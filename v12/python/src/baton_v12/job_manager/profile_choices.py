@@ -2,11 +2,14 @@
 from ..contracts import ContractRefusal
 from ..worker_manager import boundaries
 
-MEMBERS = ("eligible_profiles", "provider_diversity")
+MEMBERS = ("eligible_profiles", "provider_diversity", "resource_bounds")
 
 
 def own(value):
     answer = {}
+    if "resource_bounds" in value:
+        from .worker_resources import caps
+        answer["resource_bounds"] = caps(value["resource_bounds"])
     if "eligible_profiles" in value:
         entries = value["eligible_profiles"]
         if type(entries) is not list or not entries:

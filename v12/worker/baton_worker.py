@@ -284,7 +284,7 @@ LAUNCH_SCOPE = "per-invocation"
 # says nothing about whether what they wrote is a configuration this container
 # can act on, and every member below is one a reader here actually uses or
 # reports.
-LAUNCH_SETTINGS = ("provider_turn_seconds", "verification_command_seconds")
+LAUNCH_SETTINGS = ("provider_turn_seconds", "verification_command_seconds", "worker_resources")
 
 # WHICH SETTING EACH BOUNDARY IS, fixed. Review 2026-09-13T02:59:22Z: a resealed
 # `provider_turn` naming `verification_command_seconds` was accepted, so the
@@ -827,7 +827,7 @@ def _job_execution(document, place):
         raise WorkerFault(
             "launch", f"{place} carries a job execution that is not a document")
     missing = sorted(one for one in JOB_EXECUTION_MEMBERS if one not in held)
-    extra = sorted(one for one in held if one not in JOB_EXECUTION_MEMBERS)
+    extra = sorted(one for one in held if one not in JOB_EXECUTION_MEMBERS + ("stage_kind", "resource_bounds"))
     if missing or extra:
         raise WorkerFault(
             "launch",
@@ -835,6 +835,17 @@ def _job_execution(document, place):
             f"{', '.join(JOB_EXECUTION_MEMBERS)}"
             + (f"; missing {', '.join(missing)}" if missing else "")
             + (f"; unexpected {', '.join(extra)}" if extra else ""))
+    if "stage_kind" in held and held["stage_kind"] not in ("implementation", "review", "integration", "research", "design", "design-review", "publication"):
+        raise WorkerFault("launch", "unknown resource phase")
+    if "resource_bounds" in held:
+        caps = held["resource_bounds"]
+        if type(caps) is not dict or set(caps) != {"cpu_millis", "memory_bytes"}:
+            raise WorkerFault("launch", "invalid worker resource bounds")
+        for key, number in caps.items():
+            minimum = 6 * 1024**2 if key == "memory_bytes" else 1
+            maximum = 1000000 if key == "cpu_millis" else 2**53 - 1
+            if type(number) is not int or not minimum <= number <= maximum:
+                raise WorkerFault("launch", "invalid resource bound " + key)
     limits = held["execution_limits"]
     if type(limits) is not dict:
         raise WorkerFault(
@@ -885,6 +896,19 @@ def _job_execution(document, place):
             f"{place} requests {', '.join(unknown)}, which this worker does "
             f"not name; a setting nobody here reads is one nobody here honours")
     for name, value in sorted(requested.items()):
+        if name == "worker_resources":
+            kinds = ("implementation", "review", "integration", "research", "design", "design-review", "publication")
+            if type(value) is not dict or set(value) - set(kinds):
+                raise WorkerFault("launch", "invalid phase resource caps")
+            for caps in value.values():
+                if type(caps) is not dict or set(caps) - {"cpu_millis", "memory_bytes"}:
+                    raise WorkerFault("launch", "invalid worker resource caps")
+                for key, number in caps.items():
+                    minimum = 6 * 1024**2 if key == "memory_bytes" else 1
+                    maximum = 1000000 if key == "cpu_millis" else 2**53 - 1
+                    if type(number) is not int or not minimum <= number <= maximum:
+                        raise WorkerFault("launch", "invalid " + key)
+            continue
         if type(value) is not int or type(value) is bool \
                 or value < MIN_LAUNCH_SECONDS or value > MAX_LAUNCH_SECONDS:
             raise WorkerFault(

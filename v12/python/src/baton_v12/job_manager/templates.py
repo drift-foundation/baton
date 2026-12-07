@@ -493,8 +493,12 @@ def check_template(definition):
                 f"and a Job admits {documents.MAX_STAGES} stages")
     named = {}
     for one in roles:
-        role = _exactly(one, ROLE_MEMBERS,
+        role = _exactly(one, ROLE_MEMBERS + (("resource_limits",) if isinstance(one, (dict, MappingProxyType)) and "resource_limits" in one else ()),
                         f"a role of template {version}")
+        if "resource_limits" in role:
+            from .worker_resources import caps
+            value = role["resource_limits"]
+            caps(dict(value) if type(value) is MappingProxyType else value, partial=True)
         name = boundaries.text(role["role"], "a template role name")
         for member in ("depends_on", "consumes", "produces"):
             role[member] = _entries(
@@ -758,8 +762,20 @@ def resolve(request, *, configuration=None):
                if "control" in taken else None)
     job_control.require_ordinary_profile(control)
     stages = _stages(definition, task, held["profiles"])
+    from . import worker_resources
+    limits = dict(overrides.get("execution_limits", {}))
+    requested = limits.get("worker_resources", {})
+    unknown = set(requested) - {stage["kind"] for stage in stages}
+    if unknown:
+        _refuse("resource requests name phases outside this template: " + ", ".join(sorted(unknown)))
+    effective = {}
+    for stage, role in zip(stages, definition["roles"]):
+        selection = dict(role.get("resource_limits", {}))
+        selection.update(requested.get(stage["kind"], {}))
+        effective[stage["kind"]] = worker_resources.resolve(selection, stage.get("resource_bounds"))
+    limits["worker_resources"] = effective
     submission = _submission(definition, task, source, scope, stages,
-                             overrides, control)
+                             dict(overrides, execution_limits=limits), control)
     answer = {
         "schema": RESOLUTION_SCHEMA,
         "template": {"version": definition["version"], "origin": origin,
@@ -805,7 +821,7 @@ def resolve(request, *, configuration=None):
         # `submission_for_admission` below: a consumer cannot take the
         # document out of a resolution this build would no longer produce.
         "execution_limits": execution_limits.resolved(
-            execution_limits.admission_requested(overrides.get("execution_limits"), control),
+            execution_limits.admission_requested(limits, control),
             execution_limits.CURRENT_GENERATION),
         "submission": submission,
     }
@@ -873,7 +889,7 @@ def _configuration(configuration):
 
 def _profile(kind, entry):
     taken = boundaries.document(entry, f"the {kind} runtime profile",
-                                required=PROFILE_MEMBERS, optional=("eligible_profiles", "provider_diversity"))
+                                required=PROFILE_MEMBERS, optional=("eligible_profiles", "provider_diversity", "resource_bounds"))
     from .profile_choices import own as choices
     return {**choices(taken), "profile_name": boundaries.text(taken["profile_name"],
                                             "a requested profile name"),
@@ -1087,7 +1103,7 @@ def _stages(definition, task, profiles):
                     f"cannot supply one and a Job must not invent one")
         profile = profiles[profile_kind]
         held.append({
-            **{key: profile[key] for key in ("eligible_profiles", "provider_diversity") if key in profile},
+            **{key: profile[key] for key in ("eligible_profiles", "provider_diversity", "resource_bounds") if key in profile},
             "role": role["role"],
             "kind": kind,
             "stage_id": documents.stage_id(job_id, kind),
@@ -1129,20 +1145,14 @@ def _submission(definition, task, source, scope, stages, overrides,
              # whole selected scope here was exactly that grant.
              "test_scope": list(scope["tests"]),
              "terminal_policy": definition["terminal_policy"],
-             "stages": [{**{key: stage[key] for key in ("eligible_profiles", "provider_diversity") if key in stage}, "kind": stage["kind"], "work_id": stage["work_id"],
+             "stages": [{**{key: stage[key] for key in ("eligible_profiles", "provider_diversity", "resource_bounds") if key in stage}, "kind": stage["kind"], "work_id": stage["work_id"],
                          "profile_name": stage["profile_name"],
                          "profile_digest": stage["profile_digest"],
                          "depends_on": [dict(gate)
                                         for gate in stage["depends_on"]]}
                         for stage in stages]}
-    # THE OPTIONAL MEMBER IS PRESENT ONLY WHEN THE REQUEST STATED IT, and the
-    # schema is chosen to match. A `/1` document may not carry the member at
-    # all, so a request that overrides nothing resolves to `/1` -- the exact
-    # document, and the exact durable identity, that this pipeline already
-    # admits -- and only a request that configures a ceiling needs `/2`.
-    # Rewriting every Job as `/2` would give one intent two identities and
-    # would hand a reader a configured member for a Job that configured
-    # nothing.
+    # New resolutions materialize per-phase resource caps into /2 limits.
+    # Historical /1 submissions still read and replay without rewriting.
     if "execution_limits" in overrides:
         entry["execution_limits"] = dict(overrides["execution_limits"])
         schema = documents.SUBMISSION_SCHEMA
@@ -1290,7 +1300,7 @@ def owned_resolution(resolution):
                 f"{documents.MAX_STAGES}")
     for one in stages:
         stage = boundaries.document(one, "a resolved stage",
-                                    required=RESOLVED_STAGE_MEMBERS, optional=("eligible_profiles", "provider_diversity"))
+                                    required=RESOLVED_STAGE_MEMBERS, optional=("eligible_profiles", "provider_diversity", "resource_bounds"))
         if stage["kind"] not in documents.STAGE_KINDS:
             _refuse(f"a resolved stage's kind is one of "
                     f"{', '.join(documents.STAGE_KINDS)}; this is "
@@ -1497,7 +1507,7 @@ def _configuration_of(resolution):
     return {"schema": CONFIGURATION_SCHEMA,
             "default_template": resolution["template"]["version"],
             "profiles": {stage["kind"]:
-                         {**{key: stage[key] for key in ("eligible_profiles", "provider_diversity") if key in stage}, "profile_name": stage["profile_name"],
+                         {**{key: stage[key] for key in ("eligible_profiles", "provider_diversity", "resource_bounds") if key in stage}, "profile_name": stage["profile_name"],
                           "profile_digest": stage["profile_digest"]}
                          for stage in resolution["stages"]}}
 

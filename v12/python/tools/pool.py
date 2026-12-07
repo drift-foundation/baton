@@ -695,7 +695,7 @@ def composed(held, *, worker_id, role, participant, image_reference,
              credentials, workspace_group, task_document, record_path,
              checkout=None, work_id=None, runtime_uid=None, now=None,
              verifier_layout=None, legacy_layout=False,
-             template_version=TEMPLATE_VERSION, provider_selection=None):
+             template_version=TEMPLATE_VERSION, provider_selection=None, resource_bounds=None):
     """One worker document for the instance `held` describes. READS ONLY.
 
     `template_version` SELECTS THE TEMPLATE THE WORKER IS COMPOSED FOR
@@ -729,6 +729,12 @@ def composed(held, *, worker_id, role, participant, image_reference,
                           + ", ".join(bootstrap.WORKER_ROLES)
                           + " and this worker names the role " + repr(role)
                           + ". Nothing was changed.")
+    from baton_v12.job_manager import worker_resources
+    from baton_v12.contracts import ContractRefusal
+    try:
+        resource_bounds = worker_resources.caps(worker_resources.DEFAULT if resource_bounds is None else resource_bounds)
+    except ContractRefusal as failure:
+        raise PoolRefusal(str(failure)) from failure
     if role == bootstrap.PUBLICATION_ROLE:
         if provider_selection is not None:
             raise PoolRefusal("a publication worker has no provider selection")
@@ -743,7 +749,7 @@ def composed(held, *, worker_id, role, participant, image_reference,
             credential_sources=credential_sources, credentials=credentials,
             workspace_group=workspace_group, task_document=task_document,
             record_path=record_path, checkout=checkout, work_id=work_id,
-            runtime_uid=runtime_uid, now=now,
+            runtime_uid=runtime_uid, now=now, resource_bounds=resource_bounds,
             verifier_layout=verifier_layout, legacy_layout=legacy_layout)
     for name, value in (("participant", participant),
                         ("image_reference", image_reference),
@@ -803,6 +809,9 @@ def composed(held, *, worker_id, role, participant, image_reference,
             verification_seconds=limits["ordinary_verification"]["seconds"],
             implementer_invocations=1, contextual=False,
             provider_selection=provider_selection, research=role == "research", design=role == "design")
+        identities["runtime_profile"]["resource_bounds"] = resource_bounds
+        from baton_v12.contracts import digest
+        identities["profile_digest"] = digest(identities["runtime_profile"])
         if provider_selection is not None:
             from baton_v12 import provider_policy
             provider_policy.validate_execution(identities["adapter"], role)
@@ -844,6 +853,7 @@ def composed(held, *, worker_id, role, participant, image_reference,
     deployment = {
         "schema": (single_worker.CONFIG_SCHEMA if layout is None
                    else single_worker.LAYOUT_CONFIG_SCHEMA),
+        "resource_bounds": identities["runtime_profile"]["resource_bounds"],
         "profile_name": identities["runtime_profile"]["name"],
         "profile_digest": identities["profile_digest"],
         "policy_digest": identities["policy_digest"],
@@ -912,7 +922,7 @@ def _composed_publication(held, *, worker_id, participant, image_reference,
                           image_digest, cli_build, network,
                           credential_sources, credentials, workspace_group,
                           task_document, record_path, checkout, work_id,
-                          runtime_uid, now, verifier_layout, legacy_layout):
+                          runtime_uid, now, verifier_layout, legacy_layout, resource_bounds):
     """One DETERMINISTIC PUBLICATION worker document for this instance.
 
     W385695 / REC-9 (review 2026-11-23T18-55-03Z R1). The contract's own
@@ -1005,6 +1015,7 @@ def _composed_publication(held, *, worker_id, participant, image_reference,
     runtime_profile = {
         "schema": "baton.publication-runtime-profile/1",
         "name": PUBLICATION_PROFILE_NAME,
+        "resource_bounds": resource_bounds,
         "engine": "docker", "network": PUBLICATION_NETWORK,
         "image_reference": image_reference, "image_digest": image_digest,
         "runtime_uid": uid,
@@ -1050,6 +1061,7 @@ def _composed_publication(held, *, worker_id, participant, image_reference,
                  "engine": "docker", "network": PUBLICATION_NETWORK}),
             "resource_policy_digest": digest(
                 {"schema": "baton.worker-resource-policy/1",
+                 "resource_bounds": dict(runtime_profile["resource_bounds"]),
                  "scratch": dict(runtime_profile["scratch"]),
                  "workspace_min_bytes":
                      runtime_profile["workspace_min_bytes"]}),
@@ -1097,6 +1109,7 @@ def _composed_publication(held, *, worker_id, participant, image_reference,
     deployment = {
         "schema": single_worker.CONFIG_SCHEMA,
         "profile_name": PUBLICATION_PROFILE_NAME,
+        "resource_bounds": resource_bounds,
         "profile_digest": digest(runtime_profile),
         "policy_digest": policy_digest,
         "adapter_name": PUBLICATION_ADAPTER_NAME,
@@ -1273,6 +1286,8 @@ def main(argv=None, *, stream=sys.stdout):
                            metavar="SLOT=PROVIDER:REFERENCE",
                            help="one credential slot mapping, repeatable "
                                 "(every role but publication)")
+    composing.add_argument("--cpu-millis", type=int, default=2000, help="profile CPU ceiling in millicpus")
+    composing.add_argument("--memory-bytes", type=int, default=4 * 1024**3, help="profile RAM ceiling in bytes; not RAM plus swap")
     composing.add_argument("--workspace-group", required=True, type=int,
                            help="the provisioned workspace group id")
     composing.add_argument("--task-document", required=True,
@@ -1354,6 +1369,7 @@ def main(argv=None, *, stream=sys.stdout):
                         "cli_build": taken.cli_build},
                         **({} if taken.service_tier is None else {"service_tier": taken.service_tier}))
                         if any(value is not None for value in (taken.provider, taken.requested_model, taken.reported_identity, taken.service_tier)) else None),
+                    resource_bounds={"cpu_millis": taken.cpu_millis, "memory_bytes": taken.memory_bytes},
                     cli_build=taken.cli_build, network=taken.network,
                     credential_sources=taken.credential_sources,
                     credentials=taken.credential,
