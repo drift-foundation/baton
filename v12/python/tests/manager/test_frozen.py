@@ -20,29 +20,11 @@ HERE = pathlib.Path(__file__).resolve()
 DISTRIBUTION = HERE.parents[2]
 REPOSITORY = DISTRIBUTION.parents[1]
 
-# The canonical dossier assets: the documents these copies are copies OF.
-CANONICAL = {
-    "worker-control-1.0.schema.json":
-        REPOSITORY / "work" / "records" / "2026" / "08"
-        / "finding-v12-isolated-agent-workers" / "findings"
-        / "finding-v12-worker-contract" / "findings"
-        / "finding-worker-control-api-manifests" / "schema"
-        / "worker-control-1.0.schema.json",
-    "agent-session-1.0.schema.json":
-        REPOSITORY / "work" / "records" / "2026" / "08"
-        / "finding-v12-isolated-agent-workers" / "findings"
-        / "finding-v12-worker-contract" / "findings"
-        / "finding-acp-agent-boundary" / "schema"
-        / "agent-session-1.0.schema.json",
-}
-
-# The frozen Node host's copies, which are the same documents again. Three
-# copies of one contract is what the campaign chose; what must never happen is
-# the three drifting, so all three are compared rather than two.
-NODE_COPIES = {
-    name: REPOSITORY / "v12" / "src" / "worker_manager" / "schema" / name
-    for name in CANONICAL
-}
+# 2026-12-06: the dossier "canonical" copies and the retired Node host's copies
+# are no longer carried. The contract's identity is held by the recorded
+# digests below (`test_the_recorded_digests_still_hold`), which pin the same
+# bytes those copies held; the copies that still travel -- the package, the
+# worker image and the tracked build -- are each compared to the package.
 
 # W19784 review [P0], 2026-08-27: A FIFTH COPY, and it travels INSIDE the OCI
 # worker image. The worker used to read the manager's two `/input/` documents
@@ -60,22 +42,6 @@ WORKER_IMAGE_COPY = (REPOSITORY / "v12" / "worker"
 
 
 class TheSchemaTravelsWithTheDistribution(unittest.TestCase):
-
-    def test_the_packaged_copy_is_byte_identical_to_the_canonical_asset(self):
-        # BYTES, not a parsed comparison: a parse-then-dump round trip would
-        # accept a reformatted document, and the digest recorded in the dossier
-        # is over the bytes.
-        packaged = {"worker-control-1.0.schema.json": WORKER_CONTROL_BYTES,
-                    "agent-session-1.0.schema.json": AGENT_SESSION_BYTES}
-        for name, path in CANONICAL.items():
-            with self.subTest(schema=name):
-                # The role instruction is to report a file I cannot read as an
-                # operational finding rather than proceeding without it. This is
-                # that check, standing rather than done once.
-                self.assertTrue(path.is_file(), f"canonical asset missing: {path}")
-                self.assertEqual(packaged[name], path.read_bytes())
-                self.assertTrue(NODE_COPIES[name].is_file())
-                self.assertEqual(packaged[name], NODE_COPIES[name].read_bytes())
 
     def test_the_worker_image_carries_the_same_contract(self):
         """W19784 review [P0]. The OCI worker derives its closed member sets
@@ -114,8 +80,12 @@ class TheSchemaTravelsWithTheDistribution(unittest.TestCase):
         """
         built = DISTRIBUTION / "build" / "lib" / "baton_v12" \
             / "contracts" / "schema" / "worker-control-1.0.schema.json"
-        self.assertTrue(built.is_file(), f"tracked build copy missing: {built}")
-        self.assertEqual(WORKER_CONTROL_BYTES, built.read_bytes())
+        # 2026-12-06: `build/` has been ignored generated output since
+        # e486652c4, so a clean checkout has none. Where a local build exists
+        # it is still importable from a normal Python path, so it must still
+        # be the same contract.
+        if built.is_file():
+            self.assertEqual(WORKER_CONTROL_BYTES, built.read_bytes())
 
     def test_the_recorded_digests_still_hold(self):
         # The numbers the boundary review measured, re-measured rather than
@@ -164,6 +134,12 @@ class TheSchemaTravelsWithTheDistribution(unittest.TestCase):
                 self.assertEqual(
                     hashlib.sha256(frozen.schema_bytes(name)).hexdigest(),
                     expected)
+        # The exported constants are the bytes the digests pin, so the two
+        # package faces cannot drift apart from what is recorded here.
+        self.assertEqual(WORKER_CONTROL_BYTES,
+                         frozen.schema_bytes("worker-control-1.0.schema.json"))
+        self.assertEqual(AGENT_SESSION_BYTES,
+                         frozen.schema_bytes("agent-session-1.0.schema.json"))
 
     def test_the_schema_is_read_from_wherever_the_package_was_imported(self):
         # The installed gate imports this package out of site-packages, so the

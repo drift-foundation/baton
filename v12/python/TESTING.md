@@ -174,14 +174,15 @@ Fixtures that need real storage use `tests/manager/disk_roots.py`, which never
 puts a workspace on a tmpfs. Clean up what you create; a case interrupted
 mid-run leaves its root behind under the first disk-backed candidate.
 
-A test that executes, imports or reads a file OUTSIDE `v12/` (a captured image
-context in a Work record, a proposed contract, a manifest vector) declares that
-file or import directory in `CONSUMED_INPUTS` in `tools/parallel_test.py`,
-with its consumers. The declaration is part of the run's source identity
-(section 9). `tests/tools/test_parallel_runner.py` sweeps the tree for record
-paths spelled in code and fails when one is neither declared nor listed as
-synthetic there; declare the smallest path actually consumed, never a whole
-dossier, because dossiers also hold the evidence runs produce.
+Test collection, source-identity preflight and execution must work without
+development dossiers, scratch directories or earlier run outputs. Keep fixed
+reference inputs in `tests/fixtures/` and generate disposable setup data inside
+the test workspace. A test of dossier behavior may create a synthetic
+`work/records/` tree there. Historical paths may appear in citations.
+
+Declare any maintained input consumed from outside `v12/` in `CONSUMED_INPUTS`
+in `tools/parallel_test.py`, with its consumers (section 9). A declaration
+cannot turn a semi-transient file into a supported dependency.
 
 ## 7. Required versus optional skips
 
@@ -240,10 +241,7 @@ parts, both rolled into one `content-digest` with `HEAD`:
   paths (so `v12/python/build/` and other generated outputs) are excluded.
 - The DECLARED CONSUMED INPUTS (`--declared`: `CONSUMED_INPUTS` in
   `tools/parallel_test.py` plus each supervised module's supervisor): the
-  files outside `v12/` that the run executes, imports or reads — the reviewed
-  `engine-gate.py` supervisor, the captured image contexts a fixture puts on
-  its import path, the proposed role contracts, the manifest vectors and
-  schemas, a pinned scheduler trace. Every non-ignored file of each declared
+  explicit inputs the run executes, imports or reads. Every non-ignored file of each declared
   path is hashed WHETHER OR NOT git considers it changed, because `HEAD` binds
   only the committed version and an edited or untracked input would otherwise
   change what the run tested without changing its identity. A declared input

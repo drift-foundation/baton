@@ -25,9 +25,13 @@ import unittest
 # W384870 (owner 2026-10-30): the checkout UNDER TEST, never a developer's
 # home; this module is v12/python/tests/manager/<file>, five parents up.
 REPO = str(pathlib.Path(__file__).resolve().parents[4])
-CONTEXT = os.path.join(
-    REPO, "work/records/2026/09/finding-v12-worker-launch-version-mismatch",
-    "instance-200564/context/worker")
+# The W197661 fixture agents are test doubles, so they live beside these cases
+# in `fixture_worker/`. They run against TODAY's worker modules, laid out the
+# way the images lay them out: one directory of top-level names, with the
+# `baton_v12` helpers the images copy in under their own names.
+HARNESS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixture_worker")
+WORKER = os.path.join(REPO, "v12", "worker")
+SHARED = os.path.join(REPO, "v12", "python", "src", "baton_v12")
 
 
 def _vcs(place, *arguments):
@@ -46,9 +50,10 @@ class FixtureCase(unittest.TestCase):
                 {"name": "logs", "type": "directory-result", "path": "logs"}]
 
     def setUp(self):
-        if CONTEXT not in sys.path:
-            sys.path.insert(0, CONTEXT)
-            self.addCleanup(sys.path.remove, CONTEXT)
+        for place in (SHARED, WORKER, HARNESS):
+            if place not in sys.path:
+                sys.path.insert(0, place)
+                self.addCleanup(sys.path.remove, place)
         import proposing_agent
 
         self.module = proposing_agent
@@ -380,7 +385,7 @@ class TheAgentCarriesNoManagerImport(FixtureCase):
         holding the manager's capabilities."""
         import ast
 
-        with open(os.path.join(CONTEXT, "proposing_agent.py")) as handle:
+        with open(os.path.join(HARNESS, "proposing_agent.py")) as handle:
             tree = ast.parse(handle.read())
         imported = set()
         for node in ast.walk(tree):
@@ -393,34 +398,18 @@ class TheAgentCarriesNoManagerImport(FixtureCase):
                          ["hashlib", "json", "os", "subprocess"])
 
 
-class TheIMAGEActuallySELECTSThisAgent(unittest.TestCase):
-    """Review199914, and it was a defect in what I shipped: the recipe COPIED
-    `proposing_agent.py` and then entered `baton_worker.py` directly, so `main`
-    saw `agent=None`, took `_scripted_default()` and imported the ORIGINAL
-    `ScriptedAgent` -- the one that writes `result_metadata: {}`. The new agent
-    travelled in the image and nothing selected it.
-
-    COPYING A MODULE IS NOT COMPOSING WITH IT, and nothing here proved the
-    composition because every case drove `ProposingAgent` directly. These read
-    the recipe and the entry module as the artefacts they are.
+class TheENTRYActuallySELECTSThisAgent(unittest.TestCase):
+    """Review199914: copying a module is not composing with it. The fixture
+    image once COPIED `proposing_agent.py` and entered `baton_worker.py`
+    directly, so `main` saw `agent=None` and ran the scripted default. The
+    entry module is what selects this agent, so it is read as the artefact it
+    is. (The retired W197661 image recipe and its historical worker bytes are
+    no longer carried; see `fixture_worker/README.md`.)
     """
 
-    RECIPE = os.path.join(os.path.dirname(CONTEXT), "Dockerfile.fixture")
-
-    def recipe(self):
-        with open(self.RECIPE) as handle:
-            return handle.read()
-
     def entry(self):
-        with open(os.path.join(CONTEXT, "proposing_entry.py")) as handle:
+        with open(os.path.join(HARNESS, "proposing_entry.py")) as handle:
             return handle.read()
-
-    def test_the_ENTRYPOINT_is_the_entry_module_and_not_the_worker(self):
-        """The one line that decides which agent the built image runs."""
-        found = [one for one in self.recipe().splitlines()
-                 if one.startswith("ENTRYPOINT")]
-        self.assertEqual(
-            found, ['ENTRYPOINT ["python3", "/opt/baton/proposing_entry.py"]'])
 
     def test_the_entry_module_INJECTS_through_the_documented_seam(self):
         """`baton_worker.main(agent=...)`, not a second serve loop. A fixture
@@ -438,53 +427,6 @@ class TheIMAGEActuallySELECTSThisAgent(unittest.TestCase):
         self.assertEqual(len(call), 1)
         self.assertEqual([one.arg for one in call[0].keywords], ["agent"])
         self.assertEqual(one_named(call[0]), "ProposingAgent")
-
-    def test_the_image_CARRIES_NO_second_agent_to_fall_back_to(self):
-        """`_scripted_default` imports `scripted_agent`, and an image that
-        carries both agents selects one of them by a branch nobody reads. With
-        the module absent that branch cannot run at all, so a recipe that loses
-        this entrypoint fails loudly rather than quietly running the old
-        fixture."""
-        # THE DIRECTIVES, not the prose: this recipe explains the defect in
-        # its own comments, and a substring check over the whole file would
-        # read that explanation as the thing it warns about.
-        copied = [one for one in self.recipe().splitlines()
-                  if one.startswith("COPY")]
-        self.assertFalse([one for one in copied if "scripted_agent" in one],
-                         copied)
-        self.assertFalse(os.path.exists(os.path.join(CONTEXT,
-                                                     "scripted_agent.py")))
-
-    def test_every_COPIED_input_exists_and_nothing_else_is_in_the_context(self):
-        """Provenance is a list of bytes that went in, so a copy naming a file
-        that is not there -- or a file there that nothing names -- is a recipe
-        nobody can reproduce."""
-        named = sorted(one.split()[1] for one in self.recipe().splitlines()
-                       if one.startswith("COPY"))
-        root = os.path.dirname(CONTEXT)
-        for one in named:
-            self.assertTrue(os.path.exists(os.path.join(root, one)), one)
-        present = sorted(
-            os.path.relpath(os.path.join(where, name), root)
-            for where, _, names in os.walk(root) for name in names
-            if "__pycache__" not in where)
-        covered = []
-        for one in present:
-            if one == "Dockerfile.fixture":
-                continue
-            self.assertTrue(any(one == two or one.startswith(two + "/")
-                                for two in named), one)
-            covered.append(one)
-        self.assertTrue(covered)
-
-    def test_the_default_BRANCH_is_what_would_have_run(self):
-        """Not an assumption about the defect: the worker program in this very
-        context still says so."""
-        with open(os.path.join(CONTEXT, "baton_worker.py")) as handle:
-            program = handle.read()
-        self.assertIn("from scripted_agent import ScriptedAgent", program)
-        self.assertIn("_scripted_default() if agent is None else agent",
-                      program)
 
 
 def one_named(call):
@@ -630,16 +572,6 @@ class AnINTEGRATIONIsAdmittedBehindAnOrdinaryTestRun(FixtureCase):
                                   capture_output=True, timeout=120)
         self.assertEqual(answered.returncode, 1)
 
-    def test_the_COMPOSED_task_really_names_this_command(self):
-        """The argv these cases exercise is the one the episode composed, read
-        from the composed document rather than restated here."""
-        composed = os.path.join(
-            REPO, "work/records/2026/09",
-            "finding-v12-worker-launch-version-mismatch",
-            "instance-200564/task.json")
-        if not os.path.exists(composed):
-            self.skipTest("this episode has not been composed yet")
-        with open(composed) as handle:
-            self.assertEqual(json.load(handle)["verification"], self.ARGV)
+
 if __name__ == "__main__":
     unittest.main()

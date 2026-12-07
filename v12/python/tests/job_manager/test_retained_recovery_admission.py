@@ -76,11 +76,8 @@ AFTER = "2026-09-02T03:00:00.000Z"
 # and this file is what binds that held copy to the bytes M385612 published.
 # Declared in `tools/parallel_test.py` `CONSUMED_INPUTS`, which is what makes
 # the run's source identity cover it.
-APPROVED_PROFILE = (
-    pathlib.Path(__file__).resolve().parents[4] / "work" / "records" / "2026"
-    / "08" / "finding-v12-isolated-agent-workers" / "findings"
-    / "finding-v12-team-hierarchy-shared-approvers" / "evidence"
-    / "stage-1-contract-385615" / "stage1-verification-review-1.json")
+APPROVED_PROFILE = (pathlib.Path(__file__).resolve().parents[1] / "fixtures"
+                    / "approved-contracts" / "stage1-verification-review-1.json")
 APPROVED_PROFILE_DIGEST = (
     "5a6a420e416caab0942f9709939ae01f1f2d9dabbd13e09ff3b03ea08d2932fb")
 

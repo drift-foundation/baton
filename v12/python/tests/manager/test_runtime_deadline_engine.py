@@ -24,7 +24,9 @@ from .test_lifecycle_composition import Lifecycle, POLICY, RETENTION, PROFILE, A
 from .test_offers import NOW
 
 
-GATE_PATH = Path(__file__).resolve().parents[4] / "work/records/2026/08/finding-v12-local-oci-negative-race-endings/findings/finding-v12-runtime-deadline-cleanup/engine-gate.py"
+# The reviewed supervisor lives beside this module; it runs the case below in a
+# child and this module uses its `ChildControl`.
+GATE_PATH = Path(__file__).resolve().parent / "runtime_deadline_engine_gate.py"
 _spec = importlib.util.spec_from_file_location("w32577_engine_gate", GATE_PATH)
 gate = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gate)

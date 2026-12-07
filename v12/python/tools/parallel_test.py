@@ -600,7 +600,6 @@ PARALLEL_MODULES = ("tests.job_manager.test_accepted_offer_retirement",
     "tests.manager.test_verification_context",
     "tests.manager.test_verification_views",
     "tests.manager.test_verifier_topology",
-    "tests.manager.test_w197661_verifier",
     "tests.manager.test_worker_packaging",
     "tests.tools.test_accepted_base",
     "tests.tools.test_attempt_diagnostics",
@@ -646,38 +645,29 @@ PARALLEL_MODULES = ("tests.job_manager.test_accepted_offer_retirement",
 SUPERVISED_MODULES = ({
     "module": "tests.manager.test_runtime_deadline_engine",
     "work": "W32577",
-    "supervisor": "baton:work/records/2026/08/finding-v12-local-oci-negative-race-endings/findings/finding-v12-runtime-deadline-cleanup/engine-gate.py",
+    "supervisor": "baton:v12/python/tests/manager/runtime_deadline_engine_gate.py",
     "reason": "Requires the reviewed supervisor, preloaded immutable image and reserved cleanup; ordinary execution is not selected.",
 },)
 
 # W384870 R2 -- the INPUTS OUTSIDE `v12/` that the supported run consumes.
 #
 # The source identity a run reports (`tools/source_identity.py`) hashes the
-# changed bytes under `v12/`; `HEAD` binds the committed rest. But the suite
-# also EXECUTES, IMPORTS and READS files that live in Work records: the
-# reviewed supervisor, the captured image contexts a fixture puts on its import
-# path, the proposed contracts the role tests validate, the manifest vectors
-# and schemas. HEAD binds their committed versions only; an edited or untracked
-# input at one of these paths would otherwise change what a run tested without
-# changing its identity. So they are DECLARED here, by exact path, and the
-# identity hashes their bytes as they are in the checkout (tracked, modified or
-# untracked alike; gitignored files such as `__pycache__` excluded). A declared
-# input that is absent refuses the identity, and therefore the run.
+# changed bytes under `v12/`; `HEAD` binds the committed rest. An input the
+# suite executes, imports or reads OUTSIDE `v12/` would otherwise change what a
+# run tested without changing its identity, so each one is DECLARED here by
+# exact path and the identity hashes its bytes as they are in the checkout. A
+# declared input that is absent refuses the identity, and therefore the run.
 #
-# Declare the file or the smallest directory actually consumed -- an import
-# path is a directory, a document is a file -- never a whole dossier: the
-# records also hold the evidence runs produce, and that is exactly what must
-# stay OUT of the identity. `tests.tools.test_parallel_runner` sweeps the test
-# tree for record paths and fails when one is neither declared here nor
-# listed there as synthetic; the supervisor is derived from SUPERVISED_MODULES
-# above, not repeated.
-_LAUNCH_MISMATCH = "work/records/2026/09/finding-v12-worker-launch-version-mismatch"
-_WORKER_CONTRACT = ("work/records/2026/08/finding-v12-isolated-agent-workers/findings/"
-                    "finding-v12-worker-contract/findings")
-_TEAM_HIERARCHY = ("work/records/2026/08/finding-v12-isolated-agent-workers/findings/"
-                   "finding-v12-team-hierarchy-shared-approvers")
-_ADMISSION_PLAN = ("work/records/2026/10/finding-v12-workflow-fragility-assessment/findings/"
-                   "finding-template-adapter-admission-plan")
+# 2026-12-06: the Work records these entries used to name were retired from
+# the checkout. What the tests actually consumed now lives under `v12/`, and so
+# inside the identity's own scope: exact approved and pinned bytes under
+# `tests/fixtures/` (`approved-contracts/`, `regression-traces/`,
+# `design-reference/`, `worker-control/`), the W197661 fixture agents beside
+# their tests in `tests/manager/fixture_worker/`, and the W32577 supervisor
+# beside its test. Nothing under `v12/` is declared here. Synthetic
+# `work/records/` paths that tests create inside their own disposable
+# repositories are listed in `tests.tools.test_parallel_runner`, whose sweep
+# fails on any record path in code that is neither declared nor synthetic.
 CONSUMED_INPUTS = (
     # W385853: the canonical worker instructions the packaged delivery copy
     # must equal byte for byte, and the host policy whose content must reach
@@ -686,85 +676,18 @@ CONSUMED_INPUTS = (
      "consumers": ("tests.manager.test_provider_home", "tests.tools.test_provider_selection", "tests.manager.test_claude_agent")},
     {"path": "AGENTS.md",
      "consumers": ("tests.tools.test_provider_selection",)},
-    # import paths and executed programs
-    # The two captured IMAGE CONTEXTS are consumed whole: `context/worker` is
-    # the fixtures' import path, `Dockerfile.fixture` is read, and every COPY
-    # source it names (including `python/src/baton_v12/source_profiles`) is
-    # checked to exist. Found by the portability check (owner 2026-10-30).
-    {"path": _LAUNCH_MISMATCH + "/instance-201492/context",
-     "consumers": ("tests.manager.test_importing_fixture", "tests.manager.test_fixture_dispatch")},
-    {"path": _LAUNCH_MISMATCH + "/instance-201492/verify_lifecycle.py",
-     "consumers": ("tests.manager.test_w197661_verifier",)},
-    {"path": _LAUNCH_MISMATCH + "/instance-201492/compose_lifecycle.py",
-     "consumers": ("tests.manager.test_w197661_verifier (imported by verify_lifecycle)",)},
-    # W384870 portability check (owner 2026-10-30): found by running the suite
-    # from a checkout holding ONLY v12/ and the declared inputs -- the verifier
-    # reads these four beside itself (`HERE / ...`), so they are inputs too.
-    {"path": _LAUNCH_MISMATCH + "/instance-201492/CAPTURED-records.json",
-     "consumers": ("tests.manager.test_w197661_verifier",)},
-    {"path": _LAUNCH_MISMATCH + "/instance-201492/CAPTURED-terminal.json",
-     "consumers": ("tests.manager.test_w197661_verifier",)},
-    {"path": _LAUNCH_MISMATCH + "/instance-201492/EXPECTED.json",
-     "consumers": ("tests.manager.test_w197661_verifier (verify_lifecycle.classify_provenance)",)},
-    {"path": _LAUNCH_MISMATCH + "/instance-201492/build/fixture.iid",
-     "consumers": ("tests.manager.test_w197661_verifier (verify_lifecycle.classify_provenance)",)},
-    {"path": _LAUNCH_MISMATCH + "/instance-200564/context",
-     "consumers": ("tests.manager.test_proposing_fixture",)},
-    {"path": "work/records/2026/09/finding-v12-single-implementation-proof/baseline.py",
-     "consumers": ("tests.manager.test_authoring_enforcement (ProcessComposition's child imports it)",)},
-    # documents read
-    {"path": _LAUNCH_MISMATCH + "/instance-200564/bootstrap_inputs.json",
-     "consumers": ("tests.manager.test_importing_fixture",)},
-    {"path": _LAUNCH_MISMATCH + "/instance-200564/install_inputs.json",
-     "consumers": ("tests.manager.test_importing_fixture",)},
-    {"path": _LAUNCH_MISMATCH + "/instance-200564/task.json",
-     "consumers": ("tests.manager.test_proposing_fixture",)},
-    {"path": _ADMISSION_PLAN + "/CAPABILITY.synthetic.json",
-     "consumers": ("tests.job_manager.test_role_capability",)},
-    {"path": _ADMISSION_PLAN + "/ROLE-CONTRACT.proposed.json",
-     "consumers": ("tests.job_manager.test_role_contract",)},
-    {"path": "v12/python/tests/fixtures/worker-control/vectors.json",
-     "consumers": ("tests.manager.verification_fixtures and the manifest, workspace, secrets, image, "
-                   "container, output, driver, stage-execution, review-driver and next-run cases",
-                   "tests.tools.test_parked_work_nomination (via the installed creation and startup fixtures)",
-                   "tests.tools.test_parked_work_dependencies (via the installed creation and startup fixtures)",
-                   "tests.tools.test_stable_work_id (via the installed creation and startup fixtures)",
-                   "tests.tools.test_terminal_job_archive (via the installed creation fixture)",
-                   "tests.tools.test_sticky_worker_assignment (via the composed creation and correction fixtures)",
-                   "tests.manager.test_claude_agent (via disposable pool and selected-provider fixtures)")},
-    {"path": _WORKER_CONTRACT + "/finding-worker-control-api-manifests/schema/worker-control-1.0.schema.json",
-     "consumers": ("tests.manager.test_frozen",)},
-    {"path": _WORKER_CONTRACT + "/finding-acp-agent-boundary/schema/agent-session-1.0.schema.json",
-     "consumers": ("tests.manager.test_frozen",)},
-    {"path": ("work/records/2026/08/finding-v12-isolated-agent-workers/findings/"
-              "finding-v12-assignment-state-machine/evidence/test_assignment_state_model.py"),
-     "consumers": ("tests.authority.test_catalog",)},
-    {"path": "work/records/2026/09/finding-v12-deterministic-scheduler-stress/trace-160959-composed.json",
-     "consumers": ("tests.tools.test_correction_restart",)},
-    # W385623: the owner-approved `stage1-analysis/1` definition record, read
-    # so the product's held copy is compared to the bytes M385612 published
-    # rather than only to its own digest. The smallest path actually
-    # consumed: one definition file, not the contract dossier around it.
-    {"path": _TEAM_HIERARCHY + "/evidence/stage-1-contract-385615/stage1-analysis-1.json",
-     "consumers": ("tests.job_manager.test_retained_failure_analysis",)},
-    # W385624: the owner-approved `stage1-verification-review/1` definition
-    # record, read for the same reason its sibling above is -- the product's
-    # held copy is compared to the bytes M385612 published rather than only
-    # to its own digest. One definition file, not the contract dossier
-    # around it.
-    {"path": _TEAM_HIERARCHY + "/evidence/stage-1-contract-385615/stage1-verification-review-1.json",
-     "consumers": ("tests.job_manager.test_retained_recovery_admission",
-                   "tests.job_manager.test_retained_recovery_execution")},
 )
 
 
 def consumed_inputs():
     """Every repository-relative input outside `v12/` the supported run consumes: the
-    declared paths plus each supervised module's supervisor, sorted, unique."""
+    declared paths plus any supervised module's supervisor that lives outside
+    `v12/` (one beside its test is already inside the identity's scope), sorted,
+    unique."""
     found = {entry["path"] for entry in CONSUMED_INPUTS}
     for entry in SUPERVISED_MODULES:
         prefix, _, relative = entry["supervisor"].partition(":")
-        if prefix == "baton":
+        if prefix == "baton" and not relative.startswith("v12/"):
             found.add(relative)
     return sorted(found)
 
@@ -1117,6 +1040,14 @@ class Suite:
         base = self.root / self.tests_dir
         found = []
         for path in sorted(base.rglob("test*.py")):
+            # AND ONLY WHERE `unittest discover` LOOKS: it descends into a
+            # directory only when that directory is a package. A sample
+            # project's own tests under a non-package fixture tree (the A/B
+            # scenarios' `fixtures/baseline/tests/`) are data the scenario runs
+            # in its workspace, not modules of this suite.
+            if any(not (parent / "__init__.py").is_file()
+                   for parent in path.parents if parent != base and base in parent.parents):
+                continue
             relative = path.relative_to(self.root).with_suffix("")
             found.append(".".join(relative.parts))
         return tuple(found)
@@ -1130,7 +1061,7 @@ class Suite:
             if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", entry["module"], flags=re.ASCII) or not re.fullmatch(r"W[1-9][0-9]*", entry["work"]):
                 raise RunnerRefusal("supervised metadata requires a dotted module and Work ID")
             locator = entry["supervisor"]
-            if not re.fullmatch(r"[a-z][a-z0-9_-]*:work/records/[0-9]{4}/(?:0[1-9]|1[0-2])/(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.py", locator) or any(part in (".", "..") for part in locator.split("/")):
+            if not re.fullmatch(r"[a-z][a-z0-9_-]*:v12/python/tests/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.py", locator) or any(part in (".", "..") for part in locator.split("/")):
                 raise RunnerRefusal("supervised metadata requires a canonical repository supervisor locator")
         registered = list(self.parallel) + list(self.serial) + [entry["module"] for entry in self.supervised]
         repeated = sorted({one for one in registered if registered.count(one) > 1})
@@ -1707,7 +1638,7 @@ def present_accounting(ledger, out):
 
 
 def resolve_supervisor(locator, root):
-    """`baton:work/records/...py` -> the file, under THIS checkout's repository root."""
+    """`baton:v12/python/tests/...py` -> the file, under THIS checkout's repository root."""
     prefix, _, relative = locator.partition(":")
     repository = pathlib.Path(root).resolve().parents[1]
     if prefix != "baton":

@@ -28,16 +28,21 @@ from unittest import mock
 # W384870 (owner 2026-10-30): the checkout UNDER TEST, never a developer's
 # home; this module is v12/python/tests/manager/<file>, five parents up.
 REPO = str(pathlib.Path(__file__).resolve().parents[4])
-CONTEXT = os.path.join(
-    REPO, "work/records/2026/09/finding-v12-worker-launch-version-mismatch",
-    "instance-201492/context/worker")
+# The W197661 fixture agents are test doubles, so they live beside these cases
+# in `fixture_worker/`. They run against TODAY's worker modules, laid out the
+# way the images lay them out: one directory of top-level names, with the
+# `baton_v12` helpers the images copy in under their own names.
+HARNESS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixture_worker")
+WORKER = os.path.join(REPO, "v12", "worker")
+SHARED = os.path.join(REPO, "v12", "python", "src", "baton_v12")
 
 
 def _as_the_image_lays_it_out(case):
     """The image's own import namespace: one directory, top-level names."""
-    if CONTEXT not in sys.path:
-        sys.path.insert(0, CONTEXT)
-        case.addCleanup(sys.path.remove, CONTEXT)
+    for place in (SHARED, WORKER, HARNESS):
+        if place not in sys.path:
+            sys.path.insert(0, place)
+            case.addCleanup(sys.path.remove, place)
 
 
 class DispatchCase(unittest.TestCase):
@@ -172,59 +177,6 @@ class ADeliveryItCannotCLASSIFYRefusesBOTHWorkloads(DispatchCase):
             answered = self.entry.main(assignment_root=self.assignment_root)
         self.assertEqual(answered, 2)
         self.assertIn("cannot read", said.getvalue())
-
-
-class TheIMAGECarriesWhatBothWorkloadsNeed(unittest.TestCase):
-    """One artefact, and the recipe is where a reviewer reads what is in it."""
-
-    RECIPE = os.path.join(
-        REPO, "work/records/2026/09/finding-v12-worker-launch-version-mismatch",
-        "instance-201492/context/Dockerfile.fixture")
-
-    def setUp(self):
-        _as_the_image_lays_it_out(self)
-        with open(self.RECIPE) as handle:
-            self.recipe = handle.read()
-
-    def copied(self):
-        return [line.split()[1] for line in self.recipe.splitlines()
-                if line.startswith("COPY")]
-
-    def test_the_ENTRYPOINT_is_the_dispatching_entry(self):
-        self.assertIn(
-            'ENTRYPOINT ["python3", "/opt/baton/fixture_entry.py"]',
-            self.recipe)
-
-    def test_every_COPIED_input_exists(self):
-        context = os.path.dirname(self.RECIPE)
-        for one in self.copied():
-            self.assertTrue(os.path.exists(os.path.join(context, one)), one)
-
-    def test_BOTH_workloads_and_their_agents_travel(self):
-        copied = " ".join(self.copied())
-        for needed in ("proposing_agent.py", "importing_agent.py",
-                       "integration_entry.py", "integration_workload.py",
-                       "integration_contract.py", "baton_worker.py",
-                       "fixture_entry.py"):
-            self.assertIn(needed, copied)
-
-    def test_the_REVIEWED_LOGGING_BYTES_are_named_with_their_digests(self):
-        """Review 2026-09-18T07-45-26Z: snapshot W198667's reviewed inputs with
-        explicit attribution rather than inheriting old acceptance by
-        filename."""
-        import hashlib
-
-        context = os.path.dirname(self.RECIPE)
-        for name in ("attempt_log_format.py", "baton_worker.py",
-                     "claude_agent.py"):
-            with open(os.path.join(context, "worker", name), "rb") as handle:
-                held = hashlib.sha256(handle.read()).hexdigest()
-            self.assertIn(held, self.recipe,
-                          f"{name} is carried without its digest recorded")
-
-    def test_there_is_NO_scripted_fallback_agent(self):
-        """The module whose silent default ran the wrong agent."""
-        self.assertNotIn("scripted_agent", self.recipe)
 
 
 if __name__ == "__main__":

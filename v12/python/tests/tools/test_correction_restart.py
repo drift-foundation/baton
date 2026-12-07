@@ -82,8 +82,8 @@ class UsefulCorrection(unittest.TestCase):
         self.assertIn("PreparationRefusal", log)
 
     def test_unchanged_predecessor_artifacts_still_validate_without_execution(self):
-        root = Path(__file__).resolve().parents[4]
-        predecessor = root / "work/records/2026/09/finding-v12-deterministic-scheduler-stress/trace-160959-composed.json"
+        predecessor = (Path(__file__).resolve().parents[1] / "fixtures" / "regression-traces"
+                       / "scheduler-stress-trace-160959-composed.json")
         body = predecessor.read_bytes()
         self.assertEqual(hashlib.sha256(body).hexdigest(), "5a3ead46c46b5586cbd3a74d7454b402fd04dfbe34414e33a061ac9e90fb9303")
         schedules = json.loads(body)["schedules"]

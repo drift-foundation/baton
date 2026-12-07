@@ -62,11 +62,8 @@ ANALYST_PRINCIPAL = "principal:recovery-analysis"
 # that held copy to the bytes the owner published. Declared in
 # `tools/parallel_test.py` `CONSUMED_INPUTS`, which is what makes the run's
 # source identity cover it.
-APPROVED_PROFILE = (
-    pathlib.Path(__file__).resolve().parents[4] / "work" / "records" / "2026"
-    / "08" / "finding-v12-isolated-agent-workers" / "findings"
-    / "finding-v12-team-hierarchy-shared-approvers" / "evidence"
-    / "stage-1-contract-385615" / "stage1-analysis-1.json")
+APPROVED_PROFILE = (pathlib.Path(__file__).resolve().parents[1] / "fixtures"
+                    / "approved-contracts" / "stage1-analysis-1.json")
 # The digest STAGE-1-CONTRACT.md section 5 pins for it.
 APPROVED_PROFILE_DIGEST = (
     "a4be8b48e098efc47f770a8b7f941b80eadd22b23c48eebf67863d3a4dc824ab")

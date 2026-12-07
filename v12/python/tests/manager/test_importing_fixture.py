@@ -24,15 +24,18 @@ import unittest
 # W384870 (owner 2026-10-30): the checkout UNDER TEST, never a developer's
 # home; this module is v12/python/tests/manager/<file>, five parents up.
 REPO = str(pathlib.Path(__file__).resolve().parents[4])
-CONTEXT = os.path.join(
-    REPO, "work/records/2026/09/finding-v12-worker-launch-version-mismatch",
-    "instance-201492/context/worker")
-WORKER = os.path.join(REPO, "v12/worker")
+# The W197661 fixture agents are test doubles, so they live beside these cases
+# in `fixture_worker/`. They run against TODAY's worker modules, laid out the
+# way the images lay them out: one directory of top-level names, with the
+# `baton_v12` helpers the images copy in under their own names.
+HARNESS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixture_worker")
+WORKER = os.path.join(REPO, "v12", "worker")
+SHARED = os.path.join(REPO, "v12", "python", "src", "baton_v12")
 
 
 def _as_the_image_lays_it_out(case):
     """The integration image's own import namespace, top-level names only."""
-    for place in (CONTEXT, WORKER):
+    for place in (SHARED, WORKER, HARNESS):
         if place not in sys.path:
             sys.path.insert(0, place)
             case.addCleanup(sys.path.remove, place)
@@ -293,7 +296,7 @@ class TheENTRYInjectsThroughTheDocumentedSeam(unittest.TestCase):
     def test_the_agent_imports_NOTHING_from_the_manager(self):
         """A worker that could import the manager is a worker one bug away
         from holding the manager's capabilities."""
-        with open(os.path.join(CONTEXT, "importing_agent.py")) as handle:
+        with open(os.path.join(HARNESS, "importing_agent.py")) as handle:
             body = handle.read()
         self.assertNotIn("baton_v12", body)
         self.assertNotIn("from baton", body)
@@ -376,23 +379,6 @@ class TheDISPATCHIsDecidedByTheDELIVERY(unittest.TestCase):
         seen = self.dispatched(held)
         self.assertEqual(seen["owner"], "_delivered")
         self.assertIs(seen["agent"], held)
-
-    def test_THIS_DEPLOYMENT_selects_the_ORDINARY_delivery(self):
-        """Measured from the composed documents rather than assumed.
-
-        `stage_execution._prepares` reads `integration_preparation` and
-        defaults to False, and only the managed path composes an apply
-        request. This episode's bootstrap input, install input and emitted
-        configuration all omit that member, so the delivery its integrator
-        receives is the ordinary one -- which is the branch that runs an
-        injected agent.
-        """
-        instance = os.path.join(
-            REPO, "work/records/2026/09",
-            "finding-v12-worker-launch-version-mismatch", "instance-200564")
-        for name in ("bootstrap_inputs.json", "install_inputs.json"):
-            with open(os.path.join(instance, name)) as handle:
-                self.assertNotIn("integration_preparation", json.load(handle))
 
     def test_an_UNREADABLE_delivery_REFUSES_rather_than_proposing(self):
         """The fallback a one-image fixture must never have: an integration

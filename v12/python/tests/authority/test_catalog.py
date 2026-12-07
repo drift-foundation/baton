@@ -5,6 +5,12 @@ tests a MIGRATION CHECKLIST.  A checklist nobody compares is a list, so this
 file does the comparison: it reads the frozen sources and reports what this
 Python suite carries.
 
+2026-12-06: the Node prototype is retired and its frozen tests are no longer
+carried, so the Node half of the checklist can no longer be re-measured.  What
+stays is the W151 design model, preserved verbatim under
+`tests/fixtures/design-reference/`, the named Python counterpart of each
+retired Node file, and the obligation-area check.
+
 WHAT IT DOES NOT DO, said plainly so nobody reads more into a green run:
 
   * It asserts no name-for-name equality.  The port is by OBLIGATION -- the same
@@ -15,26 +21,25 @@ WHAT IT DOES NOT DO, said plainly so nobody reads more into a green run:
     mutation runs are what measure that, and a word in a test name is not
     evidence of a guard.
 
-What it does assert: the frozen reference is present and READ, its size is
-re-measured rather than quoted, every frozen file has a named counterpart, and
-no obligation area has silently gone missing.
+What it does assert: the design reference is present and READ, its size is
+re-measured rather than quoted, every retired frozen file still has a named
+Python counterpart, and no obligation area has silently gone missing.
 """
 
 import ast
 import pathlib
-import re
 import unittest
 
 HERE = pathlib.Path(__file__).resolve()
 DISTRIBUTION = HERE.parents[2]
 SUITE = DISTRIBUTION / "tests" / "authority"
-REPOSITORY = DISTRIBUTION.parents[1]
-NODE_AUTHORITY_TESTS = REPOSITORY / "v12" / "test"
-DESIGN_MODEL = (REPOSITORY / "work" / "records" / "2026" / "08"
-                / "finding-v12-isolated-agent-workers" / "findings"
-                / "finding-v12-assignment-state-machine" / "evidence"
-                / "test_assignment_state_model.py")
+# The W151 design model's acceptance scenarios, byte for byte. Named without a
+# `test` prefix so that discovery never runs it; it is read, not executed.
+DESIGN_MODEL = (DISTRIBUTION / "tests" / "fixtures" / "design-reference"
+                / "w151_assignment_state_scenarios.py")
 
+# The retired Node reference files, by name only: the bytes are gone, and the
+# counterpart map below is what still says where each one's obligations went.
 FROZEN_FILES = ("authority_assignment.test.mjs", "authority_boundary.test.mjs",
                 "authority_contract.test.mjs", "authority_operations.test.mjs",
                 "authority_race.test.mjs", "authority_restart.test.mjs")
@@ -95,13 +100,9 @@ def python_case_names():
 class TheMigrationChecklistIsRead(unittest.TestCase):
     """A checklist nobody compares is a list."""
 
-    def test_the_frozen_reference_is_present_and_readable(self):
-        # Standing rather than done once: the port's whole basis is these files,
-        # and a silently absent one would make every "carried forward" claim
-        # unverifiable.  Reporting it is the instruction; this is the report.
-        missing = [name for name in FROZEN_FILES
-                   if not (NODE_AUTHORITY_TESTS / name).is_file()]
-        self.assertEqual(missing, [], "frozen reference evidence is missing")
+    def test_the_design_reference_is_present_and_readable(self):
+        # Standing rather than done once: a silently absent reference would
+        # make every "carried forward" claim unverifiable.
         self.assertTrue(DESIGN_MODEL.is_file(), str(DESIGN_MODEL))
 
     def test_every_frozen_reference_file_has_a_named_counterpart(self):
@@ -110,14 +111,8 @@ class TheMigrationChecklistIsRead(unittest.TestCase):
                 self.assertIn(frozen, FROZEN_FILES)
                 self.assertTrue((SUITE / counterpart).is_file(), counterpart)
 
-    def test_the_frozen_catalog_is_measured_rather_than_remembered(self):
+    def test_the_design_catalog_is_measured_rather_than_remembered(self):
         # A number in a document and a number in a tree are different facts.
-        counted = 0
-        for name in FROZEN_FILES:
-            text = (NODE_AUTHORITY_TESTS / name).read_text(encoding="utf-8")
-            counted += len(re.findall(r"^test\(", text, re.M))
-        self.assertGreaterEqual(counted, 75,
-                                f"the frozen catalog now measures {counted}")
         model = ast.parse(DESIGN_MODEL.read_text(encoding="utf-8"))
         design = sum(1 for node in ast.walk(model)
                      if isinstance(node, ast.FunctionDef)

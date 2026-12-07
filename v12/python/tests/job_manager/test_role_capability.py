@@ -21,10 +21,8 @@ from baton_v12.contracts import (ContractRefusal, digest,          # noqa: E402
 from baton_v12 import source_profiles                            # noqa: E402
 from baton_v12.job_manager import role_capability, role_contract   # noqa: E402
 
-RECORD = (pathlib.Path(__file__).resolve().parents[4] / "work" / "records"
-          / "2026" / "10" / "finding-v12-workflow-fragility-assessment"
-          / "findings" / "finding-template-adapter-admission-plan")
-APPROVED = RECORD / "CAPABILITY.synthetic.json"
+APPROVED = (pathlib.Path(__file__).resolve().parents[1] / "fixtures"
+            / "approved-contracts" / "role-capability-synthetic.json")
 
 
 def capability(**changed):

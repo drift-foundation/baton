@@ -357,7 +357,9 @@ class ProcessComposition(unittest.TestCase):
         import time
         from .test_offers import UUID
         root_source = Path(__file__).resolve().parents[4]
-        supervisor = root_source / 'work/records/2026/09/finding-v12-single-implementation-proof'
+        # TODAY's supervisor, `tools/authoring_baseline`, which the enforcement
+        # owner itself imports; the child puts this distribution on its path.
+        supervisor = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory(prefix='authoring-composition-') as temporary:
             root = Path(temporary)
             script = root / 'blocked_author.py'
@@ -368,7 +370,7 @@ from pathlib import Path
 from unittest.mock import patch
 from contextlib import ExitStack
 sys.path.insert(0, sys.argv[1])
-import baseline
+from tools import authoring_baseline as baseline
 from baton_v12.job_manager import manager
 import baton_v12.job_manager as api
 from baton_v12.worker_manager import attempts

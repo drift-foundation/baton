@@ -27,12 +27,12 @@ from baton_v12.contracts import ContractRefusal, canonical_bytes, digest  # noqa
 from baton_v12.job_manager import role_contract, templates                # noqa: E402
 from baton_v12.job_manager import review_driver                           # noqa: E402
 
-# THE APPROVED VECTOR, from the record rather than from this test's own idea of
-# it. `parents[3]` is the repository's `v12`, so the record is beside it.
-RECORD = (pathlib.Path(__file__).resolve().parents[4] / "work" / "records"
-          / "2026" / "10" / "finding-v12-workflow-fragility-assessment"
-          / "findings" / "finding-template-adapter-admission-plan")
-APPROVED = RECORD / "ROLE-CONTRACT.proposed.json"
+# THE APPROVED VECTOR, from the owner-approved record bytes rather than from
+# this test's own idea of it: the proposal and the baseline document are
+# preserved verbatim from the template-adapter admission-plan record.
+CONTRACTS = pathlib.Path(__file__).resolve().parents[1] / "fixtures" / "approved-contracts"
+APPROVED = CONTRACTS / "role-contract-baseline.json"
+PROPOSAL = CONTRACTS / "role-contract-proposal.md"
 PROPOSAL_DIGEST = (
     "ad0f2171f06f8da9e6e3c2784e50cab91d27f94c4d0727014e4520b00aa0b339")
 
@@ -53,7 +53,7 @@ class TheApprovedVectorIsTheOneThisBuildCarries(unittest.TestCase):
             role_contract.BASELINE_DIGEST)
         import hashlib
         self.assertEqual(
-            hashlib.sha256((RECORD / "PROPOSAL.md").read_bytes()).hexdigest(),
+            hashlib.sha256(PROPOSAL.read_bytes()).hexdigest(),
             PROPOSAL_DIGEST)
 
     def test_the_module_composes_the_approved_document(self):

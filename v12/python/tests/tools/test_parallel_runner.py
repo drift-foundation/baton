@@ -253,7 +253,7 @@ class SupervisedSelectionFailsClosed(FakeTreeCase):
     def setUp(self):
         super().setUp()
         self.entry = {"module": "tests.test_gated", "work": "W32577",
-                      "supervisor": "baton:work/records/2026/09/finding-example/engine-gate.py",
+                      "supervisor": "baton:v12/python/tests/manager/example_engine_gate.py",
                       "reason": "Requires separately selected supervision"}
         self.imported = self.marks / "gated-imported"
         write_tree(self.root, {
@@ -312,8 +312,10 @@ class SupervisedSelectionFailsClosed(FakeTreeCase):
                      dict(self.entry, module="tests/test_gated"), dict(self.entry, work="W0"),
                      dict(self.entry, reason=""), dict(self.entry, reason="bad\ntext"),
                      dict(self.entry, reason=17), dict(self.entry, supervisor="/tmp/gate.py"),
-                     dict(self.entry, supervisor="baton:work/records/2026/09/../gate.py"),
-                     dict(self.entry, supervisor="baton:work/open/finding-example/gate.py")]
+                     dict(self.entry, supervisor="baton:v12/python/tests/../gate.py"),
+                     dict(self.entry, supervisor="baton:work/open/finding-example/gate.py"),
+                     # a supervisor in a retired Work record is no longer a locator
+                     dict(self.entry, supervisor="baton:work/records/2026/09/finding-example/engine-gate.py")]
         for entry in malformed:
             with self.subTest(entry=entry):
                 suite = self.suite(("tests.test_known",), supervised=(entry,))
@@ -1372,8 +1374,6 @@ SYNTHETIC_RECORD_PATHS = {
     # LOCATOR and write its FINDING.md/PLAN.md themselves inside their own disposable
     # checkout; nothing is read from this tree's dossier of the same name.
     "work/records/2026/11/finding-v12-output-publication-recovery",
-    # the runner's supervisor-locator grammar, a pattern rather than a path
-    r"work/records/[0-9]{4}/(?:0[1-9]|1[0-2])/(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.py",
     # a reference each dossier case creates inside its own temporary repository
     "work/records/2026/10/finding-v12-pilot-dossier-binding/FINDING.md",
     # the disposition command cases' temporary repository
@@ -1385,9 +1385,8 @@ SYNTHETIC_RECORD_PATHS = {
     # synthetic contract documents of the dogfood operator cases
     "work/records/2026/08/finding-v12-first-useful-dogfood-task",
     "work/records/2026/08/finding-v12-first-useful-dogfood-task/evidence/first-task.md",
-    # fake supervised-registry entries of this module's own cases
+    # a retired-record supervisor locator this module's cases prove is refused
     "work/records/2026/09/finding-example/engine-gate.py",
-    "work/records/2026/09/../gate.py",
 }
 
 

@@ -175,14 +175,23 @@ class TheRealTreesDeclaredInputsExist(unittest.TestCase):
         self.assertEqual(found["inputs"], declared)
         self.assertEqual(sorted({one["input"] for one in found["consumed"]}), declared, "each declared input yielded a file")
         for one in found["consumed"]:
-            self.assertTrue(one["path"].startswith("work/records/"), one["path"])
+            # Outside the `v12/` scope and never a semi-transient Work record:
+            # a clean checkout without `work/records/` must still pass.
+            self.assertFalse(one["path"].startswith(("v12/", "work/")), one["path"])
             self.assertNotIn("__pycache__", one["path"])
             self.assertEqual(len(one["sha256"]), 64, one)
         self.assertGreaterEqual(found["consumed_count"], len(declared))
 
     def test_the_supervisor_is_derived_from_the_supervised_registry(self):
+        # A supervisor outside `v12/` is declared; one beside its test is
+        # already hashed as part of the `v12/` scope and must exist there.
         for entry in SUPERVISED_MODULES:
-            self.assertIn(entry["supervisor"].partition(":")[2], consumed_inputs())
+            relative = entry["supervisor"].partition(":")[2]
+            if relative.startswith("v12/"):
+                self.assertNotIn(relative, consumed_inputs())
+                self.assertTrue((REPOSITORY / relative).is_file(), relative)
+            else:
+                self.assertIn(relative, consumed_inputs())
 
     def test_the_declared_command_line_agrees_with_the_library(self):
         answer = subprocess.run([sys.executable, "-m", "tools.source_identity", "--repo", str(REPOSITORY), "--declared", "v12"],
