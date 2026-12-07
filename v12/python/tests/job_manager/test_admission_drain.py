@@ -28,7 +28,10 @@ class _DrainCase(unittest.TestCase):
         self.instance_id = str(self.root)
 
     def drain(self, operation="drain"):
-        return self.authority.drain_admissions(self.owner, instance_id=self.instance_id, operation_id=operation, reason="maintenance")
+        return controls.drain_admissions(self.jobs, self.owner, instance_id=self.instance_id, operation_id=operation, reason="maintenance")
+
+    def resume(self, epoch=1, operation="resume"):
+        return controls.resume_admissions(self.jobs, self.owner, instance_id=self.instance_id, operation_id=operation, epoch=epoch)
 
 
 class OwnerInterface(_DrainCase):
@@ -60,31 +63,33 @@ class OwnerInterface(_DrainCase):
             controls.request_resume_execution(self.jobs, self.owner, **dict(resume_args, epoch=2))
 
     def test_control_replay(self):
-        with self.assertRaises(Refusal):
-            self.authority.drain_admissions("fixture.owner", instance_id=self.instance_id, operation_id="forged", reason="maintenance")
+        with self.assertRaises(ContractRefusal):
+            controls.drain_admissions(self.jobs, "fixture.owner", instance_id=self.instance_id, operation_id="forged", reason="maintenance")
+        with self.assertRaises(ContractRefusal):
+            controls.drain_admissions(self.jobs, self.owner, instance_id=self.instance_id, operation_id="blank", reason="  ")
         first = self.drain()
         self.assertEqual(first["epoch"], 1)
         self.assertEqual(self.drain(), first)
-        with self.assertRaises(Refusal):
-            self.authority.drain_admissions(self.owner, instance_id=self.instance_id, operation_id="drain", reason="changed")
-        with self.assertRaises(Refusal):
+        with self.assertRaises(ContractRefusal):
+            controls.drain_admissions(self.jobs, self.owner, instance_id=self.instance_id, operation_id="drain", reason="changed")
+        with self.assertRaisesRegex(ContractRefusal, "already open"):
             self.drain("another-drain")
-        with self.assertRaises(Refusal):
-            self.authority.resume_admissions(self.owner, instance_id=self.instance_id, operation_id="stale", epoch=2)
+        with self.assertRaisesRegex(ContractRefusal, "unknown"):
+            self.resume(epoch=2, operation="stale")
         stop = controls.prepare_stop(self.jobs, self.owner, operation_id="stop", instance_id=self.instance_id, reason="maintenance")
-        resume = self.authority.resume_admissions(self.owner, instance_id=self.instance_id, operation_id="resume", epoch=1)
+        resume = self.resume()
         self.assertIsNotNone(controls.execution_state(self.jobs)["open"])
-        self.assertIsNone(self.authority.admission_drain_state(self.instance_id)["open"])
-        self.authority.dispose()
-        self.authority = Authority.open(self.authority_path)
-        self.addCleanup(self.authority.dispose)
-        self.assertEqual(self.authority.resume_admissions(self.owner, instance_id=self.instance_id, operation_id="resume", epoch=1), resume)
-        with self.assertRaises(Refusal):
-            self.authority.resume_admissions(self.owner, instance_id=self.instance_id, operation_id="resume-again", epoch=1)
+        self.assertIsNone(controls.drain_state(self.jobs)["open"])
+        self.jobs.close()
+        self.jobs = JobStore.open(str(self.root / "jobs.sqlite3"), authority_uuid=UUID, incarnation="reopened", clock=lambda: NOW)
+        self.addCleanup(self.jobs.close)
+        self.assertEqual(self.resume(), resume)
+        with self.assertRaisesRegex(ContractRefusal, "closed"):
+            self.resume(operation="resume-again")
         self.assertEqual(self.drain("next")["epoch"], 2)
         released = controls.resume_execution(self.jobs, self.owner, operation_id="execute", instance_id=self.instance_id, epoch=stop["epoch"])
         self.assertEqual(controls.resume_execution(self.jobs, self.owner, operation_id="execute", instance_id=self.instance_id, epoch=stop["epoch"]), released)
-        self.assertIsNotNone(self.authority.admission_drain_state(self.instance_id)["open"])
+        self.assertIsNotNone(controls.drain_state(self.jobs)["open"])
         with self.assertRaises(ContractRefusal):
             controls.resume_execution(self.jobs, self.owner, operation_id="stale-stop", instance_id=self.instance_id, epoch=stop["epoch"])
 
@@ -146,25 +151,25 @@ class DocumentAcceptance(_DrainCase):
         self.assertEqual(replay.exception.message, first.exception.message)
         self.assertEqual(len(self.authority.admission_permits(self.instance_id)), 1)
 
-    def test_document_holds_replays_and_resumes_with_member_ids_unchanged(self):
+    def test_document_completes_during_drain_with_member_ids_unchanged(self):
         from baton_v12.job_manager import submission, request_acceptance
         self.drain()
-        held = self.submit()
-        self.assertEqual(held["state"], "held-drain")
-        self.assertEqual(self.submit()["acceptance"], held["acceptance"])
-        self.assertEqual(self.authority.admission_permits(self.instance_id), [])
-        self.assertEqual(submission.job_rows(self.jobs), [])
-        self.assertEqual(len(request_acceptance.pending(self.jobs)), 1)
-        self.authority.resume_admissions(self.owner, instance_id=self.instance_id, operation_id="resume", epoch=1)
         result = self.submit()
+        # The 00W ruling: submission completes while drained. The member Job
+        # IDs are durably stored and immediately readable, an exact retry
+        # replays the same identities, and nothing dispatches.
         self.assertEqual(self.submit(), result)
         self.assertEqual([item["job_id"] for item in submission.job_rows(self.jobs)], [item["job_id"] for item in self.document["jobs"]])
         self.assertEqual(len(self.authority.admission_permits(self.instance_id)), 1)
         self.assertEqual(request_acceptance.pending(self.jobs), [])
+        for job in self.document["jobs"]:
+            self.assertFalse(controls.job_underway(self.jobs, job["job_id"]))
         bound = request_acceptance.document_binding(self.jobs, self.document["submission_id"])
         self.assertEqual(bound["permit"]["job_id"], self.request_id)
         self.assertNotIn(bound["binding"]["work_id"], {stage["work_id"] for job in self.document["jobs"] for stage in job["stages"]})
         self.assertEqual(submission.submit(self.jobs, self.document), result)
+        self.resume()
+        self.assertEqual(self.submit(), result)
 
     def test_bare_document_refuses_without_poisoning_its_operation(self):
         from baton_v12.job_manager import submission
@@ -172,18 +177,26 @@ class DocumentAcceptance(_DrainCase):
         with self.assertRaisesRegex(ContractRefusal, "request UUID.*project UUID.*source commit"):
             submission.submit(self.jobs, self.document)
         self.assertIsNone(self.jobs.operation_record(submission.operation_id(self.document["submission_id"])))
-        self.assertEqual(self.submit()["state"], "held-drain")
+        self.assertEqual(len(submission.job_rows(self.jobs)), 0)
+        self.submit()
+        self.assertEqual([item["job_id"] for item in submission.job_rows(self.jobs)], [item["job_id"] for item in self.document["jobs"]])
 
     def test_changed_association_and_member_intent_refuse(self):
         from uuid import uuid4
         self.drain()
         self.submit()
-        with self.assertRaises(ContractRefusal):
-            self.submit(request_id=str(uuid4()))
-        self.document["jobs"][0]["test_scope"] = ["changed"]
+        original = self.document
+        changed = dict(original)
+        changed["jobs"] = [dict(original["jobs"][0], test_scope=["changed"])] + original["jobs"][1:]
+        self.document = changed
+        # Changed operands under the same request identity refuse before effects.
         with self.assertRaises(ContractRefusal):
             self.submit()
-        self.assertEqual(self.authority.admission_permits(self.instance_id), [])
+        # Under a new identity the changed document still conflicts with the
+        # recorded member identities instead of replacing them.
+        with self.assertRaises(ContractRefusal):
+            self.submit(request_id=str(uuid4()))
+        self.assertEqual(len(self.authority.admission_permits(self.instance_id)), 1)
 
     def test_pre_drain_permit_finishes_after_lost_binding_reply(self):
         from unittest.mock import patch
@@ -199,14 +212,20 @@ class DocumentAcceptance(_DrainCase):
         self.assertEqual(len(self.authority.admission_permits(self.instance_id)), 1)
 
     def test_restart_retains_original_acceptance_and_source(self):
-        from baton_v12.job_manager import request_acceptance
+        from baton_v12.job_manager import request_acceptance, submission
         self.drain()
-        first = self.submit()["acceptance"]
+        first = self.submit()
         self.jobs.close()
         self.jobs = JobStore.open(str(self.root / "jobs.sqlite3"), authority_uuid=UUID, incarnation="restarted", clock=lambda: NOW)
         self.addCleanup(self.jobs.close)
-        self.assertEqual(request_acceptance.pending(self.jobs)[0]["acceptance"], first)
-        self.assertEqual(self.submit()["acceptance"]["source_commit"], self.commit)
+        # The restart while drained retains the created Jobs, the drain epoch
+        # and the original acceptance; the exact retry replays one identity.
+        self.assertIsNotNone(controls.drain_state(self.jobs)["open"])
+        self.assertEqual([item["job_id"] for item in submission.job_rows(self.jobs)], [item["job_id"] for item in self.document["jobs"]])
+        self.assertEqual(self.submit(), first)
+        held = request_acceptance.status(self.jobs, self.request_id)
+        self.assertEqual(held["state"], "admitted")
+        self.assertEqual(held["acceptance"]["source_commit"], self.commit)
 
 
 class ManualAcceptance(DocumentAcceptance):
@@ -277,22 +296,17 @@ class ManualAcceptance(DocumentAcceptance):
         self.assertEqual(len(case.engine.starts), 1)
         self.assertEqual(case.command_and_launch_identities(), identities)
 
-    def test_manual_create_is_held_without_container_or_budget(self):
+    def test_manual_create_completes_during_drain_with_zero_charge(self):
         from baton_v12.job_manager import manual, request_acceptance
         self.drain()
-        first = self.create_manual()
-        self.assertEqual(first["state"], "held-drain")
-        self.assertEqual(self.create_manual()["acceptance"], first["acceptance"])
-        self.assertEqual(manual.snapshot(self.jobs), [])
-        self.assertEqual(self.authority.admission_permits(self.instance_id), [])
-        with self.assertRaisesRegex(ContractRefusal, "unknown MANUAL"):
-            self.select("queued")
-        self.authority.resume_admissions(self.owner, instance_id=self.instance_id, operation_id="resume", epoch=1)
         result = self.create_manual()
         self.assertEqual(self.create_manual(), result)
         self.assertEqual(len(self.authority.admission_permits(self.instance_id)), 1)
         self.assertEqual(request_acceptance.pending(self.jobs), [])
         self.assertEqual(manual.snapshot(self.jobs)[0]["budget"]["charged_seconds"], 0)
+        self.resume()
+        self.assertEqual(self.create_manual(), result)
+        self.assertEqual(len(self.authority.admission_permits(self.instance_id)), 1)
 
     def test_manual_selected_and_new_phases_continue_during_drain(self):
         from types import SimpleNamespace
@@ -322,7 +336,8 @@ class ManualAcceptance(DocumentAcceptance):
         with self.assertRaisesRegex(ContractRefusal, "request UUID.*project UUID.*source commit"):
             manual.create(self.jobs, "study", dict(scope=["docs"], wall_seconds=100))
         self.assertEqual(manual.snapshot(self.jobs), [])
-        self.assertEqual(self.create_manual()["state"], "held-drain")
+        self.create_manual()
+        self.assertEqual(manual.snapshot(self.jobs)[0]["job_id"], "study")
 
 
 class WorkerClosure(_DrainCase):
@@ -362,8 +377,8 @@ class WorkerClosure(_DrainCase):
                     worker_id=worker, expected_worker_id=worker.replace("-a", "-b"), actor=actor)
         self.drain()
         controls.reopen_worker(self.jobs, self.owner, operation_id="reopen", worker_id="impl-a")
-        self.assertIsNotNone(self.authority.admission_drain_state(self.instance_id)["open"])
-        self.authority.resume_admissions(self.owner, instance_id=self.instance_id, operation_id="resume", epoch=1)
+        self.assertIsNotNone(controls.drain_state(self.jobs)["open"])
+        self.resume()
         self.assertTrue(controls.worker_state(self.jobs, "review-a")["closed"])
 
     def test_publication_lane_closure_preserves_its_sticky_binding(self):
@@ -739,10 +754,10 @@ class RestartRetention(DocumentAcceptance):
 
     def test_actual_serving_loop_holds_and_wakes(self):
         from tests.tools import test_creation_while_serving as fixtures
-        case = fixtures.AdmissionDrainServing('test_held_intake_sleeps_and_changed_intake_and_resume_wake_once')
+        case = fixtures.AdmissionDrainServing('test_stopped_submission_drained_restart_and_one_first_dispatch')
         case.setUp()
         self.addCleanup(case.doCleanups)
-        case.test_held_intake_sleeps_and_changed_intake_and_resume_wake_once()
+        case.test_stopped_submission_drained_restart_and_one_first_dispatch()
 
     def reopen_jobs(self):
         self.jobs.close()
@@ -757,7 +772,6 @@ class RestartRetention(DocumentAcceptance):
         with Authority.create(str(source), authority_uuid=UUID) as authority:
             receipt = authority.create_work("0000000a-W99", "impl", operation_id="original")
         with sqlite3.connect(source) as connection:
-            connection.execute("DROP TABLE admission_drains")
             connection.execute("DROP TABLE admission_permits")
             connection.execute("UPDATE meta SET value='8' WHERE key='schema_version'")
         before = source.read_bytes()
@@ -774,10 +788,7 @@ class RestartRetention(DocumentAcceptance):
         from unittest.mock import patch
         from baton_v12.job_manager import request_acceptance, submission
         self.drain()
-        first = self.submit()["acceptance"]
-        self.reopen_jobs()
-        self.assertEqual(self.submit()["acceptance"], first)
-        self.authority.resume_admissions(self.owner, instance_id=self.instance_id, operation_id="resume", epoch=1)
+        # Crash after the Authority permit commits, before the local record.
         original = self.port.bind
         def lost(operands):
             original(operands)
@@ -785,34 +796,59 @@ class RestartRetention(DocumentAcceptance):
         with patch.object(self.port, "bind", lost), self.assertRaises(OSError):
             self.submit()
         self.reopen_jobs()
-        self.drain("second-drain")
+        self.assertIsNotNone(controls.drain_state(self.jobs)["open"])
         result = self.submit()
         self.assertEqual(self.submit(), result)
         self.assertEqual(len(self.authority.admission_permits(self.instance_id)), 1)
         self.assertEqual(request_acceptance.pending(self.jobs), [])
         self.assertEqual(len(submission.job_rows(self.jobs)), len(self.document["jobs"]))
+        for job in self.document["jobs"]:
+            self.assertFalse(controls.job_underway(self.jobs, job["job_id"]))
+        # Restart between resume and a second drain; the identity still replays.
+        self.reopen_jobs()
+        self.assertEqual(self.submit(), result)
+        self.resume()
+        self.drain("second-drain")
+        self.assertEqual(self.submit(), result)
+        self.assertEqual(len(self.authority.admission_permits(self.instance_id)), 1)
 
     def test_resume_once(self):
-        from uuid import uuid4
-        from baton_v12.job_manager import request_acceptance
+        from baton_v12.job_manager import episodes, scheduler, submission
+        from tests.job_manager import test_scheduling as pools
+        pool = pools.pool()
+        scheduler.activate_pool(self.jobs, pool, pools.principals(pool))
         self.drain()
-        accepted = self.submit()["acceptance"]
-        resumed = self.authority.resume_admissions(self.owner, instance_id=self.instance_id, operation_id="resume", epoch=1)
-        self.reopen_jobs()
-        self.assertEqual(self.authority.resume_admissions(self.owner, instance_id=self.instance_id, operation_id="resume", epoch=1), resumed)
-        for pending in request_acceptance.pending(self.jobs):
-            self.assertEqual(pending["acceptance"], accepted)
-            self.submit()
-        self.assertEqual(request_acceptance.pending(self.jobs), [])
         self.submit()
-        self.assertEqual(len(self.authority.admission_permits(self.instance_id)), 1)
+        stage = submission.stages_of(self.jobs, "job-b")[0]
+        attempt = episodes.attempting(stage, episodes.live_of(self.jobs, stage["stage_id"]))
+        with self.assertRaisesRegex(ContractRefusal, "held-drain"):
+            scheduler.reserve(self.jobs, attempt)
+        self.assertFalse(controls.job_underway(self.jobs, "job-b"))
+        resumed = self.resume()
+        # Restart after resume, before the dispatching sweep; repeat the resume.
+        self.reopen_jobs()
+        self.assertEqual(self.resume(), resumed)
+        first = scheduler.reserve(self.jobs, attempt)
+        # A concurrent exact retry converges on the one allocation.
+        self.assertEqual(scheduler.reserve(self.jobs, attempt)["assignment_id"], first["assignment_id"])
+        self.assertTrue(controls.job_underway(self.jobs, "job-b"))
+        self.assertEqual(len(scheduler.allocation_rows(self.jobs)), 1)
+        # A second drain: job-b, already underway, moves between episodes
+        # while job-a (never dispatched, review blocked on its dependency)
+        # stays queued and visible.
         self.drain("second-drain")
-        self.request_id = str(uuid4())
-        from tests.job_manager import fixtures
-        self.document = fixtures.submission(submission_id="second", jobs=[fixtures.job("second")])
-        self.assertEqual(self.submit()["state"], "held-drain")
-        self.assertEqual(len(request_acceptance.pending(self.jobs)), 1)
-        self.assertEqual(len(self.authority.admission_permits(self.instance_id)), 1)
+        scheduler.release(self.jobs, attempt["attempt_id"], "completed")
+        correction = __import__("tests.job_manager.fixtures", fromlist=["successor"]).successor(self.jobs, attempt)
+        self.assertIsNotNone(scheduler.reserve(self.jobs, correction))
+        held_stage = submission.stages_of(self.jobs, "job-a")[0]
+        held = episodes.attempting(held_stage, episodes.live_of(self.jobs, held_stage["stage_id"]))
+        with self.assertRaisesRegex(ContractRefusal, "held-drain"):
+            scheduler.reserve(self.jobs, held)
+        self.assertFalse(controls.job_underway(self.jobs, "job-a"))
+        self.assertIn("job-a", [row["job_id"] for row in submission.job_rows(self.jobs)])
+        self.resume(epoch=2, operation="resume-second")
+        self.assertIsNotNone(scheduler.reserve(self.jobs, held))
+        self.assertTrue(controls.job_underway(self.jobs, "job-a"))
 
 
 class RequestAcceptance(ManualAcceptance):
@@ -823,32 +859,44 @@ class RequestAcceptance(ManualAcceptance):
         capture = self.authority.capture_work(self.owner, project_uuid=self.project, source=str(self.source),
             display_name="Queued work", objective="Retain this objective", operation_id=str(uuid4()))
         self.assertEqual(self.authority.project_work(capture["work_id"])["phase"], "parked")
-        held = self.submit()
-        self.assertEqual(held["state"], "held-drain")
-        self.assertEqual(self.submit()["acceptance"], held["acceptance"])
+        # Every intake surface completes while drained: the assigned Job IDs
+        # are durably stored and readable, exact retries replay the same
+        # identities, and no first dispatch occurs.
+        result = self.submit()
+        self.assertEqual(self.submit(), result)
+        self.assertEqual([item["job_id"] for item in submission.job_rows(self.jobs)],
+                         [item["job_id"] for item in self.document["jobs"]])
+        for job in self.document["jobs"]:
+            self.assertFalse(controls.job_underway(self.jobs, job["job_id"]))
         self.request_id = str(uuid4())
         manual = self.create_manual()
-        self.assertEqual(manual["state"], "held-drain")
-        self.assertEqual(self.create_manual()["acceptance"], manual["acceptance"])
-        self.assertEqual(len(request_acceptance.pending(self.jobs)), 2)
-        self.assertEqual(submission.job_rows(self.jobs), [])
-        self.assertEqual(self.authority.admission_permits(self.instance_id), [])
-        # Ordinary creation uses the same real Authority gate through its
-        # retained direct and queued operation, with deterministic deployment.
+        self.assertEqual(self.create_manual(), manual)
+        self.assertEqual(request_acceptance.pending(self.jobs), [])
+        self.assertEqual(len(self.authority.admission_permits(self.instance_id)), 2)
+        # Invalid intent still refuses through existing validation.
+        from tests.job_manager import fixtures
+        self.request_id = str(uuid4())
+        self.document = fixtures.submission(submission_id="conflicting", jobs=[fixtures.job("job-a")])
+        with self.assertRaises(ContractRefusal):
+            self.submit()
+        self.assertEqual(request_acceptance.status(self.jobs, self.request_id)["state"], "refused")
+        # Ordinary creation completes through its retained direct and queued
+        # operation, with deterministic deployment.
         from tests.job_manager import test_creation as creation_cases
         from baton_v12.job_manager import creation_requests
         fixture = creation_cases.CreationCase("setUp")
         fixture.setUp()
         try:
+            owner = _Owner(UUID, "fixture.owner", "principal:owner", 0, (fixture.root,))
+            controls.drain_admissions(fixture.jobs, owner, instance_id=fixture.root, operation_id="drain", reason="maintenance")
+            first = fixture.created()
+            self.assertEqual(fixture.created(), first)
+            self.assertEqual(creation_requests.status(fixture.jobs, first["job_id"])["state"], "created")
+            self.assertEqual(creation_requests.pending(fixture.jobs), [])
+            self.assertEqual([row["job_id"] for row in fixture.rows()], [first["job_id"]])
+            self.assertFalse(controls.job_underway(fixture.jobs, first["job_id"]))
             with Authority.open(fixture.project_admission.path) as authority:
-                authority.drain_admissions(fixture.project_admission.owner, instance_id=fixture.root, operation_id="drain", reason="maintenance")
-                first = fixture.created()
-                self.assertEqual(first["hold"]["code"], "held-drain")
-                self.assertEqual(fixture.created()["acceptance"], first["acceptance"])
-                self.assertEqual(first["attempts"], 1)
-                self.assertEqual(len(creation_requests.pending(fixture.jobs)), 1)
-                self.assertEqual(submission.job_rows(fixture.jobs), [])
-                self.assertEqual(authority.admission_permits(fixture.root), [])
+                self.assertEqual(len(authority.admission_permits(fixture.root)), 1)
         finally:
             fixture.doCleanups()
 
@@ -885,32 +933,27 @@ class RequestAcceptance(ManualAcceptance):
     def test_selected_absent_recovery_work_is_atomic_and_replayable(self):
         from baton_v12.job_manager import creation, fresh_attempt, recovery_admission
         from tests.job_manager import fixtures
+        from tests.job_manager import test_fresh_attempt as fresh
         admit, authorization = self.recovery_fixture()
         self.drain()
         selected = fixtures.WORK_B
-        held = admit(work_id=selected)
-        self.assertEqual(held["state"], "held-drain")
-        self.assertEqual(admit(work_id=selected), held)
-        self.assertEqual(self.authority.admission_permits(self.instance_id), [])
-        self.assertIsNone(self.authority.work_creation(selected))
-        pending = recovery_admission.pending(self.jobs)
-        self.assertEqual(len(pending), 1)
-        self.assertEqual(pending[0]["work_id"], selected)
-        self.authority.resume_admissions(self.owner, instance_id=self.instance_id, operation_id="resume", epoch=1)
-        answer = admit(work_id=selected, binding=__import__("tests.job_manager.test_fresh_attempt", fromlist=["FakeBinding"]).FakeBinding(
-            work_id=selected, identity=authorization.instance()))
+        binding = fresh.FakeBinding(work_id=selected, identity=authorization.instance())
+        # Recovery admission completes during drain: the fresh Job identity,
+        # the selected Work and its permit all commit, and nothing dispatches.
+        answer = admit(work_id=selected, binding=binding)
         self.assertEqual(answer["work"]["disposition"], "created")
-        self.assertEqual(admit(work_id=selected), answer)
+        self.assertEqual(admit(work_id=selected, binding=binding), answer)
         permits = self.authority.admission_permits(self.instance_id)
         self.assertEqual(len(permits), 1)
         self.assertEqual(permits[0]["association"]["project_uuid"], self.project)
-        binding = creation.project_binding_of(self.jobs, "prior-retry-2")
-        self.assertEqual(binding["work_id"], selected)
-        self.assertEqual(self.authority.work_project(selected), binding)
+        held = creation.project_binding_of(self.jobs, "prior-retry-2")
+        self.assertEqual(held["work_id"], selected)
+        self.assertEqual(self.authority.work_project(selected), held)
         self.assertEqual(self.authority.work_creation(selected)["operation_id"], fresh_attempt.work_operation_id("prior-retry-2"))
         self.assertIsNone(creation.project_binding_of(self.jobs, "prior"))
         self.assertIsNone(self.authority.work_project(fixtures.WORK_A))
         self.assertEqual(recovery_admission.pending(self.jobs), [])
+        self.assertFalse(controls.job_underway(self.jobs, "prior-retry-2"))
 
     def test_recovery_missing_association_has_no_reservation(self):
         from baton_v12.job_manager import fresh_attempt
@@ -953,8 +996,15 @@ class RequestAcceptance(ManualAcceptance):
         from tests.job_manager import fixtures
         admit, authorization = self.recovery_fixture()
         self.drain()
-        self.assertEqual(admit(work_id=fixtures.WORK_B)["state"], "held-drain")
-        self.authority.resume_admissions(self.owner, instance_id=self.instance_id, operation_id="resume", epoch=1)
+        # Leave an incomplete admission behind: the reservation commits, then
+        # the permit reply is lost before any local record.
+        permit = authorization.admission_permit
+        def lost(**operands):
+            raise OSError("permit reply lost")
+        authorization.admission_permit = lost
+        with self.assertRaises(OSError):
+            admit(work_id=fixtures.WORK_B)
+        authorization.admission_permit = permit
         project, job = str(uuid4()), str(uuid4())
         self.authority.register_project(self.owner, project, "Other", self.authority.catalog_project(self.project)["team_uuid"], str(self.source), operation_id="other-project")
         self.authority.create_project_work(self.owner, project_uuid=project, source=str(self.source), job_id=job,
@@ -992,15 +1042,15 @@ class RequestAcceptance(ManualAcceptance):
         self.addCleanup(fixture.doCleanups)
         fixture.approved()
         identity = fixture.ported()["authorization"].instance()
-        owner = _Owner(fixture.authority.authority_uuid, "fixture.owner", "principal:owner", 0, ())
-        fixture.authority.drain_admissions(owner, instance_id=identity["root"], operation_id="drain", reason="maintenance")
+        owner = _Owner(fixture.jobs.authority_uuid, "fixture.owner", "principal:owner", 0, ())
+        controls.drain_admissions(fixture.jobs, owner, instance_id=identity["root"], operation_id="drain", reason="maintenance")
         answer = fixture.admit()
         self.assertEqual(fixture.admit(), answer)
         [permit] = fixture.authority.admission_permits(identity["root"])
         self.assertEqual(permit["schema"], "baton.v12.continuation-permit/1")
         self.assertEqual(permit["continuation"]["root"]["job_id"], fixture.job_id)
 
-    def test_full_recovery_successor_holds_and_resumes_original_decision(self):
+    def test_full_recovery_successor_completes_during_drain(self):
         from tests.job_manager import test_retained_recovery_admission as recovery
         fixture = recovery.RecoveryCase("runTest")
         fixture.setUp()
@@ -1009,19 +1059,13 @@ class RequestAcceptance(ManualAcceptance):
         item = fixture.read(held["key"])
         identity = recovery.CURRENT["identity"]
         owner = _Owner(fixture.AUTHORITY, "fixture.owner", "principal:owner", 0, (identity["root"],))
-        fixture.authority.drain_admissions(owner, instance_id=identity["root"], operation_id="drain", reason="maintenance")
-        code, accepted = fixture.decide(held["key"], item)
-        self.assertEqual(code, 0)
-        self.assertFalse(accepted["admitted"])
-        self.assertEqual(accepted["successor"]["state"], "held-drain")
-        self.assertEqual(fixture.authority.admission_permits(identity["root"]), [])
-        fixture.authority.resume_admissions(owner, instance_id=identity["root"], operation_id="resume", epoch=1)
+        controls.drain_admissions(fixture.jobs, owner, instance_id=identity["root"], operation_id="drain", reason="maintenance")
         code, admitted = fixture.decide(held["key"], item)
         self.assertEqual(code, 0, admitted)
         self.assertTrue(admitted["admitted"])
-        self.assertEqual(admitted["successor"]["job_id"], accepted["successor"]["job_id"])
         self.assertEqual(fixture.decide(held["key"], item)[1], admitted)
         self.assertEqual(len(fixture.authority.admission_permits(identity["root"])), 1)
+        self.assertFalse(controls.job_underway(fixture.jobs, admitted["successor"]["job_id"]))
 
     def test_review_only_continuation_uses_existing_root_during_drain(self):
         from tests.job_manager import test_retained_recovery_admission as recovery
@@ -1032,7 +1076,7 @@ class RequestAcceptance(ManualAcceptance):
         fixture.expired()
         identity = recovery.CURRENT["identity"]
         owner = _Owner(fixture.AUTHORITY, "fixture.owner", "principal:owner", 0, (identity["root"],))
-        fixture.authority.drain_admissions(owner, instance_id=identity["root"], operation_id="drain", reason="maintenance")
+        controls.drain_admissions(fixture.jobs, owner, instance_id=identity["root"], operation_id="drain", reason="maintenance")
         (code, answer), _ = fixture.review_only()
         self.assertEqual(code, 0, answer)
         self.assertTrue(answer["admitted"])
@@ -1059,7 +1103,37 @@ class RequestAcceptance(ManualAcceptance):
         self.assertEqual(recovery_admission.pending(jobs), [])
 
     def test_continuation_boundary(self):
-        self.test_manual_selected_and_new_phases_continue_during_drain()
+        from baton_v12.job_manager import episodes, scheduler, submission
+        from tests.job_manager import fixtures, test_scheduling as pools
+        pool = pools.pool()
+        scheduler.activate_pool(self.jobs, pool, pools.principals(pool))
+        fixtures.admitted_submit(self.jobs, fixtures.submission(submission_id="underway-sub",
+            jobs=[fixtures.job("underway", stages=[fixtures.stage("implementation", "work:underway")])]))
+        stage = submission.stages_of(self.jobs, "underway")[0]
+        attempt = episodes.attempting(stage, episodes.live_of(self.jobs, stage["stage_id"]))
+        scheduler.reserve(self.jobs, attempt)
+        self.drain()
+        # An underway Job's next episode (a correction) dispatches during
+        # drain; a newly queued Job holds exactly its first dispatch.
+        scheduler.release(self.jobs, attempt["attempt_id"], "completed")
+        correction = fixtures.successor(self.jobs, attempt)
+        self.assertIsNotNone(scheduler.reserve(self.jobs, correction))
+        fixtures.admitted_submit(self.jobs, fixtures.submission(submission_id="queued-sub",
+            jobs=[fixtures.job("queued-job", stages=[fixtures.stage("implementation", "work:queued")])]))
+        held_stage = submission.stages_of(self.jobs, "queued-job")[0]
+        held = episodes.attempting(held_stage, episodes.live_of(self.jobs, held_stage["stage_id"]))
+        with self.assertRaisesRegex(ContractRefusal, "held-drain"):
+            scheduler.reserve(self.jobs, held)
+        self.assertFalse(controls.job_underway(self.jobs, "queued-job"))
+        self.assertIn("queued-job", [row["job_id"] for row in submission.job_rows(self.jobs)])
+        # Ordinary guards still apply after resume: the stop fence holds the
+        # reservation even once the drain epoch is closed.
+        self.resume()
+        controls.prepare_stop(self.jobs, self.owner, operation_id="stop", instance_id=self.instance_id, reason="maintenance")
+        with self.assertRaisesRegex(ContractRefusal, "execution held"):
+            scheduler.reserve(self.jobs, held)
+        controls.resume_execution(self.jobs, self.owner, operation_id="execute", instance_id=self.instance_id, epoch=1)
+        self.assertIsNotNone(scheduler.reserve(self.jobs, held))
 
 
 class JobBetweenPhases(ManualAcceptance):
@@ -1069,10 +1143,8 @@ class JobBetweenPhases(ManualAcceptance):
         case.setUp()
         self.addCleanup(case.doCleanups)
         held = case.coding()
-        deployment = case.deployment_of(held.composed)
-        authority = deployment.authority
-        owner = _Owner(authority.authority_uuid, 'fixture.owner', 'fixture-owner', 0, ())
-        authority.drain_admissions(owner, instance_id=str(case.root), operation_id='ordinary-drain', reason='fixture')
+        owner = _Owner(held.job.authority_uuid, 'fixture.owner', 'fixture-owner', 0, ())
+        controls.drain_admissions(held.job, owner, instance_id=str(case.root), operation_id='ordinary-drain', reason='fixture')
         case.produced(held, 'job-a', held.first, "print('first proposal')\n")
         case.drive_job(held.job, held.composed, 'job-a', 'review', 'waiting')
         reviewer = case.one_attempt_of(held.composed, 'review-worker')
@@ -1095,7 +1167,7 @@ class JobBetweenPhases(ManualAcceptance):
         self.assertEqual(ended[0]['detail']['outcome'], 'integrated', ended)
         self.assertEqual(case.drive_job(held.job, held.composed, 'job-a', 'integration', 'completed', ticks=4),
                          dict(implementation='completed', review='completed', integration='completed'))
-        self.assertIsNotNone(authority.admission_drain_state(str(case.root))['open'])
+        self.assertIsNotNone(controls.drain_state(held.job)['open'])
 
     def test_internal_work(self):
         self.test_manual_selected_and_new_phases_continue_during_drain()
@@ -1118,18 +1190,22 @@ def _race_stop(path, owner, instance_id, action, suffix, ready, go, results):
         results.put(("error", repr(failure)))
 
 
-def _race_authority(path, owner, instance_id, operands, action, ready, go, result):
+def _race_dispatch(path, owner, instance_id, attempt, action, suffix, ready, go, result):
     """Independent process; real SQLite arbitration, deterministic barrier."""
     try:
-        with Authority.open(path) as authority:
+        with JobStore.open(path, authority_uuid=UUID, incarnation="race-" + action, clock=lambda: NOW) as jobs:
             ready.set()
             if not go.wait(15):
                 raise RuntimeError("race barrier timed out")
-            if action == "permit":
-                answer = authority.create_project_work(owner, **operands)
+            if action == "drain":
+                answer = controls.drain_admissions(jobs, owner, instance_id=instance_id,
+                                                   operation_id="drain-" + suffix, reason="maintenance")
             else:
-                answer = authority.drain_admissions(owner, instance_id=instance_id, operation_id=operands["operation_id"] + ":drain", reason="maintenance")
-            result.put(("ok", answer))
+                from baton_v12.job_manager import scheduler
+                answer = scheduler.reserve(jobs, attempt)
+            result.put(("ok", dict(answer)))
+    except ContractRefusal as refusal:
+        result.put(("held" if "held-drain" in str(refusal) else refusal.code, str(refusal)))
     except Exception as exc:
         result.put((getattr(exc, "code", type(exc).__name__), str(exc)))
 
@@ -1137,20 +1213,23 @@ def _race_authority(path, owner, instance_id, operands, action, ready, go, resul
 class ConcurrentSubmission(DocumentAcceptance):
     def test_drain_race(self):
         import multiprocessing
-        from uuid import uuid4
-        from baton_v12.job_manager import creation
+        from baton_v12.job_manager import episodes, scheduler, submission
+        from tests.job_manager import test_scheduling as pools
+        pool = pools.pool()
+        scheduler.activate_pool(self.jobs, pool, pools.principals(pool))
+        self.submit()
         ctx = multiprocessing.get_context("fork")
-        job = str(uuid4())
-        operands = dict(project_uuid=self.project, source=str(self.source), job_id=job,
-            work_id=creation.generated_work_id(UUID, job), request_digest="sha256:" + "a" * 64,
-            route="impl", contract="v12-assignment-1", labels=(), operation_id="racing-create", instance_id=self.instance_id)
-        for first in ("drain", "permit"):
-            operands["operation_id"] = "race-" + first
+        # Both drain/first-dispatch-reservation orders, decided by real SQLite
+        # arbitration in the one owning store.
+        for epoch, (first, job_name) in enumerate((("drain", "job-b"), ("dispatch", "job-a")), start=1):
+            stage = submission.stages_of(self.jobs, job_name)[0]
+            attempt = dict(episodes.attempting(stage, episodes.live_of(self.jobs, stage["stage_id"])))
             ready = [ctx.Event(), ctx.Event()]
             go = [ctx.Event(), ctx.Event()]
             results = [ctx.Queue(), ctx.Queue()]
-            processes = [ctx.Process(target=_race_authority, args=(self.authority_path, self.owner,
-                self.instance_id, operands, action, ready[n], go[n], results[n])) for n, action in enumerate(("drain", "permit"))]
+            processes = [ctx.Process(target=_race_dispatch, args=(self.jobs.database, self.owner,
+                self.instance_id, attempt, action, first, ready[n], go[n], results[n]))
+                for n, action in enumerate(("drain", "dispatch"))]
             for process in processes:
                 process.start()
                 self.addCleanup(lambda p=process: p.kill() if p.is_alive() else None)
@@ -1166,15 +1245,23 @@ class ConcurrentSubmission(DocumentAcceptance):
                 process.join(15)
                 self.assertEqual(process.exitcode, 0)
             if first == "drain":
-                self.assertEqual(second[0], "held-drain")
-                self.assertIsNone(self.authority.work_creation(operands["work_id"]))
-                self.authority.resume_admissions(self.owner, instance_id=self.instance_id, operation_id="resume-race", epoch=1)
+                # The drain committed first: the stale pre-drain read cannot
+                # dispatch, and the Job stays queued until resume.
+                self.assertEqual(second[0], "held", second)
+                self.assertFalse(controls.job_underway(self.jobs, job_name))
+                self.resume(epoch=epoch, operation="resume-race-" + str(epoch))
+                reserved = scheduler.reserve(self.jobs, attempt)
+                self.assertEqual(scheduler.reserve(self.jobs, attempt)["assignment_id"], reserved["assignment_id"])
             else:
-                self.assertEqual(second[0], "ok")
-                self.assertEqual(self.authority.create_project_work(self.owner, **operands), initial[1])
-        self.assertEqual(len(self.authority.admission_permits(self.instance_id)), 1)
+                # The reservation committed first: the Job is underway and the
+                # later drain cannot revoke it.
+                self.assertEqual(second[0], "ok", second)
+                self.assertTrue(controls.job_underway(self.jobs, job_name))
+                self.assertEqual(scheduler.allocation_of(self.jobs, attempt["attempt_id"])["assignment_id"],
+                                 initial[1]["assignment_id"])
+        self.assertEqual(len([row for row in scheduler.allocation_rows(self.jobs)]), 2)
 
-    def test_nomination_election_shares_the_drain_permit_boundary(self):
+    def test_nomination_election_commits_during_drain(self):
         from uuid import uuid4
         self.authority.add_route_handler("impl", "fixture.worker")
         capture = self.authority.capture_work(self.owner, project_uuid=self.project, source=str(self.source),
@@ -1183,13 +1270,9 @@ class ConcurrentSubmission(DocumentAcceptance):
         operands = dict(capture=capture, instance_id=self.instance_id, source=str(self.source), job_id=job_id,
             request_digest="sha256:" + "a" * 64, route="impl", producers=["fixture.worker"])
         self.drain()
-        with self.assertRaises(Refusal) as caught:
-            self.authority.reserve_work_job(self.owner, **operands)
-        self.assertEqual(caught.exception.code, "held-drain")
-        self.assertIsNone(self.authority.work_selection(capture["work_id"]))
-        self.authority.resume_admissions(self.owner, instance_id=self.instance_id, operation_id="resume", epoch=1)
+        # Election, activation and the permit all commit during drain; only
+        # the elected Job's first dispatch waits for resume.
         selected = self.authority.reserve_work_job(self.owner, **operands)
-        self.drain("second")
         self.assertEqual(self.authority.reserve_work_job(self.owner, **operands), selected)
         activated = self.authority.activate_work_job(self.owner, selected)
         self.assertEqual(self.authority.activate_work_job(self.owner, selected), activated)
@@ -1199,7 +1282,7 @@ class ConcurrentSubmission(DocumentAcceptance):
 
     def test_lost_reply(self):
         from unittest.mock import patch
-        from baton_v12.job_manager import request_acceptance
+        from baton_v12.job_manager import request_acceptance, submission
         original = request_acceptance.accept
         def lose(*args, **kwargs):
             original(*args, **kwargs)
@@ -1208,8 +1291,6 @@ class ConcurrentSubmission(DocumentAcceptance):
         with patch.object(request_acceptance, "accept", lose), self.assertRaises(OSError):
             self.submit()
         first = request_acceptance.pending(self.jobs)[0]["acceptance"]
-        self.assertEqual(self.submit()["acceptance"], first)
-        self.authority.resume_admissions(self.owner, instance_id=self.instance_id, operation_id="resume", epoch=1)
         original_bind = self.port.bind
         def lose_permit(operands):
             original_bind(operands)
@@ -1219,10 +1300,17 @@ class ConcurrentSubmission(DocumentAcceptance):
         self.jobs.close()
         self.jobs = JobStore.open(str(self.root / "jobs.sqlite3"), authority_uuid=UUID, incarnation="lost-reply", clock=lambda: NOW)
         self.addCleanup(self.jobs.close)
+        # The exact retry finishes the one request, Work and permit while the
+        # drain stays open, and the member Job IDs replay unchanged.
         answer = self.submit()
         self.assertEqual(self.submit(), answer)
         self.assertEqual(len(self.authority.admission_permits(self.instance_id)), 1)
         self.assertEqual(request_acceptance.status(self.jobs, self.request_id)["acceptance"], first)
+        self.assertEqual([item["job_id"] for item in submission.job_rows(self.jobs)],
+                         [item["job_id"] for item in self.document["jobs"]])
+        self.assertIsNotNone(controls.drain_state(self.jobs)["open"])
+        for job in self.document["jobs"]:
+            self.assertFalse(controls.job_underway(self.jobs, job["job_id"]))
 
 
 class ContextReuse(unittest.TestCase):
@@ -1244,24 +1332,18 @@ class ContextReuse(unittest.TestCase):
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         held = fixture.implemented()
-        authority_path = str(Path(fixture.root) / "drain-authority.sqlite3")
-        authority = Authority.create(authority_path, authority_uuid=fixture.config["authority_uuid"])
-        self.addCleanup(authority.dispose)
-        owner = _Owner(authority.authority_uuid, "fixture.owner", "principal:owner", 0, (fixture.source,))
+        owner = _Owner(held.job.authority_uuid, "fixture.owner", "principal:owner", 0, (fixture.source,))
         identity = fixture.root
         first = provider_context.context_invocation_of(held.control, held.attempt_id)
         self.assertEqual(attempts.attempt_runtime_of(held.control, held.attempt_id)["execution_runtime"], "destroyed")
-        authority.drain_admissions(owner, instance_id=identity, operation_id="drain", reason="maintenance")
+        controls.drain_admissions(held.job, owner, instance_id=identity, operation_id="drain", reason="maintenance")
         controls.prepare_stop(held.job, owner, operation_id="stop", instance_id=identity, reason="restart")
         before = len(fixture.engine.starts)
         from baton_v12.job_manager import sweep
         sweep(held.job, held.composed, now=NOW)
         self.assertEqual(len(fixture.engine.starts), before)
         job, control, composed = fixture.reopen(held.job, held.control, held.composed)
-        authority.dispose()
-        authority = Authority.open(authority_path)
-        self.addCleanup(authority.dispose)
-        self.assertIsNotNone(authority.admission_drain_state(identity)["open"])
+        self.assertIsNotNone(controls.drain_state(job)["open"])
         self.assertIsNotNone(controls.execution_state(job)["open"])
         controls.resume_execution(job, owner, operation_id="resume-execution", instance_id=identity, epoch=1)
         # Intake remains drained throughout the admitted correction.
@@ -1277,7 +1359,7 @@ class ContextReuse(unittest.TestCase):
                 sweep(job, composed, now=NOW)
             self.assertEqual(len(fixture.calls.read_text().splitlines()), 1)
             self.assertEqual(provider_context.context_of(control, first["context_id"])["status"], "held")
-            self.assertIsNotNone(authority.admission_drain_state(identity)["open"])
+            self.assertIsNotNone(controls.drain_state(job)["open"])
             return
         fixture.drive(job, composed, "implementation", "waiting", ticks=12)
         prepared = fixture.worker_of(composed, "implementation").stage._prepared
@@ -1294,7 +1376,7 @@ class ContextReuse(unittest.TestCase):
         self.assertEqual([call["restored"] for call in calls], [False, True])
         self.assertIn("--resume", calls[1]["argv"])
         self.assertIn(fixture.FINDINGS, calls[1]["argv"][-1])
-        self.assertIsNotNone(authority.admission_drain_state(identity)["open"])
+        self.assertIsNotNone(controls.drain_state(job)["open"])
 
 
 def _installed_lossless_request(selector, answer, command="lossless-stop", operation="lossless"):

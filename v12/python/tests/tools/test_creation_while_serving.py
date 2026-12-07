@@ -464,48 +464,73 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
 
 
 class AdmissionDrainServing(ServingCase):
-    def test_held_intake_sleeps_and_changed_intake_and_resume_wake_once(self):
-        from baton_v12.authority import Authority
-        from tools import instance, project_catalog
+    def test_stopped_submission_drained_restart_and_one_first_dispatch(self):
+        from baton_v12.job_manager import JobStore
+        from tools import admission_control, instance
         self.pool()
         selector = instance.layout(self.state)['instance']
-        owner = project_catalog._authenticate(instance.read(selector), selector)
-        with Authority.open(self.owned['authority_store']) as authority:
-            authority.drain_admissions(owner, instance_id=self.state, operation_id='drain-serving', reason='fixture')
-        calls = []
-        original = job_manager._answer_requests
-        def answer(*args, **kwargs):
-            result = original(*args, **kwargs)
-            calls.append(time.monotonic())
-            return result
-        def wait_for(predicate):
-            deadline = time.monotonic() + 15
+        # Submit through the normal client API while the Scheduler is stopped.
+        first = self.command('queued-one', 'Queued while stopped')
+        self.assertEqual(first.code, 0, first.err)
+        job_id = fixture_job_id('job-queued-one')
+        self.assertEqual(first.said['job_id'], job_id)
+        # The returned Job ID is durably stored and immediately readable.
+        held = self.recorded()
+        self.assertIn(job_id, held.jobs)
+        self.assertIn(job_id, held.stages)
+        self.assertEqual(held.requests[job_id]['state'], 'created')
+        # Drain, still stopped; the exact retry returns the same identity.
+        out = io.StringIO()
+        self.assertEqual(admission_control.main(['drain-admissions', '--instance', selector,
+            '--operation-id', 'drain-stopped', '--reason', 'maintenance'], stream=out), 0, out.getvalue())
+        again = self.command('queued-one', 'Queued while stopped')
+        self.assertEqual(again.code, 0, again.err)
+        self.assertEqual(again.out, first.out)
+
+        def allocations():
+            with JobStore.open_readonly(self.owned['job_store'], authority_uuid=self.owned['authority_uuid'],
+                                        incarnation='observer-1', clock=job_manager._utc_clock()) as jobs:
+                return [dict(one) for one in jobs._connection.execute('SELECT * FROM stage_allocations')]
+
+        def wait_for(predicate, message):
+            deadline = time.monotonic() + 30
             while not predicate():
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.02)
+                self.assertLess(time.monotonic(), deadline, message)
+                time.sleep(0.05)
+
+        from tests.tools.test_single_worker import launching
+
         def operator():
-            self.assertEqual(self.command('held-one', 'First held task', '--no-wait').code, 0)
-            wait_for(lambda: len(calls) >= 1)
-            count = len(calls)
-            time.sleep(0.4)
-            self.assertEqual(len(calls), count, 'unchanged held request woke the serving loop')
-            self.assertEqual(self.command('held-two', 'Second held task', '--no-wait').code, 0)
-            wait_for(lambda: len(calls) > count)
-            self.assertFalse(self.recorded().stages)
-            with Authority.open(self.owned['authority_store']) as authority:
-                self.assertEqual(authority.admission_permits(self.state), [])
-                authority.resume_admissions(owner, instance_id=self.state, operation_id='resume-serving', epoch=1)
-            wait_for(lambda: len(self.recorded().stages) == 2)
-            for suffix, statement in [('held-one', 'First held task'), ('held-two', 'Second held task')]:
-                self.assertEqual(self.command(suffix, statement).code, 0)
-            with Authority.open_readonly(self.owned['authority_store']) as authority:
-                self.assertEqual(len(authority.admission_permits(self.state)), 2)
-            self.assertEqual(len(self.bindings()), 2)
-            from tests.tools.test_single_worker import launching
-            wait_for(lambda: any(launching(vector) for vector in self.engine.vectors))
-            self.assertEqual(sum(launching(vector) for vector in self.engine.vectors), 1)
-        with mock.patch.object(job_manager, '_answer_requests', answer):
-            self.serve(operator)
+            # Restarted (serving) while drained: the Job reads QUEUED with
+            # zero attempts and the sweep performs no first dispatch.
+            said = io.StringIO()
+            self.assertEqual(job_manager.main(
+                ['--store', self.owned['job_store'], '--incarnation', 'v12-stack-publisher',
+                 '--authority-uuid', self.owned['authority_uuid'], 'status',
+                 '--control', self.owned['control_store'],
+                 '--observe', FACTORY.replace(':factory', ':observing')], stream=said), 0)
+            shown = {one['job_id']: one for one in json.loads(said.getvalue())['jobs']}
+            self.assertEqual([stage['state'] for stage in shown[job_id]['stages']
+                              if stage['kind'] == 'implementation'], ['queued'])
+            time.sleep(2.5)  # across at least one full sweep interval
+            self.assertEqual(allocations(), [])
+            self.assertFalse(any(launching(one) for one in self.engine.vectors))
+            # Resume: the level-triggered sweep dispatches the queued Job
+            # exactly once.
+            said = io.StringIO()
+            self.assertEqual(admission_control.main(['resume-admissions', '--instance', selector,
+                '--operation-id', 'resume-serving', '--epoch', '1'], stream=said), 0, said.getvalue())
+            wait_for(lambda: any(launching(one) for one in self.engine.vectors),
+                     'the queued Job never dispatched after resume')
+            self.assertEqual(sum(launching(one) for one in self.engine.vectors), 1)
+            self.assertEqual(len(allocations()), 1)
+            # The retry after dispatch still answers the original receipt.
+            final = self.command('queued-one', 'Queued while stopped')
+            self.assertEqual(final.code, 0, final.err)
+            self.assertEqual(final.out, first.out)
+
+        self.serve(operator)
+        self.assertEqual(sum(launching(one) for one in self.engine.vectors), 1, self.engine.vectors)
 
 
 class OneRequestCannotStopTheManager(ServingCase):

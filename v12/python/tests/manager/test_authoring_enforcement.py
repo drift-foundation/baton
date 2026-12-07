@@ -77,7 +77,7 @@ class AuthoringAdmission(unittest.TestCase):
 
     def test_held_request_does_not_pretend_to_be_submitted(self):
         from tools.authoring_baseline import _submit_packet, SupervisorRefusal
-        with patch('tools.job_manager._document_request', return_value=dict(state='held-drain')):
+        with patch('tools.job_manager._document_request', return_value=dict(state='held-eligibility')):
             with self.assertRaisesRegex(SupervisorRefusal, 'retained but not admitted'):
                 _submit_packet(object(), object(), self.packet)
         self.assertEqual(json.loads((self.root / 'request.json').read_text())['request_id'], self.admission['request_id'])

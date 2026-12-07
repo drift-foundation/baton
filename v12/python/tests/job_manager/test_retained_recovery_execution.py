@@ -2760,12 +2760,17 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
         expected = item["expected"]
         if getattr(self, "drain_before_recovery", False):
             from baton_v12.authority import Authority
+            from baton_v12.job_manager import JobStore, admission_drain
             from tools import instance, project_catalog
             path = instance.layout(self.state)["instance"]
-            owner_actor = project_catalog._authenticate(instance.read(path), path)
+            selector = instance.read(path)
+            owner_actor = project_catalog._authenticate(selector, path)
             with Authority.open(self.authority_path) as authority:
                 self.permits_before_drain = authority.admission_permits(self.state)
-                authority.drain_admissions(owner_actor, instance_id=self.state, operation_id="fixture-drain", reason="maintenance")
+            with JobStore.open(instance.layout(self.state)["job_store"], authority_uuid=selector["authority_uuid"],
+                               incarnation="fixture-drain", clock=lambda: self.now) as drained:
+                admission_drain.drain_admissions(drained, owner_actor, instance_id=self.state,
+                                                 operation_id="fixture-drain", reason="maintenance")
         flags = ["--approve", "--decision-id=D1", "--participant=" + INSTANCE_OWNER,
                  "--profile=" + item["profile"]["profile"], "--profile-digest=" + item["profile"]["digest"],
                  "--context-digest=" + retained_verification.context_digest(self.context)]

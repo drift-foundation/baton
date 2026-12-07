@@ -142,7 +142,7 @@ class ExportedSurface(unittest.TestCase):
                     # W321689 touched it.
                     "open_readonly",
                     # Owner-authenticated project catalog; no worker session acts.
-                    "drain_admissions", "resume_admissions", "admission_drain_state", "admission_permits",
+                    "admission_permits",
                     "catalog_project", "select_job_project", "create_project_work", "work_project", "capture_work", "work_capture", "catalog_projects", "catalog_teams",
                     "register_project", "register_team", "rename_project",
                     # configuration
@@ -404,7 +404,7 @@ class Isolation(unittest.TestCase):
         self.assertEqual(tables - {"sqlite_sequence"}, {
             "meta", "certified_contract", "contract_transition", "policy",
             # ID-5 catalog ownership and append-only rename history.
-            "admission_drains", "admission_permits", "work_short_id",
+            "admission_permits", "work_short_id",
             "catalog_team", "catalog_project", "catalog_event", "work_project", "work_capture",
             # W16821 schema 2: the principal separated from the endpoint
             # address, the deployment mapping between them, and the
