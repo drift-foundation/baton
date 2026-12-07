@@ -7,7 +7,7 @@ inside a Job transaction. A reservation is the durable request identity.
 import json
 
 from ..contracts import ContractRefusal, digest
-from ..authority.drain import AdmissionHeld, _Continuation
+from ..authority.drain import _Continuation
 from ..authority.errors import Refusal
 from .store import job_signature
 
@@ -148,11 +148,6 @@ def admit(store, authorization, *, operation_id, prior_job_id, document, work_id
             job_id=job_id, work_id=work_id, request_digest=digest(intent),
             association=association,
             continuation=None if relation is None else _Continuation(relation))
-    except AdmissionHeld as held:
-        observation = dict(state="held-drain", request_id=operation_id, job_id=job_id,
-                           submission_id=submission_id, reason=dict(code=held.code, epoch=held.epoch))
-        store.transact(HOLD + ":" + digest(observation)[7:], HOLD, job_signature(HOLD, observation), lambda connection: observation)
-        return observation
     except Refusal as failure:
         raise ContractRefusal("refused", failure.code or "precondition",
             str(failure) + "; admission is incomplete under reservation " + job_id + "; run the same request again") from failure

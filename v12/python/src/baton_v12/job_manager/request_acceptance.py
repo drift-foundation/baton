@@ -48,7 +48,7 @@ def accept(store, *, request_id, instance_id, project_uuid, source, source_commi
 
 
 def observation(store, request_id, state, *, reason=None, admission=None):
-    if state not in ("accepted", "held-drain", "held-eligibility", "admitting", "admitted", "withdrawn", "refused"):
+    if state not in ("accepted", "held-eligibility", "admitting", "admitted", "withdrawn", "refused"):
         _refuse("unknown request state")
     operands = dict(request_id=request_id, state=state, reason=reason, admission=admission)
     def perform(connection):
@@ -89,7 +89,6 @@ def submit_document(store, document, *, request_id, project_uuid, source_commit,
     admission Work belongs to the request, and never adopts a member Work.
     """
     from . import creation, documents, submission
-    from ..authority.errors import Refusal
     owned = documents.owned_submission(document)
     if owned["schema"] == documents.RESEARCH_SUBMISSION_SCHEMA:
         _refuse("research submissions require a MANUAL phase selection")
@@ -139,14 +138,10 @@ def submit_document(store, document, *, request_id, project_uuid, source_commit,
             raise
         bound = document_binding(store, owned["submission_id"])
         if bound is None:
-            try:
-                binding = project_admission.bind(dict(job_id=request_id, project_uuid=project_uuid,
-                    work_id=creation.generated_work_id(store.authority_uuid, request_id), request_digest=signature))
-            except (ContractRefusal, Refusal) as exc:
-                if exc.code != "held-drain":
-                    raise
-                observation(store, request_id, "held-drain", reason=dict(code="held-drain", message=str(exc)))
-                return status(store, request_id)
+            # The permit commits whether the Scheduler is serving, draining or
+            # stopped (owner ruling for 00W); drain holds only first dispatch.
+            binding = project_admission.bind(dict(job_id=request_id, project_uuid=project_uuid,
+                work_id=creation.generated_work_id(store.authority_uuid, request_id), request_digest=signature))
             permits = project_admission.authority.admission_permits(identity["root"])
             permit = next((item for item in permits if item["job_id"] == request_id), None)
             if permit is None or permit["request_digest"] != signature:
@@ -192,7 +187,6 @@ def require_manual_lineage(store, execution):
 
 def create_manual(store, job_id, document, *, request_id, project_uuid, source_commit, project_admission, ownership):
     from . import creation, manual
-    from ..authority.errors import Refusal
     doc = manual.create_document(job_id, document, now=store._now())
     signature = job_signature("manual.create", dict(job_id=job_id, document=doc))
     operation = "manual.create:" + digest(dict(job_id=job_id))[7:]
@@ -230,14 +224,8 @@ def create_manual(store, job_id, document, *, request_id, project_uuid, source_c
             raise
         bound = manual_binding(store, job_id)
         if bound is None:
-            try:
-                binding = project_admission.bind(dict(job_id=request_id, project_uuid=project_uuid,
-                    work_id=creation.generated_work_id(store.authority_uuid, request_id), request_digest=signature))
-            except (ContractRefusal, Refusal) as exc:
-                if exc.code != "held-drain":
-                    raise
-                observation(store, request_id, "held-drain", reason=dict(code="held-drain", message=str(exc)))
-                return status(store, request_id)
+            binding = project_admission.bind(dict(job_id=request_id, project_uuid=project_uuid,
+                work_id=creation.generated_work_id(store.authority_uuid, request_id), request_digest=signature))
             permit = next((item for item in project_admission.authority.admission_permits(identity["root"]) if item["job_id"] == request_id), None)
             if permit is None or permit["request_digest"] != signature:
                 _refuse("MANUAL admission permit is missing or inconsistent")

@@ -46,11 +46,11 @@ def main(argv, *, stream=None, clock=None):
                 result = admission_drain.report(jobs, control, authority, root, authority_store=paths["authority_store"],
                     target=json.loads(Path(args.target_file).read_text()) if args.target_file else None)
             elif args.command == "drain-admissions":
-                result = authority.drain_admissions(owner, reason=args.reason, **common)
+                result = admission_drain.drain_admissions(jobs, owner, reason=args.reason, **common)
             elif args.command == "resume-admissions":
                 if args.epoch is None:
                     raise ValueError("resume requires the observed --epoch")
-                result = authority.resume_admissions(owner, epoch=args.epoch, **common)
+                result = admission_drain.resume_admissions(jobs, owner, epoch=args.epoch, **common)
             elif args.command == "prepare-stop":
                 from baton_v12.worker_manager import workspaces
                 accepted = admission_drain.request_stop(jobs, owner, reason=args.reason, **common)

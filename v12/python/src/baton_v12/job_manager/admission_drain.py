@@ -15,6 +15,7 @@ from ..worker_manager import boundaries
 from .store import job_signature
 
 KIND = "instance.execution-control"
+DRAIN_KIND = "instance.admission-control"
 WORKER_KIND = "worker.assignment-control"
 EFFECT_KIND = "instance.dispatch-intent"
 END_KIND = "instance.dispatch-returned"
@@ -44,6 +45,81 @@ def require_execution(store):
     held = execution_state(store)["open"]
     if held is not None:
         _refuse(f"execution held by stop epoch {held['epoch']}; explicit resume-execution required")
+
+
+def drain_state(store):
+    """Current admission-drain epoch and complete history, newest last."""
+    history = _records(store._connection, DRAIN_KIND)
+    current = history[-1] if history else None
+    return dict(open=current if current and current["action"] == "drain" else None, history=history)
+
+
+def drain_admissions(store, owner, *, operation_id, instance_id, reason):
+    """Open the first-dispatch fence (owner ruling for 00W).
+
+    Submission keeps assigning and storing Job IDs; the scheduler's committing
+    reservation transaction holds the first dispatch of not-yet-underway Jobs
+    while this epoch is open. Enforcement is transactional in this store, so
+    no serving-manager notification or restart is needed.
+    """
+    actor = _owner(store, owner)
+    boundaries.text(instance_id, "instance identity")
+    boundaries.text(reason, "drain reason")
+    if not reason.strip():
+        _refuse("drain requires a nonblank reason")
+    operands = dict(action="drain", instance_id=instance_id, actor=actor, reason=reason)
+    def perform(connection):
+        held = drain_state(store)
+        if held["open"] is not None:
+            _refuse(f"admission drain epoch {held['open']['epoch']} is already open")
+        epoch = 1 + max((item["epoch"] for item in held["history"]), default=0)
+        return dict(schema="baton.v12.admission-drain/1", operation_id=operation_id, epoch=epoch, at=store._now(), **operands)
+    return store.transact(operation_id, DRAIN_KIND, job_signature(DRAIN_KIND, operands), perform)
+
+
+def resume_admissions(store, owner, *, operation_id, instance_id, epoch):
+    """Close exactly the named open drain epoch.
+
+    The level-triggered sweep then dispatches each eligible queued Job once;
+    this operation itself launches nothing.
+    """
+    actor = _owner(store, owner)
+    boundaries.text(instance_id, "instance identity")
+    if type(epoch) is not int or epoch < 1:
+        _refuse("resume requires a positive drain epoch")
+    operands = dict(action="resume", instance_id=instance_id, actor=actor, epoch=epoch)
+    def perform(connection):
+        held = drain_state(store)["open"]
+        if held is None or held["epoch"] != epoch or held["instance_id"] != instance_id:
+            recorded = "closed" if any(item["action"] == "drain" and item["epoch"] == epoch
+                                       for item in drain_state(store)["history"]) else "unknown"
+            _refuse(f"admission drain epoch {epoch} is {recorded}")
+        return dict(schema="baton.v12.admission-resume/1", operation_id=operation_id, at=store._now(), **operands)
+    return store.transact(operation_id, DRAIN_KIND, job_signature(DRAIN_KIND, operands), perform)
+
+
+def job_underway(store, job_id):
+    """Whether any stage of this Job ever committed a worker reservation."""
+    return store._connection.execute(
+        "SELECT 1 FROM stage_allocations JOIN stages USING (stage_id) WHERE stages.job_id=? LIMIT 1",
+        (job_id,)).fetchone() is not None
+
+
+def require_first_dispatch(store, job_id):
+    """The drain gate, called inside the scheduler's reservation transaction.
+
+    A held first dispatch is a retryable typed observation, never a terminal
+    refusal: the identity is not consumed and the next sweep after resume
+    reserves it exactly once.
+    """
+    opened = drain_state(store)["open"]
+    if opened is None:
+        return
+    if job_underway(store, job_id):
+        return
+    raise ContractRefusal("refused", "precondition",
+                          f"held-drain: first dispatch of queued Job {job_id} is held by admission "
+                          f"drain epoch {opened['epoch']}; resume admissions to dispatch queued Jobs")
 
 
 def request_stop(store, owner, *, operation_id, instance_id, reason):
@@ -554,7 +630,7 @@ def report(store, control, authority, instance_id, *, target=None, authority_sto
     from .projection import status
     from .delegation import Unobserved
     result = status(store, Unobserved(), observed_at=store._now())
-    drain = authority.admission_drain_state(instance_id)
+    drain = drain_state(store)
     permits = authority.admission_permits(instance_id)
     pending = request_acceptance.pending(store)
     observations = {row["request_id"]: row for row in _records(store._connection, recovery_admission.HOLD)}

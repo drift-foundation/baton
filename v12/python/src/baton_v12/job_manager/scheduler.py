@@ -542,8 +542,12 @@ def reserve(store, stage, *, excluded=None):
 
     def perform(connection):
         from .same_job_recovery import require_dispatch
-        from .admission_drain import require_execution
+        from .admission_drain import require_execution, require_first_dispatch
         require_execution(store)
+        # The 00W drain gate: an open admission-drain epoch holds the first
+        # reservation of a Job that has never reserved a worker, inside this
+        # committing transaction, so a stale pre-drain read cannot dispatch.
+        require_first_dispatch(store, stage["job_id"])
         require_dispatch(store, stage["job_id"])
         _still_planned(connection, store, stage, assignment_id)
         from . import manual_takeover

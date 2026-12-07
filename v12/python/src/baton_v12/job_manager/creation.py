@@ -315,16 +315,9 @@ def create_template_job(store, operations, *, request, derivation,
             held["capture"] = nomination
         if "implementation_worker" in asked["request"]:
             held["implementation_worker"] = asked["request"]["implementation_worker"]
-        from ..authority.errors import Refusal
-        try:
-            answer = _owned(store, resolution=resolution, operands=held,
-                            derived=derived, authorization=authorization,
-                            binding=binding, owner=owner, project_admission=project_admission)
-        except (ContractRefusal, Refusal) as failure:
-            if getattr(failure, "code", None) != "held-drain" or accepted is None:
-                raise
-            creation_requests.hold(store, accepted, code="held-drain", message=str(failure))
-            return creation_requests.status(store, asked["job_id"])
+        answer = _owned(store, resolution=resolution, operands=held,
+                        derived=derived, authorization=authorization,
+                        binding=binding, owner=owner, project_admission=project_admission)
         if accepted is not None:
             creation_requests.settle(store, accepted, "created", dict(job_id=asked["job_id"], operation_id=create_operation_id(asked["job_id"])))
         return answer

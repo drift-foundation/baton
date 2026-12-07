@@ -343,7 +343,7 @@ def _decide(taken, clock, stream):
             _say(answer, stream)
             return _refused(f"{refusal.category}/{refusal.code}: "
                             f"{refusal.message}")
-        answer["admitted"] = answer["successor"].get("state") not in ("held-drain", "held-association", "held-lineage")
+        answer["admitted"] = answer["successor"].get("state") not in ("held-association", "held-lineage")
         return _say(answer, stream)
 
 

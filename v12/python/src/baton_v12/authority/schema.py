@@ -127,14 +127,6 @@ META_SCHEMA_VERSION = "schema_version"
 META_AUTHORITY_UUID = "authority_uuid"
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS admission_drains (
-    instance_id TEXT NOT NULL,
-    epoch INTEGER NOT NULL CHECK (epoch > 0),
-    drain TEXT NOT NULL,
-    resume TEXT,
-    PRIMARY KEY (instance_id, epoch)
-) STRICT;
-CREATE UNIQUE INDEX IF NOT EXISTS admission_drain_open ON admission_drains(instance_id) WHERE resume IS NULL;
 CREATE TABLE IF NOT EXISTS admission_permits (
     job_id TEXT PRIMARY KEY,
     instance_id TEXT NOT NULL,

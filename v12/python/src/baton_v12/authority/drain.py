@@ -1,70 +1,16 @@
-"""Instance admission permits and owner drain epochs.
+"""Instance admission permits: durable submission lineage receipts.
 
-The gate and the permit are decided in the same Authority transaction as
-Work creation or nomination. A held gate is retryable and is never journalled
-as a refusal. Replay of a committed admission precedes the gate.
+The permit is committed in the same Authority transaction as Work creation or
+nomination. Admission is the API's role and commits whether the Scheduler is
+serving, draining or stopped (owner ruling for 00W); the drain epoch lives in
+the Job store and gates only first dispatch. Replay of a committed admission
+returns its original receipt.
 """
 import json
 
 from .catalog import _owner
-from .errors import Refusal, name_of
-from .identity import check_opaque_id, check_text, signature_of
-
-
-class AdmissionHeld(Refusal):
-    def __init__(self, instance_id, epoch):
-        super().__init__(f"admission held by drain epoch {name_of(epoch)}", code="held-drain")
-        self.instance_id = instance_id
-        self.epoch = epoch
-
-
-def state(core, instance_id):
-    check_text(instance_id, "instance identity")
-    rows = core._store.all("SELECT * FROM admission_drains WHERE instance_id=? ORDER BY epoch", instance_id)
-    history = [dict(drain=json.loads(row["drain"]), resume=json.loads(row["resume"]) if row["resume"] else None) for row in rows]
-    opened = next((entry["drain"] for entry in history if entry["resume"] is None), None)
-    return dict(instance_id=instance_id, authority_uuid=core.authority_uuid, open=opened, history=history)
-
-
-def drain_admissions(core, owner, *, instance_id, operation_id, reason):
-    actor = _owner(core, owner)
-    check_text(instance_id, "instance identity")
-    check_opaque_id(operation_id, "drain operation")
-    check_text(reason, "drain reason")
-    if not reason.strip():
-        raise Refusal("drain reason must be nonblank")
-    operands = dict(instance_id=instance_id, actor=actor, reason=reason)
-    at = core._now()
-    def act():
-        held = state(core, instance_id)
-        if held["open"] is not None:
-            raise Refusal(f"admission drain epoch {name_of(held['open']['epoch'])} is already open")
-        epoch = len(held["history"]) + 1
-        receipt = dict(schema="baton.v12.admission-drain/1", authority_uuid=core.authority_uuid,
-                       operation_id=operation_id, epoch=epoch, at=at, **operands)
-        core._store.run("INSERT INTO admission_drains VALUES (?, ?, ?, NULL)", instance_id, epoch, json.dumps(receipt, sort_keys=True))
-        return receipt
-    return core._store.replay(operation_id, signature_of("admission-drain", operands), act, at=at)
-
-
-def resume_admissions(core, owner, *, instance_id, operation_id, epoch):
-    actor = _owner(core, owner)
-    check_text(instance_id, "instance identity")
-    check_opaque_id(operation_id, "admission resume operation")
-    if type(epoch) is not int or epoch < 1:
-        raise Refusal("resume requires a positive drain epoch")
-    operands = dict(instance_id=instance_id, actor=actor, epoch=epoch)
-    at = core._now()
-    def act():
-        held = state(core, instance_id)
-        if held["open"] is None or held["open"]["epoch"] != epoch:
-            recorded = "closed" if any(e["drain"]["epoch"] == epoch for e in held["history"]) else "unknown"
-            raise Refusal(f"admission drain epoch {name_of(epoch)} is {name_of(recorded)}")
-        receipt = dict(schema="baton.v12.admission-resume/1", authority_uuid=core.authority_uuid,
-                       operation_id=operation_id, at=at, **operands)
-        core._store.run("UPDATE admission_drains SET resume=? WHERE instance_id=? AND epoch=?", json.dumps(receipt, sort_keys=True), instance_id, epoch)
-        return receipt
-    return core._store.replay(operation_id, signature_of("admission-resume", operands), act, at=at)
+from .errors import Refusal
+from .identity import check_text, signature_of
 
 
 def permit(core, *, instance_id, job_id, request_digest, operation_id, work_id, association=None, project_binding=None):
@@ -81,9 +27,6 @@ def permit(core, *, instance_id, job_id, request_digest, operation_id, work_id, 
         if any(receipt[k] != v for k, v in operands.items()):
             raise Refusal("Job admission permit belongs to different operands")
         return receipt
-    opened = state(core, instance_id)["open"]
-    if opened is not None:
-        raise AdmissionHeld(instance_id, opened["epoch"])
     receipt = dict(schema="baton.v12.job-admission-permit/1", authority_uuid=core.authority_uuid, at=core._now(), **operands)
     core._store.run("INSERT INTO admission_permits VALUES (?, ?, ?)", job_id, instance_id, json.dumps(receipt, sort_keys=True))
     return receipt

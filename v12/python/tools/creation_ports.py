@@ -713,8 +713,4 @@ class ProjectAdmission:
                 contract=ASSIGNMENT_CONTRACT, labels=operands.get("labels") or (),
                 operation_id=creation.work_operation_id(operands["job_id"], operands["work_id"]))
         except Refusal as exc:
-            # Drain is an eligibility observation, never a closed-contract
-            # refusal or a terminal answer in the Job journal.
-            if exc.code == "held-drain":
-                raise
             raise ContractRefusal("refused", "precondition", str(exc)) from exc

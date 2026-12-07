@@ -29,7 +29,7 @@ def convert(source, destination, *, kind):
     try:
         model.executescript(schema.SCHEMA)
         target_shape = JobStore._schema_shape(model)
-        added = {"admission_drains", "admission_permits", "admission_drain_open"}
+        added = {"admission_permits"}
         source_shape = {key: value for key, value in target_shape.items() if key not in added}
         meta = dict(reading.execute("SELECT key,value FROM meta"))
         if schema.SCHEMA_VERSION != 9 or meta.get("store_kind") != schema.STORE_KIND or meta.get("schema_version") != "8":

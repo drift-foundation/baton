@@ -950,9 +950,7 @@ def _create(taken, clock, stream):
             with ControlStore.open_readonly(taken.control,
                                             incarnation=taken.incarnation,
                                             clock=clock) as control:
-                answer = _performed(taken, store, control, held, place)
-            if answer is None:
-                return _requested(taken, stream, store, request, held)
+                _performed(taken, store, control, held, place)
             # ONE RECEIPT ON EVERY PATH: the creation's own journalled answer,
             # which a retry, a serving manager and a replay all print.
             return _emit(creation.recorded_creation(store, request)[1],
@@ -996,17 +994,12 @@ def _performed(taken, store, control, held, place):
                     raise ImplementationWorkerRequired(refusal["message"])
                 raise ContractRefusal(refusal["category"], refusal["code"], refusal["message"])
             answer = _created(taken, store, control, held["request"], place, identity, deployment, ownership)
-            if answer.get("schema") == creation_requests.REQUEST_SCHEMA:
-                return None
         except workspaces.ManagerActive:
             raise
         except (ContractRefusal, BindingRefusal) as refusal:
             # If replaced, report this attempt's recorded refusal, leaving
             # the next attempt free to proceed.
             current = creation_requests.attempt_status(store, held["job_id"], held["request_id"], held["attempts"], place=place)
-            if getattr(refusal, "code", None) == "held-drain":
-                creation_requests.hold(store, held, code="held-drain", message=str(refusal))
-                return None
             if current["state"] == "pending":
                 creation_requests.settle(store, held, "refused", {
                     "category": getattr(refusal, "category", "refused"),
@@ -1451,8 +1444,12 @@ def _serve(taken, clock, stream):
 
 
 def _admission_signal(store, configuration):
-    """Wake for changed intake or drain state, not for an unchanged held row."""
-    from baton_v12.authority import Authority
+    """Wake for changed intake, not for an unchanged held row.
+
+    Drain holds no intake under the 00W ruling; held first dispatches are
+    re-evaluated by the periodic sweep, whose reservation transaction reads
+    the drain epoch directly.
+    """
     from baton_v12.job_manager import creation_requests, request_acceptance, recovery_admission
     creations = creation_requests.pending(store)
     documents = request_acceptance.pending(store)
@@ -1460,12 +1457,7 @@ def _admission_signal(store, configuration):
     identities = ([('creation', item['request_id'], item['attempts']) for item in creations]
                   + [('document', item['request_id']) for item in documents]
                   + [('recovery', item['operation_id']) for item in recoveries])
-    drains = []
-    if identities and configuration.get('authority_store') and configuration.get('state_root'):
-        root = str(Path(configuration['state_root']).parent)
-        with Authority.open_readonly(configuration['authority_store']) as authority:
-            drains.append(authority.admission_drain_state(root))
-    return identities, drains
+    return identities, []
 
 
 def _answer_requests(taken, store, control, *, instance_id=None):
@@ -1516,12 +1508,11 @@ def _answer_requests(taken, store, control, *, instance_id=None):
                         continue  # No declared host endpoint; retain the request.
                     association = dict(instance_id=instance_id)
                 answer = _perform_recovery_request(taken, store, control, held, association)
-                if answer.get("state") not in ("held-drain", "held-association"):
+                if answer.get("state") != "held-association":
                     adopted = dict(instance=association["instance_id"])
             else:
-                answer = _performed(taken, store, control, held, held["place"])
-                if answer is not None:
-                    adopted = held["place"]
+                _performed(taken, store, control, held, held["place"])
+                adopted = held["place"]
         except (ContractRefusal, BindingRefusal) as refusal:
             # An eligibility hold never consumes the acceptance or starves
             # another request. The owning admission retains any partial effect.
