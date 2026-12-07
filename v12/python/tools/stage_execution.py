@@ -6890,7 +6890,9 @@ def _job_eligibility(composed):
     def eligibility(stage):
         deployment = composed.deployment
         _binding, compatible = _job_workers(deployment, stage)
-        captured = composed.authority.work_capture(_binding["job_work_id"])
+        # Research already validates its selected phase and Work in
+        # _research_workers; it has no ordinary Job nomination binding.
+        captured = None if _binding is None else composed.authority.work_capture(_binding["job_work_id"])
         if captured is not None:
             from baton_v12.job_manager import creation, same_job_recovery
             selected = composed.authority.work_selection(_binding["job_work_id"])

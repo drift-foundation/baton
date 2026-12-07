@@ -504,7 +504,7 @@ def compose(*, instance, run_root, source_root, base, image_reference,
             vectors, participants, credential_sources, credential_profile,
             evidence_digest, provider_network, run_id, work, claim, note,
             code_boundary=None, bounds=None, places=None, job_id=None,
-            context_mode="contextual", task_instructions=None, verification=None, verification_seconds=None, runtime_uid=None, workspace_group=None):
+            context_mode="contextual", task_instructions=None, verification=None, verification_seconds=None, runtime_uid=None, workspace_group=None, admission=None):
     """Every document this packet needs, composed and internally consistent.
 
     Returns a mapping of filename to document. Nothing is written here and
@@ -776,6 +776,11 @@ def compose(*, instance, run_root, source_root, base, image_reference,
                     "files": dict(participants["fixture_files"])},
         "bounds": bounds,
         "outcome_path": os.path.join(run_root, "outcome.json")}
+
+    if admission is not None:
+        if admission.get("source_commit") != base:
+            _refuse("admission source commit must be the packet base")
+        packet["submission"]["admission"] = dict(admission)
 
     if not contextual:
         packet["context"] = {"mode": "fresh"}

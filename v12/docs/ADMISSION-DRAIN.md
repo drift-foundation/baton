@@ -390,14 +390,14 @@ not a parallel model of this design. Every method below is required in
 
 ## Gate script contract: verify-admission-drain.sh
 
-The committed gate stage is explicitly `design`. The default command
-`sh v12/python/verify-admission-drain.sh` validates the nonempty regular design
-artifact, named sections and exact required acceptance identifiers, and reports
-**design only; implementation behavior not verified**. It does not infer stage
-from import success or module presence. `--design` selects that same check.
+The committed gate stage is explicitly `implementation`. The default command
+`sh v12/python/verify-admission-drain.sh` runs the artifact and implementation
+checks below. `--design` checks only the nonempty regular design artifact, named
+sections and exact required acceptance identifiers, and reports **design only;
+implementation behavior not verified**. Stage selection never depends on import
+success or module presence.
 
-After approval the implementation change MUST set the committed default to
-`implementation`. `--implementation` selects it explicitly now and is the required
+`--implementation` selects the implementation stage explicitly and is the required
 implementation-verification invocation irrespective of the default. It always
 runs the artifact check, imports the required production modules, then collects
 and executes the named classes/methods. Import exceptions, renamed/missing modules,

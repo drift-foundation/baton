@@ -30,7 +30,7 @@ from baton_v12.integration.reconciliation import (attach_managed_phase,
 from baton_v12.job_manager import execution_limits
 from baton_v12.worker_manager.attempts import observe
 
-from integration_placement import (AUTHORIZATION_SCHEMA, EXCLUSION_SCHEMA,
+from tools.integration_placement import (AUTHORIZATION_SCHEMA, EXCLUSION_SCHEMA,
                                    LocalTargetPlacement, PLACEMENT_SCHEMA,
                                    PUBLISHED_MEMBERS, TARGET_SCHEMA,
                                    publish_collected_integration)
@@ -909,7 +909,7 @@ class APublicationReplaysAndResumesItsOwnEffects(PlacementCase):
             raise RuntimeError("the process died before settling")
 
         try:
-            import integration_placement as placement_module
+            from tools import integration_placement as placement_module
             placement_module.settle_integrated = interrupted
             with self.assertRaises(RuntimeError):
                 self.publish()
@@ -1105,7 +1105,7 @@ class APublicationKeepsItsOwnDurableAccount(PlacementCase):
 
     def interrupt_after_effect(self):
         """Run a publication whose effect lands and whose marker does not."""
-        import integration_placement as placement_module
+        from tools import integration_placement as placement_module
         real = placement_module.record_publication_effect
 
         def interrupted(store, publication_id, state):
@@ -1263,7 +1263,7 @@ class APublicationKeepsItsOwnDurableAccount(PlacementCase):
         longer holds what we published is refused rather than papered over."""
         self.custody()
         self.stopped()
-        import integration_placement as placement_module
+        from tools import integration_placement as placement_module
         real = placement_module.settle_integrated
 
         def interrupted(*argv, **named):
@@ -1392,7 +1392,7 @@ class ARecoveryIsNotACompletionCheck(PlacementCase):
     """
 
     def interrupt_after_effect(self):
-        import integration_placement as placement_module
+        from tools import integration_placement as placement_module
         real = placement_module.record_publication_effect
 
         def interrupted(store, publication_id, state):
@@ -1574,7 +1574,7 @@ class WhateverIsCheckedLastIsWhatIsTrue(PlacementCase):
         shared by the fresh, recovered and already-recorded paths."""
         self.custody()
         self.stopped()
-        import integration_placement as placement_module
+        from tools import integration_placement as placement_module
         real = placement_module.settle_integrated
 
         def interrupted(*argv, **named):

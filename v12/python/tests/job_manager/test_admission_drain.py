@@ -250,6 +250,33 @@ class ManualAcceptance(DocumentAcceptance):
         manual_execution.prepare(self.jobs, operations, NOW)
         self.assertTrue(manual_execution.submitted(self.jobs, phase["execution_job_id"]))
 
+        # Also reach the normal Worker Manager and engine dispatch boundary:
+        # a runnable row alone does not prove that a poisoned queue can dispatch.
+        from tests.tools import test_stage_execution as serving
+        from baton_v12.job_manager import manual
+        case = serving.OwnerPacedResearchTurns('runTest')
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.provision(1, cold=True)
+        selected = manual.start_phase(case.job, 'study', 'routing')
+        for name in ('study', selected['execution_job_id']):
+            request = str(uuid4())
+            document = fixtures.submission(submission_id='invalid-' + name, jobs=[fixtures.job(name)])
+            for _ in range(2):
+                with self.assertRaises(ContractRefusal):
+                    fixtures.admitted_submit(case.job, document, request_id=request)
+            self.assertEqual(request_acceptance.status(case.job, request)['state'], 'refused')
+        self.assertEqual(request_acceptance.pending(case.job), [])
+        self.assertIsNone(job_manager._answer_requests(SimpleNamespace(), case.job, case.control))
+        case.ticks()
+        self.assertEqual(len(case.engine.starts), 1)
+        identities = case.command_and_launch_identities()
+        self.assertTrue(identities[0])
+        case.reopen()
+        case.ticks()
+        self.assertEqual(len(case.engine.starts), 1)
+        self.assertEqual(case.command_and_launch_identities(), identities)
+
     def test_manual_create_is_held_without_container_or_budget(self):
         from baton_v12.job_manager import manual, request_acceptance
         self.drain()

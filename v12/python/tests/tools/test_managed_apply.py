@@ -210,6 +210,8 @@ class AnOrdinaryManagedIntegration(unittest.TestCase):
                 code = r'''
 import functools, json, sys
 sys.path.insert(0, sys.argv[1])
+from baton_v12 import worker_response
+sys.modules["worker_response"] = worker_response
 import baton_worker, integration_entry
 import traceback
 original_work = integration_entry.ManagedApplyAgent.work
@@ -381,7 +383,7 @@ sys.exit(integration_entry.main(launch_place=launch, command_root=command, event
                            "apply": [(one.request, one.operations._worker.observed_exchange({"attempt_id": attempt})) for attempt, one in getattr(held.composed.integrator, "managed_runtimes", {}).items()]}
             from baton_v12.job_manager.projection import stage_states, gates_of
             self.assertEqual(forbidden, [])
-            dependent = {"depends_on": json.dumps([{"job_id": "job-a", "kind": "integration"}])}
+            dependent = {"stage_id": "dependent/implementation", "depends_on": json.dumps([{"job_id": "job-a", "kind": "integration"}])}
             gate = gates_of(dependent, stage_states(held.job, held.composed))[0]
             self.assertEqual(gate["open"], not failed and not denied and cut != "unknown-effect")
             if denied:
@@ -735,7 +737,7 @@ class TheLocalReceiptOwnerComposesWithPlacement(unittest.TestCase):
         self.configure(_git_run)
 
     def configure(self, runner):
-        from integration_placement import LocalGitTargetOwner
+        from tools.integration_placement import LocalGitTargetOwner
         from tests.tools.test_managed_integration import ORCHESTRATION
         case = self.case
         case.profile = GitIntegrationProfile(runner)

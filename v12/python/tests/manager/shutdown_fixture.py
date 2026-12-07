@@ -231,6 +231,8 @@ def imports(source):
 
 
 def prepare(source, root, mode):
+    from uuid import uuid4
+    from tests.job_manager.project_fixture import PROJECT
     imports(source)
     from tests.tools.test_stage_execution import ServingCase
     from tests.manager import disk_roots
@@ -264,6 +266,9 @@ def prepare(source, root, mode):
                  'tools/authoring_enforcement.py': hashlib.sha256((source / CONTROLLER).read_bytes()).hexdigest(),
                  'tools/authoring_shutdown.py': hashlib.sha256((source / 'v12/python/tools/authoring_shutdown.py').read_bytes()).hexdigest()}},
              'diagnostic_mode': mode}
+    value['deployment']['authority_store'] = config['authority_store']
+    value['submission']['admission'] = dict(request_id=str(uuid4()), project_uuid=PROJECT,
+        source_commit='f' * 40, root=str(root), route='impl', request_file=str(root / 'admission-request.json'))
     (root / 'packet.json').write_text(json.dumps(value))
     case.doCleanups()
 
@@ -275,7 +280,7 @@ def fixture(source, argv):
     # patch below landed on a module `tools/authoring_enforcement.py` never
     # reads, and the real `held_packet` refused the fixture packet.
     from tools import authoring_baseline as baseline
-    from tools import authoring_enforcement as e, single_worker, stage_execution
+    from tools import authoring_enforcement as e, single_worker, stage_execution, job_manager
     from tests.tools.test_single_worker import Engine
     from baton_v12.worker_manager import tokens, workspaces
     import baton_v12.job_manager as api
@@ -421,9 +426,19 @@ def fixture(source, argv):
         assert held.pid == os.getpid()
         return result
 
+    def document_request(taken, job, control, document, **operands):
+        # Simulate only installed host/source selection in this timing fixture;
+        # catalog, permit, request identity and submission use the real owners.
+        from tests.job_manager.fixtures import admitted_submit
+        expected = packet['submission']['admission']
+        assert operands == {key: value for key, value in expected.items() if key != 'request_file'}
+        assert json.loads(Path(expected['request_file']).read_text()) == dict(operands, document=document)
+        return admitted_submit(job, document, request_id=operands['request_id'])
+
     # Validation is outside this timing diagnostic. Archive hashes are checked
     # before any child; only the fixture packet and fake image check bypass it.
     with ExitStack() as stack:
+        stack.enter_context(patch.object(job_manager, '_document_request', document_request))
         stack.enter_context(patch.object(baseline, 'held_packet', lambda path: json.loads(Path(path).read_text())))
         stack.enter_context(patch.object(baseline, 'verify_imported_sources', lambda packet: None))
         stack.enter_context(patch.object(baseline, 'verify_worker_image', lambda *args, **kwargs: None))

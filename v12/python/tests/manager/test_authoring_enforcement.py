@@ -31,6 +31,58 @@ class Clock:
         self.seconds += seconds
 
 
+class AuthoringAdmission(unittest.TestCase):
+    def setUp(self):
+        from uuid import uuid4
+        from tests.job_manager.fixtures import submission, UUID
+        from tests.job_manager.project_fixture import PROJECT
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        self.document = submission()
+        (self.root / 'submission.json').write_text(json.dumps(self.document))
+        self.admission = dict(request_id=str(uuid4()), project_uuid=PROJECT,
+            source_commit='f' * 40, root=str(self.root), route='impl',
+            request_file=str(self.root / 'request.json'))
+        self.packet = dict(submission=dict(path=str(self.root / 'submission.json'), admission=self.admission),
+            deployment=dict(job_store='jobs', control_store='control', authority_store='authority', authority_uuid=UUID))
+
+    def test_original_request_is_retained_before_dispatch_and_reused(self):
+        from tools.authoring_baseline import _submit_packet
+        from baton_v12.job_manager import read_submission
+        document = read_submission(json.dumps(self.document))
+        calls = []
+        def dispatch(taken, job, control, given, **operands):
+            self.assertEqual(json.loads((self.root / 'request.json').read_text()), dict(operands, document=document))
+            self.assertEqual(given, document)
+            self.assertEqual((taken.store, taken.control, taken.authority), ('jobs', 'control', 'authority'))
+            calls.append(operands)
+            return dict(submission_id=document['submission_id'])
+        with patch('tools.job_manager._document_request', dispatch):
+            first = _submit_packet(object(), object(), self.packet)
+            self.assertEqual(_submit_packet(object(), object(), self.packet), first)
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(calls[0]['request_id'], self.admission['request_id'])
+
+    def test_changed_intent_cannot_replace_retained_request(self):
+        from tools.authoring_baseline import _submit_packet
+        with patch('tools.job_manager._document_request', return_value=dict(submission_id='sub-1')) as dispatch:
+            _submit_packet(object(), object(), self.packet)
+            original = (self.root / 'request.json').read_bytes()
+            self.admission['source_commit'] = 'e' * 40
+            with self.assertRaisesRegex(ContractRefusal, 'different operands'):
+                _submit_packet(object(), object(), self.packet)
+            self.assertEqual(dispatch.call_count, 1)
+            self.assertEqual((self.root / 'request.json').read_bytes(), original)
+
+    def test_held_request_does_not_pretend_to_be_submitted(self):
+        from tools.authoring_baseline import _submit_packet, SupervisorRefusal
+        with patch('tools.job_manager._document_request', return_value=dict(state='held-drain')):
+            with self.assertRaisesRegex(SupervisorRefusal, 'retained but not admitted'):
+                _submit_packet(object(), object(), self.packet)
+        self.assertEqual(json.loads((self.root / 'request.json').read_text())['request_id'], self.admission['request_id'])
+
+
 def packet():
     return {'run_id': 'enforcement-case', 'submission': {'job_id': 'job-one'},
             'deployment': {'authority_uuid': 'authority-one'},

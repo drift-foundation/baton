@@ -461,8 +461,11 @@ def held_packet(path):
             _refuse("the context storage names one runtime uid")
 
     submission = _document(packet["submission"], "the packet's submission",
-                           _SUBMISSION)
+                           _SUBMISSION + (("admission",) if type(packet["submission"]) is dict and "admission" in packet["submission"] else ()))
     _pin(submission["path"], submission["sha256"], "the Job submission")
+    if "admission" in submission:
+        _document(submission["admission"], "the submission's admission request",
+                  ("request_id", "project_uuid", "source_commit", "root", "route", "request_file"))
 
     fixture = _document(packet["fixture"], "the packet's fixture", _FIXTURE)
     if type(fixture["files"]) is not dict or not fixture["files"]:
@@ -1064,6 +1067,34 @@ def supervise(job, control, operations, packet, *, clock=None, sleep=None,
         termination.restore()
 
 
+def _submit_packet(job, control, packet):
+    """Retain explicit client intent, then use the installed owner intake.
+
+    Packets without admission operands can only replay an existing admission;
+    the submission owner refuses a new unassociated document. Never invent a
+    project, source pin or replacement request identity for an old packet.
+    """
+    from baton_v12.job_manager import read_submission, submit
+    with open(packet["submission"]["path"], encoding="utf-8") as handle:
+        document = read_submission(handle.read())
+    admission = packet["submission"].get("admission")
+    if admission is None:
+        return submit(job, document)
+    from types import SimpleNamespace
+    from tools.job_manager import _document_request
+    from tools.request_file import retain
+    operands = {key: value for key, value in admission.items() if key != "request_file"}
+    retain(admission["request_file"], dict(operands, document=document))
+    deployment = packet["deployment"]
+    taken = SimpleNamespace(store=deployment["job_store"], control=deployment["control_store"],
+                            authority=deployment["authority_store"], authority_uuid=deployment["authority_uuid"])
+    recorded = _document_request(taken, job, control, document, **operands)
+    if "submission_id" not in recorded:
+        _refuse(f"submission request {admission['request_id']} is retained but not admitted; "
+                "resume the original request through the serving manager before supervising it")
+    return recorded
+
+
 def _supervise(job, control, operations, packet, *, clock, sleep, monotonic,
                termination=None, inspect=None, surveyed=None, shutdown=None):
     """One Job, one implementation, bounded -- then a real stop, then accounting.
@@ -1076,7 +1107,7 @@ def _supervise(job, control, operations, packet, *, clock, sleep, monotonic,
     clock = _moment if clock is None else clock
     sleep = time.sleep if sleep is None else sleep
     monotonic = time.monotonic if monotonic is None else monotonic
-    from baton_v12.job_manager import read_submission, serve, submit, sweep
+    from baton_v12.job_manager import serve, sweep
 
     phase = "cleanup"
     def bounded_call(step, thunk):
@@ -1121,8 +1152,7 @@ def _supervise(job, control, operations, packet, *, clock, sleep, monotonic,
         f"store could not be surveyed, so what else it holds is unknown.")
 
     # -- 1. ONE SUBMISSION, AND A REPEAT REPLAYS IT ------------------------
-    with open(packet["submission"]["path"], "r", encoding="utf-8") as handle:
-        recorded = submit(job, read_submission(handle.read()))
+    recorded = _submit_packet(job, control, packet)
     measured["submission_id"] = recorded["submission_id"]
 
     # -- 2. THE DECLARED PER-TURN CEILING IS THE JOB'S, BEFORE SERVING -----
@@ -2852,6 +2882,9 @@ def main(argv=None, *, stream=None, compose=None, image_inspect=None, shutdown=N
             try:
                 outcome = supervise(job, control, operations, packet,
                                     surveyed=surveyed, shutdown=shutdown)
+            except SupervisorRefusal as refusal:
+                say(f"supervision refused: {refusal}", file=stream)
+                return 2
             except SupervisorInterrupted as stopped:
                 # THE OUTCOME IS ALREADY ON DISK; WHAT WAS MISSING WAS SAYING
                 # SO. W239528, owner pass 243171: an operator pressed Ctrl-C

@@ -684,7 +684,7 @@ class FakeOperations:
         return None
 
 
-def admitted_submit(store, document):
+def admitted_submit(store, document, *, request_id=None):
     """Explicit fixture host association for recorder/scheduler unit tests.
 
     Catalog, request, permit and submission are real. The source-selection
@@ -722,7 +722,7 @@ def admitted_submit(store, document):
     accepted = [json.loads(row[0]) for row in store._connection.execute(
         "SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (request_acceptance.ACCEPT,))]
     prior = next((item for item in accepted if item['intent'].get('submission_id') == owned['submission_id']), None)
-    request_id = prior['request_id'] if prior else str(uuid4())
+    request_id = request_id or (prior['request_id'] if prior else str(uuid4()))
     ownership = SimpleNamespace(instance=lambda: dict(root=port.source), held=nullcontext, invocation=lambda identity: nullcontext())
     with Authority.open(port.path) as authority:
         port.authority = authority

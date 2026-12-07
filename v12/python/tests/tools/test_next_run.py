@@ -77,6 +77,25 @@ class NextRun(unittest.TestCase):
         # not substantive agent work. Retain only a local measurement.
         self.assertGreater(time.monotonic() - started, 0)
 
+    def test_installed_admission_identity_reaches_submission_without_replacement(self):
+        from uuid import uuid4
+        store = self.root / 'slot-1'
+        self.inputs['slots']['one']['compose']['admission'] = {'request_id': str(uuid4()), 'project_uuid': '00000000-0000-4000-8000-000000000001', 'source_commit': 'a' * 40, 'root': str(store), 'route': 'impl', 'request_file': str(store / 'admission-request.json')}
+        self.installation = self.root / 'admitted-installation'
+        nr.install(self.installation, self.inputs)
+        self.prepare()
+        packet = baseline.held_packet(self.installation / 'runs/first/PACKET.json')
+        expected = self.inputs['slots']['one']['compose']['admission']
+        self.assertEqual(packet['submission']['admission'], expected)
+        with patch('tools.job_manager._document_request', return_value={'submission_id': 'first-submission'}) as dispatch:
+            baseline._submit_packet(object(), object(), packet)
+            baseline._submit_packet(object(), object(), packet)
+        self.assertEqual(dispatch.call_count, 2)
+        self.assertEqual(dispatch.call_args.kwargs, {k: v for k, v in expected.items() if k != 'request_file'})
+        retained = json.loads(Path(expected['request_file']).read_text())
+        self.assertEqual(retained['request_id'], expected['request_id'])
+        self.assertEqual(retained['document']['submission_id'], 'first-submission')
+
     def test_invalid_prerequisite_does_not_consume_then_supported_start_recovers(self):
         self.prepare()
         run = self.installation / 'runs/first'

@@ -78,6 +78,22 @@ Cross-instance transfer is not implemented. Context reuse after restart still
 requires the context owner's exact generation and profile qualification; a missing
 save holds execution instead of silently starting a fresh session.
 
+## Bounded authoring supervisor
+
+New submissions through `tools.authoring_baseline` require an `admission` object
+inside the packet's `submission` object. Supply `request_id` (a client-generated
+UUIDv4 retained with the packet), `project_uuid`, `source_commit` (exact commit),
+`root` (installed instance selector), `route` and `request_file` (an absolute
+durable path outside the source tree). The supervisor retains these operands
+and the normalized submission in that file before calling the installed owner
+intake. It authenticates and checks store/instance correspondence through the
+same adapter as the submit command; packet fields do not grant authority.
+
+A held admission remains queued under that request ID and starts no supervision.
+Resume the original request through the serving manager; never replace its UUID
+or source pin. Packets without `admission` can replay an already admitted
+submission but cannot create a new unassociated Job.
+
 ## Forward-only format conversion
 
 The current formats are Authority 9 and Job store 18. Existing-format conversion
@@ -109,3 +125,8 @@ checks every original row and rowid plus schema/integrity and access metadata,
 and reports the source and destination digests. It leaves the source untouched.
 This command produces a verified conversion copy; it does not select deployment
 or replace the running Authority. Retain its JSON report with the copy and source.
+
+The packet composer accepts these same fields as `compose.admission` in its
+owner selections (including installed `next_run` slot selections). It copies
+the original identity into the packet and requires `source_commit` to equal
+the packet base. It does not derive a project or mint a replacement UUID.

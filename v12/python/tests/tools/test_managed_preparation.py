@@ -1677,7 +1677,7 @@ class OneManagedPreparationCompletes(unittest.TestCase):
         self.assertEqual(case.states(held.job, held.composed)["integration"],
                          "exceptional")
         from baton_v12.job_manager.projection import gates_of, stage_states
-        gate = gates_of({"depends_on": json.dumps([{"job_id": "job-a", "kind": "integration"}])}, stage_states(held.job, held.composed))[0]
+        gate = gates_of({"stage_id": "dependent/implementation", "depends_on": json.dumps([{"job_id": "job-a", "kind": "integration"}])}, stage_states(held.job, held.composed))[0]
         self.assertFalse(gate["open"])
         self.assertEqual(pathlib.Path(case.source, "harness.py").read_bytes(),
                          target_before)
