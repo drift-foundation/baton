@@ -8,6 +8,32 @@ set quiet
 default:
 	just --justfile "{{justfile()}}" --list
 
+# Point ~/baton-instances/current at an installed UTC timestamp directory.
+[positional-arguments]
+promote timestamp:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	root="$HOME/baton-instances"
+	stamp="$1"
+	if [[ ! "$stamp" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
+	    echo "Expected an instance directory name like 20261206T232154Z" >&2
+	    exit 1
+	fi
+	target="$root/$stamp/instance"
+	if [[ -L "$root/$stamp" || ! -f "$target/instance.json" || ! -f "$target/justfile" || ! -x "$target/distro/baton-v12-stack" ]]; then
+	    echo "Incomplete v12 installation at $target" >&2
+	    exit 1
+	fi
+	if [[ -e "$root/current" && ! -L "$root/current" ]]; then
+	    echo "$root/current already exists as a regular file or directory" >&2
+	    exit 1
+	fi
+	tmp=$(mktemp -d -- "$root/.promote.XXXXXXXX")
+	trap 'rm -f -- "$tmp/current"; rmdir -- "$tmp"' EXIT
+	ln -s -- "$stamp" "$tmp/current"
+	mv -Tf -- "$tmp/current" "$root/current"
+	printf '%s -> %s\n' "$root/current" "$stamp"
+
 # Run every required test with accounting; LOG defaults to disk-backed work/scratch/test-all/.
 test LOG='' JOBS='':
 	#!/usr/bin/env bash

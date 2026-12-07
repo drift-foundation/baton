@@ -774,6 +774,29 @@ Two things are worth knowing before you build one:
   rather than reconfigured — every attempt already allocated under the first
   store would become unfindable.
 
+### Select the current installation
+
+From the repository root or `v12/`, run `just promote TIMESTAMP` after bootstrap
+finishes. Use the UTC directory name under `~/baton-instances/`, for example
+`20261206T232154Z`. Promotion atomically points `~/baton-instances/current` at
+that directory. Service start and stop are separate operator actions. To check
+the selected instance, run `just --justfile ~/baton-instances/current/instance/justfile status`.
+
+The promotion recipe changes only the symlink. An unattended migration also
+needs a source-side drain that survives restart. From the moment the drain is
+acknowledged, the source must keep accepting valid Work captures and Job
+requests. New Jobs stay queued until admissions resume. Jobs already admitted
+can finish their remaining phases. The
+manager must report any Job that needs an owner decision and keep the source
+selected while it waits. An empty worker pool between phases is insufficient
+evidence that the Jobs have finished.
+
+After draining, the migration can stop the source, verify that its workers
+have exited, transfer and verify the parked backlog, prerequisites, and accepted
+queued requests, and switch `current`. Keep the old instance until the
+destination has started and every accepted request is accounted for exactly once. The installed commands currently lack the
+admission drain needed for this sequence.
+
 ### The runtime prerequisite
 
 `baton_v12` lives under `v12/python/src`, because `pyproject.toml` declares
