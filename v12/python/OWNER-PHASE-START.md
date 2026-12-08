@@ -10,9 +10,10 @@ The authenticated installed host CLI accepts:
 ```
 
 Use the installed stack command. The equivalent prepared-source entry point is
-`python -m tools.stack_command manager`. The phase is a declared stage ID or an unambiguous
-`implementation` or `review` kind. Omit `--body` to use the normal role, inputs,
-process and output contract. Ordinary thread notes never schedule execution.
+`python -m tools.stack_command manager`. The phase is a declared template phase name, stage ID or an unambiguous
+`implementation`, `review`, `design` or `design-review` kind. Omit `--body` to use
+the normal role, inputs, process and output contract. Ordinary thread notes never
+schedule execution.
 The existing MANUAL `start-phase` command without `--operation` remains available.
 
 The installed owner must have the scoped `start-phase` capability; new bootstrap
@@ -81,6 +82,23 @@ Read-only stage status includes `owner_starts`, `owner_start_pending`,
 attempt identity and ordinary state. Historical failures, results, approvals and
 verdicts remain recorded. An old publication approval cannot race a pending or
 completed same-Job Start into admitting a separate recovery successor.
+
+Per the 2026-12-07 owner retry ruling, retry opens one replacement attempt for
+the same phase of the same Job across every supported role. A replacement is
+admitted only after the exact prior writer can no longer write, settled through
+the accepted settlement owners; a retry held on that proof names the specific
+outstanding settlement (the exact attempt and its obligation) to the operator.
+An interrupted never-released writer's retained commit is frozen as its recovery
+checkpoint — committed and mid-write progress preserved, never accepted — and
+the replacement implementation resumes its edits against the original base.
+A replacement review stays pinned to the exact candidate checkpoint and can
+resume owner notes and test evidence. A `design` phase retry resumes the
+retained draft against the original brief; it takes no candidate, advances its
+design-review pair, and is refused once the design is approved — a deliberate
+change of base or objective uses derived Work. Replaying the same retry,
+including across manager interruption and restart, yields exactly one
+replacement attempt. `sh v12/python/verify-same-job-retry.sh` is the selected
+deterministic verification of these cases.
 
 An ended attempt whose exchange answered but whose phase report is missing can
 be restarted with the same command. Start asks the original allocated worker to

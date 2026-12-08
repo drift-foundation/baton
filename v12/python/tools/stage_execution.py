@@ -5720,6 +5720,17 @@ class StageExecution:
                     code="capability")
         return fence(stage, reason=reason)
 
+    def _declared_kind(self, stage_id):
+        """The submitted stage's own kind, from the durable stages relation.
+
+        The allocation row records the LANE and not the kind, so an exact
+        kind comparison has to read the stage the allocation names. Absence
+        answers None, which no caller's operand equals.
+        """
+        row = self.pooled.store._connection.execute(
+            "SELECT kind FROM stages WHERE stage_id = ?", (stage_id,)).fetchone()
+        return None if row is None else row["kind"]
+
     def release_settled_assignment(self, worker_id, assignment, operation):
         worker = next((item for item in self.configuration["workers"] if item["worker_id"] == worker_id), None)
         if worker is None or worker["deployment"]["participant"] != assignment["participant"]:
@@ -5745,7 +5756,18 @@ class StageExecution:
 
     def settle_ended_attempt(self, *, stage, retire_stopped=False):
         recorded = allocation_of(self.pooled.store, stage["attempt_id"])
-        if recorded is None or any(stage[key] != recorded[key] for key in ("stage_id", "episode")) or stage["kind"] != recorded["lane"]:
+        # 00K (owner ruling 2026-12-07): THE KIND IS COMPARED AGAINST THE
+        # STAGE'S OWN DECLARED KIND AND ITS LANE AGAINST THE RECORDED LANE.
+        # This compared `stage["kind"]` to `recorded["lane"]` directly, which
+        # is false for every kind whose lane is not its own name -- a design
+        # attempt runs in the implementation lane and a design-review attempt
+        # in the review lane -- so a destroyed design runtime left its worker
+        # reserved forever. The scheduler's lane table is the one routing
+        # answer, and the durable stages row keeps the kind check exact.
+        declared = None if recorded is None else self._declared_kind(recorded["stage_id"])
+        if (recorded is None or any(stage[key] != recorded[key] for key in ("stage_id", "episode"))
+                or stage["kind"] != declared
+                or scheduler.lane_of(stage["kind"]) != recorded["lane"]):
             _refuse("Start settlement differs from the exact allocation", category="refused", code="precondition")
         if recorded["allocation_state"] == "recovery-required":
             _refuse("Start cannot release a recovery-required provider allocation", category="refused", code="precondition")
@@ -5827,9 +5849,13 @@ class StageExecution:
         # THE ALLOCATION IS THE DURABLE ANSWER and this composition already
         # read it to route: `stage_id`, `episode` and the lane are its own
         # columns, so nothing here is derived from the operand it is checking.
+        # 00K (owner ruling 2026-12-07): the kind is held to the allocated
+        # stage's DECLARED kind rather than to the lane -- `recorded["lane"]`
+        # equals the kind only for implementation and review, and comparing
+        # them refused every design and design-review removal by shape.
         for member, recorded_value in (("stage_id", recorded["stage_id"]),
                                        ("episode", recorded["episode"]),
-                                       ("kind", recorded["lane"])):
+                                       ("kind", self._declared_kind(recorded["stage_id"]))):
             if member in stage and stage[member] != recorded_value:
                 _refuse(f"an abandonment carries the attempt's own stage; "
                         f"this one names {member} {stage[member]!r} and the "

@@ -208,6 +208,26 @@ class RestoringOneCheckoutToItsRetainedCheckpoint(unittest.TestCase):
         with open(place, "w", encoding="utf-8") as handle:
             handle.write(body)
 
+    def test_interrupted_retention_preserves_edits_deletion_and_replays_without_hooks(self):
+        prior = self.git('rev-parse', 'HEAD').strip()
+        self.write('kept.txt', 'staged partial work\n')
+        self.git('add', 'kept.txt')
+        self.write('kept.txt', 'newer unstaged partial work\n')
+        self.write('notes.txt', 'unfinished notes\n')
+        os.unlink(os.path.join(self.repository, '.gitignore'))
+        hook = os.path.join(self.repository, '.git', 'hooks', 'post-commit')
+        self.write('.git/hooks/post-commit', '#!/bin/sh\nprintf unsafe > hook-ran\n')
+        os.chmod(hook, 0o700)
+        message = 'Baton interruption: original-attempt; partial progress only'
+        retained = self.profile.retain_interrupted(self.repository, message=message)
+        self.assertEqual(self.git('rev-parse', 'HEAD^').strip(), prior)
+        self.assertEqual(self.git('show', 'HEAD:kept.txt'), 'newer unstaged partial work\n')
+        self.assertEqual(self.git('show', 'HEAD:notes.txt'), 'unfinished notes\n')
+        self.assertNotIn('.gitignore', self.git('ls-tree', '--name-only', 'HEAD').splitlines())
+        self.assertFalse(os.path.exists(os.path.join(self.repository, 'hook-ran')))
+        self.assertEqual(self.git('log', '-1', '--format=%s').strip(), message)
+        self.assertEqual(self.profile.retain_interrupted(self.repository, message=message), retained)
+
     def dirty(self):
         """The three kinds of scratch an abandoned worker really leaves."""
         self.write("kept.txt", "the abandoned round never finished this\n")

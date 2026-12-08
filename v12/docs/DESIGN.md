@@ -1498,6 +1498,48 @@ outcomes, reopen/start a phase, cancel a Job or discard evidence. A later delibe
 already-absent settlement paths; token expiry and manager shutdown are not
 prerequisites for this action.
 
+Owner ruling 2026-12-07 — owner attempt control (supersedes the narrow 00K
+capture title): for any selected Baton attempt in any declared phase and on any
+provider, the owner can take MANUAL control and stop or kill the runtime, even
+mid-write. Stop MUST NOT depend on successful cleanup; a runtime that is already
+exited or removed proceeds to settlement. The act MUST NOT cancel the entire
+Job; the original attempt identity is kept and automatic continuation is fenced.
+Settlement resolves the attempt through its RECORDED allocation and that
+allocation's actual worker: a stage kind is routed to its lane through the
+declared stage-lane table and is never compared raw against the lane, so a
+design attempt (implementation lane) and a design-review attempt (review lane)
+settle exactly as implementation and review do. Recoverable work is preserved
+and the interruption recorded honestly; the exact writer, allocation and
+runtime are reconciled under the existing safety checks, and cleanup that
+cannot complete names the outstanding obligation and stays under owner control.
+Exact retries and interrupted operations are safe. After settlement the owner
+can retry the Job through a deliberate `start-phase` where that contract serves
+the phase, or dismiss it through `take-manual-control` and `close-job`; a
+dismissed phase's released worker is ordinary capacity a different eligible Job
+may claim. A settlement selecting a foreign attempt or allocation MUST refuse
+by name and MUST NOT stop, settle or release any other attempt.
+
+After an owner stop, kill or removal performed while the manager is down, the
+durable record still reads `running`. `settle-attempt` MUST ask the engine
+about the exact recorded container and reconcile that stale record before its
+settlement gates read it — observation only, stopping nothing. A container the
+engine still reports running refuses (settlement is not a way to stop work);
+an engine that cannot describe the exact container holds with an actionable
+reason naming the container and keeps the reservation, and the same exact
+settlement retries once the engine answers.
+
+The deliberate retry MUST serve every phase the Start contract serves, with
+partial work preserved and no automatic restart. An implementation retry on a
+dirty private line retains the interrupted writer's tracked and untracked
+partial edits as the line's own commit — authored by the recovery and labelled
+as an interruption, never as the worker's answer — and freezes that exact
+head. A design-review retry accepts a reviewer that ended before launch or
+one that launched and settled; both are the same positive cessation. A Start
+naming an unknown phase MUST refuse actionably without opening an attempt.
+The former design-phase refusal is superseded by the same-Job retry ruling below:
+design resumes its retained draft under its original brief.
+
+
 ### Ended-attempt writer proof — owner selection 2026-12-01
 
 The approved [carried design](ENDED-ATTEMPT-WRITER-PROOF.md) and
@@ -1634,6 +1676,35 @@ owner ruling; none is selected here.
 Deliberate owner Starts have their own journal operation kind and do not consume
 automatic correction rounds or continuation allowances. They introduce no counted
 allowance pool and do not modify historical controls, fences or limits.
+
+Owner retry ruling 2026-12-07 (Work ba2410b7-W222363668025047995574513278866249514604):
+**Owner clarification 2026-12-08:** retry addresses an existing phase instance,
+regardless of its name. Resolve that instance through the admitted template and
+use its phase contract for inputs and outputs. Preserve original inputs and any
+recoverable draft with producing-attempt provenance; without a draft, reuse the
+original inputs. Only explicit owner action starts a replacement. A newly named
+template phase does not require a manager branch for its name.
+
+Retry opens ONE replacement attempt for the same phase of the same Job, for every
+supported role and phase, through this Start operation. The original inputs,
+approvals, discussion, attempt history and recoverable progress are preserved.
+A replacement is admitted only after the exact prior writer can no longer write,
+proved through the accepted settlement owners; a retry held on that proof MUST
+name the specific outstanding settlement to the operator. Committed and mid-write
+progress are preserved without treating either as acceptance: an interrupted
+never-released writer's retained head is frozen as its recovery checkpoint, never
+as a reviewed result. Implementation resumes its edits against the original base;
+review stays pinned to the exact candidate and can resume notes or test evidence;
+design resumes its draft against the original brief, and is served by Start until
+owner approval — an approved design is final for its Job. Replaying the same
+retry, including across manager interruption and restart, yields exactly one
+replacement attempt. A deliberate change of base or objective uses derived Work,
+never a retry. The demonstration cases are the 008 shape (a retained
+implementation commit one commit past its entry checkpoint — the c5d81fe0-on-
+b1b7e347 shape — with a mid-write interruption, and a reviewer pinned to its
+original candidate) and the 00V interrupted-phase cases; settlement reuses the
+accepted 00V work unchanged. `sh v12/python/verify-same-job-retry.sh` is the
+selected deterministic verification.
 
 ### Withdrawal of an unadmitted owner Start — approved 2026-12-02
 

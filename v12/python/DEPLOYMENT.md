@@ -2152,14 +2152,35 @@ termination, retires it through the engine, proves absence and writer exclusion,
 returns its token and releases only its allocation. It does not wait for token
 expiry. This includes a review answered `unable` with sealed evidence and no
 usable report. Terminal facts, sealed output, findings and prior phase outcomes
-remain evidence; settlement supplies no review verdict. An active or uncertain
-runtime, unsettled start, unknown/surviving writer or recovery-required allocation
-refuses with the failing check and keeps capacity held. Provider health and
+remain evidence; settlement supplies no review verdict. A recorded `running` or
+`uncertain` runtime is first reconciled through the engine's own answer about
+the exact container — an owner `docker stop`, `kill` or `rm` performed while
+the manager was down leaves exactly such a stale record, and the settlement
+then proceeds over the exited or removed container. A container the engine
+still reports running, or one it cannot describe, refuses with the actionable
+check and keeps capacity held; an unsettled start, unknown/surviving writer or
+recovery-required allocation refuses the same way. Provider health and
 eligibility holds are not cleared.
+
+Every declared phase is served, including `design` and `design-review` (owner
+ruling 2026-12-07, see [OWNER-ATTEMPT-CONTROL.md](OWNER-ATTEMPT-CONTROL.md)).
+The attempt is resolved through its recorded allocation to the worker that
+actually ran it: a design attempt settles through its design-role worker in the
+implementation allocation lane, and a design-review attempt through its
+review-role worker, exactly as implementation and review do. A runtime that an
+earlier `settlement-remove` already destroyed proceeds to the same settlement,
+which binds the committed ending rather than refusing to revisit it. The owner
+may stop or kill a running container directly through the engine, even
+mid-write — after `take-manual-control` has fenced automatic continuation —
+and then settle the exited runtime; the stop never depends on cleanup having
+succeeded, and nothing is fabricated for the interrupted turn.
 
 Settlement neither cancels the Job nor starts/reopens a phase. If another attempt
 is wanted, issue a separate deliberate `manager start-phase` after settlement;
-that operation retains its own admission, custody and authority checks. The older
+that operation retains its own admission, custody and authority checks. For a
+superseded phase (for example an interrupted design the owner will not retry),
+use `take-manual-control` and `close-job` with an explicit comment; the released
+worker is ordinary capacity the next eligible Job claims. The older
 `settle-stopped` and `settlement-remove` commands retain their existing contracts.
 
 ### Job role assignment (SCH-3a)
@@ -2242,6 +2263,18 @@ the ordinary Job UUID, Work, history, failure evidence and all review requiremen
 It is also available for an ended failed Job, but does not erase cancellation,
 expiry, final integration disposition or unsafe runtime holds. Start can recover
 an ended phase without replacing its historical ending.
+
+Start serves implementation, design, review and design-review phase contracts.
+The declared template phase name, stage ID or unambiguous kind selects the
+existing phase instance; its name does not select new retry semantics. An
+implementation Start on a line left dirty by an interrupted writer retains the
+partial tracked and untracked edits as the line's own interruption commit
+(author `Baton owner Start`) and continues from that exact head. A
+design-review Start re-reviews the current retained design after the failed
+reviewer ended — before launch, or interrupted after launch and settled with
+`settle-attempt`. A `design` retry resumes its draft against the original brief
+until owner approval. No draft means reuse the original inputs. Progress is
+retained with its attempt provenance and does not count as acceptance.
 
 Takeover is not closure. After execution and runtime cleanup have ended, the
 installed owner can explicitly close an ordinary Job under manual control:

@@ -86,6 +86,25 @@ def _inputs(candidate, evidence, line):
     return held, materials
 
 
+def _reviewer_ceased(control, attempt_id):
+    """Positive cessation of the failed design reviewer, either way it ended.
+
+    Owner ruling 2026-12-07: a reviewer that LAUNCHED and was interrupted
+    settles through `settle-attempt` and then retries exactly as a pre-launch
+    failure does. Both are the same positive fact -- the reviewer cannot still
+    be acting -- proved by the ended-before-start cessation record or by the
+    settled runtime's own committed custody (destroyed, cleanup retained or
+    complete, token returned).
+    """
+    from baton_v12.worker_manager import attempts
+    from baton_v12.worker_manager import owner_phase_start as custody
+    if (attempts.provider_home_cessation_of(control, attempt_id) or {}).get('ended_before_start'):
+        return True
+    record = next((one for one in attempts.runtime_recovery_inventory(control)
+                   if one['attempt_id'] == attempt_id), None)
+    return record is not None and custody._ceased(control, record)
+
+
 def _design_input(jobs, control, rows, stage, line=None):
     from baton_v12.job_manager import design_approval
     from baton_v12.worker_manager import review_cycles
@@ -95,11 +114,10 @@ def _design_input(jobs, control, rows, stage, line=None):
     producer = episodes.live_of(jobs, design['stage_id'])
     if producer is None:
         owner.refuse('design-review requires a current design producer')
-    from baton_v12.worker_manager import attempts
     failed = episodes.live_of(jobs, stage['stage_id'])
     failed_id = failed['attempt_id'] if failed else None
-    if not failed_id or not (attempts.provider_home_cessation_of(control, failed_id) or {}).get('ended_before_start'):
-        owner.refuse('design-review retry requires proof the selected reviewer ended before launch')
+    if not failed_id or not _reviewer_ceased(control, failed_id):
+        owner.refuse('design-review retry requires the selected reviewer ended before launch or settled after interruption')
     if line is None:
         line = custody.inspect(control, failed_review=failed_id, authority_uuid=jobs.authority_uuid,
                                work_id=stage['work_id'], attempt_ids=[producer['attempt_id']])
@@ -125,7 +143,7 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
         control = opened.enter_context(ControlStore.open(selected['control_store'], **options))
         authority = opened.enter_context(Authority.open(places['authority_store'], expected_authority_uuid=selected['authority_uuid']))
         rows = submission.stages_of(jobs, job_id)
-        matches = [row for row in rows if row['stage_id'] == phase or row['kind'] == phase]
+        matches = owner.phase_matches(jobs, job_id, phase)
         if len(matches) != 1:
             owner.refuse('Start requires one unambiguous declared phase')
         stage = matches[0]
@@ -171,9 +189,11 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
                     owner.refuse('the recovered input already belongs to its selected implementation successor')
             candidate, evidence = _inputs(candidate, evidence, line)
             profile = stage_execution._profile_of(configuration, None)
+            if candidate is not None and stage['kind'] == 'design':
+                owner.refuse('design Start resumes the retained draft against the original brief; it takes no candidate')
             if line is not None:
-                if line['state'] == 'writing' and stage['kind'] != 'implementation':
-                    owner.refuse('review requires a published checkpoint; resume the retained implementation first')
+                if line['state'] == 'writing' and stage['kind'] not in ('implementation', 'design'):
+                    owner.refuse('review requires a published checkpoint; resume the retained writer phase first')
                 if candidate is not None:
                     from baton_v12.worker_manager import attempts, review_cycles
                     original = next((one for one in live if one and one['attempt_id'] == candidate['attempt_id']), None)
@@ -220,16 +240,18 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
                 manual_takeover.take(jobs, authority, job_id, operation_id=operation + ':manual', actor=actor)
             recovery = _failed_input(configuration, jobs, control, authority, selection)
             # Use the declared outgoing implementation route for review. For
-            # implementation reuse the original claim route, never an endpoint alias.
-            implementation = next(row for row in rows if row['kind'] == 'implementation')
-            prior = episodes.episodes_of(jobs, implementation['stage_id'])
+            # a writer phase (implementation or design) reuse the original
+            # claim route of its own stage, never an endpoint alias.
+            writing = 'design' if stage['kind'] == 'design' else 'implementation'
+            producer = next(row for row in rows if row['kind'] == writing)
+            prior = episodes.episodes_of(jobs, producer['stage_id'])
             routes = {claim['work_route'] for one in prior for claim in claimed_offers_for(control, one['attempt_id'])}
             if stage['kind'] == 'design-review':
                 failed = selection['prior'][stage['stage_id']]['attempt_id']
                 routes = {claim['work_route'] for claim in claimed_offers_for(control, failed)}
             elif stage['kind'] == 'review':
                 routes = {one['deployment']['review_route'] for one in configuration['workers'] if one['role'] == 'implementation'}
-            if not routes and stage['kind'] == 'implementation':
+            if not routes and stage['kind'] in ('implementation', 'design'):
                 routes = {work['route']}
             if len(routes) != 1:
                 owner.refuse('the selected phase has no unambiguous configured route')
@@ -409,9 +431,13 @@ def _settle_prior(configuration, jobs, control, rows, selected):
             continue
         runtime = attempts.attempt_runtime_of(control, episode['attempt_id'])
         if allocation['allocation_state'] == 'recovery-required':
-            owner.refuse('Start cannot release a recovery-required provider allocation')
+            owner.refuse('Start cannot release a recovery-required provider allocation; '
+                         'attempt ' + episode['attempt_id'] + ' holds that outstanding recovery')
         if runtime is None or runtime['execution_runtime'] != 'destroyed':
-            owner.refuse('Start requires exact prior runtime cessation')
+            owner.refuse('Start requires exact prior runtime cessation; attempt '
+                         + episode['attempt_id'] + "'s runtime is "
+                         + ('not recorded' if runtime is None else repr(runtime['execution_runtime']))
+                         + ' and settling that execution is the outstanding obligation')
         wanted.append(dict(row, **episode))
     if not wanted:
         return

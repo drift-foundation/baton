@@ -915,10 +915,11 @@ def _declared_contract(derived, version):
                 f"no worker declarations to hold to it; a Job is admitted "
                 f"against the actual composed inputs or not at all",
                 category="refused", code="precondition")
+    kinds = {one["role"]: one["kind"] for one in templates.template_of(version)["roles"]}
     for declared in contract["roles"]:
         role = declared["role"]
         from .stage_roles import assignment_role
-        lanes = declarations.get(assignment_role(role))
+        lanes = declarations.get(assignment_role(kinds[role]))
         if type(lanes) is not dict or not lanes:
             _refuse(f"template {name_value(version)} declares the {role} "
                     f"role and this deployment states no {role} worker "

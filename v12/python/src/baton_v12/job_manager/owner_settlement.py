@@ -3,7 +3,7 @@ import json
 
 from ..contracts import digest
 from . import episodes, scheduler, submission
-from .owner_phase_start import refuse
+from .owner_phase_start import refuse, phase_matches
 from .store import job_signature
 
 KIND = 'owner.settle-attempt'
@@ -76,8 +76,7 @@ def answer_request(store, request, answer):
 
 
 def select(store, operands):
-    rows = submission.stages_of(store, operands['job_id'])
-    matches = [row for row in rows if operands['phase'] in (row['stage_id'], row['kind'])]
+    matches = phase_matches(store, operands['job_id'], operands['phase'])
     if len(matches) != 1:
         refuse('settlement requires one unambiguous declared phase of the selected Job')
     row = matches[0]

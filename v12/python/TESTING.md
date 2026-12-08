@@ -487,6 +487,25 @@ This supersedes the older stable-ID smoke's variable-length collision behavior:
 new references are fixed at three characters; old longer aliases remain usable.
 
 
+### Same-Job retry smoke
+
+`sh v12/python/verify-same-job-retry.sh` exercises the owner retry ruling —
+one replacement attempt for the same phase of the same Job — through the
+installed `manager start-phase` entry point with disposable stores, real Git
+repositories and deterministic engine/provider fixtures. It covers the 008
+shape (a retained implementation commit one commit past its entry checkpoint,
+a mid-write interruption, and a reviewer pinned to its original candidate),
+the design draft resuming against the original brief, retries held with the
+specific outstanding settlement named, and restart/replay converging on one
+replacement with Job identity, approvals and history retained. It also
+re-runs the stopped-settlement owners and the owner-Start module, keeping
+settlement compatible with the accepted 00V work. It accounts
+`tests.tools.test_same_job_retry`, `tests.manager.test_stopped_settlement`,
+`tests.tools.test_stopped_settlement_joined` and
+`tests.tools.test_owner_phase_start`; groups: `tools-pure` and `manager-pure`.
+Set `BATON_SAME_JOB_RETRY_SUMMARY` to retain the exact JSON accounting ledger.
+The smoke does not replace the prepared-interpreter group runs.
+
 ### Uppercase Job status smoke
 
 `sh v12/python/verify-uppercase-job-status.sh` runs deterministic TUI tests,
@@ -534,3 +553,11 @@ and `tools-pure` registries. Set `BATON_PRE_MANIFEST_FAULT_SUMMARY` to retain th
 accounted ledger and before/after source identity. See
 [PRE-MANIFEST-FAULT.md](PRE-MANIFEST-FAULT.md) for the bindings, redaction contract,
 historical compatibility and selected fixture boundaries.
+
+The same-Job retry gate also covers a newly named template role mapped to its
+existing execution contract, both without a draft and with partial tracked and
+untracked output. It drives owner settlement and Start, reopens the stores after
+an interrupted admission, and delivers the replacement to the worker. The test
+registers its template and result descriptor as fixture data; production code
+contains no branch for that phase name. This proof covers development contracts;
+it does not establish research or integration retry support.

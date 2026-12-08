@@ -309,6 +309,21 @@ PARALLEL_MODULES = ("tests.job_manager.test_accepted_offer_retirement",
                     # worker children, each inside its own temporary root.
                     "tests.tools.test_native_handoffs",
                     "tests.tools.test_owner_phase_start",
+                    # 00K owner attempt control: the design-lane settlement
+                    # regression over the same disposable composed fixture.
+                    # PARALLEL for `test_owner_phase_start`'s reason: one
+                    # temporary root per case, a recording engine callable and
+                    # scripted provider children; no daemon, image, container,
+                    # credential or network.
+                    "tests.tools.test_owner_attempt_control",
+                    # The same-Job same-phase retry ruling: the 008 retained
+                    # commit, the pinned reviewer and the resumed design draft
+                    # through the installed start-phase entry point. PARALLEL
+                    # for the same reason as `test_owner_phase_start`, whose
+                    # composed fixture it reuses: disposable stores and
+                    # repositories per case, deterministic engine and provider,
+                    # no daemon and no shared name.
+                    "tests.tools.test_same_job_retry",
                     "tests.tools.test_manual_takeover",
                     "tests.job_manager.test_manual_direction",
                     "tests.tools.test_owner_commented_closure",

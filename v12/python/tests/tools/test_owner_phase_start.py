@@ -158,6 +158,61 @@ class OwnerPhaseStart(native.HandoffJobCase):
                 '--job', self.JOB_ID, '--phase', phase, '--attempt', attempt, '--operation', operation]), 0)
         return json.loads(output.getvalue())
 
+    def test_implementation_retry_on_a_dirty_private_line(self):
+        """Owner ruling 2026-12-07: stop mid-write, settle the stale record,
+        retry with the partial edits preserved and the interruption recorded.
+        """
+        import subprocess
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import attempts
+        real_engine = type(self.engine).__call__
+        def filtered(engine, argv, **kwargs):
+            # The fixture runs no custody-helper containers. Honor Docker's
+            # name filter instead of returning the execution as a helper.
+            if argv[1] == 'ps' and any(str(word).startswith('name=') for word in argv):
+                return engine.answer(stdout='')
+            return real_engine(engine, argv, **kwargs)
+        self.enterContext(mock.patch.object(type(self.engine), '__call__', filtered))
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        attempt = self.only_attempt(self.ops, 'implementation')
+        workspace = Path(self.mounted(self.ops, 'implementation', attempt)['workspace'])
+        # MID-WRITE: tracked and untracked partial edits, no provider answer,
+        # no commit -- the private line is dirty.
+        (workspace / 'harness.py').write_text("print('partial mid-write edit')\n")
+        (workspace / 'NOTES.tmp').write_text('untracked partial state\n')
+        self.ops.close()
+        # The owner stopped the container while the manager was down: nothing
+        # refreshed the record. settle-attempt checks the exact container and
+        # reconciles the stale running record itself.
+        self.engine.stopped = True
+        self.assertEqual(attempts.attempt_runtime_of(self.control, attempt)['execution_runtime'],
+                         'running')
+        receipt = self.settle_exact(attempt, phase='implementation', operation='settle-dirty')
+        self.assertEqual(receipt['attempt_id'], attempt)
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'released')
+        self.assertEqual(self.settle_exact(attempt, phase='implementation', operation='settle-dirty'),
+                         receipt)
+        # The deliberate retry needs no clean tree: the partial edits are the
+        # recoverable work, retained as the line's own interruption commit.
+        selected = self.select('implementation', 'dirty-retry', 'Complete the interrupted work.')
+        self.assertNotEqual(selected['attempt_id'], attempt)
+        self.assertEqual(self.select('implementation', 'dirty-retry', 'Complete the interrupted work.'),
+                         selected)
+        self.assertEqual((workspace / 'harness.py').read_text(), "print('partial mid-write edit')\n")
+        self.assertEqual((workspace / 'NOTES.tmp').read_text(), 'untracked partial state\n')
+        logged = subprocess.run(['git', '-C', str(workspace), 'log', '-1', '--format=%an%n%s'],
+                                capture_output=True, text=True, check=True).stdout
+        self.assertIn('Baton owner Start', logged)
+        self.assertIn('Baton interruption: attempt ' + attempt + ' was stopped mid-write', logged)
+        # The successor really runs on the retained line and completes.
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        self.assertEqual(self.turn(self.control, 'implementation', selected['attempt_id'],
+            self.mounted(self.ops, 'implementation', selected['attempt_id']),
+            edits={'harness.py': "print('completed after interruption')\n"}), 0)
+        self.drive(self.job, self.ops, 'implementation', 'completed')
+
     def test_upgrade_after_owner_settlement_and_replay_on_new_runtime(self):
         from copy import deepcopy
         from baton_v12.job_manager import owner_settlement

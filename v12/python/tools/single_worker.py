@@ -3229,9 +3229,51 @@ class _SingleWorker:
             self._released()
             workspaces.release_adopted_workspace(roots)
 
+    def _reconcile_stale_runtime(self, stage, attempt):
+        """Owner ruling 2026-12-07: settlement checks the EXACT container first.
+
+        An owner `docker stop`, `kill` or removal while this manager was down
+        leaves the durable record saying `running`. Before the settlement gates
+        read that record, the ENGINE is asked what the exact attached runtime
+        is now and the record is reconciled -- observation only: nothing here
+        stops, starts or removes anything. A container the engine still reports
+        running, or one it cannot describe, holds with the actionable fact and
+        the reservation intact.
+        """
+        state = attempt_runtime_of(self.control, attempt)
+        if (state is None or state["runtime_id"] is None
+                or state["execution_runtime"] not in ("running", "uncertain")):
+            return
+        try:
+            self.refresh_runtime(stage)
+        except ContractRefusal as failure:
+            raise ContractRefusal(
+                "refused", "precondition",
+                f"settlement cannot reconcile runtime {state['runtime_id']!r}: the record "
+                f"says {state['execution_runtime']!r} and the engine could not answer "
+                f"({failure.message}); verify the engine is serving and what that exact "
+                f"container is, then retry this exact settlement -- the reservation is kept")
+        refreshed = attempt_runtime_of(self.control, attempt)["execution_runtime"]
+        if refreshed == "running":
+            raise ContractRefusal(
+                "refused", "precondition",
+                f"settlement found runtime {state['runtime_id']!r} still running; "
+                f"settlement is not a way to stop work -- take MANUAL control, stop or "
+                f"kill the exact container through the engine (docker stop "
+                f"{state['runtime_id']}), then retry this exact settlement")
+        if refreshed not in ("quiescent", "destroyed"):
+            raise ContractRefusal(
+                "refused", "precondition",
+                f"settlement cannot reconcile runtime {state['runtime_id']!r}: the "
+                f"record said {state['execution_runtime']!r} and the engine now answers "
+                f"{refreshed!r}; verify the engine is serving and what that exact "
+                f"container is, then retry this exact settlement -- the reservation is kept")
+
     def settle_ended_attempt(self, *, stage, retire_stopped=False):
         """Recover this worker's original mounts; preserve all exchange/output bytes."""
         attempt = stage["attempt_id"]
+        if retire_stopped:
+            self._reconcile_stale_runtime(stage, attempt)
         launched = self._adopted(stage)
         roots = workspaces.settlement_roots(self.control, attempt) if retire_stopped else self._mounted(stage, attempt, checkpoint=False, writer=False)[0]
         try:
@@ -5043,6 +5085,14 @@ def _context_mount(control, given, attempt_id):
 
 
 def settlement_delivery(document, job_store, control_store, stage, *, worker_id=None):
-    """Typed exchange read for explicit retained settlement, including review roles."""
+    """Typed exchange read for explicit retained settlement, including review roles.
+
+    00K (owner ruling 2026-12-07): `design` is admitted beside the three
+    ordinary roles. A design attempt runs on a design-role worker in the
+    implementation allocation lane, and refusing that worker's configured
+    `launch_role` here rejected every design settlement preview and removal
+    while its reserved allocation held the worker. Design-review attempts run
+    on review-role workers and were already admitted.
+    """
     return _Observation(document, control_store, job_store=job_store,
-                        roles=("implementation", "review", "integration"), worker_id=worker_id).exchange_delivery(stage)
+                        roles=("implementation", "review", "integration", "design"), worker_id=worker_id).exchange_delivery(stage)
