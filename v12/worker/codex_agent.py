@@ -1,4 +1,4 @@
-"""Codex 0.169.0 adapter for declared fresh implementation and review roles.
+"""Codex adapter for declared fresh implementation and review roles.
 
 Arguments/version are grounded in retained inventory. Instruction and home
 preparation use the shared provider policy. Completed invocation evidence is
@@ -10,7 +10,7 @@ import re
 
 from claude_agent import ClaudeAgent, TaskRefusal, UNCLASSIFIED, MAX_PROVIDER_RECORD
 
-CLI_BUILD = "0.169.0"
+from provider_policy.codex import CLI_BUILD, SUPPORTED_BUILDS
 EXEC_COMMANDS = frozenset(("resume", "fork", "review", "help"))
 ARGUMENTS = ("exec", "--dangerously-bypass-approvals-and-sandbox",
              "--ignore-user-config", "--ignore-rules", "--json")
@@ -47,7 +47,7 @@ class CodexAgent(ClaudeAgent):
             provider_policy.validate_execution(selected["contract"]["adapter"], seen.get("role"), seen.get("provider_context"))
         except (ValueError, KeyError, TypeError) as failure:
             raise TaskRefusal("Codex requires its declared fresh execution role") from failure
-        if selected["contract"]["selection"]["cli_build"] != CLI_BUILD:
+        if selected["contract"]["selection"]["cli_build"] not in SUPPORTED_BUILDS:
             raise TaskRefusal("Codex requires its selected exact CLI build")
         return selected
 
@@ -72,7 +72,7 @@ class CodexAgent(ClaudeAgent):
             raise TaskRefusal("Codex requires an explicit bounded model selector")
         import provider_policy
         try:
-            extra = provider_policy.service_tier_arguments(self.provider_program, CLI_BUILD, service_tier)
+            extra = provider_policy.service_tier_arguments(self.provider_program, chosen["cli_build"] if launched else CLI_BUILD, service_tier)
         except ValueError as failure:
             raise TaskRefusal("Codex has no realization for the selected service tier") from failure
         return [self.provider_program, *self.provider_arguments, "--model", model, *extra, prompt]
@@ -103,7 +103,7 @@ class CodexAgent(ClaudeAgent):
 
     def provider_version(self, environment, candidate):
         build = super().provider_version(environment, candidate)
-        if build != CLI_BUILD:
+        if build not in SUPPORTED_BUILDS or (getattr(self, "_seen", None) and build != self._provider_selection()["contract"]["selection"]["cli_build"]):
             raise TaskRefusal("Codex version probe did not establish the selected exact build")
         return build
 

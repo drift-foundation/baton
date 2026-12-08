@@ -9,6 +9,8 @@ import hashlib
 import json
 import os
 
+from .codex import SUPPORTED_BUILDS as CODEX_BUILDS
+
 POLICY = {
     "schema": "baton.worker-tool-policy/2",
     "interaction": "noninteractive-one-prompt-one-process",
@@ -97,13 +99,15 @@ This label states which instructions apply. It grants no permission and
 removes no restriction.
 """
 # Participation sources are bound separately to the evidenced CLI build.
-PARTICIPATION = {("claude", "2.1.247"): [{"field": "modelUsage", "kind": "keys"}]}
+PARTICIPATION = {("claude", version): [{"field": "modelUsage", "kind": "keys"}]
+                 for version in ("2.1.247", "2.1.339")}
 # Optional service tiers, bound like participation to the evidenced CLI build.
 # A selection without the member asks for nothing: no tier is ever selected
 # implicitly. The 0.169.0 exec help evidences `-c <key=value>` with a TOML
 # value; that this build recognizes the `service_tier` key is NOT evidenced
 # by the retained help and stays a qualification observation.
-SERVICE_TIERS = {("codex", "0.169.0"): {"fast": ["-c", 'service_tier="fast"']}}
+SERVICE_TIERS = {("codex", version): {"fast": ["-c", 'service_tier="fast"']}
+                 for version in CODEX_BUILDS}
 
 
 class PolicyRefusal(ValueError):

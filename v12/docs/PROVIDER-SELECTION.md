@@ -25,7 +25,7 @@ A pool's separation class is derived from its selected providers and selectors.
 A selection may carry one optional member, `service_tier`, beside the model.
 `pool compose-worker --service-tier <tier>` sets it. It is accepted only where
 the closed table `provider_policy.SERVICE_TIERS` names it for that provider and
-exact CLI build; today that is `fast` for Codex 0.169.0, which adds exactly
+exact CLI build; today that is `fast` for Codex 0.169.0 and 0.174.0, which adds exactly
 `-c 'service_tier="fast"'` after the model argument and before the prompt.
 Any other value, provider or build refuses. Nothing selects a tier
 automatically, and no tier is a fallback for another.
@@ -212,7 +212,7 @@ The Codex adapter and entry use the shared worker lifecycle, instruction label,
 managed-entry preparation and result metadata. Its argv and version decoder
 are grounded in the retained Codex 0.169.0 offline inventory. Empty prompts,
 leading hyphens and exact exec subcommand words refuse before invocation. The
-version probe must establish 0.169.0 before a turn can start.
+version probe must match the admitted build before a turn can start.
 
 The bound `context_label.roles` is the single role source: Codex serves fresh
 implementation only. Composition, configuration revalidation and the worker
@@ -285,8 +285,7 @@ resume behavior is added. The owner-selected Codex exception uses `baton.model-a
 labelled `configured-model`, with `actual_participation: unknown` and empty
 contributors. It does not reinterpret `/1` records. The host selects this basis
 from the admitted Codex selection; Claude continues to require `/1` participation.
-Only build 0.169.0 is qualified for this observation surface; a consistently
-renamed build such as 0.172.0 still refuses.
+The supported Codex builds are 0.169.0 and 0.174.0. The 0.174.0 CLI emitted the expected JSONL frames in an isolated Docker run against a loopback Responses API fixture. Claude Code 2.1.339 likewise emitted the per-model usage keys against a loopback Messages API fixture. These checks exercise the installed binaries and their output formats. Live authentication and backend behavior require separate evidence.
 
 The adapter captures the actual call vector as a safe invocation receipt in
 `provider.invocation`: argv prefix, exact prompt UTF-8 digest/length, full argv

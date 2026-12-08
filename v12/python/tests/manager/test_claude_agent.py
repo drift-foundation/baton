@@ -2227,7 +2227,7 @@ class TheRecipeIsInspectableWithoutADaemon(unittest.TestCase):
                       if one.strip() and not one.strip().startswith("#")]
 
     def test_the_provider_version_is_pinned(self):
-        self.assertIn("ARG CLAUDE_VERSION=2.1.247", self.lines)
+        self.assertIn("ARG CLAUDE_VERSION=2.1.339", self.lines)
 
     def test_the_entrypoint_is_the_reference_worker_with_the_agent_injected(
             self):

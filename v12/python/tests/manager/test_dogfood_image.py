@@ -37,7 +37,7 @@ ENGINE = "docker"
 
 # W17110's pinned version, which the recipe names and this asks the artefact
 # for. Two places agreeing because they were written from one decision.
-CLAUDE_VERSION = "2.1.247"
+CLAUDE_VERSION = "2.1.339"
 
 
 def reachable(engine):

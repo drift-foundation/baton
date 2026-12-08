@@ -35,6 +35,18 @@ class CodexDraft(unittest.TestCase):
         self.run = mock.Mock(side_effect=AssertionError("provider must not run"))
         self.agent = codex_agent.CodexAgent(run=self.run)
 
+    def test_launched_provider_version_must_match_the_selected_build(self):
+        self.agent._seen = {"role": "implementation"}
+        for selected, measured in (("0.174.0", "0.174.0"), ("0.169.0", "0.174.0"), ("0.174.0", "0.169.0")):
+            with self.subTest(selected=selected, measured=measured), mock.patch.object(
+                    self.agent, "_provider_selection", return_value=delivery(build=selected)), mock.patch.object(
+                    claude_agent.ClaudeAgent, "provider_version", return_value=measured):
+                if selected == measured:
+                    self.assertEqual(self.agent.provider_version({}, "/not-used"), measured)
+                else:
+                    with self.assertRaises(codex_agent.TaskRefusal):
+                        self.agent.provider_version({}, "/not-used")
+
     def test_r1_refuses_before_home_or_runner(self):
         for prompt in ("", " ", "\n", "-", "--help", "-x", "resume", "fork",
                        "review", "help", None, 1, "text\0text"):
@@ -230,7 +242,7 @@ class InventoryAndRecipe(unittest.TestCase):
         self.assertIn("USER 65532:65532", draft)
         install = [line for line in draft if line.startswith("RUN npm")]
         self.assertEqual(len(install), 1)
-        self.assertIn('"@openai/codex@0.169.0"', install[0])
+        self.assertIn('"@openai/codex@0.174.0"', install[0])
         self.assertFalse(any(line.startswith("ARG ") for line in draft))
         copies = [shlex.split(line)[1:] for line in draft if line.startswith("COPY ")]
         prior_copies = [shlex.split(line)[1:] for line in prior if line.startswith("COPY ")]
@@ -394,7 +406,7 @@ class CodexTerminalEvidence(unittest.TestCase):
 
     def test_fixture_identity_and_projection_provenance(self):
         manifest = json.loads((FIXTURES / "turn-provenance.json").read_text())
-        self.assertEqual(manifest["cli_build"], codex_agent.CLI_BUILD)
+        self.assertEqual(manifest["cli_build"], "0.169.0")
         self.assertEqual(manifest["exit_status"], 0)
         self.assertFalse(manifest["participation_evidence"])
         self.assertFalse(manifest["backend_identity_attested"])

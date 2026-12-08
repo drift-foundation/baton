@@ -46,6 +46,7 @@
 # every build in this tree failed when the capture format was added and this
 # file was not widened with it. One file named, not its directory.
 !python/src/baton_v12/verification_context.py
+!python/src/baton_v12/worker_response.py
 
 # Not even inside the two directories above.
 **/__pycache__

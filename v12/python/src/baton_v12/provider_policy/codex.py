@@ -1,12 +1,13 @@
 """Exact-build Codex stdout interpretation shared by worker and host.
 
-Only Codex 0.169.0 is qualified for this observation surface. Reroute negatives
+The supported builds share this observed JSONL frame format. Reroute negatives
 are source-defined error items, not a claim that a live reroute was captured.
 """
 import json
 import re
 
-CLI_BUILD = "0.169.0"
+CLI_BUILD = "0.174.0"
+SUPPORTED_BUILDS = frozenset(("0.169.0", CLI_BUILD))
 MAX_OUTPUT = 1 << 16
 
 def _members(pairs):

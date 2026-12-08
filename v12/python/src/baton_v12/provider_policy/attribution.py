@@ -128,8 +128,8 @@ def diagnostic(value):
         return ("Requested: " + str(value["requested_model"]) + "; basis: configured-model; "
                 + ("Configured model accepted" if acceptable(value) else "Configured model not accepted")
                 + "; actual participation unknown; " + value["reroute_observation"]
-                + ("; surface: Codex 0.169.0 exec --json stdout (complete framed invocation observation required; substantive judgment belongs to independent review)"
-                   if value["selected_cli_build"] == "0.169.0" and value["evidenced_cli_build"] == "0.169.0"
+                + ("; surface: Codex " + value["selected_cli_build"] + " exec --json stdout (complete framed invocation observation required; substantive judgment belongs to independent review)"
+                   if value["selected_cli_build"] in codex.SUPPORTED_BUILDS and value["evidenced_cli_build"] == value["selected_cli_build"]
                    else "; surface: unqualified or unknown CLI build")
                 + "; invocation: adapter-recorded, host-validated; CLI build selected: "
                 + str(value["selected_cli_build"]) + "; CLI build evidenced: "
@@ -220,15 +220,15 @@ def configured_record(delivery, *, phase, evidenced_build, raw, partial, raw_dig
                  and adapter["participation_sources"] == [] and phase in ("implementation", "review", "design"))
     except (ValueError, KeyError, TypeError):
         pass
-    if selected["cli_build"] != codex.CLI_BUILD or evidenced_build != codex.CLI_BUILD:
+    if selected["cli_build"] not in codex.SUPPORTED_BUILDS or evidenced_build != selected["cli_build"]:
         observed = "unknown"
     outcome = ("faulted" if launch_record and (observed == "faulted" or invocation.get("status") != 0) else
                "incomplete" if launch_record and observed == "unclassified" else
                "rerouted" if observed == "rerouted" else
-               "unqualified-build" if selected["cli_build"] != codex.CLI_BUILD else
-               "conflicting" if evidenced_build not in (None, codex.CLI_BUILD) else
+               "unqualified-build" if selected["cli_build"] not in codex.SUPPORTED_BUILDS else
+               "conflicting" if evidenced_build not in (None, selected["cli_build"]) else
                "missing" if invocation is None or evidenced_build is None or not sha(image) or observed != "complete" else
-               "conflicting" if not valid or evidenced_build != codex.CLI_BUILD else "configured-model-accepted")
+               "conflicting" if not valid or evidenced_build != selected["cli_build"] else "configured-model-accepted")
     answer = {"schema": CONFIGURED_SCHEMA, "basis": "configured-model", "attempt_id": delivery["attempt_id"],
               "job_id": delivery["home_identity"]["job_id"], "phase": phase, "provider": "codex",
               "selected_cli_build": selected["cli_build"], "evidenced_cli_build": evidenced_build,
