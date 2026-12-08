@@ -1153,6 +1153,7 @@ def _print_job_outcomes(published, stream):
         return
     qualification = published["state"] + (", canonical" if published["canonical"] else ", noncanonical; outcomes unconfirmed")
     print("Jobs (" + qualification + "):", file=stream)
+    from baton_v12.fault_detail import sentence as fault_sentence
     from baton_v12.job_manager import project_views
     print("Job visibility: " + published["document"].get("archive_filter", "visible"), file=stream)
     jobs = published["document"].get("jobs") or []
@@ -1161,7 +1162,7 @@ def _print_job_outcomes(published, stream):
     if not jobs:
         print("  No Jobs observed" + ("; idle" if published["state"] == "fresh" and published["canonical"] else "; current workload unknown"), file=stream)
     for job in jobs:
-        observed = job_observation.job_view(published["document"], job, labels=project_views.labels(published["document"], job))
+        observed = job_observation.job_view(published["document"], job, fault_sentence=fault_sentence, labels=project_views.labels(published["document"], job))
         print("Job " + observed["job_name"] + " | " + observed["project_name"] + " | " + observed["team_name"] + ": " + observed["labelled_headline"], file=stream)
         if observed["headline_reason"]:
             print("  " + observed["headline_reason"], file=stream)

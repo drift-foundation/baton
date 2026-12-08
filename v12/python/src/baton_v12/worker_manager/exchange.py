@@ -61,6 +61,7 @@ import stat
 from ..contracts import (ContractRefusal, canonical_bytes,
                          check_no_durable_secret, digest, digest_of_bytes)
 from ..contracts.errors import name_value
+from . import fault_detail
 from . import boundaries
 from . import workspaces
 
@@ -212,7 +213,7 @@ def state_document(operation):
 # contract does not describe".
 EVENT_DOCUMENTS = ((RECEIPT_DOCUMENT,)
                    + tuple(f"state-{one}.json" for one in OPERATIONS)
-                   + (TERMINAL_DOCUMENT, ACTIVITY_DOCUMENT, INVOCATION_DOCUMENT, ".invocation.json.tmp", "inbox-fetched.json", ".inbox-fetched.json.tmp"))
+                   + (TERMINAL_DOCUMENT, fault_detail.DOCUMENT, ACTIVITY_DOCUMENT, INVOCATION_DOCUMENT, ".invocation.json.tmp", "inbox-fetched.json", ".inbox-fetched.json.tmp"))
 
 RECEIPT_MEMBERS = ("schema", "session", "attempt_id", "sequence_id",
                    "command_digest", "accepted_at")
@@ -284,7 +285,7 @@ MAX_ACTIVITY_BYTES = 2 ** 53 - 1
 
 # AND THE ENTRY BUDGET THIS DOCUMENT CONSUMES, counted rather than assumed.
 # Four lifecycle documents, activity and invocation documents, and their two
-# staging names -- eight of `MAX_EVENT_ENTRIES`. Overrunning
+# staging names, plus optional fault detail -- nine of `MAX_EVENT_ENTRIES`. Overrunning
 # that budget does not degrade one document: `_foreign` refuses to enumerate
 # the namespace at all, which makes the whole exchange unreadable. That is why
 # the worker's activity publisher may hold exactly one temporary.
@@ -748,7 +749,7 @@ def _read_exact(place, name, *, what):
     return raw
 
 
-def _decoded(raw, name, *, what, members, nested=(), numeric=()):
+def _decoded(raw, name, *, what, members, nested=(), numeric=(), optional=()):
     """One worker-written document, held to its closed member set.
 
     A CLOSED SET, not an allowlist, and every value bounded text. An extra
@@ -763,7 +764,7 @@ def _decoded(raw, name, *, what, members, nested=(), numeric=()):
     if type(document) is not dict:
         _untrusted(f"{what} at {name_value(name)} is one JSON object")
     missing = sorted(one for one in members if one not in document)
-    extra = sorted(one for one in document if one not in members)
+    extra = sorted(one for one in document if one not in members and one not in optional)
     if missing or extra:
         _untrusted(f"{what} at {name_value(name)} is exactly "
                    f"{', '.join(members)}"
@@ -927,7 +928,7 @@ def _command_view(delivery):
             "command_digest": digest_of_bytes(raw)}
 
 
-def _event(delivery, command, name, members, schema, what, nested=()):
+def _event(delivery, command, name, members, schema, what, nested=(), optional=()):
     """One worker document, held to its KIND before anything else about it.
 
     ANSWERS THE DOCUMENT AND THE DIGEST OF THE EXACT BYTES IT WAS READ FROM,
@@ -955,7 +956,7 @@ def _event(delivery, command, name, members, schema, what, nested=()):
     raw = _read_exact(delivery.event_root, name, what=what)
     if raw is None:
         return None
-    document = _decoded(raw, name, what=what, members=members, nested=nested)
+    document = _decoded(raw, name, what=what, members=members, nested=nested, optional=optional)
     if document["schema"] != schema:
         _untrusted(f"{what} at {name_value(name)} says it is "
                    f"{name_value(document['schema'])} and this exchange reads "
@@ -1101,6 +1102,21 @@ def observation(delivery):
                 view["invocation"] = fact
         except ContractRefusal:
             view["invocation"] = None
+    # Optional diagnostics must never invalidate an otherwise readable fault.
+    if view["state"] == "faulted":
+        try:
+            held = _event(delivery, command, fault_detail.DOCUMENT,
+                          fault_detail.MEMBERS, fault_detail.SCHEMA, "worker fault detail", optional=("reason_code", "source"))
+            if held is not None:
+                fact = held[0]
+                if (not fault_detail.valid_detail(fact, delivery.attempt_id)
+                        or fact["fault_code"] != view["terminal"]["fault_code"]
+                        or not any(one["operation"] == fact["operation"] and one["state"] == "faulted" for one in view["states"])):
+                    _untrusted("worker fault detail does not match the failed operation")
+                check_no_durable_secret(fact, what="worker fault detail")
+                view["fault_detail"] = fact
+        except ContractRefusal:
+            view["fault_detail"] = None
     return view
 
 
@@ -1550,6 +1566,18 @@ def discard(root):
 
 # Inbox publications are immutable, host-authored and mounted read-only. Each
 # entry has its own fixed numeric name, so an old cursor can never lose a page.
+def publish_fault_slots(delivery, slots):
+    """Bind only the logical credential names to this attempt's read-only commands."""
+    from .credentials import slot_name
+    document = {"attempt_id": delivery.attempt_id, "slots": sorted(slot_name(slot) for slot in slots)}
+    check_no_durable_secret(document, what="diagnostic slot names")
+    payload = _bytes(document)
+    name = ".fault-slots.json"
+    if not _publish_once(delivery.command_root, name, payload):
+        if _read_exact(delivery.command_root, name, what="fault credential slots") != payload:
+            _refuse("existing fault credential slots disagree with this attempt")
+
+
 def publish_inbox(delivery, page, *, initial=None):
     def publish(name, document):
         payload = canonical_bytes(document)

@@ -562,7 +562,7 @@ def stage_timing(stage, job, observed_at):
     return result
 
 
-def _stage_line(stage, observed_at, job=None):
+def _stage_line(stage, observed_at, job=None, *, fault_sentence=None):
     stage = _mapping(stage)
     interpreted = _attempts(stage, job)
     state = stage.get("state")
@@ -642,6 +642,9 @@ def _stage_line(stage, observed_at, job=None):
     held["position"] = position + "; admission " + held["admission"]
     held["row_position"] = _row_position(position, stage, held, job)
     held["facts"] = _facts(stage, held, observed_at)
+    recorded = recorded_worker_fault(stage, fault_sentence) if fault_sentence else None
+    if recorded:
+        held["facts"].append(recorded)
     held["verifier_details"] = verifier_detail_lines(stage)
     if job and job.get("mode") == "MANUAL":
         if job.get("lifecycle") == "closed" and not stage.get("selected_at"):
@@ -968,6 +971,30 @@ def removal_sentence(stage):
             + json.dumps(removal["reason"], ensure_ascii=True) + ".")
 
 
+def recorded_worker_fault(stage, sentence):
+    attempt = stage.get("attempt_id")
+    if type(attempt) is not str or not attempt:
+        return None
+    diagnostic = _diagnostic(stage, attempt)
+    detail = diagnostic.get("worker_fault") if diagnostic.get("unavailable") is not True else None
+    runtime_id = _mapping(_mapping(diagnostic.get("execution")).get("runtime_id"))
+    if runtime_id.get("known") is True and runtime_id.get("value") != _mapping(stage.get("runtime")).get("runtime_id"):
+        detail = None
+    if detail is None:
+        removal = declared_removal(stage)
+        terminal = _mapping(_mapping(removal).get("terminal"))
+        detail = terminal.get("fault_detail") if terminal.get("ending") == "faulted" else None
+        if type(detail) is dict and detail.get("fault_code") != terminal.get("fault_code"):
+            detail = None
+    if detail is None:
+        exchange = _mapping(stage.get("exchange"))
+        terminal = _mapping(exchange.get("terminal"))
+        detail = exchange.get("fault_detail") if exchange.get("state") == "faulted" and terminal.get("ending") == "faulted" else None
+        if type(detail) is dict and detail.get("fault_code") != terminal.get("fault_code"):
+            detail = None
+    return sentence(detail, attempt)
+
+
 def _reason(stage, state):
     # W386766 R2: an interrupted removal keeps the ordinary account of the attempt and says where it stopped.
     reason, pending = _ordinary_reason(stage, state), _unconfirmed_removal(stage)
@@ -1267,9 +1294,9 @@ def index_status(record, observed):
     return " ".join(words), observed["headline_reason"]
 
 
-def job_view(document, job, *, labels=None):
+def job_view(document, job, *, labels=None, fault_sentence=None):
     """Interpret one Job without I/O; callers supply shared project display labels."""
-    phases = [stage_view(stage, _mapping(document).get("observed_at"), job)
+    phases = [stage_view(stage, _mapping(document).get("observed_at"), job, fault_sentence=fault_sentence)
               for stage in _rows(_mapping(job).get("stages"))]
     count = sum(phase["attempt_count"] for phase in phases if phase["state"] in _STATUS_STAGE_STATES and phase["state"] not in TERMINAL_STATES)
     headline, reason = _job_headline(job, phases)

@@ -1697,6 +1697,17 @@ def _worker_declaration(store, attempt_id):
     return answer
 
 
+def worker_fault_of(store, attempt_id):
+    """Recorded worker failure, independent of a completion or cessation cause."""
+    from . import intake, fault_detail
+    terminal = intake.removal_terminal_of(store, attempt_id=attempt_id)
+    detail = terminal.get("fault_detail") if type(terminal) is dict else None
+    if (not fault_detail.valid_detail(detail, attempt_id) or terminal.get("ending") != "faulted"
+            or any(detail[name] != terminal.get(name) for name in ("fault_code", "sequence_id", "command_digest"))):
+        return None
+    return detail
+
+
 def attempt_failure_cause_of(store, attempt_id):
     """THE COMPOSED TYPED CAUSE, and an explicit `unknown` that names what is absent.
 
@@ -1844,6 +1855,7 @@ def attempt_failure_cause_of(store, attempt_id):
         # the gap this closes -- so the schema is deliberately unmoved and
         # the choice is written down rather than left to be inferred.
         "worker_declaration": _worker_declaration(store, attempt_id),
+        "worker_fault": worker_fault_of(store, attempt_id),
         # EVERY LEAF BELOW IS A WRAPPED SCALAR, which is what makes one shape
         # possible on all three sides. The owners' DOCUMENTS are deliberately
         # not forwarded: a status member that carried somebody else's whole

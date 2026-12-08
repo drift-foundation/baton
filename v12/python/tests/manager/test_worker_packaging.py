@@ -203,6 +203,18 @@ class TheRecipeLayersAreEnoughToImportThePrograms(unittest.TestCase):
                          (0, ""), answer.stdout + answer.stderr)
         return answer.stdout
 
+    def test_every_worker_recipe_imports_the_fault_diagnostic_without_checkout(self):
+        for name in CONTEXT:
+            with self.subTest(recipe=name):
+                root = self.staged(name)
+                if not (root / "baton_worker.py").exists():
+                    continue
+                self.proving(root, """
+import baton_worker, fault_detail
+assert baton_worker.fault_detail is fault_detail
+assert fault_detail.exception_detail(ValueError('publication failed token=private')) == ('ValueError', 'publication failed token=[redacted]')
+""")
+
     def test_the_fresh_recipe_s_layers_import_both_programs(self):
         root = self.staged("Dockerfile.claude")
         self.proving(root, '''

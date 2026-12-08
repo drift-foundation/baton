@@ -787,3 +787,45 @@ class TheWorkerDeclaredEndingIsItsOwnAxis(unittest.TestCase):
         self.assertEqual(
             sorted(attempt_diagnostics.SOURCE_DECLARED_BOUND_SOURCES),
             sorted(owner.DECLARED_BOUND_SOURCES))
+
+
+class PreManifestFaultReadModel(unittest.TestCase):
+    def detail(self, **changes):
+        from baton_v12.worker_manager import fault_detail, exchange
+        return dict(schema=fault_detail.SCHEMA, attempt_id='attempt-1', session='session-1',
+                    sequence_id=exchange.sequence_of('attempt-1'), command_digest='sha256:' + 'a' * 64,
+                    operation='work', operation_id='work:attempt-1', fault_code='agent',
+                    exception_type='ValueError', detail='publication failed [redacted]', **changes)
+
+    def test_old_records_are_unknown_and_new_records_display_the_same_cause(self):
+        from tools import job_observation
+        from baton_v12.worker_manager.fault_detail import sentence
+        old = document(state='exceptional')
+        self.assertIsNone(attempt_diagnostics.report(json.dumps(old).encode())['rows'][0]['worker_fault'])
+        self.assertIsNone(job_observation.recorded_worker_fault(old['jobs'][0]['stages'][0], sentence))
+        current = document(state='exceptional', attempt_diagnostics={'worker_fault': self.detail()})
+        row = attempt_diagnostics.report(json.dumps(current).encode())['rows'][0]
+        self.assertEqual(row['worker_fault']['detail'], 'publication failed [redacted]')
+        self.assertIn('provider/library message: ValueError: "publication failed [redacted]"', job_observation.recorded_worker_fault(current['jobs'][0]['stages'][0], sentence))
+        self.assertIsNone(row['cause'])  # not a fabricated cessation cause
+
+    def test_malformed_wrong_attempt_and_untrusted_detail_are_not_displayed(self):
+        from tools import job_observation
+        from baton_v12.worker_manager.fault_detail import sentence
+        original = self.detail()
+        for held in (None, [], 'private', {}, dict(original, attempt_id='other'),
+                     dict(original, operation_id='work:other'), dict(original, detail='password=private'),
+                     dict(original, detail='private\x1b[31m'), dict(original, detail='output ' * 1000),
+                     dict(original, exception_type='not a class'), dict(original, extra='private')):
+            with self.subTest(held=type(held).__name__):
+                current = document(state='exceptional', attempt_diagnostics={'worker_fault': held})
+                row = attempt_diagnostics.report(json.dumps(current).encode())['rows'][0]
+                self.assertIsNone(row['worker_fault'])
+                self.assertIsNone(job_observation.recorded_worker_fault(current['jobs'][0]['stages'][0], sentence))
+        for held in ([], 'private', {'schema': 'unsupported', 'attempt_id': 'attempt-1', 'worker_fault': original},
+                     {'schema': attempt_diagnostics.SOURCE_DIAGNOSTIC_SCHEMA, 'attempt_id': 'attempt-1', 'unavailable': True, 'worker_fault': original},
+                     {'schema': attempt_diagnostics.SOURCE_DIAGNOSTIC_SCHEMA, 'attempt_id': 'other', 'worker_fault': original}):
+            current = document(state='exceptional')
+            current['jobs'][0]['stages'][0]['attempt_diagnostics'] = held
+            self.assertIsNone(attempt_diagnostics.report(json.dumps(current).encode())['rows'][0]['worker_fault'])
+            self.assertIsNone(job_observation.recorded_worker_fault(current['jobs'][0]['stages'][0], sentence))

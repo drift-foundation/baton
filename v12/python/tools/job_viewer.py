@@ -42,6 +42,7 @@ import sys
 import time
 
 from baton_v12.job_manager import documents, project_views, work_views, job_archive
+from baton_v12.fault_detail import sentence as fault_sentence
 from tools import job_observation
 from tools.job_observation import _elapsed, _instant, _duration, _activity, _stage_line, _reason, _live_episode, _allocated, MAX_ACTIVITY_BYTES, MAX_INSTANT_TEXT, ALLOCATION_FIELDS
 
@@ -285,7 +286,7 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
     observed_at = snapshot.observed_at
     for job in jobs:
         lines.append("")
-        observed = job_observation.job_view(snapshot.document, job, labels=project_views.labels(snapshot.document, job))
+        observed = job_observation.job_view(snapshot.document, job, fault_sentence=fault_sentence, labels=project_views.labels(snapshot.document, job))
         held = next((stage.get("work_id") for stage in (job.get("stages") or ())
                      if isinstance(stage, dict)), None)
         front = (displays[held] + " ") if displays.get(held) else ""
@@ -385,7 +386,7 @@ def render_detail(snapshot, job_id, *, now, wall_now=None,
                 + "; it holds "
                 + (", ".join(repr(one.get("job_id"))
                              for one in snapshot.jobs()) or "nothing"))
-    observed = job_observation.job_view(snapshot.document, job, labels=project_views.labels(snapshot.document, job))
+    observed = job_observation.job_view(snapshot.document, job, fault_sentence=fault_sentence, labels=project_views.labels(snapshot.document, job))
     held = next((stage.get("work_id") for stage in (job.get("stages") or ())
                  if isinstance(stage, dict)), None)
     display = next((work.get("display_id") for work in snapshot.document.get("works", [])
