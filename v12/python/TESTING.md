@@ -511,3 +511,15 @@ the interpreter, validator and measured duration. Groups: `job_manager`,
 `manager-pure`, `tools-pure`; the new module `tests.tools.test_worker_resource_caps`
 has one parallel registry entry. See [WORKER-RESOURCE-CAPS.md](WORKER-RESOURCE-CAPS.md)
 for configuration, compatibility and installed-pool rollout.
+
+### Work carry design audit
+
+`sh v12/python/verify-work-carry-design.sh` is a static audit of
+[`WORK-CARRY.md`](../docs/WORK-CARRY.md), using the worker's Python standard library.
+It checks requirement coverage, document references and illustrative transition
+traces, and prints a JSON ledger with input hashes and measured duration. Its
+counts are design checks, not production behavioral tests. It uses no stores,
+Git mutations, engine or provider. No test group or execution registry is changed.
+The design lists proposed implementation regressions separately; those will use
+the prepared interpreter and focused recipes above. Independent design review
+and owner selection must precede implementation.
