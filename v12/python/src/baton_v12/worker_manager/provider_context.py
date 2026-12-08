@@ -30,7 +30,7 @@ INVOCATION_KIND = "provider-context.invocation"
 DELIVERY_SCHEMA = "baton.provider-context-delivery/1"
 DELIVERY_MEMBERS = ("schema", "context_id", "use_id", "invocation_id", "attempt_id", "generation", "generation_digest", "mode", "conversation_id", "profile_digest", "delivery_digest", "invocation_binding_digest", "task_digest", "prompt_digest", "argv_digest", "cli_build", "model", "reported_model", "argv_policy_digest", "environment_policy_digest")
 ARGV_POLICY = {"program": "claude", "arguments": ["--print", "--dangerously-skip-permissions", "--output-format", "json"], "open": "--session-id", "restore": "--resume"}
-ENVIRONMENT_POLICY = {"cwd": "/output", "home": "/run/baton/context/home", "keys": ["HOME", "PATH", "PYTHONPYCACHEPREFIX", "TMPDIR", "XDG_CACHE_HOME"], "ephemera": "fresh-per-child"}
+ENVIRONMENT_POLICY = {"cwd": "/output", "home": "/run/baton/context/home", "keys": ["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "HOME", "PATH", "PYTHONPYCACHEPREFIX", "TMPDIR", "XDG_CACHE_HOME"], "ephemera": "fresh-per-child", "fixed": {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}}
 REASONS = frozenset(("runtime-unknown", "invocation-unknown", "receipt-invalid", "custody-invalid", "generation-damaged", "retired"))
 _ACTION_KEYS = {
     "admit": ("identity", "attempt_id", "writer_id", "assignment", "stage_id", "episode", "profile_digest", "job_digest", "limits_digest", "repo_pin", "source_pin", "input_digest", "policy_digest", "generation", "conversation_id", "mode", "predecessor", "qualification_run"),

@@ -181,7 +181,8 @@ class TheContextEnvironmentRemainsPrivate(unittest.TestCase):
         with mock.patch.object(ClaudeAgent, "_verify", verify):
             held = self.case.implemented()
         provider = self.case.actual_environments[0]
-        self.assertEqual(set(provider), {"HOME", "PATH", "TMPDIR", "XDG_CACHE_HOME", "PYTHONPYCACHEPREFIX"})
+        self.assertEqual(set(provider), {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "HOME", "PATH", "TMPDIR", "XDG_CACHE_HOME", "PYTHONPYCACHEPREFIX"})
+        self.assertEqual(provider["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1")
         self.assertEqual(len(captured), 1)
         self.assertNotEqual(provider["HOME"], captured[0]["HOME"])
         self.assertFalse(captured[0]["HOME"].startswith(str(self.case.context_root)))
@@ -904,9 +905,10 @@ class TheProviderArgvAndEnvironmentAreClosed(AdapterCase):
         # decision fails here; what this case has always proved -- that
         # `os.environ` is not forwarded -- is the assertion below it.
         self.assertEqual(sorted(options["env"]),
-                         ["HOME", "PATH", "PYTHONPYCACHEPREFIX", "TMPDIR",
-                          "XDG_CACHE_HOME"])
+                         ["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "HOME", "PATH",
+                          "PYTHONPYCACHEPREFIX", "TMPDIR", "XDG_CACHE_HOME"])
         self.assertNotIn("ANTHROPIC_API_KEY", options["env"])
+        self.assertEqual(options["env"]["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1")
 
     def test_the_provider_runs_in_the_workspace_copy_and_not_the_source(self):
         """W71917 MOVED THE COPY, AND NOT THE RULE.

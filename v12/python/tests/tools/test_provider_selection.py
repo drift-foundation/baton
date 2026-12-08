@@ -224,6 +224,11 @@ class SelectedCase(SelectedBase):
         self.assertEqual(len(set(calls)), 1)
         self.assertEqual(model_attribution.assessment_of(held.control, held.review)['outcome'], 'matched')
         self.assertIn('response file is missing', self.turns()[-1][-1])
+        self.assertGreaterEqual(len(self.environments), 3)  # implementation, review, repair
+        for environment in self.environments:
+            self.assertEqual(environment["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1")
+        self.assertEqual(self.config["provider_contract"]["adapter"]["environment_policy"]["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1")
+        self.assertNotIn("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", policy.REALIZATIONS["codex"]["environment"])
 
     def test_rotated_current_credential_on_same_job_home_and_review_launch(self):
         """Production composition with simulated engine/provider, no engine proof."""

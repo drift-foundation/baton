@@ -561,3 +561,21 @@ an interrupted admission, and delivers the replacement to the worker. The test
 registers its template and result descriptor as fixture data; production code
 contains no branch for that phase name. This proof covers development contracts;
 it does not establish research or integration retry support.
+
+### Claude foreground verification smoke
+
+`sh v12/python/verify-claude-foreground.sh` exercises the Dockerfile-installed
+worker entry and real adapter using a scripted Claude process. It checks the
+effective `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` environment on initial and
+response-repair turns, concurrent verification joined before control returns,
+and verification completion before response publication and worker handoff. A
+negative control detects early return without the flag. This models CLI switch
+semantics; it is not live Claude or Docker qualification. Existing invocation
+deadlines and foreground parallel execution are preserved. The focused groups
+are `manager-pure` and `tools-pure`; tests extend existing registered modules.
+`BATON_CLAUDE_FOREGROUND_SUMMARY` retains the ledger and source identities.
+
+This changes the worker adapter policy. Rollout uses `upgrade-runtime
+--worker-images` with the selected rebuilt worker images; a host-only runtime
+upgrade does not install the changed adapter. No field deployment is performed
+by this check. Repair-marker isolation is a separate issue.

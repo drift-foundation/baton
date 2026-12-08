@@ -18,6 +18,8 @@ def simulated(policy, *, home=None):
         "after_permissions": ["--ignore-user-config", "--ignore-rules", "--json"]}
     realization["tool_permission"] = ["--dangerously-bypass-approvals-and-sandbox"]
     realization["credentials"] = {"mode": "seeded-retained", "path": "fixture/credential"}
+    # This synthetic Codex policy must not inherit Claude-only CLI settings.
+    realization["environment"] = deepcopy(policy.ENVIRONMENT)
     with ExitStack() as stack:
         stack.enter_context(mock.patch.dict(policy.REALIZATIONS, {"codex": realization}))
         stack.enter_context(mock.patch.dict(policy.MANAGED, {

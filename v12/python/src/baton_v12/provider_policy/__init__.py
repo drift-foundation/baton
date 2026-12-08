@@ -36,7 +36,7 @@ REALIZATIONS = {
         "provider_sandbox": "container",
         "user_configuration": "private-home-managed-worker-instructions",
         "credentials": {"mode": "mounted-readonly", "path": ".claude/.credentials.json"},
-        "environment": ENVIRONMENT,
+        "environment": dict(ENVIRONMENT, CLAUDE_CODE_DISABLE_BACKGROUND_TASKS="1"),
         "ephemera": "fresh-scratch-roots",
         "model_substitution": {"selector_argument": "--model", "fallback": None},
     },
