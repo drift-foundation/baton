@@ -14,6 +14,7 @@ step is rerun to continue; and the converted store is the source's rows, rowids,
 receipts and dependency answers, plus reconciled admission lineage.
 """
 import errno
+from contextlib import closing
 import hashlib
 import io
 import json
@@ -744,3 +745,151 @@ class TheConverterIsBoundToTheFormatsItWasWrittenFor(unittest.TestCase):
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
+
+
+class AuthorityCutover(Fixture):
+    """Stopped installed dispatcher; optionally use a pinned old-build export."""
+    def setUp(self):
+        super().setUp()
+        import subprocess
+        from baton_v12.authority import Authority
+        self.authority_path = self.places["authority_store"]
+        base = os.environ.get("BATON_TEST_AUTHORITY_BASE")
+        if base:
+            subprocess.run([sys.executable, "-c",
+                "from baton_v12.authority import Authority; import sys\n"
+                "with Authority.create(sys.argv[1], authority_uuid=sys.argv[2]) as a:\n"
+                " a.create_work('0000000a-W99','impl',operation_id='original')",
+                self.authority_path, UUID], cwd=base,
+                env=dict(os.environ, PYTHONPATH=str(Path(base) / "src")), check=True)
+        else:
+            with Authority.create(self.authority_path, authority_uuid=UUID) as authority:
+                authority.create_work("0000000a-W99", "impl", operation_id="original")
+            with closing(sqlite3.connect(self.authority_path, isolation_level=None)) as connection:
+                connection.execute("DROP TABLE admission_permits")
+                connection.execute("UPDATE meta SET value='7' WHERE key='schema_version'")
+        self.original = Path(self.authority_path).read_bytes()
+        import datetime
+        self.authority_status = str(self.root / "authority-settled.json")
+        status = dict(self.settled_document, observed_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+        Path(self.authority_status).write_text(json.dumps(status))
+        from tools import authority_conversion
+        self.authority_names = authority_conversion.names(self.authority_path)
+
+    def command(self, step):
+        stream = io.StringIO()
+        original = stack.main
+        with mock.patch.object(stack, "main", side_effect=lambda argv: original(argv, stream=stream)):
+            result = stack_command.main(["authority-store", "--instance", self.places["instance"], step]
+                                        + (["--settled-status", self.authority_status] if step == "convert" else []))
+        return result, stream.getvalue()
+
+    def steps(self):
+        for step in ("convert", "verify", "cutover"):
+            result, output = self.command(step)
+            self.assertEqual(result, 0, output)
+
+    def test_installed_steps_replay_restart_and_original_receipt(self):
+        from baton_v12.authority import Authority
+        for step in ("convert", "verify", "cutover", "cutover", "show"):
+            result, output = self.command(step)
+            self.assertEqual(result, 0, output)
+        self.assertEqual(Path(self.authority_names["retired"]).read_bytes(), self.original)
+        with Authority.open(self.authority_path, expected_authority_uuid=UUID) as authority:
+            receipt = authority.create_work("0000000a-W99", "impl", operation_id="original")
+            self.assertEqual(receipt["work_id"], "0000000a-W99")
+        # Job conversion follows Authority conversion, retaining schema-17 source.
+        for step in ("convert", "verify", "cutover"):
+            self.run_step(step)
+
+    def test_refuses_unverified_changed_source_and_target(self):
+        self.assertEqual(self.command("convert")[0], 0)
+        self.assertEqual(self.command("cutover")[0], 2)
+        self.assertEqual(self.command("verify")[0], 0)
+        target = Path(self.authority_names["converted"])
+        with target.open("ab") as writing:
+            writing.write(b"changed")
+        self.assertEqual(self.command("cutover")[0], 2)
+        self.assertEqual(Path(self.authority_path).read_bytes(), self.original)
+
+    def test_changed_source_refuses_replay(self):
+        self.assertEqual(self.command("convert")[0], 0)
+        with closing(sqlite3.connect(self.authority_path, isolation_level=None)) as connection:
+            connection.execute("UPDATE meta SET value='changed' WHERE key='schema_version'")
+        self.assertEqual(self.command("convert")[0], 2)
+        self.assertEqual(self.command("verify")[0], 2)
+        self.assertEqual(self.command("cutover")[0], 2)
+
+    def test_wrong_instance_and_live_or_unknown_supervisor_refuse(self):
+        with mock.patch.object(stack, "ownership", return_value=stack.LIVE):
+            self.assertEqual(self.command("convert")[0], 2)
+        with mock.patch.object(stack, "ownership", return_value=stack.UNKNOWN):
+            self.assertEqual(self.command("convert")[0], 2)
+        with closing(sqlite3.connect(self.authority_path, isolation_level=None)) as connection:
+            connection.execute("UPDATE meta SET value=? WHERE key='authority_uuid'", ("b" * 32,))
+        self.assertEqual(self.command("convert")[0], 2)
+
+    def test_api_writer_refuses(self):
+        connection = sqlite3.connect(self.authority_path)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            self.assertEqual(self.command("convert")[0], 2)
+        finally:
+            connection.close()
+        self.assertEqual(Path(self.authority_path).read_bytes(), self.original)
+
+    def test_interrupted_preparation_replays(self):
+        from tools import admission_conversion
+        real = admission_conversion.convert
+        def interrupted(*args, **kwargs):
+            real(*args, **kwargs)
+            raise OSError("interrupted copy")
+        with mock.patch.object(admission_conversion, "convert", side_effect=interrupted):
+            self.assertEqual(self.command("convert")[0], 2)
+        self.steps()
+
+    def test_interrupted_atomic_cutover_replays(self):
+        from tools import authority_conversion
+        self.assertEqual(self.command("convert")[0], 0)
+        self.assertEqual(self.command("verify")[0], 0)
+        real = os.replace
+        def interrupted(source, target):
+            real(source, target)
+            if str(target) == self.authority_path:
+                raise OSError("interrupted after replace")
+        with mock.patch.object(authority_conversion.os, "replace", side_effect=interrupted):
+            self.assertEqual(self.command("cutover")[0], 2)
+        self.assertEqual(self.command("cutover")[0], 0)
+        self.assertEqual(Path(self.authority_names["retired"]).read_bytes(), self.original)
+
+    def test_process_entrypoint_restarts_between_steps(self):
+        import subprocess
+        command = os.environ.get("BATON_TEST_AUTHORITY_COMMAND")
+        prefix = [command] if command else [sys.executable, "-m", "tools.stack_command"]
+        for step in ("convert", "convert", "verify", "verify", "cutover", "cutover", "show"):
+            result = subprocess.run(prefix + ["authority-store", "--instance", self.places["instance"], step]
+                                    + (["--settled-status", self.authority_status] if step == "convert" else []),
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('"from_version": 7', result.stdout)
+        self.assertEqual(Path(self.authority_names["retired"]).read_bytes(), self.original)
+
+    def test_changed_settled_status_refuses(self):
+        self.assertEqual(self.command("convert")[0], 0)
+        Path(self.authority_status).write_text("{}")
+        self.assertEqual(self.command("verify")[0], 2)
+        self.assertEqual(self.command("cutover")[0], 2)
+
+    def test_unsettled_or_stale_status_refuses(self):
+        status = json.loads(Path(self.authority_status).read_text())
+        status["jobs"] = [{"stages": [{"stage_id": "active", "state": "running"}]}]
+        Path(self.authority_status).write_text(json.dumps(status))
+        result, output = self.command("convert")
+        self.assertEqual(result, 2)
+        self.assertIn("not settled", output)
+        status["jobs"] = []
+        status["observed_at"] = "2000-01-01T00:00:00Z"
+        Path(self.authority_status).write_text(json.dumps(status))
+        result, output = self.command("convert")
+        self.assertEqual(result, 2)
+        self.assertIn("changed after", output)

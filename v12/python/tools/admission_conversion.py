@@ -1,4 +1,4 @@
-"""Offline Authority 8 -> 9 copy; never an implicit opener or Job-store converter.
+"""Offline Authority 7 -> 9 copy; never an implicit opener or Job-store converter.
 
 The installed caller must own a stopped instance. This produces and verifies a
 separate file, preserving source access and every historical row/receipt.
@@ -32,8 +32,8 @@ def convert(source, destination, *, kind):
         added = {"admission_permits"}
         source_shape = {key: value for key, value in target_shape.items() if key not in added}
         meta = dict(reading.execute("SELECT key,value FROM meta"))
-        if schema.SCHEMA_VERSION != 9 or meta.get("store_kind") != schema.STORE_KIND or meta.get("schema_version") != "8":
-            raise ValueError("conversion requires Authority format 8 and a format-9 build")
+        if schema.SCHEMA_VERSION != 9 or meta.get("store_kind") != schema.STORE_KIND or meta.get("schema_version") != "7":
+            raise ValueError("conversion requires Authority format 7 and a format-9 build")
         if JobStore._schema_shape(reading) != source_shape or reading.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise ValueError("source Authority has an unsupported shape or failed integrity")
         original, _ = preservation._contents(reading)
@@ -62,11 +62,11 @@ def convert(source, destination, *, kind):
         if preservation._files(str(source)) != source_files or preservation._access(source) != access or preservation._access(destination) != access:
             raise ValueError("source or access changed during conversion; output is not eligible")
         preservation._fsync(destination)
-        preservation._fsync_directory(destination.parent)
+        preservation._fsync_directory(destination)
     finally:
         reading.close()
         model.close()
-    return dict(kind=kind, from_version=8, to_version=9, source=str(source), destination=str(destination),
+    return dict(kind=kind, from_version=7, to_version=9, source=str(source), destination=str(destination),
                 source_files=source_files, destination_sha256=preservation._sha256(destination), access=access,
                 verification="every historical row and rowid retained; current shape and integrity verified")
 

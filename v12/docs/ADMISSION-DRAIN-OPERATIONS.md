@@ -105,31 +105,45 @@ The current formats are Authority 9 and Job store 18. Existing-format conversion
 is explicit and stopped; ordinary store opening never migrates data. Preserve the
 old engine's settled status, stores, sidecars and conversion evidence.
 
-The installed Job-store sequence remains:
+Run this sequence as the instance service owner. Stop the old stack and all
+external API writers, then obtain the old build's complete settled status.
+Use the new build for conversion, in Authority-then-Job-store order:
 
 ```sh
-baton-v12-stack --instance /instance/instance.json job-store convert --settled-status /evidence/settled-status.json
-baton-v12-stack --instance /instance/instance.json job-store verify
-baton-v12-stack --instance /instance/instance.json job-store cutover
+/instance/distro/baton-v12-stack stop --instance /instance/instance.json
+/instance/distro/baton-v12-stack status --instance /instance/instance.json --json --archive all > /evidence/settled-status.json
+/new-build/baton-v12-stack authority-store --instance /instance/instance.json convert --settled-status /evidence/settled-status.json
+/new-build/baton-v12-stack authority-store --instance /instance/instance.json verify
+/new-build/baton-v12-stack authority-store --instance /instance/instance.json cutover
+/new-build/baton-v12-stack job-store --instance /instance/instance.json convert --settled-status /evidence/settled-status.json
+/new-build/baton-v12-stack job-store --instance /instance/instance.json verify
+/new-build/baton-v12-stack job-store --instance /instance/instance.json cutover
+/new-build/baton-v12-stack upgrade-runtime --instance /instance/instance.json --distro /new-build
+/instance/distro/baton-v12-stack start --instance /instance/instance.json
 ```
 
-The 17-to-18 converter copies and verifies historical rows and rowids, derives
-historical MANUAL lineage only from committed create receipts, preserves access
-metadata and uses verified atomic cutover. It retains the source as schema 17.
-The prior 16-to-17 converter is retained in
-`python/release-records/job-store-conversion-16-17.py`; it is not a runtime fallback.
+Proceed only when each command succeeds. The 17-to-18 converter copies and
+verifies historical rows and rowids, derives historical MANUAL lineage only
+from committed create receipts, preserves access metadata and uses verified
+atomic cutover. It retains the source as schema 17. The prior 16-to-17 converter
+is retained in `python/release-records/job-store-conversion-16-17.py`; it is not
+a runtime fallback.
 
-Authority conversion uses the prepared new-build interpreter from `v12/python`:
-
-```sh
-python -m tools.admission_conversion --instance /instance/instance.json --destination /evidence/authority-schema-9.sqlite3
-```
-
-It requires the stopped instance lock, copies schema 8 to a separate destination,
-checks every original row and rowid plus schema/integrity and access metadata,
-and reports the source and destination digests. It leaves the source untouched.
-This command produces a verified conversion copy; it does not select deployment
-or replace the running Authority. Retain its JSON report with the copy and source.
+Authority conversion carries production schema 7 to 9. Stop the old stack and
+all external API writers first; retain its complete settled status for the Job
+conversion. The commands hold the stack admission lock and a SQLite writer
+reservation, refuse live/unknown supervisor ownership and nonempty journals,
+and bind the explicit selector and Authority UUID. The old build’s complete
+settled status must postdate the last Authority write and show no unresolved
+runtime or preparation; its exact bytes remain bound through cutover. Conversion records and the
+original `authority.sqlite3.schema-7` remain beside the store. Each step can be
+repeated after interruption; changed source, access or converted bytes refuse.
+Verify checks every historical row and rowid, current schema, integrity and the
+new Authority reader. Cutover atomically replaces the store only after verification.
+The retained original is evidence, not a downgrade path. No execution-account
+privilege is added. After Authority cutover, run Job-store 17-to-18 convert,
+verify and cutover with the retained old-build status, then upgrade-runtime and
+start. Never start between the two conversions.
 
 The packet composer accepts these same fields as `compose.admission` in its
 owner selections (including installed `next_run` slot selections). It copies

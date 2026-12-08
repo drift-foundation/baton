@@ -61,7 +61,7 @@ class ResourceCaps(fixtures.JobManagerCase):
         resolved = self.resolve(asked)
         document = templates.submission_for_admission(resolved)
         store = self.store()
-        receipt = submission.submit(store, document)
+        receipt = fixtures.admitted_submit(store, document)
         first, context = self.vector_for(store, "implementation")
         self.assertEqual(first, ("1.5", 3 * 1024**3))
         self.assertEqual(self.vector_for(store, "review")[0], ("0.5", 1024**3))
@@ -69,7 +69,7 @@ class ResourceCaps(fixtures.JobManagerCase):
         store.close()
         store = self.store("reopened")
         with patch.object(worker_resources, "DEFAULT", {"cpu_millis": 4000, "memory_bytes": 8 * 1024**3}):
-            self.assertEqual(submission.submit(store, document), receipt)
+            self.assertEqual(fixtures.admitted_submit(store, document), receipt)
             repeated, repeated_context = self.vector_for(store, "implementation")
             self.assertEqual(repeated, first)
             self.assertEqual(repeated_context, context)
@@ -84,10 +84,10 @@ class ResourceCaps(fixtures.JobManagerCase):
                 if generation < 3:
                     document["jobs"][0].pop("execution_limits", None)
                 with patch.object(execution_limits, "CURRENT_GENERATION", generation):
-                    receipt = submission.submit(store, document)
+                    receipt = fixtures.admitted_submit(store, document)
                 store.close()
                 store = self.store("restart")
-                self.assertEqual(submission.submit(store, document), receipt)
+                self.assertEqual(fixtures.admitted_submit(store, document), receipt)
                 vector, context = self.vector_for(store, "implementation")
                 self.assertEqual(vector, ("2", (4 if generation == 3 else 2) * 1024**3))
                 self.assertEqual(context["execution_limits"]["compatibility_generation"], generation)
@@ -111,7 +111,7 @@ class ResourceCaps(fixtures.JobManagerCase):
                 "review": {"cpu_millis": 1000, "memory_bytes": 2 * 1024**3}}}})
         held = templates.resolve(request, configuration=config)
         store = self.store()
-        submission.submit(store, templates.submission_for_admission(held))
+        fixtures.admitted_submit(store, templates.submission_for_admission(held))
         self.assertEqual(self.vector_for(store, "design-review")[0], ("0.25", 1024**3))
         self.assertEqual(self.vector_for(store, "review")[0], ("1", 2 * 1024**3))
 
@@ -129,20 +129,20 @@ class ResourceCaps(fixtures.JobManagerCase):
         bound = {"cpu_millis": 6000, "memory_bytes": 8 * 1024**3}
         held = self.resolve({"implementation": {"cpu_millis": 4500, "memory_bytes": 6 * 1024**3}, "review": {"cpu_millis": 250}}, bound)
         store = self.store()
-        submission.submit(store, templates.submission_for_admission(held))
+        fixtures.admitted_submit(store, templates.submission_for_admission(held))
         self.assertEqual(self.vector_for(store, "implementation")[0], ("4.5", 6 * 1024**3))
         self.assertEqual(self.vector_for(store, "review")[0], ("0.25", 4 * 1024**3))
         forged = copy.deepcopy(held["submission"])
         forged["jobs"][0]["execution_limits"]["worker_resources"]["implementation"]["cpu_millis"] = 6001
         self.job_path = os.path.join(self.root, "refusal.sqlite3")
         empty = self.store()
-        with self.assertRaises(ContractRefusal):
-            submission.submit(empty, forged)
+        with self.assertRaisesRegex(ContractRefusal, "worker cpu_millis exceeds profile ceiling 6000"):
+            fixtures.admitted_submit(empty, forged)
         self.assertEqual(submission.job_rows(empty), [])
 
     def test_changed_pool_ceiling_refuses_launch_but_keeps_recovery_adapter(self):
         store = self.store()
-        submission.submit(store, templates.submission_for_admission(self.resolve()))
+        fixtures.admitted_submit(store, templates.submission_for_admission(self.resolve()))
         with self.assertRaisesRegex(ContractRefusal, "exceeds profile ceiling"):
             self.vector_for(store, "implementation", {"cpu_millis": 1000, "memory_bytes": 2 * 1024**3})
         self.assertEqual(self.last_engine.vectors, [])

@@ -300,6 +300,7 @@ COMMANDS = {
     # instance, run from the NEW runtime before `upgrade-runtime`:
     # `job-store --instance X convert|verify|cutover|show`.
     "job-store": _stack("job-store"),
+    "authority-store": _stack("authority-store"),
     "manager": _manager, "view": _view, "logs": _logs,
     # THE CANONICAL RECORD SURFACE. W321688; read-only verbs take a read-only
     # authority handle, so asking a serving deployment where a record lives

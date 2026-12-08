@@ -773,7 +773,7 @@ class RestartRetention(DocumentAcceptance):
             receipt = authority.create_work("0000000a-W99", "impl", operation_id="original")
         with sqlite3.connect(source) as connection:
             connection.execute("DROP TABLE admission_permits")
-            connection.execute("UPDATE meta SET value='8' WHERE key='schema_version'")
+            connection.execute("UPDATE meta SET value='7' WHERE key='schema_version'")
         before = source.read_bytes()
         admission_conversion.convert(source, destination, kind="authority")
         self.assertEqual(source.read_bytes(), before)

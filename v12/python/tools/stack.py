@@ -1543,6 +1543,11 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
                            "build after `stop`")
     for name in ("verify", "cutover", "show"):
         steps.add_parser(name)
+    authority_converting = commands.add_parser("authority-store", help="stopped Authority schema 7 to 9 conversion")
+    authority_steps = authority_converting.add_subparsers(dest="step", required=True)
+    authority_steps.add_parser("convert").add_argument("--settled-status", required=True)
+    for name in ("verify", "cutover", "show"):
+        authority_steps.add_parser(name)
     watching = commands.add_parser("monitor")
     watching.add_argument("--todo", action="store_true", help="show open MANUAL Jobs")
     watching.add_argument("--snapshot", action="store_true", help="explicitly replay the publisher file instead of the durable read")
@@ -1576,6 +1581,20 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
                                            stream=stream)
         except (runtime_upgrade.UpgradeRefusal, instances.InstanceRefusal,
                 StackRefusal) as refusal:
+            print("refused: " + str(refusal), file=stream)
+            return 2
+    if taken.command == "authority-store":
+        from tools import authority_conversion, instance as instances
+        import sqlite3
+        if not taken.instance:
+            print("refused: authority-store requires --instance", file=stream)
+            return 2
+        try:
+            if taken.step == "convert":
+                return authority_conversion.convert(taken.instance, taken.settled_status, stream=stream)
+            return getattr(authority_conversion, taken.step)(taken.instance, stream=stream)
+        except (authority_conversion.ConversionRefusal, instances.InstanceRefusal,
+                StackRefusal, ValueError, OSError, sqlite3.Error) as refusal:
             print("refused: " + str(refusal), file=stream)
             return 2
     if taken.command == "job-store":
