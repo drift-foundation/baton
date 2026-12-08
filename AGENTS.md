@@ -277,6 +277,17 @@ for stale claims instead of deleting history or reimplementing fixes. Discovery
 is role-neutral and recursive; filing a defect does not silently interrupt the
 current serial item. Human/reviewer own formal priority/enrichment by default.
 
+Reviewers own convergence, not only correctness. Before findings or a reply, read
+the earlier requests, replies and review rounds. When implementation bounces back
+on a similar question or defect class a second time, stop answering case by case
+and change tactics: state the general rule or acceptance shape covering the class
+so the implementer classifies further cases itself; sharpen feedback (minimal
+repro, exact required change, positive/negative examples); propose decomposition
+or a return to design; or escalate to the owner with the blocking decision and
+options. Say which tactic was chosen and why. Count rounds per Job; a new ruling
+or change of tactics does not reset the count. From the fourth round on, every
+further bounce goes to the owner immediately.
+
 Reviewers proactively assess decomposition at assignment start and when repeated
 handoffs fail to converge. Split distinct independently deliverable outcomes;
 keep tightly coupled correction together. Pin rationale, finite outcomes, exact
