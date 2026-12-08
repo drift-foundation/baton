@@ -2820,5 +2820,6 @@ class TheDeclaredVOCABULARIESAreTheirOwnersOwn(unittest.TestCase):
 
         self.assertEqual(sorted(failure_cause.RETAINED_RESULT_SCHEMAS),
                          sorted((verification_context.LEGACY_PROPOSAL,
-                                 verification_context.PROPOSAL_SCHEMA)))
+                                 verification_context.PROPOSAL_SCHEMA,
+                                 self.worker_constants()[0]["MANAGED_LINE_RESULT_SCHEMA"])))
         self.assertEqual(failure_cause.RETAINED_RESULT_PATH, RESULT_DOCUMENT)

@@ -25,6 +25,8 @@ names = ["tests.manager.test_claude_agent.AgentGitHistory",
          "tests.manager.test_claude_agent.TheDeclaredObjectsResolveForAStrangerHoldingOnlyTheBase",
          "tests.manager.test_claude_agent.ThePreparedLineRefusesWhatItCannotAccountFor",
          "tests.tools.test_native_handoffs.PreManifestFaultSettlement",
+         "tests.manager.test_attempt_failure_cause.TheDeclaredVOCABULARIESAreTheirOwnersOwn",
+         "tests.tools.test_provider_selection.SelectedHandoffCase",
          "tests.job_manager.test_job_integration.NativeIntegrationProof"]
 loaded = unittest.TestLoader().loadTestsFromNames(names)
 ids = [test.id() for test in parallel_test.iterate(loaded)]

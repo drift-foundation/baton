@@ -461,6 +461,7 @@ BUNDLE = "objects.bundle"
 # commit now. The existing readers of `/1` consume that tree, so the version is
 # what keeps them reading the shape they were written for.
 LINE_RESULT_SCHEMA = "baton.dogfood-proposal/2"
+MANAGED_LINE_RESULT_SCHEMA = "baton.dogfood-proposal/4"
 
 # THE WORKER-OWNED CLAIM, and its namespace. `result_metadata` is the frozen
 # schema's opaque per-output extension point; `baton_worker` carries it without
@@ -2756,7 +2757,7 @@ class ClaudeAgent:
                     record = _context_result(record, verification, observation,
                                              source_entries=None)
                 if managed_verification:
-                    record["schema"] = "baton.dogfood-proposal/4"
+                    record["schema"] = MANAGED_LINE_RESULT_SCHEMA
                     record["candidate_changed"] = list(observation["changed"])
                     record["candidate_removed"] = list(observation["removed"])
                     record["verification"] = {"state": "pending", "argv": list(task["verification"])}
