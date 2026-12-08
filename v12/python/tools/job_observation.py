@@ -642,6 +642,9 @@ def _stage_line(stage, observed_at, job=None):
     held["position"] = position + "; admission " + held["admission"]
     held["row_position"] = _row_position(position, stage, held, job)
     held["facts"] = _facts(stage, held, observed_at)
+    recorded = recorded_worker_fault(stage)
+    if recorded:
+        held["facts"].append(recorded)
     held["verifier_details"] = verifier_detail_lines(stage)
     if job and job.get("mode") == "MANUAL":
         if job.get("lifecycle") == "closed" and not stage.get("selected_at"):
@@ -966,6 +969,31 @@ def removal_sentence(stage):
         return LEGACY_REMOVAL
     return ("Stopped — " + _removal_ending(removal["terminal"]) + ". Runtime removed by settlement: "
             + json.dumps(removal["reason"], ensure_ascii=True) + ".")
+
+
+def recorded_worker_fault(stage):
+    from baton_v12.worker_manager.fault_detail import sentence
+    attempt = stage.get("attempt_id")
+    if type(attempt) is not str or not attempt:
+        return None
+    diagnostic = _diagnostic(stage, attempt)
+    detail = diagnostic.get("worker_fault") if diagnostic.get("unavailable") is not True else None
+    runtime_id = _mapping(_mapping(diagnostic.get("execution")).get("runtime_id"))
+    if runtime_id.get("known") is True and runtime_id.get("value") != _mapping(stage.get("runtime")).get("runtime_id"):
+        detail = None
+    if detail is None:
+        removal = declared_removal(stage)
+        terminal = _mapping(_mapping(removal).get("terminal"))
+        detail = terminal.get("fault_detail") if terminal.get("ending") == "faulted" else None
+        if type(detail) is dict and detail.get("fault_code") != terminal.get("fault_code"):
+            detail = None
+    if detail is None:
+        exchange = _mapping(stage.get("exchange"))
+        terminal = _mapping(exchange.get("terminal"))
+        detail = exchange.get("fault_detail") if exchange.get("state") == "faulted" and terminal.get("ending") == "faulted" else None
+        if type(detail) is dict and detail.get("fault_code") != terminal.get("fault_code"):
+            detail = None
+    return sentence(detail, attempt)
 
 
 def _reason(stage, state):

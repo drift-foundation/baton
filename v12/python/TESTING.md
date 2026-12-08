@@ -511,3 +511,14 @@ the interpreter, validator and measured duration. Groups: `job_manager`,
 `manager-pure`, `tools-pure`; the new module `tests.tools.test_worker_resource_caps`
 has one parallel registry entry. See [WORKER-RESOURCE-CAPS.md](WORKER-RESOURCE-CAPS.md)
 for configuration, compatibility and installed-pool rollout.
+
+### Pre-manifest fault regression
+
+`sh v12/python/verify-pre-manifest-fault.sh` runs the focused deterministic worker,
+manager settlement, diagnostics and Job/TUI detail regression on the delivered
+bytes. No engine or live provider is used. It uses worker Python and installed
+dependencies; prepared-interpreter coverage belongs to the existing `manager-pure`
+and `tools-pure` registries. Set `BATON_PRE_MANIFEST_FAULT_SUMMARY` to retain the
+accounted ledger and before/after source identity. See
+[PRE-MANIFEST-FAULT.md](PRE-MANIFEST-FAULT.md) for the bindings, redaction contract,
+historical compatibility and selected fixture boundaries.

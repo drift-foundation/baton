@@ -3285,6 +3285,19 @@ def retain_removal_terminal(store, *, attempt_id, observation):
     adapter = terminal.get("adapter_failure")
     facts["adapter_failure"] = ({name: adapter.get(name) for name in ("component", "code")}
                                 if type(adapter) is dict else None)
+    from . import fault_detail
+    detail = observation.get("fault_detail")
+    if (fault_detail.valid_detail(detail, attempt_id) and terminal.get("ending") == "faulted"
+            and detail["sequence_id"] == sequence and detail["command_digest"] == command.get("command_digest")
+            and detail["fault_code"] == terminal.get("fault_code")
+            and any(one.get("operation") == detail["operation"] and one.get("state") == "faulted"
+                    for one in observation.get("states", []) if type(one) is dict)):
+        try:
+            check_no_durable_secret(detail, what="retained worker fault detail")
+        except ContractRefusal:
+            pass
+        else:
+            facts["fault_detail"] = detail
     facts.update(sequence_id=sequence, command_digest=command.get("command_digest"))
     return store.transact(operation_id, REMOVAL_TERMINAL_KIND, signature,
                           lambda connection: {"attempt_id": attempt_id, "terminal": facts})

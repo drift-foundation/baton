@@ -1369,3 +1369,68 @@ class ResponsePreflightDuringTurn(HandoffJobCase):
         self.assertEqual(len(set(self.repair_candidates)), 1)
         self.assertEqual(len(self.messages()), 1)
         self.assertEqual(len(self.attempts_of(held, 'implementation')), 1)
+
+
+class PreManifestFaultSettlement(HandoffJobCase):
+    """Provider/engine simulation; actual worker, settlement, stores and detail."""
+
+    def check_fault(self, failure, code):
+        import baton_worker
+        from pathlib import Path
+        from baton_v12.job_manager import status, sweep
+        from baton_v12.worker_manager import failure_cause, frozen_output_of
+        from tools import attempt_diagnostics, job_viewer, job_tui
+        held = self.started()
+        with mock.patch.object(baton_worker, 'publish_completion', side_effect=failure) as publish:
+            self.assertEqual(self.turn(held.control, 'implementation', held.attempt_id, held.roots,
+                                       edits={'harness.py': "print('finished')\n"}), 1)
+        publish.assert_called_once()
+        response = Path(self.config['launch_home'], 'responses', held.attempt_id, 'response.json')
+        self.assertEqual(json.loads(response.read_text())['outcome'], 'proposal')
+        self.assertFalse(Path(held.roots['workspace'], 'output.json').exists())
+        self.engine.stopped = True
+        self.drive(held.job, held.composed, 'implementation', 'exceptional')
+        before = status(held.job, held.composed, observed_at=fixtures.NOW)
+        stage = before['jobs'][0]['stages'][0]
+        self.assertEqual(stage['exchange']['terminal']['fault_code'], code)
+        detail = stage['exchange']['fault_detail']
+        self.assertEqual(detail['detail'], 'publication failed for [redacted]')
+        real_engine = type(self.engine).__call__
+        def inventory(engine, argv, **kwargs):
+            if argv[1] == 'ps' and any(str(word).startswith('name=') for word in argv):
+                return engine.answer(stdout='')  # no helper containers
+            if argv[1] == 'ps' and argv[-1] == '{{.ID}}':
+                return engine.answer(stdout=(engine.runtime_id + '\n') if engine.runtime_id else '')
+            return real_engine(engine, argv, **kwargs)
+        self.enterContext(mock.patch.object(type(self.engine), '__call__', inventory))
+        # The normal composed settlement invokes the same terminal retention
+        # hook before destroying the exact runtime and its exchange.
+        settled = held.composed.settle_ended_attempt(stage=stage, retire_stopped=True)
+        self.assertIsNotNone(settled)
+        for _ in range(3):
+            sweep(held.job, held.composed, now=fixtures.NOW)
+        document = status(held.job, held.composed, observed_at=fixtures.NOW)
+        stage = document['jobs'][0]['stages'][0]
+        self.assertEqual(stage['runtime']['execution_runtime'], 'destroyed')
+        self.assertIsNone(frozen_output_of(held.control, held.attempt_id))
+        self.assertEqual(failure_cause.worker_fault_of(held.control, held.attempt_id), detail)
+        self.assertEqual(stage['attempt_diagnostics']['worker_fault'], detail)
+        row = attempt_diagnostics.report(json.dumps(document).encode())['rows'][0]
+        self.assertEqual(row['worker_fault'], {name: detail[name] for name in row['worker_fault']})
+        snapshot = job_viewer.read_snapshot(json.dumps(document).encode(), received_at=0)
+        rendered = '\n'.join(job_viewer.render_detail(snapshot, 'job-a', now=0))
+        self.assertIn('Recorded worker fault at work:', rendered)
+        self.assertIn('publication failed for [redacted]', ' '.join(rendered.split()))
+        self.assertNotIn('private-value', rendered)
+        state = job_tui.State(screen=job_tui.DETAIL, job_id='job-a', stage_id=stage['stage_id'])
+        rendered = '\n'.join(job_tui.frame(state, snapshot, 0, 0, 100, 80).lines)
+        self.assertIn('Recorded worker fault at work:', rendered)
+        self.assertIn('publication failed for [redacted]', ' '.join(rendered.split()))
+        return document
+
+    def test_unexpected_after_provider_return_survives_settlement_and_detail(self):
+        self.check_fault(RuntimeError('publication failed for "private-value"'), 'agent')
+
+    def test_typed_after_provider_return_survives_settlement_and_detail(self):
+        import baton_worker
+        self.check_fault(baton_worker.WorkerFault('output', 'publication failed for "private-value"'), 'output')

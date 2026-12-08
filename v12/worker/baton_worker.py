@@ -87,6 +87,7 @@ import stat
 import sys
 import threading
 import time
+import fault_detail
 
 # W376586: THE SHARED TYPED DECLARATION REFUSAL, AND WHY ITS ABSENCE CANNOT
 # SILENTLY DEFEAT THE CATCH.
@@ -2598,7 +2599,7 @@ def serve_exchange(agent, seen, expected, command_root, event_root,
         except WorkerFault as fault:
             _stopped(publisher)
             return _faulted(event_root, command, digested, operation,
-                            one["operation_id"], answered, fault.code)
+                            one["operation_id"], answered, fault.code, failure=fault)
         except adapter_refusal.AdapterDeclarationRefusal as refused:
             # W376586: THE TYPED PRE-PROVIDER DECLARATION CAUSE, CAUGHT BEFORE
             # THE GENERIC CLAUSE AND NOWHERE ELSE.
@@ -2627,16 +2628,11 @@ def serve_exchange(agent, seen, expected, command_root, event_root,
                                 # launch document this container was started
                                 # under. `seen` is the manager's own
                                 # composition; the adapter is not asked.
-                                seen.get("role")))
-        except Exception:                                  # noqa: BLE001
-            # THE AGENT'S FAILURE IS NOT THIS PROGRAM'S CRASH, and it is not
-            # this program's diagnostic either. The framed transport answers a
-            # bounded description with no traceback; here even the exception's
-            # type name stays out of the durable document, because a durable
-            # file is a different surface from a frame the manager reads once.
+                                seen.get("role")), failure=refused)
+        except Exception as failed:                       # noqa: BLE001
             _stopped(publisher)
             return _faulted(event_root, command, digested, operation,
-                            one["operation_id"], answered, "agent")
+                            one["operation_id"], answered, "agent", failure=failed)
         # AN ANSWER NAMES THE ENVELOPE IT PUBLISHED, or it is not an answer.
         # W81857 review [P1] made this member load-bearing: the manager
         # compares it with the digest its own independent validation of
@@ -2675,7 +2671,7 @@ def serve_exchange(agent, seen, expected, command_root, event_root,
                 _permitted(agent)
             except WorkerFault as fault:
                 return _faulted(event_root, command, digested, operation,
-                                one["operation_id"], answered, fault.code)
+                                one["operation_id"], answered, fault.code, failure=fault)
         _publish(event_root, f"state-{operation}.json",
                  _bound(command, digested, schema=STATE_SCHEMA,
                         operation=operation,
@@ -2831,10 +2827,10 @@ def _adapter_failure(failed, operation, operation_id, selected):
 
 
 def _faulted(event_root, command, digested, operation, operation_id, answered,
-             code, adapter_failure=None):
+             code, adapter_failure=None, failure=None):
     """One refused operation, ended once and correlated.
 
-    THE FAULT CODE AND NOTHING ELSE. This program's codes are a closed set of
+    THE TERMINAL STILL CARRIES ONLY CLOSED FACTS. This program's codes are a closed set of
     short literals it authored; a message is composed from values it read,
     including the assignment, the agent's answer and the container's own paths,
     and none of those is material the finding permits in a durable exchange
@@ -2846,6 +2842,19 @@ def _faulted(event_root, command, digested, operation, operation_id, answered,
     `serve_exchange` passes one, and only after `_adapter_failure` has
     revalidated it.
     """
+    # A separate optional diagnostic leaves terminal /2 and its disposition
+    # unchanged. Publish before the terminal so a settled reader can retain it.
+    if failure is not None:
+        try:
+            kind, detail = fault_detail.exception_detail(failure)
+            _publish(event_root, fault_detail.DOCUMENT,
+                     _bound(command, digested, schema=fault_detail.SCHEMA,
+                            operation=operation, operation_id=operation_id,
+                            fault_code=code, exception_type=kind, detail=detail))
+        except Exception:
+            # A failed diagnostic write cannot turn the original fault into
+            # success or replace its code. Absence is explicitly unknown.
+            pass
     _publish(event_root, f"state-{operation}.json",
              _bound(command, digested, schema=STATE_SCHEMA,
                     operation=operation, operation_id=operation_id,

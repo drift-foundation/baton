@@ -61,6 +61,7 @@ import stat
 from ..contracts import (ContractRefusal, canonical_bytes,
                          check_no_durable_secret, digest, digest_of_bytes)
 from ..contracts.errors import name_value
+from . import fault_detail
 from . import boundaries
 from . import workspaces
 
@@ -212,7 +213,7 @@ def state_document(operation):
 # contract does not describe".
 EVENT_DOCUMENTS = ((RECEIPT_DOCUMENT,)
                    + tuple(f"state-{one}.json" for one in OPERATIONS)
-                   + (TERMINAL_DOCUMENT, ACTIVITY_DOCUMENT, INVOCATION_DOCUMENT, ".invocation.json.tmp", "inbox-fetched.json", ".inbox-fetched.json.tmp"))
+                   + (TERMINAL_DOCUMENT, fault_detail.DOCUMENT, ACTIVITY_DOCUMENT, INVOCATION_DOCUMENT, ".invocation.json.tmp", "inbox-fetched.json", ".inbox-fetched.json.tmp"))
 
 RECEIPT_MEMBERS = ("schema", "session", "attempt_id", "sequence_id",
                    "command_digest", "accepted_at")
@@ -284,7 +285,7 @@ MAX_ACTIVITY_BYTES = 2 ** 53 - 1
 
 # AND THE ENTRY BUDGET THIS DOCUMENT CONSUMES, counted rather than assumed.
 # Four lifecycle documents, activity and invocation documents, and their two
-# staging names -- eight of `MAX_EVENT_ENTRIES`. Overrunning
+# staging names, plus optional fault detail -- nine of `MAX_EVENT_ENTRIES`. Overrunning
 # that budget does not degrade one document: `_foreign` refuses to enumerate
 # the namespace at all, which makes the whole exchange unreadable. That is why
 # the worker's activity publisher may hold exactly one temporary.
@@ -1101,6 +1102,21 @@ def observation(delivery):
                 view["invocation"] = fact
         except ContractRefusal:
             view["invocation"] = None
+    # Optional diagnostics must never invalidate an otherwise readable fault.
+    if view["state"] == "faulted":
+        try:
+            held = _event(delivery, command, fault_detail.DOCUMENT,
+                          fault_detail.MEMBERS, fault_detail.SCHEMA, "worker fault detail")
+            if held is not None:
+                fact = held[0]
+                if (not fault_detail.valid_detail(fact, delivery.attempt_id)
+                        or fact["fault_code"] != view["terminal"]["fault_code"]
+                        or not any(one["operation"] == fact["operation"] and one["state"] == "faulted" for one in view["states"])):
+                    _untrusted("worker fault detail does not match the failed operation")
+                check_no_durable_secret(fact, what="worker fault detail")
+                view["fault_detail"] = fact
+        except ContractRefusal:
+            view["fault_detail"] = None
     return view
 
 

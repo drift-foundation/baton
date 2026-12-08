@@ -1398,7 +1398,7 @@ class TheWorkerIsTheOtherEnd(Home):
         self.assertEqual(calls, [])
         self.assertIsNone(exchange.observation(held)["terminal"])
 
-    def test_an_agent_failure_is_faulted_and_carries_no_diagnostic(self):
+    def test_an_agent_failure_preserves_its_fault_without_raw_diagnostic(self):
         held, _document = self.commanded()
 
         class Exploding:
@@ -1735,6 +1735,7 @@ class TheOptionalActivityDocument(Home):
             writing.write("{}")
         self.wrote(held, exchange.INVOCATION_DOCUMENT, {})
         self.wrote(held, ".invocation.json.tmp", {})
+        self.wrote(held, exchange.fault_detail.DOCUMENT, {})
         entries = sorted(os.listdir(held.event_root))
         self.assertEqual(len(entries), exchange.ACTIVITY_NAMESPACE_ENTRIES)
         self.assertLessEqual(len(entries), exchange.MAX_EVENT_ENTRIES)
@@ -3571,3 +3572,132 @@ class InvocationTiming(Home):
             self.assertIn("stage timeout in 3m48s",rendered)
             self.assertIn("IN PROGRESS",rendered)
         self.assertEqual(doc,before)
+
+
+class PreManifestFaultDetail(Home):
+    """Real exchange/worker, deterministic provider, faults after it returns."""
+
+    def setUp(self):
+        super().setUp()
+        from .test_worker_image import staged
+        self.inputs, self.outputs = staged(self)
+
+    def run_fault(self, failure):
+        from unittest import mock
+        import baton_worker
+        from scripted_agent import ScriptedAgent
+        held, _ = self.commanded()
+        agent = ScriptedAgent()
+        with mock.patch.object(agent, 'work', wraps=agent.work) as provider, mock.patch.object(baton_worker, 'answered', side_effect=failure):
+            status = baton_worker.serve_exchange(agent,
+                {'schema': launch.EXCHANGE_SCHEMA, 'session': self.SESSION,
+                 'contract': 'do the thing', 'role': 'implementation',
+                 'transport': exchange.EXCHANGE_TRANSPORT},
+                self.SESSION, held.command_root, held.event_root)
+        self.assertEqual(status, 1)
+        provider.assert_called_once()
+        self.assertFalse(os.path.exists(os.path.join(self.outputs, 'output.json')))
+        view = exchange.observation(held)
+        self.assertEqual(view['state'], 'faulted')
+        self.assertEqual(view['terminal']['answered'], ['describe'])
+        self.assertIsNone(view['terminal']['manifest_digest'])
+        self.assertEqual(view['foreign'], [])
+        return held, view
+
+    def test_unexpected_exception_is_retained_after_exchange_cleanup_and_restart(self):
+        from baton_v12.worker_manager import intake, failure_cause
+        held, view = self.run_fault(RuntimeError('publication failed for /private/location password=very-private'))
+        detail = view['fault_detail']
+        self.assertEqual(detail['attempt_id'], self.ATTEMPT)
+        self.assertEqual(detail['operation_id'], 'work:' + self.ATTEMPT)
+        self.assertEqual(detail['exception_type'], 'RuntimeError')
+        self.assertEqual(detail['detail'], 'publication failed for [redacted]')
+        self.assertEqual(view['terminal']['fault_code'], 'agent')
+        kept = intake.retain_removal_terminal(self.control, attempt_id=self.ATTEMPT, observation=view)
+        exchange.discard(held.root)
+        self.control.close()
+        self.control = ControlStore.open(os.path.join(self.home, 'control.sqlite3'), incarnation='i-2', clock=lambda: '2026-09-04T00:00:00.000Z')
+        self.addCleanup(self.control.close)
+        self.assertEqual(failure_cause.worker_fault_of(self.control, self.ATTEMPT), detail)
+        self.assertEqual(intake.retain_removal_terminal(self.control, attempt_id=self.ATTEMPT, observation=None), kept)
+        self.assertIsNone(failure_cause.worker_fault_of(self.control, 'other-attempt'))
+
+    def test_typed_worker_fault_keeps_its_original_code(self):
+        import baton_worker
+        _, view = self.run_fault(baton_worker.WorkerFault('output', 'output size exceeds limit'))
+        self.assertEqual(view['terminal']['fault_code'], 'output')
+        self.assertEqual(view['fault_detail']['exception_type'], 'WorkerFault')
+        self.assertEqual(view['fault_detail']['detail'], 'output size exceeds limit')
+
+    def test_untrusted_or_wrong_attempt_detail_does_not_change_fault_disposition(self):
+        from baton_v12.worker_manager import fault_detail, intake
+        held, view = self.run_fault(ValueError('invalid result'))
+        original = view['fault_detail']
+        os.chmod(os.path.join(held.event_root, fault_detail.DOCUMENT), 0o600)
+        for changed in (dict(original, attempt_id='other'), dict(original, operation_id='work:other'),
+                        dict(original, command_digest='sha256:' + '0' * 64), dict(original, session='other'),
+                        dict(original, operation='describe', operation_id='describe:' + self.ATTEMPT),
+                        dict(original, detail='Bearer private'), dict(original, detail={'secret': 'private'}),
+                        dict(original, exception_type='private'), dict(original, extra='private'),
+                        dict(original, detail='x' * 100000), [], None):
+            with self.subTest(changed=type(changed).__name__):
+                self.wrote(held, fault_detail.DOCUMENT, changed)
+                read = exchange.observation(held)
+                self.assertEqual(read['state'], 'faulted')
+                self.assertIsNone(read.get('fault_detail'))
+        with open(os.path.join(held.event_root, fault_detail.DOCUMENT), 'w') as stream:
+            stream.write('{broken')
+        self.assertEqual(exchange.observation(held)['state'], 'faulted')
+        self.assertIsNone(exchange.observation(held).get('fault_detail'))
+        forged = dict(view, fault_detail=dict(original, attempt_id='other'))
+        kept = intake.retain_removal_terminal(self.control, attempt_id=self.ATTEMPT, observation=forged)
+        self.assertNotIn('fault_detail', kept['terminal'])
+
+    def test_registered_secret_and_symlink_diagnostics_are_discarded(self):
+        from baton_v12.worker_manager import fault_detail
+        held, view = self.run_fault(ValueError('publication failed'))
+        with held_secret('publication failed'):
+            read = exchange.observation(held)
+        self.assertEqual(read['state'], 'faulted')
+        self.assertIsNone(read.get('fault_detail'))
+        path = os.path.join(held.event_root, fault_detail.DOCUMENT)
+        os.unlink(path)
+        os.symlink(os.path.join(self.home, 'absent'), path)
+        read = exchange.observation(held)
+        self.assertEqual(read['state'], 'faulted')
+        self.assertIsNone(read.get('fault_detail'))
+
+    def test_diagnostic_write_failure_preserves_original_fault(self):
+        from unittest import mock
+        import baton_worker
+        real = baton_worker._publish
+        def publish(root, name, document):
+            if name == 'fault-detail.json':
+                raise OSError('disk full')
+            return real(root, name, document)
+        with mock.patch.object(baton_worker, '_publish', publish):
+            _, view = self.run_fault(ValueError('invalid output'))
+        self.assertEqual(view['terminal']['fault_code'], 'agent')
+        self.assertIsNone(view.get('fault_detail'))
+
+    def test_safe_detail_is_bounded_and_never_calls_exception_code(self):
+        import pathlib
+        import baton_worker
+        from baton_v12.worker_manager import fault_detail
+        self.assertEqual(pathlib.Path(baton_worker.fault_detail.__file__).read_bytes(), pathlib.Path(fault_detail.__file__).read_bytes())
+        class Hostile(Exception):
+            def __str__(self):
+                raise AssertionError('must not execute')
+            @property
+            def args(self):
+                raise AssertionError('must not execute')
+        for message in ('publication failed token=private', 'publication failed "ordinary words"',
+                        'publication failed https://user:password@example.com',
+                        'publication failed\x1b[31m private', {'secret': 'private'},
+                        'output ' * 5000, 'password=output', 'private-only', '\ud800'):
+            kind, detail = fault_detail.exception_detail(Hostile(message))
+            self.assertEqual(kind, 'Exception')
+            self.assertLessEqual(len(detail), 512)
+            self.assertEqual(detail, fault_detail.safe_detail(detail))
+            self.assertNotIn('private', detail)
+            self.assertNotIn('\x1b', detail)
