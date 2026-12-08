@@ -1768,6 +1768,25 @@ launchers MUST automate the selected copy under the same rule. No copy is
 written back to the source; credential access and live execution still require
 explicit selection. See the [credential lifecycle ruling](../../work/records/2026/11/finding-v12-native-provider-selection/FINDING.md).
 
+Owner selection 2026-12-08 (Work 00H, Codex credential refresh): every new
+Codex attempt MUST receive the current credential of its assigned subscription,
+including when it reuses a retained private provider home. The Codex
+realization is `seeded-refreshed`: the first use of a home seeds it under the
+seeded-retained rule above; each later attempt replaces ONLY the ready
+credential leaf, atomically, with a fresh private copy of the currently
+delivered subscription file, without opening, comparing, logging or exporting
+the retained bytes. Conversation and workspace state elsewhere in the home and
+subscription isolation MUST be preserved; the refreshed value resolves through
+the attempt's own authorized slot and trusted profile, never another
+subscription's. Recovery of the SAME attempt re-registers its existing
+delivery and resolves nothing anew; incomplete or disagreeing initialization
+evidence still refuses rather than reseeding. This supersedes, for Codex, the
+2026-12-01 statement above that its seeded-retained behavior is unchanged and
+the one-initialization retention at attempt boundaries; explicitly selected
+seeded-retained use (including qualification launchers) keeps the
+configure-once rule. Live subscription refresh is verified by the owner after
+rollout.
+
 Explicit audited recovery MAY withdraw a failed first-initialization receipt
 only when retained evidence establishes that initialization never succeeded,
 the home is verified unchanged, and no runtime can write to it. Otherwise the

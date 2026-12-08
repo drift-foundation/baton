@@ -49,7 +49,10 @@ REALIZATIONS["codex"] = {
     "tool_permission": ["--dangerously-bypass-approvals-and-sandbox"],
     "provider_sandbox": "container",
     "user_configuration": "private-home-managed-worker-instructions",
-    "credentials": {"mode": "seeded-retained", "path": "codex/auth.json"},
+    # Work 00H: each new Codex attempt receives the CURRENT credential of its
+    # assigned subscription, including on a retained home; only the credential
+    # leaf is replaced, so conversation and workspace state are preserved.
+    "credentials": {"mode": "seeded-refreshed", "path": "codex/auth.json"},
     "environment": dict(ENVIRONMENT, CODEX_HOME=HOME + "/codex"),
     "ephemera": "fresh-scratch-roots",
     "model_substitution": {"selector_argument": "--model", "fallback": None},

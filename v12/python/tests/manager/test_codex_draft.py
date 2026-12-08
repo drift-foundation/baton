@@ -267,7 +267,7 @@ class JoinedCodex(unittest.TestCase):
         import provider_policy as policy
         from tests.manager import codex_fixtures as fixture
         adapter = policy.adapter(fixture.SELECTED, network="bridge")
-        self.assertEqual(adapter["credential"], {"mode": "seeded-retained", "path": "codex/auth.json"})
+        self.assertEqual(adapter["credential"], {"mode": "seeded-refreshed", "path": "codex/auth.json"})
         self.assertEqual(adapter["environment_policy"]["CODEX_HOME"], policy.HOME + "/codex")
         self.assertEqual(adapter["managed_entries"][0]["path"], "instructions/WORKER.md")
         self.assertEqual(policy.LABEL_ROLES["codex"], ["implementation", "review"])

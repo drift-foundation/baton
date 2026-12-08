@@ -2532,7 +2532,11 @@ the successful disposition after withdrawal.
 The approved ended-attempt writer proof targets source base `81f018fd` and local
 Linux Docker. Live qualification and field installation are separate selections;
 these changes do not retire the field workaround. Claude remains
-`mounted-readonly`, Codex `seeded-retained`.
+`mounted-readonly`; Codex was `seeded-retained` at that base. Superseded
+2026-12-08 (Work 00H): new Codex launches select `seeded-refreshed`, which
+delivers the current subscription credential at every new attempt by replacing
+only the credential leaf of the retained home. Live subscription refresh is
+verified by the owner after rollout.
 
 A selected instance uses single-worker deployment `/8` (provider `/7` plus
 `writer_trust` and `writer_instance`) or `/9` (layout `/6` plus those fields). Every worker in the

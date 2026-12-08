@@ -1306,14 +1306,24 @@ class CodexToClaude(SelectedBase):
         self.codex_profile = digest(profile)
         self.submission["jobs"][0]["stages"][0]["profile_name"] = "synthetic-codex"
         self.submission["jobs"][0]["stages"][0]["profile_digest"] = self.codex_profile
+        # The CURRENT value of the assigned fixture subscription; a test
+        # rotates it between attempts. Never a real credential.
+        self.subscription_value = b"SYNTHETIC SUBSCRIPTION FILE\n"
+        self.review_subscription_value = b"SYNTHETIC INDEPENDENT REVIEW FILE\n"
+        self.subscription_requests = []
 
     def serving(self, **members):
         from tools import stage_execution
         original = stage_execution.operations_from
-        secret = self.secret
+        case = self
         class SyntheticSources:
-            def __call__(self, *args): return secret
-            def resolve_file(self, *args): return b"SYNTHETIC SUBSCRIPTION FILE\n"
+            def __call__(self, *args): return case.secret
+            def resolve_file(self, provider, reference):
+                case.subscription_requests.append((provider, reference))
+                if reference == "independent-review-subscription":
+                    return case.review_subscription_value
+                case.assertEqual((provider, reference), ("fixture", "fixture/one"))
+                return case.subscription_value
         def compose(*args, **kwargs):
             kwargs["credential_provider"] = SyntheticSources()
             return original(*args, **kwargs)
@@ -1363,7 +1373,7 @@ class CodexToClaude(SelectedBase):
                 self.invocations.append(list(argv))
                 self.assertEqual(options["env"]["CODEX_HOME"], options["env"]["HOME"] + "/codex")
                 self.assertEqual(Path(options["env"]["HOME"], "instructions/WORKER.md").read_bytes(), policy.worker_instructions())
-                self.assertEqual(Path(options["env"]["CODEX_HOME"], "auth.json").read_bytes(), b"SYNTHETIC SUBSCRIPTION FILE\n")
+                self.assertTrue(Path(options["env"]["CODEX_HOME"], "auth.json").read_bytes() == self.expected_subscription_value, "provider received the wrong fixture credential (masked)")
                 self.write_provider_response(options["cwd"], operands.get("edits"))
                 raw = (Path(__file__).parents[1]/"manager/fixtures/codex-0.169.0/turn-success.sanitized.jsonl").read_bytes()
                 os.write(options["stdout"], raw)
@@ -1374,9 +1384,95 @@ class CodexToClaude(SelectedBase):
         if role != "implementation": return super().turn(control, role, attempt_id, roots, **operands)
         import claude_agent, codex_agent
         credentials = Path(self.root, "credential-" + attempt_id[:12]); credentials.mkdir(exist_ok=True)
-        (credentials/"codex").write_text("SYNTHETIC ONLY\n")
+        # The fixture slot carries this attempt's delivered subscription value,
+        # as the mounted volatile slot does in the real container.
+        self.expected_subscription_value = self.subscription_value
+        (credentials/"codex").write_bytes(self.subscription_value)
         with mock.patch.object(claude_agent, "ClaudeAgent", codex_agent.CodexAgent):
             return super().turn(control, role, attempt_id, roots, **operands)
+
+    def test_00h_second_attempt_on_retained_home_receives_rotated_subscription_credential(self):
+        """Work 00H: fixture-credential rotation across two attempts on one retained home.
+
+        FIXTURE values only; nothing here reads, copies or rotates any real
+        credential. The host rotates the assigned subscription's current value
+        between the attempts; the second attempt must receive the rotated
+        value at the provider's consumer path while conversation and workspace
+        state in the retained home survive, and neither fixture value reaches
+        any file outside the credential deliveries themselves.
+        """
+        original, rotated = self.subscription_value, b"SYNTHETIC ROTATED SUBSCRIPTION FILE\n"
+        held = SelectedCase.reviewed(self, "changes-requested")
+        first = model_attribution.selection_of(held.control, held.attempt_id)["delivery"]
+        home = provider_home.location(self.config["provider_home_root"], first["home_identity"]) / "home"
+        auth = home / "codex/auth.json"
+        self.assertTrue(auth.read_bytes() == original, "first fixture credential mismatch (masked)")
+        conversation = home / "codex/sessions/rollout-fixture.jsonl"
+        conversation.parent.mkdir(parents=True)
+        conversation.write_bytes(b"SYNTHETIC CONVERSATION STATE\n")
+        (home / "workspace-note").write_bytes(b"SYNTHETIC WORKSPACE STATE\n")
+        reviewer_home = None
+        if isinstance(self, NativeCodexReview):
+            review = model_attribution.selection_of(held.control, held.review)["delivery"]
+            reviewer_home = provider_home.location(self.config["provider_home_root"], review["home_identity"]) / "home"
+            self.assertNotEqual(home, reviewer_home)
+            self.assertTrue((reviewer_home / "codex/auth.json").read_bytes() == self.review_subscription_value, "review fixture credential mismatch (masked)")
+        self.subscription_value = rotated
+        self.drive(held.job, held.composed, "implementation", "waiting", ticks=12)
+        second = next(one for one in self.worker_of(held.composed, "implementation").stage._prepared if one != held.attempt_id)
+        later = model_attribution.selection_of(held.control, second)["delivery"]
+        self.assertEqual(later["home_identity"], first["home_identity"])
+        # The manager delivered the CURRENT subscription value before launch,
+        # replacing only the credential leaf of the retained home.
+        self.assertTrue(auth.read_bytes() == rotated, "rotated fixture credential mismatch (masked)")
+        self.assertEqual(auth.stat().st_mode & 0o777, 0o600)
+        # The new delivery must arm the production durable-secret guard before
+        # launch. Exercise refusal and diagnostic masking without emitting bytes.
+        from baton_v12.contracts import ContractRefusal, check_no_durable_secret
+        with self.assertRaises(ContractRefusal) as refused:
+            check_no_durable_secret({"fixture_diagnostic": rotated})
+        self.assertTrue(rotated not in str(refused.exception).encode(), "secret refusal leaked fixture bytes (masked)")
+        with self.assertRaises(ContractRefusal) as diagnostic:
+            raise ContractRefusal("refused", "precondition", "fixture: " + rotated.decode())
+        self.assertTrue(rotated not in str(diagnostic.exception).encode(), "diagnostic leaked fixture bytes (masked)")
+        self.assertEqual(conversation.read_bytes(), b"SYNTHETIC CONVERSATION STATE\n")
+        self.assertEqual((home / "workspace-note").read_bytes(), b"SYNTHETIC WORKSPACE STATE\n")
+        self.assertEqual(self.turn(held.control, "implementation", second,
+                                   self.mounted(held.composed, "implementation", second),
+                                   edits={"harness.py": "print('rotated')\n"}), 0)
+        self.drive(held.job, held.composed, "implementation", "completed")
+        self.assertTrue(auth.read_bytes() == rotated, "rotated fixture credential mismatch (masked)")
+        if reviewer_home is not None:
+            self.assertTrue((reviewer_home / "codex/auth.json").read_bytes() == self.review_subscription_value, "refresh changed another subscription (masked)")
+            self.assertEqual(self.subscription_requests.count(("fixture", "independent-review-subscription")), 1)
+        self.assertEqual(self.subscription_requests.count(("fixture", "fixture/one")), 2)
+        # Each attempt mounted its OWN fresh volatile slot read-only at the
+        # fixed container root; the retained home itself stays writable.
+        sources = {}
+        for attempt in (held.attempt_id, second):
+            vector = next(argv for argv in self.engine.starts if any("attempt_id=" + attempt in word for word in argv))
+            mounts = [dict(item.split("=", 1) for item in word.split(",")) for word in vector if word.startswith("type=bind,")]
+            slot = next(one for one in mounts if one["target"] == "/run/baton/credentials/codex")
+            self.assertEqual(slot["readonly"], "true")
+            sources[attempt] = slot["source"]
+        self.assertNotEqual(sources[held.attempt_id], sources[second])
+        allowed_credentials = {auth, *(Path(source) for source in sources.values())}
+        for attempt in (held.attempt_id, second, held.review):
+            allowed_credentials.add(Path(self.root, "credential-" + attempt[:12], "codex"))
+        if reviewer_home is not None:
+            allowed_credentials.add(reviewer_home / "codex/auth.json")
+        # Masking: no fixture subscription value appears in any file of
+        # the disposable instance outside the credential deliveries (the home
+        # leaf and the per-attempt slot files) — not in stores, logs,
+        # journals, records or evidence.
+        for path in Path(self.root).rglob("*"):
+            if not path.is_file() or path.is_symlink():
+                continue
+            if path in allowed_credentials:
+                continue
+            raw = path.read_bytes()
+            for value in (original, rotated, self.review_subscription_value):
+                self.assertTrue(value not in raw, "fixture credential leaked (masked): " + str(path))
 
     def test_cancellation_of_frozen_authentication_failure(self):
         self.cancel_authentication_failure(expire_first=False)
@@ -2126,7 +2222,8 @@ class NativeCodexReview(CodexToClaude):
             return super().turn(control, role, attempt_id, roots, **operands)
         import claude_agent, codex_agent
         credentials = Path(self.root, "credential-" + attempt_id[:12]); credentials.mkdir(exist_ok=True)
-        (credentials / "codex").write_text("SYNTHETIC ONLY\n")
+        self.expected_subscription_value = self.review_subscription_value
+        (credentials / "codex").write_bytes(self.review_subscription_value)
         with mock.patch.object(claude_agent, "ClaudeAgent", codex_agent.CodexAgent):
             return SelectedBase.turn(self, control, role, attempt_id, roots, **operands)
 
@@ -2183,6 +2280,9 @@ class NativeCodexReview(CodexToClaude):
 
     def test_00w_codex_repeat_failure_is_blocked_with_final_error(self):
         self.response_repair_review(True)
+
+    def test_01h_refresh_keeps_the_independent_review_subscription_isolated(self):
+        CodexToClaude.test_00h_second_attempt_on_retained_home_receives_rotated_subscription_credential(self)
 
     def test_codex_review_records_exact_checkpoint_without_waiting_for_claude(self):
         from baton_v12.job_manager import scheduler

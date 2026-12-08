@@ -579,3 +579,16 @@ This changes the worker adapter policy. Rollout uses `upgrade-runtime
 --worker-images` with the selected rebuilt worker images; a host-only runtime
 upgrade does not install the changed adapter. No field deployment is performed
 by this check. Repair-marker isolation is a separate issue.
+
+### Codex credential refresh offline smoke
+
+`sh v12/python/verify-codex-credential-refresh.sh` is the selected portable
+worker-interpreter check for current subscription delivery on a retained Codex
+home. It uses disposable stores and deterministic engine/provider fixtures,
+including rotation between attempts, distinct implementation/review subscription
+values, masking and preservation of conversation/workspace state. It reads no
+ambient credential and requires no live provider, engine or network. Set
+`BATON_CODEX_CREDENTIAL_REFRESH_SUMMARY` to retain its accounting ledger.
+Prepared-interpreter comparison coverage belongs to `manager-pure` and
+`tools-pure`; run each with an explicit worker count of two. Live subscription
+refresh remains an owner check after rollout.

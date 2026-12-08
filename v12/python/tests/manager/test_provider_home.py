@@ -197,6 +197,99 @@ class WorkerHomePreparation(unittest.TestCase):
         self.prepare()
         self.assertEqual(target.read_bytes(), b"simulated-provider-refresh")
 
+    def test_00h_seeded_refreshed_delivers_the_current_seed_to_a_retained_home(self):
+        self.prepare(mode="seeded-refreshed")
+        target = self.home / "state/credential"
+        self.assertEqual(target.read_bytes(), b"simulated-seed-only")
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        retained = self.home / "state/session-marker"
+        retained.write_bytes(b"simulated-conversation-state")
+        target.write_bytes(b"simulated-provider-refresh")
+        self.seed.write_bytes(b"simulated-rotated-seed")
+        real_open = os.open
+        def no_leaf_open(path, *args, **kwargs):
+            # The retained leaf is replaced, never opened or read back.
+            self.assertNotEqual(os.path.basename(str(path)), "credential")
+            return real_open(path, *args, **kwargs)
+        with mock.patch.object(os, "open", side_effect=no_leaf_open):
+            self.prepare(mode="seeded-refreshed")
+        self.assertEqual(target.read_bytes(), b"simulated-rotated-seed")
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(retained.read_bytes(), b"simulated-conversation-state")
+        from baton_v12.provider_policy.home import credential_state
+        self.assertEqual(credential_state(str(self.home), "state/credential"), "ready")
+        self.assertEqual(sorted(one.name for one in (self.home / "state").iterdir()),
+                         ["credential", "session-marker"])
+
+    def test_01h_failed_refresh_preserves_old_leaf_and_can_retry(self):
+        self.prepare(mode="seeded-refreshed")
+        target = self.home / "state/credential"
+        original_inode = target.stat().st_ino
+        self.seed.write_bytes(b"FIXTURE rotated subscription")
+        real_rename = os.rename
+        def fail_credential_replace(source, destination, **kwargs):
+            if destination == "credential":
+                raise OSError("fixture interruption before atomic replacement")
+            return real_rename(source, destination, **kwargs)
+        with mock.patch.object(os, "rename", side_effect=fail_credential_replace):
+            with self.assertRaisesRegex(OSError, "fixture interruption"):
+                self.prepare(mode="seeded-refreshed")
+        self.assertEqual(target.stat().st_ino, original_inode)
+        self.assertTrue(target.read_bytes() == b"simulated-seed-only", "old fixture credential changed (masked)")
+        self.assertEqual([entry.name for entry in target.parent.iterdir()], ["credential"])
+        self.prepare(mode="seeded-refreshed")
+        self.assertTrue(target.read_bytes() == self.seed.read_bytes(), "retry credential mismatch (masked)")
+
+    def test_00h_seeded_refreshed_requires_ready_lifecycle_rather_than_repair(self):
+        from baton_v12.provider_policy import PolicyRefusal
+        from baton_v12.provider_policy.home import CREDENTIAL_STATE
+        self.prepare(mode="seeded-refreshed")
+        (self.home / CREDENTIAL_STATE).unlink()
+        with self.assertRaisesRegex(PolicyRefusal, "credential recovery required"):
+            self.prepare(mode="seeded-refreshed")
+        self.assertEqual((self.home / "state/credential").read_bytes(), b"simulated-seed-only")
+
+    def test_00h_refresh_callback_runs_only_after_completed_initialization(self):
+        refreshed = mock.Mock(side_effect=lambda: (self.prepare(mode="seeded-refreshed"), "second delivery")[1])
+        first = homes.initialize_credential(str(self.home), str(self.root), "state/credential",
+                                            lambda: (self.prepare(mode="seeded-refreshed"), "first delivery")[1],
+                                            refresh=refreshed)
+        self.assertEqual(first, "first delivery")
+        refreshed.assert_not_called()
+        self.seed.write_bytes(b"simulated-rotated-seed")
+        second = homes.initialize_credential(str(self.home), str(self.root), "state/credential",
+                                             mock.Mock(side_effect=AssertionError("must not reinitialize")),
+                                             refresh=refreshed)
+        self.assertEqual(second, "second delivery")
+        refreshed.assert_called_once()
+        self.assertEqual((self.home / "state/credential").read_bytes(), b"simulated-rotated-seed")
+        receipt = (self.root / "credential.json").read_bytes()
+        self.assertNotIn(b"simulated", receipt)
+
+    def test_00h_refresh_never_repairs_interrupted_initialization(self):
+        def interrupted():
+            self.prepare(mode="seeded-refreshed")
+            raise OSError("simulated crash after copy")
+        with self.assertRaises(OSError):
+            homes.initialize_credential(str(self.home), str(self.root), "state/credential", interrupted)
+        refreshed = mock.Mock(side_effect=AssertionError("must not refresh unproved initialization"))
+        with self.assertRaisesRegex(homes.HomeRefusal, "credential recovery required"):
+            homes.initialize_credential(str(self.home), str(self.root), "state/credential",
+                                        lambda: self.prepare(mode="seeded-refreshed"), refresh=refreshed)
+        refreshed.assert_not_called()
+
+    def test_00h_refresh_that_leaves_no_ready_credential_refuses(self):
+        from baton_v12.provider_policy.home import CREDENTIAL_STATE
+        homes.initialize_credential(str(self.home), str(self.root), "state/credential",
+                                    lambda: self.prepare(mode="seeded-refreshed"))
+        def broken():
+            (self.home / CREDENTIAL_STATE).unlink()
+            (self.home / "state/credential").unlink()
+        with self.assertRaisesRegex(homes.HomeRefusal, "refresh did not leave a ready credential"):
+            homes.initialize_credential(str(self.home), str(self.root), "state/credential",
+                                        mock.Mock(side_effect=AssertionError("must not reinitialize")),
+                                        refresh=broken)
+
     def test_45_same_seed_may_initialize_distinct_empty_homes(self):
         self.prepare()
         old = self.home
