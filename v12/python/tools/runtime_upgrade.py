@@ -32,10 +32,12 @@ after an interruption between that append and the intent's removal reuses the
 committed record. The retired runtime is KEPT beside the destination, so the
 previous build is still there to read.
 """
+from contextlib import nullcontext
 import datetime
 import hashlib
 import json
 import os
+import tempfile
 from pathlib import Path
 
 from baton_v12.job_manager import scheduler
@@ -261,7 +263,7 @@ def _held_digest(place):
         return None
 
 
-def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now):
+def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, worker_images=None):
     """Replace the runtime under `place`'s destination with `distro`."""
     from tools import bootstrap, job_status
 
@@ -270,7 +272,12 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now):
     document = instance.read(place)
     places = instance.layout(document["destination"])
     intent_place = Path(places["destination"]) / INTENT
-    with stack.admission(Path(document["state"])):
+    from tools import adapter_policy_upgrade as policy
+    from tools.fresh_attempt_ports import DeploymentBinding
+
+    wanted = policy.selection(worker_images) if worker_images is not None else None
+    guard = DeploymentBinding(Path(places["destination"]))._publishing(runtime_upgrade=True) if wanted else nullcontext()
+    with stack.admission(Path(document["state"])), guard:
         if intent_place.exists():
             intent = json.loads(intent_place.read_text())
             if intent.get("schema") != SCHEMA \
@@ -291,7 +298,15 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now):
                     "is.")
             _running_is(distro)
             _stopped(Path(document["state"]))
-            _quiet(document, reader)
+            batch = intent.get("workers")
+            if (batch or {}).get("request") != wanted:
+                raise UpgradeRefusal("retry the pending runtime upgrade with the original worker image selection")
+            if batch:
+                if policy.file_identity(batch) != intent.get("workers_digest"):
+                    raise UpgradeRefusal("pending worker configuration digest differs")
+                policy.validate(document, batch, reader)
+            else:
+                _quiet(document, reader)
             print("resuming   the recorded upgrade "
                   + intent["from"]["runtime"]["digest"][:16] + " -> "
                   + intent["to"]["runtime"]["digest"][:16], file=stream)
@@ -305,6 +320,8 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now):
                     "cannot identify. Nothing was changed.")
             source = instance.manifest(distro)
             if source["digest"] == installed:
+                if wanted:
+                    policy.verify_completed(document, wanted, source["digest"])
                 print("unchanged  the instance already runs runtime "
                       + installed[:16], file=stream)
                 return 0
@@ -314,7 +331,11 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now):
             except bootstrap.BootstrapRefusal as refusal:
                 raise UpgradeRefusal(str(refusal)) from refusal
             _stopped(Path(document["state"]))
-            _quiet(document, reader)
+            batch = policy.prepare(document, place, wanted) if wanted else None
+            if batch:
+                policy.validate(document, batch, reader)
+            else:
+                _quiet(document, reader)
             names = _names(places["destination"], installed, source["digest"])
             if os.path.lexists(names["retired"]):
                 raise UpgradeRefusal(
@@ -326,14 +347,19 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now):
                         names["staging"] + " is there and is not this runtime; "
                         "it is left as it is and nothing was changed.")
             else:
-                made = {}
-                try:
-                    bootstrap.copy_runtime(str(distro), names["staging"],
-                                           made=made)
-                except bootstrap.BootstrapRefusal as refusal:
-                    raise UpgradeRefusal(
-                        str(refusal) + "; the partial copy is retained at "
-                        + names["staging"]) from refusal
+                # For a batch, publish the fixed staging name only after a
+                # complete copy. A killed copy cannot strand the next retry.
+                copying = tempfile.TemporaryDirectory(prefix=".worker-upgrade-", dir=places["destination"]) if batch else nullcontext()
+                with copying as temporary:
+                    target = os.path.join(temporary, "distro") if temporary else names["staging"]
+                    try:
+                        bootstrap.copy_runtime(str(distro), target, made={})
+                    except bootstrap.BootstrapRefusal as refusal:
+                        raise UpgradeRefusal(str(refusal)) from refusal
+                    if temporary:
+                        if _held_digest(target) != source["digest"]:
+                            raise UpgradeRefusal("staged runtime does not match the named build")
+                        os.rename(target, names["staging"])
                 if _held_digest(names["staging"]) != source["digest"]:
                     raise UpgradeRefusal(
                         "the runtime copied to " + names["staging"] + " does not "
@@ -346,6 +372,9 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now):
                              "runtime": {"files": source["files"],
                                          "digest": source["digest"]}},
                       **names}
+            if batch:
+                intent["workers"] = batch
+                intent["workers_digest"] = policy.file_identity(batch)
             intent["upgrade_id"] = _upgrade_id(intent)
             instance.publish(intent_place, intent)
             print("intent     " + str(intent_place), file=stream)
@@ -363,6 +392,8 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now):
                 "the runtime at " + places["distro"] + " is not the recorded "
                 "upgrade target after rolling forward; " + str(intent_place)
                 + " is kept for the next attempt.")
+        if batch:
+            policy.publish(document, batch)
         current = instance.read(place)
         if current["runtime"]["digest"] != new:
             instance.publish(place, dict(current, identity=intent["to"]["identity"],
@@ -374,15 +405,21 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now):
         if _completed(journal, upgrade_id) is None:
             torn = journal.exists() and journal.stat().st_size \
                 and not journal.read_bytes().endswith(b"\n")
+            receipt = dict(intent)
+            if batch:
+                receipt["workers"] = policy.receipt(batch)
             with open(journal, "a") as appending:
                 appending.write(("\n" if torn else "") + json.dumps(
-                    dict(intent, upgrade_id=upgrade_id, completed_at=now()),
+                    dict(receipt, upgrade_id=upgrade_id, completed_at=now()),
                     sort_keys=True) + "\n")
                 appending.flush()
                 os.fsync(appending.fileno())
         os.unlink(intent_place)
         print("upgraded   runtime " + old[:16] + " -> " + new[:16]
               + "; retired runtime kept at " + intent["retired"], file=stream)
-        print("stores, Jobs, Works and configuration unchanged; start the stack "
-              "to serve them with the new runtime", file=stream)
+        if batch:
+            print("upgraded   all selected worker policies and images; start the stack with the new runtime", file=stream)
+        else:
+            print("stores, Jobs, Works and configuration unchanged; start the stack "
+                  "to serve them with the new runtime", file=stream)
         return 0

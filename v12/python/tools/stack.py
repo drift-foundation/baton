@@ -699,6 +699,8 @@ def start(root, environ=None, *, stream=sys.stdout, ready_seconds=None,
 
 def _start_admitted(root, settings, environ, *, stream, ready_seconds, sleep,
                     monotonic):
+    if (Path(settings[CONFIG_ENV]).parent / "runtime-upgrade.json").exists():
+        raise StackRefusal("retry the pending runtime upgrade before starting this instance")
     if (Path(settings[CONFIG_ENV]).parent / "pool-policy-transition.json").exists():
         raise StackRefusal("retry the pending pool transition-policy before starting")
     if (Path(settings[CONFIG_ENV]).parent / "worker-image-upgrade.json").exists():
@@ -1530,6 +1532,7 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
         "upgrade-runtime",
         help="replace a STOPPED instance's runtime in place, keeping its "
              "stores, Jobs and configuration (W386447)")
+    upgrading.add_argument("--worker-images", help="JSON selection of every provider worker and its replacement image")
     upgrading.add_argument("--distro", required=True,
                            help="the built one-folder runtime to install; run "
                                 "this command from that runtime")
@@ -1571,7 +1574,9 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
         # BEFORE `instance_settings`: that verifies the INSTALLED runtime is
         # the one running, which is exactly what an upgrade is not, and a
         # rerun after an interrupted upgrade must not be refused by it.
-        from tools import instance as instances, runtime_upgrade
+        from baton_v12.contracts import ContractRefusal
+        from tools import instance as instances, runtime_upgrade, pool, installed_worker
+        from tools.fresh_attempt_ports import BindingRefusal
 
         if not taken.instance:
             print("refused: `upgrade-runtime` replaces an instance's runtime, "
@@ -1579,8 +1584,8 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
             return 2
         try:
             return runtime_upgrade.upgrade(taken.instance, taken.distro,
-                                           stream=stream)
-        except (runtime_upgrade.UpgradeRefusal, instances.InstanceRefusal,
+                                           stream=stream, worker_images=taken.worker_images)
+        except (ContractRefusal, BindingRefusal, pool.PoolRefusal, installed_worker.Unreadable, OSError, ValueError, runtime_upgrade.UpgradeRefusal, instances.InstanceRefusal,
                 StackRefusal) as refusal:
             print("refused: " + str(refusal), file=stream)
             return 2

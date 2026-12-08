@@ -499,3 +499,165 @@ class AnInterruptedUpgradeIsFinishedByTheNextOne(Fixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AdapterPolicyCutover(unittest.TestCase):
+    """Real configuration, history, status, image preparation and publication; fixture engine and policies."""
+
+    def setUp(self):
+        from tests.tools import test_provider_selection as selected
+        from baton_v12 import provider_policy
+        import provider_policy as image_policy
+        self.new_bytes = provider_policy.worker_instructions()
+        old_bytes = self.new_bytes + b"\nPrevious fixture instructions.\n"
+        self.case = selected.CodexToClaude()
+        self.addCleanup(self.case.doCleanups)
+        with mock.patch.object(provider_policy, "worker_instructions", return_value=old_bytes), mock.patch.object(image_policy, "worker_instructions", return_value=old_bytes):
+            self.case.setUp()
+            self.places, self.document, self.held, self.layouts, self.prior, self.allocation = self.case.delivered_layout_instance()
+        self.root = Path(self.case.root)
+        self.source = self.root / "new-runtime"
+        self.source.mkdir()
+        (self.source / "baton-v12-stack").write_text("new fixture executable")
+        self.request = self.root / "worker-images.json"
+        rows = []
+        self.engines = {}
+        for provider in ("claude", "codex"):
+            argv, engine, image, build = self.case.image_upgrade_engine(self.places, self.document, provider)
+            rows.append(dict(worker=argv[4], from_image=argv[6], image=image, cli_build=build))
+            self.engines[image] = engine
+        self.request.write_text(json.dumps(dict(source=argv[-1], workers=rows)))
+        # The installed fixture executable runs the normal old CLI in a separate
+        # interpreter. Its packaged instruction bytes remain A during the change.
+        import sys
+        python_root = Path(__file__).resolve().parents[2]
+        program = Path(self.places["command"])
+        program.write_text(f"#!{sys.executable}\nimport sys\nsys.path[:0] = {list(map(str, (python_root, python_root/'src')))!r}\n"
+                           f"from baton_v12 import provider_policy\nprovider_policy.worker_instructions = lambda: {old_bytes!r}\n"
+                           "from tools import stack_command\nraise SystemExit(stack_command.main())\n")
+        program.chmod(0o700)
+        selector = instance.read(self.places["instance"])
+        manifest = instance.manifest(self.places["distro"])
+        instance.publish(self.places["instance"], dict(selector, runtime={k: manifest[k] for k in ("files", "digest")}))
+
+    def upgrade(self):
+        from tools import worker_image_upgrade as images
+        # Route image executions to each scripted engine through the actual
+        # qualifier; the image fixtures contain the same two adapter binaries.
+        def engine(program, *args):
+            if "-I" in args:
+                import subprocess
+                import sys
+                source = Path(__file__).resolve().parents[2] / "src/baton_v12"
+                script = args[-2].replace("'/opt/baton'", repr(str(source)))
+                return subprocess.check_output([sys.executable, "-I", "-B", "-c", script, args[-1]])
+            runner = self.engines.get(next((a for a in args if a in self.engines), ""), next(iter(self.engines.values())))
+            return runner(program, *args)
+        with mock.patch.object(images.installed_worker, "_docker", side_effect=engine):
+            return runtime_upgrade.upgrade(self.places["instance"], str(self.source), stream=io.StringIO(),
+                                           worker_images=self.request, identity_of=said)
+
+    def test_interrupted_batch_replays_and_only_future_turns_use_new_policy(self):
+        from baton_v12 import provider_policy
+        from tests.job_manager import fixtures
+        from baton_v12.worker_manager import model_attribution
+        from tools import worker_image_upgrade as images, stage_execution
+        original = images.retire_stale_layout
+        def cut(deployment, image):
+            result = original(deployment, image)
+            if result is not None:
+                raise InterruptedError("after first worker")
+            return result
+        with mock.patch.object(images, "retire_stale_layout", side_effect=cut), self.assertRaises(InterruptedError):
+            self.upgrade()
+        self.assertTrue((self.root / runtime_upgrade.INTENT).exists())
+        self.assertEqual(self.upgrade(), 0)
+        self.assertEqual(self.upgrade(), 0)
+        self.case.assert_new_layouts_and_prior_evidence(self.held, self.places, self.layouts, self.prior, self.allocation)
+        installed = json.loads(Path(self.places["deployment"]).read_bytes())
+        for row in json.loads(self.request.read_bytes())["workers"]:
+            deployment = images.worker_in(installed, row["worker"])["deployment"]
+            self.assertEqual(deployment["image_digest"], row["image"])
+            adapter = deployment["provider_contract"]["adapter"]
+            self.assertEqual(provider_policy.managed_payloads(adapter)[0][1], self.new_bytes)
+        self.assertEqual(model_attribution.assessment_of(self.held.control, self.held.attempt_id), self.prior)
+        self.assertEqual(instance.read(self.places["instance"])["runtime"]["digest"], instance.manifest(self.source)["digest"])
+        self.assertEqual(len((self.root / runtime_upgrade.HISTORY).read_text().splitlines()), 1)
+
+        serving = stage_execution.operations_from(installed, self.held.job, self.held.control, engine_run=self.case.engine,
+            credential_provider=lambda *_: self.case.secret, clock=lambda: fixtures.NOW, checkout=self.case.checkout)
+        self.addCleanup(serving.close)
+        self.case._composed = serving
+        self.case.drive(self.held.job, serving, "review", "waiting")
+        attempt = self.case.only_attempt(serving, "review")
+        delivered = self.case.provider_delivery_for("review", attempt)
+        previous = model_attribution.selection_of(self.held.control, self.held.attempt_id)["delivery"]
+        self.assertNotEqual(previous["contract"]["adapter"]["managed_entries"][0]["sha256"],
+                            delivered["contract"]["adapter"]["managed_entries"][0]["sha256"])
+        self.assertEqual(provider_policy.managed_payloads(delivered["contract"]["adapter"])[0][1], self.new_bytes)
+        self.assertEqual(self.case.engine.image, delivered["contract"]["runtime_profile"]["image_digest"])
+        self.case.measured_build = delivered["contract"]["selection"]["cli_build"]
+        review = images.worker_in(installed, delivered["home_identity"]["worker_id"])["deployment"]
+        with mock.patch.dict(self.case.config, launch_home=review["launch_home"]):
+            report = json.dumps(dict(schema="baton.review-report/1", verdict="accepted", findings="simulated"))
+            self.assertEqual(self.case.turn(self.held.control, "review", attempt, self.case.mounted(serving, "review", attempt),
+                                            edits={"review-report.json": report}), 0)
+        self.assertEqual(self.case.instructions_at_start[-1], self.new_bytes)
+
+    def test_matching_forged_pins_in_both_files_are_refused_by_installed_build(self):
+        from baton_v12.contracts import digest
+        for key in ("deployment", "install_inputs"):
+            path = Path(self.places[key])
+            document = json.loads(path.read_bytes())
+            worker = next(w["deployment"] for w in document["workers"] if "provider_contract" in w["deployment"])
+            adapter = worker["provider_contract"]["adapter"]
+            adapter["managed_entries"][0]["sha256"] = "sha256:" + "f" * 64
+            worker["adapter_digest"] = digest(adapter)
+            instance.publish(path, document)
+        with self.assertRaisesRegex(runtime_upgrade.UpgradeRefusal, "installed runtime refused"):
+            self.upgrade()
+        self.assertFalse((self.root / runtime_upgrade.INTENT).exists())
+
+
+    def test_partial_configuration_and_changed_retry_operands(self):
+        from tools import stack
+        install = instance.publish
+        def cut(path, value):
+            if Path(path) == Path(self.places["deployment"]):
+                raise InterruptedError("between the two configuration files")
+            install(path, value)
+        with mock.patch.object(instance, "publish", side_effect=cut), self.assertRaises(InterruptedError):
+            self.upgrade()
+        selector = instance.read(self.places["instance"])
+        with self.assertRaisesRegex(stack.StackRefusal, "pending runtime upgrade"):
+            stack.start(Path(selector["state"]), instance.settings(selector))
+        original = self.request.read_bytes()
+        changed = json.loads(original)
+        changed["workers"][0]["image"] = "sha256:" + "a" * 64
+        self.request.write_text(json.dumps(changed))
+        with self.assertRaisesRegex(runtime_upgrade.UpgradeRefusal, "original worker image selection"):
+            self.upgrade()
+        self.request.write_bytes(original)
+        self.assertEqual(self.upgrade(), 0)
+        instance.verify(instance.read(self.places["instance"]))
+
+    def test_last_worker_image_with_another_adapter_refuses_before_publication(self):
+        from tools import adapter_policy_upgrade
+        qualifier = adapter_policy_upgrade.images.installed_worker
+        # Route only the adapter query through this negative control.
+        real = adapter_policy_upgrade.qualify
+        def qualify(worker, source, build):
+            if worker["role"] == "review":
+                active_engine = qualifier._docker
+                def wrong(program, *args):
+                    if "-I" in args:
+                        return b"sha256:wrong"
+                    return active_engine(program, *args)
+                with mock.patch.object(qualifier, "_docker", side_effect=wrong):
+                    return real(worker, source, build)
+            return real(worker, source, build)
+        before = [Path(self.places[k]).read_bytes() for k in ("instance", "install_inputs", "deployment")]
+        with mock.patch.object(adapter_policy_upgrade, "qualify", side_effect=qualify), self.assertRaisesRegex(runtime_upgrade.UpgradeRefusal, "does not realize"):
+            self.upgrade()
+        self.assertEqual(before, [Path(self.places[k]).read_bytes() for k in ("instance", "install_inputs", "deployment")])
+        self.assertFalse((self.root / runtime_upgrade.INTENT).exists())

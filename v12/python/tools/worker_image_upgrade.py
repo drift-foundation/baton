@@ -92,13 +92,33 @@ def upgrade_stages(selector, status):
 
 
 def prepare(document, inputs, stages, selected):
+    return prepare_workers(document, inputs, stages, [selected])
+
+
+def prepare_workers(document, inputs, stages, selections):
     from tools import stage_execution
+
+    after, new_inputs = deepcopy(document), deepcopy(inputs)
+    for selected in selections:
+        _replace_worker(document, inputs, stages, selected, after, new_inputs)
+    updates = after.get("stage_image_upgrades", {})
+    if not updates:
+        after.pop("stage_image_upgrades", None)
+    held = stage_execution.held_configuration(after)
+    after["pool_generation"] = pool.minted_generation(document, held)
+    new_inputs["pool_generation"] = after["pool_generation"]
+    if updates:
+        new_inputs["stage_image_upgrades"] = deepcopy(updates)
+    return new_inputs, after
+
+
+def _replace_worker(document, inputs, stages, selected, after, new_inputs):
     worker = worker_in(document, selected["worker"])
     old = worker["deployment"]
     installed = worker_in(inputs, selected["worker"])
     if (installed["role"] != worker["role"] or installed["participant"] != old["participant"]
             or any(installed["deployment"].get(k) != old.get(k) for k in
-                   ("provider_contract", "image_digest", "profile_digest", "input_manifest"))):
+                   ("provider_contract", "adapter_digest", "image_digest", "profile_digest", "input_manifest"))):
         raise pool.PoolRefusal("the selected worker differs between install-inputs and deployment")
     if old.get("provider_contract", {}).get("runtime_profile", {}).get("image_digest") != old["image_digest"]:
         raise pool.PoolRefusal("configured image differs from the provider runtime profile")
@@ -107,7 +127,6 @@ def prepare(document, inputs, stages, selected):
     if inputs.get("stage_image_upgrades", {}) != document.get("stage_image_upgrades", {}):
         raise pool.PoolRefusal("stored stage upgrades disagree between install inputs and deployment")
     changes = replacement(worker, selected["image"], selected["cli_build"])
-    after = deepcopy(document)
     worker_in(after, selected["worker"])["deployment"].update(changes)
     updates = after.setdefault("stage_image_upgrades", {})
     for stage in stages:
@@ -124,16 +143,7 @@ def prepare(document, inputs, stages, selected):
         if "eligible_profiles" in stage:
             identity["eligible_profiles"] = stage["eligible_profiles"]
         updates[key] = dict(identity, kind=stage["kind"], original_name=stage["profile_name"], original_digest=stage["profile_digest"])
-    if not updates:
-        del after["stage_image_upgrades"]
-    held = stage_execution.held_configuration(after)
-    after["pool_generation"] = pool.minted_generation(document, held)
-    new_inputs = deepcopy(inputs)
     worker_in(new_inputs, selected["worker"])["deployment"].update(changes)
-    new_inputs["pool_generation"] = after["pool_generation"]
-    if updates:
-        new_inputs["stage_image_upgrades"] = deepcopy(updates)
-    return new_inputs, after
 
 
 LAYOUT_RETIRED = "verifier-layout.retired"

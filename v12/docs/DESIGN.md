@@ -2069,6 +2069,13 @@ provider package and build provenance. Base-image changes are deliberate updates
 not consequences of a moving tag. Current vendor/model versions are deployment
 selections rather than architectural constants in this specification.
 
+A stopped, settled instance can upgrade its host runtime, selected provider images and
+adapter policies together. The installed build validates the prior pins and the
+incoming build qualifies every replacement before publication. An interrupted change
+can be resumed from the incoming build. New launches use the selected policies;
+historical attempt identities and stage submissions remain inspectable.
+
+
 **DEP-3.** Store/document evolution has explicit compatibility and migration
 contracts. Refuse unsupported versions without silent repair. Preserve operation
 signatures, immutable evidence and original attempt identities across migration;

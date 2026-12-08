@@ -1409,6 +1409,38 @@ configuration untouched, and retires only the stale layout.
 An observed CLI version qualifies the build identity. A Claude build still
 needs a qualified contributor evidence source for its turn to pass attribution.
 
+#### Upgrade the runtime and all provider workers together
+
+When worker instructions, provider arguments or the credential contract change, run the
+new distro's command from outside the stopped instance. Include one row per configured
+provider worker, even when several use the same image. Use the immutable image IDs
+and the v12 source directory used for the replacement images.
+
+```json
+{"source":"/srv/baton/source/v12","workers":[
+  {"worker":"impl-claude","from_image":"sha256:<old-id>","image":"sha256:<new-id>","cli_build":"2.1.339"}
+]}
+```
+
+```sh
+"$INSTANCE/distro/baton-v12-stack" stop --instance "$INSTANCE/instance.json"
+/srv/baton/new/distro/baton-v12-stack upgrade-runtime --instance "$INSTANCE/instance.json" --distro /srv/baton/new/distro --worker-images "$PLAN"
+"$INSTANCE/distro/baton-v12-stack" start --instance "$INSTANCE/instance.json"
+```
+
+The installed runtime verifies the old configuration against its own adapter policy.
+The new runtime checks that all affected workers have settled, validates the complete
+replacement configuration, and qualifies every selected image and CLI. Each image
+computes the digest of its own adapter with networking disabled. All checks happen
+before the runtime swap. The command publishes the worker changes as one pool generation.
+Existing stage choices and prior attempt receipts remain available.
+
+Here `/srv/baton/new/distro` is the external replacement distro. After an interruption, rerun the upgrade command from the same external distro with the
+same plan. It recognizes either recorded configuration at each publication step, retires
+stale verifier layouts and records one receipt in `runtime-upgrades.jsonl`. Start after
+the command completes. For a runtime change with the same adapter policy, the existing
+runtime-only command still applies.
+
 ### Recover an answered implementation whose runtime is gone
 
 With the instance stopped, run the corrected host command:
