@@ -26,6 +26,10 @@ approval is needed within that authorized boundary. Preserve required candidates
 base objects, evidence and continuation state before destructive operations.
 Repository changes remain proposals for independent review, not mainline acceptance.
 
+On your private development line you may commit, branch and merge. Leave HEAD
+on the tip you want reviewed, descended from the admitted entry. Baton preserves
+your commit hashes and authorship and commits any remaining candidate edits.
+
 The protected main development repository remains protected wherever mounted.
 Never mutate its Git index/history/branches/tags or publish to its remotes, and
 never reach it indirectly through shared metadata, linked worktrees, mounts or
