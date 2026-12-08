@@ -57,8 +57,8 @@ ABSENT = " — not in the current snapshot"
 
 LIST, DETAIL = "list", "detail"
 
-LIST_KEYS = " / search   L labels    ↑↓ select   Enter open   p project   a archive filter   n decision   r read now   q quit"
-DETAIL_KEYS = " ↑↓ phase   Esc back   r read now   q quit"
+LIST_KEYS = " / search   L labels    ↑↓ select   Enter open   p project   a archive filter   n decision   r read now   q quit   M manual; blank automatic/no Job"
+DETAIL_KEYS = " M manual; blank automatic/no Job | ↑↓ phase   Esc back   r read now   q quit"
 # When the selected phase has more lines than the screen: ↑↓ move through its
 # lines first and reach the neighbouring phase only at its first or last line.
 SCROLL_KEYS = " ↑↓ lines (%d above, %d below)   Esc back   r read   q quit"

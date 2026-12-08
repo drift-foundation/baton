@@ -4286,7 +4286,16 @@ class Integration:
 
     def observe(self, stage):
         account = self.account(stage)
-        return None if account is None else account["document"]
+        if account is None:
+            return None
+        document = dict(account["document"])
+        from baton_v12.integration.queue import target_of
+        _, _, target_id = _bound(self.deployment, stage)
+        target = target_of(self.deployment.integration, target_id)
+        block = (target or {}).get("blocked_account")
+        if target and target["state"] == "blocked" and block and block["attempt_id"] == stage["attempt_id"]:
+            document["target_hold"] = dict(canonical_target_id=target_id, state="blocked", **block)
+        return document
 
     def managed_account(self, stage, row):
         from baton_v12.job_manager.integration_capacity import integration_capacity_of

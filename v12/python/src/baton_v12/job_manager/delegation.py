@@ -539,7 +539,7 @@ def _integration_observation(held, stage):
             f"stage; an integration observation is evidence about an "
             f"integration stage and nothing else")
     document = boundaries.document(
-        found, what, required=INTEGRATION_OBSERVATION_MEMBERS)
+        found, what, required=INTEGRATION_OBSERVATION_MEMBERS, optional=("target_hold",))
     if document["schema"] != INTEGRATION_OBSERVATION_SCHEMA:
         raise ContractRefusal(
             "integrity", "schema",

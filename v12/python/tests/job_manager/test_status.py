@@ -362,6 +362,21 @@ class AnIntegrationStageIsProjectedFromItsOwnObservation(StatusCase):
 
     # -- the states OBSERVATION.md pins --------------------------------------
 
+    def test_target_hold_is_display_only_and_preserves_recorded_operands(self):
+        self.projected("held", runtime=self.runtime("destroyed"))
+        observation = self.acts.observations[self.STAGE]["integration"]
+        hold = dict(state="blocked", canonical_target_id="target-1", entry_id="entry-1",
+                    attempt_id=observation["attempt_id"], detail=dict(next_action="Human inspection required", publication_id="publication-1"))
+        observation["target_hold"] = hold
+        before = self.jobs._connection.total_changes
+        doc = status(self.jobs, self.acts, observed_at=NOW)
+        stage = self.stage_of(doc, self.STAGE)
+        self.assertEqual(stage["integration_hold"], hold)
+        self.assertEqual(stage["state"], "exceptional")
+        self.assertEqual(self.jobs._connection.total_changes, before)
+        from tools import job_observation
+        self.assertEqual(job_observation.job_view(doc, doc["jobs"][0])["headline"], "DECISION")
+
     def test_pending_with_a_running_runtime_is_integrating(self):
         self.assertEqual(self.projected("pending"), "integrating")
 

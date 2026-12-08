@@ -660,6 +660,7 @@ def materialized(store, stages=None):
                 "verification_profiles": {job["job_id"]: verification_profiles.for_job(store, job["job_id"]) or {"state": "legacy-unselected"} for job in jobs},
                 "display_names": {job["job_id"]: creation.display_name_of(store, job["job_id"]) for job in jobs},
                 "stages_by_job": grouped,
+                "owner_decisions": {job["job_id"]: _decision_records(store, job["job_id"]) for job in jobs},
                 "owner_questions": {job["job_id"]: main_thread.outstanding(store, job["job_id"]) for job in jobs},
                 # W383215: THE FENCES, IN THE SAME READ VIEW as the episodes
                 # they retire, so a stage is never derived beside a request
@@ -1264,6 +1265,7 @@ def status(store, operations, *, observed_at):
                 job['design_approval'] = state
             elif accepted:
                 job['design_approval'] = {'epoch': 0, 'receipt': None, 'opened': None, 'launched': None, 'design': accepted}
+        job["owner_decisions"] = snapshot["owner_decisions"][job["job_id"]]
         questions = snapshot["owner_questions"][job["job_id"]]
         if questions:
             job["owner_questions"] = questions
@@ -1285,6 +1287,38 @@ def status(store, operations, *, observed_at):
         # this store received receipts for, and saying so is the difference
         # between "nothing is running" and "nobody looked".
         canonical=operations.canonical, jobs=jobs)
+
+
+def _decision_records(store, job_id):
+    """Display-only operands from canonical owner journals, in the status read view.
+
+    A latest hold remains external; approval/denial supersedes that hold. No
+    diagnostic text is inspected and no recovery action is issued by this read.
+    """
+    from . import retained_recovery, publication_recovery, failure_analysis, main_thread
+    records = []
+    latest = {}
+    # The owner's public list sorts operation identity, not commit order.
+    # Main-thread's journal reader is chronological, including equal timestamps.
+    for record in main_thread._records(store, retained_recovery.DECISION_KIND, job_id):
+        if record["job_id"] == job_id:
+            latest[record["failure_key"]] = record
+    for key, failure in failure_analysis.failures_of(store).items():
+        if failure["job_id"] != job_id:
+            continue
+        decision = latest.get(key)
+        item = failure_analysis.owner_item_of(store, key)
+        if item is not None or decision is not None:
+            records.append(dict(kind="recovery", phase=failure["stage_id"], failure_key=key,
+                                state="pending" if decision is None else decision["disposition"],
+                                expected=retained_recovery.expected_facts(store, key), decision=decision))
+    latest_publication = {}
+    for record in main_thread._records(store, publication_recovery.DECISION_KIND, job_id):
+        latest_publication[record["attempt_id"]] = record
+    for record in latest_publication.values():
+        records.append(dict(kind="publication", phase=record["stage_id"], episode=record["episode"],
+                            attempt_id=record["attempt_id"], state=record["disposition"], decision=record))
+    return records
 
 
 def _job_limits(snapshot, job_id):
@@ -1349,6 +1383,12 @@ def _stage_status(entry, held):
     allocation = entry["allocation"]
     return documents.stage_status(
         **({"settlement": entry["settlement"]} if entry.get("settlement") else {}),
+        # Integration's held state projects as exceptional but is not a terminal
+        # failure. Do not mask the earlier canonical failure guards.
+        integration_hold=((observed.get("integration") or {}).get("target_hold")
+                          if live is not None and not (entry.get("managed_failure") or {}).get("settled")
+                          and observed.get("start_failure") is None and observed.get("preparation_failure") is None
+                          and not any(record["state"] == "refused" for record in entry["receipts"].values()) else None),
         owner_start_history=entry.get("owner_start_history", []), owner_starts=entry.get("owner_starts", []), owner_start_pending=entry.get("owner_start_pending", []),
         stage_id=stage["stage_id"], job_id=stage["job_id"],
         kind=stage["kind"], state=entry["state"], work_id=stage["work_id"],

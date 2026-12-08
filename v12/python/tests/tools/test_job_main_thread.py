@@ -252,8 +252,14 @@ raise SystemExit(job_manager.main(sys.argv[1:]))
                 incarnation='reader', clock=self.clock, control_store=os.path.join(self.root, 'control.sqlite3'))
             doc = json.loads(json.dumps(doc))
             seen = job_observation.job_view(doc, doc['jobs'][0])
-            self.assertEqual(seen['headline'], 'ANSWER RECORDED' if recorded else 'DECISION NEEDED')
+            self.assertEqual(seen['headline'], 'ANSWER RECORDED' if recorded else 'DECISION')
             self.assertIn(QUESTION, seen['headline_reason'])
+            question = doc['jobs'][0]['owner_questions'][0]
+            self.assertEqual(question['kind'], 'escalation')
+            self.assertEqual(question['checkpoint_id'], held['checkpoint_id'])
+            if not recorded:
+                actions = job_observation.decision_actions(doc['jobs'][0], seen['phases'])
+                self.assertIn('--checkpoint ' + held['checkpoint_id'], actions[0]['command'])
             self.assertIn('job-a/implementation', seen['headline_reason'])
             if recorded:
                 self.assertIn('awaiting delivery', seen['headline_reason'])

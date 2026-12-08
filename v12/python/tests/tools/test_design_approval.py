@@ -207,8 +207,8 @@ class DesignApproval(DesignApprovalCase):
         status = reading.read_status(self.job_path, authority_uuid=self.a.authority_uuid,
             incarnation='status', clock=lambda: fixture.fixtures.NOW, control_store=self.control_path)
         view = job_observation.job_view(status, status['jobs'][0])
-        self.assertEqual(view['headline'], 'Awaiting design approval')
-        self.assertIn('AWAITING DESIGN APPROVAL', str(job_tui.frame(job_tui.State(), job_viewer.Snapshot(status, received_at=0), 0, 0, 30, 300)))
+        self.assertEqual(view['headline'], 'DECISION')
+        self.assertIn('DECISION', str(job_tui.frame(job_tui.State(), job_viewer.Snapshot(status, received_at=0), 0, 0, 30, 300)))
         earlier = self.rule('prior-rule', 'Original scope note')
         self.rule('current-rule', 'Implement within the approved scopes.', [earlier['message_id']])
         expected = self.propose()

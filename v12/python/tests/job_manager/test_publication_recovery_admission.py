@@ -1030,11 +1030,19 @@ class TheApprovalReachesAClosedAdmissionBoundary(PublicationCase):
                                    decision_id="D-hold")
         self.assertEqual(code, 0)
         self.assertEqual(answer["decision"]["disposition"], "held")
+        from baton_v12.job_manager.projection import _decision_records
+        job_id = answer["decision"]["job_id"]
+        before = self.jobs._connection.total_changes
+        projected = _decision_records(self.jobs, job_id)
+        self.assertEqual(projected[0]["state"], "held")
+        self.assertEqual(projected[0]["attempt_id"], answer["decision"]["attempt_id"])
+        self.assertEqual(self.jobs._connection.total_changes, before)
         self.assertIsNone(answer["admission"])
         code, answer = self.decide(read, disposition="--deny",
                                    decision_id="D-deny")
         self.assertEqual(code, 0)
         self.assertEqual(answer["decision"]["disposition"], "denied")
+        self.assertEqual([one["state"] for one in _decision_records(self.jobs, job_id)], ["denied"])
         self.assertIsNone(answer["admission"])
         self.assertEqual(self.journal(publication_recovery.HELD_KIND), [])
         # AND NEITHER ONE MAY BE CARRIED OUT BY THE BOUNDARY.

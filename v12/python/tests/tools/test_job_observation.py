@@ -115,7 +115,7 @@ class SharedObservation(unittest.TestCase):
         import ast
         source = ast.parse(Path(model.__file__).read_text())
         imports = {alias.name for node in ast.walk(source) if isinstance(node, ast.Import) for alias in node.names}
-        self.assertEqual(imports, {"datetime", "json", "math"})
+        self.assertEqual(imports, {"datetime", "json", "math", "shlex"})
         self.assertFalse(any(isinstance(node, ast.ImportFrom) for node in ast.walk(source)))
         calls = {node.func.id for node in ast.walk(source) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
         self.assertTrue(calls.isdisjoint({"open", "exec", "eval", "__import__"}))
@@ -1094,8 +1094,7 @@ class JobHeadlines(unittest.TestCase):
         stages.append(running)
         stages[0]["state"] = "answering"
         stages[0]["runtime"]["model_attribution_hold"] = "model-attribution-missing"
-        self.check(doc, "DECISION NEEDED", "answering — held for owner", "in progress; admission admitted",
-                   reason="implementation: model-attribution-missing")
+        self.check(doc, "IN PROGRESS", "answering — held for owner", "in progress; admission admitted")
         stages.append({"stage_id":"failure","kind":"integration","state":"exceptional"})
         self.check(doc, "FAILED", "model-attribution-missing", "in progress; admission admitted")
 
@@ -1124,9 +1123,9 @@ class JobHeadlines(unittest.TestCase):
         self.check(doc, "ALL PHASES COMPLETE", "done; admission admitted", reason="No review verdict is recorded")
         stage["state"] = "exceptional"
         job["cancellation"] = {"targets":[{"stage_id":"implementation","episode":1,"attempt_id":"attempt-a","state":"ceased"}]}
-        self.check(doc, "CANCELLATION REQUESTED", "attempt 1 attempt-a — stopped")
+        self.check(doc, "DECISION", "attempt 1 attempt-a — stopped", reason="Stopped attempt needs settlement")
         stage["runtime"]["model_attribution_hold"] = "model-attribution-missing"
-        self.check(doc, "DECISION NEEDED", "attempt 1 attempt-a — stopped", reason="model-attribution-missing")
+        self.check(doc, "DECISION", "attempt 1 attempt-a — stopped", reason="Stopped attempt needs settlement")
 
     def test_admission_priority_requires_published_admission(self):
         for state in ("offered", "claimed", "starting", "waiting"):
@@ -1157,7 +1156,7 @@ class JobHeadlines(unittest.TestCase):
                 self.check(doc, "CANCELLATION REQUESTED", position + "; admission")
                 stage["state"] = "answering"
                 stage["runtime"]["model_attribution_hold"] = "model-attribution-missing"
-                self.check(doc, "DECISION NEEDED", reason="model-attribution-missing")
+                self.check(doc, "DECISION", reason="model-attribution-missing")
                 job["stages"].append({"stage_id":"failed","state":"exceptional"})
                 self.check(doc, "FAILED", "model-attribution-missing")
 
@@ -1185,7 +1184,7 @@ class JobHeadlines(unittest.TestCase):
         stage = job["stages"][0]
         stage["state"] = "answering"
         stage["runtime"]["model_attribution_hold"] = "model-attribution-missing"
-        self.check(doc, "DECISION NEEDED", reason="model-attribution-missing")
+        self.check(doc, "DECISION", reason="model-attribution-missing")
         job["stages"].append({"stage_id":"failed","state":"exceptional"})
         self.check(doc, "FAILED", "model-attribution-missing")
 
@@ -1279,7 +1278,8 @@ class AFrozenReviewWithoutAReportIsBlocked(unittest.TestCase):
 
     def test_the_hold_survives_its_runtime_stopping_on_every_surface(self):
         """M386388 after expiry reclaim: the same frozen attempt, now ceased.
-        The row says `stopped`; the Job stays BLOCKED with the same sentence."""
+        The row says `stopped`; unsettled cessation now needs an owner decision.
+        The missing-report explanation remains visible."""
         from tools import job_tui
         stopped = {"outcome": {"known": True, "value": "ceased-absent", "source": "attempt.cessation-outcome"}}
         for label, row in (("before", "held"), ("after", "stopped")):
@@ -1288,7 +1288,12 @@ class AFrozenReviewWithoutAReportIsBlocked(unittest.TestCase):
                 if label == "after":
                     doc["jobs"][0]["stages"][1]["attempt_diagnostics"]["cause"] = stopped
                 view, phases = self.seen(doc)
-                self.assertEqual((view["headline"], view["headline_reason"]), ("BLOCKED", "Review held: review report missing"))
+                expected = "DECISION" if label == "after" else "BLOCKED"
+                self.assertEqual(view["headline"], expected)
+                if label == "after":
+                    self.assertIn("Stopped attempt needs settlement", view["headline_reason"])
+                else:
+                    self.assertEqual(view["headline_reason"], "Review held: review report missing")
                 self.assertEqual(phases["review"]["row_position"], row)
                 status, listed, detail = views(doc)
                 with tempfile.TemporaryDirectory(prefix="v12-w386395-") as room:
@@ -1301,7 +1306,7 @@ class AFrozenReviewWithoutAReportIsBlocked(unittest.TestCase):
                     session.key("open")
                     opened = "\n".join(session.frame(24, 120).lines)
                 for text in (status, listed, detail, painted, opened):
-                    self.assertIn("BLOCKED", text)
+                    self.assertIn(expected, text)
                     self.assertNotIn("UNKNOWN", text)
                 self.assertNotIn("Review held: review report missing", painted)
                 for text in (status, listed, detail, opened):
@@ -1362,7 +1367,7 @@ class AFrozenReviewWithoutAReportIsBlocked(unittest.TestCase):
         self.assertEqual(self.seen(doc)[0]["headline"], "FAILED")
         doc = self.job(runtime={"model_attribution_hold": "model-attribution-missing"})
         view, phases = self.seen(doc)
-        self.assertEqual(view["headline"], "DECISION NEEDED")
+        self.assertEqual(view["headline"], "DECISION")
         self.assertEqual(phases["review"]["row_position"], "answering — held for owner")
         self.assertEqual(phases["review"]["reason"],
                          "held: model-attribution-missing; owner action needed; Review held: review report missing")
@@ -1682,7 +1687,7 @@ class OwnerPacedObservation(unittest.TestCase):
         job["stages"][0]["runtime"]["model_attribution_hold"] = "model-attribution-missing"
         job["stages"].append({"kind": "research", "stage_id": "job-a/another", "state": "queued", "selected_at": None})
         for rendered in views(doc):
-            self.assertIn("MANUAL OPEN   DECISION NEEDED", rendered)
+            self.assertIn("MANUAL OPEN   DECISION", rendered)
             self.assertIn("model-attribution-missing", rendered)
 
     def test_owner_decisions_keep_worker_uncertainty_and_closed_phase_counts_on_every_surface(self):
@@ -1700,7 +1705,8 @@ class OwnerPacedObservation(unittest.TestCase):
                      result={"reason": "owner-decision", "owner_decision": decision, "attempt_id": "attempt-a"})
         job["stages"].append({"state": "queued", "kind": "research", "stage_id": "job-a/unselected"})
         for rendered in views(doc):
-            self.assertIn("AWAITING ASSIGNMENT", rendered)
+            self.assertIn("DECISION", rendered)
+            self.assertIn("--phase unselected", rendered)
             self.assertNotIn("owner action needed", rendered)
             self.assertIn("Worker hold at freeze: " + cause, rendered)
             self.assertIn("Owner decision: success by baton.slaw (owner)", rendered)
@@ -1723,7 +1729,8 @@ class OwnerPacedObservation(unittest.TestCase):
         job.update(mode="MANUAL", lifecycle="open", stages=[stage],
                    budget={"charged_seconds": 3, "limit_seconds": 60})
         for rendered in views(doc):
-            self.assertIn("MANUAL OPEN   AWAITING ASSIGNMENT", rendered)
+            self.assertIn("MANUAL OPEN   DECISION", rendered)
+            self.assertIn("--phase routing", rendered)
             self.assertIn("Ready for explicit start", rendered)
             self.assertIn("3/60s charged", rendered)
         job["budget"]["expired"] = True
@@ -1832,9 +1839,10 @@ class AllPhasesCompleteShowsOnlyItsOwnVerdict(unittest.TestCase):
         job['control_mode'] = 'MANUAL'
         job['stages'][0]['state'] = 'exceptional'
         before = copy.deepcopy(doc)
-        self.assertEqual(model.job_view(doc, job)['headline'], 'MANUAL')
+        self.assertEqual(model.job_view(doc, job)['headline'], 'FAILED')
         for text in self.surfaces(doc):
-            self.assertIn('MANUAL', text)
+            self.assertIn('FAILED', text)
+        self.assertEqual(model.control_indicator(job), 'M')
         self.assertEqual(doc, before)
         self.assertEqual(job['stages'][0]['state'], 'exceptional')
 

@@ -561,3 +561,12 @@ an interrupted admission, and delivers the replacement to the worker. The test
 registers its template and result descriptor as fixture data; production code
 contains no branch for that phase name. This proof covers development contracts;
 it does not establish research or integration retry support.
+
+### Decision status smoke
+
+`sh v12/python/verify-decision-status.sh` checks the shared external-decision
+classifier, manual-control column, canonical action operands and route-vs-owner
+boundary with deterministic fixtures. No live services or field stores are used.
+`BATON_DECISION_STATUS_SUMMARY` retains its accounting ledger. Prepared coverage
+belongs to `job_manager` and `tools-pure`. See [DECISION-STATUS.md](DECISION-STATUS.md)
+for the complete positive/negative hold inventory and command substitutions.
