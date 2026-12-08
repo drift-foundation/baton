@@ -561,3 +561,17 @@ an interrupted admission, and delivers the replacement to the worker. The test
 registers its template and result descriptor as fixture data; production code
 contains no branch for that phase name. This proof covers development contracts;
 it does not establish research or integration retry support.
+
+
+### Codex credential refresh offline smoke
+
+`sh v12/python/verify-codex-credential-refresh.sh` is the selected portable
+worker-interpreter check for current subscription delivery on a retained Codex
+home. It uses disposable stores and deterministic engine/provider fixtures,
+including rotation between attempts, distinct implementation/review subscription
+values, masking and preservation of conversation/workspace state. It reads no
+ambient credential and requires no live provider, engine or network. Set
+`BATON_CODEX_CREDENTIAL_REFRESH_SUMMARY` to retain its accounting ledger.
+Prepared-interpreter comparison coverage belongs to `manager-pure` and
+`tools-pure`; run each with an explicit worker count of two. Live subscription
+refresh remains an owner check after rollout.

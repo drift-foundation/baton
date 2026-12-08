@@ -221,6 +221,25 @@ class WorkerHomePreparation(unittest.TestCase):
         self.assertEqual(sorted(one.name for one in (self.home / "state").iterdir()),
                          ["credential", "session-marker"])
 
+    def test_01h_failed_refresh_preserves_old_leaf_and_can_retry(self):
+        self.prepare(mode="seeded-refreshed")
+        target = self.home / "state/credential"
+        original_inode = target.stat().st_ino
+        self.seed.write_bytes(b"FIXTURE rotated subscription")
+        real_rename = os.rename
+        def fail_credential_replace(source, destination, **kwargs):
+            if destination == "credential":
+                raise OSError("fixture interruption before atomic replacement")
+            return real_rename(source, destination, **kwargs)
+        with mock.patch.object(os, "rename", side_effect=fail_credential_replace):
+            with self.assertRaisesRegex(OSError, "fixture interruption"):
+                self.prepare(mode="seeded-refreshed")
+        self.assertEqual(target.stat().st_ino, original_inode)
+        self.assertTrue(target.read_bytes() == b"simulated-seed-only", "old fixture credential changed (masked)")
+        self.assertEqual([entry.name for entry in target.parent.iterdir()], ["credential"])
+        self.prepare(mode="seeded-refreshed")
+        self.assertTrue(target.read_bytes() == self.seed.read_bytes(), "retry credential mismatch (masked)")
+
     def test_00h_seeded_refreshed_requires_ready_lifecycle_rather_than_repair(self):
         from baton_v12.provider_policy import PolicyRefusal
         from baton_v12.provider_policy.home import CREDENTIAL_STATE
