@@ -2195,7 +2195,7 @@ class _SingleWorker:
                     or os.path.lexists(root):
                 self.credential_home.discard_orphan(attempt_id)
             contract = given.get("provider_contract")
-            if contract is not None and contract["adapter"]["credential"]["mode"] == "seeded-retained":
+            if contract is not None and contract["adapter"]["credential"]["mode"] in ("seeded-retained", "seeded-refreshed"):
                 from baton_v12 import provider_policy
                 from baton_v12.provider_policy.home import prepare
                 mount = self._provider_mount(launched)
@@ -2214,10 +2214,15 @@ class _SingleWorker:
                         file_slots=[slot] if contract["selection"]["provider"] == "codex" else ())
                     home, unused, writable = mount.boundary()
                     source, target = delivery.mounts()[0]
-                    prepare(home, credential_path=rule["path"], delivered=source, mode="seeded-retained")
+                    prepare(home, credential_path=rule["path"], delivered=source, mode=rule["mode"])
                     return delivery
                 try:
-                    return mount.initialize_credential(rule["path"], initialize), None
+                    # Work 00H: a seeded-refreshed attempt on an already
+                    # initialized retained home still materializes the CURRENT
+                    # subscription credential and replaces only the leaf.
+                    return mount.initialize_credential(
+                        rule["path"], initialize,
+                        refresh=initialize if rule["mode"] == "seeded-refreshed" else None), None
                 except BaseException as failure:
                     if delivery is not None:
                         self.credential_home.tear_down(delivery)

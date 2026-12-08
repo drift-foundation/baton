@@ -241,20 +241,42 @@ class HomeMount:
         return str(place / "home"), TARGET, True
 
 
-    def initialize_credential(self, credential_path, initialize):
+    def initialize_credential(self, credential_path, initialize, *, refresh=None):
         """Only the current holder may initialize; the receipt is not mounted."""
         home, unused, writable = self.boundary()
         return initialize_credential(home, str(location(self.root, self.identity)),
-                                     credential_path, initialize, validate=self.boundary)
+                                     credential_path, initialize, validate=self.boundary,
+                                     refresh=refresh)
 
 
-def initialize_credential(home, state_directory, credential_path, initialize, *, validate=lambda: None):
+def _refreshed(home, credential_path, refresh):
+    """Replace only the ready credential leaf with the current delivery.
+
+    Runs under the same state-directory lock and custody validation as the
+    initialization it follows, and only on completed initialization evidence
+    with a proved-ready retained credential. The callback owns the atomic leaf
+    replacement; no credential content is inspected or recorded here, and an
+    incomplete lifecycle still refuses rather than reseeding.
+    """
+    from ..provider_policy.home import credential_state
+    result = refresh()
+    if credential_state(home, credential_path) != "ready":
+        raise HomeRefusal("credential recovery required: refresh did not leave a ready credential")
+    return result
+
+
+def initialize_credential(home, state_directory, credential_path, initialize, *, validate=lambda: None, refresh=None):
     """Run a seed callback once, under durable intent; return None on restart.
 
     The caller owns the private state directory outside the mounted home and
     exclusion from live writers. No credential content is inspected here.
     Interrupted initialization requires recovery, including after a completed
     copy but before its external receipt. Never infer permission from absence.
+
+    An optional `refresh` callback runs instead of returning None when the
+    initialization evidence is complete and the retained credential is ready:
+    it delivers the current credential over only the credential leaf. It never
+    substitutes for recovery of incomplete or disagreeing evidence.
     """
     from ..provider_policy.home import credential_state
     with _directory(state_directory) as fd:
@@ -266,11 +288,11 @@ def initialize_credential(home, state_directory, credential_path, initialize, *,
         if record == legacy:
             if credential_state(home, credential_path) != "ready":
                 raise HomeRefusal("credential recovery required: retained initialization evidence disagrees")
-            return None
+            return None if refresh is None else _refreshed(home, credential_path, refresh)
         if record is not None:
             _credential_receipt(record, credential_path)
             if record["state"] == "ready" and credential_state(home, credential_path) == "ready":
-                return None
+                return None if refresh is None else _refreshed(home, credential_path, refresh)
             if record["state"] != "authorized":
                 raise HomeRefusal("credential recovery required: retained initialization evidence disagrees")
             if _home_snapshot(home) != record["home_snapshot"]:
@@ -377,7 +399,8 @@ def recover_failed_initialization(mount, control, *, receipt_id, decision_id, au
         if (selected is None or selected["home_root"] != mount.root
                 or selected["delivery"]["home_identity"] != mount.identity
                 or selected["delivery"]["attempt_id"] != mount.attempt_id
-                or selected["delivery"]["contract"]["adapter"]["credential"] != {"mode": "seeded-retained", "path": path}):
+                or selected["delivery"]["contract"]["adapter"]["credential"] not in (
+                    {"mode": "seeded-retained", "path": path}, {"mode": "seeded-refreshed", "path": path})):
             raise HomeRefusal("credential recovery requires the exact manager selection and home binding")
         if record["receipt_id"] != receipt_id:
             raise HomeRefusal("credential recovery receipt identity disagrees")

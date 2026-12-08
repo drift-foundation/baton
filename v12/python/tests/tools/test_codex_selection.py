@@ -25,7 +25,7 @@ class CodexComposition(unittest.TestCase):
     def test_production_realization_can_be_composed_without_activation(self):
         worker = self.compose()
         adapter = pool.admitted(self.fixture.held, worker, "fixture-principal")["deployment"]["provider_contract"]["adapter"]
-        self.assertEqual(adapter["credential"], {"mode": "seeded-retained", "path": "codex/auth.json"})
+        self.assertEqual(adapter["credential"], {"mode": "seeded-refreshed", "path": "codex/auth.json"})
         self.assertEqual(adapter["environment_policy"]["CODEX_HOME"], policy.HOME + "/codex")
 
     def test_independent_review_composes_through_the_ordinary_pool(self):

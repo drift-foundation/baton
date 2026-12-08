@@ -239,11 +239,15 @@ def validate_readonly_mount(path, credential_path, delivered):
 def prepare(path, *, credential_path, delivered, mode, managed=(), provider_paths=()):
     """Prepare one already held home using exact adapter-owned paths.
 
-    Managed tuples are (relative path, bytes, sha256). Existing seeded credentials are
-    never opened, compared or replaced, including when the delivery changes.
+    Managed tuples are (relative path, bytes, sha256). Existing seeded-retained
+    credentials are never opened, compared or replaced, including when the
+    delivery changes. A seeded-refreshed credential replaces ONLY the ready
+    credential leaf with a fresh private copy of the current delivery, without
+    opening, comparing or logging the retained bytes; every other entry of the
+    home stays untouched.
     """
     parts = _parts(credential_path)
-    if mode not in ("delivered", "seeded-retained", "mounted-readonly"):
+    if mode not in ("delivered", "seeded-retained", "seeded-refreshed", "mounted-readonly"):
         raise PolicyRefusal("unsupported provider credential mode")
     if any(_overlap(name, CREDENTIAL_STATE) for name in (credential_path, *provider_paths)):
         raise PolicyRefusal("provider path collides with lifecycle metadata")
@@ -257,7 +261,7 @@ def prepare(path, *, credential_path, delivered, mode, managed=(), provider_path
     fd = _open_home(path)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        seeded = _state(fd, parts) if mode == "seeded-retained" else None
+        seeded = _state(fd, parts) if mode in ("seeded-retained", "seeded-refreshed") else None
         parent = _parent(fd, parts)
         try:
             leaf = parts[-1]
@@ -275,16 +279,20 @@ def prepare(path, *, credential_path, delivered, mode, managed=(), provider_path
                     os.fsync(parent)
                 elif not stat.S_ISLNK(state.st_mode) or os.readlink(leaf, dir_fd=parent) != delivered:
                     raise PolicyRefusal("delivered credential reference disagrees")
-            elif seeded == "ready":
+            elif seeded == "ready" and mode == "seeded-retained":
                 pass
             else:
+                # A first seed for either seeded mode, or a seeded-refreshed
+                # replacement of a proved-ready leaf with the current delivery.
+                refreshing = seeded == "ready"
                 seed = os.open(delivered, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                 temporary = ".seed-" + uuid.uuid4().hex
                 target = None
                 try:
                     if not stat.S_ISREG(os.fstat(seed).st_mode) or not 0 < os.fstat(seed).st_size <= MAX_SUBSCRIPTION_BYTES:
                         raise PolicyRefusal("credential seed is not a bounded regular file")
-                    _record_seed(fd, parts, "initializing")
+                    if not refreshing:
+                        _record_seed(fd, parts, "initializing")
                     target = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
                     copied = 0
                     while chunk := os.read(seed, 65536):
@@ -300,10 +308,17 @@ def prepare(path, *, credential_path, delivered, mode, managed=(), provider_path
                     if copied == 0:
                         raise PolicyRefusal("credential seed is incomplete")
                     os.fsync(target)
-                    # No replacing even if a competing entry appeared.
-                    os.link(temporary, leaf, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
-                    os.fsync(parent)
-                    _record_seed(fd, parts, "ready")
+                    if refreshing:
+                        # Replace exactly the ready leaf, atomically: an
+                        # interruption leaves one complete credential, old or
+                        # new, and the ready lifecycle marker stays true.
+                        os.rename(temporary, leaf, src_dir_fd=parent, dst_dir_fd=parent)
+                        os.fsync(parent)
+                    else:
+                        # No replacing even if a competing entry appeared.
+                        os.link(temporary, leaf, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                        os.fsync(parent)
+                        _record_seed(fd, parts, "ready")
                 finally:
                     os.close(seed)
                     if target is not None:

@@ -1301,14 +1301,17 @@ class CodexToClaude(SelectedBase):
         self.codex_profile = digest(profile)
         self.submission["jobs"][0]["stages"][0]["profile_name"] = "synthetic-codex"
         self.submission["jobs"][0]["stages"][0]["profile_digest"] = self.codex_profile
+        # The CURRENT value of the assigned fixture subscription; a test
+        # rotates it between attempts. Never a real credential.
+        self.subscription_value = b"SYNTHETIC SUBSCRIPTION FILE\n"
 
     def serving(self, **members):
         from tools import stage_execution
         original = stage_execution.operations_from
-        secret = self.secret
+        case = self
         class SyntheticSources:
-            def __call__(self, *args): return secret
-            def resolve_file(self, *args): return b"SYNTHETIC SUBSCRIPTION FILE\n"
+            def __call__(self, *args): return case.secret
+            def resolve_file(self, *args): return case.subscription_value
         def compose(*args, **kwargs):
             kwargs["credential_provider"] = SyntheticSources()
             return original(*args, **kwargs)
@@ -1358,7 +1361,7 @@ class CodexToClaude(SelectedBase):
                 self.invocations.append(list(argv))
                 self.assertEqual(options["env"]["CODEX_HOME"], options["env"]["HOME"] + "/codex")
                 self.assertEqual(Path(options["env"]["HOME"], "instructions/WORKER.md").read_bytes(), policy.worker_instructions())
-                self.assertEqual(Path(options["env"]["CODEX_HOME"], "auth.json").read_bytes(), b"SYNTHETIC SUBSCRIPTION FILE\n")
+                self.assertEqual(Path(options["env"]["CODEX_HOME"], "auth.json").read_bytes(), self.subscription_value)
                 self.write_provider_response(options["cwd"], operands.get("edits"))
                 raw = (Path(__file__).parents[1]/"manager/fixtures/codex-0.169.0/turn-success.sanitized.jsonl").read_bytes()
                 os.write(options["stdout"], raw)
@@ -1369,9 +1372,70 @@ class CodexToClaude(SelectedBase):
         if role != "implementation": return super().turn(control, role, attempt_id, roots, **operands)
         import claude_agent, codex_agent
         credentials = Path(self.root, "credential-" + attempt_id[:12]); credentials.mkdir(exist_ok=True)
-        (credentials/"codex").write_text("SYNTHETIC ONLY\n")
+        # The fixture slot carries this attempt's delivered subscription value,
+        # as the mounted volatile slot does in the real container.
+        (credentials/"codex").write_bytes(self.subscription_value)
         with mock.patch.object(claude_agent, "ClaudeAgent", codex_agent.CodexAgent):
             return super().turn(control, role, attempt_id, roots, **operands)
+
+    def test_00h_second_attempt_on_retained_home_receives_rotated_subscription_credential(self):
+        """Work 00H: fixture-credential rotation across two attempts on one retained home.
+
+        FIXTURE values only; nothing here reads, copies or rotates any real
+        credential. The host rotates the assigned subscription's current value
+        between the attempts; the second attempt must receive the rotated
+        value at the provider's consumer path while conversation and workspace
+        state in the retained home survive, and neither fixture value reaches
+        any file outside the credential deliveries themselves.
+        """
+        original, rotated = self.subscription_value, b"SYNTHETIC ROTATED SUBSCRIPTION FILE\n"
+        held = SelectedCase.reviewed(self, "changes-requested")
+        first = model_attribution.selection_of(held.control, held.attempt_id)["delivery"]
+        home = provider_home.location(self.config["provider_home_root"], first["home_identity"]) / "home"
+        auth = home / "codex/auth.json"
+        self.assertEqual(auth.read_bytes(), original)
+        conversation = home / "codex/sessions/rollout-fixture.jsonl"
+        conversation.parent.mkdir(parents=True)
+        conversation.write_bytes(b"SYNTHETIC CONVERSATION STATE\n")
+        (home / "workspace-note").write_bytes(b"SYNTHETIC WORKSPACE STATE\n")
+        self.subscription_value = rotated
+        self.drive(held.job, held.composed, "implementation", "waiting", ticks=12)
+        second = next(one for one in self.worker_of(held.composed, "implementation").stage._prepared if one != held.attempt_id)
+        later = model_attribution.selection_of(held.control, second)["delivery"]
+        self.assertEqual(later["home_identity"], first["home_identity"])
+        # The manager delivered the CURRENT subscription value before launch,
+        # replacing only the credential leaf of the retained home.
+        self.assertEqual(auth.read_bytes(), rotated)
+        self.assertEqual(auth.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(conversation.read_bytes(), b"SYNTHETIC CONVERSATION STATE\n")
+        self.assertEqual((home / "workspace-note").read_bytes(), b"SYNTHETIC WORKSPACE STATE\n")
+        self.assertEqual(self.turn(held.control, "implementation", second,
+                                   self.mounted(held.composed, "implementation", second),
+                                   edits={"harness.py": "print('rotated')\n"}), 0)
+        self.drive(held.job, held.composed, "implementation", "completed")
+        self.assertEqual(auth.read_bytes(), rotated)
+        # Each attempt mounted its OWN fresh volatile slot read-only at the
+        # fixed container root; the retained home itself stays writable.
+        sources = {}
+        for attempt in (held.attempt_id, second):
+            vector = next(argv for argv in self.engine.starts if any("attempt_id=" + attempt in word for word in argv))
+            mounts = [dict(item.split("=", 1) for item in word.split(",")) for word in vector if word.startswith("type=bind,")]
+            slot = next(one for one in mounts if one["target"] == "/run/baton/credentials/codex")
+            self.assertEqual(slot["readonly"], "true")
+            sources[attempt] = slot["source"]
+        self.assertNotEqual(sources[held.attempt_id], sources[second])
+        # Masking: neither fixture subscription value appears in any file of
+        # the disposable instance outside the credential deliveries (the home
+        # leaf and the per-attempt slot files) — not in stores, logs,
+        # journals, records or evidence.
+        for path in Path(self.root).rglob("*"):
+            if not path.is_file() or path.is_symlink():
+                continue
+            if path == auth or path.name == "codex":
+                continue
+            raw = path.read_bytes()
+            for value in (original, rotated):
+                self.assertNotIn(value, raw, str(path))
 
     def test_cancellation_of_frozen_authentication_failure(self):
         self.cancel_authentication_failure(expire_first=False)
@@ -2121,7 +2185,7 @@ class NativeCodexReview(CodexToClaude):
             return super().turn(control, role, attempt_id, roots, **operands)
         import claude_agent, codex_agent
         credentials = Path(self.root, "credential-" + attempt_id[:12]); credentials.mkdir(exist_ok=True)
-        (credentials / "codex").write_text("SYNTHETIC ONLY\n")
+        (credentials / "codex").write_bytes(self.subscription_value)
         with mock.patch.object(claude_agent, "ClaudeAgent", codex_agent.CodexAgent):
             return SelectedBase.turn(self, control, role, attempt_id, roots, **operands)
 
