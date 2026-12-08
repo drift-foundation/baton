@@ -830,6 +830,7 @@ def _row(stage, job=None):
         # instead of it. See WORKER_DECLARATION_MEMBERS.
         "worker_declaration": _worker_declaration(diagnostic),
         "worker_fault": _worker_fault(diagnostic, stage),
+        **({"git_range": history} if (history := job_viewer.job_observation.git_turn_range(stage)) else {}),
         "completeness": _completeness(cause, diagnostic, refused),
         # THIS ROW'S OWN JOB'S CEILINGS, requested beside effective, with the
         # units, the scope and the origin of each. See _execution_limits: the

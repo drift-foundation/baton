@@ -514,6 +514,15 @@ class NativeIntegrationProof(JobManagerCase):
             (self.target / "text-two").write_bytes(reviewed)
         self.revision = self.commit(self.target)
 
+    def test_reviewed_candidate_can_have_merge_parents(self):
+        merged = self.git(self.source, "commit-tree", self.tree, "-p", self.head, "-p", self.base,
+                          "-m", "agent merge")
+        self.git(self.source, "update-ref", "refs/checkpoints/reviewed", merged)
+        self.head = self.accepted["head_object"] = self.evidence["head"] = merged
+        receipt = self.record()
+        self.assertEqual(receipt["proof"]["candidate"], merged)
+        self.assertEqual(receipt["proof"]["evidence"]["method"], "reviewed-delta")
+
     def test_disjoint_text_owner_cli_readonly_restart_and_exact_replay(self):
         self.text_case()
         self.owner_cli_readonly_restart_and_exact_replay()

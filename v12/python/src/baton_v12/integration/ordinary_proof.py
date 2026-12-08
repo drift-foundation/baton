@@ -91,11 +91,17 @@ class GitProofAdapter:
         candidate = target_commit(source, evidence["head"])
         if candidate["tree"] != evidence["tree"]:
             _refuse("the retained candidate tree differs")
-        _linear_base(source, candidate["commit"], base["commit"])
+        if _git(source, "merge-base", "--is-ancestor", base["commit"], candidate["commit"]) is None:
+            _refuse("the reviewed candidate does not descend from its base")
         before, after = _content(source, base["commit"]), _content(source, candidate["commit"])
         touched = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
         if touched != evidence["paths"] or digest(touched) != evidence["path_set_digest"]:
             _refuse("the retained reviewed path set differs")
+        if held["commit"] == candidate["commit"]:
+            return {"adapter": self.name, "verdict_id": verdict["verdict_id"],
+                    "candidate": candidate["commit"], "target": dict(target),
+                    "evidence": {"method": "exact-tree", "base": base["commit"], "candidate_tree": candidate["tree"],
+                                 "target_tree": held["tree"], "checkpoint_digest": eligible["checkpoint_digest"]}}
         actual = _content(repository, held["commit"])
         # Even an exact candidate tree could have dropped intervening edits.
         # Native proof always reconstructs from the immediate target parent.

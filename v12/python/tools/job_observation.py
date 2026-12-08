@@ -645,6 +645,13 @@ def _stage_line(stage, observed_at, job=None, *, fault_sentence=None):
     recorded = recorded_worker_fault(stage, fault_sentence) if fault_sentence else None
     if recorded:
         held["facts"].append(recorded)
+    history = git_turn_range(stage)
+    if history:
+        held["facts"].append("Git turn " + history["entry"] + ".." + history["head"])
+        if history["provider"] != history["entry"]:
+            held["facts"].append("Agent commits " + history["entry"] + ".." + history["provider"])
+        if history["head"] != history["provider"]:
+            held["facts"].append("Worker commit for remaining edits " + history["head"])
     held["verifier_details"] = verifier_detail_lines(stage)
     if job and job.get("mode") == "MANUAL":
         if job.get("lifecycle") == "closed" and not stage.get("selected_at"):
@@ -969,6 +976,16 @@ def removal_sentence(stage):
         return LEGACY_REMOVAL
     return ("Stopped — " + _removal_ending(removal["terminal"]) + ". Runtime removed by settlement: "
             + json.dumps(removal["reason"], ensure_ascii=True) + ".")
+
+
+def git_turn_range(stage):
+    diagnostic = _diagnostic(stage, stage.get("attempt_id"))
+    history = _mapping(_mapping(diagnostic.get("worker_declaration")).get("git_range"))
+    keys = ("entry", "provider", "head")
+    if all(isinstance(history.get(k), str) and len(history[k]) in (40, 64)
+           and all(c in "0123456789abcdef" for c in history[k]) for k in keys):
+        return {k: history[k] for k in keys}
+    return None
 
 
 def recorded_worker_fault(stage, sentence):

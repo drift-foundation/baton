@@ -2969,6 +2969,98 @@ class TheDeclaredObjectsResolveForAStrangerHoldingOnlyTheBase(LineCase):
             "print('one')\n")
 
 
+class AgentGitHistory(LineCase):
+    def turn(self, edit):
+        logs = pathlib.Path(self.home, "attempt-evidence")
+        logs.mkdir()
+        self.logs = logs
+        normal = self.runner()
+        def run(argv, **opts):
+            if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                edit()
+                self.submit_proposal()
+                return subprocess.CompletedProcess(argv, 0, None, None)
+            return normal(argv, **opts)
+        with mock.patch.dict(os.environ, {claude_agent.ROOM_VARIABLE: str(logs)}):
+            return ClaudeAgent(run=run, home=self.scratch).work({"contract": "task"}, list(DECLARED))
+
+    def save(self, name):
+        self.write(os.path.join(self.outputs, name), name)
+        self.git("add", "--", name)
+        self.git("commit", "-qm", "agent " + name)
+        return self.git("rev-parse", "HEAD").strip()
+
+    def test_single_detached_commit_verbatim(self):
+        commits = []
+        result = self.turn(lambda: commits.append(self.save("one")))
+        self.assertEqual(self.claim(result)["head"], commits[0])
+        self.assertEqual(self.git("show", "-s", "--format=%an %s", commits[0]).strip(), "Baton Test agent one")
+
+    def test_side_branch_tag_reflog_and_merge(self):
+        tips = {}
+        def edit():
+            self.git("switch", "-qc", "chosen")
+            self.save("one")
+            self.git("switch", "-qc", "merged")
+            tips["merged"] = self.save("two")
+            self.git("switch", "-q", "chosen")
+            self.save("three")
+            self.git("merge", "--no-ff", "-qm", "agent merge", "merged")
+            tips["selected"] = self.git("rev-parse", "HEAD").strip()
+            self.git("switch", "-qc", "side")
+            tips["side"] = self.save("not-selected")
+            self.git("tag", "-am", "tag message", "milestone")
+            self.git("switch", "-q", "chosen")
+            tips["reflog"] = self.save("abandoned-edit")
+            self.git("reset", "--hard", tips["selected"])
+        answer = self.turn(edit)
+        self.assertEqual(self.claim(answer)["head"], tips["selected"])
+        self.assertEqual(self.result()["changed_paths"], ["one", "three", "two"])
+        status = json.loads((self.logs / "history.json").read_bytes())
+        self.assertEqual(status, {"history.bundle": "complete", "reflog.txt": "complete"})
+        bare = os.path.join(self.home, "restored.git")
+        self.git("init", "--bare", bare, at=None)
+        names = self.git("bundle", "unbundle", str(self.logs / "history.bundle"), at=bare)
+        self.assertIn(tips["side"] + " refs/heads/side", names)
+        self.assertIn("refs/tags/milestone", names)
+        self.assertEqual(self.git("cat-file", "-t", tips["reflog"], at=bare).strip(), "commit")
+        self.assertIn(tips["reflog"], (self.logs / "reflog.txt").read_text())
+
+    def test_worker_only_commits_leftovers(self):
+        tips = []
+        def edit():
+            tips.append(self.save("one"))
+            tips.append(self.save("two"))
+            self.write(os.path.join(self.outputs, "leftover"), "three")
+        answer = self.turn(edit)
+        self.assertEqual(self.result()["provider_head"], tips[-1])
+        self.assertEqual(self.git("rev-parse", "HEAD^").strip(), tips[-1])
+        self.assertEqual(self.git("show", "-s", "--format=%an", self.claim(answer)["head"]).strip(), claude_agent.COMMIT_NAME)
+
+    def test_no_edits_no_commit(self):
+        self.turn(lambda: None)
+        self.assertIsNone(self.result()["head"])
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.base)
+        self.assertTrue((self.logs / "history.bundle").is_file())
+
+    def test_rewritten_head_refuses_and_retains_history(self):
+        def edit():
+            self.git("switch", "--orphan", "replacement")
+            self.save("other")
+        with self.assertRaises(TaskRefusal) as raised:
+            self.turn(edit)
+        self.assertEqual(raised.exception.reason_code, "entry-not-ancestor")
+        self.assertTrue((self.logs / "history.bundle").is_file())
+        self.assertIn("replacement", (self.logs / "reflog.txt").read_text())
+
+    def test_truncated_bundle_is_not_advertised_as_complete(self):
+        with mock.patch.object(claude_agent, "HISTORY_BUNDLE_BYTES", 32):
+            self.turn(lambda: self.save("one"))
+        self.assertFalse((self.logs / "history.bundle").exists())
+        self.assertEqual((self.logs / "history.bundle.partial").stat().st_size, 32)
+        self.assertEqual(json.loads((self.logs / "history.json").read_bytes())["history.bundle"], "truncated")
+
+
 class ThePreparedLineRefusesWhatItCannotAccountFor(LineCase):
 
     def test_a_line_that_does_not_descend_from_the_base_refuses(self):
@@ -2983,26 +3075,6 @@ class ThePreparedLineRefusesWhatItCannotAccountFor(LineCase):
             self.worked(edits={"harness.py": "print('now covered')\n"})
         self.assertIn("uncommitted", str(caught.exception))
         self.assertEqual(self.calls, [])
-
-    def test_a_provider_that_committed_refuses_rather_than_being_adopted(self):
-        def run(argv, **options):
-            if argv[0] == claude_agent.PROVIDER_PROGRAM:
-                self.submit_proposal()
-                self.write(os.path.join(options["cwd"], "harness.py"),
-                           "print('now covered')\n")
-                self.git("add", "--all")
-                self.git("commit", "-q", "--message", "the provider's own")
-                return subprocess.CompletedProcess(argv, 0, None, None)
-            if argv[0] == "git":
-                self.git_calls.append(list(argv))
-                return subprocess.run(list(argv), env=self.environment(),
-                                      **options)
-            return subprocess.CompletedProcess(argv, 0, None, None)
-
-        with self.assertRaises(TaskRefusal) as caught:
-            ClaudeAgent(run=run, home=self.scratch).work(
-                {"contract": "the frozen task"}, list(DECLARED))
-        self.assertIn("HEAD moved", str(caught.exception))
 
     def test_a_tracked_reserved_name_refuses_rather_than_being_ignored(self):
         """An ignore rule cannot remove tracked content from a candidate."""

@@ -16,11 +16,12 @@ REFUSAL_MODULES = {
     "AdapterDeclarationRefusal": "adapter_refusal",
 }
 LINE_HEAD_MOVED = "line-head-moved"
+ENTRY_NOT_ANCESTOR = "entry-not-ancestor"
 INVALID_RESPONSE = "invalid-provider-response"
 CONTEXT_LABEL = "context-label-invalid"
 CONTEXT_RECEIPT = "context-receipt-invalid"
 ATTRIBUTION = "provider-attribution-invalid"
-REASONS = frozenset((LINE_HEAD_MOVED, INVALID_RESPONSE, CONTEXT_LABEL, CONTEXT_RECEIPT, ATTRIBUTION))
+REASONS = frozenset((ENTRY_NOT_ANCESTOR, LINE_HEAD_MOVED, INVALID_RESPONSE, CONTEXT_LABEL, CONTEXT_RECEIPT, ATTRIBUTION))
 MEMBERS = ("schema", "session", "attempt_id", "sequence_id", "command_digest", "operation", "operation_id", "fault_code", "exception_type", "detail")
 
 

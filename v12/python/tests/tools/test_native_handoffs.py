@@ -1404,13 +1404,14 @@ class PreManifestFaultSettlement(HandoffJobCase):
         def respond(cwd, edits):
             write(cwd, edits)
             if commit:
+                subprocess.run(['git', 'checkout', '--orphan', 'rewritten'], cwd=cwd, env=self.environment(), check=True)
                 subprocess.run(['git', 'add', 'harness.py'], cwd=cwd, env=self.environment(), check=True)
                 subprocess.run(['git', '-c', 'user.name=simulated provider', '-c', 'user.email=provider@example.invalid',
                                 'commit', '-qm', 'provider edit'], cwd=cwd, env=self.environment(), check=True)
 
         if commit:
             edits = {'harness.py': "print('provider edit')\n"}
-            reason, raw_message = 'line-head-moved', "the private line's HEAD moved during the provider turn"
+            reason, raw_message = 'entry-not-ancestor', "the private line's HEAD does not descend from the admitted entry"
         else:
             # A valid request envelope cites a file that does not exist. The
             # adapter must refuse when binding the response to actual evidence.
@@ -1433,7 +1434,36 @@ class PreManifestFaultSettlement(HandoffJobCase):
         full_message = capture.getvalue().split('TaskRefusal: ')[-1].splitlines()[0]
         self.check_settlement(held, 'agent', reason, raw_message=full_message)
 
-    def test_provider_commit_refusal_survives_cleanup(self):
+    def test_request_with_agent_commit_reaches_owner_with_range(self):
+        import subprocess
+        from baton_v12.job_manager import status
+        from tools import attempt_diagnostics, job_viewer
+        write = self.write_provider_response
+        ids = []
+        def committing(cwd, edits):
+            write(cwd, edits)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", cwd, *args], env=self.environment(), text=True).strip()
+            ids.append(git("rev-parse", "HEAD"))
+            git("add", "harness.py")
+            git("-c", "user.name=Agent", "-c", "user.email=agent@example.invalid",
+                "commit", "-qm", "partial checkpoint")
+            ids.append(git("rev-parse", "HEAD"))
+        with mock.patch.object(self, "write_provider_response", committing):
+            held = self.yielded()
+        self.assertEqual(self.line(held)["line_path"], held.roots["workspace"])
+        observed = status(held.job, held.composed, observed_at=fixtures.NOW)
+        stage = next(s for s in observed["jobs"][0]["stages"] if s["kind"] == "implementation")
+        recorded = stage["attempt_diagnostics"]["worker_declaration"]["git_range"]
+        self.assertEqual(recorded, {"entry": ids[0], "provider": ids[1], "head": ids[1]})
+        report = attempt_diagnostics.report(json.dumps(observed).encode())
+        self.assertIn(recorded, [row.get("git_range") for row in report["rows"]])
+        snapshot = job_viewer.read_snapshot(json.dumps(observed).encode(), received_at=0)
+        detail = "\n".join(job_viewer.render_detail(snapshot, "job-a", now=0))
+        self.assertIn("Agent commits " + ids[0] + ".." + ids[1], detail)
+        self.assertNotIn("Worker commit for remaining edits", detail)
+
+    def test_rewritten_history_refusal_survives_cleanup(self):
         self.provider_fault(commit=True)
 
     def test_invalid_provider_response_refusal_survives_cleanup(self):

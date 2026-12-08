@@ -812,6 +812,75 @@ def _log_room():
     return attempt_log_format.open_room(place), attempt_log_format
 
 
+HISTORY_BUNDLE_BYTES = 256 * 1024 * 1024
+HISTORY_REFLOG_BYTES = 2 * 1024 * 1024
+
+
+def _history_file(room, repository, name, args, limit):
+    """Stream Git output into the evidence room, publishing complete files atomically."""
+    part = name + ".partial"
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=room)
+    argv = ["git", "--no-replace-objects", "-c", f"safe.directory={repository}", "-c",
+            f"core.hooksPath={NO_HOOKS}", "-C", repository, *args]
+    env = {"PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"}
+    remaining = limit
+    deadline = time.monotonic() + CHECKOUT_SECONDS
+    with os.fdopen(fd, "wb") as output, subprocess.Popen(
+            argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, start_new_session=True) as child:
+        try:
+            while True:
+                available = max(0, deadline - time.monotonic())
+                if not select.select([child.stdout], [], [], available)[0]:
+                    return "timed-out"
+                data = os.read(child.stdout.fileno(), min(65536, remaining + 1))
+                if not data:
+                    break
+                output.write(data[:remaining])
+                remaining -= len(data)
+                if remaining < 0:
+                    return "truncated"
+            if child.wait(timeout=max(0, deadline - time.monotonic())):
+                return "git-failed"
+        except subprocess.TimeoutExpired:
+            return "timed-out"
+        finally:
+            if child.poll() is None:
+                os.killpg(child.pid, signal.SIGKILL)
+    os.rename(part, name, src_dir_fd=room, dst_dir_fd=room)
+    return "complete"
+
+
+def _retain_git_history(repository):
+    """Keep the private history outside proposal size and intake limits."""
+    room, _ = _log_room()
+    if room is None:
+        return
+    try:
+        status = {}
+        if os.path.isfile(os.path.join(repository, ".git", "shallow")):
+            status["source"] = "shallow; history before the checkout boundary may be unavailable"
+        for name, args, limit in (
+                ("history.bundle", ["bundle", "create", "-", "--all", "--reflog", "HEAD"], HISTORY_BUNDLE_BYTES),
+                ("reflog.txt", ["reflog", "show", "--all", "HEAD", "--date=iso-strict",
+                                "--format=%H %gD %gs"], HISTORY_REFLOG_BYTES)):
+            try:
+                status[name] = _history_file(room, repository, name, args, limit)
+            except (OSError, ValueError):
+                status[name] = "unavailable"
+        fd = os.open("history.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o640, dir_fd=room)
+        with os.fdopen(fd, "w") as output:
+            json.dump(status, output, sort_keys=True)
+    except OSError:
+        # A failed capture must neither replace a refusal nor assert success.
+        import sys
+        print("Private Git history capture incomplete; inspect the attempt log room.", file=sys.stderr)
+    finally:
+        os.close(room)
+
+
 def _aggregate(fmt, state, carried, reason=None):
     """One writer's outcome, widened to the whole file's completeness.
 
@@ -2342,7 +2411,12 @@ class ClaudeAgent:
         self._attribution = None
         self._context_label = None  # set by `_provider` under a selection
         self._response_manifest = None
-        answer = self._work(seen, declared)
+        self._history_repository = None
+        try:
+            answer = self._work(seen, declared)
+        finally:
+            if self._history_repository is not None:
+                _retain_git_history(self._history_repository)
         if self._response_manifest is not None:
             for output in answer.get("outputs", []):
                 if output["status"] == "present":
@@ -2439,6 +2513,8 @@ class ClaudeAgent:
         plan = self._checkout(task, source)
         baseline = plan["source_root"]
         line = plan["profile"] == _profiles.checkout.GIT_LINE_PROFILE
+        if line:
+            self._history_repository = OUTPUT_ROOT
         # W321776: STAGE A HAPPENS HERE, WHICH IS BEFORE THE PROVIDER.
         #
         # The packet's rule is "before materialization AND before provider
@@ -2533,10 +2609,13 @@ class ClaudeAgent:
                 # -- and the provider answers for what it CHANGED, measured
                 # by this adapter's own no-follow walk against the pinned
                 # baseline tree, never by Git's opinion of what changed.
-                self._unmoved(candidate, entry)
+                provider_head = self._provider_head(candidate, entry)
+                if self._git(candidate, "ls-files", "-z", "--", *sorted(reserved),
+                             what="reserved output inspection").stdout:
+                    raise TaskRefusal("the provider tracked a reserved output path")
                 written, measured, removed, collection = self._line_delta(
-                    candidate, what)
-                patch = bool(written) or bool(removed)
+                    candidate, what, entry=entry)
+                patch = bool(written or removed or provider_head != entry)
             else:
                 written = _checked_tree(candidate, what=what, skip=walk_skip)
                 removed = None
@@ -2639,8 +2718,14 @@ class ClaudeAgent:
                 # commit them would leave the line unfreezable and the Work
                 # stuck. What the disposition decides is whether anything is
                 # PUBLISHED, not whether the private history is honest.
-                head = self._commit(candidate, task, entry, measured,
-                                    removed=removed) if patch else None
+                if self._revision(candidate, "HEAD", "verified head") != provider_head:
+                    raise TaskRefusal("verification changed the provider's selected HEAD")
+                head = provider_head
+                if self._pending(candidate):
+                    head = self._commit(candidate, task, provider_head)
+                self._identical(candidate, entry, head, measured, removed=removed)
+                if entry == head:
+                    head = None
                 changed = self._changed(candidate, plan["base"], head)
                 record = {"schema": LINE_RESULT_SCHEMA,
                                       "task_id": task["task_id"],
@@ -2654,6 +2739,7 @@ class ClaudeAgent:
                                       "changed_paths": changed,
                                       "base": plan["base"],
                                       "entry_head": entry,
+                                      "provider_head": provider_head,
                                       "head": head,
                                       "provider": {
                                           "status": provider["status"],
@@ -3242,7 +3328,7 @@ class ClaudeAgent:
         than a policy applied at each call site, because a per-site rule is a
         rule with a gap in it the moment somebody adds a site.
         """
-        argv = ["git", "-c", f"safe.directory={_line_path(repository)}",
+        argv = ["git", "--no-replace-objects", "-c", f"safe.directory={_line_path(repository)}",
                 "-c", f"core.hooksPath={NO_HOOKS}",
                 "-C", repository, *arguments]
         try:
@@ -3358,43 +3444,27 @@ class ClaudeAgent:
                     "worktree is on another")
         return entry
 
-    def _unmoved(self, repository, entry):
-        """The line is still where this turn was admitted, and nobody else
-        wrote history into it.
+    def _provider_head(self, repository, entry):
+        if os.path.lexists(os.path.join(repository, ".git", "info", "grafts")):
+            raise TaskRefusal("private line grafts prevent literal ancestry proof",
+                              reason_code=fault_detail.ENTRY_NOT_ANCESTOR)
+        try:
+            head = self._revision(repository, "HEAD", "post-provider head")
+        except TaskRefusal as refusal:
+            raise TaskRefusal("the private line has no provable final HEAD", reason_code=fault_detail.ENTRY_NOT_ANCESTOR) from refusal
+        if self._git(repository, "merge-base", "--is-ancestor", entry, head,
+                     what="provider ancestry", allow=(0, 1)).returncode:
+            raise TaskRefusal("the private line's HEAD does not descend from the admitted entry",
+                              reason_code=fault_detail.ENTRY_NOT_ANCESTOR)
+        return head
 
-        ASKED WHETHER OR NOT THE WORKTREE IS DIRTY, which is the correction
-        this method exists for. A provider that COMMITS its own work leaves a
-        clean worktree and an advanced head, so a check reached only on the way
-        to committing would have adopted that history and reported it as this
-        adapter's own account. Exactly one commit per turn is this module's,
-        and that has to be true before anything is measured or published.
-        """
-        standing = self._revision(repository, "HEAD", "post-provider head")
-        if standing != entry:
-            raise TaskRefusal(
-                "the private line's HEAD moved during the provider turn; this "
-                "adapter authors exactly one commit per turn, and a history "
-                "it did not write is not one it can give an account of", reason_code=fault_detail.LINE_HEAD_MOVED)
-
-    def _commit(self, repository, task, entry, measured, removed=None):
-        """ONE worker-authored commit, and the proof that it is this candidate.
-
-        THE PROVIDER DOES NOT COMMIT, and `_unmoved` has already proved it --
-        before the turn was measured, and whether or not the worktree was left
-        dirty. This is the act, not the check.
-
-        HOOKS ARE OFF BY PATH, NOT BY `--no-verify`. W105575 review 2026-09-07:
-        that flag leaves `prepare-commit-msg` running, so it never was the
-        no-hook guarantee it reads as. The override is composed by `_git` onto
-        EVERY vector rather than onto this one, because the index write that
-        stages the candidate reaches a hook of its own.
-
-        THE MESSAGE IS THIS MODULE'S OWN WORDS. Nothing a child wrote is
-        interpolated into it, for the reason `verification.txt` carries no
-        child output: the provider holds the attempt's bearer.
-        """
+    def _commit(self, repository, task, provider_head):
+        """Commit remaining candidate files without changing the provider's commits."""
         self._git(repository, "add", "--all", "--", ".", what="candidate "
                   "staging")
+        if self._git(repository, "diff", "--cached", "--quiet", "--", what="staged leftovers",
+                     allow=(0, 1)).returncode == 0:
+            return provider_head
         self._git(repository,
                   "-c", f"user.name={COMMIT_NAME}",
                   "-c", f"user.email={COMMIT_EMAIL}",
@@ -3402,11 +3472,10 @@ class ClaudeAgent:
                   "--message", f"baton candidate: {task['task_id']}",
                   what="candidate commit")
         head = self._revision(repository, "HEAD", "committed head")
-        if self._revision(repository, "HEAD^", "committed parent") != entry:
+        if self._revision(repository, "HEAD^", "committed parent") != provider_head:
             raise TaskRefusal(
                 "the commit this turn authored does not continue the head it "
                 "was admitted at")
-        self._identical(repository, entry, head, measured, removed=removed)
         return head
 
     def _identical(self, repository, entry, head, measured, removed=None):
@@ -3612,7 +3681,7 @@ class ClaudeAgent:
         adapter measures, so its appearance means something else composed
         the index), refuse rather than being interpreted.
         """
-        argv = ["status", "--porcelain", "-z", "--untracked-files=all"]
+        argv = ["status", "--no-renames", "--porcelain", "-z", "--untracked-files=all"]
         if ignored:
             argv.append("--ignored=matching")
         raw = self._git(repository, *argv, what="collection inventory").stdout
@@ -3639,7 +3708,7 @@ class ClaudeAgent:
                     f"is not one turn's proposal")
         return found
 
-    def _line_delta(self, candidate, what):
+    def _line_delta(self, candidate, what, *, entry):
         """The turn's changes, collected -- not the repository, judged.
 
         W202663 D10 as narrowed by owner 2026-09-21T12:47:17Z. Each listed
@@ -3667,7 +3736,14 @@ class ClaudeAgent:
         removed = []
         specials = []
         payload_entries, payload_bytes = 0, 0
-        for marks, relative in self._line_status(candidate):
+        # Compare tracked paths with the admitted tree, including committed
+        # edits. Git diff omits untracked files; status supplies those.
+        paths = set(_paths(self._git(candidate, "diff", "--no-renames", "--name-only",
+                                      "-z", entry, "--", what="turn range").stdout))
+        paths.update(path for marks, path in self._line_status(candidate) if marks == "??")
+        if len(paths) > MAX_LINE_STATUS_ENTRIES:
+            raise TaskRefusal("the collected turn range exceeds the changed path bound")
+        for relative in sorted(paths):
             _under(relative)
             place = os.path.join(candidate, relative)
             try:

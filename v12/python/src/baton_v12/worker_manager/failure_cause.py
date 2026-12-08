@@ -1323,7 +1323,7 @@ DECLARED_BOUND_SOURCES = ("job-default", "job-selected", "unstated",
 # unknown rather than decoded against a shape nobody promised -- the same rule
 # `READ_SCHEMAS` applies to this module's own document.
 RETAINED_RESULT_SCHEMAS = ("baton.dogfood-proposal/2",
-                           "baton.dogfood-proposal/3")
+                           "baton.dogfood-proposal/3", "baton.dogfood-proposal/4")
 
 # WHERE THE TYPED RESULT SITS INSIDE THE FROZEN CANDIDATE TREE, and the most
 # of it this manager will ever hold in memory. The bound is on the MEASURED
@@ -1472,6 +1472,8 @@ def _retained_declaration(store, attempt_id, frozen, *, review=False):
              if one.get("type") == output_type
              and (not review or one.get("name") == "logs")
              and one.get("status") == "present"]
+    if not review and len(named) > 1:
+        named = [one for one in named if one.get("name") == "proposal"]
     if len(named) != 1:
         return None, ("this attempt's frozen result carries no single present "
                       "candidate output, so there is no typed worker result "
@@ -1693,6 +1695,10 @@ def _worker_declaration(store, attempt_id):
         answer.update({name: _unknown(why) for name in
                        WORKER_DECLARATION_MEMBERS if name not in answer})
         return answer
+    revisions = [document.get(key) for key in ("entry_head", "provider_head", "head")]
+    if all(isinstance(value, str) and len(value) in (40, 64)
+           and all(char in "0123456789abcdef" for char in value) for value in revisions):
+        answer["git_range"] = dict(zip(("entry", "provider", "head"), revisions))
     answer.update(_declared_members(document))
     return answer
 

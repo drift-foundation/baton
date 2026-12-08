@@ -3704,9 +3704,8 @@ def _view_resolved(destination, *, context, observation, objects, transport,
         if ask(argv) != 0:
             raise verification_context.ContextRefusal(
                 cause, detail, stage=verification_context.VIEW_STAGE)
-    if entry is not None and ask(
-            ["git", "--git-dir", metadata, "merge-base", "--is-ancestor",
-             base, entry]) != 0:
+    if entry is not None and any(ask(["git", "--git-dir", metadata, "merge-base", "--is-ancestor", ancestor, tip])
+                                     != 0 for ancestor, tip in ((base, entry), (entry, head))):
         raise verification_context.ContextRefusal(
             verification_context.INVALID_LAYOUT,
             verification_context.ANCESTRY_DETAIL,

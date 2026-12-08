@@ -24,8 +24,7 @@ necessary. That run's provider committed its own history inside the container;
 published. See `DIAGNOSIS-239528.md`. A baseline that asked only "was a
 proposal retained" would pass on a proposal nobody could attribute, so
 `line_attribution` reads the commit object out of the manager's own durable
-line and proves the ADAPTER authored it, one commit on top of the declared
-base.
+line, reports its Git identities and proves the declared base is its ancestor.
 
 WHERE THIS CODE CAME FROM, stated because reuse without provenance is just
 copying. Its packet validation, admission gate, termination discipline,
@@ -193,7 +192,7 @@ ACCEPTANCE_UNREADABLE = "unreadable"
 # starts. Every one of them reads; none of them can move a reference, write an
 # object or touch a worktree. AGENTS.md permits reviewing history and nothing
 # else, and a closed list is how that rule survives a later edit to this file.
-GIT_READS = ("cat-file", "rev-parse", "rev-list")
+GIT_READS = ("cat-file", "rev-parse", "rev-list", "merge-base")
 
 _PACKET = ("schema", "run_id", "work", "claim", "note", "worker_image",
            "manager_runtime", "manager_source", "supervisor", "code_boundary",
@@ -1788,14 +1787,7 @@ def _workload_evidence(job, control, packet, admitted, kinds, *, inspect=None):
         a correction and a review turn is the next Job;
       * one provider context, OPENED and not restored, at its first generation;
       * ONE retained proposal, offered against the declared base;
-      * and that proposal's commit ATTRIBUTED to the adapter -- authored and
-        committed by it, exactly one commit on top of that base.
-
-    THE LAST CLAUSE IS WHY THIS FUNCTION IS NOT THE OTHER ONE'S. W236087's live
-    run retained no proposal at all because the provider had committed its own
-    history and `_unmoved` refused to adopt it. A baseline that asked only
-    "was something retained" would accept a proposal whose commits came from
-    whoever happened to be in the container. See `DIAGNOSIS-239528.md`.
+      * the retained tip and its authorship, with ancestry from the declared base.
 
     NOTHING HERE MANUFACTURES A VERDICT, and this run has none to manufacture:
     there is no reviewer, no disposition and no acceptance in it. Whether the
@@ -2270,18 +2262,8 @@ def _candidates(control, implementation, packet, shortfalls, *, inspect=None,
             custody.append(f"the retained line answers head "
                            f"{said.get('head')!r} where the sealed claim says "
                            f"{claim['head']!r}")
-        if said.get("parents") != [claim["base"]]:
-            custody.append(f"the retained commit's parents are "
-                           f"{said.get('parents')} rather than exactly its "
-                           f"declared base {claim['base']}")
-        if said.get("author") != said.get("committer"):
-            custody.append(f"the retained commit is authored by "
-                           f"{said.get('author')!r} and committed by "
-                           f"{said.get('committer')!r}")
-        if said.get("author") != f"{COMMIT_NAME} <{COMMIT_EMAIL}>":
-            custody.append(f"the retained commit is attributed to "
-                           f"{said.get('author')!r} rather than to the worker "
-                           f"adapter {COMMIT_NAME} <{COMMIT_EMAIL}>")
+        if said.get("base") != claim["base"] or not said.get("descends_from_base"):
+            custody.append("the retained head lacks proven ancestry from its declared base")
         if custody:
             refused("; ".join(custody))
             continue
@@ -2664,18 +2646,8 @@ def _attributions(control, implementation, proposals, shortfalls, *,
                   inspect=None):
     """WHO AUTHORED the retained commit, read out of the manager's own line.
 
-    This is the check W236087's live failure earned. That provider committed
-    its own work inside the container -- the retained reflog shows a `proposal`
-    branch created by the runtime and two commits authored under the operator's
-    own identity -- and the adapter refused to adopt a history it did not
-    write. The refusal was correct, and it means the ONLY way a proposal exists
-    at all is that the adapter authored it.
-
-    So this does not take that on trust either. `writer_for_attempt` names the
-    durable private line this attempt wrote on, `line_of` gives its path, and
-    the commit object is read there: author, committer and parents. An
-    attribution that names anything but this adapter, or a commit with other
-    than exactly the declared base as its single parent, is a shortfall.
+    Read the Git author and committer from the object and prove ancestry.
+    Git identities describe the retained bytes; neither identity selects a role.
 
     READ-ONLY, AND THE VERBS ARE A CLOSED LIST. `_git_read` refuses anything
     outside `GIT_READS` before the child is started; nothing here can move a
@@ -2703,22 +2675,8 @@ def _attributions(control, implementation, proposals, shortfalls, *,
                               f"attribution: {type(why).__name__}: {why}")
             continue
         found.append(said)
-        if said["author"] != said["committer"]:
-            shortfalls.append(
-                f"attempt {attempt} published a commit authored by "
-                f"{said['author']!r} and committed by {said['committer']!r}; "
-                f"this adapter is both or the proposal is not its account")
-        if said["author"] != f"{COMMIT_NAME} <{COMMIT_EMAIL}>":
-            shortfalls.append(
-                f"attempt {attempt} published a commit attributed to "
-                f"{said['author']!r} rather than to the worker adapter "
-                f"{COMMIT_NAME} <{COMMIT_EMAIL}>. The provider edits and "
-                f"verifies; the adapter commits and publishes.")
-        if said["parents"] != [claim["base"]]:
-            shortfalls.append(
-                f"attempt {attempt} published a commit whose parents are "
-                f"{said['parents']} rather than exactly its declared base "
-                f"{claim['base']}; this adapter authors one commit per turn")
+        if said.get("head") != claim["head"] or said.get("base") != claim["base"] or not said.get("descends_from_base"):
+            shortfalls.append(f"attempt {attempt} lacks matching retained range evidence")
     return found
 
 
@@ -2747,6 +2705,7 @@ def line_attribution(control, *, attempt_id, generation, head, base):
                 f"process can read")
     # `cat-file commit` PRINTS THE OBJECT, header lines then the message. It
     # resolves nothing beyond the name it is given and writes nothing.
+    _git_read(place, "merge-base", "--is-ancestor", base, head)
     body = _git_read(place, "cat-file", "commit", head)
     author, committer, parents = None, None, []
     for line_text in body.split("\n"):
@@ -2768,7 +2727,7 @@ def line_attribution(control, *, attempt_id, generation, head, base):
         _refuse(f"the commit {head} in {place!r} carries no author or "
                 f"committer line, so nothing about it can be attributed")
     return {"attempt_id": attempt_id, "line_id": writer["line_id"],
-            "line_path": place, "head": head, "base": base,
+            "line_path": place, "head": head, "base": base, "descends_from_base": True,
             "author": author, "committer": committer, "parents": parents}
 
 
@@ -2787,7 +2746,7 @@ def _git_read(repository, *argv, timeout=60):
         _refuse(f"this program runs only {', '.join(GIT_READS)}; it was asked "
                 f"for {argv[0] if argv else '<nothing>'!r}")
     answer = subprocess.run(
-        ["git", "--no-optional-locks", "-C", repository, *argv],
+        ["git", "--no-replace-objects", "--no-optional-locks", "-C", repository, *argv],
         capture_output=True, timeout=timeout, check=False,
         env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
              "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,

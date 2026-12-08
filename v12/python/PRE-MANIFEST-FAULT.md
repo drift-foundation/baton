@@ -52,8 +52,8 @@ operation and fault code at both ends. The 64 KiB limit includes framing and an
 explicit truncation marker when needed. A logging failure leaves the fault intact.
 
 The public surfaces carry the exception class, bounded message and an optional
-adapter-assigned reason code. For example, `line-head-moved` identifies a
-provider commit on the private line and `invalid-provider-response` identifies
+adapter-assigned reason code. For example, `entry-not-ancestor` identifies a private line rewritten past
+the admitted entry (`line-head-moved` remains readable on older attempts), and `invalid-provider-response` identifies
 a refused response. Job detail labels each message as a Baton refusal or a
 provider/library message and shows the code when available. The traceback
 stays in the operator log.

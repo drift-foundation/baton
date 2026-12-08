@@ -2387,3 +2387,20 @@ Execution stop is separate from admission drain. Safe stop requires positive
 cessation and retained queue, source, journals and context; no-runtime alone is
 insufficient. Resume preserves identities, clocks and uncertain-effect holds.
 A different instance cannot claim readiness without validated transfer evidence.
+
+### Private Git history on a development turn
+
+The candidate preserves the commits the agent made on its private line, with
+their original identities, parents, authors and messages. The checked-out HEAD
+at provider return is the selected tip on any branch or in detached state.
+The admitted entry must be an ancestor of that tip. Branches, merges and any
+number of commits are allowed. If candidate files remain dirty, the worker
+adds one commit of its own on top. A clean checkout needs no worker commit.
+Verification measures the turn from its entry. The cumulative proposal remains
+bound to the declared base for review and integration.
+
+Every private-line turn retains the repository refs, tags and reflog as attempt
+evidence, including refused turns. Size limits and incomplete capture must be
+visible. Side branches belong to the evidence and do not enlarge the selected
+delta. Display commit messages as quoted agent data. Never execute them or
+insert them into a worker-authored commit message.
