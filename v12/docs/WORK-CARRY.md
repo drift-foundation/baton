@@ -379,7 +379,7 @@ lines, and a worker is never reserved merely to wait on disposition.
 
 If the bound dismissal cannot be recorded — its replay refuses — the operation
 enters a typed `dismissal-held` state naming the exact refusing precondition.
-Takeover, the fence, retained input and successor progress are all unaffected;
+Takeover, the fence, retained input and successor progress are all unaffected.
 The following case has a defined reconciliation path:
 
 - **Predecessor already terminal outside the fence** — possible only for a
@@ -574,7 +574,7 @@ No broad suite or live engine selection is implied.
 | Unsettled/unknown | Reservation remains held with exact settlement action; no successor admission or dismissal; settlement later enables same intent. |
 | Source integrity | Foreign attempt, missing object, substituted root, drift, unsafe alias, inaccessible bundle and unsupported payload hold without cleanup/reset. |
 | Admission takeover barrier | Delete/change/invalidate input or revoke the intended worker account's read access after Job creation: no takeover, with Scheduler stopped and no worker ever reserved; after takeover, worker preparation still validates original objects and base in its own private repo and a failure holds only the successor. |
-| Authority dismissal mechanics | Schema 9 store refused read-only; `dismissed` recordable only with matching fence identity and takeover digest, non-satisfying, never via owner-operand close; carry link readable both directions; fenced predecessor refuses competing close/cancel/assignment change naming the carry; exact fenced-assignment check at dismissal. |
+| Authority dismissal mechanics | Schema 9 store refused read-only; `dismissed` recordable only with matching fence identity and takeover digest, non-satisfying, never via owner-operand close; carry link readable both directions; fenced predecessor refuses competing closure, cancellation and reassignment, naming the carry, and permits ordinary settlement of the exact existing assignment; exact fenced-assignment check at dismissal. |
 | Dispatch independence | With takeover durable and dismissal interrupted, the successor's single first reservation proceeds on drain resume; an open drain epoch holds it; no reservation exists before takeover. |
 | Dismissal held | A pre-fence terminal predecessor completes through the owner carry-reconciliation receipt without a second terminal outcome. |
 | Clean/conflicted/already-present | Deterministic tree for clean, bounded worker conflict resolution, empty provenance commit for already-present; all require final full-delta review. |
