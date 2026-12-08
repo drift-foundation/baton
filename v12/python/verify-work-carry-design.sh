@@ -51,7 +51,7 @@ try:
           and 'Dismissal follows takeover independently and safely replays' in document)
     check('owner-recovery-specified', '`dismissal-held`' in document
           and 'carry-reconciliation receipt' in document)
-    check('children-hold-dismissal', 'parent cannot close with an open contained child' in document
+    check('no-current-child-precondition', 'v12 Authority records no parent/child Work relation.' in document
           and 'never block\ndismissal' in document)
     check('ancestry-claim-corrected', 'can neither prove nor refute ancestry' in document)
     headings = re.findall(r'^## (\d+)\. ', document, re.M)
@@ -67,7 +67,7 @@ try:
     required = {'checkpoint-clean', '00T-unsealed-clean', '00T-unsealed-conflict',
                 'upstream-already-present', 'unsettled-attempt', 'delivery-failure',
                 'prerequisite-blocked', 'interrupted-dismissal',
-                '00W-drain-interrupted-dismissal', 'dismissal-held-open-child',
+                '00W-drain-interrupted-dismissal', 'dismissal-held-pre-fence-terminal',
                 'completed-replay'}
     ids = [example['id'] for example in examples]
     check('example-coverage', set(ids) == required and len(ids) == len(set(ids)))
@@ -111,9 +111,9 @@ try:
           and ruled[-1] == 'complete')
     check('ruled-trace-under-drain', ruled[:ruled.index('admitted')].count('drain-open') == 1
           and 'drain-resumed' in ruled)
-    held_child = by_id['dismissal-held-open-child']['trace']
-    check('held-dismissal-keeps-dispatch', 'dispatched' in held_child
-          and 'dismissed' not in held_child and held_child[-1] == 'held')
+    held_terminal = by_id['dismissal-held-pre-fence-terminal']['trace']
+    check('held-dismissal-keeps-dispatch', 'dispatched' in held_terminal
+          and 'dismissed' not in held_terminal and held_terminal[-1] == 'held')
 except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
     checks.append({'id': 'audit-input', 'outcome': 'failed', 'detail': str(error)})
 

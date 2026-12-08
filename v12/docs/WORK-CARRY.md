@@ -32,7 +32,7 @@ reserved (review finding D1, resolved per the sentence above); the Authority
 dismissal mechanics — schema step, durable carry link, non-satisfying
 DISMISSED outcome, exact assignment check, closure fencing and owner recovery
 when dismissal cannot apply — are specified in section 7 (finding D2);
-dependent and contained-child semantics are stated in section 7 (finding D3);
+prerequisite and containment semantics are stated in section 7 (finding D3);
 the erroneous shallow-checkout ancestry claim is corrected in sections 2 and 4
 (finding D4). Successor dispatch does not wait for dismissal: once takeover is
 durable, dispatch proceeds when scheduling permits, and dismissal follows
@@ -192,9 +192,14 @@ preparation/custody owner without a runtime:
 - the immutable bundle and manifest are retained under custody;
 - they are bound into the admitted Job's input contract at canonical paths;
 - the admitted worker profile's execution identity — the intended worker
-  account — can read the exact retained bytes, verified as that account's
-  access, not as a host pathname, input configuration, Job creation receipt
-  or a privileged reader's success;
+  account — has read access. Resolve the profile's container UID, GID and
+  supplementary groups through its user-namespace mapping. Verify the read-only
+  input mount binds the custody object at the declared container path. Check
+  directory search and file read permissions for those mapped IDs, including
+  applicable ACL masks. Record the object identity, mapping and mount evidence.
+  If a mapping, mount overlay or access restriction cannot be resolved before
+  dispatch, hold takeover. Worker preparation rechecks actual access in its mount
+  namespace; a later discrepancy holds the successor;
 - the digests match and the required commits are verified: the declared old
   base, the carried head and its exact tree are present and connected in an
   isolated import of those bytes.
@@ -346,10 +351,10 @@ Schema 10 adds:
 - **Carry fence.** The live `work_carry` row, created at carry reservation, is
   the Authority-side predecessor fence. While it is live, Authority refuses
   every competing terminalization of the predecessor — `close` with any
-  outcome, cancellation, withdrawal and assignment changes including new
-  claims — except the dismissal bound to that fence; each refusal names the
-  fencing carry operation. Abandonment before takeover retires the fence
-  explicitly; nothing else releases it.
+  outcome, cancellation, withdrawal, new claims and reassignment. Allow ordinary
+  settlement to end the exact assignment captured by the fence. Terminal
+  disposition requires the matching carry dismissal. Each refusal names the
+  fencing carry operation. Abandonment before takeover retires the fence.
 - **Exact assignment check.** Carry reservation captures the predecessor's
   live assignment identity, or records its absence, into the fence. A live
   assignment must end through its ordinary settlement path before retention
@@ -362,12 +367,10 @@ Schema 10 adds:
 
 Once the takeover receipt is durable, the successor's carry binding is
 published and its first worker reservation proceeds when scheduling permits,
-under the unchanged 00W first-dispatch boundary: `scheduler.reserve` holds the
-first reservation of a never-underway Job only while an admission-drain epoch
-is open. Carry adds no post-reservation control, no runner preparation
-acknowledgment protocol and no parallel dispatch gate, and it never bypasses an
-open drain epoch. Before takeover, the never-allocated successor stays held at
-that same boundary by its unpublished carry binding, as a retryable typed hold.
+at the existing 00W first-dispatch check in `scheduler.reserve`. An open
+drain epoch holds first reservation. A pending carry binding is an additional
+hold at that same check. Both must clear before first dispatch.
+Carry adds no post-reservation control or runner acknowledgment.
 Dismissal follows takeover independently and safely replays; the predecessor
 carry fence — not a successor dispatch gate — is what prevents two active
 lines, and a worker is never reserved merely to wait on disposition.
@@ -377,11 +380,8 @@ lines, and a worker is never reserved merely to wait on disposition.
 If the bound dismissal cannot be recorded — its replay refuses — the operation
 enters a typed `dismissal-held` state naming the exact refusing precondition.
 Takeover, the fence, retained input and successor progress are all unaffected;
-nothing is stranded. The two reachable causes and their owner actions:
+The following case has a defined reconciliation path:
 
-- **Open contained children** (below): each child reaches its own terminal
-  state through its ordinary owner path, or its own carry; dismissal then
-  replays unchanged.
 - **Predecessor already terminal outside the fence** — possible only for a
   terminalization that preceded the fence or an authorized instance recovery,
   since the fence excludes competing closure: the owner records an explicit
@@ -433,13 +433,11 @@ dependency. No successor→predecessor DONE edge is introduced by carry itself.
 
 The predecessor's own unsatisfied prerequisites stay attached and unsatisfied:
 carry neither satisfies, detaches nor rewires them, and they never block
-dismissal — a terminal disposition requires no prerequisite satisfaction. Its
-open contained children also stay attached, and they **do** hold dismissal: a
-parent cannot close with an open contained child, DISMISSED is a closure, so
-dismissal waits in the typed `dismissal-held` state until each child reaches
-its own terminal state through its ordinary owner path or its own carry.
-Children are never silently closed, cancelled or reparented by carry. Takeover,
-the carry fence and successor dispatch are unaffected by that hold.
+dismissal — a terminal disposition requires no prerequisite satisfaction.
+v12 Authority records no parent/child Work relation. Dismissal therefore has
+no child precondition. If Authority later records containment, open children
+can hold dismissal under that future contract. Dossier nesting and prerequisite
+edges cannot establish containment.
 
 ## 8. Replay, interruptions and controls
 
@@ -453,7 +451,7 @@ the carry fence and successor dispatch are unaffected by that hold.
 | Job admitted, delivery fails | Keep predecessor open; show missing/digest/access/import check and exact input. Retain successor reservation and repair only through authorized custody/preparation. |
 | Input available, takeover reply lost | Reuse committed admission, binding and access-verification evidence, recheck uncommitted gates and record one takeover. No worker was reserved before takeover, so there is no runtime to reconcile. |
 | Takeover committed, dismissal absent | Replay the exact Authority disposition under the fence identity and takeover digest. Preserve input and exclude conflicting predecessor effects. No new successor; successor dispatch is already permitted and unaffected. |
-| Dismissal refuses on replay | Enter typed `dismissal-held` naming the exact precondition: settle open contained children, or record the owner carry-reconciliation receipt for a pre-fence terminal predecessor. Never re-close, reopen or force a second terminal outcome. |
+| Dismissal refuses on replay | Enter typed `dismissal-held` naming the exact precondition: record the owner carry-reconciliation receipt for a pre-fence terminal predecessor. Never re-close, reopen or force a second terminal outcome. |
 | Dismissal committed, Job mirror/reply lost | Replay both links and original disposition; finish the same mirror/completion receipt. |
 | Owner Start, integration, closure or other recovery races selection | Conditional predecessor fence has one winner. Loser refuses naming the winner, without rewriting prior outcomes. |
 | Cancellation/expiry before takeover | Fence new effects, settle any admitted successor, keep predecessor open and show the unresolved carry. Never use an expired gate to finish fresh admission. |
@@ -481,7 +479,7 @@ Before takeover: `Carry held` or `Carry pending`, predecessor still open. After
 takeover with incomplete disposition: `Takeover recorded; dismissal pending`,
 with successor dispatch already permitted. When dismissal cannot apply:
 `Dismissal held — owner action required`, naming the exact precondition and
-each open contained child or the pre-fence terminal outcome. After completion:
+the pre-fence terminal outcome where applicable. After completion:
 `DISMISSED — carried to WORK`, with successor backlink.
 Do not render the old failed phase as completed or the new unreviewed code as
 accepted. A held conflict is actionable, not a silent launch/retry loop.
@@ -553,7 +551,7 @@ held while a drain epoch is open, and independent of `dismissed`.
   {"id":"prerequisite-blocked","kind":"checkpoint","port":"clean","review":"unreviewed","trace":["selected","retained","reserved","held"],"next":"satisfy named prerequisite and exact selected-base input gate"},
   {"id":"interrupted-dismissal","kind":"settled-unsealed","port":"conflicted","review":"unreviewed","trace":["selected","retained","reserved","admitted","available","takeover","held"],"next":"replay exact Authority dismissal under fence identity and takeover digest"},
   {"id":"00W-drain-interrupted-dismissal","kind":"checkpoint","port":"clean","review":"unreviewed","trace":["selected","retained","reserved","drain-open","admitted","available","takeover","held","drain-resumed","dispatched","dismissed","complete"]},
-  {"id":"dismissal-held-open-child","kind":"checkpoint","port":"clean","review":"unreviewed","trace":["selected","retained","reserved","admitted","available","takeover","dispatched","held"],"next":"owner settles each open contained child; dismissal then replays unchanged"},
+  {"id":"dismissal-held-pre-fence-terminal","kind":"checkpoint","port":"clean","review":"unreviewed","trace":["selected","retained","reserved","admitted","available","takeover","dispatched","held"],"next":"owner reconciles the pre-fence terminal receipt without recording a second outcome"},
   {"id":"completed-replay","kind":"checkpoint","port":"clean","review":"unreviewed","trace":["selected","retained","reserved","admitted","available","takeover","dismissed","complete","complete"]}
 ]
 ```
@@ -578,7 +576,7 @@ No broad suite or live engine selection is implied.
 | Admission takeover barrier | Delete/change/invalidate input or revoke the intended worker account's read access after Job creation: no takeover, with Scheduler stopped and no worker ever reserved; after takeover, worker preparation still validates original objects and base in its own private repo and a failure holds only the successor. |
 | Authority dismissal mechanics | Schema 9 store refused read-only; `dismissed` recordable only with matching fence identity and takeover digest, non-satisfying, never via owner-operand close; carry link readable both directions; fenced predecessor refuses competing close/cancel/assignment change naming the carry; exact fenced-assignment check at dismissal. |
 | Dispatch independence | With takeover durable and dismissal interrupted, the successor's single first reservation proceeds on drain resume; an open drain epoch holds it; no reservation exists before takeover. |
-| Dismissal held | Open contained children hold dismissal until each is terminal; pre-fence terminal predecessor completes through the owner carry-reconciliation receipt without a second terminal outcome. |
+| Dismissal held | A pre-fence terminal predecessor completes through the owner carry-reconciliation receipt without a second terminal outcome. |
 | Clean/conflicted/already-present | Deterministic tree for clean, bounded worker conflict resolution, empty provenance commit for already-present; all require final full-delta review. |
 | Approval reuse | Exact doc-only design reused with justification; changed certified bytes/ruling/scope refuses reuse; old code verdict never admits integration of new delta. |
 | Replay and cuts | Crash at every row in section 8, including each cross-store commit; one stable successor, byte-identical completed receipt, both links and one DISMISSED. |
@@ -590,8 +588,7 @@ No broad suite or live engine selection is implied.
 
 Independent review must assess the CARRY-5/6 resolutions, the admission
 takeover barrier, the Authority dismissal mechanics and schema step,
-cross-owner fencing, CARRY-7 reuse meaning, dependency, child and dependent
-preservation, the integrated-inputs gate and abandonment before the owner
+cross-owner fencing, CARRY-7 reuse meaning, prerequisite preservation and the containment boundary, the integrated-inputs gate and abandonment before the owner
 selects implementation.
 The implementation selection recorded in the retained checkpoint's drafted
 DESIGN amendment is not carried by this delivery and remains an unresolved
