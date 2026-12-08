@@ -1566,6 +1566,18 @@ def discard(root):
 
 # Inbox publications are immutable, host-authored and mounted read-only. Each
 # entry has its own fixed numeric name, so an old cursor can never lose a page.
+def publish_fault_slots(delivery, slots):
+    """Bind only the logical credential names to this attempt's read-only commands."""
+    from .credentials import slot_name
+    document = {"attempt_id": delivery.attempt_id, "slots": sorted(slot_name(slot) for slot in slots)}
+    check_no_durable_secret(document, what="diagnostic slot names")
+    payload = _bytes(document)
+    name = ".fault-slots.json"
+    if not _publish_once(delivery.command_root, name, payload):
+        if _read_exact(delivery.command_root, name, what="fault credential slots") != payload:
+            _refuse("existing fault credential slots disagree with this attempt")
+
+
 def publish_inbox(delivery, page, *, initial=None):
     def publish(name, document):
         payload = canonical_bytes(document)

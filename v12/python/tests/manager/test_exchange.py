@@ -3583,11 +3583,13 @@ class PreManifestFaultDetail(Home):
         from .test_worker_image import staged
         self.inputs, self.outputs = staged(self)
 
-    def run_fault(self, failure):
+    def run_fault(self, failure, slots=None):
         from unittest import mock
         import baton_worker
         from scripted_agent import ScriptedAgent
         held, _ = self.commanded()
+        if slots is not None:
+            exchange.publish_fault_slots(held, slots)
         agent = ScriptedAgent()
         with mock.patch.object(agent, 'work', wraps=agent.work) as provider, mock.patch.object(baton_worker, 'answered', side_effect=failure):
             status = baton_worker.serve_exchange(agent,
@@ -3604,6 +3606,59 @@ class PreManifestFaultDetail(Home):
         self.assertIsNone(view['terminal']['manifest_digest'])
         self.assertEqual(view['foreign'], [])
         return held, view
+
+    def capture_slot_fault(self, slots, message):
+        from contextlib import redirect_stderr
+        from pathlib import Path
+        from unittest import mock
+        from baton_v12 import attempt_log_format
+        import baton_worker
+        room = Path(self.home, 'logs')
+        room.mkdir()
+        with mock.patch.object(baton_worker, '_CREDENTIAL_ROOT', self.home), \
+                mock.patch.object(baton_worker, '_log_format', return_value=attempt_log_format), \
+                redirect_stderr(io.StringIO()), baton_worker._WorkerCapture(room):
+            held, view = self.run_fault(RuntimeError(message), slots)
+        self.assertEqual(view['terminal']['fault_code'], 'agent')
+        log = (room / 'worker.stderr.log').read_text()
+        self.assertIn('Traceback (most recent call last)', log)
+        record = json.loads(Path(held.event_root, 'fault-detail.json').read_bytes())
+        self.assertEqual(view['fault_detail'], record)
+        return log, record['detail']
+
+    def test_exact_slot_value_masked_in_both_files(self):
+        from pathlib import Path
+        opaque = 'fixture-opaque-value'
+        Path(self.home, 'selected').write_text(opaque + '\n')
+        Path(self.home, 'unselected').write_text('unselected-marker')
+        with held_secret(opaque):
+            for text in self.capture_slot_fault(['selected'], f'failed {opaque} unselected-marker'):
+                self.assertIn('failed [redacted] unselected-marker', text)
+                self.assertNotIn(opaque, text)
+
+    def test_json_slot_masks_nested_string_leaves_at_eight_characters(self):
+        from pathlib import Path
+        leaves = ['é' * 8, 'nested-leaf-value']
+        Path(self.home, 'selected').write_text(json.dumps({'ordinary-key': [leaves[0], {'value': leaves[1]}, 'é' * 7]}))
+        for text in self.capture_slot_fault(['selected'], 'ordinary-key ' + ' '.join(leaves + ['é' * 7])):
+            self.assertIn('ordinary-key [redacted] [redacted] ' + 'é' * 7, text)
+            for leaf in leaves:
+                self.assertNotIn(leaf, text)
+
+    def test_missing_and_unreadable_slots_preserve_fault_and_terminal(self):
+        from pathlib import Path
+        Path(self.home, 'unreadable').touch(mode=0)
+        # A directory cannot supply credential bytes, even when run as root.
+        Path(self.home, 'not-a-file').mkdir()
+        for text in self.capture_slot_fault(['missing', 'unreadable', 'not-a-file'], 'ordinary failure'):
+            self.assertIn('ordinary failure', text)
+            self.assertNotIn('unreadable', text)
+
+    def test_jwt_masked_in_both_files_without_slots(self):
+        jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.testSign_123'
+        for text in self.capture_slot_fault([], 'fault with ' + jwt):
+            self.assertIn('fault with [redacted]', text)
+            self.assertNotIn(jwt, text)
 
     def test_unexpected_exception_is_retained_after_exchange_cleanup_and_restart(self):
         from baton_v12.worker_manager import intake, failure_cause

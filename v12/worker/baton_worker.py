@@ -2600,7 +2600,7 @@ def serve_exchange(agent, seen, expected, command_root, event_root,
         except WorkerFault as fault:
             _stopped(publisher)
             return _faulted(event_root, command, digested, operation,
-                            one["operation_id"], answered, fault.code, failure=fault)
+                            one["operation_id"], answered, fault.code, failure=fault, command_root=command_root)
         except adapter_refusal.AdapterDeclarationRefusal as refused:
             # W376586: THE TYPED PRE-PROVIDER DECLARATION CAUSE, CAUGHT BEFORE
             # THE GENERIC CLAUSE AND NOWHERE ELSE.
@@ -2629,11 +2629,11 @@ def serve_exchange(agent, seen, expected, command_root, event_root,
                                 # launch document this container was started
                                 # under. `seen` is the manager's own
                                 # composition; the adapter is not asked.
-                                seen.get("role")), failure=refused)
+                                seen.get("role")), failure=refused, command_root=command_root)
         except Exception as failed:                       # noqa: BLE001
             _stopped(publisher)
             return _faulted(event_root, command, digested, operation,
-                            one["operation_id"], answered, "agent", failure=failed)
+                            one["operation_id"], answered, "agent", failure=failed, command_root=command_root)
         # AN ANSWER NAMES THE ENVELOPE IT PUBLISHED, or it is not an answer.
         # W81857 review [P1] made this member load-bearing: the manager
         # compares it with the digest its own independent validation of
@@ -2672,7 +2672,7 @@ def serve_exchange(agent, seen, expected, command_root, event_root,
                 _permitted(agent)
             except WorkerFault as fault:
                 return _faulted(event_root, command, digested, operation,
-                                one["operation_id"], answered, fault.code, failure=fault)
+                                one["operation_id"], answered, fault.code, failure=fault, command_root=command_root)
         _publish(event_root, f"state-{operation}.json",
                  _bound(command, digested, schema=STATE_SCHEMA,
                         operation=operation,
@@ -2827,11 +2827,57 @@ def _adapter_failure(failed, operation, operation_id, selected):
     return held
 
 
+_CREDENTIAL_ROOT = "/run/baton/credentials"
+
+
+def _fault_credentials(command_root, attempt):
+    """Read only regular files named in this container's mount contract."""
+    values = set()
+    raw = _exchange_read(command_root, ".fault-slots.json")
+    if raw is None:
+        return values
+    manifest = json.loads(raw)
+    if type(manifest) is not dict or manifest.get("attempt_id") != attempt or type(manifest.get("slots")) is not list:
+        raise ValueError("invalid diagnostic credential manifest")
+    for slot in manifest["slots"]:
+        if type(slot) is not str or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,62}", slot):
+            raise ValueError("invalid diagnostic credential slot")
+        try:
+            path = os.path.join(_CREDENTIAL_ROOT, slot)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    continue
+                with open(fd, "rb", closefd=False) as stream:
+                    text = stream.read().decode("utf-8")
+            finally:
+                os.close(fd)
+        except (OSError, UnicodeError):
+            continue
+        try:
+            payload = json.loads(text) if text.lstrip().startswith(("{", "[", '"')) else text
+        except (ValueError, RecursionError):
+            payload = text
+        pending = [payload]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, dict):
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+            elif isinstance(item, str) and len(item) >= 8:
+                values.add(item.encode("utf-8", "surrogatepass"))
+                if payload is text and len(item.strip()) >= 8:
+                    values.add(item.strip().encode("utf-8", "surrogatepass"))
+    return values
+
+
 def _log_fault(failure, attempt, operation, code, *, mask_exact=fault_detail.unchanged):
     label = f"attempt={attempt} operation={operation} fault={code}"
     header = f"--- BEGIN worker fault {label} ---\n"
     footer = f"--- END worker fault {label} ---\n"
-    message = mask_exact("".join(traceback.format_exception(failure))).encode("utf-8", "backslashreplace")
+    trace = "".join(traceback.format_exception(failure))
+    message = mask_exact(fault_detail.mask_shapes(mask_exact(trace))).encode("utf-8", "backslashreplace")
     limit = 65536 - len((header + footer).encode("utf-8"))
     if len(message) > limit:
         marker = b"\n[traceback truncated]\n"
@@ -2841,7 +2887,7 @@ def _log_fault(failure, attempt, operation, code, *, mask_exact=fault_detail.unc
 
 
 def _faulted(event_root, command, digested, operation, operation_id, answered,
-             code, adapter_failure=None, failure=None):
+             code, adapter_failure=None, failure=None, command_root=None):
     """One refused operation, ended once and correlated.
 
     THE TERMINAL STILL CARRIES ONLY CLOSED FACTS. This program's codes are a closed set of
@@ -2860,11 +2906,20 @@ def _faulted(event_root, command, digested, operation, operation_id, answered,
     # unchanged. Publish before the terminal so a settled reader can retain it.
     if failure is not None:
         try:
-            _log_fault(failure, command["attempt_id"], operation, code)
+            values = _fault_credentials(command_root, command["attempt_id"])
+        except Exception:
+            # A broken contract cannot authorize any read or expose a message.
+            values = None
+
+        def mask_exact(text):
+            return fault_detail.MASK if values is None else fault_detail.mask_values(text, values)
+
+        try:
+            _log_fault(failure, command["attempt_id"], operation, code, mask_exact=mask_exact)
         except Exception:
             pass
         try:
-            kind, detail = fault_detail.exception_detail(failure)
+            kind, detail = fault_detail.exception_detail(failure, mask_exact=mask_exact)
             _publish(event_root, fault_detail.DOCUMENT,
                      _bound(command, digested, schema=fault_detail.SCHEMA,
                             operation=operation, operation_id=operation_id,

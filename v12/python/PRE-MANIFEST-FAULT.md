@@ -31,9 +31,14 @@ bounded to 128 bytes. The manager rechecks the wire shape, allowed reason codes,
 text bounds and masking before retaining the diagnostic. Old records without a
 reason code still render.
 
-Library and provider messages mask Authorization and Bearer values, sk-style
-keys, PEM keys, password, passwd, secret, token and api_key assignments, and
+Both diagnostic files mask Authorization and Bearer values, sk-style keys,
+JWTs, PEM keys, password, passwd, secret, token and api_key assignments, and
 credentials in URLs. Ordinary paths and filenames can be useful and are visible.
+The manager lists the logical names of this attempt’s credential mounts in
+`.fault-slots.json` in the read-only command directory before launch.
+On a fault the worker reads only those named slots, in memory, and masks exact
+values of eight or more characters. For JSON it uses each string leaf. Missing
+or unreadable slots are skipped silently and the fault is still recorded.
 The manager independently checks all durable evidence against its credential
 registry. Reported messages are quoted data, not instructions to the operator.
 

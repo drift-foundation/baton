@@ -2955,6 +2955,10 @@ class OciAdapter:
                 # it runs" cannot fall out of step.
                 activation=(ACTIVATE_DEFERRED if bind is not None
                             else ACTIVATE_IMMEDIATELY))
+            if self.launch_delivery is not None and self.launch_delivery.exchange is not None:
+                # run_vector validated these same read-only container targets.
+                exchange.publish_fault_slots(self.launch_delivery.exchange,
+                                             [os.path.basename(target) for _, target in delivered])
             # W110934: THE LAST PROOF BEFORE THE ENGINE, and it is deliberately
             # AFTER the duplicate probe, the workspace proof and the vector.
             #

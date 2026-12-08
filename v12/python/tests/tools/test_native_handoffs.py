@@ -1374,6 +1374,14 @@ class ResponsePreflightDuringTurn(HandoffJobCase):
 class PreManifestFaultSettlement(HandoffJobCase):
     """Provider/engine simulation; actual worker, settlement, stores and detail."""
 
+    def test_manager_delivers_only_this_attempts_slot_names(self):
+        from pathlib import Path
+        self.config.update(credential_slots=['api'], credential_profile={
+            'api': {'provider': 'fixture', 'reference': 'test-key'}})
+        held = self.started()
+        path = Path(self.config['launch_home'], held.attempt_id, 'command', '.fault-slots.json')
+        self.assertEqual(json.loads(path.read_bytes()), {'attempt_id': held.attempt_id, 'slots': ['api']})
+
     def check_fault(self, failure, code):
         import baton_worker
         from pathlib import Path

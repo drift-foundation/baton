@@ -40,6 +40,7 @@ _OPERAND = r"""(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;]+)"""
 _AUTH = re.compile(r"\b(authorization\s*[:=]\s*)(?:(?:basic|bearer|digest)\s+)?" + _OPERAND, re.I)
 _BEARER = re.compile(r"\b(bearer\s+)" + _OPERAND, re.I)
 _KEY = re.compile(r"\bsk-[a-z0-9_-]+", re.I)
+_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*")
 _ASSIGNMENT = re.compile(r"\b((?:password|passwd|secret|token|api[_-]?key)\s*=\s*)" + _OPERAND, re.I)
 
 
@@ -60,7 +61,7 @@ def unchanged(text):
     return text
 
 
-def safe_detail(value, *, baton=False, mask_exact=unchanged):
+def safe_detail(value, *, mask_exact=unchanged):
     if type(value) is not str:
         return MASK
     text = mask_exact(value)
@@ -68,14 +69,17 @@ def safe_detail(value, *, baton=False, mask_exact=unchanged):
     # prefix and then disappear on display. Mask once more after normalization.
     text = single_line(text)
     text = mask_exact(text)
-    if not baton:
-        text = _PEM.sub(MASK, text)
-        text = _URL.sub(r"\1" + MASK + "@", text)
-        text = _AUTH.sub(r"\1" + MASK, text)
-        text = _BEARER.sub(r"\1" + MASK, text)
-        text = _KEY.sub(MASK, text)
-        text = _ASSIGNMENT.sub(r"\1" + MASK, text)
-    return bounded(text, MAX_DETAIL)
+    return bounded(mask_exact(mask_shapes(text)), MAX_DETAIL)
+
+
+def mask_shapes(text):
+    text = _PEM.sub(MASK, text)
+    text = _URL.sub(r"\1" + MASK + "@", text)
+    text = _AUTH.sub(r"\1" + MASK, text)
+    text = _BEARER.sub(r"\1" + MASK, text)
+    text = _KEY.sub(MASK, text)
+    text = _ASSIGNMENT.sub(r"\1" + MASK, text)
+    return _JWT.sub(MASK, text)
 
 
 def baton_refusal(failure):
@@ -97,7 +101,7 @@ def exception_detail(failure, *, mask_exact=unchanged):
         message = str(failure)
     except Exception:
         message = "[exception message unavailable]"
-    return kind, safe_detail(message, baton=baton_refusal(failure), mask_exact=mask_exact)
+    return kind, safe_detail(message, mask_exact=mask_exact)
 
 
 def reason_member(failure):
@@ -133,7 +137,7 @@ def valid_detail(value, attempt):
             and ("reason_code" not in value or (value["exception_type"] == "TaskRefusal"
                 and source == "baton" and value["operation"] == "work" and value["fault_code"] == "agent"))
             and len(value["detail"].encode("utf-8", "surrogatepass")) <= MAX_DETAIL
-            and safe_detail(value["detail"], baton=source == "baton") == value["detail"])
+            and safe_detail(value["detail"]) == value["detail"])
 
 
 def format_sentence(value):
