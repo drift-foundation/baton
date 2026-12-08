@@ -3743,6 +3743,7 @@ class PreManifestFaultDetail(Home):
             pass
         examples = [
             ('Authorization: Basic xyz', 'Authorization: [redacted]'),
+            ('Authorization: "Bearer opaque operand"', 'Authorization: [redacted]'),
             ('Bearer bearer-operand', 'Bearer [redacted]'),
             ('sk-secret123', '[redacted]'),
             ('-----BEGIN PRIVATE KEY-----\nopaque\n-----END PRIVATE KEY-----', '[redacted]'),

@@ -35,7 +35,7 @@ import threading
 import textwrap
 import time
 
-from baton_v12.worker_manager.fault_detail import sentence as fault_sentence
+from baton_v12.fault_detail import sentence as fault_sentence
 from tools import job_observation, job_viewer
 from baton_v12.job_manager import project_views, work_views, job_archive
 

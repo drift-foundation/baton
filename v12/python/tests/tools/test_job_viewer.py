@@ -767,7 +767,10 @@ class TheViewerPerformsNoAct(ViewerCase):
                 names.add(node.module)
         self.assertEqual(names, {"argparse", "datetime", "json", "os", "stat",
                                  "sys", "time", "baton_v12.job_manager", "tools",
-                                 "tools.job_observation", "baton_v12.job_manager.admission_drain"})
+                                 "tools.job_observation", "baton_v12.job_manager.admission_drain", "baton_v12.fault_detail"})
+        fault_imports = [node for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.ImportFrom) and node.module == "baton_v12.fault_detail"]
+        self.assertEqual([[item.name for item in node.names] for node in fault_imports], [["sentence"]])
         drain_imports = [node for node in ast.walk(ast.parse(source))
                          if isinstance(node, ast.ImportFrom) and node.module == "baton_v12.job_manager.admission_drain"]
         self.assertEqual([[item.name for item in node.names] for node in drain_imports], [["summary"]])

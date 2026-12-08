@@ -1153,7 +1153,7 @@ def _print_job_outcomes(published, stream):
         return
     qualification = published["state"] + (", canonical" if published["canonical"] else ", noncanonical; outcomes unconfirmed")
     print("Jobs (" + qualification + "):", file=stream)
-    from baton_v12.worker_manager.fault_detail import sentence as fault_sentence
+    from baton_v12.fault_detail import sentence as fault_sentence
     from baton_v12.job_manager import project_views
     print("Job visibility: " + published["document"].get("archive_filter", "visible"), file=stream)
     jobs = published["document"].get("jobs") or []

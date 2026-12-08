@@ -1,4 +1,5 @@
 """Worker fault detail wire contract, mirrored in the manager."""
+import json
 import re
 import sys
 import unicodedata
@@ -35,10 +36,11 @@ def bounded(text, limit):
 # Mask complete operands before truncating, including a PEM whose end was lost.
 _PEM = re.compile(r"-----BEGIN [A-Z0-9 ]*KEY-----.*?(?:-----END [A-Z0-9 ]*KEY-----|\Z)", re.S)
 _URL = re.compile(r"(\b[a-z][a-z0-9+.\-]*://)[^/@\s?#]+:[^/@\s?#]*@", re.I)
-_AUTH = re.compile(r"\b(authorization\s*[:=]\s*)(?:(?:basic|bearer|digest)\s+)?[^\s,;]+", re.I)
-_BEARER = re.compile(r"\b(bearer\s+)[^\s,;]+", re.I)
+_OPERAND = r"""(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;]+)"""
+_AUTH = re.compile(r"\b(authorization\s*[:=]\s*)(?:(?:basic|bearer|digest)\s+)?" + _OPERAND, re.I)
+_BEARER = re.compile(r"\b(bearer\s+)" + _OPERAND, re.I)
 _KEY = re.compile(r"\bsk-[a-z0-9_-]+", re.I)
-_ASSIGNMENT = re.compile(r"""\b((?:password|passwd|secret|token|api[_-]?key)\s*=\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;]+)""", re.I)
+_ASSIGNMENT = re.compile(r"\b((?:password|passwd|secret|token|api[_-]?key)\s*=\s*)" + _OPERAND, re.I)
 
 
 def mask_values(text, values):
@@ -132,3 +134,18 @@ def valid_detail(value, attempt):
                 and source == "baton" and value["operation"] == "work" and value["fault_code"] == "agent"))
             and len(value["detail"].encode("utf-8", "surrogatepass")) <= MAX_DETAIL
             and safe_detail(value["detail"], baton=source == "baton") == value["detail"])
+
+
+def format_sentence(value):
+    source = value.get("source")
+    # Before source was recorded these were the only two Baton types on the wire.
+    if source is None and value["exception_type"] in ("WorkerFault", "AdapterDeclarationRefusal"):
+        source = "baton"
+    label = "Baton refusal" if source == "baton" else "provider/library message"
+    reason = " [" + value["reason_code"] + "]" if "reason_code" in value else ""
+    return (f"Recorded worker fault at {value['operation']}: {label}: {value['exception_type']}{reason}: "
+            + json.dumps(value["detail"], ensure_ascii=False))
+
+
+def sentence(value, attempt):
+    return format_sentence(value) if valid_detail(value, attempt) else None

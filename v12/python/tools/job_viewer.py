@@ -42,7 +42,7 @@ import sys
 import time
 
 from baton_v12.job_manager import documents, project_views, work_views, job_archive
-from baton_v12.worker_manager.fault_detail import sentence as fault_sentence
+from baton_v12.fault_detail import sentence as fault_sentence
 from tools import job_observation
 from tools.job_observation import _elapsed, _instant, _duration, _activity, _stage_line, _reason, _live_episode, _allocated, MAX_ACTIVITY_BYTES, MAX_INSTANT_TEXT, ALLOCATION_FIELDS
 
