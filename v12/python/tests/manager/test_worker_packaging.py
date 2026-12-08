@@ -215,6 +215,52 @@ assert baton_worker.fault_detail is fault_detail
 assert fault_detail.exception_detail(ValueError('publication failed token=private')) == ('ValueError', 'publication failed token=[redacted]')
 """)
 
+    def test_installed_claude_entry_joins_requested_background_verification_before_handoff(self):
+        import json
+        from tests.manager import test_worker_image as worker_fixture
+        from tests.manager import test_claude_agent as adapter_fixture
+        installed = self.staged("Dockerfile.claude")
+        inputs, outputs = worker_fixture.staged(self, adapter_fixture.DECLARED)
+        root = pathlib.Path(inputs).parent
+        source = pathlib.Path(inputs, "source")
+        source.mkdir()
+        (source / "harness.py").write_text("print('base')\n")
+        pathlib.Path(inputs, "task.json").write_text(json.dumps(adapter_fixture.TASK))
+        for name in ("credentials", "response", "scratch"):
+            (root / name).mkdir()
+        (root / "credentials/claude").write_text("not-a-credential\n")
+        (root / "launch.json").write_text(json.dumps(worker_fixture.LAUNCH))
+        (root / "launch.json").chmod(0o444)
+        program = (WORKER.parent / "python/tests/fixtures/claude_foreground.py").read_text()
+        request = worker_fixture.frames(worker_fixture.ask("work", worker_fixture.EXECUTION_SESSION)).getvalue()
+        result = subprocess.run([sys.executable, "-B", "-c", program, str(root)],
+            cwd=installed, input=request, capture_output=True, timeout=60,
+            env={"PATH": "/usr/local/bin:/usr/bin:/bin", "PYTHONPATH": str(installed),
+                 "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "0"})
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        answers = worker_fixture.answers(result.stdout)
+        self.assertEqual(answers[0]["answer"]["disposition"], "completed", answers)
+        calls = json.loads((root / "calls.json").read_text())
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertEqual(call["environment"]["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1")
+        self.assertLessEqual(calls[1]["timeout"], calls[0]["timeout"])
+        self.assertEqual([json.loads(line) for line in (root / "events").read_text().splitlines()],
+            [[1, "background-requested"], [1, "verification-finished"], [1, "control-returned"],
+             [2, "background-requested"], [2, "verification-finished"], [2, "control-returned"],
+             [2, "response-written"], [0, "worker-returned"]])
+        self.assertTrue(pathlib.Path(outputs, "output.json").is_file())
+        # Negative control: without the switch the scripted CLI exposes the
+        # early return, and still reaps its children before the fixture ends.
+        namespace = {"__name__": "fixture"}
+        exec(compile(program, "claude_foreground.py", "exec"), namespace)
+        negative = subprocess.run([sys.executable, "-c", namespace["PROVIDER"], str(root),
+            str(root / "response/response.json"), "3"], cwd=root,
+            env={"PATH": "/usr/bin:/bin", "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "0"},
+            capture_output=True, timeout=30)
+        self.assertEqual(negative.returncode, 9, negative.stderr)
+        self.assertIn('[3, "control-returned-early"]', (root / "events").read_text())
+
     def test_the_fresh_recipe_s_layers_import_both_programs(self):
         root = self.staged("Dockerfile.claude")
         self.proving(root, '''

@@ -106,6 +106,7 @@ with open(calls,"a") as f: f.write(json.dumps({"argv":argv,"restored":previous i
 print(terminal)
 sys.exit(status)
 '''
+            self.assertEqual(options["env"]["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1")
             result = subprocess.run([sys.executable, "-c", script, json.dumps([argv, edits or {}, str(self.calls), self.model_output, status, self.state_path, self.terminal_fields, os.path.join(claude_agent.worker_response.ROOT, "response.json")])], **options)
             self.provider_records.append(json.loads(self.calls.read_text().splitlines()[-1])["terminal"].encode())
             return result

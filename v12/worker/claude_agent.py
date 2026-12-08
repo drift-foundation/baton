@@ -4841,7 +4841,8 @@ class ClaudeAgent:
         forwarded, and that is the point rather than tidiness: a credential
         variable present in this process would silently outrank every other
         source and decide which account the trial ran as. What the child gets
-        is `HOME`, `PATH` and W85497's three ephemeral roots -- nothing else.
+        is `HOME`, `PATH`, the three ephemeral roots and the provider's fixed
+        policy values, including Claude's foreground-only tool setting.
 
         THE HOME IS STILL THE PREPARED CREDENTIAL HOME. The cache correction
         moves where bytecode and temporaries LAND; it does not move the
@@ -4916,6 +4917,10 @@ class ClaudeAgent:
         # `supervised` is None for every other caller, whose turn is unchanged.
         seconds = bound["seconds_bound"]
         launched = self._revalidated_environment(scratch, environment)
+        # Keep tool verification in the foreground on initial and repair turns.
+        # Codex shares this method but owns a separate environment policy.
+        if self.provider_program == "claude":
+            launched["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] = "1"
         if selected is not None:
             expected = selected["contract"]["adapter"]["environment_policy"]
             if (set(launched) != set(expected) or launched["PATH"] != expected["PATH"]
