@@ -443,6 +443,35 @@ class GitCheckpointProfile:
         self._clean(repository)
         return self._head(repository)
 
+    def retain_interrupted(self, repository, *, message):
+        """Commit an interrupted writer's partial worktree edits, then answer HEAD.
+
+        Owner ruling 2026-12-07 (owner attempt control): recoverable work is
+        preserved and the interruption recorded honestly. An owner Start retry
+        on a line whose writer was stopped mid-write finds tracked and
+        untracked partial edits that no checkpoint can freeze; this retains
+        them as the line's own commit -- authored by the recovery and labelled
+        as an interruption, never as the worker's answer -- so the freeze that
+        follows reads a clean committed candidate holding the exact bytes.
+        A clean tree commits nothing and answers its existing head, which is
+        what makes an interrupted retry of this same operation converge.
+        """
+        repository = _path(repository, "a private line repository")
+        if type(message) is not str or not message.strip():
+            raise ProfileRefusal("an interruption retention needs its own message")
+        if self._run(status_vector(repository), "interrupted-worktree check") != "":
+            self._run(["git", "-C", repository, "-c", "core.hooksPath=" + os.devnull, "add", "--all"],
+                      "interrupted-edit staging")
+            self._run(["git", "-C", repository,
+                       "-c", "core.hooksPath=" + os.devnull,
+                       "-c", "user.name=Baton owner Start",
+                       "-c", "user.email=owner-start@baton.invalid",
+                       "-c", "commit.gpgsign=false",
+                       "commit", "--no-verify", "--quiet", "--message", message],
+                      "interrupted-edit retention")
+            self._clean(repository)
+        return self._head(repository)
+
     def verify_retained_proposal(self, repository, transport, *, base, entry, head):
         """Read a failed turn's transport correspondence, without importing or accepting it."""
         repository = _path(repository, "a private line repository")

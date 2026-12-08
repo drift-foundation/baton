@@ -412,7 +412,16 @@ class _OwnerPorts:
         return {"operation_id": operation_id}
 
     def operation_record(self, operation_id):
-        return {"operation_id": operation_id, "state": "committed", "kind": "fixture-owner-custody"}
+        # Only the custody PREPARATION is simulated as committed. Every other
+        # probe — in particular the retained implementation-input read the
+        # admission now performs — answers absence, as the real control store
+        # would for a Start with no recovery input. A fake that answered every
+        # identity "committed" was read as a recovery row and failed its
+        # decode, which is this stub being more permissive than its owner.
+        if operation_id.startswith("review-line.owner-start:"):
+            return {"operation_id": operation_id, "state": "committed",
+                    "kind": "review-line.owner-start"}
+        return None
 
 
 class _SettlesCurrentEpisode(_SettlesOnConclude):

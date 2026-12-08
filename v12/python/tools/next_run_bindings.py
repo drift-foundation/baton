@@ -298,7 +298,7 @@ def deployment_bounds(*, identities, provider_network, image_reference,
 
     from baton_v12.job_manager import research
     held = research.template() if template_version == research.TEMPLATE else templates.template_of(template_version)
-    declared = [one for one in held["roles"] if one["role"] == role]
+    declared = [one for one in held["roles"] if one["kind"] == role]
     if len(declared) != 1:
         _refuse(f"template {template_version!r} declares no role {role!r}")
     profile = identities["runtime_profile"]

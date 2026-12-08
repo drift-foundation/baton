@@ -90,8 +90,8 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
             refuse('the selected phase has no retained candidate')
         return store.transact(operation, kind, signature, lambda _: {'line_id': None})
     if line['state'] == 'writing':
-        if phase != 'implementation':
-            refuse('a writing line must first resume implementation')
+        if phase not in ('implementation', 'design'):
+            refuse('a writing line must first resume its retained writer phase')
         if candidate is None:
             writers = []
             for one in selection['prior'].values():
@@ -104,7 +104,15 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
             if len(writers) != 1 or intake.owner_start_cleanup_of(store, attempt_id=writers[0]['runtime_attempt_id']) is None:
                 refuse('Start needs exact retained writer custody')
             original = writers[0]['runtime_attempt_id']
-            candidate = dict(attempt_id=original, base=line['declared_base'], head=profile.head_of(line['line_path']))
+            # Owner ruling 2026-12-07: a writer stopped MID-WRITE leaves partial
+            # tracked and untracked edits no checkpoint can freeze. They are the
+            # recoverable work; retain them as the line's own interruption
+            # commit -- recorded as an interruption, never as the worker's
+            # answer -- and freeze that exact head.
+            head = profile.retain_interrupted(line['line_path'], message=(
+                'Baton interruption: attempt ' + original + ' was stopped mid-write; '
+                'partial edits retained by owner Start ' + selection['operation_id']))
+            candidate = dict(attempt_id=original, base=line['declared_base'], head=head)
         else:
             original = candidate['attempt_id']
         fixed = attempts.assignment_of(store, original)

@@ -673,7 +673,8 @@ def is_handoff_capable(version):
     exactly as it did.
     """
     boundaries.text(version, "a job template version")
-    return version in (HANDOFF_TEMPLATE, PROPOSAL100M_TEMPLATE, DESIGN_TEMPLATE, DESIGN_TEMPLATE_2)
+    contract = contract_for(version)
+    return contract is not None and {HANDOFF_OUTPUT, RESPONSE_OUTPUT} <= {one["name"] for one in contract["outputs"]}
 
 
 # -- what this module is held to at import ------------------------------------

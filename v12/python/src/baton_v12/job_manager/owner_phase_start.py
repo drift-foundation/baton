@@ -38,6 +38,22 @@ def current_episode(store, stage_id):
     return history[-1] if history else None
 
 
+def phase_matches(store, job_id, phase):
+    """Resolve a phase instance through its frozen template role, not its name.
+
+    Runtime kinds select built-in contracts; template role names are labels.
+    Preserve kind/stage-id selectors for historical callers and refuse ambiguity.
+    """
+    from . import creation, templates
+    rows = submission.stages_of(store, job_id)
+    created = creation.created_job_of(store, job_id)
+    names = {}
+    if created is not None:
+        definition = templates.template_of(created['template_version'])
+        names = {one['kind']: one['role'] for one in definition['roles']}
+    return [row for row in rows if phase in (row['stage_id'], row['kind'], names.get(row['kind']))]
+
+
 def request(store, authority, job_id, phase, *, operation_id, actor, body=None, candidate=None, evidence=(), provider=None, design_input=None):
     """Reserve a deliberate selection once; replay precedes admission guards."""
     actor = main_thread._actor(store, authority, actor)
@@ -62,12 +78,19 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
 
     def reserve(connection):
         rows = submission.stages_of(store, job_id)
-        selected = [row for row in rows if row['stage_id'] == phase or row['kind'] == phase]
+        selected = phase_matches(store, job_id, phase)
         if len(selected) != 1:
             refuse('Start requires one unambiguous declared phase')
         stage = selected[0]
-        if stage['kind'] not in ('implementation', 'review', 'design-review'):
-            refuse('this Start contract serves implementation and independent review phases')
+        if stage['kind'] not in ('implementation', 'review', 'design-review', 'design'):
+            refuse('this Start contract serves implementation, design and independent review phases')
+        if stage['kind'] == 'design':
+            # The retry ruling: design resumes its draft against the original
+            # brief. An approved design is final for this Job; a deliberate
+            # change of base or objective uses derived Work, never a retry.
+            from . import design_approval
+            if design_approval.continuation(store, job_id) is not None:
+                refuse('this Job design has already been approved; a deliberate change of objective uses derived Work')
         from . import job_integration
         if job_integration.receipt_of(store, job_id) or job_integration.declined_of(store, job_id):
             refuse('Start cannot replace a final owner integration disposition')
@@ -99,7 +122,8 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
                     or producer['attempt_id'] == selectors['attempt_id']):
                 refuse('a verification recovery already reserved a successor')
         advances = [row for row in rows if row['stage_id'] == stage['stage_id'] or
-                    stage['kind'] == 'implementation' and row['kind'] == 'review']
+                    stage['kind'] == 'implementation' and row['kind'] == 'review' or
+                    stage['kind'] == 'design' and row['kind'] == 'design-review']
         prior = {row['stage_id']: current_episode(store, row['stage_id']) for row in advances}
         if any(value is None for value in prior.values()):
             refuse('Start requires reconciled current episodes')
@@ -108,11 +132,14 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
             design = next(row for row in rows if row['kind'] == 'design')
             producer = current_episode(store, design['stage_id'])
             allocation = scheduler.allocation_of(store, prior[stage['stage_id']]['attempt_id'])
+            # Owner ruling 2026-12-07: a reviewer interrupted AFTER launch and
+            # settled (`cleanup-retained`) retries exactly as a pre-launch
+            # failure does; both releases are the reviewer's own positive ending.
             if (not design_input or candidate is not None or producer is None
                     or producer['attempt_id'] != design_input['producer'] or design_approval.continuation(store, job_id)
                     or not allocation or allocation['allocation_state'] != 'released'
-                    or allocation['release_reason'] != 'launch-failed-before-runtime'):
-                refuse('design-review retry requires the current design and a released pre-launch failure')
+                    or allocation['release_reason'] not in ('launch-failed-before-runtime', 'cleanup-retained')):
+                refuse('design-review retry requires the current design and a released pre-launch failure or settled interruption')
         number = prior[stage['stage_id']]['episode'] + 1
         _, attempt_id = episodes.identities(store.authority_uuid, stage['stage_id'], number)
         record = dict(operands, operation_id=operation, signature=signature, stage_id=stage['stage_id'],

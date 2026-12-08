@@ -6305,8 +6305,23 @@ def settle_ended_attempt(store, adapter, *, attempt_id, retire_stopped=False):
         if (current["runtime_id"] != operands["runtime_id"]
                 or attempts._fixed_assignment(current) != operands["assignment"]):
             raise ContractRefusal("refused", "precondition", "settlement runtime identity changed")
-        settled = _settle_recordless_cleanup(store, connection, attempt_id, observed, operation,
-            why="owner retained ended execution", custody=adapter)
+        if current["execution_runtime"] == "destroyed" and current["cleanup"] == "retained":
+            # 00K owner ruling 2026-12-07: AN ALREADY REMOVED ATTEMPT PROCEEDS
+            # TO SETTLEMENT. Its ending was committed by its own owner -- an
+            # abandonment removal or a revoked-resource settlement -- and an
+            # ending is not revisited, so nothing above re-ran a teardown act
+            # that could matter and nothing here moves an axis. What this
+            # records is the owner settlement's OWN binding of the same
+            # terminal facts: the exact runtime observed positively absent
+            # twice above, the writer exclusion just proven, and the retained
+            # cleanup the committed ending already states.
+            settled = documents.cleanup_settled(
+                attempt_id=attempt_id, cleanup="retained", state="absent",
+                why="owner settlement of an already removed execution",
+                kept=[], operation=dict(operation), directory_custody=None)
+        else:
+            settled = _settle_recordless_cleanup(store, connection, attempt_id, observed, operation,
+                why="owner retained ended execution", custody=adapter)
         return dict(settled, assignment=operands["assignment"], runtime_id=operands["runtime_id"],
                     writer_proof=refreshed, proof_operation=operation["operation_id"],
                     token={key: token[key] for key in ("domain", "generation", "owner", "launch", "container", "operation")})
