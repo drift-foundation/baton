@@ -515,7 +515,7 @@ for configuration, compatibility and installed-pool rollout.
 ### Pre-manifest fault regression
 
 `sh v12/python/verify-pre-manifest-fault.sh` runs the focused deterministic worker,
-manager settlement, diagnostics and Job/TUI detail regression on the delivered
+manager settlement, diagnostics and Job/TUI detail regression (manager-pure and tools-pure) on the delivered
 bytes. No engine or live provider is used. It uses worker Python and installed
 dependencies; prepared-interpreter coverage belongs to the existing `manager-pure`
 and `tools-pure` registries. Set `BATON_PRE_MANIFEST_FAULT_SUMMARY` to retain the

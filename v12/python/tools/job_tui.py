@@ -35,6 +35,7 @@ import threading
 import textwrap
 import time
 
+from baton_v12.worker_manager.fault_detail import sentence as fault_sentence
 from tools import job_observation, job_viewer
 from baton_v12.job_manager import project_views, work_views, job_archive
 
@@ -133,7 +134,7 @@ def view_of(snapshot, project=None, archive="visible"):
     for job in document.get("jobs", []):
         if not isinstance(job, dict):
             continue
-        seen = job_observation.job_view(document, job, labels=project_views.labels(document, job))
+        seen = job_observation.job_view(document, job, fault_sentence=fault_sentence, labels=project_views.labels(document, job))
         held = next((stage.get("work_id") for stage in (job.get("stages") or ())
                      if isinstance(stage, dict)), None)
         if displays.get(held):
@@ -447,7 +448,7 @@ def _phase_block(phase, chosen, columns, *, label=None, label_width=15):
         if "inbox_refused" in attempt:
             block.append(_cut("      inbox acknowledgement refused: " + str(attempt["inbox_refused"]) + " — fetch cursor unchanged; attempt " + str(attempt["attempt_id"]), columns))
     for fact in phase["facts"]:
-        block.extend("      " + part for part in textwrap.wrap(str(fact), width=max(1, columns - 6), replace_whitespace=False, drop_whitespace=False))
+        block.extend("      " + part for part in textwrap.wrap(str(fact), width=max(1, columns - 6), break_on_hyphens=False, replace_whitespace=False, drop_whitespace=False))
     for line in phase.get("verifier_details", []):
         block.extend("      " + part for part in textwrap.wrap(line, width=max(1, columns - 6), replace_whitespace=False, drop_whitespace=False))
     block.append(_cut("      " + str(phase["duration"]) + " · " + str(phase["timeout"])

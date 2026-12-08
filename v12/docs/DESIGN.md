@@ -1989,6 +1989,14 @@ identity and release evidence bind the matched pair; no separate general qualifi
 framework is required. A refusal report neither proves cessation nor authorizes retry,
 resource release, acceptance or success.
 
+**00S owner clarification (2026-12-08).** The terminal and declaration codes
+remain closed. An optional diagnostic bound to the same attempt and operation
+may additionally show a quoted, source-labelled exception message (one line,
+at most 2 KiB). Preserve Baton refusals and known adapter reason codes. For a
+provider or library message mask credential-shaped text. Protect registered
+credential values on both surfaces. The full, bounded traceback belongs only
+in the attempt's permission-controlled worker.stderr log.
+
 **OBS-4.** New v12 dossiers are a flat set of stable canonical locations. Work
 containment, dependency, promotion and routing live in authority, not directory
 ancestry. Existing permanent records retain their locators. Disposable navigation

@@ -156,6 +156,7 @@ import source_profiles as _profiles
 # and the two holders' whole purpose is that their MEASUREMENTS can disagree
 # while their rules cannot.
 import worker_response
+import fault_detail
 import verification_context as _verification
 
 # W321776: THE DECLARED VERIFICATION CONTEXT, as a SECOND generation beside the
@@ -1972,6 +1973,10 @@ class TaskRefusal(Exception):
     is exactly the right shape and is not this module's to reimplement.
     """
 
+    def __init__(self, message, *, reason_code=None):
+        super().__init__(message)
+        self.reason_code = reason_code
+
 
 class ClaudeAgent:
     """One real provider turn, over one staged source tree."""
@@ -2323,7 +2328,7 @@ class ClaudeAgent:
         except worker_response.Refusal as error:
             if error.files:
                 self._response_manifest = worker_response.manifest(error.files)
-            raise TaskRefusal(str(error)) from error
+            raise TaskRefusal(str(error), reason_code=fault_detail.INVALID_RESPONSE) from error
         self._response_manifest = worker_response.manifest(files)
         self._response_files = files
         if response["outcome"] == "unable":
@@ -2562,7 +2567,7 @@ class ClaudeAgent:
                     if submission["outcome"] == "request":
                         requested = _request_body(json.dumps(submission["body"]).encode())
                     elif submission["body"]:
-                        raise TaskRefusal(f"{worker_response.PATH}: proposal requires an empty body")
+                        raise TaskRefusal(f"{worker_response.PATH}: proposal requires an empty body", reason_code=fault_detail.INVALID_RESPONSE)
                 except TaskRefusal as failure:
                     provider = {**provider, "ok": False, "failure_reason": UNCLASSIFIED,
                                 "why": (str(failure) if str(failure).startswith(worker_response.PATH) else f"{worker_response.PATH}: {failure}")[:MAX_RECAP]}
@@ -2704,7 +2709,7 @@ class ClaudeAgent:
         receipt_output = []
         if contextual is not None:
             if disposition == "candidate" and (self._context_receipt is None or not self._context_receipt["complete"]):
-                raise TaskRefusal("healthy context implementation requires measured receipt")
+                raise TaskRefusal("healthy context implementation requires measured receipt", reason_code=fault_detail.CONTEXT_RECEIPT)
             self._publish_context_receipt()
             receipt_output = [{"name": CONTEXT_RECEIPT, "status": "present", "result_metadata": {}}]
         recap = (f"{disposition}: {why}"
@@ -2762,7 +2767,11 @@ class ClaudeAgent:
         """
         evidence = []
         for one in requested["evidence"]:
-            raw = _read_under(candidate, one["reference"], "cited evidence")
+            try:
+                raw = _read_under(candidate, one["reference"], "cited evidence")
+            except TaskRefusal as failure:
+                failure.reason_code = fault_detail.INVALID_RESPONSE
+                raise
             evidence.append({"reference": one["reference"],
                              "digest": _handoff_digest_of(raw),
                              "note": one["note"]})
@@ -2849,13 +2858,15 @@ class ClaudeAgent:
         room = self._new_directory(scratch, "research")
         provider = self._provider(task, room, scratch, self._child_environments(scratch)["provider"], prompt=prompt, outcomes=("research",))
         if not provider["ok"]:
-            raise TaskRefusal(provider.get("response_error") or "research provider did not finish successfully")
+            if provider.get("response_error"):
+                raise TaskRefusal(provider["response_error"], reason_code=fault_detail.INVALID_RESPONSE)
+            raise TaskRefusal("research provider did not finish successfully")
         try:
             response = self._provider_response("research")
             try:
                 worker_response.validate_research(response, self._response_files)
             except worker_response.Refusal as failure:
-                raise TaskRefusal(str(failure)) from failure
+                raise TaskRefusal(str(failure), reason_code=fault_detail.INVALID_RESPONSE) from failure
             answer = self._response_files["attachments/report.txt"]
         except TaskRefusal as failure:
             # The required findings directory can be empty on an unable turn.
@@ -2995,7 +3006,7 @@ class ClaudeAgent:
                     submitted = self._provider_response("review")
                     report, report_state = _review_body(json.dumps(submitted["body"]).encode())
                     if report is None:
-                        raise TaskRefusal(f"{worker_response.PATH}: invalid review body ({report_state})")
+                        raise TaskRefusal(f"{worker_response.PATH}: invalid review body ({report_state})", reason_code=fault_detail.INVALID_RESPONSE)
             except TaskRefusal as failure:
                 report_detail = (str(failure) if str(failure).startswith(worker_response.PATH) else f"{worker_response.PATH}: {failure}")[:MAX_RECAP]
                 report_state = getattr(failure.__cause__, "state", "malformed")
@@ -3363,7 +3374,7 @@ class ClaudeAgent:
             raise TaskRefusal(
                 "the private line's HEAD moved during the provider turn; this "
                 "adapter authors exactly one commit per turn, and a history "
-                "it did not write is not one it can give an account of")
+                "it did not write is not one it can give an account of", reason_code=fault_detail.LINE_HEAD_MOVED)
 
     def _commit(self, repository, task, entry, measured, removed=None):
         """ONE worker-authored commit, and the proof that it is this candidate.
@@ -4790,7 +4801,7 @@ class ClaudeAgent:
                 prompt = provider_policy.labelled(binding["adapter"], self._seen["role"], prompt)
                 self._context_label = provider_policy.context_record(binding["adapter"], self._seen["role"])
             except (ValueError, KeyError, TypeError) as failure:
-                raise TaskRefusal("the execution-context label cannot be delivered") from failure
+                raise TaskRefusal("the execution-context label cannot be delivered", reason_code=fault_detail.CONTEXT_LABEL) from failure
             if self._seen["role"] == "research":
                 argv = provider_policy.argv(binding["adapter"], binding["selection"], prompt)
             else:
@@ -4957,8 +4968,11 @@ class ClaudeAgent:
             from provider_policy import attribution
             invocation = None
             if binding["selection"]["provider"] == "codex":
-                invocation = attribution.invocation_record(selected, self._seen["role"], argv, launched, status,
-                    expected_home=self._retained_home(), evidenced_build=evidenced_build)
+                try:
+                    invocation = attribution.invocation_record(selected, self._seen["role"], argv, launched, status,
+                        expected_home=self._retained_home(), evidenced_build=evidenced_build)
+                except (ValueError, KeyError, TypeError) as failure:
+                    raise TaskRefusal("provider attribution is invalid", reason_code=fault_detail.ATTRIBUTION) from failure
                 if invocation is not None:
                     invocation.update(schema="baton.codex-launch/1", attempt_id=selected["attempt_id"],
                                       observation=getattr(self, "_turn_observation", "unclassified"))
@@ -4968,10 +4982,13 @@ class ClaudeAgent:
                 captured.declare("finished")
                 if log_room is None or log_format is None or captured._lost:
                     invocation = None
-            self._attribution = attribution.record(selected, phase=self._seen["role"],
-                evidenced_build=evidenced_build, raw=attribution_raw, partial=partial,
-                raw_digest=self._provider_raw_digest, log_retained=self._provider_log_retained,
-                invocation=invocation)
+            try:
+                self._attribution = attribution.record(selected, phase=self._seen["role"],
+                    evidenced_build=evidenced_build, raw=attribution_raw, partial=partial,
+                    raw_digest=self._provider_raw_digest, log_retained=self._provider_log_retained,
+                    invocation=invocation)
+            except (ValueError, KeyError, TypeError) as failure:
+                raise TaskRefusal("provider attribution is invalid", reason_code=fault_detail.ATTRIBUTION) from failure
         if contextual is not None:
             self._context_receipt = self._context_result(contextual, status=status, record=record, partial=partial)
             if self._context_receipt["complete"] is not True:
@@ -5141,7 +5158,7 @@ class ClaudeAgent:
     def _publish_context_receipt(self):
         import baton_worker
         if self._context_receipt is None:
-            raise TaskRefusal("context invocation receipt is absent")
+            raise TaskRefusal("context invocation receipt is absent", reason_code=fault_detail.CONTEXT_RECEIPT)
         root = os.open(OUTPUT_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             try:
@@ -5154,17 +5171,17 @@ class ClaudeAgent:
                 # Replace only our regular output member; retained custody is
                 # outside this mount. The exclusive use intent fences execution.
                 if set(os.listdir(held)) - {"receipt.json"}:
-                    raise TaskRefusal("context receipt output contains an unexpected member")
+                    raise TaskRefusal("context receipt output contains an unexpected member", reason_code=fault_detail.CONTEXT_RECEIPT)
                 if "receipt.json" in os.listdir(held):
                     old = os.stat("receipt.json", dir_fd=held, follow_symlinks=False)
                     if not stat.S_ISREG(old.st_mode) or old.st_nlink != 1:
-                        raise TaskRefusal("previous context receipt output is not a regular owned member")
+                        raise TaskRefusal("previous context receipt output is not a regular owned member", reason_code=fault_detail.CONTEXT_RECEIPT)
                     os.unlink("receipt.json", dir_fd=held)
                 fd = os.open("receipt.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=held)
                 try:
                     raw = baton_worker.canonical(self._context_receipt)
                     if len(raw) > 16384:
-                        raise TaskRefusal("context receipt exceeds bound")
+                        raise TaskRefusal("context receipt exceeds bound", reason_code=fault_detail.CONTEXT_RECEIPT)
                     with os.fdopen(fd, "wb", closefd=False) as stream:
                         stream.write(raw)
                         stream.flush()

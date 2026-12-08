@@ -23,21 +23,35 @@ after the exchange is removed; the TUI wraps them on the selected phase.
 
 ## Redaction and limits
 
-The capture reads only the base exception's first argument, without invoking
-custom `str`, `repr`, properties or chained exceptions. It examines at most 4096
-characters/80 whitespace tokens and emits at most 512 ASCII characters. Quoted
-and structured values, credential clauses and URLs are redacted before a positive
-allowlist of diagnostic words is applied. Other operands, paths and arbitrary
-text become `[redacted]`. Unknown exception class names become the base category
-`Exception`; arbitrary class names are not public data. No traceback, environment,
-credential file or provider transcript is copied. The host validates the safe
-vocabulary again and applies its registered-secret guard.
+Job detail quotes the recorded exception message. A Baton adapter refusal carries
+its class, message and, when the adapter identified one, a fixed reason code.
+Other exceptions carry their class name and library or provider message. Text is
+one line, with controls removed, capped at 2048 UTF-8 bytes. Class names are
+bounded to 128 bytes. The manager rechecks the wire shape, allowed reason codes,
+text bounds and masking before retaining the diagnostic. Old records without a
+reason code still render.
 
-This deliberately sacrifices message fidelity. It is not a general detector
-that promises to retain arbitrary exception prose safely. Types, original fault
-codes, operation binding and allowed diagnostic words are the retained evidence.
-The small standard-library-only contract is mirrored byte-for-byte in worker and
-manager packages; a regression compares them. Worker recipes install it explicitly.
+Library and provider messages mask Authorization and Bearer values, sk-style
+keys, PEM keys, password, passwd, secret, token and api_key assignments, and
+credentials in URLs. Ordinary paths and filenames can be useful and are visible.
+The manager independently checks all durable evidence against its credential
+registry. Reported messages are quoted data, not instructions to the operator.
+
+## Operator traceback
+
+Before publishing the terminal, the worker also writes the exception and its
+chained traceback to the attempt's existing `worker.stderr` log. Use
+`baton-v12-stack logs … read --stream worker.stderr` with host file permissions
+for that log. It may contain sensitive operands. Each entry names the attempt,
+operation and fault code at both ends. The 64 KiB limit includes framing and an
+explicit truncation marker when needed. A logging failure leaves the fault intact.
+
+The public surfaces carry the exception class, bounded message and an optional
+adapter-assigned reason code. For example, `line-head-moved` identifies a
+provider commit on the private line and `invalid-provider-response` identifies
+a refused response. Job detail labels each message as a Baton refusal or a
+provider/library message and shows the code when available. The traceback
+stays in the operator log.
 
 ## Focused verification
 

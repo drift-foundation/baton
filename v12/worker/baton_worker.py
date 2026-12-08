@@ -87,6 +87,7 @@ import stat
 import sys
 import threading
 import time
+import traceback
 import fault_detail
 
 # W376586: THE SHARED TYPED DECLARATION REFUSAL, AND WHY ITS ABSENCE CANNOT
@@ -2826,6 +2827,19 @@ def _adapter_failure(failed, operation, operation_id, selected):
     return held
 
 
+def _log_fault(failure, attempt, operation, code, *, mask_exact=fault_detail.unchanged):
+    label = f"attempt={attempt} operation={operation} fault={code}"
+    header = f"--- BEGIN worker fault {label} ---\n"
+    footer = f"--- END worker fault {label} ---\n"
+    message = mask_exact("".join(traceback.format_exception(failure))).encode("utf-8", "backslashreplace")
+    limit = 65536 - len((header + footer).encode("utf-8"))
+    if len(message) > limit:
+        marker = b"\n[traceback truncated]\n"
+        message = message[:limit - len(marker)].decode("utf-8", "ignore").encode("utf-8") + marker
+    sys.stderr.write(header + message.decode("utf-8") + footer)
+    sys.stderr.flush()
+
+
 def _faulted(event_root, command, digested, operation, operation_id, answered,
              code, adapter_failure=None, failure=None):
     """One refused operation, ended once and correlated.
@@ -2846,11 +2860,17 @@ def _faulted(event_root, command, digested, operation, operation_id, answered,
     # unchanged. Publish before the terminal so a settled reader can retain it.
     if failure is not None:
         try:
+            _log_fault(failure, command["attempt_id"], operation, code)
+        except Exception:
+            pass
+        try:
             kind, detail = fault_detail.exception_detail(failure)
             _publish(event_root, fault_detail.DOCUMENT,
                      _bound(command, digested, schema=fault_detail.SCHEMA,
                             operation=operation, operation_id=operation_id,
-                            fault_code=code, exception_type=kind, detail=detail))
+                            fault_code=code, exception_type=kind, detail=detail,
+                            source="baton" if fault_detail.baton_refusal(failure) else "library",
+                            **fault_detail.reason_member(failure)))
         except Exception:
             # A failed diagnostic write cannot turn the original fault into
             # success or replace its code. Absence is explicitly unknown.

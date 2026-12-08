@@ -775,7 +775,10 @@ def _source_time(held):
 def _worker_fault(diagnostic, stage):
     from baton_v12.worker_manager.fault_detail import valid_detail
     value = (diagnostic or {}).get("worker_fault")
-    return {name: value[name] for name in ("attempt_id", "operation", "operation_id", "fault_code", "exception_type", "detail")} if valid_detail(value, stage.get("attempt_id")) else None
+    if not valid_detail(value, stage.get("attempt_id")):
+        return None
+    fields = ("attempt_id", "operation", "operation_id", "fault_code", "exception_type", "detail", "reason_code", "source")
+    return {name: value[name] for name in fields if name in value}
 
 
 def _row(stage, job=None):

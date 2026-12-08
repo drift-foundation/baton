@@ -562,7 +562,7 @@ def stage_timing(stage, job, observed_at):
     return result
 
 
-def _stage_line(stage, observed_at, job=None):
+def _stage_line(stage, observed_at, job=None, *, fault_sentence=None):
     stage = _mapping(stage)
     interpreted = _attempts(stage, job)
     state = stage.get("state")
@@ -642,7 +642,7 @@ def _stage_line(stage, observed_at, job=None):
     held["position"] = position + "; admission " + held["admission"]
     held["row_position"] = _row_position(position, stage, held, job)
     held["facts"] = _facts(stage, held, observed_at)
-    recorded = recorded_worker_fault(stage)
+    recorded = recorded_worker_fault(stage, fault_sentence) if fault_sentence else None
     if recorded:
         held["facts"].append(recorded)
     held["verifier_details"] = verifier_detail_lines(stage)
@@ -971,8 +971,7 @@ def removal_sentence(stage):
             + json.dumps(removal["reason"], ensure_ascii=True) + ".")
 
 
-def recorded_worker_fault(stage):
-    from baton_v12.worker_manager.fault_detail import sentence
+def recorded_worker_fault(stage, sentence):
     attempt = stage.get("attempt_id")
     if type(attempt) is not str or not attempt:
         return None
@@ -1295,9 +1294,9 @@ def index_status(record, observed):
     return " ".join(words), observed["headline_reason"]
 
 
-def job_view(document, job, *, labels=None):
+def job_view(document, job, *, labels=None, fault_sentence=None):
     """Interpret one Job without I/O; callers supply shared project display labels."""
-    phases = [stage_view(stage, _mapping(document).get("observed_at"), job)
+    phases = [stage_view(stage, _mapping(document).get("observed_at"), job, fault_sentence=fault_sentence)
               for stage in _rows(_mapping(job).get("stages"))]
     count = sum(phase["attempt_count"] for phase in phases if phase["state"] in _STATUS_STAGE_STATES and phase["state"] not in TERMINAL_STATES)
     headline, reason = _job_headline(job, phases)

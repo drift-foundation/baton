@@ -1,54 +1,124 @@
-"""Bounded fault detail. Kept byte-identical at worker and host boundaries.
-
-Only diagnostic words survive; arbitrary operands, paths, identifiers, quoted
-values and credential-bearing clauses are redacted. This intentionally loses
-prose rather than claiming a general-purpose secret detector can preserve it.
-No exception __str__, repr, property, traceback or chained exception is evaluated.
-"""
+"""Worker fault detail wire contract, mirrored in the manager."""
 import re
+import sys
+import unicodedata
 
 SCHEMA = "baton.worker-exchange.fault-detail/1"
 DOCUMENT = "fault-detail.json"
-WORDS = frozenset("a an the is was were not no one of for from to in on with and or at before after cannot must may failed failure missing invalid unsupported unexpected denied permission file directory output input manifest publication response result object bytes size exceeds limit read write open close serialize serialization JSON completion provider returned required declared answer work operation context unavailable error None No argument type iterable serializable attribute module named import decode encode encoding character codec string integer expected found too many values unpack unpacking NoneType".split())
-TYPES = frozenset("Exception ImportError ModuleNotFoundError RuntimeError ValueError TypeError KeyError IndexError AttributeError OSError IOError FileNotFoundError PermissionError IsADirectoryError NotADirectoryError UnicodeError UnicodeDecodeError UnicodeEncodeError OverflowError AssertionError TimeoutError WorkerFault AdapterDeclarationRefusal".split())
+MAX_DETAIL = 2048
+MAX_TYPE = 128
+MASK = "[redacted]"
+REFUSAL_MODULES = {
+    "WorkerFault": "baton_worker", "TaskRefusal": "claude_agent",
+    "DeclarationRefusal": "claude_agent", "WorkloadRefusal": "integration_workload",
+    "BundleRefusal": "integration_contract", "PreparationRefusal": "reconciliation_task",
+    "AdapterDeclarationRefusal": "adapter_refusal",
+}
+LINE_HEAD_MOVED = "line-head-moved"
+INVALID_RESPONSE = "invalid-provider-response"
+CONTEXT_LABEL = "context-label-invalid"
+CONTEXT_RECEIPT = "context-receipt-invalid"
+ATTRIBUTION = "provider-attribution-invalid"
+REASONS = frozenset((LINE_HEAD_MOVED, INVALID_RESPONSE, CONTEXT_LABEL, CONTEXT_RECEIPT, ATTRIBUTION))
 MEMBERS = ("schema", "session", "attempt_id", "sequence_id", "command_digest", "operation", "operation_id", "fault_code", "exception_type", "detail")
 
 
-def safe_detail(value):
+def single_line(text):
+    return "".join(" " if char.isspace() and char != " " else char
+                   for char in text if char.isspace() or unicodedata.category(char) not in ("Cc", "Cf", "Cs"))
+
+
+def bounded(text, limit):
+    return text.encode("utf-8")[:limit].decode("utf-8", "ignore")
+
+
+# Mask complete operands before truncating, including a PEM whose end was lost.
+_PEM = re.compile(r"-----BEGIN [A-Z0-9 ]*KEY-----.*?(?:-----END [A-Z0-9 ]*KEY-----|\Z)", re.S)
+_URL = re.compile(r"(\b[a-z][a-z0-9+.\-]*://)[^/@\s?#]+:[^/@\s?#]*@", re.I)
+_AUTH = re.compile(r"\b(authorization\s*[:=]\s*)(?:(?:basic|bearer|digest)\s+)?[^\s,;]+", re.I)
+_BEARER = re.compile(r"\b(bearer\s+)[^\s,;]+", re.I)
+_KEY = re.compile(r"\bsk-[a-z0-9_-]+", re.I)
+_ASSIGNMENT = re.compile(r"""\b((?:password|passwd|secret|token|api[_-]?key)\s*=\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;]+)""", re.I)
+
+
+def mask_values(text, values):
+    """Replace exact credential bytes, including values with no recognizable shape."""
+    raw = text.encode("utf-8", "surrogatepass")
+    for value in sorted(values, key=len, reverse=True):
+        if value:
+            raw = raw.replace(value, MASK.encode("ascii"))
+    # A very short credential might be part of the marker itself, or a
+    # replacement might form another credential across its boundary.
+    if any(value and value in raw for value in values):
+        return ""
+    return raw.decode("utf-8", "replace")
+
+
+def unchanged(text):
+    return text
+
+
+def safe_detail(value, *, baton=False, mask_exact=unchanged):
     if type(value) is not str:
-        return "[redacted]"
-    # Drop credential clauses, quoted/structured operands and URLs before
-    # token selection, including ordinary-word passwords. Bound work as well
-    # as output. No environment or credential file reads are needed.
-    value = value[:4096]
-    value = re.sub(r"(?is)(?:authorization|bearer|password|passwd|secret|token|api[_ -]?key|credential|-----BEGIN).*", " [redacted]", value)
-    value = re.sub(r"(?s)(['\"]).*?\1|https?://\S+|[\[{].*?[\]}]", " [redacted] ", value)
-    parts = []
-    for word in value.split()[:80]:
-        word = word.strip(".,:;()")
-        kept = word if word in WORDS else "[redacted]"
-        if kept != "[redacted]" or not parts or parts[-1] != kept:
-            parts.append(kept)
-    while len(" ".join(parts)) > 512:
-        parts.pop()
-    return " ".join(parts) or "[redacted]"
+        return MASK
+    text = mask_exact(value)
+    # Strip controls before recognizing shapes: a control must not split a
+    # prefix and then disappear on display. Mask once more after normalization.
+    text = single_line(text)
+    text = mask_exact(text)
+    if not baton:
+        text = _PEM.sub(MASK, text)
+        text = _URL.sub(r"\1" + MASK + "@", text)
+        text = _AUTH.sub(r"\1" + MASK, text)
+        text = _BEARER.sub(r"\1" + MASK, text)
+        text = _KEY.sub(MASK, text)
+        text = _ASSIGNMENT.sub(r"\1" + MASK, text)
+    return bounded(text, MAX_DETAIL)
 
 
-def exception_detail(failure):
-    kind = type(failure).__name__
-    kind = kind if kind in TYPES else "Exception"
-    # BaseException's descriptor bypasses a subclass's custom args property.
-    args = BaseException.args.__get__(failure)
-    detail = safe_detail(args[0]) if type(args) is tuple and args else "[redacted]"
-    return kind, detail
+def baton_refusal(failure):
+    cls = type(failure)
+    module = REFUSAL_MODULES.get(cls.__name__)
+    if module is None:
+        return False
+    defining = sys.modules.get(module)
+    if defining is None and module == "baton_worker":
+        defining = sys.modules.get("__main__")
+    return getattr(defining, cls.__name__, None) is cls
+
+
+def exception_detail(failure, *, mask_exact=unchanged):
+    kind = bounded(single_line(mask_exact(type(failure).__name__)), MAX_TYPE)
+    if not kind.isidentifier():
+        kind = "Exception"
+    try:
+        message = str(failure)
+    except Exception:
+        message = "[exception message unavailable]"
+    return kind, safe_detail(message, baton=baton_refusal(failure), mask_exact=mask_exact)
+
+
+def reason_member(failure):
+    # Read only the exception's own storage, without invoking a property.
+    code = BaseException.__dict__["__dict__"].__get__(failure).get("reason_code")
+    if baton_refusal(failure) and type(failure).__name__ == "TaskRefusal" and type(code) is str and code in REASONS:
+        return {"reason_code": code}
+    return {}
 
 
 def valid_detail(value, attempt):
-    if type(value) is not dict or set(value) != set(MEMBERS):
+    if type(value) is not dict or not set(MEMBERS) <= set(value) <= set(MEMBERS) | {"reason_code", "source"}:
+        return False
+    if "reason_code" in value and (type(value["reason_code"]) is not str or value["reason_code"] not in REASONS):
         return False
     if any(type(value[k]) is not str for k in MEMBERS):
         return False
-    if any(not value[k] or len(value[k]) > 512 for k in MEMBERS):
+    source = value.get("source")
+    if "source" in value and source not in ("baton", "library"):
+        return False
+    if source == "baton" and value["exception_type"] not in REFUSAL_MODULES:
+        return False
+    if any(not value[k] or len(value[k]) > 512 for k in MEMBERS if k != "detail"):
         return False
     return (value["schema"] == SCHEMA and value["attempt_id"] == attempt
             and re.fullmatch(r"sequence-[0-9a-f]{32}", value["sequence_id"]) is not None
@@ -56,11 +126,9 @@ def valid_detail(value, attempt):
             and value["operation"] in ("describe", "work")
             and value["operation_id"] == value["operation"] + ":" + attempt
             and value["fault_code"] in ("agent", "answer", "entitlement", "exchange", "input", "launch", "output", "protocol", "replay", "session")
-            and value["exception_type"] in TYPES and len(value["detail"]) <= 512
-            and safe_detail(value["detail"]) == value["detail"])
-
-
-def sentence(value, attempt):
-    if not valid_detail(value, attempt):
-        return None
-    return "Recorded worker fault at " + value["operation"] + ": " + value["exception_type"] + ": " + value["detail"]
+            and value["exception_type"].isidentifier()
+            and bounded(single_line(value["exception_type"]), MAX_TYPE) == value["exception_type"]
+            and ("reason_code" not in value or (value["exception_type"] == "TaskRefusal"
+                and source == "baton" and value["operation"] == "work" and value["fault_code"] == "agent"))
+            and len(value["detail"].encode("utf-8", "surrogatepass")) <= MAX_DETAIL
+            and safe_detail(value["detail"], baton=source == "baton") == value["detail"])

@@ -29,7 +29,8 @@ names = ["tests.manager.test_exchange.PreManifestFaultDetail",
          "tests.tools.test_native_handoffs.PreManifestFaultSettlement",
          "tests.tools.test_attempt_diagnostics.TheReportIsAPureProjection",
          "tests.tools.test_attempt_diagnostics.PreManifestFaultReadModel",
-         "tests.tools.test_job_tui"]
+         "tests.tools.test_job_tui",
+         "tests.tools.test_job_observation"]
 loaded = unittest.TestLoader().loadTestsFromNames(names)
 ids = [test.id() for test in parallel_test.iterate(loaded)]
 print("[pre-manifest-fault] Python", sys.version.split()[0], "jsonschema", importlib.metadata.version("jsonschema"), flush=True)

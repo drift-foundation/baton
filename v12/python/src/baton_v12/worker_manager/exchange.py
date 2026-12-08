@@ -749,7 +749,7 @@ def _read_exact(place, name, *, what):
     return raw
 
 
-def _decoded(raw, name, *, what, members, nested=(), numeric=()):
+def _decoded(raw, name, *, what, members, nested=(), numeric=(), optional=()):
     """One worker-written document, held to its closed member set.
 
     A CLOSED SET, not an allowlist, and every value bounded text. An extra
@@ -764,7 +764,7 @@ def _decoded(raw, name, *, what, members, nested=(), numeric=()):
     if type(document) is not dict:
         _untrusted(f"{what} at {name_value(name)} is one JSON object")
     missing = sorted(one for one in members if one not in document)
-    extra = sorted(one for one in document if one not in members)
+    extra = sorted(one for one in document if one not in members and one not in optional)
     if missing or extra:
         _untrusted(f"{what} at {name_value(name)} is exactly "
                    f"{', '.join(members)}"
@@ -928,7 +928,7 @@ def _command_view(delivery):
             "command_digest": digest_of_bytes(raw)}
 
 
-def _event(delivery, command, name, members, schema, what, nested=()):
+def _event(delivery, command, name, members, schema, what, nested=(), optional=()):
     """One worker document, held to its KIND before anything else about it.
 
     ANSWERS THE DOCUMENT AND THE DIGEST OF THE EXACT BYTES IT WAS READ FROM,
@@ -956,7 +956,7 @@ def _event(delivery, command, name, members, schema, what, nested=()):
     raw = _read_exact(delivery.event_root, name, what=what)
     if raw is None:
         return None
-    document = _decoded(raw, name, what=what, members=members, nested=nested)
+    document = _decoded(raw, name, what=what, members=members, nested=nested, optional=optional)
     if document["schema"] != schema:
         _untrusted(f"{what} at {name_value(name)} says it is "
                    f"{name_value(document['schema'])} and this exchange reads "
@@ -1106,7 +1106,7 @@ def observation(delivery):
     if view["state"] == "faulted":
         try:
             held = _event(delivery, command, fault_detail.DOCUMENT,
-                          fault_detail.MEMBERS, fault_detail.SCHEMA, "worker fault detail")
+                          fault_detail.MEMBERS, fault_detail.SCHEMA, "worker fault detail", optional=("reason_code", "source"))
             if held is not None:
                 fact = held[0]
                 if (not fault_detail.valid_detail(fact, delivery.attempt_id)

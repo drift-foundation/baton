@@ -1377,9 +1377,6 @@ class PreManifestFaultSettlement(HandoffJobCase):
     def check_fault(self, failure, code):
         import baton_worker
         from pathlib import Path
-        from baton_v12.job_manager import status, sweep
-        from baton_v12.worker_manager import failure_cause, frozen_output_of
-        from tools import attempt_diagnostics, job_viewer, job_tui
         held = self.started()
         with mock.patch.object(baton_worker, 'publish_completion', side_effect=failure) as publish:
             self.assertEqual(self.turn(held.control, 'implementation', held.attempt_id, held.roots,
@@ -1387,6 +1384,58 @@ class PreManifestFaultSettlement(HandoffJobCase):
         publish.assert_called_once()
         response = Path(self.config['launch_home'], 'responses', held.attempt_id, 'response.json')
         self.assertEqual(json.loads(response.read_text())['outcome'], 'proposal')
+        self.check_settlement(held, code, failure.args[0] if code == 'output' else 'publication failed token=[redacted]')
+
+    def provider_fault(self, *, commit):
+        import subprocess
+        from contextlib import redirect_stderr
+        from pathlib import Path
+
+        held = self.started()
+        write = self.write_provider_response
+        def respond(cwd, edits):
+            write(cwd, edits)
+            if commit:
+                subprocess.run(['git', 'add', 'harness.py'], cwd=cwd, env=self.environment(), check=True)
+                subprocess.run(['git', '-c', 'user.name=simulated provider', '-c', 'user.email=provider@example.invalid',
+                                'commit', '-qm', 'provider edit'], cwd=cwd, env=self.environment(), check=True)
+
+        if commit:
+            edits = {'harness.py': "print('provider edit')\n"}
+            reason, raw_message = 'line-head-moved', "the private line's HEAD moved during the provider turn"
+        else:
+            # A valid request envelope cites a file that does not exist. The
+            # adapter must refuse when binding the response to actual evidence.
+            request = dict(REQUEST, evidence=[{'reference': 'absent-private-value', 'note': 'missing'}])
+            edits = {'handoff/request.json': json.dumps(request)}
+            reason, raw_message = 'invalid-provider-response', 'absent-private-value'
+
+        import baton_worker
+        from baton_v12 import attempt_log_format
+        log_room = Path(self.root, 'fault-log')
+        log_room.mkdir()
+        with mock.patch.object(self, 'write_provider_response', respond), redirect_stderr(io.StringIO()) as capture, \
+                mock.patch.object(baton_worker, '_log_format', return_value=attempt_log_format), baton_worker._WorkerCapture(log_room):
+            self.assertEqual(self.turn(held.control, 'implementation', held.attempt_id, held.roots, edits=edits), 1)
+        self.assertEqual((log_room / 'worker.stderr.log').read_text(), capture.getvalue())
+        self.assertIn('Traceback (most recent call last)', capture.getvalue())
+        self.assertIn('TaskRefusal:', capture.getvalue())
+        self.assertIn(raw_message, capture.getvalue())
+        self.assertTrue(Path(self.config['launch_home'], 'responses', held.attempt_id, 'response.json').is_file())
+        full_message = capture.getvalue().split('TaskRefusal: ')[-1].splitlines()[0]
+        self.check_settlement(held, 'agent', reason, raw_message=full_message)
+
+    def test_provider_commit_refusal_survives_cleanup(self):
+        self.provider_fault(commit=True)
+
+    def test_invalid_provider_response_refusal_survives_cleanup(self):
+        self.provider_fault(commit=False)
+
+    def check_settlement(self, held, code, expected, raw_message=None):
+        from pathlib import Path
+        from baton_v12.job_manager import status, sweep
+        from baton_v12.worker_manager import failure_cause, frozen_output_of
+        from tools import attempt_diagnostics, job_viewer, job_tui
         self.assertFalse(Path(held.roots['workspace'], 'output.json').exists())
         self.engine.stopped = True
         self.drive(held.job, held.composed, 'implementation', 'exceptional')
@@ -1394,7 +1443,15 @@ class PreManifestFaultSettlement(HandoffJobCase):
         stage = before['jobs'][0]['stages'][0]
         self.assertEqual(stage['exchange']['terminal']['fault_code'], code)
         detail = stage['exchange']['fault_detail']
-        self.assertEqual(detail['detail'], 'publication failed for [redacted]')
+        self.assertIsNone(stage['exchange']['terminal']['manifest_digest'])
+        self.assertIsNone(stage['exchange']['terminal']['disposition'])
+        if raw_message:
+            self.assertEqual(detail['exception_type'], 'TaskRefusal')
+            self.assertEqual(detail['reason_code'], expected)
+            self.assertEqual(detail["detail"], raw_message)
+            self.assertNotIn("Traceback (most recent call last)", json.dumps(before))
+        else:
+            self.assertEqual(detail['detail'], expected)
         real_engine = type(self.engine).__call__
         def inventory(engine, argv, **kwargs):
             if argv[1] == 'ps' and any(str(word).startswith('name=') for word in argv):
@@ -1415,22 +1472,32 @@ class PreManifestFaultSettlement(HandoffJobCase):
         self.assertIsNone(frozen_output_of(held.control, held.attempt_id))
         self.assertEqual(failure_cause.worker_fault_of(held.control, held.attempt_id), detail)
         self.assertEqual(stage['attempt_diagnostics']['worker_fault'], detail)
+        if raw_message:
+            self.assertNotIn("Traceback (most recent call last)", json.dumps(document))
+            self.assertNotIn("Traceback (most recent call last)", json.dumps(attempt_diagnostics.report(json.dumps(document).encode())))
         row = attempt_diagnostics.report(json.dumps(document).encode())['rows'][0]
         self.assertEqual(row['worker_fault'], {name: detail[name] for name in row['worker_fault']})
         snapshot = job_viewer.read_snapshot(json.dumps(document).encode(), received_at=0)
         rendered = '\n'.join(job_viewer.render_detail(snapshot, 'job-a', now=0))
         self.assertIn('Recorded worker fault at work:', rendered)
-        self.assertIn('publication failed for [redacted]', ' '.join(rendered.split()))
-        self.assertNotIn('private-value', rendered)
+        self.assertIn(expected, ' '.join(rendered.split()))
+        if raw_message:
+            self.assertIn('Baton refusal: TaskRefusal', ' '.join(rendered.split()))
+            self.assertIn(raw_message, ' '.join(rendered.split()))
+            self.assertNotIn("Traceback (most recent call last)", rendered)
         state = job_tui.State(screen=job_tui.DETAIL, job_id='job-a', stage_id=stage['stage_id'])
-        rendered = '\n'.join(job_tui.frame(state, snapshot, 0, 0, 100, 80).lines)
+        rendered = '\n'.join(job_tui.frame(state, snapshot, 0, 0, 220, 80).lines)
         self.assertIn('Recorded worker fault at work:', rendered)
-        self.assertIn('publication failed for [redacted]', ' '.join(rendered.split()))
+        self.assertIn(expected, ' '.join(rendered.split()))
+        if raw_message:
+            self.assertIn('Baton refusal: TaskRefusal', ' '.join(rendered.split()))
+            self.assertIn(raw_message, ' '.join(rendered.split()))
+            self.assertNotIn("Traceback (most recent call last)", rendered)
         return document
 
     def test_unexpected_after_provider_return_survives_settlement_and_detail(self):
-        self.check_fault(RuntimeError('publication failed for "private-value"'), 'agent')
+        self.check_fault(RuntimeError('publication failed token=private-value'), 'agent')
 
     def test_typed_after_provider_return_survives_settlement_and_detail(self):
         import baton_worker
-        self.check_fault(baton_worker.WorkerFault('output', 'publication failed for "private-value"'), 'output')
+        self.check_fault(baton_worker.WorkerFault('output', 'publication failed for the report file'), 'output')

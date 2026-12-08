@@ -1398,7 +1398,7 @@ class TheWorkerIsTheOtherEnd(Home):
         self.assertEqual(calls, [])
         self.assertIsNone(exchange.observation(held)["terminal"])
 
-    def test_an_agent_failure_preserves_its_fault_without_raw_diagnostic(self):
+    def test_an_agent_failure_keeps_public_message_outside_terminal(self):
         held, _document = self.commanded()
 
         class Exploding:
@@ -1412,8 +1412,9 @@ class TheWorkerIsTheOtherEnd(Home):
         view = exchange.observation(held)
         self.assertEqual(view["state"], "faulted")
         self.assertEqual(view["terminal"]["fault_code"], "agent")
-        self.assertNotIn("a path from inside the image",
-                         json.dumps(view, sort_keys=True))
+        self.assertEqual(view["fault_detail"]["detail"], "a path from inside the image")
+        self.assertEqual(view["fault_detail"]["source"], "library")
+        self.assertNotIn("a path from inside the image", json.dumps(view["terminal"]))
 
     def test_a_command_naming_another_session_is_refused_before_dispatch(self):
         held, _document = self.commanded(session="somebody-elses")
@@ -3611,7 +3612,7 @@ class PreManifestFaultDetail(Home):
         self.assertEqual(detail['attempt_id'], self.ATTEMPT)
         self.assertEqual(detail['operation_id'], 'work:' + self.ATTEMPT)
         self.assertEqual(detail['exception_type'], 'RuntimeError')
-        self.assertEqual(detail['detail'], 'publication failed for [redacted]')
+        self.assertEqual(detail['detail'], 'publication failed for /private/location password=[redacted]')
         self.assertEqual(view['terminal']['fault_code'], 'agent')
         kept = intake.retain_removal_terminal(self.control, attempt_id=self.ATTEMPT, observation=view)
         exchange.discard(held.root)
@@ -3638,7 +3639,9 @@ class PreManifestFaultDetail(Home):
                         dict(original, command_digest='sha256:' + '0' * 64), dict(original, session='other'),
                         dict(original, operation='describe', operation_id='describe:' + self.ATTEMPT),
                         dict(original, detail='Bearer private'), dict(original, detail={'secret': 'private'}),
-                        dict(original, exception_type='private'), dict(original, extra='private'),
+                        dict(original, source='baton'), dict(original, source=[]), dict(original, reason_code='line-head-moved'),
+                        dict(original, reason_code='password=private'), dict(original, reason_code=[]),
+                        dict(original, exception_type='not a class'), dict(original, extra='private'),
                         dict(original, detail='x' * 100000), [], None):
             with self.subTest(changed=type(changed).__name__):
                 self.wrote(held, fault_detail.DOCUMENT, changed)
@@ -3680,24 +3683,111 @@ class PreManifestFaultDetail(Home):
         self.assertEqual(view['terminal']['fault_code'], 'agent')
         self.assertIsNone(view.get('fault_detail'))
 
-    def test_safe_detail_is_bounded_and_never_calls_exception_code(self):
-        import pathlib
+    def test_traceback_formatting_failure_still_publishes_original_fault(self):
         import baton_worker
+        from unittest import mock
+        with mock.patch.object(baton_worker.traceback, 'format_exception', side_effect=RuntimeError('broken formatter')):
+            _, view = self.run_fault(ValueError('invalid response'))
+        self.assertEqual(view['terminal']['fault_code'], 'agent')
+        self.assertIsNone(view['terminal']['disposition'])
+        self.assertEqual(view['fault_detail']['detail'], 'invalid response')
+
+    def test_stderr_failure_does_not_replace_fault_or_safe_detail(self):
+        from unittest import mock
+        import baton_worker
+        with mock.patch.object(baton_worker.sys, 'stderr') as stream:
+            stream.write.side_effect = OSError('closed log')
+            _, view = self.run_fault(ValueError('invalid response'))
+        stream.write.assert_called_once()
+        self.assertEqual(view['terminal']['fault_code'], 'agent')
+        self.assertIsNone(view['terminal']['disposition'])
+        self.assertEqual(view['fault_detail']['detail'], 'invalid response')
+
+    def test_traceback_preserves_chains_and_bounds_multibyte_text(self):
+        import io
+        from contextlib import redirect_stderr
+        import baton_worker
+        for size in (1, 64000):
+            with self.subTest(size=size), redirect_stderr(io.StringIO()) as stream:
+                try:
+                    try:
+                        raise ValueError('inner-cause')
+                    except ValueError as cause:
+                        raise RuntimeError('outer ' + 'é' * size) from cause
+                except RuntimeError as error:
+                    baton_worker._log_fault(error, self.ATTEMPT, 'work', 'agent')
+                raw = stream.getvalue()
+                self.assertLessEqual(len(raw.encode()), 65536)
+                self.assertIn('ValueError: inner-cause', raw)
+                self.assertIn('RuntimeError: outer', raw)
+                self.assertEqual('[traceback truncated]' in raw, size > 1)
+                label = f'worker fault attempt={self.ATTEMPT} operation=work fault=agent ---'
+                self.assertTrue(raw.startswith('--- BEGIN ' + label))
+                self.assertTrue(raw.endswith('--- END ' + label + '\n'))
+
+    def test_adapter_refusal_types_are_preserved(self):
+        import claude_agent, integration_workload, integration_contract, reconciliation_task
+        from baton_v12 import fault_detail
+        from pathlib import Path
+        import baton_worker
+        self.assertEqual(Path(baton_worker.fault_detail.__file__).read_bytes(), Path(fault_detail.__file__).read_bytes())
+        for cls in (claude_agent.TaskRefusal, claude_agent.DeclarationRefusal,
+                    integration_workload.WorkloadRefusal, integration_contract.BundleRefusal,
+                    reconciliation_task.PreparationRefusal):
+            failure = cls.__new__(cls)
+            self.assertEqual(fault_detail.exception_detail(failure)[0], cls.__name__)
+
+    def test_library_message_keeps_ordinary_words_and_masks_credentials(self):
+        from baton_v12 import fault_detail
+        class RepairProblem(Exception):
+            pass
+        examples = [
+            ('Authorization: Basic xyz', 'Authorization: [redacted]'),
+            ('Bearer bearer-operand', 'Bearer [redacted]'),
+            ('sk-secret123', '[redacted]'),
+            ('-----BEGIN PRIVATE KEY-----\nopaque\n-----END PRIVATE KEY-----', '[redacted]'),
+            ("password='two words'", 'password=[redacted]'),
+            ('passwd=123', 'passwd=[redacted]'),
+            ('secret=abc', 'secret=[redacted]'),
+            ('TOKEN=abc', 'TOKEN=[redacted]'),
+            ('api_key=abc', 'api_key=[redacted]'),
+            ('https://me:abc@example.org/file', 'https://[redacted]@example.org/file'),
+        ]
+        for operand, masked in examples:
+            with self.subTest(operand=operand):
+                kind, detail = fault_detail.exception_detail(RepairProblem('cannot open /data; ' + operand))
+                self.assertEqual(kind, 'RepairProblem')
+                self.assertEqual(detail, 'cannot open /data; ' + masked)
+                self.assertEqual(fault_detail.safe_detail(detail), detail)
+
+    def test_registry_rejects_opaque_credentials_even_in_well_formed_diagnostic(self):
         from baton_v12.worker_manager import fault_detail
-        self.assertEqual(pathlib.Path(baton_worker.fault_detail.__file__).read_bytes(), pathlib.Path(fault_detail.__file__).read_bytes())
-        class Hostile(Exception):
-            def __str__(self):
-                raise AssertionError('must not execute')
-            @property
-            def args(self):
-                raise AssertionError('must not execute')
-        for message in ('publication failed token=private', 'publication failed "ordinary words"',
-                        'publication failed https://user:password@example.com',
-                        'publication failed\x1b[31m private', {'secret': 'private'},
-                        'output ' * 5000, 'password=output', 'private-only', '\ud800'):
-            kind, detail = fault_detail.exception_detail(Hostile(message))
-            self.assertEqual(kind, 'Exception')
-            self.assertLessEqual(len(detail), 512)
-            self.assertEqual(detail, fault_detail.safe_detail(detail))
-            self.assertNotIn('private', detail)
-            self.assertNotIn('\x1b', detail)
+        _, view = self.run_fault(RuntimeError('ordinary path is missing'))
+        detail = view['fault_detail']
+        with held_secret('ordinary path'):
+            self.assertFalse(fault_detail.valid_detail(detail, self.ATTEMPT))
+            self.assertIsNone(fault_detail.sentence(detail, self.ATTEMPT))
+
+    def test_same_named_library_exception_keeps_library_masking(self):
+        # A third-party exception can have the same name as an adapter class.
+        class TaskRefusal(Exception):
+            pass
+        _, view = self.run_fault(TaskRefusal('cannot open: token=private'))
+        detail = view['fault_detail']
+        self.assertEqual(detail['exception_type'], 'TaskRefusal')
+        self.assertEqual(detail['source'], 'library')
+        self.assertEqual(detail['detail'], 'cannot open: token=[redacted]')
+
+    def test_controls_and_utf8_bounds_are_enforced_on_both_sides(self):
+        from baton_v12 import fault_detail
+        from baton_v12.worker_manager.fault_detail import valid_detail
+        _, view = self.run_fault(OSError(13, 'Permission denied', '/data/é'))
+        detail = view['fault_detail']
+        self.assertIn('Permission denied', detail['detail'])
+        text = 'first\nline\x00\u202e' + 'é' * 4096
+        cleaned = fault_detail.safe_detail(text)
+        self.assertTrue(cleaned.startswith('first lineé'))
+        self.assertLessEqual(len(cleaned.encode()), 2048)
+        self.assertTrue(valid_detail(dict(detail, detail=cleaned), self.ATTEMPT))
+        for bad in (text, 'é' * 1025, 'TOKEN=unmasked', 'forged\nline', 'sk-unmasked'):
+            self.assertFalse(valid_detail(dict(detail, detail=bad), self.ATTEMPT))
