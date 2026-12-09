@@ -1224,8 +1224,7 @@ class PooledManagerOperations:
                 f"handoff; stage {name_value(stage['stage_id'])} is held at "
                 f"{name_value(gate['reason'])}")
         allocation = self._allocation(stage, create=True)
-        worker = self.workers[(allocation["generation"],
-                               allocation["worker_id"])]
+        worker = self._worker(stage)
         try:
             return worker.admit(effective_stage(stage, active_pool_document(self.store), allocation), job)
         except ContractRefusal as refusal:
@@ -1311,8 +1310,44 @@ class PooledManagerOperations:
         with admission_drain.effect(self.store, stage, "dispatch"):
             return self._worker(stage).dispatch(stage, job)
 
+    def _conclusion_worker(self, stage):
+        """Resolve owed endings without granting a successor live execution.
+
+        Released capacity can still owe conclusion (notably held-unable
+        retirement after owner settlement). Its old pool attachment is no
+        longer required. Only that admitted, released history may use the
+        same worker in a newer attachment, with participant and principal
+        unchanged. Live allocations still require their exact generation.
+        """
+        allocation = self._allocation(stage)
+        if allocation is None or allocation["allocation_state"] != "released":
+            return self._worker(stage)
+        key = (allocation["generation"], allocation["worker_id"])
+        if key in self.workers:
+            return self.workers[key]
+        if not self._offer_exists(stage):
+            _refuse(f"stage {name_value(stage['stage_id'])} has no admitted offer "
+                    "for conclusion across pool generations")
+        same = [row for row in pool_workers(self.store)
+                if row["worker_id"] == allocation["worker_id"]]
+        if not same:
+            _refuse(f"stage {name_value(stage['stage_id'])} recorded worker "
+                    f"{name_value(allocation['worker_id'])} is absent from the "
+                    "current pool; conclusion cannot use another worker")
+        current = same[0]
+        if any(current[field] != allocation[field]
+               for field in ("participant", "canonical_principal")):
+            _refuse(f"stage {name_value(stage['stage_id'])} recorded worker "
+                    f"{name_value(allocation['worker_id'])} changed participant "
+                    "or canonical principal; conclusion requires its original identity")
+        worker = self.workers.get((current["generation"], current["worker_id"]))
+        if worker is None:
+            _refuse(f"conclusion worker {name_value(current['worker_id'])} in "
+                    f"generation {current['generation']} is not attached")
+        return worker
+
     def conclude(self, stage, job):
-        return self._worker(stage).conclude(stage, job)
+        return self._conclusion_worker(stage).conclude(stage, job)
 
     def observe(self, stage):
         return self._reader(stage).observe(stage)

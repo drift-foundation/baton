@@ -48,7 +48,7 @@ class RetainedProposalCancellation(unittest.TestCase):
         scenario(case, incomplete=True)
 
 
-def scenario(self, *, safety=False, incomplete=False, shallow=False, owner_settled=False, interrupted_settlement=False):
+def scenario(self, *, safety=False, incomplete=False, shallow=False, owner_settled=False, interrupted_settlement=False, after_settlement=None):
     from baton_v12.job_manager import cancellation, ending, scheduler, status, JobStore
     from baton_v12.worker_manager import frozen_output_of, intake, review_cycles, attempts, tokens, ControlStore
     from tools import stage_execution
@@ -182,6 +182,8 @@ def scenario(self, *, safety=False, incomplete=False, shallow=False, owner_settl
             self.assertEqual(settled_owner["allocation"]["allocation_state"], "released")
         self.assertEqual(attempts.attempt_runtime_of(control, attempt)["cleanup"], "retained")
         self.assertEqual(review_cycles.writer_of(control, writer)["state"], "active")
+        if after_settlement is not None:
+            after_settlement(self, job, control, composed)
         restart()
         from baton_v12.worker_manager import answered_recovery
         original_token = answered_recovery.unable_workspace_token
