@@ -443,6 +443,17 @@ def _phase_block(phase, chosen, columns, *, label=None, label_width=15):
         block.append(_cut("      attempt " + str(phase["episode"]) + " " + str(phase["attempt_id"])
                           + (" · admitted" if phase["admission"] == "admitted" else ""), columns))
     for attempt in phase.get("attempts", []):
+        # W102482 (00A): every attempt of the phase, not only the current one,
+        # with its own recorded causes exactly as the shared model composed
+        # them; an attempt without the member has nothing recorded to show.
+        if attempt.get("causes"):
+            ending = ("" if attempt.get("live")
+                      else " — ending " + str(attempt["ending"]) + " at " + str(attempt["ended_at"]) if attempt.get("ending")
+                      else " — no ending recorded")
+            block.append(_cut("      attempt " + str(attempt["episode"]) + " " + str(attempt["attempt_id"])
+                              + (" (current)" if attempt.get("live") else "") + ending, columns))
+            for cause in attempt["causes"]:
+                block.extend("        " + part for part in textwrap.wrap(str(cause), width=max(1, columns - 8), break_on_hyphens=False, replace_whitespace=False, drop_whitespace=False))
         if "inbox_delivery" in attempt:
             block.append(_cut("      inbox delivery only; comprehension and action unknown — sequence " + str(attempt["inbox_delivery"]) + "; attempt " + str(attempt["attempt_id"]), columns))
         if "inbox_refused" in attempt:
