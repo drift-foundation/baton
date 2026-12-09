@@ -962,6 +962,13 @@ COVERED_ELSEWHERE = {
     ("review_cycles.py", "release_writer", "review_lines"):
         "the state the line returns to, decided from the row under the lock "
         "out of a two-word closed vocabulary",
+    ("review_cycles.py", "retire_settled_unable_writer", "line_writers"):
+        "the constant state `revoked`, constant reason `released` and manager "
+        "clock inside a journalled act; the writer selector and generation "
+        "cross manager_signature before the transaction",
+    ("review_cycles.py", "retire_settled_unable_writer", "review_lines"):
+        "the state derived from the owned checkpoint, either `idle` or "
+        "`correction-ready`, inside the same journalled act",
     ("review_cycles.py", "restore_abandoned_correction", "line_writers"):
         "the constant state `revoked`, this manager's clock and the module's "
         "own `_ABANDONED_REVOCATION` constant, inside the journalled restore act",

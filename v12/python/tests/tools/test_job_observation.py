@@ -1463,7 +1463,7 @@ class ReviewReportVisibility(report_fixtures.SelectedBase):
         doc["observed_at"] = NOW
         return doc
 
-    def check(self, sentence, conclusion=None, *, stale=False, attribution=False):
+    def check(self, sentence, conclusion=None, *, stale=False, attribution=False, unable_attribution=False):
         doc = self.snapshot()
         stage = next(s for s in doc["jobs"][0]["stages"] if s["kind"] == "review")
         diagnostic = stage["attempt_diagnostics"]
@@ -1486,8 +1486,12 @@ class ReviewReportVisibility(report_fixtures.SelectedBase):
             if stale:
                 self.assertIn("STALE", view.upper())
             if attribution:
-                first = "held: model-attribution-conflicting; owner cancel-job retires this result; to retry, settle-attempt then start-phase (admission gates still apply)"
+                action = ("owner cancel-job retires this result; to retry, settle-attempt then start-phase (admission gates still apply)"
+                          if unable_attribution else "owner action needed")
+                first = "held: model-attribution-conflicting; " + action
                 self.assertIn(first, view)
+                if not unable_attribution:
+                    self.assertNotIn("owner cancel-job retires this result", view)
                 if sentence:
                     self.assertLess(view.index(first), view.index(sentence))
         if conclusion is not None:
@@ -1574,7 +1578,7 @@ class ReviewReportVisibility(report_fixtures.SelectedBase):
 
     def test_24_attribution_and_missing_report(self):
         held, end = self.review(mismatch=True)
-        self.check(self.SENTENCES[0], end, attribution=True)
+        self.check(self.SENTENCES[0], end, attribution=True, unable_attribution=True)
         self.assertTrue(end["held_reason"].startswith("model-attribution-conflicting"))
 
     def test_25_accepted(self):

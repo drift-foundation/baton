@@ -203,6 +203,11 @@ def scenario(self, *, safety=False, incomplete=False, owner_settled=False, inter
         self.assertEqual(job_observation.job_view({'observed_at': fixtures.NOW}, view)["headline"], "CANCELLED")
         self.assertEqual(model_attribution.assessment_of(control, attempt), account)
         self.assertEqual(intake.intake_receipt_of(control, attempt), receipt)
+        self.assertEqual(frozen_output_of(control, attempt), frozen)
+        self.assertEqual(review_cycles.verdict_of(control, prior["verdict_id"]), verdict)
+        # Retirement must not manufacture the successful integration that the
+        # dependent Job requires, including after owner settlement released capacity.
+        self.assertEqual((submission.job_of(job, "job-b"), submission.stages_of(job, "job-b")), other_before)
         self.assertEqual({a["custody_locator"]: {str(p.relative_to(a["custody_locator"][7:])): p.read_bytes()
             for p in Path(a["custody_locator"][7:]).rglob("*") if p.is_file()} for a in receipt["artifacts"]}, artifact_bytes)
         original_settlement = ending.settlement_of(job, alloc["stage_id"], alloc["episode"])

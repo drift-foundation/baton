@@ -28,6 +28,7 @@ names = ['tests.tools.test_held_unable_retirement',
          'tests.tools.test_cancel_retained_proposal',
          'tests.tools.test_job_observation.JobHeadlines',
          'tests.tools.test_job_observation.AFrozenReviewWithoutAReportIsBlocked.test_failure_and_owner_decisions_keep_their_priority',
+         'tests.tools.test_job_observation.ReviewReportVisibility.test_23_attribution_with_usable_report',
          'tests.tools.test_job_observation.ReviewReportVisibility.test_24_attribution_and_missing_report']
 ids = [test.id() for test in parallel_test.iterate(unittest.TestLoader().loadTestsFromNames(names))]
 print('[held-unable-retirement] simulated provider/engine; Python', sys.version.split()[0],
