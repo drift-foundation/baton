@@ -22,7 +22,7 @@ from tools import parallel_test, source_identity
 repo = str(Path.cwd().parents[1])
 before = source_identity.identity(repo, ["v12"], parallel_test.consumed_inputs())
 
-names = ["tests.manager.test_claude_agent.TheStructuredRecordIsMappedAndNeverPublished.test_every_unusable_record_is_unclassified_and_says_nothing_more", "tests.tools.test_worker_inbox", "tests.manager.test_claude_agent.ResearchFindings", "tests.tools.test_provider_selection.SelectedInboxCatchup", "tests.tools.test_provider_selection.SelectedCase.test_both_claude_turns_need_selected_model_participation", "tests.tools.test_provider_selection.SelectedCase.test_response_repair_preserves_selected_claude_attribution"]
+names = ["tests.tools.test_native_handoffs.ResponsePreflight.test_all_phase_contracts_repair_once_and_replay_never_dispatches", "tests.tools.test_owner_phase_start.OwnerPhaseStart.test_cancel_ended_review_releases_only_after_custody_is_proved", "tests.manager.test_claude_agent.TheStructuredRecordIsMappedAndNeverPublished.test_every_unusable_record_is_unclassified_and_says_nothing_more", "tests.tools.test_worker_inbox", "tests.manager.test_claude_agent.ResearchFindings", "tests.tools.test_provider_selection.SelectedInboxCatchup", "tests.tools.test_provider_selection.SelectedCase.test_both_claude_turns_need_selected_model_participation", "tests.tools.test_provider_selection.SelectedCase.test_response_repair_preserves_selected_claude_attribution"]
 loaded = unittest.TestLoader().loadTestsFromNames(names)
 ids = [test.id() for test in parallel_test.iterate(loaded)]
 print("[inbox-catchup] Python", sys.version.split()[0], "jsonschema", importlib.metadata.version("jsonschema"), flush=True)

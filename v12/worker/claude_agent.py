@@ -4864,7 +4864,7 @@ class ClaudeAgent:
                 why = "response repair was already dispatched; its ending must be reconciled"
             return {"ok": False, "status": None, "failure_reason": UNCLASSIFIED, **bound, "why": why[:MAX_RECAP], "response_error": why[:MAX_RECAP]}
         import worker_inbox
-        if outcomes is not None and worker_inbox.catchup_spent(worker_response.ROOT):
+        if outcomes is not None and worker_inbox.bound() and worker_inbox.catchup_spent(worker_response.ROOT):
             return {"ok": False, "status": None, "failure_reason": UNCLASSIFIED, **bound,
                     "why": "inbox continuation was already dispatched; its ending must be reconciled"}
         contextual = self._context_bound()
@@ -5059,7 +5059,7 @@ class ClaudeAgent:
         initial_argv, initial_status = argv, status
         initial_observation = getattr(self, '_turn_observation', None)
         catchup_session = None
-        if outcomes is not None and response_error is None and worker_inbox.available() and self.provider_terminal(status, record, partial=partial)['ok']:
+        if outcomes is not None and response_error is None and worker_inbox.bound() and worker_inbox.available() and self.provider_terminal(status, record, partial=partial)['ok']:
             catchup_session = (contextual['conversation_id'] if contextual is not None else
                                worker_inbox.session_id(self.provider_program, record))
             turns = 0
@@ -5079,6 +5079,7 @@ class ClaudeAgent:
                 except ValueError:
                     catchup_reason = 'provider session identity unavailable; terminal response not accepted'
                     worker_inbox.retain_exit(worker_response.ROOT, outcomes, state, turns, catchup_reason)
+                    self._response_manifest = worker_response.manifest(worker_response.collect(worker_response.ROOT, outcomes)[1])
                     return {'ok': False, 'status': status, 'failure_reason': UNCLASSIFIED, **bound, 'why': catchup_reason}
                 remaining = int(provider_deadline - time.monotonic())
                 if supervised is not None:

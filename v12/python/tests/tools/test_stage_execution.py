@@ -4647,8 +4647,9 @@ class ComposedOneJobCase(ServingCase):
                           entries=[dict(sequence=entry['sequence'], disposition='applied',
                                         reason='deterministic provider processed the fixture entry')
                                    for entry in entries if entry['sequence'] > start])
-            self.write(os.path.join(channel.ROOT, inbox.CATCHUP_ATTACHMENT), json.dumps(report))
-            attachments.append(inbox.CATCHUP_ATTACHMENT)
+            if entries:
+                self.write(os.path.join(channel.ROOT, inbox.CATCHUP_ATTACHMENT), json.dumps(report))
+                attachments.append(inbox.CATCHUP_ATTACHMENT)
         self.write(os.path.join(channel.ROOT, channel.NAME), json.dumps({
             "schema": channel.SCHEMA, "outcome": outcome,
             "body": response_body, "attachments": attachments}))

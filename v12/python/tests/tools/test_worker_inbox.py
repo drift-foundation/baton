@@ -656,6 +656,7 @@ class TerminalInboxCatchup(TestCase):
                 self.assertFalse(result['ok'])
                 self.assertEqual(len(calls), 1)
                 self.assertIn('terminal response not accepted', result['why'])
+                self.assertIn(inbox.EXIT_ATTACHMENT, agent._response_manifest)
                 observed = json.loads((response / inbox.EXIT_ATTACHMENT).read_text())
                 self.assertTrue(observed['unread_at_exit'])
                 return observed

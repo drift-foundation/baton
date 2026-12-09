@@ -37,6 +37,11 @@ def roots():
     return _channel.get() or (COMMAND_ROOT, EVENT_ROOT)
 
 
+def bound():
+    """Only wrapper-bound invocations own this attempt's enforcement."""
+    return _channel.get() is not None
+
+
 def available():
     return os.path.isfile(os.path.join(roots()[0], '.inbox.json'))
 
