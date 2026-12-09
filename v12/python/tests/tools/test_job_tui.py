@@ -1990,6 +1990,85 @@ class ConciseIndexStatus(Case):
                         self.assertEqual(doc, before)
 
 
+class IntegratedIndexRows(Case):
+    """Integration receipts stay in detail across every index filter."""
+
+    def test_integrated_rows_and_full_detail_across_filters(self):
+        from baton_v12.job_manager import project_views
+        from tests.tools import test_job_observation as observations
+        fixture = observations.AllPhasesCompleteShowsOnlyItsOwnVerdict
+        project = '11111111-1111-4111-8111-111111111111'
+        empty = '22222222-2222-4222-8222-222222222222'
+        for binding in ('bound', 'unassigned'):
+            for archived in (False, True):
+                for columns in (60, 300):
+                    with self.subTest(binding=binding, archived=archived, columns=columns):
+                        job = dict(queued_job(fixture.JOB), display_name='Integrated task',
+                                   archived=archived,
+                                   integration=copy.deepcopy(fixture.RECEIPT),
+                                   project_binding=dict(schema=project_views.SCHEMA, state=binding,
+                                                        project_id=project if binding == 'bound' else None,
+                                                        team_id='team' if binding == 'bound' else None))
+                        doc = document(job)
+                        doc['project_catalog'] = dict(state='available', projects=[
+                            dict(project_uuid=project, display_name='Project'),
+                            dict(project_uuid=empty, display_name='Empty')])
+                        before = copy.deepcopy(doc)
+                        session = self.session(doc)
+                        self.addCleanup(session.close)
+                        read(session)
+                        for archive in ('visible', 'archived', 'all'):
+                            self.assertEqual(session.state.archive, archive)
+                            for selected in (None, 'unassigned', project, empty):
+                                session.filter(selected)
+                                included = (archive == 'all' or (archive == 'archived') == archived) and (
+                                    selected is None or selected == (project if binding == 'bound' else 'unassigned'))
+                                self.assertEqual(session.view.ids(), [job['job_id']] if included else [])
+                                index = self.text(session, columns=columns)
+                                self.assertNotIn('Integrated as', index)
+                                self.assertNotIn(fixture.RECEIPT['target']['commit'], index)
+                                if included:
+                                    line = self.selected_line(session, columns=columns)
+                                    self.assertIn('Integrated task', line)
+                                    self.assertIn('DONE', line)
+                                    session.key('open')
+                                    detail = self.text(session, rows=40, columns=300)
+                                    self.assertIn(seen(doc, job['job_id'])['headline_reason'], detail)
+                                    for value in (fixture.RECEIPT['target']['commit'],
+                                                  fixture.RECEIPT['candidate']['head_object'],
+                                                  fixture.RECEIPT['recorded_by']['participant'],
+                                                  fixture.RECEIPT['recorded_at']):
+                                        self.assertIn(value, detail)
+                                    session.key('back')
+                            session.key('archive-filter')
+                        self.assertEqual(session.snapshot.document, before)
+                        self.assertEqual(doc, before)
+
+    def test_pending_integration_and_owner_decision_index_messages(self):
+        from tests.tools import test_job_observation as observations
+        fixture = observations.AllPhasesCompleteShowsOnlyItsOwnVerdict
+        pending = fixture().snapshot(copy.deepcopy(fixture.VERDICT))['jobs'][0]
+        pending['display_name'] = 'Pending task'
+        question = dict(queued_job('question'), display_name='Owner task', owner_questions=[
+            dict(state='open', phase='implementation', question='Choose a direction')])
+        declined = dict(queued_job(fixture.JOB), display_name='Declined task',
+                        integration_declined=copy.deepcopy(fixture.DECLINED))
+        for job, expected in ((pending, 'READY FOR INTEGRATION'), (question, 'DECISION NEEDED'),
+                              (declined, 'NOT INTEGRATED')):
+            doc = document(job)
+            observed = seen(doc, job['job_id'])
+            session = self.session(doc)
+            self.addCleanup(session.close)
+            read(session)
+            line = self.selected_line(session, columns=300)
+            self.assertIn(job['display_name'], line)
+            self.assertIn(expected, line)
+            self.assertNotEqual(observed['headline'], 'DONE')
+            self.assertEqual(job_observation.index_status(job, observed)[1], observed['headline_reason'])
+            session.key('open')
+            self.assertIn(observed['headline_reason'], self.text(session, rows=40, columns=500))
+
+
 class LayoutNomination(unittest.TestCase):
     """W211466647071854241437277679612267107710: parked Work and Job rows show
     `project | team` together on the right, immediately before the status.
