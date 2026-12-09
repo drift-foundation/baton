@@ -42,6 +42,56 @@ class Dependencies(nomination.NominationCase):
     def nominate_a(self):
         return self.start(work=self.captures[0]['work_id'], job_id=str(uuid4()), request_file=str(Path(self.root, 'a-start.json')))
 
+    def stack(self, *argv):
+        from contextlib import redirect_stdout
+        from tools import stack_command
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(stack_command.main(['work', *argv, '--instance', self.selector]), 0)
+        return json.loads(out.getvalue())
+
+    def test_operation_id_round_trip_display_and_refusals(self):
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            a, b = [authority.work_display_id(c['work_id']) for c in self.captures]
+        request = str(uuid4())
+        args = ('prerequisite', 'add', '--work', b, '--requires', a, '--operation-id', request)
+        edge = self.stack(*args)
+        self.assertEqual(edge, self.stack(*args))
+        self.assertEqual(edge, self.stack('prerequisite', 'add', '--work', self.captures[1]['work_id'],
+            '--requires', self.captures[0]['work_id'], '--operation-id', request))
+        view = self.stack('prerequisites', '--work', b)
+        self.assertEqual(view['display_id'], b)
+        self.assertFalse(view['ready'])
+        detail = view['prerequisites'][0]
+        self.assertEqual(detail['edge_id'], edge['edge_id'])
+        self.assertEqual(detail['work_id'], self.captures[0]['work_id'])
+        self.assertEqual(detail['display_id'], a)
+        self.assertEqual(detail['state'], 'parked')
+        self.assertEqual(detail['reason'], 'has no nominated Job')
+        with self.assertRaisesRegex(Refusal, 'cycle'):
+            self.stack('prerequisite', 'add', '--work', a, '--requires', b, '--operation-id', str(uuid4()))
+        with self.assertRaises(Refusal):
+            self.stack('prerequisite', 'add', '--work', a, '--requires', b, '--operation-id', request)
+        with self.assertRaises(Refusal):
+            self.stack('prerequisite', 'add', '--work', b, '--requires', 'unknown-work', '--operation-id', str(uuid4()))
+        with self.assertRaisesRegex(Refusal, 'unknown prerequisite edge'):
+            self.stack('prerequisite', 'remove', '--edge', str(uuid4()), '--operation-id', str(uuid4()))
+        removal = str(uuid4())
+        args = ('prerequisite', 'remove', '--edge', edge['edge_id'], '--operation-id', removal)
+        receipt = self.stack(*args)
+        self.assertEqual(receipt, self.stack(*args))
+        view = self.stack('prerequisites', '--work', b)
+        self.assertTrue(view['ready'])
+        self.assertEqual(view['prerequisites'], [])
+        replacement = self.add()
+        with self.assertRaises((Refusal, ContractRefusal)):
+            self.stack('prerequisite', 'remove', '--edge', replacement['edge_id'], '--operation-id', removal)
+        with mock.patch('tools.project_catalog._authenticate', side_effect=Refusal('owner authentication refused')):
+            for argv in (('prerequisite', 'add', '--work', b, '--requires', a),
+                         ('prerequisite', 'remove', '--edge', replacement['edge_id'])):
+                with self.assertRaisesRegex(Refusal, 'owner authentication'):
+                    self.stack(*argv, '--operation-id', str(uuid4()))
+
     def test_graph_replay_cycle_removal_readd_and_parked_preservation(self):
         request = str(uuid4())
         edge = self.add(request=request)
@@ -359,6 +409,31 @@ class JoinedDependencies(nomination.JoinedNomination):
     add = Dependencies.add
     remove = Dependencies.remove
     mark = Dependencies.mark
+
+    stack = Dependencies.stack
+
+    def test_owner_removal_releases_running_scheduler_without_restart(self):
+        from baton_v12.job_manager import reading
+        held = self.deployment()
+        self.capture_pair()
+        edge = self.stack('prerequisite', 'add', '--work', self.captures[1]['work_id'],
+            '--requires', self.captures[0]['work_id'], '--operation-id', str(uuid4()))
+        self.start()
+        self.adopted(held)
+        self.ticked(held, rounds=3)
+        self.assertEqual(self.engine.starts, [])
+        self.assertIn('has no nominated Job', work_dependencies.gate(held['jobs'], self.job)['state'])
+        self.stack('prerequisite', 'remove', '--edge', edge['edge_id'], '--operation-id', str(uuid4()))
+        self.assertTrue(work_dependencies.gate(held['jobs'], self.job)['open'])
+        self.assertNotIn(self.captures[0]['work_id'], work_dependencies.gate(held['jobs'], self.job)['state'])
+        document = reading.read_status(self.owned['job_store'], authority_uuid=self.owned['authority_uuid'],
+            incarnation='removed-dependency-status', clock=job_manager._utc_clock(), authority_store=self.owned['authority_store'])
+        from tools import job_observation
+        job = next(job for job in document['jobs'] if job['job_id'] == self.job)
+        self.assertNotIn('has no nominated Job', job_observation.job_view(document, job)['headline_reason'])
+        # Keep the very same scheduler/composition alive across the owner command.
+        self.driven(held, self.job)
+        self.assertEqual(len(self.engine.starts), 1)
 
     def test_wait_restart_removal_and_completion_launch_once(self):
         held = self.deployment()

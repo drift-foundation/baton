@@ -25,7 +25,7 @@ def main(argv, *, stream=None):
     for command in (add, remove, read, inverse, done):
         command.add_argument('--instance', required=True)
     for command in (add, remove, done):
-        command.add_argument('--request', required=True, help='retained UUIDv4 operation identity')
+        command.add_argument('--operation-id', '--request', dest='request', required=True, help='retained UUIDv4 operation identity (--request is an alias)')
     for command in (add, read, inverse):
         command.add_argument('--work', required=True)
     add.add_argument('--requires', required=True)
@@ -50,11 +50,21 @@ def main(argv, *, stream=None):
             with jobs_open(selector['job_store'], authority_uuid=selector['authority_uuid'], incarnation='owner-prerequisites', clock=_utc_clock()) as store:
                 if reading:
                     result = authority.dependents(work) if args.command == 'dependents' else work_dependencies.evaluate(store, authority, work)
+                    if args.command == 'prerequisites':
+                        result['work_id'] = work
+                        result['display_id'] = authority.work_display_id(work)
+                        for prerequisite in result['prerequisites']:
+                            prerequisite['display_id'] = authority.work_display_id(prerequisite['work_id'])
+                            prerequisite['state'] = authority.project_work(prerequisite['work_id']).get('phase') or 'terminal'
                 elif args.command == 'mark-done':
                     actor = manual_job._owner_actor(selector, args.instance)
                     with ControlStore.open_readonly(selector['control_store'], incarnation='owner-done', clock=_utc_clock()) as control:
                         result = successful_done.mark(store, authority, control, args.job, operation_id=args.request, reason=args.reason, actor=actor)
                 else:
                     result = work_dependencies.remove(store, authority, owner, edge_id=args.edge, operation_id=args.request)
+                    # Use the scheduler's existing observer, including on replay
+                    # after a cut between removal and refresh. Keep the receipt
+                    # unchanged; current readiness belongs to the read verb.
+                    work_dependencies.refresh(store, authority)
     print(json.dumps(result, sort_keys=True), file=stream or sys.stdout)
     return 0

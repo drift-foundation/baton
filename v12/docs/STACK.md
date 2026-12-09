@@ -1074,6 +1074,35 @@ A="--authority-store /srv/baton-v12/db/authority.sqlite3 --authority-uuid $UUID"
 "$S" work list $A --label v12 --without-label archived
 ```
 
+### Work prerequisite edges
+
+The instance-selected owner commands use the existing Authority prerequisite API:
+
+```sh
+"$S" work prerequisites --instance /srv/baton-v12/instance.json --work 00P
+"$S" work prerequisite add --instance /srv/baton-v12/instance.json \
+    --work 00P --requires 00R --operation-id "$ADD_UUID"
+"$S" work prerequisite remove --instance /srv/baton-v12/instance.json \
+    --edge "$EDGE_UUID" --operation-id "$REMOVE_UUID"
+```
+
+Use your installed instance selector path. Generate and retain a UUIDv4 for each
+mutation before dispatch (`python3 -c 'import uuid; print(uuid.uuid4())'`).
+`--request` remains an alias for `--operation-id`. Exact retries return the
+committed receipt; changed operands under that identity refuse. Mutations
+require installed owner authentication. Cycles, unknown Works and unknown edges
+return the Authority's refusal. Additions follow the existing parked-Work rule;
+a nominated dependent can lose an edge only through the manager's allocation fence.
+
+The read shows canonical and display Work IDs, active edge IDs, prerequisite
+phase (`state`), nominated Job and readiness `reason`, including “has no
+nominated Job”. Its `graph` also retains removed edges and their receipts.
+To release a migrated dependency such as 00P waiting on 00R, read 00P, then remove
+the returned edge ID. Removal invokes the scheduler's dependency refresh, so
+admission and status see the released gate without restarting services. Other
+unsatisfied prerequisites and admission gates still apply. This operation neither
+nominates nor launches a Job, and requires no direct store access.
+
 Every `--work` operand above also accepts the **compact operator-facing Work
 ID** the Work was assigned at capture (shown first in the TUI and in `work
 list`'s `display` member), e.g. `--work W1846`. It resolves by exact match to
