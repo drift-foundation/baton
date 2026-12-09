@@ -1551,7 +1551,12 @@ class StageComposition:
         from baton_v12.worker_manager import review_response
         prepared = self._retained(stage)
         attachment = review_cycles.review_of(self.deployment.control, prepared["attachment_id"])
-        return review_response.files_for(self.deployment.control, attachment["checkpoint_id"])
+        from baton_v12.job_manager import owner_phase_start
+        # Read admitted selections, never pending intents or thread notes. The
+        # adoption remains bound to this checkpoint through later review retries.
+        adoption = next((one['adoption'] for one in owner_phase_start.selections(self.deployment.jobs, stage['job_id'])
+                         if one.get('adoption', {}).get('checkpoint_id') == attachment['checkpoint_id']), None)
+        return review_response.files_for(self.deployment.control, attachment["checkpoint_id"], adoption=adoption)
 
     def managed_verification_document_for(self, stage):
         if self.role != "review":
