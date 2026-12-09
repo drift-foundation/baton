@@ -1365,7 +1365,7 @@ class AFrozenReviewWithoutAReportIsBlocked(unittest.TestCase):
         self.assertEqual(view["headline"], "DECISION NEEDED")
         self.assertEqual(phases["review"]["row_position"], "answering — held for owner")
         self.assertEqual(phases["review"]["reason"],
-                         "held: model-attribution-missing; owner action needed; Review held: review report missing")
+                         "held: model-attribution-missing; owner cancel-job retires this result; to retry, settle-attempt then start-phase (admission gates still apply); Review held: review report missing")
         doc = self.job()
         doc["jobs"][0]["cancellation"] = {"requested_at": NOW}
         self.assertEqual(self.seen(doc)[0]["headline"], "CANCELLATION REQUESTED")
@@ -1486,7 +1486,7 @@ class ReviewReportVisibility(report_fixtures.SelectedBase):
             if stale:
                 self.assertIn("STALE", view.upper())
             if attribution:
-                first = "held: model-attribution-conflicting; owner action needed"
+                first = "held: model-attribution-conflicting; owner cancel-job retires this result; to retry, settle-attempt then start-phase (admission gates still apply)"
                 self.assertIn(first, view)
                 if sentence:
                     self.assertLess(view.index(first), view.index(sentence))
