@@ -3774,7 +3774,7 @@ class AReopenedServingKeepsBothJobsLaunchesUntouched(unittest.TestCase):
         original = claude_agent.ClaudeAgent._provider
 
         def watching(agent, task, candidate, scratch, environment,
-                     prompt=None):
+                     prompt=None, outcomes=None):
             # THE WHOLE TUPLE, not just the number. Review
             # 2026-09-13T05:25:38Z: a sorted list of bounds cannot detect a
             # SWAPPED association -- A running under B's ceiling and B under
@@ -3786,7 +3786,7 @@ class AReopenedServingKeepsBothJobsLaunchesUntouched(unittest.TestCase):
                          agent._bound(agent._seen, "provider_turn",
                                       claude_agent.PROVIDER_SECONDS)))
             return original(agent, task, candidate, scratch, environment,
-                            prompt=prompt)
+                            prompt=prompt, outcomes=outcomes)
 
         watch = patch.object(claude_agent.ClaudeAgent, "_provider", watching)
         watch.start()
@@ -3906,7 +3906,7 @@ class TwoJobsCeilingsDoNotLeakIntoEachOther(unittest.TestCase):
         original = self.agent._provider
 
         def watching(agent, task, candidate, scratch, environment,
-                     prompt=None):
+                     prompt=None, outcomes=None):
             captured.append(agent._bound(agent._seen, "provider_turn",
                                          claude_agent.PROVIDER_SECONDS))
             return {"ok": True, "status": 0}

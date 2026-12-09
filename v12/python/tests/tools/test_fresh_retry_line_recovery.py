@@ -260,6 +260,7 @@ class ALegitimatePendingReviewStillRefuses(TheReleasedLineCase):
         answered = self.create(jobs, installed, task_id="retry-first",
                                statement="A round that produces a candidate.")
         self.job_id = answered["job_id"]
+        document["job_bindings"][0]["job_id"] = self.job_id
         self.engine = self.quiescing()
         composed = stage_execution.operations_from(
             document, jobs, control, engine_run=self.engine,
@@ -667,7 +668,7 @@ class TheReleaseRefusesUnsettledAndForeignExecution(TheReleasedLineCase):
             kept["composed"] = answered
             return answered
 
-        def intercept(store, *, writer_id, generation, port, reason):
+        def intercept(store, *, writer_id, generation, port, reason, managed_failure_digest=None):
             writer = review_cycles.writer_of(store, writer_id)
             # THE SPARE PRODUCER'S REAL SESSION, taken from the composition
             # this run built rather than from a stand-in: the point of the
@@ -683,13 +684,13 @@ class TheReleaseRefusesUnsettledAndForeignExecution(TheReleasedLineCase):
                     "foreign": getattr(foreign.port, "participant", None)}
             try:
                 real(store, writer_id=writer_id, generation=generation,
-                     port=foreign.port, reason=reason)
+                     port=foreign.port, reason=reason, managed_failure_digest=managed_failure_digest)
                 seen["released"] = True
             except ContractRefusal as caught:
                 seen["refusal"] = caught
             asked.append(seen)
             return real(store, writer_id=writer_id, generation=generation,
-                        port=port, reason=reason)
+                        port=port, reason=reason, managed_failure_digest=managed_failure_digest)
 
         with mock.patch.object(stage_execution, "operations_from", composing), \
                 mock.patch.object(review_cycles, "release_writer", intercept):

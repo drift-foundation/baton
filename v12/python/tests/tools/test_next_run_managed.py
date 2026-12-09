@@ -503,6 +503,7 @@ class ManagedAllocation(unittest.TestCase):
         self.assertEqual(rule, f'#1000 ALL=(root) NOPASSWD: {self.install / "entry.py"} request\n'.encode())
         self.assertNotIn(b'*', rule)
         policy = self.root / 'candidate.sudoers'; policy.write_bytes(rule)
+        self.assertTrue(Path('/usr/sbin/visudo').is_file(), 'environment prerequisite: /usr/sbin/visudo is required to validate sudoers syntax')
         checked = subprocess.run(['/usr/sbin/visudo', '-cf', str(policy)], capture_output=True, text=True, timeout=10)
         self.assertEqual(checked.returncode, 0, checked.stderr)
         # Actual parser -> actual broker, not a permissive dispatcher mock.

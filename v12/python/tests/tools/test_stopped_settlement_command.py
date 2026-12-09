@@ -341,7 +341,12 @@ class BacklogRecovery(TestCase):
             {'provider': 'fixture', 'reference': 'fixture/one', 'path': str(secret)}]}))
         registry.chmod(0o600)
         case.config['credential_sources'] = str(registry)
-        document = case.composed_document(**selection)
+        from tests.job_manager.project_fixture import PROJECT
+        # This queued binding is the installed project-pool selection, not a
+        # legacy worker-bound Job. Admission must read back the same source pin.
+        selection['job_bindings'][1].update(project_pool=True,
+            project_source=dict(project_uuid=PROJECT, source=case.source, revision=case.base))
+        document = case.composed_document(line_declared_base=case.base, **selection)
         instance.publish(places['deployment'], document)
         jobs, control, operations = case.serving(**dict(selection, job_bindings=selection['job_bindings'][:1]))
         submit(jobs, case.submission)
@@ -355,7 +360,7 @@ class BacklogRecovery(TestCase):
         self.addCleanup(authorization.dispose)
         from tests.job_manager.project_fixture import PROJECT, TEAM
         from tools import project_catalog
-        instance.publish(places['install_inputs'], {'owner_participant': 'baton.slaw'})
+        instance.publish(places['install_inputs'], {'owner_participant': 'baton.slaw', 'line_declared_base': case.base})
         owner = project_catalog._authenticate(selector, places['instance'])
         source = next(w['deployment']['nominated_source'] for w in document['workers'] if w['worker_id'] == 'implementation-worker')
         with Authority.open(case.authority_path) as authority:

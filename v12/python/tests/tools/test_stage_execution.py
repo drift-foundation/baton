@@ -573,8 +573,9 @@ class ConstructionFailureReleasesWhatItOpened(StageCase):
         composed = self.composed(journal)
         composed.pooled = type(
             "Pooled", (), {"canonical": True,
-                           "dispatch": lambda self: "asked"})()
-        self.assertEqual(composed.dispatch(), "asked")
+                           "dispatch": lambda self, stage, job: (stage, job)})()
+        stage, job = {"kind": "review"}, {"job_id": "fixture"}
+        self.assertEqual(composed.dispatch(stage, job), (stage, job))
 
 
 class TheFactoryReadsOnlyItsNamedConfiguration(StageCase):
@@ -1380,9 +1381,7 @@ class TheFAILEDReviewEndingReadsRetainedFactsOverRealStores(
                       str(caught.exception))
 
     def test_ONLY_writer_False_SKIPS_AND_THE_SOURCE_SAYS_WHO_PASSES_IT(self):
-        """The intent is a parameter, not a state read -- and exactly one
-        caller passes it.
-        """
+        """Only explicit read-only ending/settlement callers waive writer intent."""
         import inspect
 
         from tools import single_worker
@@ -1392,7 +1391,7 @@ class TheFAILEDReviewEndingReadsRetainedFactsOverRealStores(
         source = inspect.getsource(single_worker._SingleWorker._mounted)
         self.assertIn("offered = not writer and workspaces."
                       "material_is_offered", source)
-        # THE THREE CALLERS, and which one asks for the read-only recovery.
+        # The five callers, including the explicit read-only recovery paths.
         whole = inspect.getsource(single_worker._SingleWorker)
         # THE CALL SITES, each with the line that follows it, because the
         # ending's call wraps and a line-by-line scan would miss its operand.
@@ -1400,9 +1399,12 @@ class TheFAILEDReviewEndingReadsRetainedFactsOverRealStores(
         calls = [" ".join(one.strip() for one in lines[index:index + 2])
                  for index, one in enumerate(lines)
                  if "self._mounted(" in one]
-        self.assertEqual(len(calls), 3, calls)
+        self.assertEqual(len(calls), 5, calls)
         self.assertEqual(len([one for one in calls if "writer=False" in one]),
-                         1, calls)
+                         3, calls)
+        # Stopped settlement and held research also re-enter retained roots read-only.
+        for name in ("settle_ended_attempt", "_held_research_ending"):
+            self.assertIn("writer=False", inspect.getsource(getattr(single_worker._SingleWorker, name)))
         # AND IT IS THE ENDING, named from the function that contains it.
         ending = inspect.getsource(single_worker._SingleWorker.ending)
         self.assertIn("writer=False", ending)
@@ -2316,8 +2318,9 @@ class ConstructionFailureReleasesWhatItOpened(StageCase):
         composed = self.composed(journal)
         composed.pooled = type(
             "Pooled", (), {"canonical": True,
-                           "dispatch": lambda self: "asked"})()
-        self.assertEqual(composed.dispatch(), "asked")
+                           "dispatch": lambda self, stage, job: (stage, job)})()
+        stage, job = {"kind": "review"}, {"job_id": "fixture"}
+        self.assertEqual(composed.dispatch(stage, job), (stage, job))
 
 
 class TheFactoryReadsOnlyItsNamedConfiguration(StageCase):
@@ -4192,10 +4195,8 @@ class TheObservationSurfaceIsSeparateAndReadOnly(ServingCase):
             self.composed_document(), job, control, checkout=self.checkout)
 
     def test_it_carries_the_exchange_read_and_no_act(self):
-        from tools import job_manager
         _job, _control, observed = self.observing()
-        self.assertEqual(job_manager._exchange_read(observed).__func__,
-                         type(observed).observe_exchange)
+        self.assertEqual(observed.observe_exchange.__func__, type(observed).observe_exchange)
         for act in ("launch", "dispatch", "conclude", "admit", "claim",
                     "recover", "attach", "drain", "refresh_runtime",
                     "binding_intent", "close", "release"):
@@ -4238,7 +4239,11 @@ class TheObservationSurfaceIsSeparateAndReadOnly(ServingCase):
         from tests.job_manager.fixtures import admitted_submit as submit
         from tests.job_manager.test_review_driver import one_work_submission
         if not self.submitted:
-            submit(job, one_work_submission())
+            document = one_work_submission()
+            # This is an allocation-reader test, with independently eligible roles.
+            for stage in document["jobs"][0]["stages"]:
+                stage["depends_on"] = []
+            submit(job, document)
             self.submitted.append(True)
         stage_id = [row["stage_id"] for row in job._connection.execute(
             "SELECT stage_id, kind FROM stages ORDER BY stage_id")
@@ -4246,9 +4251,10 @@ class TheObservationSurfaceIsSeparateAndReadOnly(ServingCase):
         live = episodes.live_of(job, stage_id)
         stage = {"stage_id": stage_id, "episode": live["episode"],
                  "attempt_id": live["attempt_id"], "kind": kind,
-                 "job_id": stage_id.split(":")[0], "work_id": self.work,
+                 "job_id": stage_id.split("/")[0], "work_id": self.work,
                  "profile_name": self.config["profile_name"],
                  "profile_digest": self.config["profile_digest"]}
+        stage[scheduler.PREDECESSOR_ATTEMPTS] = {}
         scheduler.reserve(job, stage)
         return stage
 
@@ -4580,13 +4586,15 @@ class ComposedOneJobCase(ServingCase):
         from baton_v12.job_manager import sweep as tick
         from tests.job_manager import fixtures
 
+        reports = []
         for _ in range(ticks):
-            tick(job, composed, now=fixtures.NOW)
+            report = tick(job, composed, now=fixtures.NOW)
+            reports.append(report)
             held = self.states(job, composed)
             if held.get(kind) == want:
                 return held
         self.fail(f"the {kind} stage never reached {want!r}: "
-                  f"{self.states(job, composed)}")
+                  f"{self.states(job, composed)}; sweeps {reports}")
 
     def operations_of(self, composed, role):
         """One role's composed operations, through the public list."""
@@ -5316,7 +5324,7 @@ class TheComposedHandoffCarriesItsOwnQuiescenceEvidence(ComposedOneJobCase):
         [admit] = [one for one in report["acts"] if one.get("act") == "admit"]
         self.assertEqual(admit["outcome"], "performed")
         self.assertEqual(self.states(held.job, held.composed)["review"],
-                         "offered")
+                         "waiting")
 
 
 class TheComposedEndingIsOrderedAndSettledFromItsOwnRecord(ComposedOneJobCase):
@@ -5932,6 +5940,7 @@ class OrdinaryTerminalLifecycle(ComposedOneJobCase):
         # Provision the disposable target at its Git-reviewed ordinary mode,
         # independently of the test process umask, before starting any worker.
         os.chmod(os.path.join(self.source, "harness.py"), 0o644)
+        establish_target_posture(self, self.source, os.getgid())
         authority = Authority.open(self.authority_path, expected_authority_uuid=self.config["authority_uuid"])
         try:
             # Pin once after bootstrap; subsequent policy drift still refuses.
@@ -7198,7 +7207,6 @@ class OneRefusedClaimLeavesEveryOtherJobAlone(ComposedOneJobCase):
         from tests.job_manager import fixtures
 
         held = self.carried()
-        tick(held.job, held.composed, now=fixtures.NOW)
         direct = single_worker._AuthoritySession.claim
         with mock.patch.object(single_worker._ManagerClaimSession, "claim",
                                direct):
@@ -7239,20 +7247,21 @@ class OneRefusedClaimLeavesEveryOtherJobAlone(ComposedOneJobCase):
         self.assertEqual(self.offers(held, "job-a/review"), offered)
 
     def test_why_the_joined_proof_is_composed_outside_this_deployment(self):
-        """The three owner refusals that stop this deployment carrying a
-        second progressing Job, measured rather than asserted."""
+        """The retired claim frees its offer, but the shared line still refuses B."""
         from baton_v12.job_manager import sweep as tick
         from tests.job_manager import fixtures
 
         held = self.carried()
+        starts = len(self.engine.starts)
         report = tick(held.job, held.composed, now=fixtures.NOW)
-        [admit] = [one for one in report["acts"]
-                   if one["stage_id"] == "job-b/implementation"]
-        self.assertEqual((admit["act"], admit["outcome"]),
-                         ("admit", "deferred"))
-        self.assertIn("already has a live offer", admit["detail"]["message"])
-        self.assertEqual(self.job_states(held, "job-b")["implementation"],
-                         "queued")
+        acts = [one for one in report["acts"] if one["stage_id"] == "job-b/implementation"]
+        self.assertEqual([(one["act"], one["outcome"]) for one in acts],
+                         [("admit", "performed"), ("claim", "performed")])
+        [started] = [one for one in report["started"] if one["stage_id"] == "job-b/implementation"]
+        self.assertEqual(started["outcome"], "refused")
+        self.assertIn("line state 'review-ready' does not admit a writer", started["detail"]["message"])
+        self.assertEqual(self.job_states(held, "job-b")["implementation"], "exceptional")
+        self.assertEqual(len(self.engine.starts), starts)
 
     def test_a_second_worker_for_one_role_is_refused_by_the_document(self):
         with self.assertRaises(ContractRefusal) as caught:
@@ -7586,7 +7595,6 @@ class TwoIndependentlyBoundWorkersShareOneSweep(SingleWorkerCase):
         from tests.job_manager import fixtures
 
         held = self.serving_pair()
-        tick(held.job, held.pooled, now=fixtures.NOW)
         direct = single_worker._AuthoritySession.claim
         with mock.patch.object(single_worker._ManagerClaimSession, "claim",
                                direct):
@@ -7856,7 +7864,7 @@ class TheMultiWorkerPoolComposesWithoutASecondAllocator(ServingCase):
              for one in scheduler.pool_workers(job)},
             {"implementation-worker": ["implementation"],
              "implementation-worker-2": ["implementation"],
-             "review-worker": ["review"], "review-worker-2": ["review"],
+             "review-worker": ["design-review", "review"], "review-worker-2": ["design-review", "review"],
              "integration-worker": ["integration"]})
 
     def test_every_pooled_worker_carries_its_configured_profile(self):
@@ -11890,6 +11898,7 @@ class TwoBoundJobsTraverseServingAndCorrection(
             os.symlink(self.source, alias)
         deployment.given["integration_workspace"] = alias
         before = self.objects_at(self.source)
+        results_before = [tuple(row) for row in deployment.integration._connection.execute("SELECT result_id FROM integration_results ORDER BY result_id")]
         reference = self.vcs("rev-parse", "refs/heads/main").strip()
 
         refused = []
@@ -11909,8 +11918,8 @@ class TwoBoundJobsTraverseServingAndCorrection(
         self.assertEqual(self.vcs("rev-parse", "refs/heads/main").strip(),
                          reference)
         # NO RESULT WAS COMPOSED EITHER: the guard runs before `prepare_result`.
-        self.assertIsNone(deployment.integration._connection.execute(
-            "SELECT result_id FROM integration_results").fetchone())
+        self.assertEqual([tuple(row) for row in deployment.integration._connection.execute(
+            "SELECT result_id FROM integration_results ORDER BY result_id")], results_before)
 
     def test_a_workspace_that_is_the_target_is_the_same_repository(self):
         """The alias no-write control for the pre-write isolation guard: the
@@ -12254,6 +12263,7 @@ class ANewJobCreatedAfterAFollowsTheAdvancedTarget(
         self.assertEqual(_subprocess.run(
             ["git", "clone", "-q", self.source, place],
             capture_output=True, timeout=60).returncode, 0)
+        establish_target_posture(self, place, os.getgid())
         return place
 
     def only_a(self, document):
@@ -14141,7 +14151,8 @@ class OwnerPacedResearchTurns(ComposedOneJobCase):
         commands = []
         for container in self.engine.records.values():
             root = next(m["Source"] for m in container["mounts"] if m["Destination"] == exchange.COMMAND_TARGET)
-            commands.extend(json.loads(path.read_bytes()) for path in sorted(pathlib.Path(root).glob("*.json")))
+            # Inbox metadata shares the directory but is not a command frame.
+            commands.extend(json.loads(path.read_bytes()) for path in sorted(pathlib.Path(root).glob("*.json")) if not path.name.startswith("."))
         starts = [tuple(row) for row in self.control._connection.execute(
             "SELECT operation_id, state FROM operations WHERE kind='runtime.start' ORDER BY operation_id")]
         return commands, starts
@@ -14548,10 +14559,23 @@ def _research_worker_exchange(mounts, phase, channel, contributor):
     os.environ["BATON_ATTEMPT_LOG_ROOM"] = mounts["/run/baton/attempt-logs"]
     check, prepare = home.checked_home, home.prepare
     host_home = mounts[provider_policy.HOME]
+    def prepared_home(path, **kw):
+        target = os.path.join(host_home, kw["credential_path"])
+        source = kw["delivered"]
+        expected = mounts[provider_policy.HOME + "/" + kw["credential_path"]]
+        if os.stat(expected) != os.stat(source):
+            raise AssertionError("simulated credential mounts disagree")
+        # Simulate the bind mount with a fixture-owned hardlink. Only kernel
+        # mount metadata is synthetic; the real validator still checks inodes.
+        os.unlink(target)
+        os.link(source, target)
+        facts = {host_home: {"rw"}, os.path.dirname(target): {"rw"}, target: {"ro"}, source: {"ro"}}
+        with mock.patch.object(home, "_mount_options", return_value=facts):
+            return prepare(host_home, **kw)
     with tempfile.TemporaryDirectory() as scratch, \
          mock.patch.object(claude_agent, "_research_git", mounted_git), \
          mock.patch.object(home, "checked_home", side_effect=lambda path: check(host_home)), \
-         mock.patch.object(home, "prepare", side_effect=lambda path, **kw: prepare(host_home, **kw)):
+         mock.patch.object(home, "prepare", side_effect=prepared_home):
         agent = claude_agent.ClaudeAgent(run=run, home=scratch)
         raise SystemExit(baton_worker.serve_exchange(agent, seen, seen["session"],
                                                      mounts[exchange.COMMAND_TARGET], mounts[exchange.EVENT_TARGET]))

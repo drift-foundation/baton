@@ -62,6 +62,11 @@ class OperatorViewCase(unittest.TestCase):
         home = tempfile.mkdtemp(prefix="v12-w321776-op-")
         self.addCleanup(shutil.rmtree, home, True)
         self.home = home
+        scratch = tempfile.TemporaryDirectory(prefix="operator-view-")
+        self.addCleanup(scratch.cleanup)
+        patch = mock.patch.object(dogfood_operator, "VERIFICATION_TEMP_ROOT", scratch.name)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.proposal = os.path.join(home, "storage", "proposal")
         self.inputs = os.path.join(home, "input")
         os.makedirs(self.proposal)

@@ -2318,6 +2318,7 @@ class TheConnectedHANDOFFIsProvedEndToEnd(SingleWorkerCase):
             (os.path.join(delivery, "events"), "/run/baton/exchange/events", "rw"),
             (os.path.join(self.config["launch_home"], "logs", attempt_id),
              "/run/baton/attempt-logs", "rw"),
+            (os.path.join(self.config["launch_home"], "responses", attempt_id), "/baton/out", "rw"),
         ]
         vector = [(one["Source"], one["Destination"],
                    "rw" if one["RW"] else "ro") for one in engine.mounts]
@@ -3548,7 +3549,9 @@ class TheProductionCompositionIsRestartSafe(SingleWorkerCase):
         job, control = self.stores("accepted")
         submit(job, self.submission)
         operations = self.operations(job, control, engine)
-        reconcile(job, operations, now=fixtures.NOW)
+        receipt = operations.receipt_of
+        with mock.patch.object(type(operations), "receipt_of", lambda _self, operation: None if operation.startswith("offer.accept:") else receipt(operation)):
+            reconcile(job, operations, now=fixtures.NOW)
         before = status(job, operations, observed_at=fixtures.NOW)
         self.assertEqual(before["jobs"][0]["stages"][0]["state"], "offered")
         operations.close()
@@ -4412,6 +4415,7 @@ class TheCertifiedWorkerReachesTheDeliveredTask(SingleWorkerCase):
                                                      launch_document, spoken)
         import baton_worker
         import claude_agent
+        import worker_inbox
         from claude_agent import ClaudeAgent
 
         inputs = self.composed_root()
@@ -4450,7 +4454,10 @@ class TheCertifiedWorkerReachesTheDeliveredTask(SingleWorkerCase):
         outputs = os.path.join(self.root, "worker-output")
         scratch = os.path.join(self.root, "worker-scratch")
         credentials = os.path.join(self.root, "worker-credentials")
-        for place in (outputs, scratch, credentials):
+        responses = os.path.join(self.root, "worker-responses")
+        command = os.path.join(self.root, "worker-command")
+        events = os.path.join(self.root, "worker-events")
+        for place in (outputs, scratch, credentials, responses, command, events):
             os.makedirs(place)
         with open(os.path.join(credentials, "claude"), "w",
                   encoding="utf-8") as writing:
@@ -4460,7 +4467,10 @@ class TheCertifiedWorkerReachesTheDeliveredTask(SingleWorkerCase):
                 (baton_worker, "OUTPUT_ROOT", outputs),
                 (claude_agent, "INPUT_ROOT", inputs),
                 (claude_agent, "OUTPUT_ROOT", outputs),
-                (claude_agent, "CREDENTIAL_ROOT", credentials)):
+                (claude_agent, "CREDENTIAL_ROOT", credentials),
+                (claude_agent.worker_response, "ROOT", responses),
+                (worker_inbox, "COMMAND_ROOT", command),
+                (worker_inbox, "EVENT_ROOT", events)):
             held = getattr(module, name)
             setattr(module, name, value)
             self.addCleanup(setattr, module, name, held)
@@ -4469,6 +4479,11 @@ class TheCertifiedWorkerReachesTheDeliveredTask(SingleWorkerCase):
 
         def provider(argv, **options):
             spoke.append(list(argv))
+            if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                # A simulated provider obeys the same response contract and
+                # never reads/writes the enclosing worker's response room.
+                with open(os.path.join(responses, "response.json"), "w") as writing:
+                    json.dump(dict(schema="baton.worker-response/1", outcome="proposal", body={}, attachments=[]), writing)
             return subprocess.CompletedProcess(argv, 0, None, None)
 
         agent = ClaudeAgent(run=provider, home=scratch)
@@ -4539,7 +4554,9 @@ class PreparationCase(SingleWorkerCase):
             clock=lambda: fixtures.NOW,
             checkpoint=lambda point: self.launches.append(point)
             if point == "claimed" else None)
-        reconcile(job, operations, now=fixtures.NOW)
+        receipt = operations.receipt_of
+        with mock.patch.object(type(operations), "receipt_of", lambda _self, operation: None if operation.startswith("offer.accept:") else receipt(operation)):
+            reconcile(job, operations, now=fixtures.NOW)
         held = self.staged(status(job, operations, observed_at=fixtures.NOW))
         self.assertEqual(held["job-a/implementation"]["state"], "offered")
         return job, control, operations, held["job-a/implementation"]
