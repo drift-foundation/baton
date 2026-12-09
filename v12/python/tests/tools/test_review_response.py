@@ -172,9 +172,18 @@ class ReviewResponseDelivery(unittest.TestCase):
         # Later room changes cannot change the sealed review evidence.
         room = Path(case.config['launch_home'], 'responses', producer)
         (room / 'attachments/instructions.patch').write_text('changed after seal')
-        case.ops.close()
-        case.reconnect()
-        case.drive(case.job, case.ops, 'review', 'waiting')
+        from baton_v12.worker_manager import workspaces
+        worker = case.worker_of(case.ops, 'review')
+        roots = case.mounted(case.ops, 'review', reviewer)
+        manifest, assignment = workspaces.read_input_root(roots['inputs'])
+        stage = dict(episodes.live_of(case.job, 'job-a/review'), job_id='job-a')
+        # Drop process-local preparation state. Replay must recover the exact
+        # attachment from the control store, then prove the installed inputs.
+        prepared = worker.stage._prepared.pop(reviewer)
+        try:
+            self.assertEqual(worker._input(roots, assignment, None, stage), manifest)
+        finally:
+            worker.stage._prepared[reviewer] = prepared
         self.assertEqual(self.inspect(case, reviewer), first)
         case.finish_review(reviewer, 'accepted')
 
