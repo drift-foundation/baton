@@ -662,3 +662,120 @@ class AFailedRefreshTravelsWithTheSupplementRefusal(
         self.assertIn("supplement delivery", str(caught.exception))
         self.assertIn("nominated-source refresh also failed",
                       str(caught.exception))
+
+
+class RetainedProposalShallowLine(unittest.TestCase):
+    """Real Git, including absent pre-base history and exit-zero ref rejection."""
+
+    def setUp(self):
+        from pathlib import Path
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.source = self.root / 'source'
+        self.line = self.root / 'line'
+        self.commands = []
+        self.git('init', '--quiet', str(self.source))
+        self.git('-C', str(self.source), 'config', 'user.name', 'Fixture')
+        self.git('-C', str(self.source), 'config', 'user.email', 'fixture@example.invalid')
+        for message in ('ancestor', 'base'):
+            (self.source / 'candidate.txt').write_text(message + '\n')
+            self.git('-C', str(self.source), 'add', '.')
+            self.git('-C', str(self.source), 'commit', '--quiet', '-m', message)
+        self.base = self.git('-C', str(self.source), 'rev-parse', 'HEAD')
+        self.ancestor = self.git('-C', str(self.source), 'rev-parse', 'HEAD^')
+
+    def runner(self, argv):
+        self.commands.append(tuple(argv))
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        return dict(returncode=done.returncode, stdout=done.stdout, stderr=done.stderr)
+
+    def git(self, *args):
+        answer = self.runner(['git', *args])
+        self.assertEqual(answer['returncode'], 0, answer['stderr'])
+        return answer['stdout'].strip()
+
+    def proposal(self, shallow):
+        self.git('clone', '--quiet', *(['--depth=1'] if shallow else []), self.source.as_uri(), str(self.line))
+        self.assertEqual(self.git('-C', str(self.line), 'rev-parse', '--is-shallow-repository'), str(shallow).lower())
+        if shallow:
+            missing = self.runner(['git', '-C', str(self.line), 'cat-file', '-e', self.ancestor])
+            self.assertNotEqual(missing['returncode'], 0)
+        for message in ('entry', 'failed head'):
+            (self.line / 'candidate.txt').write_text(message + '\n')
+            self.git('-C', str(self.line), 'add', '.')
+            self.git('-C', str(self.line), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                     'commit', '--quiet', '-m', message)
+            if message == 'entry':
+                self.entry = self.git('-C', str(self.line), 'rev-parse', 'HEAD')
+        self.head = self.git('-C', str(self.line), 'rev-parse', 'HEAD')
+        self.bundle = self.root / 'proposal.bundle'
+        self.git('-C', str(self.line), 'bundle', 'create', str(self.bundle), self.base + '..HEAD')
+
+    def verify(self, runner=None, **changes):
+        return GitCheckpointProfile(runner or self.runner).verify_retained_proposal(
+            str(self.line), str(self.bundle), **dict(dict(base=self.base, entry=self.entry, head=self.head), **changes))
+
+    def test_shallow_line_verifies_without_pre_base_history(self):
+        self.proposal(True)
+        self.assertEqual(self.verify(), self.head)
+        self.assertEqual((self.line / '.git' / 'shallow').read_text().strip(), self.base)
+
+    def test_full_history_line_verifies(self):
+        self.proposal(False)
+        self.assertEqual(self.verify(), self.head)
+        self.assertFalse((self.line / '.git' / 'shallow').exists())
+
+    def test_silent_fetch_rejection_names_missing_base_before_unpack(self):
+        self.proposal(True)
+        self.commands.clear()
+        def reject(argv):
+            # Exercise Git's actual exit-zero rejection, not a fabricated result.
+            if 'fetch' in argv:
+                argv = tuple(word for word in argv if word != '--update-shallow')
+                answer = self.runner(argv)
+                self.assertEqual(answer['returncode'], 0)
+                self.assertIn('shallow roots are not allowed to be updated', answer['stderr'])
+                return answer
+            return self.runner(argv)
+        with self.assertRaisesRegex(ProfileRefusal, 'retained proposal prerequisite refs/heads/base'):
+            self.verify(reject)
+        self.assertFalse(any('unbundle' in argv for argv in self.commands))
+
+    def test_fetch_of_wrong_base_is_refused_before_unpack(self):
+        self.proposal(False)
+        self.commands.clear()
+        def wrong(argv):
+            if 'fetch' in argv:
+                argv = (*argv[:-1], self.ancestor + ':refs/heads/base')
+            return self.runner(argv)
+        with self.assertRaisesRegex(ProfileRefusal, 'refs/heads/base.*declared base'):
+            self.verify(wrong)
+        self.assertFalse(any('unbundle' in argv for argv in self.commands))
+
+    def test_shallow_line_still_refuses_incomplete_bundle(self):
+        self.proposal(True)
+        header, separator, pack = self.bundle.read_bytes().partition(b'\n\n')
+        self.assertTrue(pack.startswith(b'PACK'))
+        self.bundle.write_bytes(header + separator + pack[:12])
+        with self.assertRaisesRegex(ProfileRefusal, 'retained proposal unpack'):
+            self.verify()
+
+    def test_shallow_line_still_requires_exact_bundle_head(self):
+        self.proposal(True)
+        self.git('-C', str(self.line), 'branch', 'other-name', self.head)
+        self.git('-C', str(self.line), 'bundle', 'create', str(self.bundle), self.base + '..other-name')
+        with self.assertRaisesRegex(ProfileRefusal, 'bundle does not name the exact failed turn head'):
+            self.verify()
+
+    def test_shallow_line_still_requires_entry_ancestry(self):
+        self.proposal(True)
+        with self.assertRaisesRegex(ProfileRefusal, 'proposal entry ancestry'):
+            self.verify(entry=self.ancestor)
+
+    def test_shallow_bundle_cannot_borrow_post_base_prerequisites_from_line(self):
+        self.proposal(True)
+        self.git('-C', str(self.line), 'bundle', 'create', str(self.bundle), self.entry + '..HEAD')
+        # The live line can verify this bundle, but the isolated base cannot:
+        # accepting it would silently borrow missing transport history.
+        self.git('-C', str(self.line), 'bundle', 'verify', str(self.bundle))
+        with self.assertRaisesRegex(ProfileRefusal, 'retained proposal unpack'):
+            self.verify()

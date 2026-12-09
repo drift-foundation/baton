@@ -491,8 +491,15 @@ class GitCheckpointProfile:
         with tempfile.TemporaryDirectory(prefix=".verify-proposal-", dir=os.path.dirname(repository)) as isolated:
             self._run(["git", "init", "--bare", "--quiet", isolated], "retained proposal repository")
             git = ["git", "-C", isolated]
-            self._run(git + ["fetch", "--no-tags", "--quiet", repository, base + ":refs/heads/base"],
+            # A shallow source requires permission to copy its boundary. Git
+            # can otherwise reject the ref with only a warning and exit zero,
+            # leaving objects present but unreachable for bundle prerequisites.
+            self._run(git + ["fetch", "--update-shallow", "--no-tags", "--quiet", repository, base + ":refs/heads/base"],
                       "retained proposal prerequisite")
+            fetched = self._run(git + ["rev-parse", "--verify", "refs/heads/base^{commit}"],
+                                "retained proposal prerequisite refs/heads/base").strip()
+            if fetched != base:
+                raise ProfileRefusal("retained proposal prerequisite refs/heads/base differs from the declared base")
             self._run(git + ["bundle", "unbundle", transport], "retained proposal unpack")
             self._run(git + ["cat-file", "-e", head + "^{tree}"], "retained proposal tree")
             self._run(git + ["fsck", "--connectivity-only", "--no-dangling", head], "retained proposal connectivity")

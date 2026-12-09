@@ -592,3 +592,22 @@ ambient credential and requires no live provider, engine or network. Set
 Prepared-interpreter comparison coverage belongs to `manager-pure` and
 `tools-pure`; run each with an explicit worker count of two. Live subscription
 refresh remains an owner check after rollout.
+
+### Shallow retained-proposal retry smoke
+
+`sh v12/python/verify-shallow-retry.sh` exercises a failed implementation with
+commits beyond its base through owner `manager start-phase`, on shallow and
+full-history lines. The replacement starts at the retained failed head and
+continues through ordinary verification and review. Real Git adapter cases use
+a depth-one clone with absent pre-base history and reproduce Git's exit-zero
+shallow-ref rejection; the check must refuse the missing `refs/heads/base` before
+unbundling. Wrong base, wrong bundle head, missing post-base prerequisites,
+incomplete transport and invalid entry ancestry remain refusals. Retained-proposal
+cancellation also runs on shallow and full-history lines.
+
+The smoke uses ambient worker Python and installed dependencies, with disposable
+stores/repositories and deterministic engine/provider fixtures. It needs no venv,
+network, daemon or live instance. Set `BATON_SHALLOW_RETRY_SUMMARY` to retain the
+exact accounting ledger. Prepared-interpreter coverage belongs to the existing
+`manager-pure` and `tools-pure` groups; run the selected base/candidate comparisons
+sequentially with `just test-group GROUP 2 SUMMARY`.
