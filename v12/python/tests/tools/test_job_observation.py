@@ -24,7 +24,8 @@ def document():
                                   "state": "running", "attempt_id": "attempt-a", "episode": 1,
                                   "episodes": [{"episode": 1, "attempt_id": "attempt-a"}],
                                   "allocation": {"episode": 1, "assignment_id": "attempt-a"},
-                                  "runtime": {"activity": {"attempt_id": "attempt-a", "bytes_observed": 0,
+                                  "runtime": {"execution_runtime": "running",
+                                              "activity": {"attempt_id": "attempt-a", "bytes_observed": 0,
                                                            "observed_at": "2026-11-19T17:59:00.000Z"}},
                                   "exchange": {"states": [{"operation": "work", "state": "dispatched"}]}}]}]}
 
@@ -865,9 +866,11 @@ class A1Contract(unittest.TestCase):
             self.check(doc, (expected,), tuple(others) + ("execution started", "provider started"))
 
     def test_14_runtime_is_recorded_not_started(self):
+        # W306793: a recorded runtime identity alone is no running evidence;
+        # the row says so instead of claiming progress.
         doc, stage = self.fixture()
         stage["runtime"] = {"runtime_id": "runtime-a"}
-        self.check(doc, ("runtime recorded: runtime-a",), ("started", "running"))
+        self.check(doc, ("runtime recorded: runtime-a", "not confirmed running"), ("started", "in progress"))
 
     def test_15_recorded_failed_start(self):
         doc, stage = self.fixture()
@@ -876,9 +879,11 @@ class A1Contract(unittest.TestCase):
         self.check(doc, ("runtime start failed", "runtime recorded: runtime-a"), ("execution started",))
 
     def test_16_acceptance_is_not_start(self):
+        # W306793: an accepted command is no running evidence either.
         doc, stage = self.fixture()
         stage["exchange"] = {"receipt": {"accepted_at": NOW}}
-        self.check(doc, ("command accepted (reported) at " + NOW, "duration unknown"), ("started", "running", "provider"))
+        self.check(doc, ("command accepted (reported) at " + NOW, "duration unknown", "not confirmed running"),
+                   ("started", "provider", "in progress"))
 
     def test_17_dispatch_is_reported_not_start(self):
         doc, stage = self.fixture()
@@ -932,6 +937,7 @@ class A1Contract(unittest.TestCase):
 
     def test_23_running_order_is_in_progress_stopping(self):
         doc, stage = self.fixture()
+        stage["runtime"] = {"execution_runtime": "running"}
         self.cancel(doc, "ordered")
         self.check(doc, ("in progress — stopping (ordered)",), ("stopped",))
 
@@ -947,6 +953,7 @@ class A1Contract(unittest.TestCase):
         stage["allocation"]["episode"] = 2
         stage["episodes"].insert(0, {"episode": 1, "attempt_id": "older", "ended_state": "exceptional", "ended_at": NOW})
         stage["allocations"] = [{"episode": 1, "assignment_id": "older"}]
+        stage["runtime"] = {"execution_runtime": "running"}
         self.cancel(doc, "ceased", "older", 1)
         outputs = self.check(doc, ("in progress; admission admitted", "attempt 1 older — stopped", "attempt 2 attempt-a"))
         for output in outputs:
@@ -1067,10 +1074,12 @@ class A1Contract(unittest.TestCase):
 
     def test_35_documentation_names_rules_and_approved_words(self):
         documentation = (Path(__file__).parents[2] / "JOB-VIEWER.md").read_text()
-        for words in ("admitted", "not admitted", "unknown", "episode", "assignment id", "attempt id", "Command accepted", "Execution started", "provider started", "planned", "ready", "in progress", "waiting for an answer", "answered — held", "changes requested", "done", "Failed", "stopping", "stopped", "cancelled before start"):
+        for words in ("admitted", "not admitted", "unknown", "episode", "assignment id", "attempt id", "Command accepted", "Execution started", "provider started", "planned", "ready", "in progress", "waiting for an answer", "answered — held", "changes requested", "done", "Failed", "stopping", "stopped", "cancelled before start", "not confirmed running", "agent exited", "agent exit observed"):
             self.assertIn(words, documentation)
         for state, expected in (("offered", "admitted"), ("claimed", "admitted"), ("starting", "admitted"), ("waiting", "admitted"), ("reviewing", "in progress"), ("answering", "in progress"), ("changes-requested", "changes requested")):
             doc, stage = self.fixture(state)
+            # W306793: the progress words require the runtime observed alive.
+            stage["runtime"] = {"execution_runtime": "running"}
             self.check(doc, (expected + "; admission admitted",))
 
 class JobHeadlines(unittest.TestCase):
@@ -1237,6 +1246,7 @@ class AFrozenReviewWithoutAReportIsBlocked(unittest.TestCase):
             {"stage_id": "job-a/review", "kind": "review", "state": "answering",
              "attempt_id": self.REVIEW_ATTEMPT, "episode": 1,
              "episodes": [{"episode": 1, "attempt_id": self.REVIEW_ATTEMPT}],
+             "runtime": {"runtime_id": "runtime-review", "execution_runtime": "running"},
              "allocation": {"episode": 1, "assignment_id": self.REVIEW_ATTEMPT, "allocation_state": "reserved"},
              "gates": [{"open": True, "stage_id": "job-a/implementation", "state": "completed"}],
              "attempt_diagnostics": {"schema": DIAGNOSTIC_SCHEMA, "attempt_id": self.REVIEW_ATTEMPT, "worker_declaration": self.declaration(
@@ -1316,6 +1326,7 @@ class AFrozenReviewWithoutAReportIsBlocked(unittest.TestCase):
         doc["jobs"][0]["stages"].append({"stage_id": "job-a/integration", "kind": "integration", "state": "running",
                                          "attempt_id": "attempt-int", "episode": 1,
                                          "episodes": [{"episode": 1, "attempt_id": "attempt-int"}],
+                                         "runtime": {"runtime_id": "runtime-int", "execution_runtime": "running"},
                                          "allocation": {"episode": 1, "assignment_id": "attempt-int"}})
         self.assertEqual(self.seen(doc)[0]["headline"], "IN PROGRESS")
 
@@ -1350,6 +1361,7 @@ class AFrozenReviewWithoutAReportIsBlocked(unittest.TestCase):
         doc["jobs"][0]["stages"].append({"stage_id": "job-a/integration", "kind": "integration", "state": "running",
                                          "attempt_id": "attempt-int", "episode": 1,
                                          "episodes": [{"episode": 1, "attempt_id": "attempt-int"}],
+                                         "runtime": {"runtime_id": "runtime-int", "execution_runtime": "running"},
                                          "allocation": {"episode": 1, "assignment_id": "attempt-int"}})
         view, phases = self.seen(doc)
         self.assertEqual((view["headline"], view["headline_reason"]), ("IN PROGRESS", ""))
@@ -1468,12 +1480,96 @@ class AnObservedAgentExitIsNotProgress(unittest.TestCase):
                 self.assertNotIn("DONE", view["headline"])
 
     def test_a_confirmed_running_attempt_still_reads_IN_PROGRESS(self):
-        # A live axis, and the established no-axis publications, are not exits.
-        for axis in ("running", None):
+        # Positive running evidence: observed running, with or without a stop
+        # requested whose exit has not been seen yet.
+        for axis in ("running", "cancel-requested", "stopping"):
             with self.subTest(axis=axis):
                 view, phases = self.seen(self.job(axis=axis, deferred=False))
                 self.assertEqual(view["headline"], "IN PROGRESS")
                 self.assertEqual(phases["implementation"]["row_position"], "in progress")
+
+    def unconfirmed(self, doc, axis):
+        stage = doc["jobs"][0]["stages"][0]
+        if axis == "missing":
+            stage.pop("runtime")
+        else:
+            stage["runtime"] = ({"runtime_id": "runtime-impl"} if axis is None
+                                else {"runtime_id": "runtime-impl", "execution_runtime": axis})
+        return doc
+
+    UNCONFIRMED_AXES = ("uncertain", "not-started", "start-requested", None, "missing")
+
+    def test_an_unconfirmed_runtime_is_not_progress_on_index_and_detail(self):
+        # W306793 review R4: PROGRESS requires positive running evidence; an
+        # uncertain, not-started or start-requested axis, a runtime record
+        # without the member and no runtime record at all are none, and none
+        # of them is an observed exit either.
+        for axis in self.UNCONFIRMED_AXES:
+            for state in ("running", "reviewing", "integrating", "answering"):
+                with self.subTest(axis=axis, state=state):
+                    doc = self.unconfirmed(self.job(state=state, deferred=False), axis)
+                    view, phases = self.seen(doc)
+                    recorded = axis if type(axis) is str and axis != "missing" else "not observed"
+                    sentence = "agent not confirmed running; runtime " + recorded
+                    self.assertEqual((view["headline"], view["headline_reason"]),
+                                     ("UNKNOWN", "job-a/implementation: " + sentence))
+                    self.assertEqual(phases["implementation"]["row_position"],
+                                     "not confirmed running")
+                    self.assertEqual(phases["implementation"]["reason"], sentence)
+                    status, listed, detail = views(doc)
+                    for rendered in (status, listed, detail):
+                        self.assertNotIn("PROGRESS", rendered)
+                        self.assertNotIn("agent exited", rendered)
+                    self.assertIn("not confirmed running", listed)
+                    self.assertIn(sentence, detail)
+
+    def test_an_unconfirmed_runtime_beside_another_confirmed_running_agent_is_their_progress_not_its(self):
+        # Overlapping attempts: the confirmed running agent leads the Job, and
+        # the unconfirmed row still never reads as running.
+        doc = self.unconfirmed(self.job(deferred=False), "uncertain")
+        doc["jobs"][0]["stages"].append(
+            {"stage_id": "job-a/integration", "kind": "integration", "state": "running",
+             "attempt_id": "attempt-int", "episode": 1,
+             "episodes": [{"episode": 1, "attempt_id": "attempt-int"}],
+             "allocation": {"episode": 1, "assignment_id": "attempt-int"},
+             "runtime": {"runtime_id": "runtime-int", "execution_runtime": "running"}})
+        view, phases = self.seen(doc)
+        self.assertEqual((view["headline"], view["headline_reason"]), ("IN PROGRESS", ""))
+        self.assertEqual(phases["implementation"]["row_position"], "not confirmed running")
+        self.assertEqual(phases["integration"]["row_position"], "running")
+
+    def test_overlapping_unconfirmed_attempts_without_a_confirmed_running_agent_are_no_progress(self):
+        # The same overlap with the other agent unconfirmed too: no phase may
+        # read as progress, on the index or in detail, and both are named.
+        doc = self.unconfirmed(self.job(deferred=False), "uncertain")
+        doc["jobs"][0]["stages"].append(
+            {"stage_id": "job-a/integration", "kind": "integration", "state": "running",
+             "attempt_id": "attempt-int", "episode": 1,
+             "episodes": [{"episode": 1, "attempt_id": "attempt-int"}],
+             "allocation": {"episode": 1, "assignment_id": "attempt-int"},
+             "runtime": {"runtime_id": "runtime-int", "execution_runtime": "start-requested"}})
+        view, phases = self.seen(doc)
+        self.assertEqual(view["headline"], "UNKNOWN")
+        self.assertEqual(view["headline_reason"],
+                         "job-a/implementation: agent not confirmed running; runtime uncertain; "
+                         "job-a/integration: agent not confirmed running; runtime start-requested")
+        self.assertEqual(phases["implementation"]["row_position"], "not confirmed running")
+        self.assertEqual(phases["integration"]["row_position"], "not confirmed running")
+        for rendered in views(doc):
+            self.assertNotIn("PROGRESS", rendered)
+
+    def test_a_later_unconfirmed_attempt_is_not_progress_either(self):
+        # A later admitted attempt inherits nothing from the first exit, and
+        # its own start-requested runtime is still not positive evidence.
+        doc = self.job(deferred=False)
+        stage = doc["jobs"][0]["stages"][0]
+        stage.update(state="running", attempt_id="attempt-retry", episode=2,
+                     runtime={"runtime_id": "runtime-retry", "execution_runtime": "start-requested"},
+                     allocation={"episode": 2, "assignment_id": "attempt-retry"})
+        stage["episodes"].append({"episode": 2, "attempt_id": "attempt-retry"})
+        view, phases = self.seen(doc)
+        self.assertEqual(view["headline"], "UNKNOWN")
+        self.assertEqual(phases["implementation"]["row_position"], "not confirmed running")
 
     def test_a_later_attempt_confirmed_running_is_progress_despite_the_first_exit(self):
         doc = self.job()

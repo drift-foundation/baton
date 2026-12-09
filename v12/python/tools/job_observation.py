@@ -162,6 +162,19 @@ def _job_headline(job, phases):
                 held_reasons.append(sentence)
     if held_reasons:
         return "BLOCKED", "; ".join(held_reasons)
+    # W306793 (00E review R4): a stale running word whose current attempt has
+    # no positive running evidence is not progress -- genuine activity
+    # elsewhere was answered above. No exit is observed and nothing recorded
+    # says what happens next, so the Job is honestly UNKNOWN, named by phase.
+    unconfirmed = []
+    for phase in phases:
+        if (phase["admission"] == "admitted"
+                and phase["execution_position"].startswith("not confirmed running")):
+            sentence = phase["stage_id"] + ": " + phase["reason"]
+            if sentence not in unconfirmed:
+                unconfirmed.append(sentence)
+    if unconfirmed:
+        return "UNKNOWN", "; ".join(unconfirmed)
     if manual_open and all(state in ("completed", "blocked", "queued") for state in states):
         if _externally_blocked(stages):
             return "BLOCKED", ""
@@ -972,6 +985,37 @@ def observed_agent_exit(stage):
     return _mapping(stage.get("runtime")).get("execution_runtime") in AGENT_EXIT_RUNTIMES
 
 
+# W306793 (00E review R4): THE AXIS WORDS THAT ARE POSITIVE EVIDENCE the
+# current attempt's agent is alive right now: observed running, or observed
+# running with a stop requested and no exit seen yet. `not-started`,
+# `start-requested` and `uncertain`, a missing member and a missing runtime
+# observation are NOT evidence of progress -- and they are not exits either
+# (`observed_agent_exit` never reads them as one): they read as "not
+# confirmed running".
+CONFIRMED_RUNNING_RUNTIMES = ("running", "cancel-requested", "stopping")
+
+
+def confirmed_running(stage):
+    """Whether the CURRENT attempt's agent is positively observed running.
+
+    The published runtime is the current attempt's record (see
+    `observed_agent_exit`), so another attempt's runtime never confirms this
+    one. PROGRESS is reported only on this positive evidence, exactly as the
+    producer's own projection says the running word only beside a live
+    runtime.
+    """
+    stage = _mapping(stage)
+    if type(stage.get("attempt_id")) is not str or not stage["attempt_id"]:
+        return False
+    return _mapping(stage.get("runtime")).get("execution_runtime") in CONFIRMED_RUNNING_RUNTIMES
+
+
+def _recorded_runtime_word(stage):
+    """The recorded runtime axis for a sentence, `not observed` when absent."""
+    axis = _mapping(_mapping(stage).get("runtime")).get("execution_runtime")
+    return _status_text(axis) if type(axis) is str and axis else "not observed"
+
+
 def outstanding_refusals(stage):
     """The published outstanding reasons this stage's CURRENT attempt's owed
     acts did not happen (W197661's deferral axis), as bounded sentences.
@@ -1157,6 +1201,11 @@ def _ordinary_reason(stage, state):
         refused = outstanding_refusals(stage)
         return "agent exit observed; " + ("; ".join(refused) if refused
                                           else "this phase has not ended")
+    if (state in _EXIT_STALE_STATES and type(stage.get("attempt_id")) is str
+            and stage["attempt_id"] and not confirmed_running(stage)):
+        # W306793 (00E review R4): no positive running evidence and no
+        # observed exit; the recorded axis is reported as read.
+        return "agent not confirmed running; runtime " + _recorded_runtime_word(stage)
     if state == "exceptional" and removal_sentence(stage) is not None:
         return removal_sentence(stage)
     if state == "exceptional":
@@ -1303,6 +1352,12 @@ def _position(stage, held):
         # the stale running word; the reason line says what is recorded to
         # happen next. Cancellation stop words below keep their place.
         position = "agent exited"
+    elif position == "in progress" and not confirmed_running(stage):
+        # W306793 (00E review R4): PROGRESS requires positive running evidence
+        # for the current attempt. `uncertain`, `not-started`,
+        # `start-requested` and a missing observation are no such evidence,
+        # and they are not observed exits either.
+        position = "not confirmed running"
     if state == "exceptional" and held["admission"] == "admitted" and settled_removal(stage) is not None:
         position = "stopped"        # W386766: a settlement removal; the reason line says what is known
     stop = (held["live_attempt"] or {}).get("stop")
