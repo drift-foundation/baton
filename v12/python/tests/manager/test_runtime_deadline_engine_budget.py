@@ -201,6 +201,9 @@ class EngineBudget(unittest.TestCase):
             "990f547a1bb032df2e4dd7a2711489630b086b429bbdf9ca19b45a1cd1fe4718",
             "3c6060438c411dec564b50234e3b6e6e5c60da2bd9baae49b3b520cdaeb5e087",
         )
+        missing = [f"parent-call-{index}.json" for index in range(1, 7)
+                   if not (source / f"parent-call-{index}.json").is_file()]
+        self.assertFalse(missing, "environment prerequisite: restore the six pinned owner-execution-164414/run replay inputs; missing " + ", ".join(missing))
         records = []
         for index, digest in enumerate(digests, 1):
             raw = (source / f"parent-call-{index}.json").read_bytes()

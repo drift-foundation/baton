@@ -40,7 +40,8 @@ CONTEXT = {"Dockerfile": WORKER,
            # context is the worker directory, like the reference image it
            # shares a base with.
            "Dockerfile.publication": WORKER,
-           "Dockerfile.reconciliation": WORKER.parent}
+           "Dockerfile.reconciliation": WORKER.parent,
+           "Dockerfile.verifier": WORKER.parent}
 
 # The one target directory every recipe installs into, and the only one these
 # cases reproduce. A `COPY` to anywhere else is not part of the import path and
@@ -79,10 +80,14 @@ def _directives(recipe):
         if not stripped.upper().startswith("COPY "):
             continue
         parts = stripped.split()[1:]
-        if len(parts) != 2 or parts[0].startswith("--"):
+        if len(parts) < 2 or any(part.startswith("--") for part in parts):
             raise AssertionError(f"{recipe.name} carries a COPY this case "
                                  f"cannot read: {stripped!r}")
-        found.append((parts[0], parts[1]))
+        for source in parts[:-1]:
+            target = parts[-1]
+            if target.endswith("/"):
+                target += pathlib.PurePosixPath(source).name
+            found.append((source, target))
     return found
 
 
@@ -277,9 +282,15 @@ import baton_worker, claude_agent, codex_agent, codex_entry, dogfood_entry, prov
 assert issubclass(codex_agent.CodexAgent, claude_agent.ClaudeAgent)
 assert baton_worker.adapter_refusal is adapter_refusal
 assert claude_agent._SharedDeclarationRefusal is adapter_refusal.AdapterDeclarationRefusal
-assert "codex" not in provider_policy.REALIZATIONS
-assert "codex" not in provider_policy.MANAGED
+assert "codex" in provider_policy.REALIZATIONS
+assert "codex" in provider_policy.MANAGED
 ''')
+
+    def test_the_verifier_recipe_layers_import_the_provider_free_programs(self):
+        root = self.staged("Dockerfile.verifier")
+        self.proving(root, "import environment, verifier_idle, verifier_prepare, verifier_probe")
+        self.assertFalse((root / "claude_agent.py").exists())
+        self.assertFalse((root / "codex_agent.py").exists())
 
     def test_the_producer_and_the_catcher_share_one_type_in_the_package(self):
         """THE PROPERTY THE SHARED MODULE EXISTS FOR, proved where it matters:
@@ -351,8 +362,8 @@ assert baton_worker.adapter_refusal is adapter_refusal
         name = "Dockerfile.publication"
         root = self.staged(name)
         self.assertEqual(sorted(one.name for one in root.iterdir()),
-                         ["baton_worker.py", "publication_entry.py",
-                          "worker-control-1.0.schema.json"])
+                         ["baton_worker.py", "fault_detail.py", "publication_entry.py",
+                          "worker-control-1.0.schema.json", "worker_inbox.py"])
         recipe = (WORKER / name).read_text(encoding="utf-8")
         self.assertIn('ENTRYPOINT ["python3", '
                       '"/opt/baton/publication_entry.py"]', recipe)

@@ -310,7 +310,7 @@ class TheConfiguredWorkspaceGroupRecord(unittest.TestCase):
         other = next((gid for gid in sorted(groups)
                       if gid not in (0, WORKSPACE_GROUP)), None)
         if other is None:
-            self.skipTest("this process holds no second usable group")
+            self.fail("environment prerequisite: this process must hold a second usable group")
         root = tempfile.TemporaryDirectory(prefix="v12-workspace-group-")
         self.addCleanup(root.cleanup)
         store = ControlStore.open(
@@ -356,7 +356,7 @@ class TheConfiguredWorkspaceGroupRecord(unittest.TestCase):
         other = next((gid for gid in sorted(groups)
                       if gid not in (0, WORKSPACE_GROUP)), None)
         if other is None:
-            self.skipTest("this process holds no second usable group")
+            self.fail("environment prerequisite: this process must hold a second usable group")
         return other
 
     def corrupt(self, store, **columns):

@@ -138,6 +138,7 @@ class TheRecipeSaysWhatItWasReviewedToSay(unittest.TestCase):
             "worker/adapter_refusal.py",
             "worker/baton_worker.py",
             "worker/claude_agent.py",
+            "worker/fault_detail.py",
             "worker/integration_contract.py",
             "worker/integration_entry.py",
             "worker/integration_workload.py",

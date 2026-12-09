@@ -856,6 +856,29 @@ class TheBearerIsHeldForTheActsThatSpendIt(SecretCase):
 # journal, each naming it. An entry here is a decision somebody made, and it is
 # checked to name a writer that exists.
 COVERED_ELSEWHERE = {
+    ("owner_phase_start.py", "_upgrade_verdicts", "checkpoint_verdicts_v20"):
+        "copies already retained verdict rows verbatim; no new caller values",
+    ("owner_phase_start.py", "_upgrade_verdicts", "meta"):
+        "writes the constant schema version 20 inside the atomic conversion",
+    ("owner_phase_start.py", "prepare", "review_attachments"):
+        "constant ended state and manager clock, within the owner-start transaction whose selection signature is walked",
+    ("owner_phase_start.py", "prepare", "review_lines"):
+        "closed target state derived from phase and checkpoint inside that same journalled owner-start act",
+    ("review_cycles.py", "freeze_unreleased_recovered_checkpoint", "line_writers"):
+        "closed revocation state/reason and manager clock inside the recovery act; candidate and writer identities cross manager_signature",
+    ("review_cycles.py", "freeze_unreleased_recovered_checkpoint", "line_checkpoints"):
+        "manager-derived checkpoint identity and revision, walked candidate/fence evidence inside the journalled recovery act",
+    ("review_cycles.py", "freeze_unreleased_recovered_checkpoint", "review_lines"):
+        "same recovery act: closed state and derived checkpoint/revision",
+    ("review_cycles.py", "end_retained_review", "review_attachments"):
+        "constant ended state and manager clock inside a journalled act over walked attachment identities",
+    ("review_cycles.py", "end_retained_review", "review_lines"):
+        "constant review-ready state inside the same journalled act",
+    ("review_cycles.py", "hold_design_continuation", "review_lines"):
+        "constant correction-ready state inside a journalled act whose signature walks the exact design receipt identities",
+    ("review_cycles.py", "hold_owner_continuation", "review_lines"):
+        "constant continuation-ready state inside a journalled act whose signature walks the decision and response digest",
+
     # W32649: the runtime lane. Every column it writes is either derived from
     # the assignment's own authority-owned identity -- the four lane parts and
     # the digest over them -- or composed by this manager from the operation it
@@ -983,10 +1006,10 @@ COVERED_ELSEWHERE = {
     ("review_cycles.py", "grant_writer", "review_lines"): "the same",
     ("review_cycles.py", "record_progress", "line_progress"):
         "the progress document rides the progress operation signature",
-    ("review_cycles.py", "freeze_checkpoint", "line_writers"):
+    ("review_cycles.py", "_freeze_checkpoint", "line_writers"):
         "preparation writes manager-derived identities, a closed reason and clock",
-    ("review_cycles.py", "freeze_checkpoint", "line_checkpoints"): "the same",
-    ("review_cycles.py", "freeze_checkpoint", "review_lines"): "the same",
+    ("review_cycles.py", "_freeze_checkpoint", "line_checkpoints"): "the same",
+    ("review_cycles.py", "_freeze_checkpoint", "review_lines"): "the same",
     ("review_cycles.py", "attach_review", "review_attachments"):
         "the exact review fence and identities ride the attachment signature",
     ("review_cycles.py", "attach_review", "review_lines"): "the same",
@@ -1159,6 +1182,9 @@ CONSTRUCTS_A_PORTABLE_ARTEFACT = {
 # composed into a durable or portable artefact — or it deliberately returns the
 # secret to the one party entitled to it.
 RETURNS_NO_CONSTRUCTED_ARTEFACT = {
+    "ControlStore.operation_ids": "returns previously journalled operation identities selected by kind, with no caller text composed into them",
+    "retained_output_of": "returns filesystem measurements after owner-bound cessation, containment and object checks; the caller label is validated by label_of",
+
     # W32649. Both answer with values read from the attempt row and the lane
     # table -- an assignment identity, a holder's attempt id and this manager's
     # own reason -- and construct nothing a caller supplied any part of.

@@ -229,7 +229,7 @@ class TheGenerationsRefuseInTheRightDirection(unittest.TestCase):
 
     def test_another_generation_entirely_is_refused(self):
         with self.assertRaises(ContextRefusal) as refusal:
-            generation(task(schema="baton.dogfood-task/4"))
+            generation(task(schema="baton.dogfood-task/999"))
         self.assertEqual(refusal.exception.detail, "schema")
 
 

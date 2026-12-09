@@ -72,7 +72,7 @@ class FixtureCase(unittest.TestCase):
         self.base = _vcs(self.line, "rev-parse", "HEAD").strip()
 
     def agent(self):
-        return self.module.ProposingAgent(root=self.line)
+        return self.module.ProposingAgent(root=self.line, inputs=os.path.join(self.home, "input"))
 
     def worked(self, seen=None):
         return self.agent().work(seen or {}, self.DECLARED)

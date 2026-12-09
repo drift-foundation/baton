@@ -2579,19 +2579,19 @@ class TheTypedDeclarationCauseAndNothingElseCrosses(Home):
         the generic clause would have published."""
         import adapter_refusal
 
-        for name, value in (("code", "declaration-set-invalid-ish"),
+        for index, (name, value) in enumerate((("code", "declaration-set-invalid-ish"),
                             ("code", "/host/secret"),
                             ("code", None),
                             ("role", "integration"),
                             ("role", True),
                             ("component", "role-adapter-other"),
-                            ("component", "")):
+                            ("component", ""))):
             with self.subTest(member=name, value=value):
                 failed = self.refusal(adapter_refusal.NAME_UNSUPPORTED,
                                       "implementation")
                 setattr(failed, name, value)
                 held, view = self.ran(
-                    failed, attempt=f"attempt-mutated-{name}-{value!r}")
+                    failed, attempt=f"attempt-mutated-{index}")
                 self.assertEqual(view["terminal"]["fault_code"], "agent")
                 self.assertIsNone(view["terminal"]["adapter_failure"])
                 self.assertIn(b'"adapter_failure":null', self.published(held))
@@ -3075,10 +3075,10 @@ class TheFileExchangeLaunchIsWrapped(Home):
                 self.assertIn("payload that is not one document",
                               self.refusing(self.wrapped(payload=value)))
         said = self.refusing(self.wrapped(
-            payload={"schema": "baton.worker-launch/6", "session": "s",
+            payload={"schema": "baton.worker-launch/999", "session": "s",
                      "contract": "c", "role": "r",
                      "transport": exchange.EXCHANGE_TRANSPORT}))
-        self.assertIn("baton.worker-launch/6", said)
+        self.assertIn("baton.worker-launch/999", said)
 
     def test_the_whole_launch_bound_is_measured_on_the_wrapper(self):
         """THE BOUND IS ON THE DOCUMENT THAT IS WRITTEN, which is now the
@@ -3549,6 +3549,8 @@ class InvocationTiming(Home):
         bound={key:fact[key] for key in ("session","attempt_id","sequence_id","command_digest","operation","operation_id")}
         pub=baton_worker._ActivityPublisher(delivery.event_root,bound,lambda:None,invocation=lambda:timing);pub._tick()
         observed=exchange.observation(delivery);doc=document();doc["observed_at"]="2026-09-04T00:00:12.000Z";job=doc["jobs"][0];stage=job["stages"][0];stage.update(attempt_id=self.ATTEMPT,exchange=observed)
+        stage["episodes"][0]["attempt_id"] = self.ATTEMPT
+        stage["allocation"]["assignment_id"] = self.ATTEMPT
         job["control"]={"timing":"trusted","observed_at":doc["observed_at"],"job":{"origin":"2026-09-04T00:00:00.000Z","deadline_at":"2026-09-04T00:05:00.000Z"},"stages":[{"stage_id":stage["stage_id"],"origin":"2026-09-04T00:00:01.000Z","deadline_at":"2026-09-04T00:04:00.000Z"}]}
         return doc,views,copy.deepcopy(doc)
 
