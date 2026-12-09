@@ -536,5 +536,90 @@ class DesignRetry(design_fixture.DedicatedDesignCase):
             retry('retry-after-approval')
 
 
+class ShallowUnableRetry(unittest.TestCase):
+    """D-m: unable commits beyond base, then owner Start on the same Job."""
+
+    def setUp(self):
+        self.c = starts.OwnerPhaseStart()
+        self.addCleanup(self.c.doCleanups)
+        vcs = self.c.vcs
+        def with_parent(*args):
+            answer = vcs(*args)
+            if args[0] == 'commit':
+                vcs('commit', '--allow-empty', '--quiet', '-m', 'Declared base above historical root')
+            return answer
+        # The ordinary fixture's base is a root commit. D-m requires a base
+        # with a real parent that the shallow boundary cuts off.
+        with mock.patch.object(self.c, 'vcs', side_effect=with_parent):
+            self.c.setUp()
+
+    def retry(self, shallow):
+        from baton_v12.worker_manager import frozen_output_of, review_cycles
+        c = self.c
+        completed, respond = c.completed_review, c.write_provider_response
+        agent_heads = []
+
+        def prepare(disposition):
+            old = completed(disposition)
+            if shallow:
+                line = review_cycles.line_of(c.control, old['line_id'])
+                # Mark the boundary before the failed provider runs. The
+                # adapter fixture also uses clone --depth=1 with absent parents.
+                Path(line['line_path'], '.git', 'shallow').write_text(c.base + '\n')
+            return old
+
+        def agent_commit(cwd, edits):
+            respond(cwd, edits)
+            if (edits or {}).get('harness.py') == 'raise SystemExit(7)\n':
+                _git(self, c.root, cwd, 'add', 'harness.py')
+                _git(self, c.root, cwd, '-c', 'user.name=Simulated agent',
+                     '-c', 'user.email=agent@example.invalid', 'commit', '--quiet',
+                     '-m', 'Retained agent commit before failed verification')
+                agent_heads.append(_git(self, c.root, cwd, 'rev-parse', 'HEAD'))
+
+        with mock.patch.object(c, 'completed_review', side_effect=prepare), \
+                mock.patch.object(c, 'write_provider_response', side_effect=agent_commit):
+            old, producer, line = c.failed_after_checkpoint()
+        path = Path(line['line_path'])
+        git = lambda *args: _git(self, c.root, path, *args)
+        self.assertEqual(git('rev-parse', '--is-shallow-repository'), str(shallow).lower())
+        failed_head = git('rev-parse', 'HEAD')
+        self.assertEqual(agent_heads, [failed_head])
+        self.assertEqual(git('show', '-s', '--format=%an', failed_head), 'Simulated agent')
+        checkpoint = review_cycles.checkpoint_of(c.control, old['checkpoint_id'])
+        self.assertEqual(git('rev-parse', 'HEAD^'), checkpoint['head_object'])
+        self.assertNotEqual(checkpoint['head_object'], c.base)
+        frozen = frozen_output_of(c.control, producer)
+        self.assertEqual(frozen['disposition'], 'unable')
+        selected = c.select(operation='retry-shallow-unable')
+        self.assertEqual(c.select(operation='retry-shallow-unable'), selected)
+        self.assertEqual(selected['recovery_input']['evidence']['head'], failed_head)
+        self.assertEqual(selected['recovery_input']['evidence']['base'], c.base)
+        self.assertEqual(selected['recovery_input']['failure']['attempt_id'], producer)
+        c.engine.stopped = False
+        c.reconnect()
+        c.drive(c.job, c.ops, 'implementation', 'waiting')
+        successor = selected['attempt_id']
+        self.assertEqual(c.only_attempt(c.ops, 'implementation'), successor)
+        workspace = Path(c.mounted(c.ops, 'implementation', successor)['workspace'])
+        self.assertEqual(_git(self, c.root, workspace, 'rev-parse', 'HEAD'), failed_head)
+        self.assertEqual((workspace / 'harness.py').read_text(), 'raise SystemExit(7)\n')
+        self.assertEqual(c.turn(c.control, 'implementation', successor,
+            c.mounted(c.ops, 'implementation', successor), edits={'harness.py': "print('corrected shallow retry')\n"}), 0)
+        c.drive(c.job, c.ops, 'review', 'waiting')
+        c.finish_review(c.only_attempt(c.ops, 'review'), 'accepted')
+        current = review_cycles.integration_checkpoint(c.control, line['line_id'])
+        self.assertEqual(git('rev-parse', current['evidence']['head'] + '^'), failed_head)
+        self.assertEqual(frozen_output_of(c.control, producer), frozen)
+        self.assertEqual(review_cycles.checkpoint_of(c.control, old['checkpoint_id']), checkpoint)
+        self.assertEqual(len(submission.job_rows(c.job)), 1)
+
+    def test_owner_start_resumes_shallow_unable_proposal(self):
+        self.retry(True)
+
+    def test_owner_start_resumes_full_history_unable_proposal(self):
+        self.retry(False)
+
+
 if __name__ == '__main__':
     unittest.main()

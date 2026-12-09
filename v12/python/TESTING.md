@@ -606,3 +606,22 @@ registered once in `tools-pure`. Affected groups: `tools-pure`, `manager-pure` a
 `job_manager`; use two workers and run base and candidate sequentially. Set
 `BATON_HELD_UNABLE_SUMMARY` to retain the ledger and before/after source identities.
 No live provider, engine or field mutation is selected.
+
+### Shallow retained-proposal retry smoke
+
+`sh v12/python/verify-shallow-retry.sh` exercises a failed implementation with
+commits beyond its base through owner `manager start-phase`, on shallow and
+full-history lines. The replacement starts at the retained failed head and
+continues through ordinary verification and review. Real Git adapter cases use
+a depth-one clone with absent pre-base history and reproduce Git's exit-zero
+shallow-ref rejection; the check must refuse the missing `refs/heads/base` before
+unbundling. Wrong base, wrong bundle head, missing post-base prerequisites,
+incomplete transport and invalid entry ancestry remain refusals. Retained-proposal
+cancellation also runs on shallow and full-history lines.
+
+The smoke uses ambient worker Python and installed dependencies, with disposable
+stores/repositories and deterministic engine/provider fixtures. It needs no venv,
+network, daemon or live instance. Set `BATON_SHALLOW_RETRY_SUMMARY` to retain the
+exact accounting ledger. Prepared-interpreter coverage belongs to the existing
+`manager-pure` and `tools-pure` groups; run the selected base/candidate comparisons
+sequentially with `just test-group GROUP 2 SUMMARY`.

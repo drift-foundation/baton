@@ -21,6 +21,19 @@ class RetainedProposalCancellation(unittest.TestCase):
         case.setUp()
         scenario(case)
 
+    def test_shallow_timeout_proposal_cancellation_and_restart(self):
+        case = providers.CodexToClaude()
+        self.addCleanup(case.doCleanups)
+        vcs = case.vcs
+        def with_parent(*args):
+            answer = vcs(*args)
+            if args[0] == 'commit':
+                vcs('commit', '--allow-empty', '--quiet', '-m', 'Declared base above historical root')
+            return answer
+        with mock.patch.object(case, 'vcs', side_effect=with_parent):
+            case.setUp()
+        scenario(case, shallow=True)
+
     def test_safety_refusals_preserve_ownership_until_remedy(self):
         case = providers.CodexToClaude()
         self.addCleanup(case.doCleanups)
@@ -35,7 +48,7 @@ class RetainedProposalCancellation(unittest.TestCase):
         scenario(case, incomplete=True)
 
 
-def scenario(self, *, safety=False, incomplete=False, owner_settled=False, interrupted_settlement=False):
+def scenario(self, *, safety=False, incomplete=False, shallow=False, owner_settled=False, interrupted_settlement=False):
     from baton_v12.job_manager import cancellation, ending, scheduler, status, JobStore
     from baton_v12.worker_manager import frozen_output_of, intake, review_cycles, attempts, tokens, ControlStore
     from tools import stage_execution
@@ -55,6 +68,9 @@ def scenario(self, *, safety=False, incomplete=False, owner_settled=False, inter
     prior = model_attribution._read(control, "provider.attribution-ending", held.review)
     verdict = review_cycles.verdict_of(control, prior["verdict_id"])
     self.assertEqual(verdict["disposition"], "changes-requested")
+    if shallow:
+        line = review_cycles.line_of(control, verdict["line_id"])
+        Path(line["line_path"], ".git", "shallow").write_text(self.base + "\n")
     uncertain = True
     base_engine = type(self.engine).__call__
     def inspect_engine(engine, argv, **kwargs):
