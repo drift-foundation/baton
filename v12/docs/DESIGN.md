@@ -1885,7 +1885,7 @@ replace that expiry. A changes-requested verdict remains a verdict, not acceptan
 or authority to open a prohibited successor. Reuse existing correction-policy
 owners where applicable.
 
-An explicit cancellation that observed the exact implementation episode may retire its attribution-held, frozen `unable` result when custody and retention are verified and the line has no new candidate. The manager fences the exact assignment, excludes all remaining writers, releases the implementation line, and finishes governed cleanup against the original reservation. Uncertain identity or writer safety holds settlement across restart. The frozen failure and prior review verdict remain readable. This retirement publishes no candidate and schedules no further work.
+An explicit cancellation that observed the exact implementation episode may retire its attribution-held, frozen `unable` result when custody and retention are verified. “No new candidate” here means no candidate is published or accepted by retirement; retained failed-turn commits are preserved under the retained-proposal extension below. The manager fences the exact assignment, excludes all remaining writers, releases the implementation line, and finishes governed cleanup against the original reservation. Uncertain identity or writer safety holds settlement across restart. The frozen failure and prior review verdict remain readable. This retirement publishes no candidate and schedules no further work.
 
 The retained-proposal cancellation assignment (2026-11-29, Work
 94f6c0a9-W167218635092623103689962756918744341401) extends that ending to an
@@ -1896,6 +1896,37 @@ An advanced head is preserved as failed-turn evidence, without checkpointing,
 acceptance or integration. Replay settles the original reservation once and
 preserves the timeout, attribution failure, prior checkpoint and review history.
 The unchanged-entry no-proposal ending remains supported.
+
+D-l / Work 01I (2026-12-08) exercises both orders of these existing owners:
+cancellation before ordinary cleanup, and cancellation resumed after explicit
+owner settlement has already returned the exact token and released capacity.
+The latter still owes retirement of the original line writer and the composed
+ending, using the committed settlement custody and fresh writer exclusion. It
+MUST NOT cancel a later assignment, publish the retained commit, invent a review
+verdict or erase the original attribution assessment. Completed cancellation
+makes that assessment historical, rather than an actionable Job hold.
+
+For an attribution-held unable review, settlement alone remains distinct from
+retry. The existing deliberate `start-phase` operation opens one fresh review
+attempt on the same candidate; its old hold and any prior review rounds remain
+historical. Independence, current admission gates and original clocks still
+apply. See [operator recovery](STACK.md#held-unable-attempts).
+
+**Proposal for owner decision — provider failure classification (not selected).**
+Prefer a typed faulted exchange for a positively observed provider deadline kill
+with no usable response, and for a positively identified authentication failure
+such as HTTP 401 with no response. This would distinguish execution failure from
+an answer that failed attribution and make failure-oriented settlement diagnostics
+more direct. It must still retain partial commits, stdout/stderr and attribution
+observations, and must not infer absence of effects from empty stdout. A 401 must
+come from a structured provider/adapter classification, not arbitrary stderr
+matching. The trade-off is a change to exchange/retention contracts and historical
+compatibility, including preserving partial work before a fault with no manifest.
+Keeping answered/unable plus an attribution hold avoids that contract change but
+requires the explicit retirement/retry paths above. This implementation keeps the
+current classification; owner selection and separate implementation are required
+before changing it. Neither classification authorizes automatic retry or proves
+runtime cessation.
 
 Owner 2026-11-22 additionally selects immutable `native-handoff-heavy/1` for
 future implementation/review Jobs: 7200 seconds per provider invocation,

@@ -2340,6 +2340,43 @@ def release_writer(store, *, writer_id, generation, port, reason, managed_failur
                           signature, act)
 
 
+
+def retire_settled_unable_writer(store, *, writer_id, generation):
+    """Retire a failed writer after owner settlement, without a new checkpoint.
+
+    Called inside the live exclusion proof for this exact retained line. The
+    original assignment is already ended; do not cancel it again or touch a
+    later assignment. Custody remains failed-turn evidence on replay.
+    """
+    boundaries.generation(generation, "a settled unable writer generation")
+    writer = writer_of(store, writer_id)
+    kind = "review-line.retire-settled-unable"
+    operands = dict(writer_id=writer_id, generation=generation)
+    operation = kind + ":" + writer_id
+    signature = manager_signature(kind, operands)
+    found, result = store.replay(operation, signature, kind=kind)
+    if found:
+        return result
+    attempt = writer["runtime_attempt_id"]
+    custody = intake.owner_start_cleanup_of(store, attempt_id=attempt)
+    if (writer["assignment_generation"] != generation or custody is None
+            or not answered_recovery.retiring_unable(store, attempt)
+            or _attempt(store, attempt)["worker_disposition"] != "unable"):
+        raise ContractRefusal("refused", "precondition", "settled unable writer requires exact verified retirement custody")
+    def act(connection):
+        current = writer_of(store, writer_id)
+        line = line_of(store, writer["line_id"])
+        if current != writer or current["state"] != "active" or line["state"] != "writing" or line["current_checkpoint_id"] != writer["based_checkpoint_id"]:
+            raise ContractRefusal("refused", "precondition", "settled unable writer no longer owns its original line")
+        state = "correction-ready" if line["current_checkpoint_id"] else "idle"
+        now = store._now()
+        connection.execute("UPDATE line_writers SET state='revoked',revoked_at=?,revocation_reason='released' WHERE writer_id=?", (now, writer_id))
+        connection.execute("UPDATE review_lines SET state=? WHERE line_id=?", (state, line["line_id"]))
+        return dict(writer_id=writer_id, line_id=line["line_id"], state=state, current_checkpoint_id=line["current_checkpoint_id"],
+                    released_at=now, custody_operation=custody["operation"]["operation_id"])
+    return store.transact(operation, kind, signature, act)
+
+
 def freeze_recovered_checkpoint(store, *, attempt_id, generation, profile, candidate):
     """Freeze a retained failed writer after its existing release and cessation.
 

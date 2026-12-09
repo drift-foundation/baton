@@ -3548,10 +3548,10 @@ class _SingleWorker:
                 from baton_v12.worker_manager import answered_recovery
                 selected = answered_recovery.requested(self.control, attempt_id)
                 state = attempt_runtime_of(self.control, attempt_id)
-                if historical["disposition"] == "unable" and state["cleanup"] == "pending" and self.stage.cancelled_unable(stage, "unable"):
+                if historical["disposition"] == "unable" and state["cleanup"] in ("pending", "retained") and self.stage.cancelled_unable(stage, "unable"):
                     from baton_v12.job_manager import scheduler
                     allocation = scheduler.allocation_of(self.stage.deployment.jobs, attempt_id)
-                    if (not allocation or allocation["allocation_state"] != "reserved" or allocation["worker_id"] != self.stage.worker_id
+                    if (not allocation or allocation["allocation_state"] not in ("reserved", "released") or allocation["worker_id"] != self.stage.worker_id
                             or allocation["stage_id"] != stage["stage_id"] or allocation["episode"] != stage["episode"]):
                         answered_recovery.refuse("cancelled unable attempt no longer holds its original allocation")
                     _, _, roots = self._retained_implementation_roots(attempt_id, historical["assignment"], allocation)
