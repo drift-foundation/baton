@@ -359,7 +359,12 @@ operations with their command and exit status (`private verifier`). An attempt
 none of them explains reads `no specific diagnostic recorded`. No log is
 parsed and no cause is inferred; the live attempt answers only on an
 exceptional phase, because a declaration explains nothing on a successful or
-unrelated stage.
+unrelated stage. A non-current attempt's diagnostic and removal are read from
+the stage's optional `attempt_cause_history` member, where the producer
+retains them beside that attempt's own runtime identity; the current
+attempt's keep travelling in `attempt_diagnostics` and `removal`, and a
+recorded fault is held against its own attempt's runtime, never against the
+runtime the stage currently reports.
 
 Every fact must name or be published under its exact attempt. Allocations match
 both episode and assignment id; receipts match the live episode; cancellation
