@@ -346,6 +346,21 @@ allocation, ending and exactly bound cancellation evidence; other facts are
 unknown. The list counts admitted attempts. Runtime summaries count admitted
 attempts in nonterminal phases, separately from recorded runtimes.
 
+Every admitted attempt of a phase also carries its own recorded cause lines
+(W102482): detail and the TUI show, per attempt, only evidence the document
+already retains and binds to that exact attempt, each line naming its source —
+the recorded worker fault detail, the worker-declared ending with its
+verification exit status (`worker declaration:`; the worker's own verification
+command and a failing test ID are reported only when recorded, and this
+producer records neither), the live attempt's exchange-terminal fault or
+adapter refusal code (`exchange terminal:`), the terminal a settlement removal
+retained (`settlement removal retained:`), and recorded private-verifier
+operations with their command and exit status (`private verifier`). An attempt
+none of them explains reads `no specific diagnostic recorded`. No log is
+parsed and no cause is inferred; the live attempt answers only on an
+exceptional phase, because a declaration explains nothing on a successful or
+unrelated stage.
+
 Every fact must name or be published under its exact attempt. Allocations match
 both episode and assignment id; receipts match the live episode; cancellation
 targets match stage, episode and attempt id; diagnostics and activity match
