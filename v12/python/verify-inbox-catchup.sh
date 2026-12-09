@@ -1,12 +1,12 @@
 #!/bin/sh
-# Deterministic inbox and provider-boundary checks; no live engine or provider.
+# Deterministic inbox and provider-boundary checks on ambient python3; no prepared
+# venv, live engine or provider required.
 set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
 if [ -d /scratch ]; then export TMPDIR=/scratch; fi
-PREPARED="$(python3 -m tools.environment interpreter)"
-exec "$PREPARED" -B - <<'CHECK'
+exec python3 -B - <<'CHECK'
 import importlib.metadata
 import concurrent.futures
 import subprocess
