@@ -71,13 +71,27 @@ fabricate receipts. Live models, engines, image builds, deployment changes and b
 runs require selection by the task; neither available tools nor a container
 selects them. Reuse applicable evidence and keep required acceptance intact.
 
-For Baton v12 test work read `v12/python/TESTING.md`. Use its prepared interpreter,
-focused recipes and execution registries; declare affected groups. Tests and
+For Baton v12 test work read `v12/python/TESTING.md`. All implementing roles verify
+with the Job's focused gate plus touched test modules (`just test-one`), base and
+candidate sequentially. Use the guide's prepared interpreter and registries for
+those recipes; portable Job gates use their declared environment. Run a whole
+logical group only for cross-cutting changes (scheduler, stores, shared status
+model, worker runtime), naming the group and why. Do not spend time diffing
+pre-existing container-environment failures. Tests and
 fixtures may be changed as needed within authorized scope without per-test
 approval. Record changed expectations and reasons for independent review; never
 remove genuine defect coverage to pass. Report collected/executed/passed counts,
 failures, skips, unrun cases and measured duration, retaining logs, ledger and
 source identity. Full suites and retries require the task's selected checkpoint.
+
+Implementers retain and attach evidence for every claimed test run: log, JSON
+ledger with collected/executed counts, source identity of the exact final
+candidate, command, worker count and environment. Reviewers check that evidence
+is genuine, names the final candidate, has collected = executed and covers
+acceptance; the worker's own post-run gate verification also counts. Do not rerun
+tests already run on the final candidate unless evidence is missing, stale or
+inconsistent, or environment or parameters matter; name the reason. Spend review
+time on the change against acceptance, risks and missing tests.
 
 Honor admitted invocation, stage and Job limits. Routine host verification budget
 policy does not extend a native Job deadline. On cancellation or loss of permission
@@ -104,3 +118,51 @@ work, repair live instances or delete required evidence to make an outcome look
 clean. Report a product defect before using a clearly labelled authorized stopgap.
 
 During the turn, use `python3 /opt/baton/worker_inbox.py --after SEQUENCE` to fetch newer entries from your own Job main thread. Phase-start context includes existing entries and their last sequence; continue from `last_sequence` until a fetch returns no entries. Check for newer entries before handing off a candidate or verdict. The per-attempt cursor is delivery evidence only and implies neither comprehension nor action. Notes have no scheduling effect; targeted owner answers retain their existing continuation semantics. Read standing owner rulings with python3 /opt/baton/worker_inbox.py --rulings. Apply active rulings; superseded rulings remain readable as history. If active rulings conflict without an explicit replacement, ask the owner before proceeding. Page through the ruling history using --after and last_sequence until a page is empty.
+
+## Mandatory inbox catch-up (owner 2026-12-08, D-j)
+
+R1. Every phase of every role (design, design-review, implementation, review,
+research) reads its Job main thread after the delivered last_sequence and the
+standing ruling history at phase start, at each agent turn end, and immediately
+before any terminal response (proposal, verdict, request, unable). Use
+`python3 /opt/baton/worker_inbox.py --after SEQUENCE` and
+`python3 /opt/baton/worker_inbox.py --rulings --after SEQUENCE`, paging each until
+an empty page. Start ruling history at 0; preserve active conflict handling.
+
+R2. Owner notes and rulings can arrive while the attempt runs, without interrupting
+it. Apply new entries before turning over, or explain why not. Conflicts without
+explicit supersession use the existing escalation path. Delivery is not action.
+
+R3. Before accepting a terminal response the worker compares agent-recorded
+cursors and handling with all delivered inbox entries and ruling history.
+Omissions trigger at most two continuation turns in the same provider session
+where resume is supported (Claude and Codex), sharing the original deadline.
+Two turns cover a late post and a second post racing the first continuation
+without permitting an unbounded owner/provider loop. Persist dispatch intent;
+uncertain dispatch cannot be replayed. If omissions remain, accept the response
+with an explicit unread_at_exit observation. Do not infer that delivery was read.
+A missing resumable session refuses terminal acceptance and retains the unread
+observation; it never substitutes a fresh session. The current Claude JSON adapter exposes only process
+return; Codex exposes turn.completed at that return. Tool completions are not
+agent turn boundaries. Check at every observable return; inside either provider
+invocation, the agent follows the per-turn rule above.
+
+R4. List `attachments/inbox-catchup.json` in the response. This bounded (65536-byte)
+JSON attachment has exactly `last_sequence_read`, `last_ruling_sequence_read`
+(integers, 0 when empty), and `entries`. For every entry newer than the phase-start
+delivered cursor, include exactly `sequence`, `disposition` (applied,
+not-applicable, or escalated), and a nonempty `reason` (at most 4096 characters).
+These are agent claims, never fabricated by the worker. The worker separately
+retains `attachments/inbox-exit.json` with the delivery comparison, continuation
+count and unread_at_exit. The attachment choice preserves the existing closed
+response schema and empty proposal body. A zero-entry invocation adds only the
+cursor observation and does not need a continuation.
+
+Research keeps its report-only tools: `mcp__baton__inbox` supplies the same
+paged reads through `after` and `rulings`; `mcp__baton__submit` accepts the handling
+object as `inbox_catchup` and writes the attachment. An authorized bounded
+continuation can update that research submission. No shell capability is added.
+
+Both provider profiles deliver these same canonical instruction bytes. Rollout
+requires `upgrade-runtime --worker-images`; a host-only upgrade is insufficient.
+Work-thread and instance-wide ruling delivery (D-i) remain separately scoped.

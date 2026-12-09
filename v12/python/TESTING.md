@@ -672,3 +672,19 @@ coverage extends existing registered modules `tests.manager.test_claude_agent`,
 `manager-pure` and `tools-pure`. Run those via `just test-one`, with at most two
 modules concurrently and base/candidate runs sequentially. No registry changes
 or whole-group run are required for this adapter and presentation correction.
+
+### Inbox catch-up smoke
+
+`sh v12/python/verify-inbox-catchup.sh` exercises real inbox/response owners and
+both adapters with simulated provider processes, including every role's terminal
+boundary, two bounded same-session continuations, no-op/caught-up cases, unable,
+replay refusal, and owner CLI note/ruling posting during a running attempt.
+The existing `tests.tools.test_worker_inbox` registry belongs to `tools-pure`;
+adapter and attribution regression coverage also affects `manager-pure`. Run
+base and candidate groups sequentially with `just test-group GROUP 2 SUMMARY`.
+`BATON_INBOX_CATCHUP_SUMMARY` retains the focused ledger and source identity.
+The portable gate resolves the prepared interpreter and uses exactly two child
+processes; run `just setup` first when that environment has not been prepared.
+No live provider, engine or deployment is involved. Rebuilt worker images are
+required via `upgrade-runtime --worker-images`. D-i Work-thread and instance-wide
+ruling delivery is unchanged.

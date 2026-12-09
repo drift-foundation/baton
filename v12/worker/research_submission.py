@@ -11,20 +11,26 @@ REPORT = "report.txt"
 MAX_FINDINGS = 65536
 TOOL = {"name": "submit", "description": "Submit research findings, or explain inability to complete the research.",
         "inputSchema": {"type": "object", "properties": {"findings": {"type": "string"},
-                        "unable": {"type": "string"}}, "oneOf": [{"required": ["findings"]}, {"required": ["unable"]}],
+                        "unable": {"type": "string"}, "inbox_catchup": {"type": "object"}}, "oneOf": [{"required": ["findings"]}, {"required": ["unable"]}],
                         "additionalProperties": False}}
 
 
-def publish(directory, name, data):
-    """Publish complete bytes once. Identical retries succeed."""
+INBOX_TOOL = {"name": "inbox", "description": "Read this Job's inbox or standing ruling history; page until empty.",
+              "inputSchema": {"type": "object", "properties": {"after": {"type": "integer", "minimum": 0},
+                              "rulings": {"type": "boolean"}}, "additionalProperties": False}}
+
+
+def publish(directory, name, data, *, replace=False):
+    """Publish complete bytes; only a reserved catch-up may replace a submission."""
     try:
-        current = channel._bytes(directory, name, len(data))
+        current = channel._bytes(directory, name, channel.MAX_FILE if replace else len(data))
     except FileNotFoundError:
         pass
     else:
-        if current != data:
+        if current == data:
+            return
+        if not replace:
             raise ValueError("the attempt already has different submission bytes")
-        return
     temporary = ".submit-" + secrets.token_hex(16)
     fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
     try:
@@ -43,13 +49,20 @@ def publish(directory, name, data):
 
 
 def submit(arguments):
-    if type(arguments) is not dict or set(arguments) not in ({"findings"}, {"unable"}):
-        raise ValueError("provide exactly one of findings and unable")
-    kind, text = next(iter(arguments.items()))
+    import worker_inbox
+    if type(arguments) is not dict or set(arguments) - {'inbox_catchup'} not in ({"findings"}, {"unable"}):
+        raise ValueError("provide exactly one of findings and unable, with optional inbox_catchup")
+    kind = 'findings' if 'findings' in arguments else 'unable'
+    text = arguments[kind]
+    catchup = arguments.get('inbox_catchup')
+    if 'inbox_catchup' in arguments and (type(catchup) is not dict or len(json.dumps(catchup).encode()) > worker_inbox.MAX_BYTES):
+        raise ValueError('inbox_catchup must be a bounded JSON object')
     if type(text) is not str or not text.strip() or len(text.encode()) > MAX_FINDINGS:
         raise ValueError("submission text must be nonempty UTF-8 within 64 KiB")
     findings = kind == "findings"
     references = ["attachments/" + REPORT] if findings else []
+    if catchup is not None:
+        references.append(worker_inbox.CATCHUP_ATTACHMENT)
     response = {"schema": channel.SCHEMA, "outcome": "research" if findings else "unable",
                 "body": {} if findings else {"reason": text}, "attachments": references}
     raw = json.dumps(response, ensure_ascii=False).encode()
@@ -61,12 +74,16 @@ def submit(arguments):
             current = channel._bytes(root, channel.NAME, channel.MAX_RESPONSE)
         except FileNotFoundError:
             current = None
-        if current is not None and current != raw:
+        replace = worker_inbox.catchup_spent(channel.ROOT)
+        if current is not None and current != raw and not replace:
             raise ValueError("the attempt already has a different response")
-        if findings:
+        if findings or catchup is not None:
             with channel.opened("attachments", os.O_RDONLY | os.O_DIRECTORY, root) as directory:
-                publish(directory, REPORT, text.encode())
-        publish(root, channel.NAME, raw)
+                if findings:
+                    publish(directory, REPORT, text.encode(), replace=replace)
+                if catchup is not None:
+                    publish(directory, 'inbox-catchup.json', json.dumps(catchup).encode(), replace=replace)
+        publish(root, channel.NAME, raw, replace=replace)
 
 
 def serve(source, destination):
@@ -90,7 +107,15 @@ def serve(source, destination):
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": [TOOL]}
+                result = {"tools": [TOOL, INBOX_TOOL]}
+            elif method == "tools/call" and message["params"]["name"] == INBOX_TOOL["name"]:
+                import worker_inbox
+                arguments = message['params']['arguments']
+                if (type(arguments) is not dict or not set(arguments) <= {'after', 'rulings'}
+                        or type(arguments.get('rulings', False)) is not bool):
+                    raise ValueError('invalid inbox operands')
+                page = (worker_inbox.rulings if arguments.get('rulings', False) else worker_inbox.fetch)(arguments.get('after', 0))
+                result = {"content": [{"type": "text", "text": json.dumps(page)}]}
             elif method == "tools/call" and message["params"]["name"] == TOOL["name"]:
                 try:
                     submit(message["params"]["arguments"])

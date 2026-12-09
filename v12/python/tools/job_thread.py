@@ -1,4 +1,4 @@
-"""Read main, post a note, or answer one escalated request with services stopped."""
+"""Read main, post notes or rulings, or answer a request while services run or are stopped."""
 import argparse
 import json
 import sys

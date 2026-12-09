@@ -1504,3 +1504,13 @@ operations replay safely. No new recovery verb or field deployment is required.
 Portable deterministic coverage: `sh v12/python/verify-held-unable-retirement.sh`.
 The provider-deadline/authentication fault-classification alternative is a proposal
 in DESIGN, not an installed behavior change.
+
+The owner can post `manager thread note` and `manager thread ruling` while the
+stack serves a running attempt; stopping services is unnecessary. The next
+inbox publication tick delivers the entry without interrupting the provider.
+Every role catches up at phase start and before returning. The response retains
+agent handling claims in `attachments/inbox-catchup.json` and a separate worker
+comparison in `attachments/inbox-exit.json`. At most two same-session catch-up
+turns share the original invocation deadline; remaining omissions are reported
+as `unread_at_exit`, not silently treated as applied. Rebuilt worker images
+installed through `upgrade-runtime --worker-images` deliver this behavior.

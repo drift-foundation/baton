@@ -201,6 +201,56 @@ from tests.tools import test_native_handoffs as composed_fixture
 
 
 class SameTurnInbox(composed_fixture.HandoffJobCase):
+    def test_manager_thread_note_and_ruling_reach_a_running_provider(self):
+        import io
+        import json
+        from pathlib import Path
+        from tools import instance, job_manager
+        from baton_v12.job_manager import episodes
+        import worker_inbox as confined
+        # Install the selector over the actual stores served by this fixture,
+        # before opening the Job. The CLI gets no substituted store or actor.
+        places = instance.layout(self.root)
+        Path(places['stores']).mkdir(mode=0o700)
+        os.rename(self.authority_path, places['authority_store'])
+        self.authority_path = self.config['authority_store'] = places['authority_store']
+        self.job_path, self.control_path = places['job_store'], places['control_store']
+        Path(places['distro']).mkdir()
+        Path(places['command']).write_text('deterministic fixture runtime')
+        selector = instance.emit(self.root, authority_uuid=self.config['authority_uuid'], identity={'fixture': True},
+                                 runtime=instance.manifest(places['distro']), now=1)
+        instance.publish(places['instance'], selector)
+        instance.publish(places['install_inputs'], {'owner_participant': composed_fixture.OWNER})
+        held = self.started()
+        live = episodes.live_of(held.job, 'job-a/implementation')
+        original = self.provider
+        posted = []
+        def provider(*args, **kwargs):
+            invoke = original(*args, **kwargs)
+            def run(argv, **options):
+                if argv[0] == 'claude' and '--version' not in argv and not posted:
+                    for action in ('note', 'ruling'):
+                        output = io.StringIO()
+                        self.assertEqual(job_manager.main(['thread', action, '--instance', places['instance'], '--job', 'job-a',
+                            '--operation', 'live-' + action, '--body', 'posted while running: ' + action],
+                            clock=lambda: composed_fixture.fixtures.NOW, stream=output), 0)
+                        posted.append(action)
+                    # Normal serving tick publishes into the still-running
+                    # attempt; notes/rulings do not interrupt or replace it.
+                    held.composed._inbox_tick()
+                    self.assertEqual(episodes.live_of(held.job, 'job-a/implementation'), live)
+                    delivery = self.worker_of(held.composed, 'implementation')._adopted(dict(live, job_id='job-a', kind='implementation')).exchange
+                    page = confined.fetch(0, command_root=delivery.command_root, event_root=delivery.event_root)
+                    self.assertEqual([entry['kind'] for entry in page['entries']], ['main.note', 'main.ruling'])
+                    self.assertEqual(confined.fetch(page['last_sequence'], command_root=delivery.command_root, event_root=delivery.event_root)['entries'], [])
+                    self.assertEqual(confined.rulings(command_root=delivery.command_root)['entries'][0]['status'], 'active')
+                return invoke(argv, **options)
+            return run
+        with mock.patch.object(self, 'provider', provider):
+            self.assertEqual(self.turn(held.control, 'implementation', held.attempt_id, held.roots,
+                                      edits={'harness.py': "print('live delivery observed')\n"}), 0)
+        self.assertEqual(posted, ['note', 'ruling'])
+
     def test_standing_replacement_preserves_hold_and_is_visible_to_later_roles(self):
         from baton_v12.contracts import ContractRefusal
         from baton_v12.job_manager import episodes, native_handoffs, sweep
@@ -522,3 +572,234 @@ for _name in dir(traversal.TwoBoundJobsTraverseServingAndCorrection):
     if _name.startswith("test_") and _name not in vars(ContainedAcknowledgement):
         setattr(ContainedAcknowledgement, _name, None)
 del _name
+
+
+class TerminalInboxCatchup(TestCase):
+    """Simulated provider process; real adapter, inbox and response validation."""
+
+    def exercise(self, provider='claude', role='implementation', mode='late', outcome='proposal', missing_session=False):
+        import contextlib
+        import json
+        import tempfile
+        from pathlib import Path
+        import claude_agent
+        import codex_agent
+        import worker_inbox as inbox
+        import worker_response
+        if role == 'research' and outcome == 'proposal':
+            outcome = 'research'
+        if role in ('review', 'design-review') and outcome == 'proposal':
+            outcome = 'review'
+        outcomes = ('research',) if role == 'research' else ('review',) if role in ('review', 'design-review') else ('proposal', 'request')
+        with tempfile.TemporaryDirectory() as temporary, contextlib.ExitStack() as patches:
+            root = Path(temporary)
+            command, events, response = [root / name for name in ('command', 'events', 'response')]
+            for path in (command, events, response, response / 'attachments'):
+                path.mkdir()
+            (command / '.inbox.json').write_text(json.dumps({'attempt_id': 'attempt'}))
+            (command / '.inbox-start.json').write_text(json.dumps({'entries': [], 'last_sequence': 0}))
+            patches.enter_context(inbox.channel(str(command), str(events)))
+            patches.enter_context(mock.patch.object(worker_response, 'ROOT', str(response)))
+            agent = (claude_agent.ClaudeAgent if provider == 'claude' else codex_agent.CodexAgent)()
+            agent._seen = {'role': role}
+            calls = []
+            initial = [provider, *(('--print', '--output-format', 'json') if provider == 'claude' else ('exec', '--json'))]
+            def run(argv, **kwargs):
+                calls.append((argv, kwargs))
+                count = len(calls)
+                if mode != 'empty' and count == 1:
+                    for number, kind in ((1, 'main.note'), (2, 'main.ruling')):
+                        entry = dict(sequence=number, message_id='m'+str(number), author='owner', kind=kind,
+                                     body={'text': 'new ruling', 'supersedes': [], 'withdrawal': False} if number == 2 else 'new note', phase=None)
+                        (command / f'.inbox-{number}.json').write_text(json.dumps({'attempt_id': 'attempt', 'entry': entry}))
+                names = []
+                if mode == 'caught-up' or (mode in ('late', 'race') and count >= 2):
+                    page = inbox.fetch(0)
+                    self.assertEqual(inbox.fetch(page['last_sequence'])['entries'], [])
+                    ruling = inbox.rulings()
+                    self.assertEqual(inbox.rulings(ruling['last_sequence'])['entries'], [])
+                    report = dict(last_sequence_read=page['last_sequence'], last_ruling_sequence_read=ruling['last_sequence'],
+                                  entries=[dict(sequence=entry['sequence'], disposition='applied', reason='updated candidate') for entry in page['entries']])
+                    if role != 'research':
+                        (response / inbox.CATCHUP_ATTACHMENT).write_text(json.dumps(report))
+                    names.append(inbox.CATCHUP_ATTACHMENT)
+                body = {'reason': 'fixture unable'} if outcome == 'unable' else {}
+                if outcome == 'review':
+                    body = dict(schema='baton.review-report/1', verdict='accepted', findings='fixture reviewed')
+                elif outcome == 'request':
+                    body = dict(kind='clarification-request', body='Which accepted option?', evidence=[], continuation='apply the answer')
+                if role == 'research':
+                    import research_submission
+                    arguments = {'findings': 'fixture findings'} if outcome == 'research' else {'unable': body['reason']}
+                    if names:
+                        arguments['inbox_catchup'] = report
+                        # The submission tool owns the response attachment bytes.
+                    research_submission.submit(arguments)
+                else:
+                    (response / 'response.json').write_text(json.dumps(dict(schema=worker_response.SCHEMA, outcome=outcome, body=body, attachments=names)))
+                if mode == 'race' and count == 2:
+                    entry = dict(sequence=3, message_id='m3', author='owner', kind='main.note', body='posted during catch-up', phase=None)
+                    (command / '.inbox-3.json').write_text(json.dumps({'attempt_id': 'attempt', 'entry': entry}))
+                if provider == 'claude':
+                    raw = json.dumps(dict(type='result', subtype='success', is_error=False, session_id=None if missing_session else 'session-1')).encode()
+                else:
+                    raw = b'\n'.join(json.dumps(event).encode() for event in (
+                        {'type': 'thread.started', 'thread_id': 'bad/session' if missing_session else 'session-1'}, {'type': 'turn.started'},
+                        {'type': 'turn.completed', 'usage': dict.fromkeys(('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens', 'reasoning_output_tokens'), 0)})) + b'\n'
+                return 0, raw, False
+            for name, value in (('_context_bound', None), ('_provider_selection', None), ('_bound_activity', None), ('_revalidated_environment', {})):
+                patches.enter_context(mock.patch.object(agent, name, return_value=value))
+            patches.enter_context(mock.patch.object(agent, 'provider_argv', side_effect=lambda prompt: initial + [prompt]))
+            patches.enter_context(mock.patch.object(agent, '_ran_provider', side_effect=run))
+            result = agent._provider({}, str(root), None, {}, prompt='task', outcomes=outcomes)
+            if missing_session:
+                self.assertFalse(result['ok'])
+                self.assertEqual(len(calls), 1)
+                self.assertIn('terminal response not accepted', result['why'])
+                self.assertIn(inbox.EXIT_ATTACHMENT, agent._response_manifest)
+                observed = json.loads((response / inbox.EXIT_ATTACHMENT).read_text())
+                self.assertTrue(observed['unread_at_exit'])
+                return observed
+            self.assertTrue(result['ok'], result)
+            final, files = worker_response.collect(str(response), outcomes)
+            observed = json.loads(files[inbox.EXIT_ATTACHMENT])
+            self.assertEqual(observed['continuation_turns'], {'late': 1, 'race': 2, 'ignored': 2, 'caught-up': 0, 'empty': 0}[mode])
+            self.assertEqual(observed['unread_at_exit'], mode == 'ignored')
+            self.assertEqual(observed['last_sequence_read'], 3 if mode == 'race' else 2 if mode in ('late', 'caught-up') else 0)
+            self.assertEqual(final['outcome'], outcome)
+            self.assertEqual(len(calls), 1 + observed['continuation_turns'])
+            for argv, options in calls[1:]:
+                self.assertIn('--resume' if provider == 'claude' else 'resume', argv)
+                self.assertIn('session-1', argv)
+                self.assertTrue('new ruling' in argv[-1] or 'posted during catch-up' in argv[-1])
+                self.assertLessEqual(options['seconds'], calls[0][1]['seconds'])
+            if mode == 'ignored':
+                self.assertNotIn(inbox.CATCHUP_ATTACHMENT, files)  # no fabricated handling
+                self.assertEqual(observed['missing_entries'], 2)
+            # The intent guards re-entry before any additional provider call.
+            if observed['continuation_turns']:
+                repeated = agent._provider({}, str(root), None, {}, prompt='task', outcomes=outcomes)
+                self.assertFalse(repeated['ok'])
+                self.assertEqual(len(calls), 1 + observed['continuation_turns'])
+            return observed
+
+    def test_late_ignored_caught_up_and_empty_for_every_role_and_both_adapters(self):
+        for provider in ('claude', 'codex'):
+            for role in ('design', 'design-review', 'implementation', 'review', 'research'):
+                for mode in ('late', 'race', 'ignored', 'caught-up', 'empty'):
+                    with self.subTest(provider=provider, role=role, mode=mode):
+                        self.exercise(provider, role, mode)
+
+    def test_unable_is_also_checked_before_acceptance(self):
+        for provider in ('claude', 'codex'):
+            self.exercise(provider, mode='late', outcome='unable')
+
+    def test_requests_are_checked_and_missing_session_refuses_acceptance(self):
+        for provider in ('claude', 'codex'):
+            self.exercise(provider, outcome='request')
+            self.exercise(provider, missing_session=True)
+
+    def test_same_session_vector_never_uses_latest(self):
+        import worker_inbox as inbox
+        self.assertEqual(inbox.resume_argv(['claude', '--session-id', 'abc', 'prompt'], 'claude', 'abc', 'next'),
+                         ['claude', '--resume', 'abc', 'next'])
+        for session in (None, '', '--last', '../foreign', 'a b'):
+            with self.assertRaises(ValueError):
+                inbox.resume_argv(['codex', 'exec', 'prompt'], 'codex', session, 'next')
+
+    def test_continuation_reservation_refuses_uncertain_replay(self):
+        import tempfile
+        import worker_inbox as inbox
+        with tempfile.TemporaryDirectory() as root:
+            inbox.reserve_catchup(root, 1)
+            with self.assertRaises(FileExistsError):
+                inbox.reserve_catchup(root, 1)
+
+    def test_help_describes_live_posting(self):
+        from pathlib import Path
+        source = (Path(__file__).resolve().parents[2] / 'tools/job_thread.py').read_text()
+        self.assertNotIn('with services stopped', source)
+        self.assertIn('while services run or are stopped', source)
+
+
+class InboxHandlingClaims(TestCase):
+    def test_claim_validation_separates_main_rulings_and_handling(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        import worker_inbox as inbox
+        import worker_response
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            command, events, out = [root / part for part in ('command', 'events', 'out')]
+            for path in (command, events, out, out / 'attachments'):
+                path.mkdir()
+            (command / '.inbox.json').write_text('{"attempt_id":"attempt"}')
+            (command / '.inbox-start.json').write_text('{"entries":[],"last_sequence":0}')
+            for number, kind in ((3, 'main.note'), (7, 'main.ruling')):
+                entry = dict(sequence=number, message_id=str(number), author='owner', kind=kind, phase=None,
+                             body={'text': 'rule', 'supersedes': []} if number == 7 else 'note')
+                (command / f'.inbox-{number}.json').write_text(json.dumps(dict(attempt_id='attempt', entry=entry)))
+            response = dict(schema=worker_response.SCHEMA, outcome='proposal', body={}, attachments=[inbox.CATCHUP_ATTACHMENT])
+            (out / 'response.json').write_text(json.dumps(response))
+            def observe(cursor=7, ruling=7, entries=(), **extra):
+                (out / inbox.CATCHUP_ATTACHMENT).write_text(json.dumps(dict(last_sequence_read=cursor,
+                    last_ruling_sequence_read=ruling, entries=list(entries), **extra)))
+                with inbox.channel(str(command), str(events)):
+                    return inbox.catchup_state(str(out), ('proposal',))
+            claims = [dict(sequence=3, disposition='not-applicable', reason='outside selected scope'),
+                      dict(sequence=7, disposition='escalated', reason='conflicting active rulings')]
+            self.assertFalse(observe(entries=claims)['needs_catchup'])
+            self.assertEqual(observe()['missing_entries'], 2)  # read != action
+            self.assertEqual(observe(ruling=0, entries=claims)['missing_entries'], 1)
+            self.assertTrue(observe(cursor=8, entries=claims)['invalid'])
+            self.assertTrue(observe(cursor=True)['invalid'])
+            self.assertTrue(observe(entries=claims + claims)['invalid'])
+            self.assertTrue(observe(extra='not a contract member')['invalid'])
+            self.assertFalse((events / 'inbox-fetched.json').exists())  # adapter did not impersonate a fetch
+            (command / '.inbox-start.json').write_text('{"entries":[],"last_sequence":7}')
+            self.assertFalse(observe()['needs_catchup'])  # historical entries require cursors, not new dispositions
+
+    def test_research_inbox_tool_pages_both_streams_without_a_shell(self):
+        import io
+        import json
+        import tempfile
+        from pathlib import Path
+        import research_submission as server
+        import worker_inbox as inbox
+        with tempfile.TemporaryDirectory() as temporary:
+            command, events = Path(temporary, 'command'), Path(temporary, 'events')
+            command.mkdir(); events.mkdir()
+            (command / '.inbox.json').write_text('{"attempt_id":"research"}')
+            entry = dict(sequence=1, message_id='rule', author='owner', kind='main.ruling', phase=None,
+                         body={'text': 'read this', 'supersedes': []})
+            (command / '.inbox-1.json').write_text(json.dumps(dict(attempt_id='research', entry=entry)))
+            def read(after, rulings):
+                request = dict(jsonrpc='2.0', id=1, method='tools/call',
+                               params=dict(name='inbox', arguments=dict(after=after, rulings=rulings)))
+                out = io.StringIO()
+                server.serve(io.BytesIO(json.dumps(request).encode() + b'\n'), out)
+                return json.loads(json.loads(out.getvalue())['result']['content'][0]['text'])
+            with inbox.channel(str(command), str(events)):
+                for rulings in (False, True):
+                    page = read(0, rulings)
+                    self.assertEqual(page['entries'][0]['message_id'], 'rule')
+                    self.assertEqual(read(page['last_sequence'], rulings)['entries'], [])
+
+    def test_codex_resume_receipts_refuse_policy_drift_and_extra_turns(self):
+        import copy
+        from baton_v12.provider_policy import attribution
+        prefix = ['codex', 'exec', '--json', '--model', 'selected']
+        common = dict(selection_digest='selection', phase='implementation', evidenced_cli_build='build',
+                      environment_policy={'HOME': 'owned'}, environment_validated=True, context_label={'role': 'implementation'})
+        turn = dict(common, argv_prefix=prefix[:2] + ['resume'] + prefix[2:] + ['session'],
+                    prompt_digest='sha256:' + 'a' * 64, argv_digest='sha256:' + 'b' * 64,
+                    prompt_bytes=10, status=0, observation='complete')
+        receipt = dict(common, session_id='session', continuations=[turn])
+        self.assertTrue(attribution._continuations_valid(receipt, prefix))
+        for key, value in (('argv_prefix', prefix + ['--last']), ('status', 1), ('observation', 'rerouted'),
+                           ('environment_policy', {'HOME': 'foreign'}), ('prompt_digest', 'invalid')):
+            changed = copy.deepcopy(receipt)
+            changed['continuations'][0][key] = value
+            self.assertFalse(attribution._continuations_valid(changed, prefix), key)
+        self.assertFalse(attribution._continuations_valid(dict(receipt, continuations=[turn] * 3), prefix))

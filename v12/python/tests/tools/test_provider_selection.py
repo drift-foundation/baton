@@ -83,7 +83,7 @@ class SelectedBase(existing.ComposedOneJobCase):
             if argv == ["claude", "--version"]:
                 os.write(options["stdout"], (self.measured_build + " (Claude Code)\n").encode())
                 return subprocess.CompletedProcess(argv, 0)
-            self.assertEqual(argv[-3:-1], ["--model", "fixture-selector"])
+            self.assertEqual(argv[argv.index("--model"):argv.index("--model") + 2], ["--model", "fixture-selector"])
             self.assertNotIn("ANTHROPIC_API_KEY", options["env"])
             # W385853: what the provider child was actually given, recorded
             # before the simulated provider writes anything of its own.
@@ -202,7 +202,7 @@ class SelectedCase(SelectedBase):
         wrong = fake.terminal('another-model')
         for raw, expected in ((good + good, 'matched'), (good + wrong, 'conflicting'),
                               (wrong + good, 'conflicting'), (good + b'{}', 'missing'),
-                              (good + good + good, 'missing')):
+                              (good + good + good, 'matched'), (good * 5, 'missing')):
             with self.subTest(raw=raw):
                 record = attribution.record(delivery, phase='review', evidenced_build=selected['cli_build'], raw=raw)
                 self.assertEqual(record['outcome'], expected)
@@ -2521,3 +2521,58 @@ class OwnerStartRefreshedCredential(unittest.TestCase):
         self.assertEqual(case.settle_exact(attempt), receipt)
         self.assertEqual(case.select('review', 'refreshed-credential-start'), selected)
         self.assertEqual(len(case.engine.starts), launches + 1)
+
+
+class SelectedInboxCatchup(unittest.TestCase):
+    def exercise(self, case_type):
+        from baton_v12.job_manager import main_thread
+        from baton_v12.authority import Authority
+        import worker_inbox as inbox
+        import claude_agent
+        case = case_type()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        jobs, control, composed, attempt = case.started()
+        original = case.write_provider_response
+        calls = []
+        def respond(cwd, edits):
+            original(cwd, edits)
+            calls.append(cwd)
+            if len(calls) == 1:
+                with Authority.open_readonly(case.authority_path, expected_authority_uuid=case.config['authority_uuid']) as authority:
+                    actor = dict(authority_uuid=authority.authority_uuid, participant='baton.slaw',
+                                 principal=authority.principal_of('baton.slaw'), uid=os.getuid())
+                    main_thread.note(jobs, authority, 'job-a', 'apply this late note', actor=actor, operation_id='late-selected')
+                composed._inbox_tick()
+            else:
+                page = inbox.fetch(0)
+                self.assertEqual(inbox.fetch(page['last_sequence'])['entries'], [])
+                root = Path(claude_agent.worker_response.ROOT)
+                report = dict(last_sequence_read=page['last_sequence'], last_ruling_sequence_read=0,
+                    entries=[dict(sequence=entry['sequence'], disposition='applied', reason='candidate incorporates the note') for entry in page['entries']])
+                (root / 'attachments').mkdir(exist_ok=True)
+                (root / inbox.CATCHUP_ATTACHMENT).write_text(json.dumps(report))
+                response = json.loads((root / 'response.json').read_text())
+                if inbox.CATCHUP_ATTACHMENT not in response['attachments']:
+                    response['attachments'].append(inbox.CATCHUP_ATTACHMENT)
+                (root / 'response.json').write_text(json.dumps(response))
+        terminal = fake.terminal
+        with mock.patch.object(inbox, 'available', side_effect=lambda: Path(inbox.roots()[0], '.inbox.json').is_file()), \
+             mock.patch.object(case, 'write_provider_response', side_effect=respond), \
+             mock.patch.object(fake, 'terminal', side_effect=lambda *args, **kw: terminal(*args, session_id='session-1', **kw)):
+            self.assertEqual(case.turn(control, 'implementation', attempt, case.mounted(composed, 'implementation', attempt),
+                edits={'harness.py': "print('catch-up candidate')\n"}), 0)
+        self.assertEqual(len(calls), 2)
+        case.drive(jobs, composed, 'implementation', 'completed')
+        account = model_attribution.assessment_of(control, attempt)
+        self.assertEqual(account['outcome'], 'matched', account)
+        self.assertIn('resume', ' '.join(case.invocations[-1][:-1]))
+        # Host revalidation consumes the retained actual invocation chain.
+        selected = model_attribution.selection_of(control, attempt)
+        self.assertEqual(selected['phase'], 'implementation')
+
+    def test_selected_claude_catchup_survives_real_intake_and_attribution(self):
+        self.exercise(SelectedCase)
+
+    def test_selected_codex_catchup_survives_real_intake_and_attribution(self):
+        self.exercise(CodexToClaude)

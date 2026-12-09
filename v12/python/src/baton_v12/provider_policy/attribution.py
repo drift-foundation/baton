@@ -35,9 +35,9 @@ def contributors(raw, sources, *, partial=False):
         return {}
     try:
         values = _terminals(raw)
-        # One normal turn and at most one response repair. Both must carry
+        # One normal turn, one response repair and two inbox continuations must carry
         # genuine terminal participation evidence; configuration is not proof.
-        if not 1 <= len(values) <= 2 or any(type(value) is not dict
+        if not 1 <= len(values) <= 4 or any(type(value) is not dict
                 or value.get("type") != "result" or value.get("subtype") != "success"
                 or value.get("is_error") is not False for value in values):
             return {}
@@ -201,9 +201,17 @@ def configured_record(delivery, *, phase, evidenced_build, raw, partial, raw_dig
         observed = invocation.get("observation")
         if invocation.get("attempt_id") != delivery["attempt_id"] or observed not in ("complete", "faulted", "rerouted", "unclassified"):
             observed = "unclassified"
+    continuations_valid = True
+    if launch_record and 'continuations' in invocation:
+        required.update(('session_id', 'continuations'))
+        try:
+            continuations_valid = _continuations_valid(invocation, argv(adapter, selected, "")[:-1])
+        except (ValueError, KeyError, TypeError):
+            continuations_valid = False
     valid = False
     try:
         valid = (type(invocation) is dict and set(invocation) == required
+                 and continuations_valid
                  and invocation["selection_digest"] == digest(delivery) and invocation["phase"] == phase
                  and invocation["evidenced_cli_build"] == evidenced_build
                  and invocation["argv_prefix"] == argv(adapter, selected, "")[:-1]
@@ -246,3 +254,25 @@ def configured_record(delivery, *, phase, evidenced_build, raw, partial, raw_dig
     if "service_tier" in selected:
         answer["service_tier"] = {"requested": selected["service_tier"], "observed": None, "outcome": "missing"}
     return answer
+
+
+def _continuations_valid(invocation, prefix):
+    """Closed receipt chain for at most two same-session inbox continuations."""
+    import re
+    session = invocation.get('session_id')
+    turns = invocation.get('continuations')
+    if (type(session) is not str or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,255}', session)
+            or type(turns) is not list or not 1 <= len(turns) <= 2):
+        return False
+    expected = prefix[:2] + ['resume'] + prefix[2:] + [session]
+    keys = {'selection_digest', 'phase', 'evidenced_cli_build', 'argv_prefix', 'prompt_digest',
+            'prompt_bytes', 'argv_digest', 'environment_policy', 'environment_validated', 'context_label', 'status', 'observation'}
+    same = ('selection_digest', 'phase', 'evidenced_cli_build', 'environment_policy', 'environment_validated', 'context_label')
+    for turn in turns:
+        if (type(turn) is not dict or set(turn) != keys or turn['argv_prefix'] != expected
+                or turn['status'] != 0 or type(turn['status']) is not int or turn['observation'] != 'complete'
+                or any(turn[key] != invocation[key] for key in same)
+                or type(turn['prompt_bytes']) is not int or turn['prompt_bytes'] <= 0
+                or any(type(turn[key]) is not str or not re.fullmatch(r'sha256:[0-9a-f]{64}', turn[key]) for key in ('prompt_digest', 'argv_digest'))):
+            return False
+    return True
