@@ -703,3 +703,17 @@ The new registered `tests.tools.test_review_response` module belongs to
 `tools-pure`; shared collector and review prompt coverage also touches
 `manager-pure`. Use `just test-one tests.tools.test_review_response` for the
 prepared-interpreter module check. Existing test expectations are unchanged.
+
+### Conclusion across pool generations
+
+`sh v12/python/verify-generation-conclude.sh` runs on ambient `python3` with
+two workers, real stores, Git custody and owner settlement/Start, and simulated
+engine/provider boundaries. It covers held-unable cancellation after a pool
+upgrade, retained commits, exact replay, settlement and same-Job review retry.
+Removed or changed worker identities, missing live-generation attachments and
+stale admission remain refusals. No field changes or live services are used.
+Set `BATON_GENERATION_CONCLUDE_SUMMARY` to retain the accounting ledger and
+before/after source identities beside the console log. The new module
+`tests.tools.test_generation_conclude` is registered once in `tools-pure`;
+`job_manager` is also affected by the scheduler correction. Use focused
+`just test-one` for touched modules; existing expectations are unchanged.
