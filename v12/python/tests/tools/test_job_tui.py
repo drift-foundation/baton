@@ -2339,17 +2339,23 @@ class AttemptCauses(Case):
                      "        settlement removal retained: agent fault; role-output-missing",
                      "        private verifier verify: exit status 1")
 
+    def fault(self, attempt, detail="adapter refused the declaration set"):
+        return {"schema": "baton.worker-exchange.fault-detail/1", "session": "session-a",
+                "attempt_id": attempt, "sequence_id": "sequence-" + "0" * 32,
+                "command_digest": "sha256:" + "0" * 64, "operation": "work",
+                "operation_id": "work:" + attempt, "fault_code": "agent",
+                "exception_type": "WorkerFault", "detail": detail}
+
     def test_a_recorded_worker_fault_detail_reaches_the_old_attempts_block(self):
+        # The OLD attempt's evidence travels in the producer-retained history
+        # record, never in the current attempt's `attempt_diagnostics` slot.
         diagnostic = self.declaration(self.OLD, disposition="unable",
                                       declared_ending="provider-failed",
                                       failure_reason="api-error", verification_attempted=False)
-        diagnostic["worker_fault"] = {
-            "schema": "baton.worker-exchange.fault-detail/1", "session": "session-a",
-            "attempt_id": self.OLD, "sequence_id": "sequence-" + "0" * 32,
-            "command_digest": "sha256:" + "0" * 64, "operation": "work",
-            "operation_id": "work:" + self.OLD, "fault_code": "agent",
-            "exception_type": "WorkerFault", "detail": "adapter refused the declaration set"}
-        doc = document(self.failed_twice(attempt_diagnostics=diagnostic))
+        diagnostic["worker_fault"] = self.fault(self.OLD)
+        doc = document(self.failed_twice(attempt_cause_history=[
+            {"attempt_id": self.OLD, "runtime_id": None, "diagnostics": diagnostic,
+             "removal": None}]))
         held = self.attempts_of(doc)[0]
         self.assertIn('Recorded worker fault at work: Baton refusal: WorkerFault: '
                       '"adapter refused the declaration set"', held["causes"])
@@ -2357,6 +2363,29 @@ class AttemptCauses(Case):
         self.ordered(text, "      attempt 1 " + self.OLD,
                      "        Recorded worker fault at work: Baton refusal: WorkerFault:",
                      "      attempt 2 " + self.CURRENT)
+
+    def test_two_attempts_with_different_runtimes_show_their_own_faults(self):
+        """P2 on the operator surface: each fault is held against ITS OWN attempt's runtime."""
+        old = self.declaration(self.OLD, disposition="unable",
+                               declared_ending="provider-failed",
+                               failure_reason="api-error", verification_attempted=False)
+        old["worker_fault"] = self.fault(self.OLD, "old attempt fault")
+        old["execution"] = {"runtime_id": {"known": True, "value": "container-old",
+                                           "source": "attempts"}}
+        current = self.declaration(self.CURRENT)
+        current["worker_fault"] = self.fault(self.CURRENT, "current attempt fault")
+        current["execution"] = {"runtime_id": {"known": True, "value": "container-new",
+                                               "source": "attempts"}}
+        doc = document(self.failed_twice(
+            runtime={"runtime_id": "container-new", "execution_runtime": "running"},
+            attempt_diagnostics=current,
+            attempt_cause_history=[{"attempt_id": self.OLD, "runtime_id": "container-old",
+                                    "diagnostics": old, "removal": None}]))
+        _session, text = self.detail(doc)
+        self.ordered(text, "      attempt 1 " + self.OLD,
+                     '"old attempt fault"',
+                     "      attempt 2 " + self.CURRENT,
+                     '"current attempt fault"')
 
     def test_an_unexplained_attempt_reads_the_explicit_absence(self):
         doc = document(self.failed_twice())

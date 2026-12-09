@@ -104,6 +104,10 @@ class _Observing:
         from ..worker_manager.verifier_diagnostics import reports
         return reports(self._control, stage)
 
+    def attempt_cause_history(self, stage):
+        """W102482 (00A): each non-current attempt's retained cause records."""
+        return self._operations.attempt_cause_history(stage)
+
     def review_verdict(self, *, attempt_id, generation):
         """W385263: the verdict bound to this review attempt and its candidate."""
         return review_verdicts.matching(self._control, attempt_id=attempt_id, generation=generation)
@@ -182,6 +186,10 @@ class _ReadOnly:
     def verifier_diagnostics(self, stage):
         from ..worker_manager.verifier_diagnostics import reports
         return reports(self._control, stage)
+
+    def attempt_cause_history(self, stage):
+        """W102482 (00A): each non-current attempt's retained cause records."""
+        return self._operations.attempt_cause_history(stage)
 
     def review_verdict(self, *, attempt_id, generation):
         """W385263: the verdict bound to this review attempt and its candidate."""

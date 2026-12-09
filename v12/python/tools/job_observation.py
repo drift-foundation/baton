@@ -568,10 +568,12 @@ def _stage_line(stage, observed_at, job=None, *, fault_sentence=None):
     stage = _mapping(stage)
     interpreted = _attempts(stage, job)
     # W102482 (00A): every admitted attempt carries its own recorded causes.
-    # An ended (non-live) attempt always answers, including with the explicit
-    # absence. The live attempt answers only on a failed stage: W385424 pins
-    # that a declaration explains nothing on a successful or unrelated stage,
-    # and a cause is an explanation of a failure, not a progress report.
+    # The A1 contract stands: a reserved identity without admission evidence
+    # is not an attempt and stays off the attempt surfaces. An ended
+    # (non-live) attempt always answers, including with the explicit absence.
+    # The live attempt answers only on a failed stage: W385424 pins that a
+    # declaration explains nothing on a successful or unrelated stage, and a
+    # cause is an explanation of a failure, not a progress report.
     for one in interpreted["attempts"]:
         if one["admission"] != "admitted":
             continue
@@ -954,11 +956,17 @@ def declared_removal(stage, attempt=None):
     It may be only a DECLARATION (review 2026-11-28T06-17-31Z R2): see `settled_removal` for a confirmed one.
     `terminal` is None when the product recorded no ending before the removal (a legacy removal, or nothing
     attempt-bound was readable); otherwise it holds the facts retained from the attempt's own exchange.
-    W102482: an explicit `attempt` reads the record only when it names that attempt.
+    W102482: an explicit `attempt` reads the record only when it names that attempt;
+    a non-current attempt's record is the one the producer retained for it in
+    `attempt_cause_history`, never the current attempt's slot.
     """
-    removal = _mapping(stage).get("removal")
     attempt = _mapping(stage).get("attempt_id") if attempt is None else attempt
-    if type(removal) is not dict or type(attempt) is not str or not attempt or removal.get("attempt_id") != attempt:
+    if type(attempt) is not str or not attempt:
+        return None
+    removal = _mapping(stage).get("removal")
+    if _mapping(removal).get("attempt_id") != attempt:
+        removal = _attempt_record(stage, attempt).get("removal")
+    if type(removal) is not dict or removal.get("attempt_id") != attempt:
         return None
     if type(removal.get("reason")) is not str or not removal["reason"]:
         return None
@@ -1042,7 +1050,14 @@ def recorded_worker_fault(stage, sentence, attempt=None):
     diagnostic = _diagnostic(stage, attempt)
     detail = diagnostic.get("worker_fault") if diagnostic.get("unavailable") is not True else None
     runtime_id = _mapping(_mapping(diagnostic.get("execution")).get("runtime_id"))
-    if runtime_id.get("known") is True and runtime_id.get("value") != _mapping(stage.get("runtime")).get("runtime_id"):
+    # W102482 P2: a recorded fault is held against ITS OWN attempt's runtime.
+    # The stage's `runtime` member names the CURRENT attempt's runtime, so
+    # comparing an older attempt's fault with it dropped every retained fault
+    # whose attempt ran in a different container -- which is all of them.
+    own = (_mapping(stage.get("runtime")).get("runtime_id")
+           if attempt == stage.get("attempt_id")
+           else _attempt_record(stage, attempt).get("runtime_id"))
+    if runtime_id.get("known") is True and runtime_id.get("value") != own:
         detail = None
     if detail is None:
         removal = declared_removal(stage, attempt)
@@ -1135,9 +1150,24 @@ def _rows(value):
     return [row for row in value if type(row) is dict] if type(value) is list else []
 
 
+def _attempt_record(stage, attempt):
+    """W102482 (00A): the published retained-cause record of ONE attempt.
+
+    `attempt_cause_history` is where the producer keeps every NON-CURRENT
+    attempt's retained `diagnostics` and `removal` beside that attempt's own
+    `runtime_id`; the current attempt's travel in their own stage members.
+    """
+    return next((row for row in _rows(_mapping(stage).get("attempt_cause_history"))
+                 if row.get("attempt_id") == attempt), {})
+
+
 def _diagnostic(stage, attempt):
+    if type(attempt) is not str or not attempt:
+        return {}
     diagnostic = _mapping(stage.get("attempt_diagnostics"))
-    if type(attempt) is not str or not attempt or diagnostic.get("attempt_id") != attempt or diagnostic.get("schema") != "baton.v12.attempt-failure-cause/1":
+    if diagnostic.get("attempt_id") != attempt:
+        diagnostic = _mapping(_attempt_record(stage, attempt).get("diagnostics"))
+    if diagnostic.get("attempt_id") != attempt or diagnostic.get("schema") != "baton.v12.attempt-failure-cause/1":
         return {}
     return diagnostic
 
