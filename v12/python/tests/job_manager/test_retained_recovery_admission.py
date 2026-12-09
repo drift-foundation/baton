@@ -917,6 +917,10 @@ class ADecisionIsRefusedBeforeItRecordsAnything(RecoveryCase):
                     decision_id="D-" + word)
                 self.assertEqual(code, 0, said)
                 self.assertEqual(said["decision"]["disposition"], word)
+                from baton_v12.job_manager.projection import _decision_records
+                records = _decision_records(self.jobs, said["decision"]["job_id"])
+                self.assertEqual(records[0]["state"], word)
+                self.assertEqual(records[0]["failure_key"], key)
                 self.assertFalse(said["admitted"])
                 self.assertIsNone(said["successor"])
                 self.assertIsNone(retained_recovery.successor_intent_of(

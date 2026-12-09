@@ -642,3 +642,12 @@ Prepared focused coverage extends `tests.manager.test_checkpoint_profiles` and
 `tests.tools.test_same_job_retry` in `manager-pure` and `tools-pure`. The selected
 comparison runs those modules via `just test-one`, at most two modules concurrently,
 with base and candidate runs sequential. No registry or group changes are needed.
+
+### Decision status smoke
+
+`sh v12/python/verify-decision-status.sh` checks the shared external-decision
+classifier, manual-control column, canonical action operands and route-vs-owner
+boundary with deterministic fixtures. No live services or field stores are used.
+`BATON_DECISION_STATUS_SUMMARY` retains its accounting ledger. Prepared coverage
+belongs to `job_manager` and `tools-pure`. See [DECISION-STATUS.md](DECISION-STATUS.md)
+for the complete positive/negative hold inventory and command substitutions.

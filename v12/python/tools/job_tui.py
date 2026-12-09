@@ -52,13 +52,13 @@ MIN_COLUMNS = 60
 INTERVAL_SECONDS = 5.0
 
 # The one headline `n` looks for, as the read model spells it.
-DECISION_NEEDED = "DECISION NEEDED"
+DECISION_NEEDED = "DECISION"
 ABSENT = " — not in the current snapshot"
 
 LIST, DETAIL = "list", "detail"
 
-LIST_KEYS = " / search   L labels    ↑↓ select   Enter open   p project   a archive filter   r read now   q quit"
-DETAIL_KEYS = " ↑↓ phase   Esc back   r read now   q quit"
+LIST_KEYS = " / search   L labels    ↑↓ select   Enter open   p project   a archive filter   r read now   q quit   M manual; blank automatic/no Job"
+DETAIL_KEYS = " M manual; blank automatic/no Job | ↑↓ phase   Esc back   r read now   q quit"
 # When the selected phase has more lines than the screen: ↑↓ move through its
 # lines first and reach the neighbouring phase only at its first or last line.
 SCROLL_KEYS = " ↑↓ lines (%d above, %d below)   Esc back   r read   q quit"
@@ -366,7 +366,7 @@ def _list_columns(view, columns, prefix_width):
     rows = [one[1] for one in view.jobs]
     status = max((len(job_observation.index_status(record, seen)[0]) for _, seen, record in view.jobs), default=0)
     # Selection marker (2), gap after the IDs (1), and column separators (7).
-    available = max(9, columns - prefix_width - 10 - status)
+    available = max(9, columns - prefix_width - 12 - status)
     portion = max(1, available // 4)
     project = max(1, min(max((len(one["project_name"]) for one in rows), default=1), portion))
     team = max(1, min(max((len(one["team_name"]) for one in rows), default=1), portion))
@@ -403,7 +403,7 @@ def _list_blocks(state, view, columns):
         attribution = (_cut(seen["project_name"], project_width).rjust(project_width)
                        + " | " + _cut(seen["team_name"], team_width).rjust(team_width))
         block = [_cut(mark + shown_name.ljust(name_width) + "  " + attribution + "  "
-                      + headline, columns)]
+                      + job_observation.control_indicator(held[2]) + " " + headline, columns)]
         highlights.extend((line_at, len(mark) + start, len(mark) + end)
                           for start, end in occurrences(shown_name, state.query))
         highlights.extend((line_at, 2 + start, 2 + end)

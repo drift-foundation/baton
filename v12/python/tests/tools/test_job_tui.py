@@ -441,7 +441,7 @@ class TheList(Case):
     def test_case_02_the_retained_a1_case_carries_exactly_the_read_models_strings(self):
         doc = document(held_job())
         view = seen(doc, "job-w385263-a1")
-        self.assertEqual(view["headline"], "DECISION NEEDED")
+        self.assertEqual(view["headline"], "DECISION")
         session = self.session(doc)
         read(session)
         listed = self.painted(session, columns=120).lines
@@ -460,7 +460,7 @@ class TheList(Case):
             self.assertIn(phase["reason"], body)
         self.assertIn("attempt 1 " + A1_ATTEMPT + " · admitted", body)
         for fact in implementation["facts"]:
-            self.assertIn(fact, body)
+            self.assertIn(" ".join(fact.split()), " ".join(" ".join(body).split()))
         self.assertIn(implementation["duration"] + " · " + implementation["timeout"] + " · activity "
                       + implementation["activity"] + " · operation " + implementation["operation"], body)
         self.assertIn(implementation["model_attribution"], body)
@@ -510,7 +510,7 @@ class TheList(Case):
         self.assertEqual(session.state.job_id, "job-b")
         text = self.text(session)
         self.assertEqual(self.selected_line(session), "> job job-b" + job_tui.ABSENT)
-        self.assertNotIn("DECISION NEEDED", text)
+        self.assertNotIn("DECISION", text)
         self.assertNotIn(seen(first, "job-b")["headline_reason"], text)
         rows = [line[6:].split()[0] for line in self.painted(session).lines if line[6:].startswith("job-")]
         self.assertEqual(rows, ["job-a", "job-b", "job-c"])       # it keeps its place until the operator moves
@@ -975,7 +975,7 @@ class TheRealProgram(unittest.TestCase):
         with open(self.status, "w") as stream:
             json.dump(document(held_job()), stream)
 
-    def under_a_terminal(self, *, send=None, sign=None, size=None, expect=b"DECISION NEEDED"):
+    def under_a_terminal(self, *, send=None, sign=None, size=None, expect=b"DECISION"):
         term = _terminal()
         master, slave = pty.openpty()
         if size is not None:
@@ -1034,7 +1034,7 @@ class TheRealProgram(unittest.TestCase):
         self.assertNotIn(b"terminal too small", self.drawn)
         for rows, columns in ((job_tui.MIN_ROWS, job_tui.MIN_COLUMNS - 1), (job_tui.MIN_ROWS - 1, job_tui.MIN_COLUMNS)):
             self.assertEqual(self.under_a_terminal(send=b"q", size=(rows, columns), expect=b"terminal too small"), 0)
-            self.assertNotIn(b"DECISION NEEDED", self.drawn)
+            self.assertNotIn(b"DECISION", self.drawn)
 
     def test_case_14_without_a_terminal_it_refuses_with_exit_2_and_draws_nothing(self):
         done = subprocess.run([sys.executable, "-B", "-m", "tools.job_tui", "--status", self.status],
@@ -1904,9 +1904,9 @@ class ConciseIndexStatus(Case):
         manual = dict(queued_job('manual'), mode='MANUAL', lifecycle='open')
         archived = dict(queued_job('archived'), archived=True)
         question = dict(queued_job('question'), owner_questions=[
-            dict(state='open', phase='implementation', question='Choose a direction')])
-        for job, marker in ((manual, 'MANUAL'), (archived, 'ARCHIVED'),
-                            (question, 'DECISION NEEDED'), (held_job(), 'DECISION NEEDED')):
+            dict(state='open', kind='escalation', destination='owner', checkpoint_id='checkpoint', request_id='request', phase='implementation', question='Choose a direction')])
+        for job, marker in ((manual, 'DECISION'), (archived, 'ARCHIVED'),
+                            (question, 'DECISION'), (held_job(), 'DECISION')):
             for columns in (60, 220):
                 with self.subTest(job=job['job_id'], columns=columns):
                     doc = document(job)
@@ -1984,7 +1984,7 @@ class ConciseIndexStatus(Case):
                 self.assertEqual(job_observation.index_status(job, observed)[1], observed['headline_reason'])
                 self.assertTrue(self.selected_line(session, columns=columns).endswith(job_observation.index_status(job, observed)[0]))
                 index = self.text(session, columns=columns)
-                for marker in ('MANUAL', 'FAILED'):
+                for marker in ('M FAILED',):
                     self.assertIn(marker, index)
                 if columns == 220:
                     self.assertNotIn(observed['headline_reason'], index)
@@ -2115,11 +2115,13 @@ class IntegratedIndexRows(Case):
         fixture = observations.AllPhasesCompleteShowsOnlyItsOwnVerdict
         pending = fixture().snapshot(copy.deepcopy(fixture.VERDICT))['jobs'][0]
         pending['display_name'] = 'Pending task'
+        # 012: only an owner escalation is a DECISION; a routed question alone is not.
         question = dict(queued_job('question'), display_name='Owner task', owner_questions=[
-            dict(state='open', phase='implementation', question='Choose a direction')])
+            dict(state='open', kind='escalation', destination='owner', checkpoint_id='checkpoint',
+                 request_id='request', phase='implementation', question='Choose a direction')])
         declined = dict(queued_job(fixture.JOB), display_name='Declined task',
                         integration_declined=copy.deepcopy(fixture.DECLINED))
-        for job, expected in ((pending, 'READY FOR INTEGRATION'), (question, 'DECISION NEEDED'),
+        for job, expected in ((pending, 'READY FOR INTEGRATION'), (question, 'DECISION'),
                               (declined, 'NOT INTEGRATED')):
             doc = document(job)
             observed = seen(doc, job['job_id'])
@@ -2225,7 +2227,7 @@ class LayoutNomination(unittest.TestCase):
             self.assertEqual(line[sep + 3 + team_width:sep + 5 + team_width], '  ')
             status = job_observation.index_status(next(record for key, _, record in view.jobs if key == job_id), seen)[0]
             self.assertTrue(line.endswith(status), line)
-            self.assertEqual(len(line), sep + 5 + team_width + len(status))
+            self.assertEqual(len(line), sep + 7 + team_width + len(status))
 
     def test_selection_identity_filters_search_and_nomination_are_preserved(self):
         s = self.session
@@ -2308,10 +2310,10 @@ class UppercaseJobStatus(Case):
     def test_both_screens_preserve_facts_and_format_compound_headlines(self):
         variants = [
             (running_job('progress'), 'PROGRESS', 'PROGRESS'),
-            (dict(queued_job('awaiting'), design_approval=dict(epoch=1, design=dict(head='MixedCaseRevision'))), 'AWAITING DESIGN APPROVAL', 'AWAITING DESIGN APPROVAL'),
+            (dict(queued_job('awaiting'), design_approval=dict(epoch=1, design=dict(head='MixedCaseRevision'))), 'DECISION', 'DECISION'),
             (dict(queued_job('approved'), design_approval=dict(epoch=1, receipt=dict(epoch=1))), 'DESIGN APPROVED', 'DESIGN APPROVED'),
-            (dict(running_job('compound'), mode='MANUAL', lifecycle='open', archived=True), 'MANUAL PROGRESS ARCHIVED', 'MANUAL OPEN   PROGRESS · ARCHIVED'),
-            (dict(queued_job('closed'), mode='MANUAL', lifecycle='closed', archived=True), 'MANUAL CLOSED ARCHIVED', 'MANUAL · CLOSED · ARCHIVED'),
+            (dict(running_job('compound'), mode='MANUAL', lifecycle='open', archived=True), 'M PROGRESS ARCHIVED', 'MANUAL OPEN   PROGRESS · ARCHIVED'),
+            (dict(queued_job('closed'), mode='MANUAL', lifecycle='closed', archived=True), 'M CLOSED ARCHIVED', 'MANUAL · CLOSED · ARCHIVED'),
         ]
         for job, index_headline, expected in variants:
             with self.subTest(expected=expected):
@@ -2357,11 +2359,157 @@ class UppercaseJobStatus(Case):
         session.key('down')
         self.assertEqual(session.state.job_id, 'decision')
         session.key('open')
-        self.assertIn('DECISION NEEDED', self.painted(session, columns=300).lines[0])
+        self.assertIn('DECISION', self.painted(session, columns=300).lines[0])
         session.key('back')
         session.key('archive-filter')
         self.assertEqual(session.view.ids(), ['archived'])
         session.key('next')
         self.assertEqual(session.state.job_id, 'archived')
-        self.assertTrue(self.selected_line(session, columns=300).endswith('DECISION NEEDED ARCHIVED'))
+        self.assertTrue(self.selected_line(session, columns=300).endswith('DECISION ARCHIVED'))
         self.assertEqual(doc, before)
+
+
+class DecisionStatus(Case):
+    """Owner rulings 602/603: external decisions, independent of control mode."""
+
+    def manual_wait(self):
+        job = queued_job('00Z')
+        job['control_mode'] = 'MANUAL'
+        job['stages'][0].update(state='awaiting-answer', gates=[dict(open=False, state='manual-control')])
+        job['stages'].append(dict(stage_id='00Z/review', kind='review', state='answered',
+            gates=[dict(open=False, state='manual-control'), dict(open=False, state='awaiting-answer', stage_id='00Z/implementation')],
+            episodes=[], attempt_id=None))
+        return job
+
+    def actions(self, job):
+        observed = seen(document(job), job['job_id'])
+        return observed, job_observation.decision_actions(job, observed['phases'])
+
+    def test_00z_after_reviewer_answer_requires_next_owner_start(self):
+        job = self.manual_wait()
+        before = copy.deepcopy(job)
+        observed, actions = self.actions(job)
+        self.assertEqual(observed['headline'], 'DECISION')
+        self.assertEqual(len(actions), 1)
+        self.assertIn('manager start-phase --instance <instance> --job 00Z --phase implementation', actions[0]['command'])
+        session = self.session(document(job))
+        read(session)
+        self.assertTrue(self.selected_line(session, columns=160).endswith('M DECISION'))
+        session.key('open')
+        self.assertIn('start-phase', self.text(session, columns=160))
+        self.assertIn('DECISION', str(job_viewer.render_list(job_viewer.Snapshot(document(job), received_at=0), now=0, wall_now=0)))
+        self.assertEqual(job, before)
+
+    def test_reviewer_addressed_request_is_not_an_external_decision(self):
+        job = self.manual_wait()
+        job['control_mode'] = 'AUTOMATIC'
+        job['stages'][0]['gates'] = []
+        job['stages'][1].update(state='queued', gates=[])
+        observed, actions = self.actions(job)
+        self.assertEqual(actions, [])
+        self.assertEqual(observed['headline'], 'QUEUED')
+        # A routed request's state alone cannot establish an owner escalation.
+        job['owner_questions'] = [dict(state='open', phase='00Z/implementation', destination='reviewer')]
+        self.assertEqual(self.actions(job)[1], [])
+
+    def test_escalation_names_exact_checkpoint_and_recorded_answer_is_not_decision(self):
+        job = queued_job('question')
+        job['owner_questions'] = [dict(state='open', kind='escalation', destination='owner',
+            phase='question/implementation', checkpoint_id='checkpoint-123', request_id='request-123', question='Choose scope')]
+        observed, actions = self.actions(job)
+        self.assertEqual(observed['headline'], 'DECISION')
+        self.assertIn('--phase question/implementation --checkpoint checkpoint-123 --body', actions[0]['command'])
+        job['owner_questions'][0]['state'] = 'answer-recorded'
+        self.assertEqual(self.actions(job)[0]['headline'], 'ANSWER RECORDED')
+
+    def test_00w_running_keeps_progress_while_manual_review_waits(self):
+        job = running_job('00W')
+        job['control_mode'] = 'MANUAL'
+        job['stages'].append(self.manual_wait()['stages'][1])
+        self.assertEqual(self.actions(job)[0]['headline'], 'IN PROGRESS')
+        session = self.session(document(job))
+        read(session)
+        self.assertTrue(self.selected_line(session, columns=160).endswith('M PROGRESS'))
+
+    def test_pending_action_inventory_and_terminal_precedence(self):
+        variants = [
+            ('approval', dict(design_approval=dict(epoch=1)), 'approve-design'),
+            ('recovery', dict(owner_decisions=[dict(kind='recovery', phase='j/implementation', state='held', failure_key='failure-1')]), 'recovery-decide'),
+            ('publication', dict(owner_decisions=[dict(kind='publication', phase='j/implementation', state='held', episode=1, attempt_id='a')]), 'publication-decide'),
+        ]
+        for label, extra, command in variants:
+            with self.subTest(label=label):
+                job = dict(queued_job('j'), **extra)
+                observed, actions = self.actions(job)
+                self.assertEqual(observed['headline'], 'DECISION')
+                self.assertIn(command, actions[0]['command'])
+                job['successful_done'] = True
+                self.assertEqual(self.actions(job)[0]['headline'], 'DONE')
+                job.pop('successful_done')
+                job['stages'][0]['state'] = 'exceptional'
+                self.assertEqual(self.actions(job)[0]['headline'], 'FAILED')
+        job = held_job('target', hold=None)
+        job['stages'][0]['integration_hold'] = dict(state='blocked', attempt_id=A1_ATTEMPT,
+            detail=dict(next_action='Human inspection required', publication_id='pub'))
+        self.assertEqual(self.actions(job)[0]['headline'], 'DECISION')
+        job['stages'][0]['integration_hold']['state'] = 'open'
+        self.assertEqual(self.actions(job)[1], [])
+
+    def test_ordinary_holds_do_not_invent_external_decisions(self):
+        for state in ('queued', 'offered', 'claimed', 'starting', 'waiting', 'running', 'reviewing',
+                      'integrating', 'answering', 'changes-requested', 'completed', 'exceptional', 'awaiting-answer', 'answered', 'unknown'):
+            with self.subTest(state=state):
+                job = queued_job('j')
+                job['stages'][0]['state'] = state
+                self.assertEqual(self.actions(job)[1], [])
+        for state in ('owner-start-pending', 'design-approval', 'blocked', 'queued', 'DONE', None):
+            job = queued_job('j')
+            job['stages'][0]['gates'] = [dict(open=False, state=state)]
+            self.assertEqual(self.actions(job)[1], [])
+        for state in ('approved', 'denied'):
+            job = dict(queued_job('j'), owner_decisions=[dict(kind='recovery', state=state)])
+            self.assertEqual(self.actions(job)[1], [])
+        job = self.manual_wait()
+        job['stages'][0]['owner_start_pending'] = [{'phase': 'implementation'}]
+        self.assertEqual(self.actions(job)[1], [])
+
+    def test_stopped_settlement_is_current_and_clears_after_receipt(self):
+        job = running_job('stopped')
+        stage = job['stages'][0]
+        stage['state'] = 'exceptional'
+        job['cancellation'] = dict(targets=[dict(stage_id=stage['stage_id'], episode=1,
+            attempt_id=stage['attempt_id'], state='ceased')])
+        observed, actions = self.actions(job)
+        self.assertEqual(observed['headline'], 'DECISION')
+        self.assertIn('settle-attempt', actions[0]['command'])
+        self.assertIn('--attempt ' + stage['attempt_id'], actions[0]['command'])
+        stage['settlement'] = dict(attempt_id=stage['attempt_id'])
+        self.assertEqual(self.actions(job)[1], [])
+        stage.pop('settlement')
+        job['cancellation']['targets'][0]['attempt_id'] = 'old-attempt'
+        self.assertEqual(self.actions(job)[1], [])
+
+    def test_target_block_never_masks_a_recorded_start_failure(self):
+        job = held_job('target', hold=None)
+        stage = job['stages'][0]
+        stage['state'] = 'exceptional'
+        # A foreign display record cannot be used as this attempt's hold.
+        stage['integration_hold'] = dict(state='blocked', attempt_id='foreign', detail={})
+        observed, actions = self.actions(job)
+        self.assertEqual(observed['headline'], 'FAILED')
+        self.assertEqual(actions, [])
+
+    def test_indicator_and_status_columns_align_for_automatic_and_manual(self):
+        auto = running_job('auto')
+        manual = dict(running_job('manual'), control_mode='MANUAL')
+        session = self.session(document(auto, manual))
+        read(session)
+        for columns in (60, 120, 220):
+            frame = self.painted(session, columns=columns)
+            rows = [line for line in frame.lines if line.endswith('PROGRESS')]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0].index('PROGRESS'), rows[1].index('PROGRESS'))
+            position = rows[0].index('PROGRESS') - 2
+            self.assertEqual([row[position] for row in rows], [' ', 'M'])
+        self.assertEqual(job_observation.control_indicator({}), ' ')
+        self.assertIn('M manual', job_tui.LIST_KEYS)

@@ -206,6 +206,7 @@ def outstanding(store, job_id):
         decision = decision_of(store, job_id, hold["request_id"])
         found.append(dict(request_id=hold["request_id"], phase=hold["stage_id"],
                           question=hold.get("question", "Owner decision requested"),
+                          kind="escalation", destination=hold["destination"], checkpoint_id=hold["checkpoint_id"],
                           state="answer-recorded" if decision else "open"))
     return found
 

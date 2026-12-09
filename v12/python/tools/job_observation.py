@@ -2,6 +2,7 @@
 import datetime
 import json
 import math
+import shlex
 
 UNKNOWN = "unknown"
 TERMINAL_STATES = ("changes-requested", "completed", "exceptional")
@@ -49,6 +50,118 @@ def lifecycle_problem(job):
     return None
 
 
+def control_indicator(job):
+    """Phase control is independent of execution and outcome."""
+    return "M" if job.get("mode") == "MANUAL" or job.get("control_mode") == "MANUAL" else " "
+
+
+def decision_actions(job, phases):
+    """Single external-action classifier for all views and future escalation users.
+
+    The exhaustive positive/negative inventory is DECISION-STATUS.md. Inputs
+    are canonical read fields; diagnostic prose never determines membership.
+    Terminal headlines and concurrent progress take precedence in _job_headline.
+    """
+    if job.get("successful_done") or job.get("owner_closure") or job.get("lifecycle") == "closed" or integration_receipt(job) or integration_declined(job):
+        return []
+    actions = []
+    job_id = shlex.quote(str(job.get("job_id", "unknown")))
+    common = " --instance <instance> --job " + job_id
+    def add(phase, reason, command):
+        action = dict(phase=phase, reason=reason, command=command)
+        if action not in actions:
+            actions.append(action)
+
+    for question in _rows(job.get("owner_questions")):
+        if question.get("state") == "open" and question.get("kind") == "escalation" and question.get("destination"):
+            phase = str(question.get("phase", "unknown"))
+            add(phase, _status_text(question.get("question")), "manager thread answer" + common
+                + " --request " + shlex.quote(str(question.get("request_id", "unknown")))
+                + " --phase " + shlex.quote(phase) + " --checkpoint " + shlex.quote(str(question.get("checkpoint_id", "<request-checkpoint>"))) + " --body <answer>")
+    # Recovery records are immutable; the projection supplies the latest decision
+    # per failure/attempt, so an old hold cannot outlive an approval or denial.
+    def flag(name, value):
+        return " --" + name + "=" + shlex.quote(str(value if value is not None else "<" + name + ">"))
+
+    def flags(names, values):
+        return "".join(flag(option, values.get(member)) for option, member in names)
+
+    def repeated(name, values):
+        return "".join(flag(name, word) for word in values) if isinstance(values, (list, tuple)) and values else flag(name, None)
+
+    for record in _rows(job.get("owner_decisions")):
+        if record.get("state") not in ("pending", "held"):
+            continue
+        phase = str(record.get("phase", "unknown"))
+        decision = _mapping(record.get("decision"))
+        expected = _mapping(record.get("expected")) or _mapping(decision.get("expected"))
+        stores = " --store <job-store> --authority-uuid <authority-uuid> --incarnation <reader-id> --control <control-store> --authority <authority-store> --instance <instance> --participant <owner-participant>"
+        # The command shows the approval form, not an approval recommendation.
+        # The owner may substitute --deny or --hold after inspecting the facts.
+        choice = " --decision-id <new-decision-id> --approve"
+        profile = flags((("profile", "profile"), ("profile-digest", "profile_digest")), decision)
+        reason = " (choose --approve, --deny or --hold; approval command shown)"
+        if record.get("kind") == "recovery":
+            selector = " --failure " + shlex.quote(str(record["failure_key"]))
+            operands = flags((("expect-failure-digest", "failure_digest"), ("expect-candidate-base", "candidate_base"),
+                              ("expect-candidate-head", "candidate_head"), ("expect-candidate-digest", "candidate_content_digest")), expected)
+            if expected.get("report_digest") is not None:
+                operands += flag("expect-report-digest", expected["report_digest"])
+            correction = _mapping(decision.get("correction"))
+            operands += repeated("original-verification", expected.get("original_argv")) + repeated("corrected-verification", correction.get("argv"))
+            operands += flag("context-digest", correction.get("context_digest")) + profile + repeated("stage", decision.get("stages"))
+            lineage = _mapping(decision.get("lineage"))
+            if lineage:
+                operands += flags((("prior-successor", "successor_job_id"), ("prior-verification-attempt", "verification_attempt_id"),
+                                   ("prior-verification-digest", "verification_result_digest")), lineage)
+            add(phase, "Owner recovery decision required" + reason, "manager recovery-item" + stores + selector
+                + "; manager recovery-decide" + stores + selector + choice + operands)
+        elif record.get("kind") == "publication":
+            selector = " --job " + job_id + " --stage " + shlex.quote(phase) + " --episode " + str(record["episode"])
+            operands = flag("expect-attempt", record["attempt_id"]) + flags((("expect-selection-digest", "selection_digest"),
+                ("expect-candidate-base", "candidate_base"), ("expect-candidate-head", "candidate_head"),
+                ("expect-output-digest", "output_tree_digest"), ("expect-output-bytes", "output_total_bytes"),
+                ("expect-producer-status", "producer_status"), ("context-digest", "verification_context_digest")), expected)
+            operands += repeated("producer-verification", expected.get("producer_argv")) + flag("declaration-digest", decision.get("declaration_digest"))
+            operands += profile + repeated("stage-word", decision.get("stages"))
+            add(phase, "Owner publication decision required" + reason, "manager publication-inspect" + stores + selector
+                + "; manager publication-decide" + stores + selector + choice + operands)
+    approval = _mapping(job.get("design_approval"))
+    if approval and approval.get("launched") is None:
+        receipt = _mapping(approval.get("receipt"))
+        if not receipt or receipt.get("epoch") != approval.get("epoch"):
+            add("design", "Awaiting design approval", "manager approve-design" + common + " --document <displayed-proposal.json>")
+    for stage, phase in zip(_rows(job.get("stages")), phases):
+        identity = phase["stage_id"]
+        kind = shlex.quote(identity.removeprefix(str(job.get("job_id")) + "/") if job.get("mode") == "MANUAL" else str(stage.get("kind", identity)))
+        stop = (phase["live_attempt"] or {}).get("stop")
+        settled = _mapping(stage.get("settlement")).get("attempt_id") == stage.get("attempt_id") and bool(stage.get("settlement"))
+        if stop == "stopped" and not settled and settled_removal(stage) is None:
+            add(identity, "Stopped attempt needs settlement", "manager settle-attempt" + common + " --phase " + kind
+                + " --attempt " + shlex.quote(str(stage.get("attempt_id"))) + " --operation <stable-operation-id>")
+        target = _mapping(stage.get("integration_hold"))
+        if target.get("state") == "blocked" and target.get("attempt_id") == stage.get("attempt_id") and stage.get("attempt_id"):
+            detail = _mapping(target.get("detail"))
+            add(identity, "Integration target requires human inspection: " + _status_text(detail.get("next_action", "Inspect the retained target block and lease before deciding recovery"))
+                + "; " + "; ".join(key + "=" + _status_text(value) for key, value in {**target, **detail}.items()
+                                  if key in ("canonical_target_id", "entry_id", "lease_id", "publication_id", "attempt_id")),
+                "baton-v12-stack status --instance <instance>")
+        if phase["state"] in TERMINAL_STATES:
+            continue
+        hold = _owner_hold(stage)
+        if hold and phase["live_attempt"] and not _owner_decision(stage, job):
+            add(identity, hold + "; " + _hold_action(stage), "manager settle-attempt" + common + " --phase " + kind + " --attempt " + shlex.quote(str(stage.get("attempt_id"))) + " --operation <stable-operation-id>")
+        closed = [gate for gate in _rows(stage.get("gates")) if gate.get("open") is False]
+        manual = any(gate.get("state") == "manual-control" for gate in closed)
+        unselected = (job.get("mode") == "MANUAL" and job.get("lifecycle") == "open"
+                      and phase["state"] in HELD_STATES and not stage.get("selected_at"))
+        # Do not propose Start for a dependent phase whose prerequisite is shut,
+        # or for a Start already queued with the serving manager.
+        if phase["state"] in (*HELD_STATES, "awaiting-answer", "answered") and not _mapping(job.get("budget")).get("expired") and (manual or unselected) and not stage.get("owner_start_pending") and all(gate.get("state") == "manual-control" for gate in closed):
+            add(identity, "Owner Start required", "manager start-phase" + common + " --phase " + kind + " --operation <stable-operation-id>")
+    return actions
+
+
 def _job_headline(job, phases):
     if job.get("successful_done"):
         return "DONE", "owner marked successful"
@@ -84,8 +197,6 @@ def _job_headline(job, phases):
                                 + _status_text(declined["candidate"]["checkpoint_id"]) + "; recorded by "
                                 + _status_text(declined["recorded_by"]["participant"]) + " at "
                                 + _status_text(declined["recorded_at"]) + ".")
-    if job.get("control_mode") == "MANUAL" and not job.get("owner_closure"):
-        return "MANUAL", "Owner controls the next phase; prior failures remain in phase history."
     # W386766 (owner ruling 2026-11-28): A RECORDED FAILURE KEEPS FAILED, with any cancellation shown on its
     # own line. A legacy removal records no ending at all, so once the Job's cancellation has completed it is
     # not a failure this view can claim: that Job reads CANCELLED below.
@@ -101,6 +212,11 @@ def _job_headline(job, phases):
         # (`ceased` puts a stop word on the attempt, `ended-before-request` does not); it keeps FAILED.
         if removal is not None and removal["terminal"] is not None:
             return True
+        if (_mapping(stage.get("integration_hold")).get("state") == "blocked"
+                and _mapping(stage.get("integration_hold")).get("attempt_id") == stage.get("attempt_id") and stage.get("attempt_id")):
+            # Canonical integration target holds use exceptional as a scheduling
+            # fence, not a terminal failure. The read excludes earlier failures.
+            return False
         if (phase["live_attempt"] or {}).get("stop"):
             return False
         return not (cancelled and removal is not None and removal["terminal"] is None)
@@ -115,16 +231,14 @@ def _job_headline(job, phases):
     if dependencies and not dependencies["open"] and not job.get("cancellation"):
         observation = dependencies.get("observation") or {}
         return "BLOCKED", dependencies["state"] + "; observed " + str(observation.get("observed_at", "unknown"))
+    actions = decision_actions(job, phases)
+    held_phases = {action["phase"] for action in actions}
+    moving = any(phase["execution_position"] in ("in progress", "admitted") and phase["stage_id"] not in held_phases for phase in phases)
+    if actions and not moving and not job.get("owner_closure"):
+        return "DECISION", "; ".join(action["phase"] + ": " + action["reason"] for action in actions)
     questions = _rows(job.get("owner_questions"))
-    if questions:
-        pending = [one for one in questions if one.get("state") == "open"]
-        selected = pending or questions
-        reason = "; ".join(_status_text(one.get("phase")) + ": " + _status_text(one.get("question")) for one in selected)
-        return ("DECISION NEEDED", reason) if pending else ("ANSWER RECORDED", reason + "; awaiting delivery")
-    for stage, phase in zip(stages, phases):
-        hold = _owner_hold(stage)
-        if hold and not _retired_cancelled_hold(stage, job) and phase["live_attempt"] and phase["state"] not in ("completed", "changes-requested") and not _owner_decision(stage, job):
-            return "DECISION NEEDED", phase["stage_id"] + ": " + hold + "; " + _hold_action(stage)
+    if questions and not moving and all(one.get("state") != "open" for one in questions):
+        return "ANSWER RECORDED", "; ".join(_status_text(one.get("phase")) + ": " + _status_text(one.get("question")) for one in questions) + "; awaiting delivery"
     if type(job.get("cancellation")) is dict:
         # W386732: A CANCELLATION IS CANCELLED ONLY ONCE ITS SHUTDOWN IS COMPLETE. The published report's own
         # `shutdown` decides: `complete` means every target settled (M386700 after settlement: implementation
@@ -134,6 +248,8 @@ def _job_headline(job, phases):
         if job["cancellation"].get("shutdown") == "complete":
             return "CANCELLED", "Cancellation shutdown complete: every target has settled and nothing further is admitted."
         return "CANCELLATION REQUESTED", ""
+    if moving:
+        return ("IN PROGRESS", "") if any(phase["execution_position"] == "in progress" for phase in phases) else ("ADMITTED", "")
     approval = job.get('design_approval')
     if isinstance(approval, dict) and approval.get('launched') is None:
         receipt = approval.get('receipt')
@@ -1339,8 +1455,7 @@ def index_status(record, observed):
     # Verdicts belong in detail; keep the established lifecycle spelling.
     if headline.startswith(ALL_PHASES_COMPLETE + " · REVIEW "):
         headline = ALL_PHASES_COMPLETE
-    manual = record.get("mode") == "MANUAL" or record.get("control_mode") == "MANUAL"
-    words = (["MANUAL"] if manual and headline != "MANUAL" else []) + [headline]
+    words = [headline]
     if record.get("archived"):
         words.append("ARCHIVED")
     return " ".join(words), observed["headline_reason"]
@@ -1352,6 +1467,9 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
               for stage in _rows(_mapping(job).get("stages"))]
     count = sum(phase["attempt_count"] for phase in phases if phase["state"] in _STATUS_STAGE_STATES and phase["state"] not in TERMINAL_STATES)
     headline, reason = _job_headline(job, phases)
+    actions = decision_actions(job, phases)
+    if phases:
+        phases[0]["facts"].extend("Pending action: " + action["phase"] + ": " + action["reason"] + "; " + action["command"] for action in actions)
     label = ""
     summary = str(count) + " admitted attempt(s) in nonterminal phases"
     if job.get("mode") == "MANUAL":
@@ -1362,6 +1480,8 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
         if job.get("closed_at"):
             summary += "; closed at " + _status_text(job["closed_at"])
         label = "MANUAL OPEN   " if job.get("lifecycle") == "open" else "MANUAL · "
+    if not label and job.get("control_mode") == "MANUAL":
+        label = "MANUAL · "
     closure = job.get("owner_closure")
     if closure:
         label = "MANUAL · CLOSED · "

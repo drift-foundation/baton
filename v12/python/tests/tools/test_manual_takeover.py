@@ -318,7 +318,7 @@ class ManualDirection(unittest.TestCase):
         self.assertEqual(len(c.engine.starts), 2)
         self.assertNotEqual(attempts.assignment_of(c.control, producer)['principal'], attempts.assignment_of(c.control, review)['principal'])
         status = projection.status(c.job, c.ops, observed_at=fixtures.NOW)['jobs'][0]
-        self.assertEqual(job_observation._job_headline(status, [dict(state=s['state']) for s in status['stages']])[0], 'MANUAL')
+        self.assertEqual(job_observation.job_view({'observed_at': fixtures.NOW}, status)['headline'], 'FAILED')
         with Authority.open(c.authority_path) as authority:
             page = worker_inbox.phase_start(c.job, authority, 'job-a', review)
         self.assertIn('fixture external verifier', json.dumps(page))
