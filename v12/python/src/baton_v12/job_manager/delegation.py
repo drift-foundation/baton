@@ -1118,6 +1118,41 @@ class ManagerOperations:
         from ..worker_manager.verifier_diagnostics import reports
         return reports(self.control, stage)
 
+    def attempt_cause_history(self, stage):
+        """W102482 (00A): every NON-CURRENT attempt's retained cause records.
+
+        The serving observation carries the CURRENT attempt's composed
+        diagnostic and removal; an ended episode's retained evidence used to
+        vanish from the published document the moment its successor opened,
+        so the per-attempt renderer read real history for exactly one
+        attempt. This reads the SAME per-attempt owners (`_diagnostics`,
+        `_removal`, `attempt_runtime_of`) for every other attempt the stage's
+        own episode history names -- records this control store already
+        retains, bound to their attempt id, never inferred and never moved
+        into the current attempt's slot.
+
+        `runtime_id` is THAT attempt's own attached runtime (or `None` when
+        none was attached), published so a reader can hold the attempt's
+        retained fault against the attempt's own runtime rather than against
+        whichever runtime the stage currently reports. Reads only; nothing
+        here decides a stage state.
+        """
+        history = []
+        for row in stage.get("episodes") or ():
+            attempt = row.get("attempt_id") if type(row) is dict else None
+            if (type(attempt) is not str or not attempt
+                    or attempt == stage.get("attempt_id")):
+                continue
+            try:
+                runtime = attempt_runtime_of(self.control, attempt)
+            except (ContractRefusal, ValueError, KeyError, TypeError):
+                runtime = None
+            history.append({"attempt_id": attempt,
+                            "runtime_id": (runtime or {}).get("runtime_id"),
+                            "diagnostics": self._diagnostics(attempt),
+                            "removal": self._removal(attempt)})
+        return history
+
     def _diagnostics(self, attempt_id):
         try:
             # The public producer uses tuples for immutable name lists.

@@ -699,6 +699,18 @@ def stage_timing(stage, job, observed_at):
 def _stage_line(stage, observed_at, job=None, *, fault_sentence=None):
     stage = _mapping(stage)
     interpreted = _attempts(stage, job)
+    # W102482 (00A): every admitted attempt carries its own recorded causes.
+    # The A1 contract stands: a reserved identity without admission evidence
+    # is not an attempt and stays off the attempt surfaces. An ended
+    # (non-live) attempt always answers, including with the explicit absence.
+    # The live attempt answers only on a failed stage: W385424 pins that a
+    # declaration explains nothing on a successful or unrelated stage, and a
+    # cause is an explanation of a failure, not a progress report.
+    for one in interpreted["attempts"]:
+        if one["admission"] != "admitted":
+            continue
+        if not one["live"] or stage.get("state") == "exceptional":
+            one["causes"] = attempt_cause_lines(stage, one["attempt_id"], fault_sentence)
     state = stage.get("state")
     state = state if state in _STATUS_STAGE_STATES else UNKNOWN
     timing_stage = stage
@@ -918,16 +930,17 @@ def _declared_number(held, name, low, high):
     return value
 
 
-def _declared_ending(stage):
+def _declared_ending(stage, attempt=None):
     """What the worker said about its own ending, in bounded words, or `None`.
 
     `None` keeps `cause unknown` exactly as it was: no frozen result, a
     disposition this view does not speak for, evidence that did not bind, or
     a producer that carries no declaration at all are all "nobody established
     this", and inventing a sentence for them is the thing this model refuses
-    everywhere else.
+    everywhere else. W102482: an explicit `attempt` asks the same question of
+    another attempt's binding; the default stays the stage's current one.
     """
-    diagnostic = _diagnostic(stage, stage.get("attempt_id"))
+    diagnostic = _diagnostic(stage, stage.get("attempt_id") if attempt is None else attempt)
     if not diagnostic:
         return None
     held = diagnostic.get(_DECLARATION_MEMBER)
@@ -1181,16 +1194,23 @@ def exit_hold(stage):
 LEGACY_REMOVAL = "Stopped — runtime removed by settlement. Original ending unknown."
 
 
-def declared_removal(stage):
+def declared_removal(stage, attempt=None):
     """W386766: the published settlement-removal record of this stage's CURRENT attempt, or None.
 
     It may be only a DECLARATION (review 2026-11-28T06-17-31Z R2): see `settled_removal` for a confirmed one.
     `terminal` is None when the product recorded no ending before the removal (a legacy removal, or nothing
     attempt-bound was readable); otherwise it holds the facts retained from the attempt's own exchange.
+    W102482: an explicit `attempt` reads the record only when it names that attempt;
+    a non-current attempt's record is the one the producer retained for it in
+    `attempt_cause_history`, never the current attempt's slot.
     """
+    attempt = _mapping(stage).get("attempt_id") if attempt is None else attempt
+    if type(attempt) is not str or not attempt:
+        return None
     removal = _mapping(stage).get("removal")
-    attempt = _mapping(stage).get("attempt_id")
-    if type(removal) is not dict or type(attempt) is not str or not attempt or removal.get("attempt_id") != attempt:
+    if _mapping(removal).get("attempt_id") != attempt:
+        removal = _attempt_record(stage, attempt).get("removal")
+    if type(removal) is not dict or removal.get("attempt_id") != attempt:
         return None
     if type(removal.get("reason")) is not str or not removal["reason"]:
         return None
@@ -1267,17 +1287,24 @@ def git_turn_range(stage):
     return None
 
 
-def recorded_worker_fault(stage, sentence):
-    attempt = stage.get("attempt_id")
+def recorded_worker_fault(stage, sentence, attempt=None):
+    attempt = stage.get("attempt_id") if attempt is None else attempt
     if type(attempt) is not str or not attempt:
         return None
     diagnostic = _diagnostic(stage, attempt)
     detail = diagnostic.get("worker_fault") if diagnostic.get("unavailable") is not True else None
     runtime_id = _mapping(_mapping(diagnostic.get("execution")).get("runtime_id"))
-    if runtime_id.get("known") is True and runtime_id.get("value") != _mapping(stage.get("runtime")).get("runtime_id"):
+    # W102482 P2: a recorded fault is held against ITS OWN attempt's runtime.
+    # The stage's `runtime` member names the CURRENT attempt's runtime, so
+    # comparing an older attempt's fault with it dropped every retained fault
+    # whose attempt ran in a different container -- which is all of them.
+    own = (_mapping(stage.get("runtime")).get("runtime_id")
+           if attempt == stage.get("attempt_id")
+           else _attempt_record(stage, attempt).get("runtime_id"))
+    if runtime_id.get("known") is True and runtime_id.get("value") != own:
         detail = None
     if detail is None:
-        removal = declared_removal(stage)
+        removal = declared_removal(stage, attempt)
         terminal = _mapping(_mapping(removal).get("terminal"))
         detail = terminal.get("fault_detail") if terminal.get("ending") == "faulted" else None
         if type(detail) is dict and detail.get("fault_code") != terminal.get("fault_code"):
@@ -1380,9 +1407,24 @@ def _rows(value):
     return [row for row in value if type(row) is dict] if type(value) is list else []
 
 
+def _attempt_record(stage, attempt):
+    """W102482 (00A): the published retained-cause record of ONE attempt.
+
+    `attempt_cause_history` is where the producer keeps every NON-CURRENT
+    attempt's retained `diagnostics` and `removal` beside that attempt's own
+    `runtime_id`; the current attempt's travel in their own stage members.
+    """
+    return next((row for row in _rows(_mapping(stage).get("attempt_cause_history"))
+                 if row.get("attempt_id") == attempt), {})
+
+
 def _diagnostic(stage, attempt):
+    if type(attempt) is not str or not attempt:
+        return {}
     diagnostic = _mapping(stage.get("attempt_diagnostics"))
-    if type(attempt) is not str or not attempt or diagnostic.get("attempt_id") != attempt or diagnostic.get("schema") != "baton.v12.attempt-failure-cause/1":
+    if diagnostic.get("attempt_id") != attempt:
+        diagnostic = _mapping(_attempt_record(stage, attempt).get("diagnostics"))
+    if diagnostic.get("attempt_id") != attempt or diagnostic.get("schema") != "baton.v12.attempt-failure-cause/1":
         return {}
     return diagnostic
 
@@ -1565,6 +1607,68 @@ def _facts(stage, held, observed_at):
     return facts
 
 
+# W102482 (00A): the one sentence for an attempt none of the retained,
+# attempt-bound records explains. One spelling, so a reader can grep for it.
+NO_RECORDED_CAUSE = "no specific diagnostic recorded"
+
+
+def attempt_cause_lines(stage, attempt, fault_sentence=None):
+    """Every recorded cause bound to ONE attempt, each line naming its source.
+
+    W102482 (00A): only evidence the published document already retains for
+    this exact attempt is read -- the composed attempt diagnostic (the worker
+    fault detail and the worker's own declared ending with its verification
+    exit status), the live attempt's exchange terminal (a fault or adapter
+    refusal code), the terminal a settlement removal retained, and recorded
+    credential-free verifier operations (their command and exit status).
+    Nothing is parsed out of logs and no cause is inferred; the command of the
+    worker's OWN verification and a failing test id are reported only when a
+    record carries them, and this producer's declaration carries neither.
+    An attempt no attempt-bound record explains reads the one explicit absence.
+    """
+    if type(attempt) is not str or not attempt:
+        return [NO_RECORDED_CAUSE]
+    lines = []
+    fault = recorded_worker_fault(stage, fault_sentence, attempt) if fault_sentence else None
+    if fault:
+        lines.append(fault)     # the sentence already names its recorded source
+    declared = _declared_ending(stage, attempt)
+    if declared:
+        held = _mapping(_diagnostic(stage, attempt).get(_DECLARATION_MEMBER))
+        said = "worker declaration: " + declared
+        if _declared_fact(held, "verification_attempted") is True:
+            said += "; its verification command and a failing test ID are not recorded"
+        lines.append(said)
+    if attempt == stage.get("attempt_id"):
+        terminal = _mapping(_mapping(stage.get("exchange")).get("terminal"))
+        if terminal.get("ending") == "faulted":
+            fault_code = terminal.get("fault_code")
+            text = fault_code + " fault" if fault_code in _STATUS_FAULT_CODES else "fault, cause unknown"
+            adapter = _mapping(terminal.get("adapter_failure"))
+            if fault_code == "agent" and adapter.get("component") == "role-adapter" and adapter.get("code") in _STATUS_ADAPTER_CODES:
+                text = "agent fault; " + adapter["code"]
+            lines.append("exchange terminal: " + text)
+    removal = declared_removal(stage, attempt)
+    if removal is not None and type(removal.get("terminal")) is dict:
+        lines.append("settlement removal retained: " + _removal_ending(removal["terminal"]))
+    for report in _rows(stage.get("verifier_diagnostics")):
+        if report.get("schema") != "baton.verifier-observation/1" or report.get("producer_attempt") != attempt:
+            continue
+        outcome = report.get("outcome")
+        status = report.get("exit_status")
+        status = str(status) if type(status) is int and type(status) is not bool \
+            and DECLARED_STATUS_RANGE[0] <= status <= DECLARED_STATUS_RANGE[1] else UNKNOWN
+        if outcome in ("command-failed", "command-exited"):
+            said = "exit status " + status + ("; no failing test ID recorded" if outcome == "command-failed" else "")
+        elif outcome == "setup-failed":
+            said = "setup failed before command launch: " + _status_text(report.get("setup_cause"))
+        else:
+            said = "outcome " + _status_text(outcome)
+        command = ("command " + json.dumps(report["command"], ensure_ascii=True)) if report.get("command") else "command not recorded"
+        lines.append("private verifier " + _status_text(report.get("operation")) + ": " + said + "; " + command)
+    return lines or [NO_RECORDED_CAUSE]
+
+
 def attempt_lines(held, *, detail=False):
     """Shared words; renderers choose indentation, not evidence or positions."""
     lines = []
@@ -1586,7 +1690,12 @@ def attempt_lines(held, *, detail=False):
             lines.append("  worker " + _status_text(allocation.get("worker_id")) + "; participant " + _status_text(allocation.get("participant"))
                          + "; allocation " + _status_text(allocation.get("allocation_state")) + "; release reason " + _status_text(allocation.get("release_reason")))
             lines.append("  " + ("ending " + _status_text(attempt["ending"]) + " at " + _status_text(attempt["ended_at"]) if attempt["ending"] else "no ending recorded"))
+            # W102482 (00A): the attempt's own recorded causes, then the
+            # unchanged admission that everything else is unknown.
+            lines.extend("  " + cause for cause in attempt.get("causes") or ())
             lines.append("  other facts unknown")
+        else:
+            lines.extend("  " + cause for cause in attempt.get("causes") or ())
     return lines
 
 

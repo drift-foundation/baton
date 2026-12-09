@@ -2361,3 +2361,392 @@ class ASettledRemovalReadsWhatTheProductRecorded(unittest.TestCase):
                 rendered = "".join(views(doc))
                 self.assertNotIn("removed by settlement", rendered)
                 self.assertIn("failed; admission admitted", rendered)
+
+
+class EveryAttemptCarriesItsRecordedCause(unittest.TestCase):
+    """W102482 (00A): every attempt of a phase shows ITS recorded cause.
+
+    Only evidence the published document already retains and binds to that
+    exact attempt is read -- the worker fault detail, the worker-declared
+    ending with its verification exit status, the live attempt's exchange
+    terminal (fault or adapter refusal code), the terminal a settlement
+    removal retained, and recorded private-verifier commands with their exit
+    status. Each line names its source; an attempt none of them explains reads
+    'no specific diagnostic recorded'. No log is parsed and no cause is
+    inferred. Every case renders through `views`, so what is asserted is the
+    operator surfaces rather than the helper between them.
+
+    A NON-CURRENT attempt's diagnostic and removal are read from the
+    `attempt_cause_history` member the producer retains for it -- never from
+    the current attempt's `attempt_diagnostics`/`removal` slots, which these
+    documents shape exactly as the production projection publishes them.
+    `TheProducerRetainsEveryAttemptsCauseAcrossEpisodes` below drives the real
+    producer over real stores for the same member.
+    """
+
+    OLD = "attempt-old"
+    VERIFY = ["sh", "v12/python/verify-attempt-causes.sh"]
+    TIMEOUT_CAUSE = ("worker declaration: worker declared unable: the provider "
+                     "did not finish (provider timed out); verification not attempted")
+    VERIFIER_CAUSE = ('private verifier verify: exit status 1; no failing test ID '
+                      'recorded; command ["sh", "v12/python/verify-attempt-causes.sh"]')
+
+    wrapped = staticmethod(TheWorkerDeclaredEndingReachesBothSurfaces.wrapped)
+
+    def failing(self, **members):
+        doc = document()
+        stage = doc["jobs"][0]["stages"][0]
+        stage["state"] = "exceptional"
+        stage.update(members)
+        return doc, stage
+
+    def failed_twice(self):
+        doc, stage = self.failing(episode=2)
+        stage["episodes"] = [{"episode": 1, "attempt_id": self.OLD,
+                              "ended_state": "exceptional", "ended_at": "2026-11-19T17:30:00.000Z"},
+                             {"episode": 2, "attempt_id": "attempt-a"}]
+        stage["allocation"]["episode"] = 2
+        stage["allocations"] = [{"episode": 1, "assignment_id": self.OLD, "worker_id": "worker-old",
+                                 "participant": "participant-old", "allocation_state": "released",
+                                 "release_reason": "cleanup-retained"}]
+        return doc, stage
+
+    def report(self, attempt, outcome="command-failed", exit_status=1, **members):
+        return {"schema": "baton.verifier-observation/1", "producer_attempt": attempt,
+                "attempt_id": attempt, "operation": "verify", "command": list(self.VERIFY),
+                "cwd": "/workspace", "outcome": outcome, "exit_status": exit_status,
+                "timed_out": False, "command_started": True, "streams": [], **members}
+
+    def diagnostic(self, attempt, members=None, **extra):
+        held = {"schema": "baton.v12.attempt-failure-cause/1", "attempt_id": attempt, **extra}
+        if members is not None:
+            held["worker_declaration"] = self.wrapped(members)
+        return held
+
+    def declare(self, stage, members, attempt="attempt-a"):
+        stage["attempt_diagnostics"] = self.diagnostic(attempt, members)
+        return stage["attempt_diagnostics"]
+
+    def retained(self, stage, attempt, diagnostics=None, *, runtime_id=None, removal=None):
+        """One producer-retained history record: the slot a NON-CURRENT attempt's evidence travels in."""
+        record = {"attempt_id": attempt, "runtime_id": runtime_id,
+                  "diagnostics": diagnostics, "removal": removal}
+        stage.setdefault("attempt_cause_history", []).append(record)
+        return record
+
+    def fault_detail(self, attempt, detail="adapter refused the declaration set"):
+        return {"schema": "baton.worker-exchange.fault-detail/1", "session": "session-a",
+                "attempt_id": attempt, "sequence_id": "sequence-" + "0" * 32,
+                "command_digest": "sha256:" + "0" * 64, "operation": "work",
+                "operation_id": "work:" + attempt, "fault_code": "agent",
+                "exception_type": "WorkerFault", "detail": detail}
+
+    def rendered(self, doc, present=(), absent=()):
+        before = copy.deepcopy(doc)
+        outputs = views(doc)
+        for index, text in enumerate(outputs):
+            with self.subTest(surface=("status", "list", "detail")[index]):
+                for words in present:
+                    self.assertIn(words, text)
+                for words in absent:
+                    self.assertNotIn(words, text)
+        self.assertEqual(doc, before, "interpretation must be pure")
+        return outputs
+
+    def ordered(self, text, *words):
+        """Each later string appears after the one before it, attributing lines to blocks."""
+        at = -1
+        for needle in words:
+            found = text.find(needle, at + 1)
+            self.assertGreater(found, at, needle + " must follow the previous marker:\n" + text)
+            at = found
+
+    def test_a_failed_verification_names_exit_1_and_the_unrecorded_test_id(self):
+        doc, stage = self.failing()
+        self.declare(stage, {"disposition": "unable", "declared_ending": "verification-failed",
+                             "verification_attempted": True, "verification_status": 1})
+        self.rendered(doc, ("worker declaration: worker declared unable: its own verification "
+                            "command failed; verification ended 1; its verification command and "
+                            "a failing test ID are not recorded",),
+                      (model.NO_RECORDED_CAUSE,))
+
+    def test_a_worker_reported_reason_is_the_attempts_own_cause_line(self):
+        doc, stage = self.failing()
+        self.declare(stage, {"disposition": "unable", "declared_ending": "provider-failed",
+                             "failure_reason": "timeout", "verification_attempted": False})
+        self.rendered(doc, (self.TIMEOUT_CAUSE,), (model.NO_RECORDED_CAUSE,))
+
+    def test_a_refusal_in_a_non_verification_phase_names_its_source(self):
+        doc, stage = self.failing(kind="review", stage_id="review")
+        stage["exchange"]["terminal"] = {"ending": "faulted", "fault_code": "agent",
+                                         "adapter_failure": {"component": "role-adapter",
+                                                             "code": "role-output-missing"}}
+        self.rendered(doc, ("exchange terminal: agent fault; role-output-missing",),
+                      (model.NO_RECORDED_CAUSE,))
+
+    def test_two_attempts_each_show_their_own_different_cause(self):
+        doc, stage = self.failed_twice()
+        stage["verifier_diagnostics"] = [self.report(self.OLD)]
+        self.declare(stage, {"disposition": "unable", "declared_ending": "provider-failed",
+                             "failure_reason": "timeout", "verification_attempted": False})
+        outputs = self.rendered(doc, (self.VERIFIER_CAUSE, self.TIMEOUT_CAUSE))
+        # The detail surface attributes each cause to its own attempt block.
+        self.ordered(outputs[2], "attempt 1 attempt-old", self.VERIFIER_CAUSE,
+                     "attempt 2 attempt-a", self.TIMEOUT_CAUSE)
+
+    def test_cleanup_preserves_the_retained_terminal_and_verifier_evidence(self):
+        doc, stage = self.failing(exchange=None)
+        stage["removal"] = {"attempt_id": "attempt-a", "reason": "settlement: 00A", "removed": True,
+                            "execution_runtime": "destroyed", "cleanup": "retained",
+                            "terminal": {"ending": "faulted", "fault_code": "agent",
+                                         "answered": ["describe"], "disposition": None,
+                                         "manifest_digest": None,
+                                         "adapter_failure": {"component": "role-adapter",
+                                                             "code": "role-output-missing"}}}
+        stage["runtime"]["execution_runtime"] = "destroyed"
+        stage["verifier_diagnostics"] = [self.report("attempt-a")]
+        self.rendered(doc, ("settlement removal retained: agent fault; role-output-missing "
+                            "after describe (no manifest)", self.VERIFIER_CAUSE),
+                      (model.NO_RECORDED_CAUSE,))
+
+    def test_an_attempt_with_no_bound_record_reads_the_explicit_absence(self):
+        doc, stage = self.failed_twice()
+        outputs = self.rendered(doc, (model.NO_RECORDED_CAUSE,))
+        # Both the ended and the failed current attempt lack any bound record.
+        self.ordered(outputs[2], "attempt 1 attempt-old", model.NO_RECORDED_CAUSE,
+                     "attempt 2 attempt-a", model.NO_RECORDED_CAUSE)
+
+    def test_evidence_bound_to_one_attempt_never_crosses_to_another(self):
+        doc, stage = self.failed_twice()
+        # The retained declaration and the verifier operation both name the OLD attempt.
+        self.retained(stage, self.OLD, self.diagnostic(
+            self.OLD, {"disposition": "unable", "declared_ending": "provider-failed",
+                       "failure_reason": "timeout", "verification_attempted": False}))
+        stage["verifier_diagnostics"] = [self.report(self.OLD),
+                                         self.report("attempt-foreign")]
+        outputs = self.rendered(doc, (self.TIMEOUT_CAUSE, self.VERIFIER_CAUSE))
+        self.ordered(outputs[2], "attempt 1 attempt-old", self.TIMEOUT_CAUSE,
+                     self.VERIFIER_CAUSE, "attempt 2 attempt-a", model.NO_RECORDED_CAUSE)
+        # A report naming an attempt this stage never admitted is nobody's cause.
+        for text in outputs:
+            self.assertEqual(text.count("private verifier verify:"), 1, text)
+
+    def test_a_history_record_whose_diagnostic_names_another_attempt_is_refused(self):
+        doc, stage = self.failed_twice()
+        # The record claims the OLD attempt but carries ANOTHER attempt's diagnostic.
+        self.retained(stage, self.OLD, self.diagnostic(
+            "attempt-foreign", {"disposition": "unable", "declared_ending": "provider-failed",
+                                "failure_reason": "timeout", "verification_attempted": False}))
+        self.rendered(doc, (model.NO_RECORDED_CAUSE,), (self.TIMEOUT_CAUSE,))
+
+    def test_a_recorded_worker_fault_detail_is_the_old_attempts_own_line(self):
+        doc, stage = self.failed_twice()
+        self.retained(stage, self.OLD, self.diagnostic(
+            self.OLD, {"disposition": "unable", "declared_ending": "provider-failed",
+                       "failure_reason": "api-error", "verification_attempted": False},
+            worker_fault=self.fault_detail(self.OLD)))
+        outputs = self.rendered(doc, ('Recorded worker fault at work: Baton refusal: WorkerFault: '
+                                      '"adapter refused the declaration set"',))
+        self.ordered(outputs[2], "attempt 1 attempt-old", "Recorded worker fault at work",
+                     "attempt 2 attempt-a")
+
+    def test_two_attempts_with_different_runtimes_each_keep_their_own_fault(self):
+        """P2: a fault is held against ITS OWN attempt's runtime, never the current stage's."""
+        doc, stage = self.failed_twice()
+        stage["runtime"]["runtime_id"] = "container-new"
+        self.retained(stage, self.OLD, self.diagnostic(
+            self.OLD, worker_fault=self.fault_detail(self.OLD, "old attempt fault"),
+            execution={"runtime_id": {"known": True, "value": "container-old", "source": "attempts"}}),
+            runtime_id="container-old")
+        current = self.declare(stage, {"disposition": "unable", "declared_ending": "provider-failed",
+                                       "failure_reason": "timeout", "verification_attempted": False})
+        current["worker_fault"] = self.fault_detail("attempt-a", "current attempt fault")
+        current["execution"] = {"runtime_id": {"known": True, "value": "container-new", "source": "attempts"}}
+        outputs = self.rendered(doc, ('WorkerFault: "old attempt fault"',
+                                      'WorkerFault: "current attempt fault"'))
+        self.ordered(outputs[2], "attempt 1 attempt-old", '"old attempt fault"',
+                     "attempt 2 attempt-a", '"current attempt fault"')
+
+    def test_a_fault_recorded_under_a_runtime_the_attempt_never_had_stays_dropped(self):
+        doc, stage = self.failed_twice()
+        stage["runtime"]["runtime_id"] = "container-new"
+        # The OLD attempt's diagnostic names a runtime its own record does not.
+        self.retained(stage, self.OLD, self.diagnostic(
+            self.OLD, worker_fault=self.fault_detail(self.OLD, "old attempt fault"),
+            execution={"runtime_id": {"known": True, "value": "container-else", "source": "attempts"}}),
+            runtime_id="container-old")
+        # And the CURRENT attempt's guard is unchanged: a diagnostic recorded
+        # against another runtime than the stage's own is not this attempt's.
+        current = self.declare(stage, {"disposition": "completed"})
+        current["worker_fault"] = self.fault_detail("attempt-a", "current attempt fault")
+        current["execution"] = {"runtime_id": {"known": True, "value": "container-stale", "source": "attempts"}}
+        self.rendered(doc, (), ('"old attempt fault"', '"current attempt fault"'))
+
+    def test_a_current_attempt_only_fault_renders_exactly_as_before(self):
+        doc, stage = self.failing()
+        stage["runtime"]["runtime_id"] = "container-new"
+        held = self.declare(stage, {"disposition": "unable", "declared_ending": "provider-failed",
+                                    "failure_reason": "api-error", "verification_attempted": False})
+        held["worker_fault"] = self.fault_detail("attempt-a")
+        held["execution"] = {"runtime_id": {"known": True, "value": "container-new", "source": "attempts"}}
+        self.rendered(doc, ('Recorded worker fault at work: Baton refusal: WorkerFault: '
+                            '"adapter refused the declaration set"',),
+                      (model.NO_RECORDED_CAUSE,))
+
+    def test_a_live_healthy_attempt_stays_quiet_and_unrelated_states_are_unchanged(self):
+        for state in ("running", "completed", "queued", "changes-requested"):
+            doc, stage = self.failing(state=state)
+            stage["verifier_diagnostics"] = [self.report("attempt-a", outcome="command-exited",
+                                                         exit_status=0)]
+            for text in views(doc):
+                with self.subTest(state=state):
+                    self.assertNotIn(model.NO_RECORDED_CAUSE, text)
+                    self.assertNotIn("private verifier", text)
+
+    def test_the_absence_sentence_has_one_spelling(self):
+        self.assertEqual(model.NO_RECORDED_CAUSE, "no specific diagnostic recorded")
+
+
+from tests.job_manager import fixtures as stores  # noqa: E402  (real-store seam below)
+
+
+class TheProducerRetainsEveryAttemptsCauseAcrossEpisodes(stores.JobManagerCase):
+    """W102482 (00A) P1: the REAL producer publishes each attempt's retained cause.
+
+    The production status projection used to publish only the CURRENT
+    attempt's composed diagnostic and removal, so the moment a successor
+    episode opened, an ended attempt's retained evidence vanished from the
+    published document and the per-attempt renderer had no real history to
+    read. These cases drive real stores through the production projection --
+    the fault is retained by `intake.retain_removal_terminal` (the settlement
+    writer), the episode is ended and replaced by the store's own acts, and
+    nothing is injected into the current attempt's slot.
+    """
+
+    def setUp(self):
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import accept_offer, record_attempt
+        from tests.job_manager.test_scheduling import pool, principals
+        super().setUp()
+        self.jobs = self.store()
+        self.control_store = self.control()
+        stores.admitted_submit(self.jobs, stores.submission(jobs=[stores.job("job-a")]))
+        self.stage = self.attempting(self.jobs)
+        # A REAL scheduler reservation, so the published allocation row proves
+        # the first attempt's admission the way a serving deployment's does.
+        workers = pool()
+        scheduler.activate_pool(self.jobs, workers, principals(workers))
+        scheduler.reserve(self.jobs, self.stage)
+        self.acts = self.operations(control=self.control_store)
+        self.acts.admit(self.stage, {"input_digest": "sha256:" + "1" * 64,
+                                     "policy_digest": "sha256:" + "2" * 64})
+        accept_offer(self.control_store, self.acts.port, offer_id=self.stage["offer_id"],
+                     decision="accept", bearer=self.delivered[-1]["bearer"],
+                     now=stores.NOW, runtime_attempt_id=self.stage["attempt_id"],
+                     work_ref={"authority_uuid": stores.UUID, "work_id": stores.WORK_A})
+        self.acts.claim(self.stage)
+        record_attempt(self.control_store, attempt_id=self.stage["attempt_id"],
+                       adapter_name="acp", adapter_digest="sha256:" + "a" * 64,
+                       profile_digest=stores.PROFILE, policy_digest="sha256:" + "2" * 64)
+        self.first = self.stage["attempt_id"]
+
+    def retained_fault(self, attempt, text="adapter refused the declaration set"):
+        """Retain a worker fault through the production settlement writer."""
+        from baton_v12.worker_manager import intake
+        from baton_v12.worker_manager.exchange import sequence_of
+        sequence, digest = sequence_of(attempt), "sha256:" + "c" * 64
+        detail = {"schema": "baton.worker-exchange.fault-detail/1", "session": "session-a",
+                  "attempt_id": attempt, "sequence_id": sequence, "command_digest": digest,
+                  "operation": "work", "operation_id": "work:" + attempt, "fault_code": "agent",
+                  "exception_type": "WorkerFault", "detail": text}
+        observation = {"transport": "baton.worker-exchange/1", "sequence_id": sequence,
+                       "state": "faulted", "receipt": None, "foreign": [], "unreadable": None,
+                       "command": {"sequence_id": sequence, "command_digest": digest,
+                                   "operations": ["describe", "work"]},
+                       "states": [{"operation": "work", "state": "faulted"}],
+                       "fault_detail": detail,
+                       "terminal": {"ending": "faulted", "answered": ["describe"],
+                                    "disposition": None, "fault_code": "agent",
+                                    "manifest_digest": None, "adapter_failure": None}}
+        kept = intake.retain_removal_terminal(self.control_store, attempt_id=attempt,
+                                              observation=observation)
+        self.assertEqual(kept["terminal"]["fault_detail"], detail)
+        return detail
+
+    def advanced(self):
+        """End the first episode and open its successor, through the store's own acts."""
+        from baton_v12.job_manager import episodes
+        live = episodes.live_of(self.jobs, "job-a/implementation")
+        ended = episodes.end_episode(self.jobs, live, "abandoned-after-restart", 1)
+        episodes.open_next(self.jobs, "job-a/implementation", ended)
+
+    def published(self, operations=None):
+        from baton_v12.job_manager import status
+        return json.loads(json.dumps(status(self.jobs, operations or self.acts,
+                                            observed_at=stores.NOW)))
+
+    def stage_of(self, snapshot):
+        return snapshot["jobs"][0]["stages"][0]
+
+    def test_a_prior_attempts_retained_fault_reaches_detail_after_a_successor_opened(self):
+        detail = self.retained_fault(self.first)
+        self.advanced()
+        before = (self.jobs._connection.total_changes, self.control_store._connection.total_changes)
+        snapshot = self.published()
+        self.assertEqual(before, (self.jobs._connection.total_changes,
+                                  self.control_store._connection.total_changes),
+                         "publishing history must write nothing")
+        stage = self.stage_of(snapshot)
+        self.assertNotEqual(stage["attempt_id"], self.first)
+        # The old attempt's diagnostic is NOT in the current attempt's slot.
+        current_slot = stage.get("attempt_diagnostics") or {}
+        self.assertNotEqual(current_slot.get("attempt_id"), self.first)
+        held = [row for row in stage["attempt_cause_history"]
+                if row["attempt_id"] == self.first]
+        self.assertEqual(len(held), 1)
+        self.assertEqual(held[0]["diagnostics"]["worker_fault"], detail)
+        output = io.StringIO()
+        stack._print_job_outcomes({"state": "fresh", "canonical": True,
+                                   "document": snapshot}, output)
+        rendered = "\n".join(job_viewer.render_detail(
+            job_viewer.read_snapshot(snapshot, received_at=0), "job-a", now=0, wall_now=EPOCH))
+        for text in (output.getvalue(), rendered):
+            self.assertIn('Recorded worker fault at work: Baton refusal: WorkerFault: '
+                          '"adapter refused the declaration set"', text)
+        # Attributed to the OLD attempt's own block; the unclaimed successor
+        # episode still prints as the reserved identity it is, after it.
+        first_at = rendered.find("attempt 1 " + self.first)
+        cause_at = rendered.find('"adapter refused the declaration set"', first_at)
+        second_at = rendered.find("reserved identity — admission unknown", cause_at)
+        self.assertGreater(first_at, -1, rendered)
+        self.assertGreater(cause_at, first_at, rendered)
+        self.assertGreater(second_at, cause_at, rendered)
+
+    def test_the_read_only_status_reader_publishes_the_same_retained_history(self):
+        from baton_v12.job_manager import reading
+        detail = self.retained_fault(self.first)
+        self.advanced()
+        snapshot = self.published(reading._ReadOnly(self.control_store))
+        held = [row for row in self.stage_of(snapshot)["attempt_cause_history"]
+                if row["attempt_id"] == self.first]
+        self.assertEqual(held[0]["diagnostics"]["worker_fault"], detail)
+
+    def test_an_ended_attempt_with_nothing_retained_reads_the_explicit_absence(self):
+        self.advanced()
+        snapshot = self.published()
+        held = [row for row in self.stage_of(snapshot)["attempt_cause_history"]
+                if row["attempt_id"] == self.first]
+        self.assertEqual(len(held), 1)
+        self.assertIsNone(held[0]["diagnostics"].get("worker_fault"))
+        rendered = "\n".join(job_viewer.render_detail(
+            job_viewer.read_snapshot(snapshot, received_at=0), "job-a", now=0, wall_now=EPOCH))
+        first_at = rendered.find("attempt 1 " + self.first)
+        absent_at = rendered.find(model.NO_RECORDED_CAUSE, first_at)
+        self.assertGreater(first_at, -1, rendered)
+        self.assertGreater(absent_at, first_at, rendered)
+
+    def test_a_reader_without_the_capability_publishes_no_history_member(self):
+        from baton_v12.job_manager import Unobserved, status
+        self.advanced()
+        snapshot = status(self.jobs, Unobserved(), observed_at=stores.NOW)
+        self.assertNotIn("attempt_cause_history", self.stage_of(snapshot))

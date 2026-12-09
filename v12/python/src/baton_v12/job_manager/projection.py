@@ -1197,6 +1197,17 @@ def status(store, operations, *, observed_at):
                 streams = [stream for report in reports for stream in report.get("streams", []) if stream.get("locator")]
                 if streams:
                     stage["artifacts"] = list(stage.get("artifacts") or []) + [dict(output_name=stream["output_name"], locator=stream["locator"], bytes=stream["bytes"]) for stream in streams]
+            # W102482 (00A): EACH NON-CURRENT ATTEMPT'S RETAINED CAUSE, read
+            # from the same per-attempt owners the current attempt's
+            # observation uses and reported beside the episode history it
+            # explains. Optional and additive like the verifier reports above:
+            # a surface without the capability publishes exactly what it did
+            # before, and nothing branches on the member.
+            read_history = getattr(operations, "attempt_cause_history", None)
+            if read_history is not None:
+                history = read_history(stage)
+                if history:
+                    stage = documents.stage_status(**stage, attempt_cause_history=history)
             from . import worker_inbox
             cursors = {one["attempt_id"]: worker_inbox.fetched_of(store, job["job_id"], one["attempt_id"]) for one in stage["episodes"]}
             cursors = {attempt: number for attempt, number in cursors.items() if number is not None}

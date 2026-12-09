@@ -839,7 +839,15 @@ CONTRACTS = {
                       "attempt_id", "episodes", "corrections", "allocation",
                       "allocations", "gates", "receipts", "deferral",
                       "runtime", "exchange", "artifacts"),
-                     ("integration_hold", "settlement", "owner_start_history", "owner_starts", "owner_start_pending", "inbox_delivery", "attempt_diagnostics", "diagnostic_degradation", "selected_at", "settled_at", "result", "execution_job_id", "execution_cancellation", "review_verdict", "removal", "verifier_diagnostics")),
+                     ("integration_hold", "settlement", "owner_start_history", "owner_starts", "owner_start_pending", "inbox_delivery", "attempt_diagnostics", "diagnostic_degradation", "selected_at", "settled_at", "result", "execution_job_id", "execution_cancellation", "review_verdict", "removal", "verifier_diagnostics", "attempt_cause_history")),
+    # W102482 (00A) added the OPTIONAL `attempt_cause_history` member: each
+    # NON-CURRENT attempt the episode history names, with its own attached
+    # `runtime_id` and the retained per-attempt `diagnostics` and `removal`
+    # records -- the same shapes `attempt_diagnostics` and `removal` carry for
+    # the current attempt, bound to their own attempt id instead of vanishing
+    # when a successor episode opens. Optional and additive, so a reader that
+    # ignores it reads exactly as before, and it is a diagnostic: nothing
+    # branches on it and no stage state is derived from it.
     # W386766 added the OPTIONAL `removal` member: a settlement removal of the stage's attempt (`reason`) and the
     # terminal facts retained before its exchange was removed (`terminal`, `null` when none was recorded).
     # W385263 added the OPTIONAL `review_verdict` member on a review stage: the
