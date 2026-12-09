@@ -151,10 +151,13 @@ def _job_headline(job, phases):
     # budget and genuine activity elsewhere have all been answered above.
     # The hold is the frozen review's, not its runtime's: when that attempt
     # later stops, its row says `stopped` and the Job stays BLOCKED.
+    # W306793 (00E): an observed agent exit under a stale running word is the
+    # same class of hold -- nothing is running -- and its sentence carries the
+    # recorded refusal of the owed act when one is published.
     held_reasons = []
     for stage, phase in zip(stages, phases):
         if phase["admission"] == "admitted":
-            sentence = held_review(stage, phase["state"])
+            sentence = held_review(stage, phase["state"]) or exit_hold(stage)
             if sentence and sentence not in held_reasons:
                 held_reasons.append(sentence)
     if held_reasons:
@@ -934,6 +937,84 @@ def held_review(stage, state):
     return review_report_sentence(declared.get("review_report"))
 
 
+# W306793 (00E, owner ruling 2026-12-09): AN OBSERVED AGENT EXIT ENDS "RUNNING".
+#
+# Once this control plane has observed the current attempt's agent exit --
+# status zero, nonzero or termination by a signal; the number is deliberately
+# not read, because exit zero alone can never mark anything DONE -- that exact
+# attempt no longer counts as running, whatever a stale `running`/`answering`
+# phase state beside it still spells. The published runtime axis is the
+# observation: `quiescent` is an exit seen BEFORE the runtime is destroyed,
+# `destroyed` and `absent` after. PROGRESS is reported only while some current
+# attempt is confirmed running; what happens next comes from the recorded
+# outcomes and holds (an outstanding refusal of an owed act, a pending
+# settlement, a waiting review), never from the stale word.
+AGENT_EXIT_RUNTIMES = ("quiescent", "destroyed", "absent")
+
+# The phase states a stale snapshot can still spell while the agent has
+# already exited; an observed exit overrides exactly these. They are the
+# states `_POSITIONS` reads as `in progress`.
+_EXIT_STALE_STATES = ("running", "reviewing", "integrating", "answering")
+
+
+def observed_agent_exit(stage):
+    """Whether the CURRENT attempt's agent exit has been observed.
+
+    The published runtime is the current attempt's record, so a later
+    attempt's live runtime never inherits a predecessor's exit, and a prior
+    attempt's exit never holds its successor. No runtime observation, or an
+    axis outside the exit vocabulary (`running`, `uncertain`, ...), is not an
+    observed exit: this never reads an absence or an uncertainty as one.
+    """
+    stage = _mapping(stage)
+    if type(stage.get("attempt_id")) is not str or not stage["attempt_id"]:
+        return False
+    return _mapping(stage.get("runtime")).get("execution_runtime") in AGENT_EXIT_RUNTIMES
+
+
+def outstanding_refusals(stage):
+    """The published outstanding reasons this stage's CURRENT attempt's owed
+    acts did not happen (W197661's deferral axis), as bounded sentences.
+
+    Only a row that is `outstanding` and bound to the current attempt speaks:
+    a retained historical refusal, another attempt's row or a damaged shape
+    explains nothing about this attempt. The message is the other layer's own
+    recorded refusal, quoted within the same bounds every other foreign
+    sentence here honors.
+    """
+    stage = _mapping(stage)
+    attempt = stage.get("attempt_id")
+    if type(attempt) is not str or not attempt:
+        return []
+    sentences = []
+    for row in _rows(stage.get("deferral")):
+        if row.get("outstanding") is not True or row.get("attempt_id") != attempt:
+            continue
+        act, message = row.get("act"), row.get("message")
+        if type(act) is not str or not act or type(message) is not str or not message:
+            continue
+        sentences.append(_status_text(act) + " refused: "
+                         + "".join(ch if ch.isprintable() else " " for ch in message[:512]))
+    return sentences
+
+
+def exit_hold(stage):
+    """W306793 (00E): the Job-level sentence for a phase whose agent's observed
+    exit a stale running word cannot override, or "".
+
+    The sentence carries the RECORDED account of what happens next -- the
+    outstanding refusal of the owed act when one is published -- and invents
+    nothing when there is none: an exited agent under a phase that has not
+    ended is itself the fact an operator must see instead of PROGRESS.
+    """
+    stage = _mapping(stage)
+    if stage.get("state") not in _EXIT_STALE_STATES or not observed_agent_exit(stage):
+        return ""
+    refused = outstanding_refusals(stage)
+    return (_status_text(stage.get("stage_id")) + ": agent exit observed; "
+            + ("; ".join(refused) if refused else "this phase has not ended"))
+
+
 LEGACY_REMOVAL = "Stopped — runtime removed by settlement. Original ending unknown."
 
 
@@ -1067,7 +1148,15 @@ def _ordinary_reason(stage, state):
         return report
     if stage.get("kind") == "review" and state == "answering" and _declared_fact(
             _mapping(diagnostic.get("worker_declaration")), "review_report") == "not-read":
-        return _declared_ending(stage) or ""
+        declared = _declared_ending(stage)
+        if declared:
+            return declared
+    if state in _EXIT_STALE_STATES and observed_agent_exit(stage):
+        # W306793 (00E): the exit is the fact, and the recorded outstanding
+        # refusal -- when one is published -- is what happens next.
+        refused = outstanding_refusals(stage)
+        return "agent exit observed; " + ("; ".join(refused) if refused
+                                          else "this phase has not ended")
     if state == "exceptional" and removal_sentence(stage) is not None:
         return removal_sentence(stage)
     if state == "exceptional":
@@ -1209,6 +1298,11 @@ def _position(stage, held):
     elif held["admission"] == "admitted" and held_review(stage, state):
         # W386395: a frozen review without a usable report is not progress.
         position = "held"
+    if position == "in progress" and observed_agent_exit(stage):
+        # W306793 (00E): the observed exit of this attempt's agent overrides
+        # the stale running word; the reason line says what is recorded to
+        # happen next. Cancellation stop words below keep their place.
+        position = "agent exited"
     if state == "exceptional" and held["admission"] == "admitted" and settled_removal(stage) is not None:
         position = "stopped"        # W386766: a settlement removal; the reason line says what is known
     stop = (held["live_attempt"] or {}).get("stop")

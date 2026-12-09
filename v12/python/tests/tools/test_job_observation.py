@@ -1371,6 +1371,164 @@ class AFrozenReviewWithoutAReportIsBlocked(unittest.TestCase):
         self.assertEqual(self.seen(doc)[0]["headline"], "CANCELLATION REQUESTED")
 
 
+class AnObservedAgentExitIsNotProgress(unittest.TestCase):
+    """W306793 (00E, owner ruling 2026-12-09): an observed agent exit — status
+    zero, nonzero or a signal — immediately stops that attempt counting as
+    running; a stale `answering`/`running` phase state cannot override it, and
+    exit zero alone never marks a Job DONE.
+
+    THE MEASURED SHAPE is Job 5f42cf2e's: the implementation attempt's runtime
+    destroyed, its allocation released, the conclude of its answered ending
+    refused outstanding for the active writer, and the review waiting on its
+    gate — while the stage still read `answering`, every surface said the Job
+    was IN PROGRESS. It must read BLOCKED with the recorded refusal in detail.
+    """
+
+    REFUSAL = ("withdrawal held: active writer requires custody settlement on "
+               "line-implementation")
+
+    def job(self, *, axis="destroyed", state="answering", deferred=True):
+        stage = {"stage_id": "job-a/implementation", "kind": "implementation", "state": state,
+                 "attempt_id": "attempt-impl", "episode": 1,
+                 "episodes": [{"episode": 1, "attempt_id": "attempt-impl"}],
+                 "allocation": {"episode": 1, "assignment_id": "attempt-impl",
+                                "allocation_state": "released", "worker_id": "worker-a"},
+                 "runtime": ({"runtime_id": "runtime-impl", "execution_runtime": axis}
+                             if axis is not None else {"runtime_id": "runtime-impl"}),
+                 "exchange": {"state": "answered",
+                              "terminal": {"ending": "answered", "disposition": "candidate"}}}
+        if deferred:
+            stage["deferral"] = [{"act": "conclude", "episode": 1, "attempt_id": "attempt-impl",
+                                  "outstanding": True, "operation_id": None,
+                                  "category": "refused", "code": "precondition",
+                                  "message": self.REFUSAL, "since": "2026-11-19T17:50:00.000Z",
+                                  "observed": NOW, "incarnation": "manager-1"}]
+        review = {"stage_id": "job-a/review", "kind": "review", "state": "blocked",
+                  "gates": [{"open": False, "stage_id": "job-a/implementation", "state": state}]}
+        return {"schema": stack.STATUS_SCHEMA, "observed_at": NOW, "canonical": True,
+                "incarnation": "publisher",
+                "jobs": [{"job_id": "job-a", "submission_id": "submission-a",
+                          "stages": [stage, review]}]}
+
+    def seen(self, doc):
+        view = model.job_view(doc, doc["jobs"][0])
+        return view, {phase["role"]: phase for phase in view["phases"]}
+
+    def test_the_5f42cf2e_shape_reads_BLOCKED_with_the_recorded_refusal_on_every_surface(self):
+        doc = self.job()
+        view, phases = self.seen(doc)
+        sentence = "agent exit observed; conclude refused: " + self.REFUSAL
+        self.assertEqual((view["headline"], view["headline_reason"]),
+                         ("BLOCKED", "job-a/implementation: " + sentence))
+        self.assertEqual(phases["implementation"]["row_position"], "agent exited")
+        self.assertEqual(phases["implementation"]["reason"], sentence)
+        for rendered in views(doc):
+            self.assertIn("BLOCKED", rendered)
+            self.assertNotIn("PROGRESS", rendered)
+            self.assertNotIn("DONE", rendered)
+        status, listed, detail = views(doc)
+        self.assertIn(self.REFUSAL, detail)
+        from tools import job_tui
+        with tempfile.TemporaryDirectory(prefix="v12-w306793-") as room:
+            place = os.path.join(room, "status.json")
+            Path(place).write_text(json.dumps(doc))
+            session = job_tui.Session(job_tui.source_from(place))
+            from tests.tools import test_job_tui
+            test_job_tui.read(session)
+            painted = "\n".join(session.frame(24, 160).lines)
+            session.key("open")
+            opened = "\n".join(session.frame(24, 160).lines)
+        for text in (painted, opened):
+            self.assertIn("BLOCKED", text)
+            self.assertNotIn("PROGRESS", text)
+        self.assertIn("agent exited", opened)
+        self.assertIn(self.REFUSAL, opened)
+
+    def test_an_exit_observed_before_runtime_destruction_already_ends_running(self):
+        for axis in ("quiescent", "absent"):
+            with self.subTest(axis=axis):
+                view, phases = self.seen(self.job(axis=axis))
+                self.assertEqual(view["headline"], "BLOCKED")
+                self.assertEqual(phases["implementation"]["row_position"], "agent exited")
+
+    def test_without_a_recorded_hold_the_exit_still_ends_running_and_invents_nothing(self):
+        view, phases = self.seen(self.job(deferred=False))
+        self.assertEqual((view["headline"], view["headline_reason"]),
+                         ("BLOCKED", "job-a/implementation: agent exit observed; "
+                                     "this phase has not ended"))
+        self.assertEqual(phases["implementation"]["reason"],
+                         "agent exit observed; this phase has not ended")
+
+    def test_every_stale_progress_state_is_overridden_and_exit_zero_never_reads_DONE(self):
+        for state in ("running", "reviewing", "integrating", "answering"):
+            with self.subTest(state=state):
+                view, phases = self.seen(self.job(state=state))
+                self.assertEqual(view["headline"], "BLOCKED")
+                self.assertEqual(phases["implementation"]["row_position"], "agent exited")
+                self.assertNotIn("DONE", view["headline"])
+
+    def test_a_confirmed_running_attempt_still_reads_IN_PROGRESS(self):
+        # A live axis, and the established no-axis publications, are not exits.
+        for axis in ("running", None):
+            with self.subTest(axis=axis):
+                view, phases = self.seen(self.job(axis=axis, deferred=False))
+                self.assertEqual(view["headline"], "IN PROGRESS")
+                self.assertEqual(phases["implementation"]["row_position"], "in progress")
+
+    def test_a_later_attempt_confirmed_running_is_progress_despite_the_first_exit(self):
+        doc = self.job()
+        stage = doc["jobs"][0]["stages"][0]
+        stage.update(state="running", attempt_id="attempt-retry", episode=2,
+                     runtime={"runtime_id": "runtime-retry", "execution_runtime": "running"},
+                     allocation={"episode": 2, "assignment_id": "attempt-retry"})
+        stage["episodes"].append({"episode": 2, "attempt_id": "attempt-retry"})
+        # Attempt 1's retained refusal stays bound to attempt 1 and holds nothing.
+        view, phases = self.seen(doc)
+        self.assertEqual(view["headline"], "IN PROGRESS")
+        self.assertEqual(phases["implementation"]["row_position"], "running")
+        self.assertNotIn(self.REFUSAL, phases["implementation"]["reason"])
+
+    def test_an_overlapping_confirmed_running_agent_leads_while_the_exited_row_stays(self):
+        doc = self.job()
+        doc["jobs"][0]["stages"].append(
+            {"stage_id": "job-a/integration", "kind": "integration", "state": "running",
+             "attempt_id": "attempt-int", "episode": 1,
+             "episodes": [{"episode": 1, "attempt_id": "attempt-int"}],
+             "allocation": {"episode": 1, "assignment_id": "attempt-int"},
+             "runtime": {"runtime_id": "runtime-int", "execution_runtime": "running"}})
+        view, phases = self.seen(doc)
+        self.assertEqual((view["headline"], view["headline_reason"]), ("IN PROGRESS", ""))
+        self.assertEqual(phases["implementation"]["row_position"], "agent exited")
+        self.assertIn(self.REFUSAL, phases["implementation"]["reason"])
+        self.assertEqual(phases["integration"]["row_position"], "running")
+
+    def test_failures_owner_decisions_and_cancellations_keep_their_priority(self):
+        doc = self.job()
+        doc["jobs"][0]["stages"][1].update(state="exceptional", gates=[])
+        self.assertEqual(self.seen(doc)[0]["headline"], "FAILED")
+        doc = self.job()
+        doc["jobs"][0]["stages"][0]["runtime"]["model_attribution_hold"] = "model-attribution-missing"
+        self.assertEqual(self.seen(doc)[0]["headline"], "DECISION NEEDED")
+        doc = self.job()
+        doc["jobs"][0]["cancellation"] = {"trigger": "operator", "shutdown": "unresolved"}
+        self.assertEqual(self.seen(doc)[0]["headline"], "CANCELLATION REQUESTED")
+
+    def test_foreign_retained_or_damaged_refusal_rows_never_speak(self):
+        rows = ({"act": "conclude", "attempt_id": "attempt-earlier", "outstanding": True,
+                 "message": "another attempt's reason"},
+                {"act": "conclude", "attempt_id": "attempt-impl", "outstanding": False,
+                 "message": "retained historical refusal"},
+                {"act": "conclude", "attempt_id": "attempt-impl", "outstanding": True,
+                 "message": None},
+                "not-a-row")
+        doc = self.job(deferred=False)
+        doc["jobs"][0]["stages"][0]["deferral"] = list(rows)
+        view, phases = self.seen(doc)
+        self.assertEqual(view["headline"], "BLOCKED")
+        self.assertEqual(phases["implementation"]["reason"],
+                         "agent exit observed; this phase has not ended")
+
+
 # Simulated provider and engine at their normal boundaries; actual worker,
 # custody, manager, projection and three rendered views.
 from tests.tools import test_provider_selection as report_fixtures
