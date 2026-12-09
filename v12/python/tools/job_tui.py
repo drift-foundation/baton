@@ -39,9 +39,10 @@ from baton_v12.fault_detail import sentence as fault_sentence
 from tools import job_observation, job_viewer
 from baton_v12.job_manager import project_views, work_views, job_archive
 
-__all__ = ["MIN_ROWS", "MIN_COLUMNS", "INTERVAL_SECONDS", "DECISION_NEEDED",
-           "ABSENT", "State", "View", "Frame", "Session", "view_of", "settle",
-           "step", "frame", "key_name", "main"]
+__all__ = ["MIN_ROWS", "MIN_COLUMNS", "INTERVAL_SECONDS", "BLINK_SECONDS",
+           "DECISION_NEEDED", "ABSENT", "State", "View", "Frame", "Session",
+           "view_of", "settle", "step", "frame", "row_attribute", "key_name",
+           "main"]
 
 # Below this the two screens cannot say anything useful; the program says so
 # on one line and redraws when the terminal grows.
@@ -53,6 +54,12 @@ INTERVAL_SECONDS = 5.0
 
 # The one headline `n` looks for, as the read model spells it.
 DECISION_NEEDED = "DECISION"
+
+# W00P (porting v11 W33/W105/W336): how long a true headline transition keeps
+# its whole visible index row blinking, in ELAPSED seconds of the session's
+# own clock — not refresh ticks, so the cue expires without input, another
+# key, or an extra store read.
+BLINK_SECONDS = 3.0
 ABSENT = " — not in the current snapshot"
 
 LIST, DETAIL = "list", "detail"
@@ -114,6 +121,7 @@ class Frame:
     selected: object            # index into `lines` of the selected row, or None
     state: State                # the state with its scroll offset as painted
     highlights: tuple = ()      # (row, start, end), rendered search occurrences
+    blinking: tuple = ()        # indices into `lines` of index rows whose Job's headline just changed
 
 
 def view_of(snapshot, project=None, archive="visible"):
@@ -466,8 +474,12 @@ def _detail_lines(details, columns):
     return [part for line in details for part in textwrap.wrap(line, width=max(1, columns), replace_whitespace=False, drop_whitespace=False)]
 
 
-def frame(state, snapshot, now, wall_now, rows, columns, *, view=None):
-    """The whole screen as text. Pure: the same inputs paint the same lines."""
+def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()):
+    """The whole screen as text. Pure: the same inputs paint the same lines.
+
+    `blink` holds the full Job UUIDs whose headline transition is still
+    within `BLINK_SECONDS`; their visible index rows land in `Frame.blinking`.
+    """
     if rows < MIN_ROWS or columns < MIN_COLUMNS:
         said = _cut("terminal too small: needs %dx%d" % (MIN_COLUMNS, MIN_ROWS), max(1, columns))
         return Frame(tuple([said] + [""] * max(0, rows - 1))[:max(1, rows)], None, state)
@@ -497,6 +509,15 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None):
         elif state.query:
             head.append(_cut('Search: ' + state.query + ' — %d hits' % len(search_hits(view, state.query)), columns))
         blocks, selected, matches = _list_blocks(state, view, columns)
+        # W00P: blocks pair 1:1 with the entries `_list_blocks` painted, so the
+        # armed Jobs' line indices follow from the block lengths alone. Only a
+        # row the snapshot still has can carry the cue; the ABSENT line has no
+        # status to have changed.
+        pulsing, line_at, present = [], 0, {one[0] for one in view.jobs}
+        for index, job_id in enumerate(_entries(view.ids(), state.job_id, state.job_at)):
+            if job_id in blink and job_id in present:
+                pulsing.extend(range(line_at, line_at + len(blocks[index])))
+            line_at += len(blocks[index])
         if not blocks:
             blocks = [["  no Jobs in this filter" if state.project else "  no Jobs in this snapshot" if snapshot.document is not None
                        else "  no snapshot has been read"]]
@@ -562,7 +583,10 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None):
     lines.append(_cut(keys, columns))
     highlights = tuple((len(head) + row - top, start, end) for row, start, end in matches
                        if top <= row < top + len(body)) if state.screen == LIST else ()
-    return Frame(tuple(lines[:rows]), (len(head) + at if at is not None else None), state, highlights)
+    blinking = tuple(len(head) + row - top for row in pulsing
+                     if top <= row < top + len(body)) if state.screen == LIST else ()
+    return Frame(tuple(lines[:rows]), (len(head) + at if at is not None else None), state, highlights,
+                 blinking)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -626,6 +650,14 @@ class Session:
         self._reader = None
         self._closed = False
         self.rows = None            # the height last painted, so keys can move within a tall phase
+        # W00P (porting v11 W33): the ephemeral headline-CHANGE attention
+        # state — client-local only, never persisted. The baseline maps each
+        # full Job UUID to the canonical Job headline of the last complete
+        # connected snapshot; the first sighting and a reconnect are cold.
+        # An armed cue is a clock deadline, so it expires on elapsed time
+        # alone — no key, no repaint budget, no extra store read.
+        self.blink_baseline = None
+        self.blink_until = {}
 
     @property
     def snapshot(self):
@@ -653,8 +685,36 @@ class Session:
         self._display = self._results.get_nowait()
         self._reader = None
         self.read_at = self.clock()
+        self._observe_headlines()
         self.state = settle(self.state, self.view)
         return True
+
+    def _observe_headlines(self):
+        """W00P: compare the canonical Job headline across complete snapshots
+        by full Job UUID, at the ONE adoption boundary. A true transition arms
+        (or re-arms) that row's cue for `BLINK_SECONDS`; an unchanged headline
+        arms nothing, so keys, repaints and timer reads of the same facts are
+        naturally inert. The whole published document is observed — the
+        operator's project, archive and label filters never reach here, so
+        filtering can neither trigger nor suppress an observation."""
+        if not self.snapshot.connected:
+            # A failed read loses continuity: the next connected snapshot
+            # re-baselines cold, exactly like the first sighting, and no
+            # armed cue may survive the re-baseline.
+            self.blink_baseline = None
+            self.blink_until = {}
+            return
+        held = {key: job_observation.index_status(record, seen)[0]
+                for key, seen, record in self._display.view(None, "all").jobs
+                if not isinstance(key, tuple)}
+        if self.blink_baseline is None:
+            self.blink_baseline = held
+            return
+        now = self.clock()
+        for job_id, headline in held.items():
+            if job_id in self.blink_baseline and self.blink_baseline[job_id] != headline:
+                self.blink_until[job_id] = now + BLINK_SECONDS
+        self.blink_baseline.update(held)
 
     def close(self):
         """Stop accepting results without waiting for a possibly blocked reader."""
@@ -701,7 +761,13 @@ class Session:
         return self.state
 
     def frame(self, rows, columns):
-        painted = frame(self.state, self.snapshot, self.clock(), self.wall(), rows, columns, view=self.view)
+        now = self.clock()
+        if self.blink_until:
+            # W00P: expiry is elapsed time at the paint boundary — nothing to
+            # press, nothing to read again.
+            self.blink_until = {key: until for key, until in self.blink_until.items() if until > now}
+        painted = frame(self.state, self.snapshot, now, self.wall(), rows, columns, view=self.view,
+                        blink=self.blink_until)
         self.state, self.rows, self.columns = painted.state, rows, columns
         return painted
 
@@ -740,6 +806,20 @@ def key_name(code, curses=None):
     return None
 
 
+def row_attribute(terminal, row, painted):
+    """The base attribute of one painted row, from the given curses module.
+
+    Selection stays decided by identity, and the W105-ported whole-row pulse
+    is COMPOSED into the base attribute rather than overpainted — that is what
+    keeps a selected changed row reverse AND blinking, keeps the status text
+    itself untouched, and lets the search overpaint inherit the cue instead of
+    erasing it from the very cells the eye goes to."""
+    attribute = terminal.A_REVERSE if row == painted.selected else terminal.A_NORMAL
+    if row in painted.blinking:
+        attribute |= terminal.A_BLINK
+    return attribute
+
+
 class _Signalled(Exception):
     def __init__(self, number):
         super().__init__(number)
@@ -776,23 +856,22 @@ def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None, archive=
             rows, columns = screen.getmaxyx()
             # THE REAL DIMENSIONS decide the layout; a 60-column terminal is 60 columns.
             painted = session.frame(rows, columns)
-            if (painted.lines, painted.selected, painted.highlights) != shown:
+            if (painted.lines, painted.selected, painted.highlights, painted.blinking) != shown:
                 screen.erase()
                 for row, line in enumerate(painted.lines):
                     try:
-                        screen.addnstr(row, 0, line, columns,
-                                       curses.A_REVERSE if row == painted.selected else curses.A_NORMAL)
+                        screen.addnstr(row, 0, line, columns, row_attribute(curses, row, painted))
                     except curses.error:
                         # Writing the bottom-right cell cannot advance the cursor and
                         # reports that; the character itself has been written.
                         pass
                 for row, start, end in painted.highlights:
                     try:
-                        screen.addstr(row, start, painted.lines[row][start:end], curses.A_BOLD | curses.A_UNDERLINE | (curses.A_REVERSE if row == painted.selected else 0))
+                        screen.addstr(row, start, painted.lines[row][start:end], curses.A_BOLD | curses.A_UNDERLINE | row_attribute(curses, row, painted))
                     except curses.error:
                         pass
                 screen.refresh()
-                shown = (painted.lines, painted.selected, painted.highlights)
+                shown = (painted.lines, painted.selected, painted.highlights, painted.blinking)
             try:
                 code = screen.get_wch()
             except curses.error:

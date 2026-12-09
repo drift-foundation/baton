@@ -484,6 +484,11 @@ PARALLEL_MODULES = ("tests.job_manager.test_accepted_offer_retirement",
     # a pseudo-terminal this module allocates itself; case-owned temporary
     # files, no engine, provider, network or shared resource.
     "tests.tools.test_job_tui",
+    # 00P: the ported v11 row-change cue over deterministic clocks and fed
+    # documents; pure screen functions, no terminal, engine, provider,
+    # network or shared resource. The tests.tools package assigns this
+    # module to tools-pure.
+    "tests.tools.test_row_blink",
     "tests.tools.test_terminal_job_archive",
     "tests.tools.test_live_ab",
     "tests.tools.test_managed_integration",
