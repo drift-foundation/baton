@@ -1419,7 +1419,7 @@ def receiving_entries():
             origins = _origins(node, site, returns)
             for piece in ast.walk(node):
                 for member in _discovered_capabilities(piece, origins):
-                    found.add(("injected", crossings[member], member))
+                    found.add(("injected", _crossing_of(crossings, member, site), member))
                 table = _read_table(piece, origins)
                 if table is not None:
                     found.add(("adopted", site, table))
@@ -1427,7 +1427,7 @@ def receiving_entries():
                     if origin is not None and origin.startswith("session:"):
                         subject = _dotted(origin, member)
                         found.add(("injected",
-                                   _crossing_of(crossings, subject), subject))
+                                   _crossing_of(crossings, subject, site), subject))
                     elif origin is not None and origin.startswith("read:"):
                         # A COLUMN THAT IS READ is a field of an adopted row,
                         # and the row's crossing is where it belongs.
@@ -1521,7 +1521,7 @@ def columns_read():
     return frozenset(found)
 
 
-def _crossing_of(crossings, subject):
+def _crossing_of(crossings, subject, site=None, helper_site=None):
     """Which crossing a member subject belongs to.
 
     A qualified capability's member is two segments (`agent.cancel`) and the
@@ -1533,7 +1533,14 @@ def _crossing_of(crossings, subject):
     for take in (2, 1):
         key = ".".join(parts[:take])
         if key in crossings:
-            return crossings[key]
+            owners = crossings[key]
+            if isinstance(owners, frozenset):
+                # A helper that invokes the capability owns its own answer;
+                # otherwise it reads the caller's passed-in answer.
+                receiver = helper_site if helper_site in owners else site
+                assert receiver in owners, f"{subject} has no declared crossing at {site} or {helper_site}"
+                return receiver
+            return owners
     raise AssertionError(f"{subject} belongs to no crossing")
 
 
@@ -1549,9 +1556,26 @@ COOPERATIVE_FORWARDERS = {
 }
 
 
+# Independent lifecycle observations are not forwarded values. Each listed
+# receiver keeps its own entry, owner and probe. This closed declaration follows
+# ENDED-ATTEMPT-WRITER-PROOF and FAILED-IMPLEMENTATION-RECOVERY; a new receiver
+# requires review, just as a new cooperative forwarder does.
+INDEPENDENT_CROSSINGS = {
+    "adapter.assignment_roots": frozenset({"answered_recovery.py:verified", "implementation_recovery.py:protocol_residue", "intake.py:settle_ended_attempt"}),
+    "adapter.declared_outputs": frozenset({"answered_recovery.py:verified", "implementation_recovery.py:protocol_residue"}),
+    "adapter.observe": frozenset({"attempts.py:_observed", "intake.py:settle_ended_attempt"}),
+    "adapter.prove_line_consumable": frozenset({"answered_recovery.py:verified", "answered_recovery.py:verified_unable_writer"}),
+    "adapter.prove_no_writable_mount": frozenset({"answered_recovery.py:verified", "answered_recovery.py:verified_unable_writer", "implementation_recovery.py:prepare", "intake.py:settle_ended_attempt"}),
+    # Writer trust observes each explicitly configured engine endpoint, whereas
+    # EnginePort owns ordinary OCI command results. Neither forwards the other.
+    "engine": frozenset({"writer_trust.py:Proof._json", "writer_trust.py:Proof._observe"}),
+    "run": frozenset({"oci.py:EnginePort.__call__", "writer_trust.py:Proof._json", "writer_trust.py:Proof._observe"}),
+}
+
+
 @functools.cache
 def _crossings():
-    """capability member -> the ONE lexical site where it crosses.
+    """Capability member -> one receiver or explicitly enumerated receivers.
 
     An injected value enters this package once, and the entry belongs where it
     entered. `issue_offer` reads five members of a Work projection the PORT
@@ -1572,6 +1596,10 @@ def _crossings():
                         forwarded.add((site, member))
                     else:
                         direct.add((site, member))
+                    if member in INDEPENDENT_CROSSINGS:
+                        assert target in INDEPENDENT_CROSSINGS[member], f"{member} crosses at undeclared {target}; a capability with two crossings has two owners"
+                        found.setdefault(member, set()).add(target)
+                        continue
                     if found.setdefault(member, target) != target:
                         raise AssertionError(
                             f"{member} crosses at {found[member]} and at {target}; a "
@@ -1581,6 +1609,14 @@ def _crossings():
     for site, member in forwarded:
         target, _ = COOPERATIVE_FORWARDERS[(site, member)]
         assert (target, member) in direct, "cooperative forwarder has no actual receiving owner"
+    # Real source must retain every declared receiver; synthetic scans only
+    # assert the closed membership of the receivers they contain.
+    real = any(source.name == "answered_recovery.py" for source, _ in _sources())
+    for member, sites in INDEPENDENT_CROSSINGS.items():
+        if real:
+            assert found.get(member) == sites, f"stale independent crossing declaration: {member}"
+        if member in found:
+            found[member] = frozenset(found[member])
     return types.MappingProxyType(found)
 
 
@@ -1620,7 +1656,7 @@ def _through_helpers(crossings, site, node, origins, helpers, returns=None, reso
             for found_origin, member in _member_origins(step, inside, where, returns):
                 if found_origin.startswith("session:"):
                     subject = _dotted(found_origin, member)
-                    found.add(("injected", _crossing_of(crossings, subject), subject))
+                    found.add(("injected", _crossing_of(crossings, subject, site, where), subject))
                 elif found_origin.startswith("read:"):
                     read_site, table = found_origin[len("read:"):].split("|", 1)
                     found.add(("adopted", read_site, _dotted_read(table, member)))
@@ -1777,7 +1813,9 @@ _DUPLICATE_COLUMN_CHECKS = {
         "sha256:be6932d1a17b8b457fd9358de46fcb812c77868707c78b1c8f2f17486a60d5e2"),
     _DUPLICATE_COLUMN_ENTRIES[1]: (
         "persisted integration eligibility", "_verdict_row", "identity", "a checkpoint verdict identity", "INTEGRATION_ELIGIBILITY_COLUMNS",
-        "sha256:a285d14d94fa0a881c5936d16f31217017aac8c360448c37d7a51cc68d5da5f6",
+        # Recovery eligibility and current-verdict guards were added around
+        # the unchanged row -> verdict_id -> _verdict_row relation.
+        "sha256:6330f4347d82246ea716d0f188fed7a3994e8fec2aed84b9c08d29878b4babef",
         "sha256:cbf8c8bda0b9e4f8b8640bce901fe523cd5c609e390a86158158c3552a1f4aaf",
         "sha256:82f4d9b3ae3b9f6c3fb574022a0cde25607dec2ac8c230190018b44672e3d303"),
 }
@@ -2107,6 +2145,8 @@ def _owned_here(site, stem, covering=False):
     # (W384870). The stem carries the read site, so no other site's read can
     # answer for it; and this is a fallback, so a site's own owners keep every
     # verdict they had.
+    if stem.startswith("session:") and any(stem == "session:" + member or stem.startswith("session:" + member + "[") for member in INDEPENDENT_CROSSINGS):
+        return []  # A separate lifecycle observation cannot borrow another's owner.
     elsewhere = frozenset(one for recorded_site, recorded in owning_validators().items()
                           if recorded_site != site for one in recorded)
     return _labels_among(elsewhere, stem, covering)
@@ -13499,6 +13539,41 @@ class DeadlineForwardingInventory(unittest.TestCase):
         case = OptionalCapabilityAliasesKeepTheirCrossing()
         with self.assertRaisesRegex(AssertionError, "capability with two crossings"):
             case.model("def first(agent):\n    return agent.cancel({})\ndef second(agent):\n    return agent.cancel({})\n")
+
+
+class IndependentCrossingInventory(unittest.TestCase):
+    def model(self, text):
+        return OptionalCapabilityAliasesKeepTheirCrossing().model(text)[1]
+
+    def test_declared_receivers_keep_separate_answers_and_members(self):
+        sites = frozenset({"sample.py:first", "sample.py:second"})
+        with patch.dict(INDEPENDENT_CROSSINGS, {"adapter.observe": sites}):
+            entries = self.model("def first(adapter):\n    return adapter.observe('one')['state']\ndef second(adapter):\n    return adapter.observe('two')['why']\n")
+        injected = {entry for entry in entries if entry[0] == "injected"}
+        self.assertEqual(injected, {
+            ("injected", "sample.py:first", "adapter.observe"),
+            ("injected", "sample.py:first", "adapter.observe.state"),
+            ("injected", "sample.py:second", "adapter.observe"),
+            ("injected", "sample.py:second", "adapter.observe.why")})
+
+    def test_an_unlisted_receiver_of_a_declared_member_refuses(self):
+        with patch.dict(INDEPENDENT_CROSSINGS, {"adapter.observe": frozenset({"sample.py:first", "sample.py:second"})}):
+            with self.assertRaisesRegex(AssertionError, "undeclared sample.py:third"):
+                self.model("def third(adapter):\n    return adapter.observe('three')\n")
+
+    def test_a_receiver_cannot_borrow_another_receivers_validator(self):
+        records = {"sample.py:first": {("text", "first state", "session:adapter.observe[state]")}}
+        with patch.object(sys.modules[__name__], "owning_validators", lambda: records):
+            self.assertEqual(_owned_here("sample.py:first", "session:adapter.observe[state]"), ["first state"])
+            self.assertEqual(_owned_here("sample.py:second", "session:adapter.observe[state]"), [])
+
+    def test_every_declared_receiver_is_discovered_separately(self):
+        entries = receiving_entries()
+        for member, sites in INDEPENDENT_CROSSINGS.items():
+            self.assertEqual(_crossings()[member], sites)
+            for site in sites:
+                with self.subTest(member=member, site=site):
+                    self.assertIn(("injected", site, member), entries)
 
 
 def _binds_attribute(target, attr):

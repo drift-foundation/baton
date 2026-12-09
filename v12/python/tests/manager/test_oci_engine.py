@@ -105,7 +105,7 @@ class EngineCycle:
     def setUp(self):
         usable, why = reachable(self.engine)
         if not usable:
-            self.skipTest(why)
+            self.fail("required engine prerequisite: " + why)
         self.server = why
         self.made = []
         self.attempt_id = f"{MARK}-{uuid.uuid4().hex[:8]}"
@@ -192,8 +192,8 @@ class EngineCycle:
             pulled = subprocess.run([self.engine, "pull", base],
                                     capture_output=True, timeout=900)
             if pulled.returncode != 0:
-                self.skipTest(
-                    f"{self.engine} cannot pull the pinned base: "
+                self.fail(
+                    f"required engine image prerequisite: {self.engine} cannot pull the pinned base: "
                     f"{pulled.stderr.decode('utf-8', 'replace')[:200]}")
             found = subprocess.run([self.engine, "image", "inspect", base,
                                     "--format", "{{.Id}}"],
@@ -429,7 +429,7 @@ class TheEngineGateLeavesNothingBehind(unittest.TestCase):
                     if line.strip()]
             self.assertEqual(left, [], f"{engine} still holds {left}")
         if not asked:
-            self.skipTest("neither engine is reachable")
+            self.fail("required engine prerequisite: no configured engine daemon is reachable")
 
     def test_every_engine_this_adapter_claims_is_covered(self):
         """The claim and the coverage are the same list. An engine added to

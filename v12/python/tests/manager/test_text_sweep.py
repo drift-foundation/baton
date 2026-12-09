@@ -564,6 +564,7 @@ class EveryExportedOperationRefusesUnstorableText(unittest.TestCase):
             "integration_checkpoint": ((store, "line-1"), {}, [1]),
             # W103076: both readers take exactly one caller identity, and the
             # sweep drives that operand for each.
+            "retained_output_of": ((store, "attempt-1"), {}, [1]),
             "review_of": ((store, "attachment-1"), {}, [1]),
             "verdict_of": ((store, "verdict-1"), {}, [1]),
             "audit_checkpoint": (
