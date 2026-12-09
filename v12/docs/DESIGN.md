@@ -2469,8 +2469,14 @@ rulings, original producer attribution, actual failed verification, declared bas
 historical checkpoint, exact failed head/tree, immutable custody and positive
 settlement. The source profile MUST prove clean exact correspondence, ancestry and
 durable retention of both object graphs before writable reuse. Foreign, dirty,
-missing or uncertain evidence refuses; no reset, cleanup or replacement import is
-authorized. Filesystem and engine effects stay outside database transactions.
+missing or uncertain evidence refuses; no reset or replacement import is
+authorized. Owner D-n / Work 01O clarification (2026-12-09): the Git checkpoint/source
+adapter accounts for exact sealed product exchange outputs and discards regenerable
+ignored bytecode before same-Job retry. Unknown ignored content still refuses by
+name. This narrowly selects bytecode removal during writer-excluded recovery, not
+blanket ignored-output cleanup. An already pending/refused Start resumes with its
+original operation identity. Filesystem and engine effects stay outside database
+transactions.
 
 The failed revision is a typed implementation input. The historical checkpoint,
 design approval, verdicts, receipts and original Start/refusal remain unchanged.

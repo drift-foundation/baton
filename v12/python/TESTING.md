@@ -625,3 +625,20 @@ network, daemon or live instance. Set `BATON_SHALLOW_RETRY_SUMMARY` to retain th
 exact accounting ledger. Prepared-interpreter coverage belongs to the existing
 `manager-pure` and `tools-pure` groups; run the selected base/candidate comparisons
 sequentially with `just test-group GROUP 2 SUMMARY`.
+
+
+### Ignored output on failed-implementation retry
+
+`sh v12/python/verify-recovery-ignored-output.sh` uses ambient worker Python,
+Git and installed dependencies, with two workers and no prepared venv, live
+provider, daemon or field changes. Real stores and owner `manager start-phase`
+resume a verification-failed retained head with 154 ignored paths (bytecode and
+sealed exchange files). It also checks named unknown-output refusals, exact
+pending-Start replay across restart, safe bytecode removal/replay and unchanged
+shallow-line and retained-proposal cancellation behavior. Engine and provider
+boundaries are deterministic simulations. Set `BATON_RECOVERY_IGNORED_SUMMARY`
+to retain the ledger with before/after source identity; retain its log alongside.
+Prepared focused coverage extends `tests.manager.test_checkpoint_profiles` and
+`tests.tools.test_same_job_retry` in `manager-pure` and `tools-pure`. The selected
+comparison runs those modules via `just test-one`, at most two modules concurrently,
+with base and candidate runs sequential. No registry or group changes are needed.

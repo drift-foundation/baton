@@ -122,7 +122,16 @@ Required custody before any new writer:
    retention before writable reuse. Bind retention to the recovery receipt; verify
    resolvability across restart. Merely leaving an unreachable commit in a mutable
    checkout, writing a digest, or hoping garbage collection never runs is insufficient.
-   No reset, force checkout, cleanup or imported replacement bytes are selected.
+   No reset, force checkout or imported replacement bytes are selected.
+   Owner D-n / Work 01O clarification (2026-12-09) selects removal of ignored
+   regular `__pycache__/*.pyc` files inside the Git checkpoint adapter during
+   writer-excluded recovery. Exact sealed exchange paths remain digest-checked
+   and preserved; their directory prefixes do not exempt unsealed files.
+   Unknown ignored paths refuse by name before any bytecode removal. Interrupted
+   removal and an existing refused Start replay under the original operation ID.
+   This supersedes the earlier blanket exclusion of cleanup only for these
+   regenerable files; tracked content, unknown output and retained evidence stay
+   protected.
 5. Under the existing exclusive instance/resource ownership, measure outside DB
    transactions, then conditionally commit the typed recovery input and invalidate
    current integration eligibility. Recheck line, writer generation, historical
