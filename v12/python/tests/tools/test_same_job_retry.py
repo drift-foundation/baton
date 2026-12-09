@@ -690,5 +690,96 @@ class ShallowUnableRetry(unittest.TestCase):
         self.retry(False)
 
 
+class ContinuationDelivery(unittest.TestCase):
+    """00E/c7d85aa3 shape: two commits, empty response, owner Start, no commit.
+
+    Generated identities stand for 2c0a3e3 -> b8d663a -> 61aa0f5;
+    this is deterministic simulation, not a replay of field objects.
+    """
+
+    def exercise(self, retained):
+        from baton_v12.worker_manager import attempts, frozen_output_of, review_cycles
+        c = starts.OwnerPhaseStart()
+        self.addCleanup(c.doCleanups)
+        c.setUp()
+        c.reconnect()
+        c.drive(c.job, c.ops, 'implementation', 'waiting')
+        original = c.only_attempt(c.ops, 'implementation')
+        roots = c.mounted(c.ops, 'implementation', original)
+        path = Path(roots['workspace'])
+        git = lambda *args: _git(self, c.root, path, *args)
+        heads = []
+        respond = c.write_provider_response
+
+        def empty_output(cwd, edits):
+            import claude_agent
+            respond(cwd, edits)
+            if not heads:
+                for number in ((1, 2) if retained else ()):
+                    (Path(cwd) / 'harness.py').write_text(f"print('retained step {number}')\n")
+                    git('add', 'harness.py')
+                    git('-c', 'user.name=Simulated agent', '-c', 'user.email=agent@example.invalid',
+                        'commit', '-qm', f'Retained step {number}')
+                    heads.append(git('rev-parse', 'HEAD'))
+            Path(claude_agent.worker_response.ROOT, 'response.json').unlink()
+
+        with mock.patch.object(c, 'write_provider_response', empty_output):
+            self.assertEqual(c.turn(c.control, 'implementation', original, roots), 0)
+        for _ in range(12):
+            sweep(c.job, c.ops, now=fixtures.NOW)
+        frozen = frozen_output_of(c.control, original)
+        self.assertEqual(frozen['disposition'], 'unable')
+        if retained:
+            self.assertEqual(git('rev-parse', heads[0] + '^'), c.base)
+            self.assertEqual(git('rev-parse', heads[1] + '^'), heads[0])
+        else:
+            heads.append(c.base)
+        c.ops.close()
+        selected = c.select(operation='continue-00E-verification')
+        self.assertEqual(c.select(operation='continue-00E-verification'), selected)
+        c.engine.stopped = False
+        c.reconnect()
+        c.drive(c.job, c.ops, 'implementation', 'waiting')
+        successor = selected['attempt_id']
+        self.assertEqual(c.only_attempt(c.ops, 'implementation'), successor)
+        self.assertEqual(git('rev-parse', 'HEAD'), heads[-1])
+        self.assertEqual(c.turn(c.control, 'implementation', successor,
+                               c.mounted(c.ops, 'implementation', successor)), 0)
+        result = json.loads((path / 'proposal' / 'result.json').read_text())
+        if not retained:
+            self.assertEqual(result['disposition'], 'no-candidate')
+            self.assertIsNone(result['head'])
+            self.assertFalse((path / 'proposal' / 'objects.bundle').exists())
+            for _ in range(12):
+                sweep(c.job, c.ops, now=fixtures.NOW)
+            self.assertEqual(frozen_output_of(c.control, successor)['disposition'], 'unable')
+            review = episodes.live_of(c.job, 'job-a/review')
+            self.assertNotIn(review['attempt_id'], c.worker_of(c.ops, 'review').stage._prepared)
+            return
+        self.assertEqual(result['disposition'], 'candidate')
+        self.assertEqual(result['entry_head'], heads[-1])
+        self.assertEqual(result['provider_head'], heads[-1])
+        self.assertEqual(result['head'], heads[-1])
+        self.assertEqual(result['base'], c.base)
+        self.assertEqual(result['verification']['status'], 0)
+        c.drive(c.job, c.ops, 'review', 'waiting')
+        reviewer = c.only_attempt(c.ops, 'review')
+        attached = review_cycles.review_for_attempt(c.control, attempt_id=reviewer,
+            generation=attempts.assignment_of(c.control, reviewer)['generation'])
+        checkpoint = review_cycles.checkpoint_of(c.control, attached['checkpoint_id'])
+        self.assertEqual(checkpoint['evidence']['head'], heads[-1])
+        self.assertEqual(checkpoint['evidence']['base'], c.base)
+        c.finish_review(reviewer, 'accepted')
+        self.assertEqual(git('rev-parse', 'HEAD'), heads[-1])
+        self.assertEqual(frozen_output_of(c.control, original), frozen)
+        self.assertEqual(len(submission.job_rows(c.job)), 1)
+
+    def test_owner_continuation_delivers_two_retained_commits_without_new_commit(self):
+        self.exercise(True)
+
+    def test_owner_continuation_at_base_without_commit_stays_no_candidate(self):
+        self.exercise(False)
+
+
 if __name__ == '__main__':
     unittest.main()
