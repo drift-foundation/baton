@@ -2091,3 +2091,177 @@ class ASettledRemovalReadsWhatTheProductRecorded(unittest.TestCase):
                 rendered = "".join(views(doc))
                 self.assertNotIn("removed by settlement", rendered)
                 self.assertIn("failed; admission admitted", rendered)
+
+
+class EveryAttemptCarriesItsRecordedCause(unittest.TestCase):
+    """W102482 (00A): every admitted attempt of a phase shows ITS recorded cause.
+
+    Only evidence the published document already retains and binds to that
+    exact attempt is read -- the worker fault detail, the worker-declared
+    ending with its verification exit status, the live attempt's exchange
+    terminal (fault or adapter refusal code), the terminal a settlement
+    removal retained, and recorded private-verifier commands with their exit
+    status. Each line names its source; an attempt none of them explains reads
+    'no specific diagnostic recorded'. No log is parsed and no cause is
+    inferred. Every case renders through `views`, so what is asserted is the
+    operator surfaces rather than the helper between them.
+    """
+
+    OLD = "attempt-old"
+    VERIFY = ["sh", "v12/python/verify-attempt-causes.sh"]
+    TIMEOUT_CAUSE = ("worker declaration: worker declared unable: the provider "
+                     "did not finish (provider timed out); verification not attempted")
+    VERIFIER_CAUSE = ('private verifier verify: exit status 1; no failing test ID '
+                      'recorded; command ["sh", "v12/python/verify-attempt-causes.sh"]')
+
+    wrapped = staticmethod(TheWorkerDeclaredEndingReachesBothSurfaces.wrapped)
+
+    def failing(self, **members):
+        doc = document()
+        stage = doc["jobs"][0]["stages"][0]
+        stage["state"] = "exceptional"
+        stage.update(members)
+        return doc, stage
+
+    def failed_twice(self):
+        doc, stage = self.failing(episode=2)
+        stage["episodes"] = [{"episode": 1, "attempt_id": self.OLD,
+                              "ended_state": "exceptional", "ended_at": "2026-11-19T17:30:00.000Z"},
+                             {"episode": 2, "attempt_id": "attempt-a"}]
+        stage["allocation"]["episode"] = 2
+        stage["allocations"] = [{"episode": 1, "assignment_id": self.OLD, "worker_id": "worker-old",
+                                 "participant": "participant-old", "allocation_state": "released",
+                                 "release_reason": "cleanup-retained"}]
+        return doc, stage
+
+    def report(self, attempt, outcome="command-failed", exit_status=1, **members):
+        return {"schema": "baton.verifier-observation/1", "producer_attempt": attempt,
+                "attempt_id": attempt, "operation": "verify", "command": list(self.VERIFY),
+                "cwd": "/workspace", "outcome": outcome, "exit_status": exit_status,
+                "timed_out": False, "command_started": True, "streams": [], **members}
+
+    def declare(self, stage, members, attempt="attempt-a"):
+        stage["attempt_diagnostics"] = {"schema": "baton.v12.attempt-failure-cause/1",
+                                        "attempt_id": attempt,
+                                        "worker_declaration": self.wrapped(members)}
+        return stage["attempt_diagnostics"]
+
+    def rendered(self, doc, present=(), absent=()):
+        before = copy.deepcopy(doc)
+        outputs = views(doc)
+        for index, text in enumerate(outputs):
+            with self.subTest(surface=("status", "list", "detail")[index]):
+                for words in present:
+                    self.assertIn(words, text)
+                for words in absent:
+                    self.assertNotIn(words, text)
+        self.assertEqual(doc, before, "interpretation must be pure")
+        return outputs
+
+    def ordered(self, text, *words):
+        """Each later string appears after the one before it, attributing lines to blocks."""
+        at = -1
+        for needle in words:
+            found = text.find(needle, at + 1)
+            self.assertGreater(found, at, needle + " must follow the previous marker:\n" + text)
+            at = found
+
+    def test_a_failed_verification_names_exit_1_and_the_unrecorded_test_id(self):
+        doc, stage = self.failing()
+        self.declare(stage, {"disposition": "unable", "declared_ending": "verification-failed",
+                             "verification_attempted": True, "verification_status": 1})
+        self.rendered(doc, ("worker declaration: worker declared unable: its own verification "
+                            "command failed; verification ended 1; its verification command and "
+                            "a failing test ID are not recorded",),
+                      (model.NO_RECORDED_CAUSE,))
+
+    def test_a_worker_reported_reason_is_the_attempts_own_cause_line(self):
+        doc, stage = self.failing()
+        self.declare(stage, {"disposition": "unable", "declared_ending": "provider-failed",
+                             "failure_reason": "timeout", "verification_attempted": False})
+        self.rendered(doc, (self.TIMEOUT_CAUSE,), (model.NO_RECORDED_CAUSE,))
+
+    def test_a_refusal_in_a_non_verification_phase_names_its_source(self):
+        doc, stage = self.failing(kind="review", stage_id="review")
+        stage["exchange"]["terminal"] = {"ending": "faulted", "fault_code": "agent",
+                                         "adapter_failure": {"component": "role-adapter",
+                                                             "code": "role-output-missing"}}
+        self.rendered(doc, ("exchange terminal: agent fault; role-output-missing",),
+                      (model.NO_RECORDED_CAUSE,))
+
+    def test_two_attempts_each_show_their_own_different_cause(self):
+        doc, stage = self.failed_twice()
+        stage["verifier_diagnostics"] = [self.report(self.OLD)]
+        self.declare(stage, {"disposition": "unable", "declared_ending": "provider-failed",
+                             "failure_reason": "timeout", "verification_attempted": False})
+        outputs = self.rendered(doc, (self.VERIFIER_CAUSE, self.TIMEOUT_CAUSE))
+        # The detail surface attributes each cause to its own attempt block.
+        self.ordered(outputs[2], "attempt 1 attempt-old", self.VERIFIER_CAUSE,
+                     "attempt 2 attempt-a", self.TIMEOUT_CAUSE)
+
+    def test_cleanup_preserves_the_retained_terminal_and_verifier_evidence(self):
+        doc, stage = self.failing(exchange=None)
+        stage["removal"] = {"attempt_id": "attempt-a", "reason": "settlement: 00A", "removed": True,
+                            "execution_runtime": "destroyed", "cleanup": "retained",
+                            "terminal": {"ending": "faulted", "fault_code": "agent",
+                                         "answered": ["describe"], "disposition": None,
+                                         "manifest_digest": None,
+                                         "adapter_failure": {"component": "role-adapter",
+                                                             "code": "role-output-missing"}}}
+        stage["runtime"]["execution_runtime"] = "destroyed"
+        stage["verifier_diagnostics"] = [self.report("attempt-a")]
+        self.rendered(doc, ("settlement removal retained: agent fault; role-output-missing "
+                            "after describe (no manifest)", self.VERIFIER_CAUSE),
+                      (model.NO_RECORDED_CAUSE,))
+
+    def test_an_attempt_with_no_bound_record_reads_the_explicit_absence(self):
+        doc, stage = self.failed_twice()
+        outputs = self.rendered(doc, (model.NO_RECORDED_CAUSE,))
+        # Both the ended and the failed current attempt lack any bound record.
+        self.ordered(outputs[2], "attempt 1 attempt-old", model.NO_RECORDED_CAUSE,
+                     "attempt 2 attempt-a", model.NO_RECORDED_CAUSE)
+
+    def test_evidence_bound_to_one_attempt_never_crosses_to_another(self):
+        doc, stage = self.failed_twice()
+        # The declaration and the verifier operation both name the OLD attempt.
+        self.declare(stage, {"disposition": "unable", "declared_ending": "provider-failed",
+                             "failure_reason": "timeout", "verification_attempted": False},
+                     attempt=self.OLD)
+        stage["verifier_diagnostics"] = [self.report(self.OLD),
+                                         self.report("attempt-foreign")]
+        outputs = self.rendered(doc, (self.TIMEOUT_CAUSE, self.VERIFIER_CAUSE))
+        self.ordered(outputs[2], "attempt 1 attempt-old", self.TIMEOUT_CAUSE,
+                     self.VERIFIER_CAUSE, "attempt 2 attempt-a", model.NO_RECORDED_CAUSE)
+        # A report naming an attempt this stage never admitted is nobody's cause.
+        for text in outputs:
+            self.assertEqual(text.count("private verifier verify:"), 1, text)
+
+    def test_a_recorded_worker_fault_detail_is_the_old_attempts_own_line(self):
+        doc, stage = self.failed_twice()
+        diagnostic = self.declare(stage, {"disposition": "unable",
+                                          "declared_ending": "provider-failed",
+                                          "failure_reason": "api-error",
+                                          "verification_attempted": False}, attempt=self.OLD)
+        diagnostic["worker_fault"] = {
+            "schema": "baton.worker-exchange.fault-detail/1", "session": "session-a",
+            "attempt_id": self.OLD, "sequence_id": "sequence-" + "0" * 32,
+            "command_digest": "sha256:" + "0" * 64, "operation": "work",
+            "operation_id": "work:" + self.OLD, "fault_code": "agent",
+            "exception_type": "WorkerFault", "detail": "adapter refused the declaration set"}
+        outputs = self.rendered(doc, ('Recorded worker fault at work: Baton refusal: WorkerFault: '
+                                      '"adapter refused the declaration set"',))
+        self.ordered(outputs[2], "attempt 1 attempt-old", "Recorded worker fault at work",
+                     "attempt 2 attempt-a")
+
+    def test_a_live_healthy_attempt_stays_quiet_and_unrelated_states_are_unchanged(self):
+        for state in ("running", "completed", "queued", "changes-requested"):
+            doc, stage = self.failing(state=state)
+            stage["verifier_diagnostics"] = [self.report("attempt-a", outcome="command-exited",
+                                                         exit_status=0)]
+            for text in views(doc):
+                with self.subTest(state=state):
+                    self.assertNotIn(model.NO_RECORDED_CAUSE, text)
+                    self.assertNotIn("private verifier", text)
+
+    def test_the_absence_sentence_has_one_spelling(self):
+        self.assertEqual(model.NO_RECORDED_CAUSE, "no specific diagnostic recorded")

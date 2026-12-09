@@ -2218,3 +2218,160 @@ class UppercaseJobStatus(Case):
         self.assertEqual(session.state.job_id, 'archived')
         self.assertTrue(self.selected_line(session, columns=300).endswith('DECISION NEEDED ARCHIVED'))
         self.assertEqual(doc, before)
+
+
+class AttemptCauses(Case):
+    """W102482 (00A): the Job detail shows EVERY attempt's recorded cause.
+
+    Each admitted attempt of the selected phase carries its own lines, exactly
+    as `job_observation` composed them from the attempt-bound evidence the
+    document already retains; the TUI adds indentation and the attempt header,
+    never words of its own. An attempt no bound record explains reads the one
+    explicit absence sentence.
+    """
+
+    OLD, CURRENT = "attempt-old", "attempt-new"
+
+    def failed_twice(self, job_id="job-00a", **stage_members):
+        stage = {"stage_id": job_id + "/implementation", "kind": "implementation",
+                 "state": "exceptional", "attempt_id": self.CURRENT, "episode": 2, "gates": [],
+                 "episodes": [{"episode": 1, "attempt_id": self.OLD,
+                               "ended_state": "exceptional", "ended_at": NOW},
+                              {"episode": 2, "attempt_id": self.CURRENT}],
+                 "allocations": [{"episode": 1, "assignment_id": self.OLD,
+                                  "worker_id": "worker-old", "participant": "participant-old",
+                                  "allocation_state": "released", "release_reason": "cleanup-retained"}],
+                 "allocation": {"episode": 2, "assignment_id": self.CURRENT}}
+        stage.update(stage_members)
+        return {"job_id": job_id, "display_name": job_id, "stages": [stage]}
+
+    @staticmethod
+    def wrapped(members):
+        return {name: {"known": True, "value": value, "source": "fixture"}
+                for name, value in members.items()}
+
+    def declaration(self, attempt, **members):
+        return {"schema": "baton.v12.attempt-failure-cause/1", "attempt_id": attempt,
+                "worker_declaration": self.wrapped(members)}
+
+    def report(self, attempt, outcome="command-failed", exit_status=1):
+        return {"schema": "baton.verifier-observation/1", "producer_attempt": attempt,
+                "attempt_id": attempt, "operation": "verify",
+                "command": ["sh", "v12/python/verify-attempt-causes.sh"], "cwd": "/workspace",
+                "outcome": outcome, "exit_status": exit_status, "timed_out": False,
+                "command_started": True, "streams": []}
+
+    def attempts_of(self, doc, job_id="job-00a"):
+        job = next(one for one in doc["jobs"] if one["job_id"] == job_id)
+        seen = job_observation.job_view(doc, job, fault_sentence=job_tui.fault_sentence)
+        return seen["phases"][0]["attempts"]
+
+    def detail(self, doc, rows=45, columns=240):
+        session = self.session(doc)
+        read(session)
+        session.key("open")
+        return session, self.text(session, rows, columns)
+
+    def ordered(self, text, *needles):
+        at = -1
+        for needle in needles:
+            found = text.find(needle, at + 1)
+            self.assertGreater(found, at, needle + " must follow the previous marker in:\n" + text)
+            at = found
+
+    def test_every_attempt_shows_its_own_cause_not_only_the_current_one(self):
+        doc = document(self.failed_twice(
+            verifier_diagnostics=[self.report(self.OLD)],
+            attempt_diagnostics=self.declaration(
+                self.CURRENT, disposition="unable", declared_ending="provider-failed",
+                failure_reason="timeout", verification_attempted=False)))
+        held, current = self.attempts_of(doc)
+        self.assertNotEqual(held["causes"], current["causes"])
+        self.assertIn("private verifier verify: exit status 1; no failing test ID recorded",
+                      held["causes"][0])
+        self.assertIn("worker declaration: worker declared unable: the provider did not finish "
+                      "(provider timed out)", current["causes"][0])
+        _session, text = self.detail(doc)
+        self.ordered(text,
+                     "      attempt 1 " + self.OLD + " — ending exceptional at " + NOW,
+                     "        " + held["causes"][0],
+                     "      attempt 2 " + self.CURRENT + " (current)",
+                     "        " + current["causes"][0])
+
+    def test_verification_exit_1_with_no_recorded_test_id(self):
+        doc = document(self.failed_twice(attempt_diagnostics=self.declaration(
+            self.CURRENT, disposition="unable", declared_ending="verification-failed",
+            verification_attempted=True, verification_status=1)))
+        current = self.attempts_of(doc)[1]
+        self.assertIn("its own verification command failed; verification ended 1; "
+                      "its verification command and a failing test ID are not recorded",
+                      current["causes"][0])
+        _session, text = self.detail(doc)
+        self.assertIn("        " + current["causes"][0], text)
+
+    def test_a_refusal_in_a_non_verification_phase_names_its_source(self):
+        doc = document(self.failed_twice(
+            kind="review", exchange={"terminal": {
+                "ending": "faulted", "fault_code": "agent",
+                "adapter_failure": {"component": "role-adapter", "code": "role-output-missing"}}}))
+        current = self.attempts_of(doc)[1]
+        self.assertIn("exchange terminal: agent fault; role-output-missing", current["causes"])
+        _session, text = self.detail(doc)
+        self.ordered(text, "      attempt 2 " + self.CURRENT + " (current)",
+                     "        exchange terminal: agent fault; role-output-missing")
+
+    def test_detail_is_preserved_after_cleanup_when_evidence_is_retained(self):
+        doc = document(self.failed_twice(
+            runtime={"execution_runtime": "destroyed"},
+            verifier_diagnostics=[self.report(self.CURRENT)],
+            removal={"attempt_id": self.CURRENT, "reason": "settlement: 00A", "removed": True,
+                     "execution_runtime": "destroyed", "cleanup": "retained",
+                     "terminal": {"ending": "faulted", "fault_code": "agent",
+                                  "answered": ["describe"], "disposition": None,
+                                  "manifest_digest": None,
+                                  "adapter_failure": {"component": "role-adapter",
+                                                      "code": "role-output-missing"}}}))
+        current = self.attempts_of(doc)[1]
+        self.assertIn("settlement removal retained: agent fault; role-output-missing "
+                      "after describe (no manifest)", current["causes"])
+        _session, text = self.detail(doc)
+        self.ordered(text, "      attempt 2 " + self.CURRENT + " (current)",
+                     "        settlement removal retained: agent fault; role-output-missing",
+                     "        private verifier verify: exit status 1")
+
+    def test_a_recorded_worker_fault_detail_reaches_the_old_attempts_block(self):
+        diagnostic = self.declaration(self.OLD, disposition="unable",
+                                      declared_ending="provider-failed",
+                                      failure_reason="api-error", verification_attempted=False)
+        diagnostic["worker_fault"] = {
+            "schema": "baton.worker-exchange.fault-detail/1", "session": "session-a",
+            "attempt_id": self.OLD, "sequence_id": "sequence-" + "0" * 32,
+            "command_digest": "sha256:" + "0" * 64, "operation": "work",
+            "operation_id": "work:" + self.OLD, "fault_code": "agent",
+            "exception_type": "WorkerFault", "detail": "adapter refused the declaration set"}
+        doc = document(self.failed_twice(attempt_diagnostics=diagnostic))
+        held = self.attempts_of(doc)[0]
+        self.assertIn('Recorded worker fault at work: Baton refusal: WorkerFault: '
+                      '"adapter refused the declaration set"', held["causes"])
+        _session, text = self.detail(doc)
+        self.ordered(text, "      attempt 1 " + self.OLD,
+                     "        Recorded worker fault at work: Baton refusal: WorkerFault:",
+                     "      attempt 2 " + self.CURRENT)
+
+    def test_an_unexplained_attempt_reads_the_explicit_absence(self):
+        doc = document(self.failed_twice())
+        held, current = self.attempts_of(doc)
+        self.assertEqual(held["causes"], [job_observation.NO_RECORDED_CAUSE])
+        self.assertEqual(current["causes"], [job_observation.NO_RECORDED_CAUSE])
+        _session, text = self.detail(doc)
+        self.ordered(text, "      attempt 1 " + self.OLD,
+                     "        " + job_observation.NO_RECORDED_CAUSE,
+                     "      attempt 2 " + self.CURRENT,
+                     "        " + job_observation.NO_RECORDED_CAUSE)
+
+    def test_a_running_phase_keeps_its_rows_quiet(self):
+        doc = document(running_job("job-quiet"))
+        session = self.session(doc)
+        read(session)
+        session.key("open")
+        self.assertNotIn(job_observation.NO_RECORDED_CAUSE, self.text(session, 45, 240))
