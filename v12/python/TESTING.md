@@ -688,3 +688,18 @@ processes; run `just setup` first when that environment has not been prepared.
 No live provider, engine or deployment is involved. Rebuilt worker images are
 required via `upgrade-runtime --worker-images`. D-i Work-thread and instance-wide
 ruling delivery is unchanged.
+
+### Review response attachments
+
+`sh v12/python/verify-review-attachments.sh` runs on ambient `python3` with two
+workers, real Git/stores/response custody and review preparation, and simulated
+engine/provider boundaries. No field changes, network or live providers are
+used. It checks byte/digest delivery through read-only inputs, size and manifest
+refusals, immutable custody, preparation replay, owner continuation, same-Job
+implementation/review retries and empty attachment lists. Set
+`BATON_REVIEW_ATTACHMENTS_SUMMARY` to retain the JSON ledger with measured time
+and before/after source identity, and retain the console log alongside it.
+The new registered `tests.tools.test_review_response` module belongs to
+`tools-pure`; shared collector and review prompt coverage also touches
+`manager-pure`. Use `just test-one tests.tools.test_review_response` for the
+prepared-interpreter module check. Existing test expectations are unchanged.
