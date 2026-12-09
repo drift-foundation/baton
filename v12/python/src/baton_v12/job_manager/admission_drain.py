@@ -430,11 +430,28 @@ def effect(store, stage, action):
         _EFFECT_CALLS.active = active
 
 
+def _unstarted_admit(intent, runtimes, offered, preparing):
+    """D-r: an admit intent whose call created nothing that can still act.
+
+    Admission only reserves and offers through the control store; it starts no
+    container (that is the separate launch act). So an admit intent is settled
+    when its attempt has no runtime record, no unsettled offer and no
+    outstanding host preparation -- all positive control-store observations.
+    Without this, an admit deferred by a busy worker or by the stop fence stays
+    pending forever and blocks both safe-to-stop and execution resume.
+    Launch and dispatch intents keep the strict runtime-settlement rule.
+    """
+    attempt = intent["attempt_id"]
+    return (intent.get("action") == "admit" and attempt not in runtimes
+            and attempt not in offered and attempt not in preparing)
+
+
 def reconcile_effects(store, control):
     """Close uncertain calls only from positive runtime-owner settlement.
 
     Caller holds instance ownership. No cancellation, expiry or runtime action
-    is performed here, and absence of a runtime never supplies evidence.
+    is performed here, and absence of a runtime never supplies evidence --
+    except for an admit intent, which starts no runtime (`_unstarted_admit`).
     """
     from ..worker_manager import attempts, workspaces
     before = revision(control)
@@ -445,6 +462,9 @@ def reconcile_effects(store, control):
     for intent in pending_effects(store):
         attempt = intent["attempt_id"]
         observed = runtimes.get(attempt)
+        if _unstarted_admit(intent, runtimes, offered, preparing):
+            ended.append(intent)
+            continue
         if observed is None or attempt in offered | preparing:
             continue
         if _settled_runtime(observed):
@@ -516,6 +536,11 @@ def safety(store, control):
         contexts = provider_context.contexts(control)
         blockers.extend("outstanding host preparation: " + item["attempt_id"] for item in workspaces.outstanding_preparations(control))
     unsettled = pending_effects(store)
+    if control is not None:
+        inventory = {item["attempt_id"]: item for item in runtimes}
+        offered_now = {item["runtime_attempt_id"] for item in live_offers}
+        preparing_now = {item["attempt_id"] for item in workspaces.outstanding_preparations(control)}
+        unsettled = [item for item in unsettled if not _unstarted_admit(item, inventory, offered_now, preparing_now)]
     blockers.extend("unsettled dispatch: " + item["operation_id"] for item in unsettled)
     blockers.extend("outstanding offer: " + item["offer_id"] for item in live_offers)
     for item in runtimes:
@@ -527,7 +552,10 @@ def safety(store, control):
     blockers.extend("context retention incomplete: " + item["context_id"] for item in contexts if item["status"] not in ("ready", "retired"))
     known_attempts = {item["attempt_id"] for item in runtimes}
     offered = {item["runtime_attempt_id"] for item in live_offers}
-    effects = {item["attempt_id"] for item in _records(store._connection, EFFECT_KIND)}
+    # An admit that ended (or is provably unstarted) leaves only a reservation,
+    # which is exactly the held-unstarted case below; every other act keeps
+    # counting, so a launched attempt is never mistaken for an unstarted one.
+    effects = {item["attempt_id"] for item in _records(store._connection, EFFECT_KIND) if item.get("action") != "admit"} | {item["attempt_id"] for item in unsettled}
     held_unstarted = []
     for row in scheduler.allocation_rows(store):
         if row["allocation_state"] == "released":

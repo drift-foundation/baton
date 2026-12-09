@@ -579,6 +579,44 @@ class InstanceSafety(_DrainCase):
         self.assertEqual(len(controls._records(self.jobs._connection, controls.EFFECT_KIND)), 2)
         self.assertEqual(controls.pending_effects(self.jobs), [])
 
+    def test_deferred_admit_neither_blocks_stop_nor_strands_resume(self):
+        """D-r field shape: an owner-Start admit deferred (busy worker, then the stop
+        fence) left its intent pending with no runtime, offer or preparation."""
+        for attempt in ("attempt-004-review", "attempt-00a-implementation"):
+            with self.assertRaises(ContractRefusal):
+                with controls.effect(self.jobs, dict(attempt_id=attempt, job_id="job"), "admit"):
+                    raise ContractRefusal("refused", "precondition", "offer not accepted yet")
+        self.assertEqual(len(controls.pending_effects(self.jobs)), 2)
+        controls.prepare_stop(self.jobs, self.owner, operation_id="stop", instance_id=self.instance_id, reason="maintenance")
+        safety = controls.safety(self.jobs, self.control)
+        self.assertEqual([one for one in safety["blockers"] if one.startswith("unsettled dispatch")], [])
+        self.assertTrue(safety["safe_to_stop"], safety["blockers"])
+        # Resume refused on these intents in the field; reconciliation now closes them.
+        with self.assertRaisesRegex(ContractRefusal, "dispatch effects require reconciliation"):
+            controls.resume_execution(self.jobs, self.owner, operation_id="early", instance_id=self.instance_id, epoch=1)
+        ended = controls.reconcile_effects(self.jobs, self.control)
+        self.assertEqual(sorted(one["attempt_id"] for one in ended), ["attempt-004-review", "attempt-00a-implementation"])
+        self.assertEqual(controls.pending_effects(self.jobs), [])
+        controls.resume_execution(self.jobs, self.owner, operation_id="resume", instance_id=self.instance_id, epoch=1)
+        self.assertIsNone(controls.execution_state(self.jobs)["open"])
+        # Replay is stable and the admitted attempt may be admitted again later.
+        self.assertEqual(controls.reconcile_effects(self.jobs, self.control), [])
+        with controls.effect(self.jobs, dict(attempt_id="attempt-004-review", job_id="job"), "admit"):
+            self.assertEqual(len(controls.pending_effects(self.jobs)), 1)
+        self.assertEqual(controls.pending_effects(self.jobs), [])
+
+    def test_unobserved_launch_still_blocks_stop_and_resume(self):
+        with self.assertRaises(RuntimeError):
+            with controls.effect(self.jobs, dict(attempt_id="launched", job_id="job"), "launch"):
+                raise RuntimeError("adapter lost")
+        controls.prepare_stop(self.jobs, self.owner, operation_id="stop", instance_id=self.instance_id, reason="maintenance")
+        safety = controls.safety(self.jobs, self.control)
+        self.assertFalse(safety["safe_to_stop"])
+        self.assertIn("unsettled dispatch: " + controls.EFFECT_KIND + ":launch:launched", safety["blockers"])
+        self.assertEqual(controls.reconcile_effects(self.jobs, self.control), [])
+        with self.assertRaisesRegex(ContractRefusal, "dispatch effects require reconciliation"):
+            controls.resume_execution(self.jobs, self.owner, operation_id="resume", instance_id=self.instance_id, epoch=1)
+
     def test_missing_effect_ack_reconciles_only_positive_runtime_settlement(self):
         from unittest.mock import patch
         from tests.manager import test_claude_context as contexts
