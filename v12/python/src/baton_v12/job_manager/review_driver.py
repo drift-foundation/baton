@@ -728,7 +728,7 @@ def retire_held_unable(control, port, adapter, *, attempt_id, terminal, writer_i
     if settled_custody is not None:
         if writer["state"] == "active":
             with answered_recovery.verified_unable_writer(control, port, adapter, profile, writer_id,
-                    reason=_NO_CANDIDATE, retained_head=retained_head, settled=True):
+                    reason=_NO_CANDIDATE, retained_head=retained_head):
                 released = review_cycles.retire_settled_unable_writer(control, writer_id=writer_id, generation=generation)
         else:
             released = review_cycles.retire_settled_unable_writer(control, writer_id=writer_id, generation=generation)

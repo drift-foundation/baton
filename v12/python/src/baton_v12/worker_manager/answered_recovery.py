@@ -274,7 +274,7 @@ def unable_workspace_token(control, attempt):
 
 
 @contextmanager
-def verified_unable_writer(control, port, adapter, profile, writer_id, *, reason, retained_head=None, settled=False):
+def verified_unable_writer(control, port, adapter, profile, writer_id, *, reason, retained_head=None):
     """Remove only the stopped, token-bound runtime. Keep the token through writer exclusion."""
     from . import attempts, intake, review_cycles
     writer = review_cycles.writer_of(control, writer_id)
@@ -285,8 +285,9 @@ def verified_unable_writer(control, port, adapter, profile, writer_id, *, reason
             or line["state"] != "writing" or writer["based_checkpoint_id"] != line["current_checkpoint_id"]):
         refuse("the retained unable attempt no longer owns its original implementation line")
     token = unable_workspace_token(control, attempt)
+    custody = intake.owner_start_cleanup_of(control, attempt_id=attempt)
+    settled = custody is not None
     if settled:
-        custody = intake.owner_start_cleanup_of(control, attempt_id=attempt)
         from . import tokens
         if (custody is None or row["execution_runtime"] != "destroyed" or row["cleanup"] != "retained"
                 or not token["returned"] or token["activating"]
