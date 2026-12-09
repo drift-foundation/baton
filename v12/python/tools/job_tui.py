@@ -696,8 +696,10 @@ class Session:
         filtering can neither trigger nor suppress an observation."""
         if not self.snapshot.connected:
             # A failed read loses continuity: the next connected snapshot
-            # re-baselines cold, exactly like the first sighting.
+            # re-baselines cold, exactly like the first sighting, and no
+            # armed cue may survive the re-baseline.
             self.blink_baseline = None
+            self.blink_until = {}
             return
         held = {key: job_observation.index_status(record, seen)[0]
                 for key, seen, record in self._display.view(None, "all").jobs

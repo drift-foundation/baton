@@ -233,6 +233,33 @@ class Reconnect(Case):
         self.read(session)
         self.assertEqual(session.blink_until, {"job-a": self.clocks.now + job_tui.BLINK_SECONDS})
 
+    def test_a_reconnect_within_the_deadline_carries_no_stale_cue(self):
+        session = self.session(document(queued_job("job-a")))
+        self.read(session)
+        self.fed.next = document(running_job("job-a"))
+        self.clocks.advance(5)
+        self.read(session)
+        self.assertEqual(len(session.frame(24, 100).blinking), 1)
+        # the connection is lost while the cue is still armed
+        self.fed.next = OSError("status file gone")
+        self.clocks.advance(1)
+        self.read(session)
+        self.assertFalse(session.snapshot.connected)
+        # the reconnect lands WITHIN BLINK_SECONDS of the arming, with the
+        # SAME headlines: no cue survives the cold re-baseline
+        self.fed.next = document(running_job("job-a"))
+        self.clocks.advance(1)
+        self.read(session)
+        self.assertTrue(session.snapshot.connected)
+        self.assertEqual(session.blink_until, {})
+        self.assertEqual(session.frame(24, 100).blinking, ())
+        # a REAL transition after the reconnect still arms normally
+        self.fed.next = document(queued_job("job-a"))
+        self.clocks.advance(1)
+        self.read(session)
+        self.assertEqual(session.blink_until, {"job-a": self.clocks.now + job_tui.BLINK_SECONDS})
+        self.assertEqual(len(session.frame(24, 100).blinking), 1)
+
 
 class Composition(Case):
     TERMINAL = types.SimpleNamespace(A_NORMAL=0, A_REVERSE=1 << 1, A_BLINK=1 << 2)

@@ -32,6 +32,8 @@ required = ["tests.tools.test_row_blink.TrueTransitions." + case for case in (
     "test_the_detail_screen_shows_no_index_cue")] + [
     "tests.tools.test_row_blink.Reconnect"
     ".test_a_reconnect_establishes_a_cold_baseline_and_later_changes_still_arm",
+    "tests.tools.test_row_blink.Reconnect"
+    ".test_a_reconnect_within_the_deadline_carries_no_stale_cue",
     "tests.tools.test_row_blink.Composition"
     ".test_selection_and_cue_compose_instead_of_replacing_each_other",
     "tests.tools.test_row_blink.Composition"
