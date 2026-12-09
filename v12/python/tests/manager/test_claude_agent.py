@@ -5639,7 +5639,7 @@ class ResearchFindings(LineCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def test_submission_tool_lists_one_tool_and_refuses_untrusted_operands(self):
+    def test_submission_tools_list_submit_and_inbox_and_refuse_untrusted_operands(self):
         import io
         import research_submission as server
         def call(method, params):
@@ -5647,7 +5647,7 @@ class ResearchFindings(LineCase):
             output = io.StringIO()
             server.serve(io.BytesIO(json.dumps(message).encode() + b"\n"), output)
             return json.loads(output.getvalue())["result"]
-        self.assertEqual([tool["name"] for tool in call("tools/list", {})["tools"]], ["submit"])
+        self.assertEqual([tool["name"] for tool in call("tools/list", {})["tools"]], ["submit", "inbox"])
         def submit(**arguments):
             return call("tools/call", {"name": "submit", "arguments": arguments})
         self.assertTrue(submit(findings="x", path="/tmp/other")["isError"])

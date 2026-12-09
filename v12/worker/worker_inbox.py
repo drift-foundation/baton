@@ -162,7 +162,178 @@ def prompt():
     except FileNotFoundError:
         document = None
     page = None if document is None else {key: document[key] for key in ('entries', 'last_sequence')}
-    return '\n\n' + INSTRUCTIONS + ('\nPhase-start inbox: ' + json.dumps(page) if page else '')
+    return '\n\n' + INSTRUCTIONS + CATCHUP_INSTRUCTIONS + ('\nPhase-start inbox: ' + json.dumps(page) if page else '')
+
+
+# Two bounded opportunities cover a late post and a second post racing the first
+# catch-up. They are part of the original invocation, never a fresh deadline.
+CATCHUP_TURNS = 2
+CATCHUP_ATTACHMENT = 'attachments/inbox-catchup.json'
+EXIT_ATTACHMENT = 'attachments/inbox-exit.json'
+CATCHUP_INSTRUCTIONS = '''
+Every role (design, design-review, implementation, review and research) must read
+its Job inbox after the delivered last_sequence and standing ruling history at
+phase start, at every agent turn end and immediately before any terminal response
+(proposal, verdict, request or unable). Page both reads until a page is empty.
+Apply new entries or explain why not; escalate conflicting active rulings.
+Before returning, list attachments/inbox-catchup.json in response.json and write
+that bounded JSON attachment (at most 65536 bytes) with exactly these members:
+{"last_sequence_read": 0, "last_ruling_sequence_read": 0, "entries": []}.
+Use the actual last sequences read (0 for no entries/rulings). For every main
+entry newer than the phase-start delivered cursor, entries must contain exactly
+{"sequence": N, "disposition": "applied|not-applicable|escalated", "reason": "explanation"}.
+Record your own handling; delivery alone is not comprehension. Ruling entries
+also need handling. Continue from your cursors; read ruling history from 0 at
+phase start so superseded rulings and active conflicts remain visible.
+The worker may resume this same session at most twice for missed entries, under
+the original deadline; remaining omissions are recorded as unread_at_exit.
+'''
+
+
+def catchup_state(root, outcomes):
+    """Compare agent claims with delivered bytes, without advancing fetch evidence."""
+    import worker_response
+    command = roots()[0]
+    binding = _binding(command)
+    try:
+        start = _read(command, '.inbox-start.json')['last_sequence']
+    except FileNotFoundError:
+        start = 0
+    _response, files = worker_response.collect(root, outcomes)
+    report = None
+    invalid = None
+    try:
+        raw = files.get(CATCHUP_ATTACHMENT)
+        if raw is not None:
+            if len(raw) > MAX_BYTES:
+                raise ValueError('catch-up attachment exceeds 65536 bytes')
+            report = json.loads(raw, object_pairs_hook=worker_response._members)
+            if type(report) is not dict or set(report) != {'last_sequence_read', 'last_ruling_sequence_read', 'entries'}:
+                raise ValueError('invalid catch-up members')
+            for key in ('last_sequence_read', 'last_ruling_sequence_read'):
+                if type(report[key]) is not int or not 0 <= report[key] < 2**63:
+                    raise ValueError('invalid catch-up cursor')
+            if type(report['entries']) is not list:
+                raise ValueError('invalid handling entries')
+            seen = set()
+            for item in report['entries']:
+                if (type(item) is not dict or set(item) != {'sequence', 'disposition', 'reason'}
+                        or type(item['sequence']) is not int or item['sequence'] <= start
+                        or item['sequence'] > report['last_sequence_read'] or item['sequence'] in seen
+                        or item['disposition'] not in ('applied', 'not-applicable', 'escalated')
+                        or type(item['reason']) is not str or not item['reason'].strip() or len(item['reason']) > 4096):
+                    raise ValueError('invalid entry handling')
+                seen.add(item['sequence'])
+    except (ValueError, TypeError, RecursionError, UnicodeError):
+        invalid = 'invalid agent catch-up attachment'
+        report = None
+    cursor = report['last_sequence_read'] if report else 0
+    ruling_cursor = report['last_ruling_sequence_read'] if report else 0
+    handled = {item['sequence'] for item in report['entries']} if report else set()
+    highest = highest_ruling = missing = 0
+    unread = []
+    delivered = {0}
+    ruling_sequences = {0}
+    for entry in _entries(command, binding, 0):
+        number = entry['sequence']
+        highest = number
+        delivered.add(number)
+        ruling = entry['kind'] == 'main.ruling'
+        if ruling:
+            highest_ruling = number
+            ruling_sequences.add(number)
+        if number > cursor or (ruling and number > ruling_cursor) or (number > start and number not in handled):
+            missing += 1
+            if len(unread) < MAX_ENTRIES and len(json.dumps(unread + [entry]).encode()) < MAX_BYTES:
+                unread.append(entry)
+    if cursor not in delivered or ruling_cursor not in ruling_sequences or not handled <= delivered:
+        invalid = 'agent catch-up claims an undelivered sequence'
+    return dict(last_sequence_read=cursor, last_ruling_sequence_read=ruling_cursor,
+                highest_delivered_sequence=highest, highest_delivered_ruling_sequence=highest_ruling,
+                missing_entries=missing, unread=unread, invalid=invalid,
+                needs_catchup=bool(missing or invalid), agent_report_present=report is not None)
+
+
+def catchup_prompt(state):
+    return (CATCHUP_INSTRUCTIONS + '\nCatch up before returning the terminal response. '
+            'These delivered entries remain unaccounted for; fetch further pages until empty.\n'
+            + json.dumps({key: state[key] for key in ('last_sequence_read', 'last_ruling_sequence_read', 'unread', 'invalid')}))
+
+
+def catchup_spent(root):
+    return any(os.path.lexists(os.path.join(root, '.inbox-continuation-' + str(number) + '.json'))
+               for number in range(1, CATCHUP_TURNS + 1))
+
+
+def reserve_catchup(root, number):
+    import worker_response
+    with worker_response.opened(root, os.O_RDONLY | os.O_DIRECTORY) as directory:
+        # Intent before dispatch; an uncertain replay cannot buy extra turns.
+        with worker_response.opened('.inbox-continuation-' + str(number) + '.json',
+                                    os.O_WRONLY | os.O_CREAT | os.O_EXCL, directory) as handle:
+            os.fchmod(handle, 0o600)
+            os.write(handle, b'{"reserved":true}\n')
+            os.fsync(handle)
+        os.fsync(directory)
+
+
+def retain_exit(root, outcomes, state, turns, reason=None):
+    """Adapter observation, separate from the agent's unchanged handling claims."""
+    import worker_response
+    response, _files = worker_response.collect(root, outcomes)
+    document = {key: value for key, value in state.items() if key not in ('unread', 'needs_catchup')}
+    document.update(schema='baton.inbox-exit/1', continuation_turns=turns,
+                    unread_at_exit=state['needs_catchup'], reason=reason,
+                    basis='agent claims and adapter delivery comparison; comprehension not verified')
+    with worker_response.opened(root, os.O_RDONLY | os.O_DIRECTORY) as directory:
+        try:
+            os.mkdir('attachments', mode=0o700, dir_fd=directory)
+        except FileExistsError:
+            pass
+        with worker_response.opened('attachments', os.O_RDONLY | os.O_DIRECTORY, directory) as attachments:
+            _replace_json(attachments, 'inbox-exit.json', document)
+        if EXIT_ATTACHMENT not in response['attachments']:
+            response['attachments'].append(EXIT_ATTACHMENT)
+        _replace_json(directory, 'response.json', response)
+
+
+def _replace_json(directory, name, document):
+    import worker_response
+    temporary = '.' + name + '.inbox-tmp'
+    with worker_response.opened(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, directory) as handle:
+        os.fchmod(handle, 0o600)
+        with os.fdopen(handle, 'w', closefd=False) as stream:
+            json.dump(document, stream)
+            stream.flush()
+            os.fsync(handle)
+    os.rename(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+    os.fsync(directory)
+
+
+def resume_argv(argv, program, session, prompt):
+    """Resume the explicitly observed session; never select a global latest one."""
+    if type(session) is not str or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,255}', session):
+        raise ValueError('provider session identity unavailable')
+    prefix = argv[:-1]
+    if program == 'codex':
+        index = prefix.index('exec')
+        return prefix[:index + 1] + ['resume'] + prefix[index + 1:] + [session, prompt]
+    if '--session-id' in prefix:
+        prefix[prefix.index('--session-id')] = '--resume'
+    elif '--resume' not in prefix:
+        prefix += ['--resume', session]
+    return prefix + [prompt]
+
+
+def session_id(program, record):
+    import worker_response
+    try:
+        if program == 'codex':
+            event = json.loads(record.split(b'\n', 1)[0], object_pairs_hook=worker_response._members)
+            return event.get('thread_id') if event.get('type') == 'thread.started' else None
+        return json.loads(record, object_pairs_hook=worker_response._members).get('session_id')
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        return None
 
 
 if __name__ == '__main__':

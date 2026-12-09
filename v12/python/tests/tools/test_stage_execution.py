@@ -4623,9 +4623,35 @@ class ComposedOneJobCase(ServingCase):
                 outcome, response_body = "reply", json.loads(body)
             else:
                 self.write(os.path.join(cwd, name), body)
+        attachments = []
+        # This deterministic provider obeys the shared inbox contract. Tests of
+        # ignored late posts publish after this response or supply their own
+        # provider. Never read the enclosing worker's ambient inbox.
+        import worker_inbox as inbox
+        if inbox._channel.get() is not None and inbox.available():
+            start = inbox._read(inbox.roots()[0], '.inbox-start.json')['last_sequence']
+            cursor, entries = 0, []
+            while True:
+                page = inbox.fetch(cursor)
+                cursor = page['last_sequence']
+                entries.extend(page['entries'])
+                if not page['entries']:
+                    break
+            ruling_cursor = 0
+            while True:
+                page = inbox.rulings(ruling_cursor)
+                ruling_cursor = page['last_sequence']
+                if not page['entries']:
+                    break
+            report = dict(last_sequence_read=cursor, last_ruling_sequence_read=ruling_cursor,
+                          entries=[dict(sequence=entry['sequence'], disposition='applied',
+                                        reason='deterministic provider processed the fixture entry')
+                                   for entry in entries if entry['sequence'] > start])
+            self.write(os.path.join(channel.ROOT, inbox.CATCHUP_ATTACHMENT), json.dumps(report))
+            attachments.append(inbox.CATCHUP_ATTACHMENT)
         self.write(os.path.join(channel.ROOT, channel.NAME), json.dumps({
             "schema": channel.SCHEMA, "outcome": outcome,
-            "body": response_body, "attachments": []}))
+            "body": response_body, "attachments": attachments}))
 
     def provider(self, edits=None, status=0):
         """The adapter's one process seam: real version control, and an

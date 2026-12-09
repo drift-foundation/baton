@@ -2937,7 +2937,10 @@ class ClaudeAgent:
         if not all(any(name == path or name.startswith(path + "/") for name in files) for path in task["scope"]):
             raise TaskRefusal("a research scope path is missing from the pinned commit")
         prompt = (worker_response.instruction("research") + "Use mcp__baton__submit with findings or unable. "
-                  "It writes the response and findings attachment for you. Answer using only the supplied source."
+                  "It writes the response and findings attachment for you. Answer using only the supplied source. "
+                  "For inbox catch-up use mcp__baton__inbox with after and rulings instead of shell commands; "
+                  "page both until empty. Pass your handling JSON as inbox_catchup to mcp__baton__submit. "
+                  "On an inbox continuation submit updated findings and handling together."
                   + "\nAssignment: " + task["statement"] + "\nSource: " + json.dumps(files, ensure_ascii=False))
         if len(prompt.encode()) > 98304 or "\x00" in prompt:
             raise TaskRefusal("research input exceeds the prompt bound")
@@ -4860,10 +4863,13 @@ class ClaudeAgent:
             else:
                 why = "response repair was already dispatched; its ending must be reconciled"
             return {"ok": False, "status": None, "failure_reason": UNCLASSIFIED, **bound, "why": why[:MAX_RECAP], "response_error": why[:MAX_RECAP]}
+        import worker_inbox
+        if outcomes is not None and worker_inbox.catchup_spent(worker_response.ROOT):
+            return {"ok": False, "status": None, "failure_reason": UNCLASSIFIED, **bound,
+                    "why": "inbox continuation was already dispatched; its ending must be reconciled"}
         contextual = self._context_bound()
         if prompt is None:
             prompt = _prompt(task, self._context_feedback(contextual))
-        import worker_inbox
         if contextual is None and worker_inbox.available():
             prompt += worker_inbox.prompt()
         selected = self._provider_selection()
@@ -5046,18 +5052,90 @@ class ClaudeAgent:
                     response_error = str(final_error)[:MAX_RECAP]
                     if final_error.files:
                         self._response_manifest = worker_response.manifest(final_error.files)
+        # Every role reaches this boundary before its terminal response is consumed.
+        # Observe claims separately from fetch delivery evidence; do not mark reads
+        # on the agent's behalf. Continue only inside the original invocation clock.
+        catchup_invocations = []
+        initial_argv, initial_status = argv, status
+        initial_observation = getattr(self, '_turn_observation', None)
+        catchup_session = None
+        if outcomes is not None and response_error is None and worker_inbox.available() and self.provider_terminal(status, record, partial=partial)['ok']:
+            catchup_session = (contextual['conversation_id'] if contextual is not None else
+                               worker_inbox.session_id(self.provider_program, record))
+            turns = 0
+            catchup_reason = None
+            while True:
+                state = worker_inbox.catchup_state(worker_response.ROOT, outcomes)
+                if not state['needs_catchup'] or turns == worker_inbox.CATCHUP_TURNS:
+                    break
+                try:
+                    continuation_prompt = worker_inbox.catchup_prompt(state)
+                    if (self._seen or {}).get('role') == 'research':
+                        continuation_prompt += ('\nUse mcp__baton__inbox for the paged reads and '
+                                                'mcp__baton__submit with inbox_catchup and updated findings or unable; no shell is available.')
+                    if selected is not None:
+                        continuation_prompt = provider_policy.labelled(binding['adapter'], self._seen['role'], continuation_prompt)
+                    continuation_argv = worker_inbox.resume_argv(initial_argv, self.provider_program, catchup_session, continuation_prompt)
+                except ValueError:
+                    catchup_reason = 'provider session identity unavailable; terminal response not accepted'
+                    worker_inbox.retain_exit(worker_response.ROOT, outcomes, state, turns, catchup_reason)
+                    return {'ok': False, 'status': status, 'failure_reason': UNCLASSIFIED, **bound, 'why': catchup_reason}
+                remaining = int(provider_deadline - time.monotonic())
+                if supervised is not None:
+                    remaining = min(remaining, int(supervised['deadline'] - COMMAND_END_GRACE_SECONDS - time.monotonic()))
+                    continuation_argv[continuation_argv.index('--seconds') + 1] = str(remaining)
+                    continuation_argv[continuation_argv.index('--label') + 1] = 'catchup' + str(turns + 1)
+                if remaining < 1:
+                    return {'ok': False, 'status': None, 'failure_reason': PROVIDER_TIMED_OUT, **bound,
+                            'why': 'no time remains for inbox catch-up'}
+                try:
+                    worker_inbox.reserve_catchup(worker_response.ROOT, turns + 1)
+                    turns += 1
+                    status, record, turn_partial = self._ran_provider(continuation_argv, cwd=candidate,
+                        seconds=remaining if supervised is None else remaining + COMMAND_END_GRACE_SECONDS + COMMAND_SUPERVISOR_SLACK_SECONDS,
+                        scratch=scratch, env=launched, umask=PROVIDER_UMASK)
+                    if supervised is not None:
+                        ended = _commands_account(supervised['ledger']).get('catchup' + str(turns))
+                        if time.monotonic() > supervised['deadline'] or (ended is not None and ended['outcome'] == 'timed-out'):
+                            raise subprocess.TimeoutExpired(continuation_argv, remaining)
+                        if ended is None:
+                            raise TaskRefusal('inbox continuation has no supervisor completion record')
+                    terminal = self.provider_terminal(status, record, partial=turn_partial)
+                    if not terminal['ok']:
+                        return {**terminal, **bound}
+                    if worker_inbox.session_id(self.provider_program, record) != catchup_session:
+                        raise TaskRefusal('inbox continuation returned a different or missing provider session')
+                    if self.provider_program == 'claude':
+                        attribution_raw += record
+                        partial = partial or turn_partial or len(attribution_raw) > MAX_PROVIDER_RECORD
+                        self._provider_raw_digest = 'sha256:' + hashlib.sha256(attribution_raw).hexdigest() if not partial else None
+                    elif selected is not None:
+                        receipt = attribution.invocation_record(selected, self._seen['role'], continuation_argv, launched, status,
+                            expected_home=self._retained_home(), evidenced_build=evidenced_build)
+                        receipt['observation'] = getattr(self, '_turn_observation', None)
+                        catchup_invocations.append(receipt)
+                    worker_response.preflight(worker_response.ROOT, outcomes)
+                except (OSError, subprocess.TimeoutExpired, TaskRefusal, worker_response.Refusal) as error:
+                    return {'ok': False, 'status': None, 'failure_reason': UNCLASSIFIED, **bound,
+                            'why': 'inbox continuation did not complete: ' + type(error).__name__}
+            if state['needs_catchup']:
+                catchup_reason = 'continuation bound reached'
+            worker_inbox.retain_exit(worker_response.ROOT, outcomes, state, turns, catchup_reason)
+            worker_response.preflight(worker_response.ROOT, outcomes)
         if selected is not None:
             from provider_policy import attribution
             invocation = None
             if binding["selection"]["provider"] == "codex":
                 try:
-                    invocation = attribution.invocation_record(selected, self._seen["role"], argv, launched, status,
+                    invocation = attribution.invocation_record(selected, self._seen["role"], initial_argv, launched, initial_status,
                         expected_home=self._retained_home(), evidenced_build=evidenced_build)
                 except (ValueError, KeyError, TypeError) as failure:
                     raise TaskRefusal("provider attribution is invalid", reason_code=fault_detail.ATTRIBUTION) from failure
                 if invocation is not None:
                     invocation.update(schema="baton.codex-launch/1", attempt_id=selected["attempt_id"],
-                                      observation=getattr(self, "_turn_observation", "unclassified"))
+                                      observation=initial_observation or "unclassified")
+                    if catchup_invocations:
+                        invocation.update(session_id=catchup_session, continuations=catchup_invocations)
                 log_room, log_format = _log_room()
                 captured = _Captured(log_room, log_format, "provider.invocation")
                 captured.wrote(json.dumps(invocation, sort_keys=True, separators=(",", ":")).encode("utf-8"))
@@ -7494,10 +7572,12 @@ def _commands_account(ledger):
         usable = (type(document) is dict
                   and document.get("schema") == bounded_command.SCHEMA
                   and document.get("label") == label)
+        if label in ("catchup1", "catchup2"):
+            single.setdefault(label, None)
         if label in single:
             if usable:
                 single[label] = document
-            elif label in ("provider", "repair"):
+            elif label in ("provider", "repair", "catchup1", "catchup2"):
                 unfinished += 1
             continue
         if not usable:
@@ -7505,8 +7585,8 @@ def _commands_account(ledger):
             continue
         tools.append(document)
         gone = gone and document.get("descendants_gone") is True
-    for label in ("provider", "repair"):
-        if single[label] is not None:
+    for label in ("provider", "repair", "catchup1", "catchup2"):
+        if single.get(label) is not None:
             gone = gone and single[label].get("descendants_gone") is True
     return {**single, "supervised": len(tools),
             "timed_out": len([each for each in tools

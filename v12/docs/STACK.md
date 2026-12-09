@@ -1460,3 +1460,13 @@ Use the installed manager's thread commands with the same `--instance` and `--jo
     manager thread answer --instance INSTANCE --job JOB --request REQUEST --phase STAGE --checkpoint CHECKPOINT --standing --body 'Decision and standing rule'
 
 Repeat `--supersedes` for multiple earlier rulings. The thread read lists their message IDs, text and current status under `rulings`. A standalone ruling has no scheduling effect. A plain targeted answer retains its original scope. Use the same operation key and operands to retry a standalone ruling.
+
+The owner can post `manager thread note` and `manager thread ruling` while the
+stack serves a running attempt; stopping services is unnecessary. The next
+inbox publication tick delivers the entry without interrupting the provider.
+Every role catches up at phase start and before returning. The response retains
+agent handling claims in `attachments/inbox-catchup.json` and a separate worker
+comparison in `attachments/inbox-exit.json`. At most two same-session catch-up
+turns share the original invocation deadline; remaining omissions are reported
+as `unread_at_exit`, not silently treated as applied. Rebuilt worker images
+installed through `upgrade-runtime --worker-images` deliver this behavior.

@@ -1356,6 +1356,55 @@ Owner amendment 2026-11-26 (M386442, inbox publication order): inbox sequences f
 
 Owner amendment 2026-11-27 (W386530, standing rulings): a Job-scoped owner ruling stays available to every later implementation and review attempt of that Job until the owner supersedes it. Resuming a held attempt is a separate matter: only a targeted owner answer to the matching request, phase and checkpoint can do that. A standing ruling never resumes or releases anything by itself. Supersession is explicit. An owner ruling may name one or more earlier owner rulings of the same Job, each by its stable message ID. The named rulings stay readable as history and are marked superseded. Every other standing ruling stays active. A replacement should state the full rule that now applies. If active rulings conflict and no explicit replacement exists, the attempt asks the owner. Supersession alone has no scheduling effect. The owner can publish a standalone ruling or explicitly designate a targeted answer as standing. [Ruling](../../work/records/2026/11/finding-v12-job-main-thread/findings/finding-v12-owner-decision-continuity/FINDING.md).
 
+
+### Mandatory inbox catch-up (owner 2026-12-08, D-j)
+
+R1. Every phase of every role (design, design-review, implementation, review,
+research) reads its Job main thread after the delivered last_sequence and the
+standing ruling history at phase start, at each agent turn end, and immediately
+before any terminal response (proposal, verdict, request, unable). Use
+`python3 /opt/baton/worker_inbox.py --after SEQUENCE` and
+`python3 /opt/baton/worker_inbox.py --rulings --after SEQUENCE`, paging each until
+an empty page. Start ruling history at 0; preserve active conflict handling.
+
+R2. Owner notes and rulings can arrive while the attempt runs, without interrupting
+it. Apply new entries before turning over, or explain why not. Conflicts without
+explicit supersession use the existing escalation path. Delivery is not action.
+
+R3. Before accepting a terminal response the worker compares agent-recorded
+cursors and handling with all delivered inbox entries and ruling history.
+Omissions trigger at most two continuation turns in the same provider session
+where resume is supported (Claude and Codex), sharing the original deadline.
+Two turns cover a late post and a second post racing the first continuation
+without permitting an unbounded owner/provider loop. Persist dispatch intent;
+uncertain dispatch cannot be replayed. If omissions remain, accept the response
+with an explicit unread_at_exit observation. Do not infer that delivery was read.
+A missing resumable session refuses terminal acceptance and retains the unread
+observation; it never substitutes a fresh session. The current Claude JSON adapter exposes only process
+return; Codex exposes turn.completed at that return. Tool completions are not
+agent turn boundaries. Check at every observable return; inside either provider
+invocation, the agent follows the per-turn rule above.
+
+R4. List `attachments/inbox-catchup.json` in the response. This bounded (65536-byte)
+JSON attachment has exactly `last_sequence_read`, `last_ruling_sequence_read`
+(integers, 0 when empty), and `entries`. For every entry newer than the phase-start
+delivered cursor, include exactly `sequence`, `disposition` (applied,
+not-applicable, or escalated), and a nonempty `reason` (at most 4096 characters).
+These are agent claims, never fabricated by the worker. The worker separately
+retains `attachments/inbox-exit.json` with the delivery comparison, continuation
+count and unread_at_exit. The attachment choice preserves the existing closed
+response schema and empty proposal body. A zero-entry invocation adds only the
+cursor observation and does not need a continuation.
+
+Research keeps its report-only tools: `mcp__baton__inbox` supplies the same
+paged reads through `after` and `rulings`; `mcp__baton__submit` accepts the handling
+object as `inbox_catchup` and writes the attachment. An authorized bounded
+continuation can update that research submission. No shell capability is added.
+
+Both provider profiles deliver these same canonical instruction bytes. Rollout
+requires `upgrade-runtime --worker-images`; a host-only upgrade is insufficient.
+Work-thread and instance-wide ruling delivery (D-i) remain separately scoped.
+
 **REC-7. Manager-owned fresh-attempt admission (owner 2026-10-23).**
 Routine fresh-attempt retry MUST be a supported deterministic Job manager operation
 exposed through the CLI, without a model preparing the run. A new Job identity is

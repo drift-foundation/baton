@@ -200,8 +200,10 @@ def validate_body(response, files):
 
 
 def validate_research(response, files):
-    if response["body"] or response["attachments"] != ["attachments/report.txt"]:
-        raise Refusal("research requires empty body and one attachments/report.txt attachment")
+    names = response['attachments']
+    allowed = {'attachments/report.txt', 'attachments/inbox-catchup.json', 'attachments/inbox-exit.json'}
+    if response["body"] or 'attachments/report.txt' not in names or not set(names) <= allowed:
+        raise Refusal("research requires empty body, attachments/report.txt and only optional inbox evidence")
     answer = files["attachments/report.txt"]
     try:
         valid = len(answer) <= 65536 and answer.decode("utf-8").strip()
