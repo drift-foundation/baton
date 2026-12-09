@@ -79,6 +79,15 @@ def files_for(control, checkpoint_id):
             refuse('response lists an attachment absent from its manifest: ' + name)
         return _read(artifacts[name], limit)
 
+    # A yielded checkpoint's producer answered with a request or handoff, not a
+    # proposal: there is no implementation evidence to deliver, and its review
+    # (answering the question) must not be held for lack of it.
+    try:
+        declared = json.loads(read(worker_response.NAME, worker_response.MAX_REPLY_RESPONSE).decode('utf-8'))
+    except (ValueError, UnicodeDecodeError):
+        refuse('retained response is not JSON')
+    if type(declared) is not dict or declared.get('outcome') != 'proposal':
+        return {}
     try:
         response, files = worker_response.collect_retained(read, ('proposal',))
         worker_response.validate_body(response, files)
