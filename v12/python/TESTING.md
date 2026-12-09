@@ -651,3 +651,24 @@ boundary with deterministic fixtures. No live services or field stores are used.
 `BATON_DECISION_STATUS_SUMMARY` retains its accounting ledger. Prepared coverage
 belongs to `job_manager` and `tools-pure`. See [DECISION-STATUS.md](DECISION-STATUS.md)
 for the complete positive/negative hold inventory and command substitutions.
+
+
+### Retained continuation delivery
+
+`sh v12/python/verify-continuation-delivery.sh` exercises the D-s same-Job
+continuation: two retained commits after an empty provider response, owner Start,
+a clean verification-only turn, cumulative bundle delivery and ordinary independent
+review. It also checks a continuation at base, history with an empty base delta,
+replacement of stale transport, clean-exit status wording, and the D-n/D-m retry
+and cancellation guards. Git, stores, verification and review paths are real;
+provider and engine boundaries are deterministic simulations. No field changes,
+network or live services are used.
+
+The gate uses ambient `python3` and two workers. Set
+`BATON_CONTINUATION_DELIVERY_SUMMARY` to retain the collected/executed ledger,
+measured duration and before/after source identities beside the log. Prepared
+coverage extends existing registered modules `tests.manager.test_claude_agent`,
+`tests.tools.test_same_job_retry` and `tests.tools.test_job_observation` in
+`manager-pure` and `tools-pure`. Run those via `just test-one`, with at most two
+modules concurrently and base/candidate runs sequentially. No registry changes
+or whole-group run are required for this adapter and presentation correction.

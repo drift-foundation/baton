@@ -929,7 +929,10 @@ def _declared_ending(stage):
     if bound is not None:
         source = _declared_word(held, "seconds_bound_source",
                                 _DECLARED_BOUND_SOURCES)
-        said = (said + " at a " + _duration(bound) + " provider bound"
+        limit = (" at a " + _duration(bound) + " provider bound"
+                 if reason == "timeout" else
+                 "; configured provider bound " + _duration(bound))
+        said = (said + limit
                 + ("" if source is None else " (" + source + ")"))
     attempted = _declared_fact(held, "verification_attempted")
     if attempted is False:

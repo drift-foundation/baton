@@ -194,6 +194,14 @@ class TheWorkerDeclaredEndingReachesBothSurfaces(unittest.TestCase):
             self.assertIn("verification not attempted", rendered)
             self.assertNotIn("cause unknown", rendered)
 
+    def test_clean_no_candidate_does_not_claim_the_provider_hit_its_bound(self):
+        doc = self.failing(dict(self.TIMEOUT, declared_ending="no-candidate",
+                                failure_reason=None, seconds_bound=7200))
+        for rendered in views(doc):
+            self.assertIn("configured provider bound 2h00m", rendered)
+            self.assertNotIn(" at a ", rendered)
+            self.assertNotIn("provider timed out", rendered)
+
     def test_an_UNKNOWN_verification_axis_renders_as_UNKNOWN_not_NOT_ATTEMPTED(self):
         """Review 2026-11-21T12-34-16Z [R2]: a result with no verification
         member reaches the views as an unknown axis, and the sentence says

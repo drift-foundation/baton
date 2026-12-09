@@ -2616,7 +2616,11 @@ class ClaudeAgent:
                     raise TaskRefusal("the provider tracked a reserved output path")
                 written, measured, removed, collection = self._line_delta(
                     candidate, what, entry=entry)
-                patch = bool(written or removed or provider_head != entry)
+                # Delivery is cumulative from the declared base. A same-Job
+                # continuation may only verify commits retained before entry.
+                # Keep measurement/integrity checks bound to this turn, but
+                # do not require this provider to author another commit.
+                patch = self._line_has_candidate(candidate, plan["base"], written)
             else:
                 written = _checked_tree(candidate, what=what, skip=walk_skip)
                 removed = None
@@ -2725,9 +2729,9 @@ class ClaudeAgent:
                 if self._pending(candidate):
                     head = self._commit(candidate, task, provider_head)
                 self._identical(candidate, entry, head, measured, removed=removed)
-                if entry == head:
-                    head = None
                 changed = self._changed(candidate, plan["base"], head)
+                if not changed:
+                    head = None
                 record = {"schema": LINE_RESULT_SCHEMA,
                                       "task_id": task["task_id"],
                                       "disposition": disposition,
@@ -3885,6 +3889,19 @@ class ClaudeAgent:
             repository, "diff", "--name-only", "-z", "--no-renames",
             f"{base}..{head}", what="proposed path inventory").stdout))
 
+    def _line_has_candidate(self, repository, base, written):
+        """A nonempty base-to-worktree delta, including measured new files.
+
+        Commit identity alone is insufficient: empty commits or a revert can
+        leave the base tree unchanged. Git omits untracked paths from diff;
+        count only the regular new files the collector actually measured.
+        """
+        tracked = self._git(repository, "diff", "--quiet", base, "--",
+                            what="cumulative candidate change", allow=(0, 1))
+        return bool(tracked.returncode or any(
+            path in written for marks, path in self._line_status(repository)
+            if marks == "??"))
+
     def _publish_line(self, proposal, repository, base, head, verification,
                       result):
         """The declared tree for a prepared line: a patch, a transcript, a
@@ -3896,11 +3913,12 @@ class ClaudeAgent:
         second account of the same bytes for somebody to have to reconcile.
 
         THE BUNDLE IS CREATED LAST AND ONLY WHEN THERE IS A HEAD, AND A STALE
-        ONE IS REMOVED FIRST. A turn that produced no commit has no objects to
-        carry, and an empty bundle is a file that looks like evidence of one.
+        ONE IS REMOVED FIRST. A turn with no change relative to the declared
+        base has no candidate to carry. A retained candidate is bundled again
+        even when this turn added no commit.
 
         W105575 candidate review 2026-09-07: on a persistent line the declared
-        output directory SURVIVES the turn that wrote it, so a no-op correction
+        output directory SURVIVES the turn that wrote it, so an empty proposal
         left the previous attempt's bundle sitting byte-for-byte inside this
         turn's declared output -- objects for a head this turn does not claim,
         collected and sealed as though it did. The three text members are

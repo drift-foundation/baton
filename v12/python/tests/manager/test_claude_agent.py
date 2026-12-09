@@ -3045,6 +3045,32 @@ class AgentGitHistory(LineCase):
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.base)
         self.assertTrue((self.logs / "history.bundle").is_file())
 
+    def test_retained_two_commits_without_a_new_commit_are_delivered(self):
+        tips = [self.save("one"), self.save("two")]
+        answer = self.turn(lambda: None)
+        self.assertEqual(answer["disposition"], "completed")
+        self.assertEqual(self.claim(answer)["head"], tips[-1])
+        self.assertEqual(self.result()["entry_head"], tips[-1])
+        self.assertEqual(self.result()["provider_head"], tips[-1])
+        self.assertEqual(self.result()["changed_paths"], ["one", "two"])
+        self.assertEqual(self.result()["verification"]["status"], 0)
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), tips[-1])
+
+    def test_retained_history_with_base_tree_is_no_candidate(self):
+        self.save("one")
+        self.git("revert", "--no-edit", "HEAD")
+        self.turn(lambda: None)
+        self.assertEqual(self.result()["disposition"], "no-candidate")
+        self.assertIsNone(self.result()["head"])
+        self.assertFalse(os.path.exists(self.proposal("objects.bundle")))
+
+    def test_turn_reverting_retained_change_to_base_is_no_candidate(self):
+        self.save("one")
+        self.turn(lambda: self.git("revert", "--no-edit", "HEAD"))
+        self.assertEqual(self.result()["disposition"], "no-candidate")
+        self.assertIsNone(self.result()["head"])
+        self.assertFalse(os.path.exists(self.proposal("objects.bundle")))
+
     def test_rewritten_head_refuses_and_retains_history(self):
         def edit():
             self.git("switch", "--orphan", "replacement")
@@ -3097,30 +3123,22 @@ class ThePreparedLineRefusesWhatItCannotAccountFor(LineCase):
             agent.work({"contract": "the frozen task"}, declared)
         self.assertIn("not an ignore pattern", str(caught.exception))
 
-    def test_a_no_op_correction_publishes_no_earlier_turns_objects(self):
-        """The declared output SURVIVES on a persistent line, so a member's
-        absence has to be made rather than assumed.
-
-        The first turn's bundle carries objects for a head the second turn
-        does not claim, and the manager collects whatever is in the declared
-        output -- so leaving it there seals another turn's proposal as this
-        one's.
-        """
+    def test_a_no_op_correction_republishes_the_retained_candidate(self):
         first = self.worked(edits={"harness.py": "print('first')\n"})
         self.completed(first)
         self.frozen(1)
-        self.assertTrue(os.path.exists(self.proposal("objects.bundle")))
+        # Stale transport must be replaced, even when the selected tip stays.
+        self.write(self.proposal("objects.bundle"), "stale bundle")
         second = self.worked(edits={})
-        self.assertEqual(second["disposition"], "unable")
-        self.assertEqual(set(second["outputs"][0]["result_metadata"]), {claude_agent.worker_response.SCHEMA})
-        self.assertIsNone(self.result()["head"])
-        self.assertFalse(os.path.exists(self.proposal("objects.bundle")))
-        self.assertEqual(sorted(os.listdir(self.proposal())),
-                         ["change.patch", "result.json", "verification.txt"])
-        # THE LINE AND ITS RETAINED CHECKPOINT ARE UNTOUCHED. The worker owns
-        # its own declared members and nothing else.
-        self.assertEqual(self.git("rev-parse", "HEAD").strip(),
-                         self.claim(first)["head"])
+        self.assertEqual(second["disposition"], "completed")
+        self.assertEqual(self.claim(second)["head"], self.claim(first)["head"])
+        self.assertEqual(self.result()["entry_head"], self.result()["head"])
+        self.assertEqual(self.result()["verification"]["status"], 0)
+        recipient = os.path.join(self.home, "continuation-recipient")
+        self.git("clone", "-q", "--no-hardlinks", "--no-local", self.origin, recipient, at=None)
+        self.git("bundle", "verify", self.proposal("objects.bundle"), at=recipient)
+        self.git("fetch", "-q", self.proposal("objects.bundle"), "HEAD", at=recipient)
+        self.assertEqual(self.git("rev-parse", "FETCH_HEAD", at=recipient).strip(), self.claim(first)["head"])
         self.completed(second)
         self.assertEqual(self.frozen(2)["head"], self.claim(first)["head"])
 
