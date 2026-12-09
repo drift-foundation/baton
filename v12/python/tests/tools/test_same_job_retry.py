@@ -553,11 +553,12 @@ class ShallowUnableRetry(unittest.TestCase):
         with mock.patch.object(self.c, 'vcs', side_effect=with_parent):
             self.c.setUp()
 
-    def retry(self, shallow):
+    def retry(self, shallow, *, ignored=False, pending=False, unknown=False):
         from baton_v12.worker_manager import frozen_output_of, review_cycles
         c = self.c
         completed, respond = c.completed_review, c.write_provider_response
         agent_heads = []
+        failed_program = "import py_compile\npy_compile.compile('harness.py', cfile='__pycache__/harness.pyc', doraise=True)\nraise SystemExit(7)\n" if ignored else 'raise SystemExit(7)\n'
 
         def prepare(disposition):
             old = completed(disposition)
@@ -571,6 +572,10 @@ class ShallowUnableRetry(unittest.TestCase):
         def agent_commit(cwd, edits):
             respond(cwd, edits)
             if (edits or {}).get('harness.py') == 'raise SystemExit(7)\n':
+                if ignored:
+                    Path(cwd, 'harness.py').write_text(failed_program)
+                    with Path(cwd, '.git', 'info', 'exclude').open('a') as stream:
+                        stream.write('\n__pycache__/\nunknown-owner-notes.txt\n')
                 _git(self, c.root, cwd, 'add', 'harness.py')
                 _git(self, c.root, cwd, '-c', 'user.name=Simulated agent',
                      '-c', 'user.email=agent@example.invalid', 'commit', '--quiet',
@@ -591,8 +596,63 @@ class ShallowUnableRetry(unittest.TestCase):
         self.assertNotEqual(checkpoint['head_object'], c.base)
         frozen = frozen_output_of(c.control, producer)
         self.assertEqual(frozen['disposition'], 'unable')
+        exchange = {}
+        if ignored:
+            # Field 017: 154 ignored files, consisting of sealed exchange
+            # output and Python bytecode left by the failed verification.
+            import py_compile
+            import sys
+            # The fixture's normal verifier uses a separate view. Reproduce
+            # the field's retained-line byproducts with the same failing
+            # command on that line, before asking the real owner Start to retry.
+            checked = subprocess.run([sys.executable, 'harness.py'], cwd=path, capture_output=True, timeout=30)
+            self.assertEqual(checked.returncode, 7, checked.stderr)
+            with (path / '.git' / 'info' / 'exclude').open('a') as stream:
+                stream.write('\n__pycache__/\nunknown-owner-notes.txt\n')
+            exchange_paths = git('ls-files', '--others', '--ignored', '--exclude-standard', '-z').strip('\0').split('\0')
+            self.assertIn('output.json', exchange_paths)
+            self.assertTrue(any(name.startswith('proposal/') for name in exchange_paths))
+            exchange = {name: (path / name).read_bytes() for name in exchange_paths if '__pycache__/' not in name}
+            cache = path / '__pycache__'
+            self.assertTrue(list(cache.glob('*.pyc')), 'the failed verifier itself left bytecode')
+            # Pad the same regenerable byproduct to the observed field count.
+            for number in range(154 - len(exchange_paths)):
+                py_compile.compile(str(path / 'harness.py'), cfile=str(cache / f'failed-{number}.pyc'), doraise=True)
+            self.assertEqual(len(git('ls-files', '--others', '--ignored', '--exclude-standard', '-z').strip('\0').split('\0')), 154)
+        if pending or unknown:
+            from baton_v12.checkpoint_profiles import GitCheckpointProfile, ProfileRefusal
+            from baton_v12.job_manager import owner_phase_start
+            if unknown:
+                (path / 'unknown-owner-notes.txt').write_text('Preserve this unknown output.\n')
+                with self.assertRaisesRegex(ProfileRefusal, 'unknown-owner-notes.txt'):
+                    c.select(operation='retry-shallow-unable')
+                self.assertTrue(any((path / '__pycache__').iterdir()))
+                (path / 'unknown-owner-notes.txt').unlink()
+            else:
+                # Reproduce the predecessor's exact set comparison at its
+                # adapter boundary, leaving the real Start intent pending.
+                validate = GitCheckpointProfile.validate_recovery_input
+                def old_validator(profile, repository, evidence, *, residue=None):
+                    paths = profile._run(['git', '-C', repository, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z'], 'ignored recovery input')
+                    if set(filter(None, paths.split('\0'))) != set(residue or {}):
+                        raise ProfileRefusal('recovered input contains unaccounted ignored output')
+                    return validate(profile, repository, evidence, residue=residue)
+                with mock.patch.object(GitCheckpointProfile, 'validate_recovery_input', old_validator):
+                    with self.assertRaisesRegex(ProfileRefusal, 'unaccounted ignored output'):
+                        c.select(operation='retry-shallow-unable')
+            reserved = owner_phase_start.pending(c.job, c.JOB_ID)[0]
+            # Reopen durable stores before replaying the exact pending operation.
+            c.job.close()
+            c.control.close()
+            c.job, c.control = c.stores('ignored-output-restart')
         selected = c.select(operation='retry-shallow-unable')
         self.assertEqual(c.select(operation='retry-shallow-unable'), selected)
+        if pending or unknown:
+            self.assertEqual(selected['attempt_id'], reserved['attempt_id'])
+            self.assertFalse(owner_phase_start.pending(c.job, c.JOB_ID))
+        if ignored:
+            self.assertFalse(list((path / '__pycache__').iterdir()))
+            self.assertEqual({name: (path / name).read_bytes() for name in exchange}, exchange)
         self.assertEqual(selected['recovery_input']['evidence']['head'], failed_head)
         self.assertEqual(selected['recovery_input']['evidence']['base'], c.base)
         self.assertEqual(selected['recovery_input']['failure']['attempt_id'], producer)
@@ -603,7 +663,7 @@ class ShallowUnableRetry(unittest.TestCase):
         self.assertEqual(c.only_attempt(c.ops, 'implementation'), successor)
         workspace = Path(c.mounted(c.ops, 'implementation', successor)['workspace'])
         self.assertEqual(_git(self, c.root, workspace, 'rev-parse', 'HEAD'), failed_head)
-        self.assertEqual((workspace / 'harness.py').read_text(), 'raise SystemExit(7)\n')
+        self.assertEqual((workspace / 'harness.py').read_text(), failed_program)
         self.assertEqual(c.turn(c.control, 'implementation', successor,
             c.mounted(c.ops, 'implementation', successor), edits={'harness.py': "print('corrected shallow retry')\n"}), 0)
         c.drive(c.job, c.ops, 'review', 'waiting')
@@ -613,6 +673,15 @@ class ShallowUnableRetry(unittest.TestCase):
         self.assertEqual(frozen_output_of(c.control, producer), frozen)
         self.assertEqual(review_cycles.checkpoint_of(c.control, old['checkpoint_id']), checkpoint)
         self.assertEqual(len(submission.job_rows(c.job)), 1)
+
+    def test_failed_verification_with_154_ignored_paths_resumes_retained_head(self):
+        self.retry(False, ignored=True)
+
+    def test_pending_ignored_output_start_replays_same_operation_after_restart(self):
+        self.retry(True, ignored=True, pending=True)
+
+    def test_unknown_ignored_output_refuses_by_name_then_exact_start_replays(self):
+        self.retry(False, ignored=True, unknown=True)
 
     def test_owner_start_resumes_shallow_unable_proposal(self):
         self.retry(True)

@@ -510,8 +510,27 @@ class GitCheckpointProfile:
         import stat
         self.validate(repository, evidence, current=True)
         ignored = self._run(['git', '-C', repository, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z'], 'ignored recovery input').split('\0')
-        if set(filter(None, ignored)) != set(residue or {}):
-            raise ProfileRefusal('recovered input contains unaccounted ignored output')
+        # Sealed exchange outputs are accounted by their exact manifest paths
+        # and digests, never by a blanket handoff/ or proposal/ exemption.
+        present = set(filter(None, ignored))
+        accounted = set(residue or {})
+        disposable = {path for path in present - accounted
+                      if '__pycache__' in path.split('/')[:-1] and path.endswith('.pyc')}
+        unknown = present - accounted - disposable
+        missing = accounted - present
+        if unknown or missing:
+            details = []
+            if unknown:
+                details.append('unaccounted ignored output: ' + ', '.join(map(repr, sorted(unknown))))
+            if missing:
+                details.append('missing ignored protocol output: ' + ', '.join(map(repr, sorted(missing))))
+            raise ProfileRefusal('recovered input contains ' + '; '.join(details))
+        # Validate every bytecode path before removing any of it. A cache name
+        # does not authorize following links or deleting a directory/other type.
+        for relative in sorted(disposable):
+            place = os.path.join(repository, relative)
+            if os.path.realpath(place) != place or not stat.S_ISREG(os.lstat(place).st_mode):
+                raise ProfileRefusal(f'recovered bytecode is not a regular contained file: {relative!r}')
         for relative, expected in (residue or {}).items():
             place = os.path.join(repository, relative)
             if os.path.realpath(place) != place:
@@ -523,6 +542,10 @@ class GitCheckpointProfile:
                 measured = digest_of_bytes(source.read())
             if measured != expected:
                 raise ProfileRefusal('recovered protocol output changed')
+        # The writer-excluded recovery owns this private input. Interrupted
+        # deletion is replayable: only remaining ignored bytecode is discarded.
+        for relative in sorted(disposable):
+            os.unlink(os.path.join(repository, relative))
         return evidence
 
     def validate_recovery_scope(self, repository, *, entry, head, scope):

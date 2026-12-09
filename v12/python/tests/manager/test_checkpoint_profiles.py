@@ -779,3 +779,103 @@ class RetainedProposalShallowLine(unittest.TestCase):
         self.git('-C', str(self.line), 'bundle', 'verify', str(self.bundle))
         with self.assertRaisesRegex(ProfileRefusal, 'retained proposal unpack'):
             self.verify()
+
+
+class RecoveryIgnoredOutput(unittest.TestCase):
+    """Ignored input is either exact sealed exchange, bytecode, or a refusal."""
+
+    def setUp(self):
+        from pathlib import Path
+        from baton_v12.contracts import digest_of_bytes
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.repo = self.root / 'line'
+        self.repo.mkdir()
+        def run(argv):
+            done = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+            return dict(returncode=done.returncode, stdout=done.stdout, stderr=done.stderr)
+        self.profile = GitCheckpointProfile(run)
+        def git(*args):
+            answer = run(['git', '-C', str(self.repo), *args])
+            self.assertEqual(answer['returncode'], 0, answer['stderr'])
+            return answer['stdout'].strip()
+        self.git = git
+        git('init', '-q')
+        self.write('.gitignore', '__pycache__/\nhandoff/\nproposal/\noutput.json\n*.secret\n')
+        self.write('candidate.py', 'answer = 42\n')
+        git('add', '.')
+        git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'base')
+        self.head = git('rev-parse', 'HEAD')
+        self.evidence = self.profile.freeze(str(self.repo), line_id='fixture', revision=1, declared_base=self.head)
+        self.residue = {}
+        for name in ('handoff/result.json', 'output.json', 'proposal/proposal.json', 'proposal/candidate.bundle'):
+            self.write(name, 'sealed ' + name)
+            self.residue[name] = digest_of_bytes((self.repo / name).read_bytes())
+        self.cache = '__pycache__/candidate.cpython-313.pyc'
+        import py_compile
+        (self.repo / '__pycache__').mkdir()
+        py_compile.compile(str(self.repo / 'candidate.py'), cfile=str(self.repo / self.cache), doraise=True)
+
+    def write(self, name, content):
+        place = self.repo / name
+        place.parent.mkdir(parents=True, exist_ok=True)
+        place.write_text(content)
+
+    def validate(self):
+        return self.profile.validate_recovery_input(str(self.repo), self.evidence, residue=self.residue)
+
+    def test_accounted_exchange_preserved_bytecode_discarded_and_replay_safe(self):
+        before = {name: (self.repo / name).read_bytes() for name in self.residue}
+        self.assertEqual(self.validate(), self.evidence)
+        self.assertFalse((self.repo / self.cache).exists())
+        self.assertEqual(self.validate(), self.evidence)
+        self.assertEqual({name: (self.repo / name).read_bytes() for name in self.residue}, before)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), self.head)
+
+    def test_unknown_paths_named_without_discarding_anything(self):
+        for name in ('private.secret', '__pycache__/notes.txt', 'handoff/unsealed.json', 'proposal/unsealed.json'):
+            with self.subTest(name=name):
+                self.write(name, 'unknown')
+                with self.assertRaises(ProfileRefusal) as caught:
+                    self.validate()
+                self.assertIn(name, str(caught.exception))
+                self.assertTrue((self.repo / self.cache).exists())
+                self.assertEqual((self.repo / name).read_text(), 'unknown')
+                (self.repo / name).unlink()
+
+    def test_changed_or_missing_exchange_refuses_before_bytecode_discard(self):
+        self.write('output.json', 'changed')
+        with self.assertRaisesRegex(ProfileRefusal, 'protocol output changed'):
+            self.validate()
+        self.assertTrue((self.repo / self.cache).exists())
+        (self.repo / 'output.json').unlink()
+        with self.assertRaisesRegex(ProfileRefusal, 'missing.*output.json'):
+            self.validate()
+        self.assertTrue((self.repo / self.cache).exists())
+
+    def test_bytecode_symlink_refused_without_touching_target(self):
+        target = self.root / 'valuable'
+        target.write_text('keep')
+        (self.repo / self.cache).unlink()
+        (self.repo / self.cache).symlink_to(target)
+        with self.assertRaisesRegex(ProfileRefusal, 'bytecode.*regular contained'):
+            self.validate()
+        self.assertEqual(target.read_text(), 'keep')
+        self.assertTrue((self.repo / self.cache).is_symlink())
+
+    def test_interrupted_bytecode_removal_replays(self):
+        from unittest import mock
+        other = '__pycache__/second.pyc'
+        self.write(other, 'regenerable')
+        unlink = os.unlink
+        calls = []
+        def interrupted(place):
+            calls.append(place)
+            if len(calls) == 2:
+                raise OSError('simulated interruption')
+            unlink(place)
+        with mock.patch('os.unlink', side_effect=interrupted):
+            with self.assertRaisesRegex(OSError, 'simulated interruption'):
+                self.validate()
+        self.assertEqual(self.validate(), self.evidence)
+        self.assertFalse((self.repo / other).exists())
+        self.assertFalse((self.repo / self.cache).exists())
