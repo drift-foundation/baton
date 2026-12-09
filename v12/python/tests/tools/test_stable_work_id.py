@@ -194,7 +194,31 @@ class TheCompactIdLeadsEveryPresentation(StableWorkIdCase):
         test_job_tui.read(session)
         return session
 
+    def assert_detail_header(self, session, title):
+        # Resize the same selection; the ID must survive truncation of a long
+        # title and remain beside it, rather than only appearing in the body.
+        selected = session.state.job_id
+        for columns in (60, 80, 200):
+            with self.subTest(archive=session.state.archive, columns=columns):
+                index = session.frame(8, columns)
+                self.assertTrue(index.lines[index.selected].startswith("> " + self.compact + " "), index.lines)
+                session.key("open")
+                detail = session.frame(8, columns)
+                self.assertTrue(detail.lines[0].startswith(self.compact + " " + title[:4]), detail.lines[0])
+                self.assertEqual(detail.lines[0][:3], index.lines[index.selected][2:5])
+                self.assertTrue(detail.lines[0].endswith("…"), detail.lines[0])
+                self.assertLessEqual(max(map(len, detail.lines)), columns)
+                self.assertEqual(session.state.job_id, selected)
+                session.key("back")
+
     def test_index_detail_narrow_terminal_nomination_and_archive(self):
+        title = "Work detail title " * 16
+        with Authority.open(self.owned["authority_store"]) as authority:
+            self.captures[1] = authority.capture_work(
+                self.owner, project_uuid=self.creation_project, source=self.source,
+                display_name=title, objective="Verify the detail header", labels=[],
+                operation_id=str(uuid.uuid4()))
+        self.compact = self.captures[1]["display_id"]
         doc = self.snapshot_document()
         row = next(work for work in doc["works"]
                    if work["work_id"] == self.captures[1]["work_id"])
@@ -204,42 +228,32 @@ class TheCompactIdLeadsEveryPresentation(StableWorkIdCase):
         target = (self.owned["authority_uuid"], self.captures[1]["work_id"])
         while session.state.job_id != target:
             session.key("down")
-        painted = session.frame(24, 160)
-        line = painted.lines[painted.selected]
-        # FIRST on the row: the selection mark, then the compact Work ID.
-        self.assertTrue(line.startswith("> " + self.compact + " " + row["display_name"]), line)
-        # A 60-column terminal cuts the tail, never the leading ID.
-        narrow = session.frame(8, 60)
-        self.assertTrue(narrow.lines[narrow.selected].startswith("> " + self.compact), narrow.lines)
-        self.assertLessEqual(max(len(one) for one in narrow.lines), 60)
+        self.assert_detail_header(session, title)
         session.key("open")
-        painted = session.frame(24, 200)
-        self.assertTrue(painted.lines[0].startswith(self.compact + " " + row["display_name"]), painted.lines[0])
-        self.assertIn("Work ID: " + self.compact, "\n".join(painted.lines))
+        self.assertIn("Work ID: " + self.compact, "\n".join(session.frame(24, 200).lines))
         session.key("back")
 
-        # Through nomination: the Work's row becomes the Job's, the compact
-        # Work ID stays first and the Job UUID remains in detail.
-        self.start()
+        # Real nomination keeps the existing Work reference when opening its
+        # Job. The long stored title forces truncation even at 200 columns.
+        self.start(task=title)
         fed.next = self.snapshot_document()
         test_job_tui.read(session)
         self.assertEqual(session.state.job_id, self.job)
-        painted = session.frame(24, 160)
-        line = painted.lines[painted.selected]
-        self.assertTrue(line.startswith("> " + self.compact + " " + row["display_name"]), line)
-        session.key("open")
-        painted = session.frame(24, 200)
-        self.assertTrue(painted.lines[0].startswith(self.compact + " "), painted.lines[0])
-        session.key("back")
+        self.assert_detail_header(session, title)
 
-        # The archive filter keeps the identity: an archived Job's row still
-        # leads with its Work's compact ID under `--archive all`.
+        # Archive is a snapshot fixture here; real archive persistence and
+        # upgrade/restart are covered by ThreeCharacterLegacyIndex below.
         archived = dict(fed.next, jobs=[dict(job, archived=True)
-                                        for job in fed.next["jobs"]])
+                                       for job in fed.next["jobs"]])
         from tools import job_viewer
         for mode in ("archived", "all"):
             selected = __import__("baton_v12.job_manager.job_archive", fromlist=["select"]).select(archived, mode)
             self.assertEqual(len(selected["jobs"]), 1)
+            archived_session = job_tui.Session(test_job_tui.Fed(archived), archive=mode)
+            test_job_tui.read(archived_session)
+            while archived_session.state.job_id != self.job:
+                archived_session.key("down")
+            self.assert_detail_header(archived_session, title)
         snapshot = job_viewer.read_snapshot(dict(archived, archive_filter="all"), received_at=1000.0)
         lines = job_viewer.render_list(snapshot, now=1000.0)
         said = next(one for one in lines if one.startswith("JOB "))
