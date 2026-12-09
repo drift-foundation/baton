@@ -147,10 +147,11 @@ class TheCommandIsBundledAndItsVocabularyIsItsOwn(WorkCommandCase):
                              ("reached", ["labels"]))
 
     def test_the_existing_subcommands_are_untouched_and_work_is_additive(self):
-        """The change to this table is ONE new name and nothing else."""
+        """The original commands remain beside the explicitly added public tools."""
         # W386308 added `tui`, the read-only terminal interface beside `monitor`.
         # W386447 added `upgrade-runtime`, the owner-run in-place runtime upgrade.
-        self.assertEqual(set(stack_command.COMMANDS) - {"work", "tui", "upgrade-runtime"}, BEFORE)
+        # Project catalog, writer preflight and store conversion commands are public too.
+        self.assertEqual(set(stack_command.COMMANDS) - {"work", "tui", "upgrade-runtime", "catalog", "writer-preflight", "authority-store", "job-store"}, BEFORE)
 
     def test_the_four_verbs_are_the_whole_surface(self):
         self.assertEqual(sorted(work_command.VERBS),

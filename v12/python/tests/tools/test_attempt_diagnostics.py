@@ -652,7 +652,7 @@ class JobFactsAndObservationTimeReachTheReport(JobManagerCase):
         self.assertEqual(sorted(attempt_diagnostics.SOURCE_LIMIT_BOUNDARIES),
                          sorted(execution_limits.BOUNDARIES))
         self.assertEqual(sorted(attempt_diagnostics.SOURCE_LIMIT_SETTINGS),
-                         sorted(execution_limits.LIMIT_MEMBERS))
+                         sorted(set(execution_limits.BOUNDARIES.values())))
         self.assertEqual(attempt_diagnostics.SOURCE_LIMIT_UNITS,
                          execution_limits.UNITS)
         self.assertEqual(attempt_diagnostics.SOURCE_LIMIT_SCOPE,

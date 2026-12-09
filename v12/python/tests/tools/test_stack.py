@@ -2378,7 +2378,10 @@ class AnInstanceIsWatchedThroughTheSharedDurableReader(unittest.TestCase):
         self.assertIsNotNone(taken["source"], "the instance TUI reads the durable source, not the file")
         with self.durable():
             session = job_tui.Session(taken["source"])
+            self.addCleanup(session.close)
             session.read()
+            session._reader.join(5)
+            self.assertTrue(session.poll(), "durable TUI refresh did not complete")
             return "\n".join(session.frame(24, 160).lines)
 
     def test_DONE_everywhere_with_NO_snapshot_file(self):

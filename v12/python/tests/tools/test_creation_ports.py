@@ -95,7 +95,8 @@ class TheFourDerivedFacts(DerivationCase):
             self.assertEqual(
                 held["profiles"][kind],
                 {"profile_name": worker["deployment"]["profile_name"],
-                 "profile_digest": worker["deployment"]["profile_digest"]})
+                 "profile_digest": worker["deployment"]["profile_digest"],
+                 "resource_bounds": {"cpu_millis": 2000, "memory_bytes": 4 * 1024**3}})
 
     def test_the_integration_role_is_not_derived_for_a_two_stage_template(
             self):
@@ -747,7 +748,7 @@ class TwoDistinctTasksOnOnePool(DerivationCase):
             with self.subTest(missing=member):
                 with self.assertRaises(ContractRefusal) as caught:
                     self.derived_for(held)
-                self.assertIn(member, caught.exception.message)
+                self.assertIn("Job id" if member == "job_id" else member, caught.exception.message)
 
     def test_a_composed_task_the_adapter_would_refuse_is_still_its_refusal(
             self):

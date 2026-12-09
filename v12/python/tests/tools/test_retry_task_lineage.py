@@ -568,6 +568,9 @@ class RetryRuntimeCase(RetryLineageCase):
         answered = self.create(jobs, installed, task_id=task_id,
                                statement=statement)
         self.job_id = answered["job_id"]
+        self.retry_id = fresh_attempt.successor_of(self.job_id)
+        document["job_bindings"][0]["job_id"] = self.job_id
+        document["job_bindings"][1]["job_id"] = self.retry_id
         self.engine = self.quiescing()
         composed = stage_execution.operations_from(
             document, jobs, control, engine_run=self.engine,
@@ -1342,7 +1345,7 @@ class TheConnectedAdmissionCarriesTheTask(connected.ConnectedCreationCase):
     runtime delivery half is `TheRetriedJobReachesItsOwnRuntimes` above, over
     a real serving loop and real containers.
 
-    NO VERSION CONTROL, NO ENGINE, NO PROVIDER AND NO CREDENTIAL. The install
+    A REAL REGISTERED GIT SOURCE; NO ENGINE, PROVIDER OR CREDENTIAL. The install
     runs with `--no-repositories` and a stand-in distro, exactly as
     `test_connected_creation` installs it, and no stage is ever served here.
     """
@@ -1416,8 +1419,17 @@ class TheConnectedAdmissionCarriesTheTask(connected.ConnectedCreationCase):
         this one, which the installer then refused for an instance it had
         just installed.
         """
-        self.installed()
-        return self.answered()
+        import subprocess
+        def git(*args):
+            return subprocess.run(["git", "-C", self.source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args], check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q", "-b", "main")
+        git("add", "--all")
+        git("commit", "-q", "-m", "registered fixture source")
+        self.installed(line_declared_base=git("rev-parse", "HEAD"), canonical_target_id="fixture-target")
+        answer = self.answered()
+        self.PRIOR = answer["job_id"]
+        self.RETRY = fresh_attempt.successor_of(self.PRIOR)
+        return answer
 
     def admitted(self, prior=None, *, store=None, incarnation="manager-2",
                  jobs="retry-1"):

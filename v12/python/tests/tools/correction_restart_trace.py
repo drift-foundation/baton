@@ -35,7 +35,7 @@ SCHEMA = "baton.v12.correction-restart-trace/1"
 PROVIDER = r'''
 import hashlib,json,os,sys
 from pathlib import Path
-argv,edits,log,bound,attempt,role=json.loads(sys.argv[1])
+argv,edits,log,bound,attempt,role,response=json.loads(sys.argv[1])
 def digest(value):
     return 'sha256:'+hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
 record={'attempt_id':attempt,'role':role,'pid':os.getpid(),'use_id':None,'invocation_id':None,'argv':argv,'argv_digest':digest(argv),'selector':None,'conversation_id':None,'restored':False}
@@ -52,13 +52,21 @@ if bound is not None:
     record.update(use_id=bound['use_id'],invocation_id=bound['invocation_id'],selector=argv[-3],conversation_id=session,restored=previous is not None)
 with open(log,'a') as out:
     out.write(json.dumps(record,sort_keys=True)+'\n');out.flush();os.fsync(out.fileno())
-for name,body in edits.items():Path(name).write_text(body)
+outcome,body='proposal',{}
+for name,content in edits.items():
+    if name=='review-report.json':outcome,body='review',json.loads(content)
+    elif name=='handoff/request.json':outcome,body='request',json.loads(content)
+    elif name=='response.json':outcome,body='reply',json.loads(content)
+    else:Path(name).write_text(content)
+Path(response).write_text(json.dumps({'schema':'baton.worker-response/1','outcome':outcome,'body':body,'attachments':[]}))
 if bound is not None: print(json.dumps({'type':'result','subtype':'success','is_error':False,'session_id':argv[-2],'model':bound['reported_model']}))
 '''
 
 MANAGED_CHILD = r'''
-import functools,json,sys
+import functools,json,os,sys
 sys.path.insert(0,sys.argv[1])
+# Dockerfile.integration installs this shared module beside the worker entrypoints.
+sys.path.insert(0,os.path.join(sys.argv[1], "..", "python", "src", "baton_v12"))
 import baton_worker
 mounts=json.loads(sys.argv[2]);kind=sys.argv[3];scratch=sys.argv[4]
 baton_worker.INPUT_ROOT=mounts['/input'];baton_worker.OUTPUT_ROOT=mounts['/output']
@@ -194,6 +202,9 @@ class ProcessEngine(stage_fixture._ConcurrentEngine):
             # product refused correctly, the simulation lacked the image's environment.
             # `-B` on the child covers only the child's own imports, not its descendants.
             environment = dict(os.environ, **CONTAINER_ENVIRONMENT)
+            # The image has no host bytecode-cache redirection. Keep the
+            # mutation-negative test independent of the launcher environment.
+            environment.pop("PYTHONPYCACHEPREFIX", None)
             process = subprocess.Popen([sys.executable, "-B", "-c", MANAGED_CHILD, str(worker), json.dumps(mounts), kind, os.path.join(self.world.root, kind + "-scratch")], stdout=log, stderr=log, env=environment)
             # A `run` answers the minted identity; a `start` answers nothing and NAMES it.
             self.processes[(answer["stdout"] or "").strip() or argv[-1]] = (process, log)
@@ -295,7 +306,7 @@ class World(ServingContextCase):
         original = super().provider(edits, status)
         def run(argv, **options):
             if argv[0] == "claude":
-                return subprocess.run([sys.executable, "-B", "-c", PROVIDER, json.dumps([list(argv), edits or {}, str(self.provider_log), self.active_binding, self.active_attempt, self.active_role])], **options)
+                return subprocess.run([sys.executable, "-B", "-c", PROVIDER, json.dumps([list(argv), edits or {}, str(self.provider_log), self.active_binding, self.active_attempt, self.active_role, os.path.join(__import__("claude_agent").worker_response.ROOT, "response.json")])], **options)
             verifying = list(argv[:2]) == ["python3", "harness.py"]
             if verifying:
                 root = Path(options["cwd"])

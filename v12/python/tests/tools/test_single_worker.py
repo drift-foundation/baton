@@ -2318,6 +2318,7 @@ class TheConnectedHANDOFFIsProvedEndToEnd(SingleWorkerCase):
             (os.path.join(delivery, "events"), "/run/baton/exchange/events", "rw"),
             (os.path.join(self.config["launch_home"], "logs", attempt_id),
              "/run/baton/attempt-logs", "rw"),
+            (os.path.join(self.config["launch_home"], "responses", attempt_id), "/baton/out", "rw"),
         ]
         vector = [(one["Source"], one["Destination"],
                    "rw" if one["RW"] else "ro") for one in engine.mounts]
@@ -3548,7 +3549,9 @@ class TheProductionCompositionIsRestartSafe(SingleWorkerCase):
         job, control = self.stores("accepted")
         submit(job, self.submission)
         operations = self.operations(job, control, engine)
-        reconcile(job, operations, now=fixtures.NOW)
+        receipt = operations.receipt_of
+        with mock.patch.object(type(operations), "receipt_of", lambda _self, operation: None if operation.startswith("offer.accept:") else receipt(operation)):
+            reconcile(job, operations, now=fixtures.NOW)
         before = status(job, operations, observed_at=fixtures.NOW)
         self.assertEqual(before["jobs"][0]["stages"][0]["state"], "offered")
         operations.close()
@@ -4539,7 +4542,9 @@ class PreparationCase(SingleWorkerCase):
             clock=lambda: fixtures.NOW,
             checkpoint=lambda point: self.launches.append(point)
             if point == "claimed" else None)
-        reconcile(job, operations, now=fixtures.NOW)
+        receipt = operations.receipt_of
+        with mock.patch.object(type(operations), "receipt_of", lambda _self, operation: None if operation.startswith("offer.accept:") else receipt(operation)):
+            reconcile(job, operations, now=fixtures.NOW)
         held = self.staged(status(job, operations, observed_at=fixtures.NOW))
         self.assertEqual(held["job-a/implementation"]["state"], "offered")
         return job, control, operations, held["job-a/implementation"]

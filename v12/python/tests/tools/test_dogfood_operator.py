@@ -109,6 +109,13 @@ class TheIndependentRerunNeverChangesWhatItMeasures(unittest.TestCase):
     each looked at; the rerun changed it in between.
     """
 
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="operator-verification-")
+        self.addCleanup(scratch.cleanup)
+        patch = mock.patch.object(dogfood_operator, "VERIFICATION_TEMP_ROOT", scratch.name)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def held(self, body="print('verified')\n", command=None):
         """A retained proposal with one source file, ready to derive from."""
         home = tempfile.mkdtemp(prefix="v12-w85497-")
@@ -4581,8 +4588,21 @@ class ThePublicRetryRunsFromRealDurableState(intake_fixture.IntakeCase):
         self.assertEqual(failed["retention"]["disposition"],
                          "discard-after-intake")
 
+        # Simulated engine boundary: cleanup must remove this runtime before
+        # the real adapter receives the engine's positive absence observation.
+        removed = []
+        def engine(argv, *, seconds=None):
+            self.assertEqual(argv[-1], failed["runtime_id"])
+            if argv[1] == "rm":
+                removed.append(argv[-1])
+                return dict(status=0, stdout="", stderr="")
+            self.assertEqual(argv[1], "inspect")
+            self.assertEqual(removed, [failed["runtime_id"]])
+            return dict(status=1, stdout="", stderr="Error response from daemon: No such container: " + argv[-1])
+
         # -- the retry, from those outputs and nothing else ------------------
         with ExitStack() as patches:
+            patches.enter_context(mock.patch.object(dogfood_operator, "_engine_run", engine))
             spoke = patches.enter_context(
                 mock.patch.object(worker_entry, "converse"))
             staged = patches.enter_context(
@@ -4900,8 +4920,19 @@ class ThePublicRecoveryEndsAnInterruptedAttempt(
             received.append(owner)
             return held_adopt(owner, *arguments, **operands)
 
+        removed = []
+        def engine(argv, *, seconds=None):
+            self.assertEqual(argv[-1], failed["runtime_id"])
+            if argv[1] == "rm":
+                removed.append(argv[-1])
+                return dict(status=0, stdout="", stderr="")
+            self.assertEqual(argv[1], "inspect")
+            self.assertEqual(removed, [failed["runtime_id"]])
+            return dict(status=1, stdout="", stderr="Error response from daemon: No such container: " + argv[-1])
+
         def retry_capabilities(evidence, operands):
-            built = dogfood_operator._for_retry(evidence, operands)
+            with mock.patch.object(dogfood_operator, "_engine_run", engine):
+                built = dogfood_operator._for_retry(evidence, operands)
             constructed["adapter"] = built["adapter"]
             return built
 

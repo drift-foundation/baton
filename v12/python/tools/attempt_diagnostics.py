@@ -259,7 +259,7 @@ SOURCE_LIMIT_ORIGINS = ("compatibility", "job")
 # Bounded for the same reason, one member beyond the four the review named: an
 # unowned generation reported as known provenance is the same false claim even
 # though an integer cannot carry text.
-SOURCE_LIMIT_GENERATIONS = (0, 1, 2)
+SOURCE_LIMIT_GENERATIONS = (0, 1, 2, 3)
 
 # WHAT A JOB STATES ABOUT ITS LIMITS, beside the per-boundary resolution below.
 # `requested` is what the Job ASKED FOR and is deliberately separate from the

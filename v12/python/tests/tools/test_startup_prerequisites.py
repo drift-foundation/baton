@@ -456,6 +456,7 @@ class TheCreationHasProvenance(unittest.TestCase):
         from unittest import mock
         foreign = self.home / 'foreign'
         foreign.mkdir(mode=0o755)
+        foreign.chmod(0o755)
         identity = (foreign.stat().st_dev, foreign.stat().st_ino)
         mkdir = os.mkdir
         def replace(leaf, mode, *, dir_fd):
@@ -477,6 +478,7 @@ class TheCreationHasProvenance(unittest.TestCase):
         from unittest import mock
         foreign = self.home / 'foreign'
         foreign.mkdir(mode=0o755)
+        foreign.chmod(0o755)
         original = self.home / 'created'
         prove = bootstrap._CreationWatch.prove
         def replace(watch, leaf):
@@ -500,6 +502,7 @@ class TheCreationHasProvenance(unittest.TestCase):
         moved = self.home / 'moved-parent'
         foreign = self.home / 'foreign'
         foreign.mkdir(mode=0o755)
+        foreign.chmod(0o755)
         mkdir = os.mkdir
         def replace(leaf, mode, *, dir_fd):
             parent.rename(moved)
@@ -518,6 +521,7 @@ class TheCreationHasProvenance(unittest.TestCase):
         components = bootstrap._components
         def appear(place):
             self.root.mkdir(mode=0o755)
+            self.root.chmod(0o755)
             return components(place)
         with mock.patch.object(bootstrap, '_components', side_effect=appear):
             with self.assertRaisesRegex(bootstrap.BootstrapRefusal, 'appeared'):
