@@ -898,7 +898,9 @@ class TheFixedTargetIsFIXEDForEveryFamily(unittest.TestCase):
         # itself against the launch document, and the launch block cannot
         # check itself against a selection composed after it.
         text = inspect.getsource(oci.run_vector)
-        later = text[text.index("W81857: THE FILE EXCHANGE"):]
+        later = text[text.index("W81857: THE FILE EXCHANGE"):text.index("# THE IMAGE, LAST")]
+        # The later response-room block resolves a launch path, not a
+        # containment list; only the mount-family lists must be symmetric.
         self.assertEqual(later.count("_launch_mount(launch_delivered)"),
                          later.count("_layout_mount(layout_delivered)"))
         self.assertGreaterEqual(

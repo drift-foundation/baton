@@ -1964,6 +1964,8 @@ class TheRecipeIsInspectableWithoutADaemon(unittest.TestCase):
         self.assertEqual(
             copied,
             ["COPY baton_worker.py /opt/baton/baton_worker.py",
+             "COPY fault_detail.py /opt/baton/fault_detail.py",
+             "COPY worker_inbox.py /opt/baton/worker_inbox.py",
              "COPY scripted_agent.py /opt/baton/scripted_agent.py",
              "COPY worker-control-1.0.schema.json "
              "/opt/baton/worker-control-1.0.schema.json"])

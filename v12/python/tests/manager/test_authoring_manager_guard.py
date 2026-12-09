@@ -271,6 +271,9 @@ def fixture_main():
         stack.enter_context(patch.object(baseline, 'verify_worker_image', lambda *args, **kwargs: None))
         stack.enter_context(patch.object(e, 'verify_controller', lambda packet: None))
         stack.enter_context(patch.object(e, 'Process', process))
+        # This fixture ends at offer admission. Leave the delivered offer
+        # pending instead of accepting it and unintentionally launching Git/OCI.
+        stack.enter_context(patch.object(single_worker._SingleWorker, 'delivered', lambda self, issued: None))
         stack.enter_context(patch.object(single_worker, '_engine_run', lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError('no engine operation selected'))))
         stack.enter_context(patch.object(single_worker, 'UserCredentialSources', lambda *args, **kwargs: lambda *args: 'fixture-secret'))
         return e.main(sys.argv[1:])

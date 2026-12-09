@@ -1,0 +1,538 @@
+{
+  "base": "6587cc1d25ce4f09b00e8024e6d8d91088e82d30",
+  "group": "manager-pure",
+  "tests": [
+    {
+      "id": "tests.manager.test_authoring_manager_guard.ManagerComposition.test_author_exception_releases_process_guard_and_preserves_failure",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: automatic acceptance now launches within the same sweep. Keep this admission/guard fixture at pending bearer delivery; guard, scheduler admission, process loss and restart remain real.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_authoring_manager_guard.ManagerComposition.test_blocked_author_keeps_exclusion_and_outer_deadline",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: automatic acceptance now launches within the same sweep. Keep this admission/guard fixture at pending bearer delivery; guard, scheduler admission, process loss and restart remain real.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_authoring_manager_guard.ManagerComposition.test_manager_loss_retains_unknown_and_restart_does_not_repeat",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: automatic acceptance now launches within the same sweep. Keep this admission/guard fixture at pending bearer delivery; guard, scheduler admission, process loss and restart remain real.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_authoring_manager_guard.ManagerComposition.test_operator_stop_preserves_partial_output_and_original_envelope",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: automatic acceptance now launches within the same sweep. Keep this admission/guard fixture at pending bearer delivery; guard, scheduler admission, process loss and restart remain real.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_authoring_manager_guard.ManagerComposition.test_parent_loss_kills_manager_without_inherited_workspace_guard",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: automatic acceptance now launches within the same sweep. Keep this admission/guard fixture at pending bearer delivery; guard, scheduler admission, process loss and restart remain real.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_authoring_manager_guard.ManagerComposition.test_real_composition_admits_action_and_restart_never_reinvokes",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: automatic acceptance now launches within the same sweep. Keep this admission/guard fixture at pending bearer delivery; guard, scheduler admission, process loss and restart remain real.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_claude_agent.ThePositiveTurnWritesTheDeclaredProposal.test_a_job_that_configured_nothing_is_not_an_operator_choice",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale expectation: DESIGN LIM-1 sets new Job provider defaults to 7200, preserving the legacy no-Job fallback at 3600.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_claude_agent.ThePositiveTurnWritesTheDeclaredProposal.test_the_origin_words_are_the_execution_limit_owners_own",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale expectation: DESIGN LIM-1 sets new Job provider defaults to 7200, preserving the legacy no-Job fallback at 3600.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_claude_agent.ThePreparedLineTurnCommitsAndDeclaresItsObjects.test_the_line_result_separates_a_job_default_from_no_job_at_all",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale expectation: DESIGN LIM-1 sets new Job provider defaults to 7200, preserving the legacy no-Job fallback at 3600.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_claude_agent.TheReviewTurnAuthorsAVerdictItDidNotDecide.test_the_review_log_separates_a_job_default_from_no_job_at_all",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale expectation: DESIGN LIM-1 sets new Job provider defaults to 7200, preserving the legacy no-Job fallback at 3600.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_credentials.OneOrderedTeardownOnEveryEnding.test_a_start_the_engine_never_named_settles_the_credential",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: launch.materialize needs the configured workspace group to prepare the mandatory private response room before OCI start.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_credentials.OneOrderedTeardownOnEveryEnding.test_a_started_runtime_with_an_invalid_identity_is_explicitly_unresolved",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: launch.materialize needs the configured workspace group to prepare the mandatory private response room before OCI start.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_exchange.InvocationTiming.test_real_publisher_ended_invocation_is_not_reported_as_running",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture/expectation: use a genuinely unsupported launch version, safe independent attempt IDs for hostile payloads, and bind timing to matching allocation and episode identities (OBS-2).",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_exchange.InvocationTiming.test_real_publisher_to_shared_status_and_monitor",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture/expectation: use a genuinely unsupported launch version, safe independent attempt IDs for hostile payloads, and bind timing to matching allocation and episode identities (OBS-2).",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_exchange.TheFileExchangeLaunchIsWrapped.test_a_payload_that_is_not_a_document_or_is_from_elsewhere_refuses",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture/expectation: use a genuinely unsupported launch version, safe independent attempt IDs for hostile payloads, and bind timing to matching allocation and episode identities (OBS-2).",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_exchange.TheTypedDeclarationCauseAndNothingElseCrosses.test_a_mutated_code_or_role_degrades_to_the_generic_fault",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture/expectation: use a genuinely unsupported launch version, safe independent attempt IDs for hostile payloads, and bind timing to matching allocation and episode identities (OBS-2).",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_failed_start_destroy.TheDeliveriesUseTheirExistingOrderedTeardown.test_no_second_teardown_owner_is_introduced",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale structural expectation: ordinary destroy reaches the existing ordered teardown via _destroy_command; preserve both call-path assertions.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_integration_image.TheRecipeSaysWhatItWasReviewedToSay.test_it_copies_the_worker_modules_and_no_manager_package",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale inventory: fault_detail.py is a required shared diagnostic module under OBS-3a.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_maintenance.TheDoubleRunsTheProgramAsTheDeclaredIdentity.test_a_member_group_is_adopted_through_sg_and_really_takes_effect",
+      "before": "required_skipped",
+      "classification": "environment",
+      "reason": "Environment prerequisite: process needs an actual supplementary group usable via sg. This worker has none. Test now fails explicitly, never skips.",
+      "gate": false
+    },
+    {
+      "id": "tests.manager.test_oci_integration.TheFamilyIsExecutionOnlyAndBoundToItsGrant.test_a_start_for_another_participant_never_reaches_the_engine",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: prepare the integration response room through its owning runtime API before testing OCI mount/refusal behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_oci_integration.TheFinalProofIsAskedImmediatelyBeforeTheEngine.test_a_companion_whose_mode_moved_before_the_run_makes_zero_runs",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: prepare the integration response room through its owning runtime API before testing OCI mount/refusal behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_oci_integration.TheFinalProofIsAskedImmediatelyBeforeTheEngine.test_a_runtime_the_engine_describes_with_wrong_binds_is_not_success",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: prepare the integration response room through its owning runtime API before testing OCI mount/refusal behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_oci_integration.TheFinalProofIsAskedImmediatelyBeforeTheEngine.test_a_symlinked_ancestor_before_the_run_makes_zero_engine_runs",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: prepare the integration response room through its owning runtime API before testing OCI mount/refusal behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_oci_integration.TheFinalProofIsAskedImmediatelyBeforeTheEngine.test_an_unreadable_observation_keeps_the_id_and_the_closed_shape",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: prepare the integration response room through its owning runtime API before testing OCI mount/refusal behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_oci_integration.TheFinalProofIsAskedImmediatelyBeforeTheEngine.test_the_answer_is_what_the_real_manager_parser_admits",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: prepare the integration response room through its owning runtime API before testing OCI mount/refusal behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_oci_integration.TheFinalProofIsAskedImmediatelyBeforeTheEngine.test_the_unchanged_case_reaches_the_run_with_the_three_binds",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: prepare the integration response room through its owning runtime API before testing OCI mount/refusal behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_principal_context.EachSchemaVersionIsACleanInitializationBoundary.test_the_previous_store_is_refused_read_only",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale expectation: control schema 19 is explicitly supported for owner Start conversion to 20; test unsupported version 18 refuses unchanged. Job-store-only forward migration policy does not remove control compatibility.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheFixtureAlsoREVIEWSDeterministically.test_a_MISSING_CHECKPOINT_refuses_rather_than_falling_back",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheFixtureAlsoREVIEWSDeterministically.test_a_MISSING_TASK_refuses_and_never_reviews_the_output_root",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheFixtureAlsoREVIEWSDeterministically.test_a_review_turn_WRITES_NOTHING_into_the_checkpoint",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheFixtureAlsoREVIEWSDeterministically.test_a_review_turn_answers_a_VERDICT_CLAIM_over_THE_MOUNTED_LINE",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheFixtureAlsoREVIEWSDeterministically.test_the_base_is_THE_TASKS_and_never_guessed_from_the_shape",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheFixtureAlsoREVIEWSDeterministically.test_the_findings_and_logs_go_to_THE_OUTPUT_ROOT_only",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheFixtureAlsoREVIEWSDeterministically.test_the_review_claim_names_NO_manager_identity_either",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheFixtureProducesARealCandidate.test_a_STALE_transport_from_an_earlier_turn_is_removed_first",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheFixtureProducesARealCandidate.test_it_COMMITS_and_the_head_is_a_new_revision",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheFixtureProducesARealCandidate.test_it_is_DETERMINISTIC_about_the_bytes_it_writes",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheFixtureProducesARealCandidate.test_it_names_NO_manager_identity",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheFixtureProducesARealCandidate.test_the_OBJECTS_carry_the_commit_the_claim_names",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheFixtureProducesARealCandidate.test_the_OTHER_outputs_carry_no_claim",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheFixtureProducesARealCandidate.test_the_PROPOSAL_CLAIM_is_present_and_is_this_turns_own",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheFixtureProducesARealCandidate.test_the_declared_PROPOSAL_TREE_is_written",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheLINEIsSTILLCLEANAfterTheTurn.test_the_WORKERS_OWN_envelope_would_not_dirty_it_either",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheLINEIsSTILLCLEANAfterTheTurn.test_the_declared_OUTPUTS_are_still_there_and_unstaged",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheLINEIsSTILLCLEANAfterTheTurn.test_the_exclusion_is_LOCAL_and_never_committed",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_proposing_fixture.TheLINEIsSTILLCLEANAfterTheTurn.test_the_worktree_is_CLEAN_when_the_turn_ends",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture isolation: supply a private input root so native /input task bytes cannot override the disposable repository base or missing-task cases.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_runtime_deadline_engine_budget.EngineBudget.test_retained_owner_responses_replay_exact_cleanup_without_docker",
+      "before": "errors",
+      "classification": "environment",
+      "reason": "Environment prerequisite: six exact pinned owner-execution-164414/run/parent-call-{1..6}.json replay files are absent from this checkout. Restore those immutable files with the SHA256 values retained in the test. Do not invent historical evidence.",
+      "gate": false
+    },
+    {
+      "id": "tests.manager.test_secrets.EveryDurableWriterIsGuarded.test_every_durable_writer_is_covered",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale inventories: classify newly exported readers and enumerate new/renamed durable writers after tracing signatures, transaction journalling, fixed states and verbatim conversion; preserve exhaustive discovery.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_secrets.EveryDurableWriterIsGuarded.test_no_declared_coverage_is_stale",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale inventories: classify newly exported readers and enumerate new/renamed durable writers after tracing signatures, transaction journalling, fixed states and verbatim conversion; preserve exhaustive discovery.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_secrets.EveryPublicSurfaceIsAccountedFor.test_every_exported_callable_is_in_exactly_one_class",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale inventories: classify newly exported readers and enumerate new/renamed durable writers after tracing signatures, transaction journalling, fixed states and verbatim conversion; preserve exhaustive discovery.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verification_context.TheGenerationsRefuseInTheRightDirection.test_another_generation_entirely_is_refused",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale expectation: task /4 is supported by the selected named verifier profile; /999 remains unsupported.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verification_views.NothingRetainedIsReachableFromTheCommand.test_a_command_that_writes_a_source_path_cannot_reach_the_candidate",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: fake provider must publish the uniform proposal response in a private response room and have no native Job inbox; enumerate supported /4 while preserving /2 and /3 behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verification_views.StageBRefusesInTheView.test_a_drifted_in_candidate_pin_is_materialization",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: fake provider must publish the uniform proposal response in a private response room and have no native Job inbox; enumerate supported /4 while preserving /2 and /3 behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verification_views.StageBRefusesInTheView.test_an_absent_import_root_is_invalid_layout",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: fake provider must publish the uniform proposal response in a private response room and have no native Job inbox; enumerate supported /4 while preserving /2 and /3 behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verification_views.StageBRefusesInTheView.test_an_absent_required_path_is_missing_input",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: fake provider must publish the uniform proposal response in a private response room and have no native Job inbox; enumerate supported /4 while preserving /2 and /3 behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verification_views.StageBRefusesInTheView.test_an_absent_working_directory_is_invalid_layout",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: fake provider must publish the uniform proposal response in a private response room and have no native Job inbox; enumerate supported /4 while preserving /2 and /3 behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verification_views.TheChangedCandidateIsWhatRuns.test_a_deletion_is_reported_and_stays_absent_in_the_view",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: fake provider must publish the uniform proposal response in a private response room and have no native Job inbox; enumerate supported /4 while preserving /2 and /3 behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verification_views.TheChangedCandidateIsWhatRuns.test_an_edit_that_fails_is_read_as_failing",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: fake provider must publish the uniform proposal response in a private response room and have no native Job inbox; enumerate supported /4 while preserving /2 and /3 behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verification_views.TheChangedCandidateIsWhatRuns.test_an_edit_that_passes_is_read_as_passing",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: fake provider must publish the uniform proposal response in a private response room and have no native Job inbox; enumerate supported /4 while preserving /2 and /3 behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verification_views.TheChangedCandidateIsWhatRuns.test_the_turns_measured_changes_travel_with_the_result",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: fake provider must publish the uniform proposal response in a private response room and have no native Job inbox; enumerate supported /4 while preserving /2 and /3 behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verification_views.TheCleanupBoundaryHoldsOnEveryEnding.test_a_command_that_cannot_start_is_a_start_failure",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: fake provider must publish the uniform proposal response in a private response room and have no native Job inbox; enumerate supported /4 while preserving /2 and /3 behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verification_views.TheCleanupBoundaryHoldsOnEveryEnding.test_a_partial_materialization_leaves_no_half_built_view",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: fake provider must publish the uniform proposal response in a private response room and have no native Job inbox; enumerate supported /4 while preserving /2 and /3 behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verification_views.TheCleanupBoundaryHoldsOnEveryEnding.test_a_timed_out_command_leaves_no_view_and_no_verdict",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: fake provider must publish the uniform proposal response in a private response room and have no native Job inbox; enumerate supported /4 while preserving /2 and /3 behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verification_views.TheGenerationsRefuseEachOthersSemantics.test_the_two_generations_are_the_pair_the_contract_names",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: fake provider must publish the uniform proposal response in a private response room and have no native Job inbox; enumerate supported /4 while preserving /2 and /3 behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verification_views.TheImportPathIsDerivedAndClosed.test_the_derived_path_is_the_roots_joined_to_the_working_directory",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: fake provider must publish the uniform proposal response in a private response room and have no native Job inbox; enumerate supported /4 while preserving /2 and /3 behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verification_views.TheNamedGatePassesInTheWorkersOwnView.test_the_command_ran_in_a_private_view_and_not_in_the_candidate",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: fake provider must publish the uniform proposal response in a private response room and have no native Job inbox; enumerate supported /4 while preserving /2 and /3 behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verification_views.TheNamedGatePassesInTheWorkersOwnView.test_the_gate_passes_in_the_view_with_no_skips_and_no_errors",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: fake provider must publish the uniform proposal response in a private response room and have no native Job inbox; enumerate supported /4 while preserving /2 and /3 behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verification_views.TheNamedGatePassesInTheWorkersOwnView.test_the_gate_still_passes_with_a_hostile_ambient_import_path",
+      "before": "errors",
+      "classification": "stale expectation",
+      "reason": "Stale fixture: fake provider must publish the uniform proposal response in a private response room and have no native Job inbox; enumerate supported /4 while preserving /2 and /3 behavior.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_verifier_topology.TheFixedTargetIsFIXEDForEveryFamily.test_every_launch_containment_list_also_carries_the_layout",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale structural expectation: count only mount-family containment lists; the later response block resolves a launch path rather than defining such a list.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_worker_image.TheRecipeIsInspectableWithoutADaemon.test_no_secret_or_assignment_material_enters_a_layer",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale inventory: the reference recipe now includes shared fault diagnostics and worker inbox code; maintain exact layer allowlist.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_worker_packaging.EveryRecipeCarriesWhatItsProgramsImport.test_the_recipes_this_suite_reads_are_the_ones_on_disk",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale inventory: Codex is now managed, publication carries diagnostics/inbox, and verifier recipe has multiple source COPY directives. Preserve isolated import checks and add verifier import coverage.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_worker_packaging.TheRecipeLayersAreEnoughToImportThePrograms.test_the_codex_recipe_layers_import_the_shared_entry_and_adapter",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale inventory: Codex is now managed, publication carries diagnostics/inbox, and verifier recipe has multiple source COPY directives. Preserve isolated import checks and add verifier import coverage.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_worker_packaging.TheRecipeLayersAreEnoughToImportThePrograms.test_the_publication_recipe_carries_its_entry_and_nothing_provider_shaped",
+      "before": "failed",
+      "classification": "stale expectation",
+      "reason": "Stale inventory: Codex is now managed, publication carries diagnostics/inbox, and verifier recipe has multiple source COPY directives. Preserve isolated import checks and add verifier import coverage.",
+      "gate": true
+    },
+    {
+      "id": "tests.manager.test_workspaces.TheConfiguredWorkspaceGroupRecord.test_a_rewritten_result_no_longer_agrees_with_its_signature",
+      "before": "required_skipped",
+      "classification": "environment",
+      "reason": "Environment prerequisite: process needs a second usable group for group-tampering/reconfiguration checks. This worker has none. Tests now fail explicitly, never skip.",
+      "gate": false
+    },
+    {
+      "id": "tests.manager.test_workspaces.TheConfiguredWorkspaceGroupRecord.test_the_projection_cannot_rewrite_the_journalled_group",
+      "before": "required_skipped",
+      "classification": "environment",
+      "reason": "Environment prerequisite: process needs a second usable group for group-tampering/reconfiguration checks. This worker has none. Tests now fail explicitly, never skip.",
+      "gate": false
+    },
+    {
+      "id": "tests.manager.test_workspaces.TheConfiguredWorkspaceGroupRecord.test_the_projection_cannot_unlock_reconfiguration",
+      "before": "required_skipped",
+      "classification": "environment",
+      "reason": "Environment prerequisite: process needs a second usable group for group-tampering/reconfiguration checks. This worker has none. Tests now fail explicitly, never skip.",
+      "gate": false
+    }
+  ]
+}

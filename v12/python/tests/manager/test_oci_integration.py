@@ -58,6 +58,7 @@ class MountCase(RuntimeCase):
             self.launch, attempt_id="attempt-1",
             workspace_group=_group_of(self))
         runtime.publish_assignment(self.delivery, self.assignment)
+        runtime.prepare_response_room(self.delivery, _group_of(self))
         self.canonical = os.path.join(self.root, "canonical-target")
         os.makedirs(self.canonical)
         # THE POSTURE A DEPLOYMENT PROVISIONS. Composition proves it now, so a

@@ -160,7 +160,7 @@ class CredentialCase(unittest.TestCase):
             self.addCleanup(self._take_launch_away, home)
             setattr(self, key, launch.materialize(
                 home, attempt_id=attempt_id, session="session-1",
-                contract="do the thing", role="implementer"))
+                contract="do the thing", role="implementer", workspace_group=self.group))
         return getattr(self, key)
 
     def _take_launch_away(self, home):

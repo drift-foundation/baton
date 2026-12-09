@@ -3820,7 +3820,7 @@ class TheDoubleRunsTheProgramAsTheDeclaredIdentity(MaintenanceCase):
         import grp
         others = [one for one in os.getgroups() if one != os.getgid()]
         if not others:
-            self.skipTest("this process has no supplementary group to adopt")  # pragma: no cover
+            self.fail("environment prerequisite: this process must hold a supplementary group to adopt through sg")  # pragma: no cover
         gid = others[0]
         command = [sys.executable, "-c", "import os; print(os.getgid())"]
         composed = self.under_composed_identity(command, gid=gid)

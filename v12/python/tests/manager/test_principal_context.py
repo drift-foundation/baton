@@ -624,13 +624,16 @@ class EachSchemaVersionIsACleanInitializationBoundary(ContextCase):
         self.assertGreaterEqual(SCHEMA_VERSION, 12)
 
     def test_the_previous_store_is_refused_read_only(self):
+        # 19 remains readable for owner_phase_start's explicit 19 -> 20
+        # conversion. An unsupported prior version must still refuse unchanged.
+        unsupported = 18
         path = os.path.join(self._root.name, "old.sqlite3")
         connection = sqlite3.connect(path, isolation_level=None)
         connection.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, "
                            "value TEXT NOT NULL)")
         for key, value in (("store_kind",
                             "baton.v12.python.worker-manager"),
-                           ("schema_version", str(SCHEMA_VERSION - 1))):
+                           ("schema_version", str(unsupported))):
             connection.execute("INSERT INTO meta (key, value) VALUES (?, ?)",
                                (key, value))
         connection.close()
@@ -638,7 +641,7 @@ class EachSchemaVersionIsACleanInitializationBoundary(ContextCase):
             before = handle.read()
         with self.assertRaises(ContractRefusal) as caught:
             ControlStore.open(path, incarnation="m", clock=lambda: NOW)
-        self.assertIn(str(SCHEMA_VERSION - 1), caught.exception.message)
+        self.assertIn(str(unsupported), caught.exception.message)
         with open(path, "rb") as handle:
             self.assertEqual(handle.read(), before)
 

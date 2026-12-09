@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 WORKER = (pathlib.Path(__file__).resolve().parents[3] / "worker")
 if str(WORKER) not in sys.path:
@@ -72,6 +73,13 @@ class ViewCase(unittest.TestCase):
         home = tempfile.mkdtemp(prefix="v12-w321776-")
         self.addCleanup(shutil.rmtree, home, True)
         self.home = home
+        import worker_inbox
+        self.enterContext(mock.patch.object(worker_inbox, "available", return_value=False))
+        channel = claude_agent.worker_response
+        response = os.path.join(home, "response")
+        os.mkdir(response)
+        self.enterContext(mock.patch.object(channel, "ROOT", response))
+        self.enterContext(mock.patch.object(channel, "PATH", os.path.join(response, channel.NAME)))
         self.inputs = os.path.join(home, "input")
         self.outputs = os.path.join(home, "output")
         self.scratch = os.path.join(home, "scratch")
@@ -150,6 +158,9 @@ class ViewCase(unittest.TestCase):
                     raise subprocess.TimeoutExpired(argv, 1)
                 if missing:
                     raise OSError("no such file")
+                with open(claude_agent.worker_response.PATH, "w", encoding="utf-8") as response:
+                    json.dump({"schema": claude_agent.worker_response.SCHEMA,
+                               "outcome": "proposal", "body": {}, "attachments": []}, response)
                 for name, body in (edits or {}).items():
                     place = os.path.join(options["cwd"], name)
                     os.makedirs(os.path.dirname(place), exist_ok=True)
@@ -309,7 +320,7 @@ class TheGenerationsRefuseEachOthersSemantics(ViewCase):
 
     def test_the_two_generations_are_the_pair_the_contract_names(self):
         self.assertEqual(claude_agent.TASK_GENERATIONS,
-                         (contract.LEGACY_TASK_SCHEMA, contract.TASK_SCHEMA))
+                         (contract.LEGACY_TASK_SCHEMA, contract.TASK_SCHEMA, contract.MANAGED_TASK_SCHEMA))
         self.assertEqual(claude_agent.CONTEXT_TASK_MEMBERS,
                          claude_agent.TASK_MEMBERS + ("verification_context",))
 

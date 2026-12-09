@@ -326,8 +326,8 @@ class TheDeliveriesUseTheirExistingOrderedTeardown(ProviderCase):
         self.assertIn("self._removed(", source)
         self.assertNotIn("_torn_down", source)
         self.assertNotIn("_launch_ended", source)
-        self.assertIn("self._removed(",
-                      inspect.getsource(oci.OciAdapter.destroy))
+        self.assertIn("self._destroy_command(", inspect.getsource(oci.OciAdapter.destroy))
+        self.assertIn("self._removed(", inspect.getsource(oci.OciAdapter._destroy_command))
 
 
 class TheUntrustedResultDirectoryIsLeftExactlyWhereItIs(ProviderCase):

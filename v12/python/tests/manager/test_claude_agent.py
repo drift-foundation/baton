@@ -437,13 +437,13 @@ class ThePositiveTurnWritesTheDeclaredProposal(AdapterCase):
                          claude_agent.JOB_SELECTED_BOUND)
 
     def test_a_job_that_configured_nothing_is_not_an_operator_choice(self):
-        """The same NUMBER as the no-Job case and a different FACT: this
+        """The new Job default differs from the legacy no-Job fallback: this
         delivery resolved the boundary's preserved default, and saying an
         operator selected it would be this adapter inventing a decision."""
         self.worked(edits={"harness.py": "print('now covered')\n"},
                     seen=self.launched())
         self.assertEqual(self.result()["provider"]["seconds_bound"],
-                         claude_agent.PROVIDER_SECONDS)
+                         7200)
         self.assertEqual(self.result()["provider"]["seconds_bound_source"],
                          claude_agent.JOB_DEFAULT_BOUND)
 
@@ -468,13 +468,9 @@ class ThePositiveTurnWritesTheDeclaredProposal(AdapterCase):
         self.assertEqual(
             sorted(claude_agent._ORIGIN_SELECTION),
             sorted((execution_limits.JOB, execution_limits.COMPATIBILITY)))
-        # AND THE DEFAULT THIS MODULE KEEPS IS THE ONE THAT OWNER PRESERVES
-        # FOR IT. Two copies of a number that disagreed would make the
-        # no-Job answer and the Job-that-configured-nothing answer differ for
-        # a reason neither document explains.
-        self.assertEqual(
-            execution_limits.boundary_default("provider_turn"),
-            claude_agent.PROVIDER_SECONDS)
+        # LIM-1 preserves the legacy worker fallback while new Jobs pin 7200.
+        self.assertEqual(execution_limits.boundary_default("provider_turn"), 7200)
+        self.assertEqual(claude_agent.PROVIDER_SECONDS, 3600)
 
     def test_the_staged_source_is_never_written(self):
         """The read-only input is the evidence the result is measured against.
@@ -2667,7 +2663,7 @@ class ThePreparedLineTurnCommitsAndDeclaresItsObjects(LineCase):
         self.worked(edits={"harness.py": "print('now covered')\n"},
                     seen=self.launched())
         self.assertEqual(self.result()["provider"]["seconds_bound"],
-                         claude_agent.PROVIDER_SECONDS)
+                         7200)
         self.assertEqual(self.result()["provider"]["seconds_bound_source"],
                          claude_agent.JOB_DEFAULT_BOUND)
 
@@ -3462,7 +3458,7 @@ class TheReviewTurnAuthorsAVerdictItDidNotDecide(ReviewCase):
         self.reviewed(seen=self.launched())
         held = json.loads(self.read(self.logs(claude_agent.REVIEW_LOG)))
         self.assertEqual(held["provider"]["seconds_bound"],
-                         claude_agent.PROVIDER_SECONDS)
+                         7200)
         self.assertEqual(held["provider"]["seconds_bound_source"],
                          claude_agent.JOB_DEFAULT_BOUND)
 
