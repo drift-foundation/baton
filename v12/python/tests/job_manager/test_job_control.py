@@ -1019,11 +1019,11 @@ class TheTemplatePath(unittest.TestCase):
         del edited["control"]
         with self.assertRaises(ContractRefusal):
             templates.submission_for_admission(edited)
-        # AND NO SELECTION IS EXACTLY THE DOCUMENT IT ALWAYS WAS.
+        # No control selection still carries the generation-3 resource pins.
         plain = templates.resolve(t.request(), configuration=t.configuration())
         self.assertNotIn("control", plain)
         self.assertEqual(plain["submission"]["schema"],
-                         documents.SUBMISSION_SCHEMAS[0])
+                         documents.SUBMISSION_SCHEMA)
         with self.assertRaises(ContractRefusal):
             templates.resolve(t.request(control={"profile": "documentation/9"}),
                               configuration=t.configuration())
@@ -1229,13 +1229,13 @@ class ProfileAdmissionRegression(unittest.TestCase):
                     job_id = first["job_id"]
                     self.assertEqual(case.created(request=request), first)
                     stored = submission.execution_limits_of(case.jobs, job_id)
-                    self.assertEqual(stored["compatibility_generation"], 2)
+                    self.assertEqual(stored["compatibility_generation"], 3)
                     context = submission.job_execution_context(case.jobs, job_id, attempt_id="probe",
                         runtime_input_digest=c.INPUT, runtime_policy_digest=c.POLICY)
                     expected = {"provider_turn": seconds, "ordinary_verification": 900,
                                 "integration_verification": 1800, "host_verification": 300}
                     self.assertEqual({k: v["seconds"] for k, v in context["execution_limits"]["boundaries"].items()}, expected)
-                    self.assertEqual(context["execution_limits"], execution_limits.resolved(stored["requested"], 2))
+                    self.assertEqual(context["execution_limits"], execution_limits.resolved(stored["requested"], 3))
                     if profile:
                         control = job_control.control_of(case.jobs, job_id)
                         self.assertEqual(control["resolved"], job_control.resolved(profile))

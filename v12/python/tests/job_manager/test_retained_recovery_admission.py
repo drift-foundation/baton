@@ -632,7 +632,7 @@ class TheOwnerReadsTheItemAndTheApprovalAdmitsOneSuccessor(RecoveryCase):
         job_id = successor["job_id"]
         self.assertEqual(job_id, "recovery-D1")
         # Read the admitted limits, not only the recovery policy's stated bounds.
-        self.assertEqual(submission.execution_limits_of(self.jobs, job_id)["compatibility_generation"], 2)
+        self.assertEqual(submission.execution_limits_of(self.jobs, job_id)["compatibility_generation"], 3)
         self.assertEqual({boundary: submission.boundary_seconds(self.jobs, job_id, boundary)
                           for boundary in ("provider_turn", "ordinary_verification", "integration_verification", "host_verification")},
                          {"provider_turn": 3600, "ordinary_verification": 900,

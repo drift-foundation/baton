@@ -732,3 +732,24 @@ before/after source identities beside the console log. The new module
 `tests.tools.test_generation_conclude` is registered once in `tools-pure`;
 `job_manager` is also affected by the scheduler correction. Use focused
 `just test-one` for touched modules; existing expectations are unchanged.
+
+### Main test cleanup: job manager, authority and packaged creation
+
+`sh v12/python/verify-clean-job-manager.sh` runs the exact distinct failed,
+erroring and unaccounted IDs from the admitted base's three group ledgers,
+plus focused regressions for recovery response delivery and the source scan.
+It uses ambient `python3`, two workers, real disposable stores/Git and simulated
+engine/provider boundaries. It fails on failures, errors, skips, missing IDs,
+child failure or source drift. Set `BATON_CLEAN_JOB_MANAGER_SUMMARY` to retain
+its JSON ledger beside the console log; the ledger includes both source identities.
+
+The packaged test additionally requires an actual built runtime. Run the complete
+gate with `BATON_V12_STACK_DISTRO=/absolute/built/distro` and
+`BATON_CLEAN_JOB_MANAGER_PACKAGED_REQUIRED=1`. Without a distro selection the
+portable gate explicitly reports that ID as an environment prerequisite, outside
+its passing coverage; it does not run or claim packaged coverage. With the required
+flag, an absent selection fails immediately. A selected missing/invalid bundle
+fails the test. Build with `just build /absolute/scratch/build` from `v12/`;
+PyInstaller requires `objdump`, `objcopy` and the Python shared library on Linux.
+Use executable disk-backed `TMPDIR` for just's shebang recipes. These prerequisites
+are required gates, never additions to `OPTIONAL_SKIPS`.
