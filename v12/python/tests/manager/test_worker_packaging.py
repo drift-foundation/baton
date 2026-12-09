@@ -288,7 +288,12 @@ assert "codex" in provider_policy.MANAGED
 
     def test_the_verifier_recipe_layers_import_the_provider_free_programs(self):
         root = self.staged("Dockerfile.verifier")
-        self.proving(root, "import environment, verifier_idle, verifier_prepare, verifier_probe")
+        # PID 1 intentionally loops at module scope, and preparation resolves
+        # its probe from the image's fixed /opt/baton path. Compile those
+        # entrypoints without starting a verifier or preparing a workspace.
+        for name in ("verifier_idle.py", "verifier_prepare.py"):
+            compile((root / name).read_bytes(), name, "exec")
+        self.proving(root, "import environment, verifier_probe")
         self.assertFalse((root / "claude_agent.py").exists())
         self.assertFalse((root / "codex_agent.py").exists())
 
