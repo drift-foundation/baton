@@ -1082,7 +1082,9 @@ class TheGenerationAgreement(CreationCase):
                          5400)
         self.assertEqual(
             execution_limits_of(self.jobs, JOB)["requested"],
-            {"provider_turn_seconds": 5400})
+            {"provider_turn_seconds": 5400, "worker_resources": {
+                role: {"cpu_millis": 2000, "memory_bytes": 4294967296}
+                for role in ("implementation", "review")}})
 
     def test_a_creation_under_a_moved_default_is_honest_about_it(self):
         """THE RESOLUTION IS COMPOSED AND CONSUMED INSIDE ONE OPERATION.
@@ -1233,7 +1235,7 @@ class TheRetryContractIsPreserved(CreationCase):
         stored = json.loads(submission_of(self.jobs,
                                           f"sub-{JOB}")["document"])
         self.assertEqual(sorted(stored["jobs"][0]),
-                         sorted(documents.JOB_MEMBERS))
+                         sorted((*documents.JOB_MEMBERS, "execution_limits")))
 
     def test_the_legacy_hand_authored_submission_still_records(self):
         recorded = submit(self.jobs, submission())

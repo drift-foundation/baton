@@ -238,7 +238,8 @@ class ProductionLaunch(SingleWorkerCase):
         self.assertIsNotNone(token.get('permission'))
         self.assertEqual(token['container'], engine.runtime_id)
         self.assertEqual(token['permission']['started_at'], held['started_at'])
-        self.assertEqual(token['permission']['policy']['execution_limits']['requested'], self.submission['jobs'][0]['execution_limits'])
+        self.assertEqual(token['permission']['policy']['execution_limits']['requested'], dict(self.submission['jobs'][0]['execution_limits'],
+            worker_resources={'implementation': {'cpu_millis': 2000, 'memory_bytes': 4294967296}}))
         self.assertTrue(tokens.effects_permitted(control, token))
         clock = Clock()
         clock.origin = enforcement.instant(held['started_at'])

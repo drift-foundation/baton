@@ -3381,3 +3381,73 @@ class ManagedFailureRetainedExecution(ManagedRetainedExecution):
                 "content": content, "result_id": document["result_id"], "payload": payload}
 
 from tests.job_manager.fixtures import admitted_submit
+
+
+class RecoveredResponseEvidence(unittest.TestCase):
+    """Reader unit checks; the composed recovery cases above prove real owners."""
+
+    def setUp(self):
+        from unittest import mock
+        from baton_v12 import worker_response
+        from baton_v12.worker_manager import review_response, review_cycles
+        self.response_reader = review_response
+        self.room = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.raw = b'retained failed-producer evidence\x00\xff'
+        files = {'attachments/check.log': self.raw, 'response.json': json.dumps({
+            'schema': worker_response.SCHEMA, 'outcome': 'proposal', 'body': {},
+            'attachments': ['attachments/check.log']}).encode()}
+        claim = worker_response.manifest(files)
+        evidence = []
+        for index, (name, raw) in enumerate(sorted(files.items())):
+            path = self.room / str(index)
+            path.write_bytes(raw)
+            evidence.append({'artifact': {'artifact_id': f'producer:response-{index}',
+                'bytes': len(raw), 'content_digest': claim[name], 'locator': path.as_uri()}})
+        self.checkpoint = {'writer_id': 'writer', 'state': 'frozen',
+                           'fence': {'intent': {'kind': review_cycles.RECOVERY_FENCE_KIND}}}
+        self.writer = {'runtime_attempt_id': 'producer', 'state': 'revoked', 'revocation_reason': 'released'}
+        self.frozen = {'result_id': 'original', 'manifest_digest': 'original-manifest', 'disposition': 'unable'}
+        self.result = {'result_id': 'original', 'outputs': [{'result_metadata': {worker_response.SCHEMA: claim}}],
+                       'evidence': evidence}
+        for owner, name, value in ((review_response.review_cycles, 'checkpoint_of', self.checkpoint),
+                                  (review_response.review_cycles, 'writer_of', self.writer),
+                                  (review_response.output, 'frozen_output_of', self.frozen),
+                                  (review_response.manifests, 'load_manifest', self.result)):
+            self.enterContext(mock.patch.object(owner, name, return_value=value))
+
+    def test_failed_recovered_checkpoint_delivers_exact_original_sealed_evidence(self):
+        delivered = self.response_reader.files_for(None, 'checkpoint')
+        document = json.loads(delivered[self.response_reader.DOCUMENT])
+        self.assertEqual(document['producer_attempt'], 'producer')
+        self.assertEqual(document['result_manifest_digest'], 'original-manifest')
+        item = document['files']['attachments/check.log']
+        self.assertEqual(delivered[pathlib.Path(item['path']).name], self.raw)
+        self.assertEqual(self.frozen['disposition'], 'unable')
+        (self.room / '0').write_bytes(b'changed')
+        with self.assertRaisesRegex(ContractRefusal, 'digest or size'):
+            self.response_reader.files_for(None, 'checkpoint')
+
+    def test_failed_attempt_without_frozen_fenced_recovery_still_refuses(self):
+        for field, value in (('state', 'preparing'), ('fence', None)):
+            with self.subTest(field=field):
+                prior = self.checkpoint[field]
+                self.checkpoint[field] = value
+                with self.assertRaisesRegex(ContractRefusal, 'completed producer'):
+                    self.response_reader.files_for(None, 'checkpoint')
+                self.checkpoint[field] = prior
+        self.writer['state'] = 'active'
+        with self.assertRaisesRegex(ContractRefusal, 'completed producer'):
+            self.response_reader.files_for(None, 'checkpoint')
+
+    def test_unpublished_recovery_has_no_sealed_response_and_no_fallback(self):
+        self.response_reader.output.frozen_output_of.return_value = None
+        self.assertEqual(self.response_reader.files_for(None, 'checkpoint'), {})
+        self.response_reader.manifests.load_manifest.assert_not_called()
+        self.checkpoint['fence'] = {'intent': {}}
+        with self.assertRaisesRegex(ContractRefusal, 'no frozen result'):
+            self.response_reader.files_for(None, 'checkpoint')
+
+    def test_recovered_checkpoint_does_not_waive_missing_claimed_evidence(self):
+        self.result['evidence'] = []
+        with self.assertRaisesRegex(ContractRefusal, 'missing or mismatched'):
+            self.response_reader.files_for(None, 'checkpoint')

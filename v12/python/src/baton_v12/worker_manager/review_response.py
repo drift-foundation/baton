@@ -51,6 +51,14 @@ def files_for(control, checkpoint_id):
     producer = writer['runtime_attempt_id']
     frozen = output.frozen_output_of(control, producer)
     if frozen is None:
+        # REC-9 can freeze a never-released producer after publication failed.
+        # checkpoint_of authenticates and binds this recovery fence. There is
+        # no original sealed response to deliver; do not read the mutable room
+        # or substitute the publication worker's response for the producer's.
+        fence = checkpoint.get('fence') or {}
+        if (checkpoint.get('state') == 'frozen'
+                and fence.get('intent', {}).get('kind') == review_cycles.RECOVERY_FENCE_KIND):
+            return {}
         refuse('checkpoint producer has no frozen result')
     result = manifests.load_manifest(control, frozen['manifest_digest'], 'resultManifest')
     if result is None or result['result_id'] != frozen['result_id']:
@@ -59,7 +67,14 @@ def files_for(control, checkpoint_id):
               if worker_response.SCHEMA in one.get('result_metadata', {})]
     if not claims:
         return {}
-    if len(claims) != 1 or frozen['disposition'] != 'completed':
+    # REC-8 explicitly checkpoints a released failed producer for review.
+    # That owner-validated checkpoint permits delivery of its sealed evidence,
+    # without promoting the failed execution to success. An ordinary failed
+    # attempt without that frozen, fenced checkpoint still refuses.
+    recovered = (checkpoint.get('state') == 'frozen' and checkpoint.get('fence') is not None
+                 and writer.get('state') == 'revoked'
+                 and writer.get('revocation_reason') in ('released', 'recovered'))
+    if len(claims) != 1 or (frozen['disposition'] != 'completed' and not recovered):
         refuse('expected one completed producer response')
     claim = claims[0]
     evidence = {one['artifact']['artifact_id']: one['artifact'] for one in result['evidence']}

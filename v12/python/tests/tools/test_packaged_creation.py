@@ -446,7 +446,9 @@ class TheFrozenCommandRefusesTruthfully(PackagedCreationCase):
         self.assertEqual(held["overrides"],
                          {"execution_limits": {"provider_turn_seconds": 120}})
         limits = held["execution_limits"]
-        self.assertEqual(limits["requested"], {"provider_turn_seconds": 120})
+        self.assertEqual(limits["requested"], {"provider_turn_seconds": 120,
+            "worker_resources": {role: {"cpu_millis": 2000, "memory_bytes": 4294967296}
+                                 for role in ("implementation", "review")}})
         turn = limits["boundaries"]["provider_turn"]
         self.assertEqual(turn["seconds"], 120)
         self.assertEqual(turn["origin"], "job")

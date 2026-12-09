@@ -16,6 +16,7 @@ process and container, which is a mechanism that enforces something.
 import ast
 import os
 import pathlib
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -63,6 +64,36 @@ IN_CONTAINER_DECLARATIONS = {
         "rootfs (v12/worker/Dockerfile.claude) and `claude_agent.LAYOUT_MARKER` "
         "reads; the manager composes the marker's content and never opens the path"),
 }
+
+# Exact v12 declarations/prose, not host filesystem access. Keep the path and
+# whole literal pinned: another module, changed value or use in a call is not
+# exempt. The older marker declaration has its stronger consumer check below.
+DECLARED_LITERALS = {
+    "job_manager/verification_profiles.py": {"/opt/baton/wheels"},
+    "provider_policy/__init__.py": {"/opt/baton/dogfood_entry.py", "/opt/baton/codex_entry.py",
+                                    "/opt/baton/research_submission.py"},
+    "worker_response.py": {"Before ending the turn, run `python3 /opt/baton/worker_response.py --check "},
+    "job_manager/publication_recovery.py": {
+        "W385695; work/records/2026/11/finding-v12-output-publication-recovery/FINDING.md: Consolidated owner selection — 2026-11-22"},
+}
+
+
+def _declared_literal(source, literal, text=None):
+    if literal not in DECLARED_LITERALS.get(source.relative_to(PACKAGE).as_posix(), set()):
+        return False
+    tree = ast.parse(source.read_text() if text is None else text)
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    matches = [node for node in ast.walk(tree) if isinstance(node, ast.Constant) and node.value == literal]
+    if len(matches) != 1:
+        return False
+    node = matches[0]
+    while node in parents:
+        node = parents[node]
+        if isinstance(node, (ast.Assign, ast.Return)):
+            return True
+        if not isinstance(node, (ast.Dict, ast.List, ast.Tuple, ast.BinOp)):
+            return False
+    return False
 
 
 def _declared_container_paths(source):
@@ -355,11 +386,26 @@ class Isolation(unittest.TestCase):
         for source in package_sources():
             declared = _declared_container_paths(source)
             for literal in _runtime_strings(source):
-                if literal in declared:
+                if literal in declared or _declared_literal(source, literal):
                     continue  # proved an in-container declaration below, not a reach
                 for word in forbidden:
                     with self.subTest(source=source.name, word=word):
-                        self.assertNotIn(word, literal)
+                        if word == "baton_work":
+                            # The v12 module baton_worker is not the v11
+                            # package baton_work; dotted and path imports are.
+                            self.assertIsNone(re.search(r"\bbaton_work\b", literal))
+                        else:
+                            self.assertNotIn(word, literal)
+
+    def test_declared_values_do_not_exempt_filesystem_calls_or_other_modules(self):
+        for name, literals in DECLARED_LITERALS.items():
+            source = PACKAGE / name
+            for literal in literals:
+                with self.subTest(source=name, literal=literal):
+                    self.assertTrue(_declared_literal(source, literal))
+                    self.assertFalse(_declared_literal(source, literal, f"value = open({literal!r})"))
+                    self.assertFalse(_declared_literal(source, literal, f"return_value = read({literal!r})"))
+                    self.assertFalse(_declared_literal(PACKAGE / "foreign.py", literal, f"value = {literal!r}"))
 
     def test_an_in_container_declaration_is_not_a_reach(self):
         """W384870 B5: `opt/baton` is forbidden because it is where a v11
