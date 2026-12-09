@@ -57,7 +57,7 @@ ABSENT = " — not in the current snapshot"
 
 LIST, DETAIL = "list", "detail"
 
-LIST_KEYS = " / search   L labels    ↑↓ select   Enter open   p project   a archive filter   n decision   r read now   q quit"
+LIST_KEYS = " / search   L labels    ↑↓ select   Enter open   p project   a archive filter   r read now   q quit"
 DETAIL_KEYS = " ↑↓ phase   Esc back   r read now   q quit"
 # When the selected phase has more lines than the screen: ↑↓ move through its
 # lines first and reach the neighbouring phase only at its first or last line.
@@ -265,14 +265,6 @@ def step(state, key, view, *, page=10, rows=None, columns=None):
             here = ids.index(state.job_id) if state.job_id in ids else state.job_at
             candidates = [identity for identity in hits if (ids.index(identity) > here if key == 'next' else ids.index(identity) < here)]
             chosen = (candidates[0] if candidates else hits[0]) if key == 'next' else (candidates[-1] if candidates else hits[-1])
-            return dataclasses.replace(state, job_id=chosen, job_at=ids.index(chosen))
-        if key == "next":
-            waiting = [one[0] for one in view.jobs if one[1]["headline"] == DECISION_NEEDED]
-            if not waiting:
-                return state
-            here = ids.index(state.job_id) if state.job_id in ids else state.job_at - 1
-            after = [job_id for job_id in ids[here + 1:] if job_id in waiting]
-            chosen = after[0] if after else waiting[0]      # one wrap to the top
             return dataclasses.replace(state, job_id=chosen, job_at=ids.index(chosen))
         if key == "open" and state.job_id is not None:
             return settle(dataclasses.replace(state, screen=DETAIL, stage_id=None,

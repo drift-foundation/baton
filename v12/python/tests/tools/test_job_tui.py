@@ -873,14 +873,15 @@ class Keys(Case):
         for key, expected in moves:
             session.key(key)
             self.assertEqual(session.state.job_id, expected, key)
-        # n: the next Job needing a decision, in snapshot order, wrapping once
-        for expected in ("job-b", "job-d", "job-b"):
+        # Without a committed search, n leaves selection in place.
+        for expected in ("job-a", "job-a", "job-a"):
             session.key("next")
             self.assertEqual(session.state.job_id, expected)
         before = session.state
         for unknown in (None, "x", "tab", 7):
             self.assertEqual(session.key(unknown), before)
         self.assertEqual(session.key("back"), before)             # nowhere to go back to on the list
+        session.key("down")
         session.key("open")
         self.assertEqual((session.state.screen, session.state.stage_id), ("detail", "job-b/implementation"))
         for key, expected in (("up", "job-b/implementation"), ("down", "job-b/review"), ("down", "job-b/review"),
@@ -901,7 +902,7 @@ class Keys(Case):
         read(one)
         for _ in range(2):
             one.key("next")
-            self.assertEqual(one.state.job_id, "job-b")
+            self.assertEqual(one.state.job_id, "job-a")
         none = self.session(document(queued_job("job-a"), queued_job("job-b")))
         read(none)
         self.assertEqual(none.key("next").job_id, "job-a")
@@ -1699,6 +1700,66 @@ class LargeSnapshots(unittest.TestCase):
             (b'G', b'large-job-0259'), (b'\n', b'evidence-15'), (refresh, b'UPDATED-TAIL')])
 
 
+class SearchNKey(Case):
+    def test_n_without_committed_search_keeps_selection_despite_visible_decisions(self):
+        session = self.session(document(queued_job('a'), held_job('b'), held_job('c')))
+        self.addCleanup(session.close)
+        read(session)
+        self.assertEqual(session.view.job('b')[1]['headline'], job_tui.DECISION_NEEDED)
+        for movement in ('home', 'down', 'end'):
+            session.key(movement)
+            before = session.state
+            for _ in range(3):
+                session.key(job_tui.key_name(ord('n')))
+                self.assertEqual(session.state, before)
+        session.key('search')
+        session.key('open')  # Committing an empty query is also inactive.
+        before = session.state
+        session.key(job_tui.key_name(ord('n')))
+        self.assertEqual(session.state, before)
+
+    def test_default_footer_has_no_decision_shortcut(self):
+        session = self.session(document(queued_job('a'), held_job('b')))
+        self.addCleanup(session.close)
+        read(session)
+        footer = self.painted(session, columns=300).lines[-1]
+        self.assertIn('/ search', footer)
+        self.assertNotIn('n decision', footer)
+        self.assertNotIn('n next', footer)
+
+    def test_curses_n_is_text_while_typing_or_editing_a_query(self):
+        import curses
+        from contextlib import ExitStack
+        from unittest import mock
+        session = self.session(document(queued_job('a'), held_job('b')))
+        self.addCleanup(session.close)
+        read(session)
+
+        def keys():
+            yield '/'
+            yield 'n'
+            self.assertEqual((session.state.draft, session.state.query, session.state.job_id), ('n', '', 'a'))
+            yield '\n'
+            self.assertEqual(session.state.query, 'n')
+            yield '/'
+            yield 'n'
+            self.assertEqual((session.state.draft, session.state.query, session.state.job_id), ('nn', 'n', 'a'))
+            yield '\x1b'
+            yield 'q'
+
+        screen = mock.Mock()
+        screen.getmaxyx.return_value = (24, 180)
+        screen.get_wch.side_effect = keys()
+        with ExitStack() as patches:
+            patches.enter_context(mock.patch.object(job_tui, 'Session', return_value=session))
+            patches.enter_context(mock.patch.object(session, 'due', return_value=False))
+            patches.enter_context(mock.patch.object(curses, 'initscr', return_value=screen))
+            for name in ('noecho', 'cbreak', 'curs_set', 'nocbreak', 'echo', 'endwin'):
+                patches.enter_context(mock.patch.object(curses, name))
+            self.assertEqual(job_tui.run('unused'), 0)
+        self.assertTrue(session.state.quit)
+
+
 class WorkSearch(unittest.TestCase):
     def setUp(self):
         from baton_v12.job_manager import project_views, work_views
@@ -1737,8 +1798,12 @@ class WorkSearch(unittest.TestCase):
         s.key('next')
         self.assertEqual(s.state.job_id[1], 'f86a9f41-W1039')
         self.assertIn('PARKED', '\n'.join(s.frame(10, 180).lines))
-        s.key('filter')
-        s.key('filter')
+        s.key(job_tui.key_name(ord('n')))
+        self.assertEqual(s.state.job_id, first)  # Forward wrap skips the hidden match.
+        s.key(job_tui.key_name(ord('p')))
+        self.assertEqual(s.state.job_id[1], 'f86a9f41-W1039')
+        s.key(job_tui.key_name(ord('p')))
+        s.key(job_tui.key_name(ord('p')))
         self.assertEqual(s.state.job_id, first)
         self.assertEqual(s.frame(10, 180).state.job_top, 0)
         s.key('filter')
@@ -1786,7 +1851,7 @@ class WorkSearch(unittest.TestCase):
         s.key('open')
         self.assertEqual(s.state.query, '')
 
-    def test_project_filter_recomputes_and_normal_next_binding_returns(self):
+    def test_project_filter_recomputes_and_clearing_search_disables_next(self):
         from baton_v12.job_manager import project_views
         self.doc['works'][40]['project_binding'] = dict(schema=project_views.SCHEMA, state='bound', project_id='other', team_id='team')
         self.fed.next = self.doc
@@ -1801,8 +1866,9 @@ class WorkSearch(unittest.TestCase):
             self.assertNotEqual(self.session.state.job_id[1], 'f86a9f41-W1040')
         self.session.key('back')
         self.session.filter(None)
+        before = self.session.state
         self.session.key('next')
-        self.assertEqual(self.session.state.job_id, 'not-a-work-uuid')
+        self.assertEqual(self.session.state, before)
 
     def test_terminal_search_entry_and_clear(self):
         # Real production dispatcher/curses input, isolated exported fixture.
@@ -2190,7 +2256,7 @@ class UppercaseJobStatus(Case):
                 self.assertEqual(seen(doc, job['job_id']), observed)
                 self.assertEqual(doc, before)
 
-    def test_filters_and_decision_navigation_use_original_identities(self):
+    def test_filters_and_selection_use_original_identities(self):
         jobs = [running_job('progress'), held_job('decision'), dict(held_job('archived'), archived=True)]
         for job in jobs:
             job['labels'] = ['focus']
@@ -2208,6 +2274,8 @@ class UppercaseJobStatus(Case):
         self.assertEqual(session.view.job('progress')[1]['headline'], 'IN PROGRESS')
         self.assertIn('PROGRESS', self.selected_line(session, columns=300))
         session.key('next')
+        self.assertEqual(session.state.job_id, 'progress')
+        session.key('down')
         self.assertEqual(session.state.job_id, 'decision')
         session.key('open')
         self.assertIn('DECISION NEEDED', self.painted(session, columns=300).lines[0])

@@ -487,8 +487,10 @@ python3 -m tools.job_tui --status "$DEST/state/status.json"      # the same prog
   identity, recorded facts, timing and requested model.
   The detail shows a phase's name before its role when it has one.
 - **Keys**: `↑`/`k` and `↓`/`j` move; `PgUp`, `PgDn`, `Home`, `End` jump;
-  `Enter` opens the selected Job; `Esc` goes back; `n` moves to the next Job
-  needing a decision; `r` reads the snapshot now; `q` or `Ctrl-C` quits.
+  `Enter` opens the selected Job; `Esc` goes back; `r` reads the snapshot now;
+  `q` or `Ctrl-C` quits. In the index, `/` edits a search and Enter commits it.
+  With a nonempty committed search, `n`/`p` navigate matching visible rows with
+  wraparound. Without one, `n` leaves selection in place; while editing, it is text.
 - **Selection** is the Job's or phase's identity and survives refresh. One that
   is no longer in the snapshot is shown as `… — not in the current snapshot`
   until you move.
