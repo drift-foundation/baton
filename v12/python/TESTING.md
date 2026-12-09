@@ -703,3 +703,18 @@ The new registered `tests.tools.test_review_response` module belongs to
 `tools-pure`; shared collector and review prompt coverage also touches
 `manager-pure`. Use `just test-one tests.tools.test_review_response` for the
 prepared-interpreter module check. Existing test expectations are unchanged.
+
+### Work prerequisite owner commands
+
+`sh v12/python/verify-work-prerequisites.sh` uses ambient `python3` and two
+workers to exercise the installed Work command dispatcher, real Authority and
+Job stores, replay/cycle/authentication refusals, display IDs, and removal of a
+no-nominated-Job dependency while the same scheduler stays running. Engine and
+provider boundaries are deterministic fixtures; no field services are changed.
+Set `BATON_WORK_PREREQUISITES_SUMMARY` to retain the accounting ledger with
+measured duration and before/after source identities; retain the log beside it.
+Coverage uses existing registered `tests.tools.test_parked_work_dependencies`
+and `tests.tools.test_stable_work_id` modules in `tools-pure`. Prepared focused
+verification is `just test-one tests.tools.test_parked_work_dependencies`.
+Existing expectations are unchanged; this command wrapper uses the existing
+scheduler refresh and does not change authority or scheduling semantics.
