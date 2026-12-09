@@ -1830,6 +1830,8 @@ class _SingleWorker:
                 self._published_task(roots["inputs"],
                                      name=self.workload_document_name,
                                      content=self.judgment_document)
+            for name, content in self._review_response_files(stage).items():
+                self._published_task(roots["inputs"], name=name, content=content)
             managed = self._managed_verification_document(stage)
             if managed is not None:
                 self._published_task(roots["inputs"], name="managed-verification.json", content=managed)
@@ -1883,6 +1885,8 @@ class _SingleWorker:
             self._proved_task(roots["inputs"],
                               name=self.workload_document_name,
                               content=self.judgment_document)
+        for name, content in self._review_response_files(stage).items():
+            self._proved_task(roots["inputs"], name=name, content=content)
         managed = self._managed_verification_document(stage)
         if managed is not None:
             self._proved_task(roots["inputs"], name="managed-verification.json", content=managed)
@@ -1898,6 +1902,10 @@ class _SingleWorker:
             self._proved_task(roots["inputs"], name=HANDOFF_DOCUMENT,
                               content=handoff)
         return held_input
+
+    def _review_response_files(self, stage):
+        compose = getattr(self.stage, "review_response_files_for", None)
+        return compose(stage) if compose is not None else {}
 
     def _managed_verification_document(self, stage):
         compose = getattr(self.stage, "managed_verification_document_for", None)
@@ -2726,6 +2734,7 @@ class _SingleWorker:
                                 if self.judgment_document is not None else ())
             + ((HANDOFF_DOCUMENT,)
                if self._handoff_document(stage) is not None else ())
+            + tuple(self._review_response_files(stage))
             + (("managed-verification.json",) if self._managed_verification_document(stage) is not None else ())
             + (("recovery-review.json",) if self._recovery_document(stage) is not None else ())
             + ((PUBLICATION_DOCUMENT,)

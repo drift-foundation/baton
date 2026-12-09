@@ -2,7 +2,7 @@
 import json
 import os
 import stat
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 
 ROOT = "/baton/out"
@@ -76,13 +76,18 @@ def _constant(value):
     raise Refusal("non-finite JSON number")
 
 
-def _attachment(parent, path, limit):
+def _attachment_parts(path):
     if type(path) is not str or len(path) > 512 or "\\" in path:
         raise Refusal("invalid attachment path")
     parts = path.split("/")
     if parts[0] != "attachments" or len(parts) < 2 or len(parts) > 16 or any(
             part in ("", ".", "..") or not part.isprintable() for part in parts):
         raise Refusal("expected a canonical relative path beneath attachments/")
+    return parts
+
+
+def _attachment(parent, path, limit):
+    parts = _attachment_parts(path)
     with ExitStack() as stack:
         for part in parts[:-1]:
             parent = stack.enter_context(opened(part, os.O_RDONLY | os.O_DIRECTORY, parent))
@@ -91,10 +96,24 @@ def _attachment(parent, path, limit):
 
 def collect(root, outcomes):
     """Read each named file once. Return the exact bytes used for validation and custody."""
+    return _collect(root, outcomes)
+
+
+def collect_retained(read, outcomes):
+    """Apply the same closed contract and bounds to manager-retained bytes.
+
+    read(name, limit) must return bounded bytes or raise Refusal. It is called
+    only for response.json and the canonical names that response declares.
+    """
+    return _collect("retained response", outcomes, read)
+
+
+def _collect(root, outcomes, read=None):
     files = {}
     try:
-        with opened(root, os.O_RDONLY | os.O_DIRECTORY) as parent:
-            raw = _bytes(parent, NAME, MAX_REPLY_RESPONSE if "reply" in outcomes else MAX_RESPONSE, retain_prefix=True)
+        with (opened(root, os.O_RDONLY | os.O_DIRECTORY) if read is None else nullcontext()) as parent:
+            limit = MAX_REPLY_RESPONSE if "reply" in outcomes else MAX_RESPONSE
+            raw = _bytes(parent, NAME, limit, retain_prefix=True) if read is None else read(NAME, limit)
             files[NAME] = raw
             decoded = raw.decode("utf-8")
             if not decoded.strip():
@@ -126,7 +145,11 @@ def collect(root, outcomes):
             remaining = MAX_TOTAL
             for index, path in enumerate(names):
                 try:
-                    data = _attachment(parent, path, min(MAX_FILE, remaining))
+                    if read is None:
+                        data = _attachment(parent, path, min(MAX_FILE, remaining))
+                    else:
+                        _attachment_parts(path)
+                        data = read(path, min(MAX_FILE, remaining))
                 except FileNotFoundError as error:
                     raise Refusal(f"attachments[{index}] supplied {path!r}: file is missing; write it beneath {root}/ or remove this reference", "attachment-missing") from error
                 except Refusal as error:

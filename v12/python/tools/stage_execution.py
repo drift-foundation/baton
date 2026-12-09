@@ -1545,6 +1545,14 @@ class StageComposition:
         return {"argv": list(decision["expected"]["producer_argv"]),
                 "command_seconds": publication_recovery.SELECTED_REVIEW_COMMAND_SECONDS}
 
+    def review_response_files_for(self, stage):
+        if self.role != "review":
+            return {}
+        from baton_v12.worker_manager import review_response
+        prepared = self._retained(stage)
+        attachment = review_cycles.review_of(self.deployment.control, prepared["attachment_id"])
+        return review_response.files_for(self.deployment.control, attachment["checkpoint_id"])
+
     def managed_verification_document_for(self, stage):
         if self.role != "review":
             return None
