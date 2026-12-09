@@ -2012,7 +2012,7 @@ class StageComposition:
         account = self.cancelled_unable(stage, context["disposition"])
         if account is not None:
             allocation = scheduler.allocation_of(deployment.jobs, attempt_id)
-            if (not allocation or allocation["allocation_state"] != "reserved"
+            if (not allocation or allocation["allocation_state"] not in ("reserved", "released")
                     or allocation["stage_id"] != stage["stage_id"] or allocation["episode"] != stage["episode"]):
                 _refuse("cancelled unable implementation requires its original reserved allocation")
             retired = review_driver.retire_held_unable(deployment.control, worker.port, context["adapter"],
@@ -5952,6 +5952,31 @@ class StageExecution:
         """
         if stage.get("kind") == "integration":
             return self.integrator.run(stage, job)
+        if self.deployment is not None and stage.get("kind") == "implementation" and stage.get("job_id"):
+            from baton_v12.job_manager import cancellation
+            from baton_v12.worker_manager import intake, model_attribution
+            jobs, control = self.deployment.jobs, self.deployment.control
+            fence = cancellation.fence_of(jobs, stage["job_id"])
+            registered = ending.ending_of(jobs, stage["stage_id"], stage["episode"])
+            intent = (registered or {}).get("intent")
+            if (intent and registered["settlement"] is None and intent["disposition"] == "unable"
+                    and cancellation.selected_attempt(fence, stage["stage_id"], stage["episode"], stage["attempt_id"])
+                    and model_attribution.held(model_attribution.assessment_of(control, stage["attempt_id"])) is not None
+                    and intake.owner_start_cleanup_of(control, attempt_id=stage["attempt_id"]) is not None):
+                # Older/interrupted owner settlements may have retained custody
+                # without ending the Authority assignment or releasing capacity.
+                # Reuse those owners before re-entering the failed line ending.
+                custody = self.settle_ended_attempt(stage=stage, retire_stopped=True)
+                runtime = attempt_runtime_of(control, stage["attempt_id"])
+                token = tokens.token_of(control, custody["token"]["domain"], custody["token"]["generation"])
+                if (runtime["execution_runtime"] != "destroyed" or runtime["cleanup"] != "retained"
+                        or not token["returned"] or token["execution"] != stage["attempt_id"]
+                        or token["container"] != runtime["runtime_id"] or runtime["assignment"] != intent["assignment"]):
+                    _refuse("cancelled unable retirement requires its exact settled custody and returned token")
+                allocation = allocation_of(jobs, stage["attempt_id"])
+                released = self.release_settled_assignment(allocation["worker_id"], runtime["assignment"], "cancel-held-unable:" + stage["attempt_id"])
+                scheduler.confirm_settlement(jobs, stage["attempt_id"], runtime["assignment"], released)
+                scheduler.release_settled(jobs, stage["attempt_id"], "cleanup-retained")
         if self.deployment is not None and stage.get("kind") in ("review", "design-review") and stage.get("job_id"):
             from baton_v12.job_manager import cancellation
             jobs, control = self.deployment.jobs, self.deployment.control

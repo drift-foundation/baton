@@ -274,7 +274,7 @@ def unable_workspace_token(control, attempt):
 
 
 @contextmanager
-def verified_unable_writer(control, port, adapter, profile, writer_id, *, reason, retained_head=None):
+def verified_unable_writer(control, port, adapter, profile, writer_id, *, reason, retained_head=None, settled=False):
     """Remove only the stopped, token-bound runtime. Keep the token through writer exclusion."""
     from . import attempts, intake, review_cycles
     writer = review_cycles.writer_of(control, writer_id)
@@ -285,7 +285,18 @@ def verified_unable_writer(control, port, adapter, profile, writer_id, *, reason
             or line["state"] != "writing" or writer["based_checkpoint_id"] != line["current_checkpoint_id"]):
         refuse("the retained unable attempt no longer owns its original implementation line")
     token = unable_workspace_token(control, attempt)
-    if token["returned"] or token["revoked"]:
+    if settled:
+        custody = intake.owner_start_cleanup_of(control, attempt_id=attempt)
+        from . import tokens
+        if (custody is None or row["execution_runtime"] != "destroyed" or row["cleanup"] != "retained"
+                or not token["returned"] or token["activating"]
+                or any(custody["token"][key] != token[key] for key in custody["token"])
+                or tokens.outstanding(control, token["domain"])):
+            refuse("settled unable retirement requires exact returned custody without a successor reservation")
+        expected = attempts._fixed_assignment(row)
+        if port.participant != expected["participant"] or port.assignment_of(expected["work_ref"]["work_id"], expected["work_ref"]["authority_uuid"]) is not None:
+            refuse("settled unable retirement requires an ended assignment without a successor")
+    elif token["returned"] or token["revoked"]:
         from . import tokens
         if (row["execution_runtime"] != "destroyed" or row["cleanup"] != "pending"
                 or not (token["expired"] and token["revoked"] and token["returned"])
@@ -314,7 +325,7 @@ def verified_unable_writer(control, port, adapter, profile, writer_id, *, reason
         refuse("unable implementation line differs from its entry head")
     active = _retiring.set((control, attempt))
     try:
-        if row["execution_runtime"] == "destroyed":
+        if row["execution_runtime"] == "destroyed" and not settled:
             attempts.finalize_quiescent_assignment(control, port, attempt_id=attempt, reason=reason)
         yield
     finally:

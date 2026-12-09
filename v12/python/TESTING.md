@@ -592,3 +592,17 @@ ambient credential and requires no live provider, engine or network. Set
 Prepared-interpreter comparison coverage belongs to `manager-pure` and
 `tools-pure`; run each with an explicit worker count of two. Live subscription
 refresh remains an owner check after rollout.
+
+
+### Held unable retirement
+
+`sh v12/python/verify-held-unable-retirement.sh` exercises the D-l implementation
+7200-second deadline / empty stdout / retained commit shape and the review 401 /
+missing response / owner settlement / fresh review shape. Providers and engine
+observations are deterministic simulations; custody, stores, Git, owner Start,
+retirement and review are real product paths. The gate also covers the existing
+retained-proposal safety and restart cases and status priority. Its new module is
+registered once in `tools-pure`. Affected groups: `tools-pure`, `manager-pure` and
+`job_manager`; use two workers and run base and candidate sequentially. Set
+`BATON_HELD_UNABLE_SUMMARY` to retain the ledger and before/after source identities.
+No live provider, engine or field mutation is selected.

@@ -1460,3 +1460,47 @@ Use the installed manager's thread commands with the same `--instance` and `--jo
     manager thread answer --instance INSTANCE --job JOB --request REQUEST --phase STAGE --checkpoint CHECKPOINT --standing --body 'Decision and standing rule'
 
 Repeat `--supersedes` for multiple earlier rulings. The thread read lists their message IDs, text and current status under `rulings`. A standalone ruling has no scheduling effect. A plain targeted answer retains its original scope. Use the same operation key and operands to retry a standalone ruling.
+
+
+## Held unable attempts
+
+An answered `unable` attempt can retain an attribution hold after its provider
+failed. This is failed evidence, not a candidate or review verdict. Inspect the
+exact Job, phase and attempt in status before choosing either path below. Use
+the installed executable and instance selector for that deployment.
+
+To abandon the Job, the existing owner cancellation is sufficient:
+
+```sh
+baton-v12-stack manager cancel-job --instance /absolute/instance.json --job JOB --reason 'abandon failed attempt'
+```
+
+The serving manager finishes retirement when exact custody, retained output,
+runtime cessation and writer exclusion are proven. This also works when
+`settle-attempt` already retained cleanup and released the allocation. Retained
+commits and prior review history stay preserved; cancellation publishes nothing.
+The cancellation report must reach `shutdown: complete`; unresolved proof keeps
+its specific refusal visible. A completed cancellation no longer asks the owner
+to resolve the historical unable attribution hold. Dependent admission cannot
+mistake this cancellation for a successful implementation or accepted review.
+
+To retry a failed review, first settle its exact stopped execution, then explicitly
+start the review again on the same Job:
+
+```sh
+baton-v12-stack manager settle-attempt --instance /absolute/instance.json --job JOB --phase review --attempt ATTEMPT --operation settle-review-1
+baton-v12-stack manager start-phase --instance /absolute/instance.json --job JOB --phase review --operation retry-review-1
+```
+
+Settlement requires an exited or absent exact runtime; it does not stop a running
+provider. It preserves the unable result and attribution failure and releases
+execution capacity. It does not retry or accept the review. `start-phase` creates
+one fresh attempt on the retained candidate with the configured independent
+reviewer. It preserves prior rounds, verdicts and the Job's clocks. Existing
+cancellation, deadline, final-disposition, provider and writer-safety gates still
+apply. Reuse the same operation and operands after a lost reply: both owner
+operations replay safely. No new recovery verb or field deployment is required.
+
+Portable deterministic coverage: `sh v12/python/verify-held-unable-retirement.sh`.
+The provider-deadline/authentication fault-classification alternative is a proposal
+in DESIGN, not an installed behavior change.

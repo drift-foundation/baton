@@ -92,6 +92,8 @@ def _job_headline(job, phases):
     cancelled = type(job.get("cancellation")) is dict and job["cancellation"].get("shutdown") == "complete"
 
     def failed(stage, phase):
+        if _retired_cancelled_hold(stage, job):
+            return False
         if phase["state"] != "exceptional":
             return False
         removal = settled_removal(stage)
@@ -121,8 +123,8 @@ def _job_headline(job, phases):
         return ("DECISION NEEDED", reason) if pending else ("ANSWER RECORDED", reason + "; awaiting delivery")
     for stage, phase in zip(stages, phases):
         hold = _owner_hold(stage)
-        if hold and phase["live_attempt"] and phase["state"] not in ("completed", "changes-requested") and not _owner_decision(stage, job):
-            return "DECISION NEEDED", phase["stage_id"] + ": " + hold + "; owner action needed"
+        if hold and not _retired_cancelled_hold(stage, job) and phase["live_attempt"] and phase["state"] not in ("completed", "changes-requested") and not _owner_decision(stage, job):
+            return "DECISION NEEDED", phase["stage_id"] + ": " + hold + "; " + _hold_action(stage)
     if type(job.get("cancellation")) is dict:
         # W386732: A CANCELLATION IS CANCELLED ONLY ONCE ITS SHUTDOWN IS COMPLETE. The published report's own
         # `shutdown` decides: `complete` means every target settled (M386700 after settlement: implementation
@@ -862,6 +864,39 @@ def _owner_hold(stage):
     return None
 
 
+
+
+def _retired_cancelled_hold(stage, job):
+    runtime = _mapping(stage.get("runtime"))
+    allocation = _mapping(stage.get("allocation"))
+    diagnostic = _diagnostic(stage, stage.get("attempt_id"))
+    declaration = _mapping(diagnostic.get("worker_declaration"))
+    return (bool(_owner_hold(stage)) and stage.get("state") == "exceptional"
+            and _mapping(job.get("cancellation")).get("shutdown") == "complete"
+            and runtime.get("execution_runtime") == "destroyed"
+            and allocation.get("allocation_state") == "released"
+            and allocation.get("assignment_id") == stage.get("attempt_id")
+            and _declared_fact(declaration, "disposition") == "unable")
+
+
+def _hold_action(stage):
+    """Name supported owner operations without treating settlement as acceptance."""
+    declaration = _mapping(_diagnostic(stage, stage.get("attempt_id")).get("worker_declaration"))
+    if _declared_fact(declaration, "disposition") != "unable":
+        return "owner action needed"
+    allocation = _mapping(stage.get("allocation"))
+    settlement = _mapping(stage.get("settlement"))
+    if (stage.get("kind") in ("review", "design-review")
+            and settlement.get("attempt_id") == stage.get("attempt_id")
+            and settlement.get("episode") == stage.get("episode")
+            and settlement.get("worker_id") == allocation.get("worker_id")
+            and allocation.get("assignment_id") == stage.get("attempt_id")
+            and _mapping(stage.get("runtime")).get("execution_runtime") == "destroyed"
+            and allocation.get("allocation_state") == "released"):
+        return "runtime settled; owner start-phase can request a fresh review of the same candidate (admission gates still apply)"
+    return "owner cancel-job retires this result; to retry, settle-attempt then start-phase (admission gates still apply)"
+
+
 def review_report_sentence(observation):
     """Unknown evidence never supplies a sentence; historical evidence is classified upstream."""
     if not isinstance(observation, dict) or observation.get("known") is not True:
@@ -1027,7 +1062,7 @@ def _ordinary_reason(stage, state):
               if stage.get("kind") == "review" and state == "answering" else "")
     hold = _owner_hold(stage)
     if hold:
-        return "held: " + hold + "; owner action needed" + ("; " + report if report else "")
+        return "held: " + hold + "; " + _hold_action(stage) + ("; " + report if report else "")
     if report:
         return report
     if stage.get("kind") == "review" and state == "answering" and _declared_fact(

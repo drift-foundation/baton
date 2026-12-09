@@ -35,11 +35,15 @@ class RetainedProposalCancellation(unittest.TestCase):
         scenario(case, incomplete=True)
 
 
-def scenario(self, *, safety=False, incomplete=False):
+def scenario(self, *, safety=False, incomplete=False, owner_settled=False, interrupted_settlement=False):
     from baton_v12.job_manager import cancellation, ending, scheduler, status, JobStore
     from baton_v12.worker_manager import frozen_output_of, intake, review_cycles, attempts, tokens, ControlStore
     from tools import stage_execution
 
+    # Pin the field provider deadline in the admitted Job, then assert the
+    # actual invocation receives it; a TimeoutExpired label alone is not proof.
+    self.submission["schema"] = "baton.v12.job-submission/2"
+    self.submission["jobs"][0]["execution_limits"] = {"provider_turn_seconds": 7200}
     # A second Job is deliberately dependency-blocked throughout this scenario.
     from baton_v12.job_manager import submission
     self.submission["jobs"].append(fixtures.job("job-b", stages=[fixtures.stage(work_id=fixtures.WORK_C,
@@ -64,10 +68,11 @@ def scenario(self, *, safety=False, incomplete=False):
         run = original(**kwargs)
         def invoke(argv, **opts):
             if argv[:2] == ["codex", "exec"]:
+                self.assertEqual(opts["timeout"], 7200)
                 self.invocations.append(list(argv))
                 self.write(os.path.join(opts["cwd"], "harness.py"), "print('partial timeout edit')\n")
                 os.write(opts["stderr"], b"timeout (synthetic)\n")
-                raise subprocess.TimeoutExpired(argv, 3600)
+                raise subprocess.TimeoutExpired(argv, 7200)
             return run(argv, **opts)
         return invoke
 
@@ -90,6 +95,7 @@ def scenario(self, *, safety=False, incomplete=False):
     diagnostic = Path(selected["logs_root"], attempt, "provider.stderr.log")
     failure = diagnostic.read_bytes()
     self.assertIn(b"timeout (synthetic)", failure)
+    self.assertEqual(Path(selected["logs_root"], attempt, "provider.stdout.log").read_bytes(), b"")
     account = model_attribution.assessment_of(control, attempt)
     self.assertEqual(account["cause"], "model-attribution-invalid")
     frozen = frozen_output_of(control, attempt)
@@ -139,6 +145,73 @@ def scenario(self, *, safety=False, incomplete=False):
             engine_run=self.engine, credential_provider=lambda *args: self.fail("unexpected new credential request"),
             clock=lambda: fixtures.NOW, checkout=self.checkout)
         self.addCleanup(composed.close)
+    if owner_settled:
+        # D-l: the owner has already settled absence/custody and returned the
+        # token before cancellation is resumed. The failed writer is still
+        # active and its retained head must never become a publication.
+        from baton_v12.job_manager import owner_settlement
+        uncertain = False
+        operands = dict(job_id=job_id, phase="implementation", attempt_id=attempt, operation_id="field-settlement")
+        def settle_owner():
+            return owner_settlement.settle(job, control, composed, operands,
+                {"participant": "fixture-owner", "authority_uuid": self.config["authority_uuid"]}, {"fixture": "D-l"})
+        if interrupted_settlement:
+            from baton_v12.contracts import ContractRefusal
+            with mock.patch.object(composed, "release_settled_assignment", side_effect=ContractRefusal("unavailable", "transport", "settlement interrupted after retained custody")):
+                with self.assertRaisesRegex(ContractRefusal, "settlement interrupted"):
+                    settle_owner()
+            self.assertEqual(scheduler.allocation_of(job, attempt)["allocation_state"], "reserved")
+        else:
+            settled_owner = settle_owner()
+            self.assertEqual(settled_owner["allocation"]["allocation_state"], "released")
+        self.assertEqual(attempts.attempt_runtime_of(control, attempt)["cleanup"], "retained")
+        self.assertEqual(review_cycles.writer_of(control, writer)["state"], "active")
+        restart()
+        from baton_v12.worker_manager import answered_recovery
+        original_token = answered_recovery.unable_workspace_token
+        for changes in ({"returned": False}, {"container": "foreign-runtime"}, {"activating": True}):
+            with mock.patch.object(answered_recovery, "unable_workspace_token", side_effect=lambda control, identity: dict(original_token(control, identity), **changes)):
+                report = sweep(job, composed, now=fixtures.NOW)
+            self.assertIn("settled unable retirement requires exact returned custody", str(report["spoken"]))
+            self.assertEqual(review_cycles.writer_of(control, writer)["state"], "active")
+            self.assertIsNone(ending.settlement_of(job, alloc["stage_id"], alloc["episode"]))
+        # A lost reply after the writer retirement commits must replay without
+        # recancelling an already-ended Authority assignment.
+        retire = review_cycles.retire_settled_unable_writer
+        from baton_v12.contracts import ContractRefusal
+        def lost_reply(*args, **kwargs):
+            retire(*args, **kwargs)
+            raise ContractRefusal("unavailable", "transport", "lost settled retirement reply")
+        with mock.patch.object(review_cycles, "retire_settled_unable_writer", side_effect=lost_reply):
+            report = sweep(job, composed, now=fixtures.NOW)
+        self.assertIn("lost settled retirement reply", str(report["spoken"]))
+        self.assertEqual(review_cycles.writer_of(control, writer)["state"], "revoked")
+        restart()
+        for _ in range(3):
+            report = sweep(job, composed, now=fixtures.NOW)
+        self.assertIsNotNone(ending.settlement_of(job, alloc["stage_id"], alloc["episode"]), report)
+        self.assertEqual(cancel_status()["shutdown"], "complete")
+        self.assertEqual(review_cycles.writer_of(control, writer)["state"], "revoked")
+        self.assertEqual(scheduler.allocation_of(job, attempt)["allocation_state"], "released")
+        line = review_cycles.line_of(control, verdict["line_id"])
+        self.assertEqual(line["current_checkpoint_id"], verdict["checkpoint_id"])
+        self.assertEqual(self.worker_of(composed, "implementation").stage.deployment.profile.head_of(line["line_path"]), claim["head"])
+        from baton_v12.integration import driver
+        self.assertIsNone(driver.publication_for_attempt(control, attempt_id=attempt))
+        from tools import job_observation
+        view = status(job, composed, observed_at=fixtures.NOW)["jobs"][0]
+        self.assertEqual(job_observation.job_view({'observed_at': fixtures.NOW}, view)["headline"], "CANCELLED")
+        self.assertEqual(model_attribution.assessment_of(control, attempt), account)
+        self.assertEqual(intake.intake_receipt_of(control, attempt), receipt)
+        self.assertEqual({a["custody_locator"]: {str(p.relative_to(a["custody_locator"][7:])): p.read_bytes()
+            for p in Path(a["custody_locator"][7:]).rglob("*") if p.is_file()} for a in receipt["artifacts"]}, artifact_bytes)
+        original_settlement = ending.settlement_of(job, alloc["stage_id"], alloc["episode"])
+        restart()
+        sweep(job, composed, now=fixtures.NOW)
+        self.assertEqual(ending.settlement_of(job, alloc["stage_id"], alloc["episode"]), original_settlement)
+        self.assertEqual(self.engine.starts, starts)
+        self.assertEqual(self.invocations, turns)
+        return
     restart()
     for _ in range(2):
         report = sweep(job, composed, now=fixtures.NOW)

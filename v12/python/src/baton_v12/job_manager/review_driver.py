@@ -724,6 +724,16 @@ def retire_held_unable(control, port, adapter, *, attempt_id, terminal, writer_i
     if writer is None or writer["writer_id"] != writer_id:
         _refuse("cancellation does not own this implementation writer")
     _profile_of_the_line(control, profile, writer["line_id"])
+    settled_custody = intake.owner_start_cleanup_of(control, attempt_id=attempt_id)
+    if settled_custody is not None:
+        if writer["state"] == "active":
+            with answered_recovery.verified_unable_writer(control, port, adapter, profile, writer_id,
+                    reason=_NO_CANDIDATE, retained_head=retained_head, settled=True):
+                released = review_cycles.retire_settled_unable_writer(control, writer_id=writer_id, generation=generation)
+        else:
+            released = review_cycles.retire_settled_unable_writer(control, writer_id=writer_id, generation=generation)
+        return {"attempt_id": attempt_id, "result_id": frozen["result_id"], "manifest_digest": frozen["manifest_digest"],
+                "receipt_digest": receipt["receipt_digest"], "released": released, "outcome": "cancelled"}
     if writer["state"] == "active":
         with answered_recovery.verified_unable_writer(control, port, adapter, profile, writer_id, reason=_NO_CANDIDATE, retained_head=retained_head):
             released = review_cycles.release_writer(control, writer_id=writer_id, generation=generation,
