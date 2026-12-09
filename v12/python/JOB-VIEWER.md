@@ -364,7 +364,20 @@ Valid invocation durations remain `running Ns` or `provider ran Ns`.
 The position words are **planned**, **ready**, **admitted**, **in progress**,
 **waiting for an answer**, **answered — held**, **changes requested**, and
 **done**. Execution states without admission read **unknown (reported state:
-state)**. **Failed** denotes an exceptional ending; **stopping (state)** denotes
+state)**. **in progress** additionally requires positive running evidence for
+the current attempt: its runtime axis observed alive (`running`,
+`cancel-requested`, `stopping`). An observed agent exit (`quiescent`,
+`destroyed`, `absent`) — status zero, nonzero or a signal — reads
+**agent exited**, and a stale running/answering phase state cannot override it; the
+reason carries `agent exit observed; …` with the recorded outstanding refusal
+of the owed act when one is published. `not-started`, `start-requested`,
+`uncertain` and a missing observation are neither progress nor an exit: the
+row reads **not confirmed running** and the reason `agent not confirmed
+running; runtime <axis>` (W306793). At the Job level, PROGRESS is shown only
+while some current attempt is confirmed running; with none, an observed exit
+holds the Job BLOCKED with its sentence below the headline, an unconfirmed
+runtime reads UNKNOWN with that phase's sentence, and exit zero alone never
+marks a Job DONE. **Failed** denotes an exceptional ending; **stopping (state)** denotes
 a stop request or order with cessation unconfirmed; **stopped** requires recorded
 cessation; **cancelled before start** requires the exact attempt's
 `fenced-unstarted` target. Cancellation of the Job remains a separate line.
@@ -381,7 +394,8 @@ BLOCKED, with that review's `Review held: …` sentence below the headline, and
 the phase row reads `held`. That hold outlasts its runtime: once the attempt
 stops, the row reads `stopped` and the Job stays BLOCKED with the same sentence.
 A review still answering with no frozen result is
-in progress, because its verification may still be running.
+in progress while its runtime is confirmed running, because its verification
+may still be running.
 Phase rows still show the stopped attempt, active worker or named dependency.
 A closed gate on an unidentified dependency leaves the Job headline unknown.
 An attempt removed by `settlement-remove` reads `stopped` and is never dispatched

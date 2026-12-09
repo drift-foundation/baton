@@ -65,7 +65,8 @@ def running_job(job_id):
          "attempt_id": attempt, "episode": 1, "gates": [],
          "episodes": [{"episode": 1, "attempt_id": attempt}],
          "allocation": {"episode": 1, "assignment_id": attempt},
-         "runtime": {"activity": {"attempt_id": attempt, "bytes_observed": 0, "observed_at": NOW}},
+         "runtime": {"execution_runtime": "running",
+                     "activity": {"attempt_id": attempt, "bytes_observed": 0, "observed_at": NOW}},
          "exchange": {"states": [{"operation": "work", "state": "dispatched"}]}}]}
 
 
@@ -290,6 +291,7 @@ class PhaseRowWording(Case):
     def test_phase_progress_and_admission_have_distinct_words(self):
         job = held_job("job-a", hold=None)
         impl, review = job["stages"]
+        impl["runtime"] = {"execution_runtime": "running"}
         for state, expected in (("running", "running"), ("claimed", "admitted · waiting for worker to start"),
                                 ("waiting", "admitted"), ("completed", "done")):
             with self.subTest(state=state):

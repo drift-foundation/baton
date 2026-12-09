@@ -1170,6 +1170,9 @@ class TheDurationSaysWhetherItIsStillRunning(ViewerCase):
         stage["attempt_id"] = self.ATTEMPT
         stage["episodes"][0]["attempt_id"] = self.ATTEMPT
         stage["allocation"] = {"episode": stage["episode"], "assignment_id": self.ATTEMPT}
+        # W306793: the real publisher pairs a working exchange with a live
+        # runtime; the position words need that positive evidence.
+        stage["runtime"] = {"execution_runtime": "running"}
         invocation = {"attempt_id": self.ATTEMPT, "operation": "work",
                       "scope": "provider-process", "sequence_id": self.SEQUENCE,
                       "command_digest": self.DIGEST,
