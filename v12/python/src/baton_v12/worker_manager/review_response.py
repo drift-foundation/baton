@@ -39,16 +39,36 @@ def _read(artifact, limit):
     return raw
 
 
-def files_for(control, checkpoint_id):
+def files_for(control, checkpoint_id, *, adoption=None):
     """Resolve only the writer of the exact checkpoint attached to this review.
 
     Historical results without a response claim retain their old delivery. A
-    claimed response must be complete; missing or changed custody holds launch.
+    claimed proposal must be complete; missing or changed custody holds launch.
+    An admitted owner adoption authorizes evidence from its exact failed producer,
+    without changing that producer's disposition or granting a review verdict.
     No search of response rooms or other attempts supplies fallback evidence.
     """
     checkpoint = review_cycles.checkpoint_of(control, checkpoint_id)
     writer = review_cycles.writer_of(control, checkpoint['writer_id'])
     producer = writer['runtime_attempt_id']
+    if adoption is not None:
+        custody = adoption['custody']
+        if (adoption['checkpoint_id'] != checkpoint_id
+                or custody['producer']['writer_id'] != checkpoint['writer_id']
+                or custody['producer']['runtime_attempt_id'] != producer
+                or custody['line_id'] != checkpoint['line_id']
+                or any(custody['evidence'][key] != checkpoint['evidence'][key] for key in ('base', 'head', 'tree'))
+                or any(adoption['verification']['document'][key] != value for key, value in
+                       dict(attempt_id=producer, base=checkpoint['evidence']['base'], head=checkpoint['evidence']['head']).items())):
+            refuse('owner adoption does not bind this checkpoint and producer')
+
+    def absent(reason):
+        if adoption is None:
+            return {}
+        document = dict(schema='baton.review-response-evidence/1', checkpoint_id=checkpoint_id,
+                        producer_attempt=producer, files={}, reason=reason)
+        return {DOCUMENT: (json.dumps(document, sort_keys=True) + '\n').encode()}
+
     frozen = output.frozen_output_of(control, producer)
     if frozen is None:
         # REC-9 can freeze a never-released producer after publication failed.
@@ -66,7 +86,7 @@ def files_for(control, checkpoint_id):
     claims = [one['result_metadata'][worker_response.SCHEMA] for one in result['outputs']
               if worker_response.SCHEMA in one.get('result_metadata', {})]
     if not claims:
-        return {}
+        return absent('The adopted producer has no retained worker response claim.')
     # REC-8 explicitly checkpoints a released failed producer for review.
     # That owner-validated checkpoint permits delivery of its sealed evidence,
     # without promoting the failed execution to success. An ordinary failed
@@ -74,7 +94,7 @@ def files_for(control, checkpoint_id):
     recovered = (checkpoint.get('state') == 'frozen' and checkpoint.get('fence') is not None
                  and writer.get('state') == 'revoked'
                  and writer.get('revocation_reason') in ('released', 'recovered'))
-    if len(claims) != 1 or (frozen['disposition'] != 'completed' and not recovered):
+    if len(claims) != 1 or (frozen['disposition'] != 'completed' and not recovered and adoption is None):
         refuse('expected one completed producer response')
     claim = claims[0]
     evidence = {one['artifact']['artifact_id']: one['artifact'] for one in result['evidence']}
@@ -102,7 +122,7 @@ def files_for(control, checkpoint_id):
     except (ValueError, UnicodeDecodeError):
         refuse('retained response is not JSON')
     if type(declared) is not dict or declared.get('outcome') != 'proposal':
-        return {}
+        return absent('The adopted producer retained no proposal response; no implementation response evidence is delivered.')
     try:
         response, files = worker_response.collect_retained(read, ('proposal',))
         worker_response.validate_body(response, files)
@@ -111,7 +131,7 @@ def files_for(control, checkpoint_id):
     if response['outcome'] != 'proposal' or worker_response.manifest(files) != claim:
         refuse('response manifest contains unlisted files or is not a proposal')
     if not response['attachments']:
-        return {}
+        return absent('The adopted producer proposal declares no attachments.')
     delivered = {}
     paths = {}
     for index, (name, raw) in enumerate(sorted(files.items())):

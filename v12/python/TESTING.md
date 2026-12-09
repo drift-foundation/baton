@@ -753,3 +753,27 @@ fails the test. Build with `just build /absolute/scratch/build` from `v12/`;
 PyInstaller requires `objdump`, `objcopy` and the Python shared library on Linux.
 Use executable disk-backed `TMPDIR` for just's shebang recipes. These prerequisites
 are required gates, never additions to `OPTIONAL_SKIPS`.
+
+### Owner-adopted review evidence
+
+`sh v12/python/verify-adopted-review-evidence.sh` runs on ambient `python3`
+with two workers, real Git/stores/custody and owner Start, and deterministic
+engine/provider fixtures. It covers exact owner-adopted failed proposals with
+and without attachments, visible absence reasons, wrong-candidate and unadopted
+failed-evidence refusals, proposal integrity, and a finding-request whose review
+answer concludes and reaches the resumed implementation. It also runs the two
+manual-direction field-shape regressions. No field changes or live services are
+selected. Set `BATON_ADOPTED_REVIEW_EVIDENCE_SUMMARY` to retain the JSON ledger
+with collected/executed counts, duration and before/after source identities;
+retain the console log beside it. The touched test module is the existing
+`tests.tools.test_review_response` in `tools-pure`; use `just test-one` for its
+prepared-interpreter check. Review input composition and the shared provider
+prompt also affect `manager-pure`. No registry changes are needed.
+
+An admitted owner Start authorizes response evidence only for the exact adopted
+checkpoint and producer, including subsequent reviews of that checkpoint. The
+producer's failed disposition stays historical; adoption is not a verdict.
+Proposals still undergo sealed-byte, manifest and attachment validation.
+Adopted non-proposals, missing response claims and empty attachment lists deliver
+a read-only absence reason. Ordinary yielded request/handoff checkpoints still
+deliver no implementation evidence. Unadopted failed response claims still refuse.

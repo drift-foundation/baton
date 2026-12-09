@@ -21,7 +21,7 @@ class RetainedResponseBounds(unittest.TestCase):
                       'response.json': json.dumps(dict(schema=worker_response.SCHEMA,
                           outcome='proposal', body={}, attachments=['attachments/test.log'])).encode()}
 
-    def deliver(self, files=None, disposition='completed'):
+    def deliver(self, files=None, disposition='completed', adoption=None, claimed=True):
         files = self.files if files is None else files
         claim = worker_response.manifest(files)
         evidence = []
@@ -30,14 +30,59 @@ class RetainedResponseBounds(unittest.TestCase):
             place.write_bytes(raw)
             evidence.append({'artifact': dict(artifact_id=f'producer:response-{index}',
                 bytes=len(raw), content_digest=claim[name], locator=place.as_uri())})
-        result = dict(result_id='result-producer', outputs=[{'result_metadata': {worker_response.SCHEMA: claim}}], evidence=evidence)
-        patches = [mock.patch.object(review_response.review_cycles, 'checkpoint_of', return_value={'writer_id': 'writer'}),
+        result = dict(result_id='result-producer', outputs=[{'result_metadata': {worker_response.SCHEMA: claim}}] if claimed else [], evidence=evidence)
+        patches = [mock.patch.object(review_response.review_cycles, 'checkpoint_of', return_value=dict(writer_id='writer', line_id='line', evidence=dict(base='base', head='head', tree='tree'))),
                    mock.patch.object(review_response.review_cycles, 'writer_of', return_value={'runtime_attempt_id': 'producer'}),
                    mock.patch.object(review_response.output, 'frozen_output_of', return_value=dict(result_id='result-producer', manifest_digest='frozen-digest', disposition=disposition)),
                    mock.patch.object(review_response.manifests, 'load_manifest', return_value=result)]
         for patch in patches:
             self.enterContext(patch)
-        return review_response.files_for(None, 'checkpoint')
+        return review_response.files_for(None, 'checkpoint', adoption=adoption)
+
+    def adoption(self):
+        return dict(checkpoint_id='checkpoint', custody=dict(line_id='line',
+            producer=dict(writer_id='writer', runtime_attempt_id='producer'),
+            evidence=dict(base='base', head='head', tree='tree')),
+            verification=dict(document=dict(attempt_id='producer', base='base', head='head')))
+
+    def test_adopted_failed_proposal_delivers_exact_evidence(self):
+        delivered = self.deliver(disposition='unable', adoption=self.adoption())
+        document = json.loads(delivered[review_response.DOCUMENT])
+        self.assertEqual(document['worker_response_manifest'], worker_response.manifest(self.files))
+        self.assertEqual(document['producer_attempt'], 'producer')
+
+    def test_adoption_cannot_authorize_another_checkpoint_or_producer(self):
+        for part, key in [('root', 'checkpoint_id'), ('producer', 'runtime_attempt_id'),
+                          ('producer', 'writer_id'), ('custody', 'line_id'), ('evidence', 'head'),
+                          ('evidence', 'tree'), ('verification', 'base')]:
+            adoption = self.adoption()
+            target = {'root': adoption, 'producer': adoption['custody']['producer'],
+                      'custody': adoption['custody'], 'evidence': adoption['custody']['evidence'],
+                      'verification': adoption['verification']['document']}[part]
+            target[key] = 'another'
+            with self.subTest(part=part, key=key), self.assertRaisesRegex(ContractRefusal, 'does not bind'):
+                self.deliver(disposition='unable', adoption=adoption)
+
+    def test_adopted_nonproposal_missing_claim_and_empty_attachments_explain_absence(self):
+        for outcome, claimed in [('unable', True), ('request', True), ('handoff', True), ('proposal', False), ('proposal', True)]:
+            raw = json.dumps(dict(schema=worker_response.SCHEMA, outcome=outcome, body={}, attachments=[])).encode()
+            with self.subTest(outcome=outcome, claimed=claimed):
+                delivered = self.deliver({'response.json': raw}, disposition='unable', adoption=self.adoption(), claimed=claimed)
+                self.assertEqual(set(delivered), {review_response.DOCUMENT})
+                document = json.loads(delivered[review_response.DOCUMENT])
+                self.assertEqual(document['files'], {})
+                self.assertTrue(document['reason'])
+
+    def test_yielded_request_and_handoff_deliver_nothing(self):
+        for outcome in ('request', 'handoff'):
+            raw = json.dumps(dict(schema=worker_response.SCHEMA, outcome=outcome, body={}, attachments=[])).encode()
+            with self.subTest(outcome=outcome):
+                self.assertEqual(self.deliver({'response.json': raw}), {})
+
+    def test_adoption_does_not_waive_proposal_integrity(self):
+        self.files['attachments/unlisted'] = b'unlisted'
+        with self.assertRaisesRegex(ContractRefusal, 'unlisted'):
+            self.deliver(disposition='unable', adoption=self.adoption())
 
     def test_sealed_binary_bytes_and_manifest(self):
         delivered = self.deliver()
@@ -207,3 +252,96 @@ class ReviewResponseDelivery(unittest.TestCase):
         case.setUp()
         case.test_review_retry_stays_pinned_to_the_exact_candidate()
         self.assertEqual(len(self.observed), 1)
+
+
+class AdoptedAndYieldedReviews(unittest.TestCase):
+    def adopted(self, attachments):
+        from tests.tools import test_manual_takeover as manual
+        case = manual.ManualDirection()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        c = case.case
+        original = c.write_provider_response
+        drive = c.drive
+        seen = []
+
+        def respond(cwd, edits):
+            original(cwd, edits)
+            import claude_agent
+            root = Path(claude_agent.worker_response.ROOT)
+            path = root / 'response.json'
+            document = json.loads(path.read_text())
+            if document['outcome'] == 'proposal':
+                document['attachments'] = []
+                if attachments:
+                    (root / 'attachments').mkdir(exist_ok=True)
+                    (root / 'attachments/producer.log').write_bytes(b'producer evidence; required verification failed\n')
+                    document['attachments'] = ['attachments/producer.log']
+                path.write_text(json.dumps(document))
+
+        def driving(job, ops, phase, state, **kwargs):
+            result = drive(job, ops, phase, state, **kwargs)
+            if phase == 'review' and state == 'waiting':
+                reviewer = c.only_attempt(ops, phase)
+                root = Path(c.mounted(ops, phase, reviewer)['inputs'])
+                document = json.loads((root / review_response.DOCUMENT).read_text())
+                if attachments:
+                    item = document['files']['attachments/producer.log']
+                    self.assertEqual((root / Path(item['path']).name).read_bytes(), b'producer evidence; required verification failed\n')
+                else:
+                    self.assertEqual(document['files'], {})
+                    self.assertIn('no attachments', document['reason'])
+                import claude_agent
+                with mock.patch.object(claude_agent, 'INPUT_ROOT', str(root)):
+                    prompt = claude_agent._review_prompt({'instructions': 'review independently', 'verification': ['true']}, '/input/source', None)
+                self.assertIn('not an independent verdict', prompt)
+                if not attachments:
+                    self.assertIn(document['reason'], prompt)
+                seen.append(document)
+            return result
+
+        import claude_agent
+        import worker_inbox
+        retain_exit = worker_inbox.retain_exit
+
+        def retaining(root, outcomes, state, turns, reason=None):
+            # Model retained proposals from before automatic inbox-exit
+            # attachments. Real custody/Start/review still consume the bytes.
+            if not attachments and json.loads(Path(root, 'response.json').read_text())['outcome'] == 'proposal':
+                return
+            return retain_exit(root, outcomes, state, turns, reason)
+
+        with mock.patch.object(c, 'write_provider_response', side_effect=respond), mock.patch.object(c, 'drive', side_effect=driving), mock.patch.object(worker_inbox, 'retain_exit', side_effect=retaining):
+            case.modelled('reply-size-df82b7b5')
+        self.assertEqual(len(seen), 1)
+
+    def test_owner_adopted_failed_proposal_with_evidence_is_independently_rejected(self):
+        self.adopted(True)
+
+    def test_owner_adopted_failed_proposal_without_evidence_is_independently_rejected(self):
+        self.adopted(False)
+
+    def test_finding_question_review_concludes_and_delivers_answer(self):
+        from tests.tools import test_native_handoffs as handoffs
+        from baton_v12.worker_manager import review_cycles
+        case = handoffs.HandoffJobCase()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        held = case.yielded(kind=handoffs.native_handoff.FINDING_KIND)
+        checkpoint = case.line(held)['current_checkpoint_id']
+        self.assertEqual(review_response.files_for(held.control, checkpoint), {})
+        case.answered(held)
+        roots = case.mounted(held.composed, 'review', held.review)
+        self.assertFalse(Path(roots['inputs'], review_response.DOCUMENT).exists())
+        case.resumed(held)
+        request, reply = case.messages()
+        self.assertEqual(reply['reply_to'], request['message_id'])
+        delivered = json.loads(Path(held.resumed_roots['inputs'], 'handoff.json').read_text())
+        self.assertEqual(delivered['continuation']['reply']['message_id'], reply['message_id'])
+        from baton_v12.job_manager import ending
+        answered = next(one for one in episodes.episodes_of(held.job, 'job-a/review') if one['attempt_id'] == held.review)
+        self.assertEqual(answered['ended_state'], episodes.CORRECTION_ENDING)
+        self.assertIsNotNone(ending.settlement_of(held.job, 'job-a/review', answered['episode']))
+        self.assertIsNone(review_cycles.current_verdict(held.control, checkpoint))
+        self.assertIsNone(review_cycles.integration_checkpoint(held.control, case.line(held)['line_id']))
+        self.assertEqual(case.operations(held.job, handoffs.native_handoffs.CONTINUE_KIND), 1)
