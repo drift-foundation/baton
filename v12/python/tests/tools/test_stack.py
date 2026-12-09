@@ -474,7 +474,8 @@ class JobOutcomesFirst(Fixture):
                 self.job("held", ("completed", "blocked")), self.job("unknown", (None, "blocked"))]
         active = jobs[0]["stages"][0]
         active.update(episode=1, attempt_id="a", episodes=[{"episode":1,"attempt_id":"a"}],
-                      allocation={"episode":1,"assignment_id":"a"})
+                      allocation={"episode":1,"assignment_id":"a"},
+                      runtime={"execution_runtime": "running"})
         jobs[4]["stages"][1]["gates"] = [{"stage_id":"another-job/input","state":"waiting","open":False}]
         text = self.shown(jobs)
         for job_id, outcome in [("active", "IN PROGRESS"), ("queued", "QUEUED"), ("done", "ALL PHASES COMPLETE"), ("correction", "CHANGES REQUESTED"), ("held", "BLOCKED"), ("unknown", "UNKNOWN")]:
