@@ -117,7 +117,7 @@ def _offers(store, where=None, operands=(), *, equal=(), within=(), order=()):
     records = (read_rows(store._connection, 'offers', equal=equal, within=within, order=order)
                if where is None else store._connection.execute("SELECT * FROM offers " + where, operands))
     return [boundaries.row(record, "a persisted offer", schema.OFFER_COLUMNS)
-            for record in records]
+            for record in records.fetchall()]
 
 
 def claimed_offers_for(store, attempt_id):

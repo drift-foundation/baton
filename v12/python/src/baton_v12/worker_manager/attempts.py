@@ -177,7 +177,7 @@ def _attempts(store, *, equal=(), order=()):
     """
     return [boundaries.row(record, "a persisted attempt",
                            schema.ATTEMPT_COLUMNS)
-            for record in read_rows(store._connection, 'attempts', equal=equal, order=order)]
+            for record in read_rows(store._connection, 'attempts', equal=equal, order=order).fetchall()]
 
 
 def _attempt_row(store, attempt_id):
