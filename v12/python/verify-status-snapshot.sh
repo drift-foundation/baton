@@ -23,6 +23,8 @@ from tools import parallel_test, source_identity
 
 names = ['tests.job_manager.test_status_snapshot',
          'tests.job_manager.test_status',
+         'tests.job_manager.test_native_stop_restart.NativeStopRestart.test_cancellation_stops_exact_runtime_before_expiry_without_releasing_hold',
+         'tests.job_manager.test_admission_drain.RequestAcceptance.test_nominated_same_job_recovery_uses_no_new_permit',
          'tests.job_manager.test_retained_recovery_execution.OneApprovedRecoveryVerifiesTheRetainedBytesAndReachesReview.test_the_gate_opens_only_on_the_handoff_and_the_tick_then_admits',
          'tests.integration.test_managed_storage.ThePreparationIsAdoptedFromWhatItCollected.test_the_collected_preparation_is_adopted_end_to_end',
          'tests.tools.test_job_observation',

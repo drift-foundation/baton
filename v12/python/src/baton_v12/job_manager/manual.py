@@ -1,6 +1,6 @@
 """Owner-paced Jobs. Selection and settlement are the two clock boundaries."""
 
-from ..records import read_rows
+from ..records import Records, read_rows
 import json
 import re
 from datetime import datetime, timedelta
@@ -218,8 +218,14 @@ def _state(row):
 
 
 def execution_gate(connection, execution_job_id, now):
-    row = connection.execute("SELECT p.*,j.document AS job_document FROM manual_phases p JOIN manual_jobs j USING(job_id) "
-                             "WHERE p.execution_job_id=?", (execution_job_id,)).fetchone()
+    if isinstance(connection, Records):
+        phase = read_rows(connection, 'manual_phases', equal=(('execution_job_id', execution_job_id),)).fetchone()
+        job = None if phase is None else read_rows(connection, 'manual_jobs', equal=(('job_id', phase['job_id']),)).fetchone()
+        row = None if job is None else dict(phase, job_document=job['document'])
+    else:
+        # Keep the live join atomic; detached rows already share one snapshot.
+        row = connection.execute("SELECT p.*,j.document AS job_document FROM manual_phases p JOIN manual_jobs j USING(job_id) "
+                                 "WHERE p.execution_job_id=?", (execution_job_id,)).fetchone()
     if row is None:
         return None
     budget = _budget(json.loads(row["job_document"])["wall_seconds"], _phase_rows(connection, row["job_id"]),

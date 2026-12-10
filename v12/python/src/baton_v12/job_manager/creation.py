@@ -1927,11 +1927,11 @@ def _record_project_binding(store, operands, receipt):
 
 
 def require_nomination_admission(connection, job_id):
-    snapshot = connection.execute("SELECT 1 FROM operations WHERE operation_id=? AND state='committed'", (f"{START_SNAPSHOT}:{job_id}",)).fetchone()
+    snapshot = read_rows(connection, 'operations', columns=('1',), equal=(('operation_id', f"{START_SNAPSHOT}:{job_id}"), ('state', 'committed'))).fetchone()
     if snapshot is None:
         return
-    binding = connection.execute("SELECT result FROM operations WHERE operation_id=? AND state='committed'", (f"{PROJECT_BIND_KIND}:{job_id}",)).fetchone()
-    activation = connection.execute("SELECT result FROM operations WHERE operation_id=? AND state='committed'", (f"{ACTIVATE_KIND}:{job_id}",)).fetchone()
+    binding = read_rows(connection, 'operations', columns=('result',), equal=(('operation_id', f"{PROJECT_BIND_KIND}:{job_id}"), ('state', 'committed'))).fetchone()
+    activation = read_rows(connection, 'operations', columns=('result',), equal=(('operation_id', f"{ACTIVATE_KIND}:{job_id}"), ('state', 'committed'))).fetchone()
     if binding is None or activation is None:
         _refuse("nominated Work admission incomplete", category="refused", code="precondition")
     bound, activated = json.loads(binding[0]), json.loads(activation[0])

@@ -169,15 +169,19 @@ CONTEXT_COLUMNS = tuple((mine, theirs)
                         for theirs, mine, _ in schema.CLAIM_CONTEXT)
 
 
-def _attempts(store, *, equal=(), order=()):
+def _attempts(store, where=None, operands=(), *, equal=(), order=()):
     """THE ONE CROSSING out of the attempts table, and every row owned.
 
     The same rule the offers table follows, for the same reason: a read site is
     a chance to forget, and there is one.
     """
+    # The reclaiming CLI retains its live query interface; status selects
+    # detached records without SQL through this same adoption owner.
+    records = (read_rows(store._connection, 'attempts', equal=equal, order=order)
+               if where is None else store._connection.execute("SELECT * FROM attempts " + where, operands))
     return [boundaries.row(record, "a persisted attempt",
                            schema.ATTEMPT_COLUMNS)
-            for record in read_rows(store._connection, 'attempts', equal=equal, order=order).fetchall()]
+            for record in records.fetchall()]
 
 
 def _attempt_row(store, attempt_id):

@@ -236,6 +236,20 @@ class Snapshot(fixtures.JobManagerCase):
             self.assertEqual(integration_capacity.root_of_allocation(source, allocation['assignment_id']), expected['root'])
         self.assertEqual(own(registered), registered)
 
+    def test_manual_execution_gate_matches_the_live_join_across_transitions(self):
+        from tests.job_manager.test_job_control import ManualSelectionAndBudget, at
+        case = ManualSelectionAndBudget()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.add('routing')
+        execution = case.manual.execution_job_id('research', 'routing')
+        for transition in (lambda: None, lambda: case.start('routing'), lambda: case.settle('routing')):
+            transition()
+            frozen = read_snapshot.load(case.jobs, [execution])
+            for identity in (execution, 'absent'):
+                self.assertEqual(case.manual.execution_gate(frozen._connection, identity, at(12)),
+                                 case.manual.execution_gate(case.jobs._connection, identity, at(12)))
+
     def test_record_selectors_match_sql_order_null_and_json_semantics(self):
         self.populate(1)
         snapshot = read_snapshot.load(self.jobs)
