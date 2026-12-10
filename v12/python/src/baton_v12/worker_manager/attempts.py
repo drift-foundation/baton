@@ -169,7 +169,7 @@ CONTEXT_COLUMNS = tuple((mine, theirs)
                         for theirs, mine, _ in schema.CLAIM_CONTEXT)
 
 
-def _attempts(store, where, operands=()):
+def _attempts(store, *, equal=(), order=()):
     """THE ONE CROSSING out of the attempts table, and every row owned.
 
     The same rule the offers table follows, for the same reason: a read site is
@@ -177,8 +177,7 @@ def _attempts(store, where, operands=()):
     """
     return [boundaries.row(record, "a persisted attempt",
                            schema.ATTEMPT_COLUMNS)
-            for record in store._connection.execute(
-                "SELECT * FROM attempts " + where, operands).fetchall()]
+            for record in read_rows(store._connection, 'attempts', equal=equal, order=order)]
 
 
 def _attempt_row(store, attempt_id):
@@ -189,8 +188,7 @@ def _attempt_row(store, attempt_id):
     that was never asked.
     """
     boundaries.identity(attempt_id, "a runtime attempt id")
-    found = [boundaries.row(record, "a persisted attempt", schema.ATTEMPT_COLUMNS)
-             for record in read_rows(store._connection, 'attempts', equal=(('runtime_attempt_id', attempt_id),))]
+    found = _attempts(store, equal=(('runtime_attempt_id', attempt_id),))
     return found[0] if found else None
 
 
@@ -284,8 +282,7 @@ def runtime_recovery_inventory(store):
     """
     from . import tokens
     result = []
-    for record in read_rows(store._connection, "attempts", order=("runtime_attempt_id",)):
-        row = boundaries.row(record, "a persisted attempt", schema.ATTEMPT_COLUMNS)
+    for row in _attempts(store, order=("runtime_attempt_id",)):
         token = None
         identity = row['runtime_attempt_id']
         if row['workspace_device'] is not None and row['workspace_inode'] is not None:

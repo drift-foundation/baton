@@ -1,5 +1,4 @@
 """A detached control-store read for one status operation's selected attempts."""
-from copy import copy
 import json
 import os
 
@@ -17,16 +16,13 @@ def load(store, jobs, *, all_records=False):
         cache = jobs._status_controls = {}
     key = (os.path.realpath(store.database), all_records)
     if key in cache:
-        result = copy(store)
-        result._connection = cache[key]
-        return result
+        return _detached(store, cache[key])
     if all_records:
         from .schema import TABLES
         with store.snapshot():
             tables = {table: [dict(row) for row in store._connection.execute('SELECT rowid AS rowid, * FROM ' + table + ' ORDER BY rowid')] for table in TABLES}
-        result = copy(store)
-        result._connection = cache[key] = Records(tables)
-        return result
+        cache[key] = Records(tables)
+        return _detached(store, cache[key])
     tables = {}
     attempts = {row['attempt_id'] for row in jobs._connection.tables['episodes']}
     works = {row['work_id'] for row in jobs._connection.tables['stages']}
@@ -72,6 +68,10 @@ def load(store, jobs, *, all_records=False):
                 collect(json.loads(row['result']))
         selected('manifests', 'digest', digests)
         tables['meta'] = [dict(row) for row in connection.execute('SELECT rowid AS rowid, * FROM meta ORDER BY rowid')]
-    result = copy(store)
-    result._connection = cache[key] = Records(tables)
-    return result
+    cache[key] = Records(tables)
+    return _detached(store, cache[key])
+
+
+def _detached(store, records):
+    return type(store)(records, incarnation=store.incarnation, clock=store._clock,
+                       readonly=True, database=store.database)

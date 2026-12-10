@@ -401,6 +401,9 @@ class NoPublicOperationTakesInternalState(unittest.TestCase):
     # deriving "is this an operand" from a name is the guessing this case exists
     # to stop -- and an entry here is a claim somebody has to make deliberately.
     OPERANDS = {
+        # The status materializer selects the complete instance or the Job's
+        # related attempt set; this is read scope, not traversal bookkeeping.
+        "all_records",
         # The retained checkpoint passed to freeze_recovered_checkpoint is an
         # externally selected candidate, not traversal bookkeeping.
         "candidate",
