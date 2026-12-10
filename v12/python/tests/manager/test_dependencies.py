@@ -1020,6 +1020,7 @@ class NoPublicOperationTakesInternalState(unittest.TestCase):
     OPERANDS.update({
         'account',
         'actor',
+        'adoption',
         'allocation',
         'argv',
         'attempt_ids',
