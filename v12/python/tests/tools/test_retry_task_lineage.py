@@ -1267,7 +1267,7 @@ class TheDispatchRefusesProvenanceItCannotTrust(RetryRuntimeCase):
     def test_provenance_emptied_to_nothing_refuses_at_the_row(self):
         """AND EMPTY TEXT IS REFUSED ONE LAYER EARLIER, by the row itself.
 
-        `created_job_rows` owns every row it reads on the way out, so a
+        `created_job_of` owns the row it reads on the way out, so a
         `task_document` emptied to `''` never reaches a delivery decision at
         all -- and the loop reports that integrity fault in its own act
         rather than turning it into a servability answer. Both refusals are
@@ -1278,6 +1278,61 @@ class TheDispatchRefusesProvenanceItCannotTrust(RetryRuntimeCase):
         self.refused_before_any_launch(
             held, category="integrity", code="schema",
             naming="task_document is durable text")
+
+    def test_corrupt_task_refuses_while_unrelated_healthy_job_is_served(self):
+        from uuid import UUID
+        from baton_v12.authority import Authority
+        from tools import job_task
+
+        held = self.failing_pool()
+        held["retry"] = self.retried(held)["job_id"]
+        healthy_id = str(UUID(hex=digest("unrelated-healthy")[7:39], version=4))
+        healthy_work = creation.generated_work_id(held["jobs"].authority_uuid, healthy_id)
+        with Authority.open(self.authority_path) as authority:
+            authority.create_work(healthy_work, fixtures.ROUTE,
+                                  contract="v12-assignment-1",
+                                  operation_id="create-healthy-work")
+            scope = authority.project_work(healthy_work)["scope"]
+            for who, capability in self.receipt_grants.items():
+                authority.grant_capability(who, capability, scope=scope)
+        installed = dict(held["installed"], input_manifest=job_task.manifest_on_work(
+            held["installed"]["input_manifest"], healthy_work))
+        healthy = self.create(held["jobs"], installed, work_id=healthy_work,
+                              task_id="unrelated-healthy",
+                              statement="Keep serving this independent Job.")["job_id"]
+        deployment = held["composed"].deployment
+        deployment.given["job_bindings"].append(dict(
+            deployment.binding_for(self.job_id), job_id=healthy,
+            job_work_id=healthy_work, review_work_id=healthy_work,
+            source_worker_id=self.SPARE))
+        healthy_row = dict(creation.created_job_of(held["jobs"], healthy))
+        held["jobs"]._connection.execute(
+            "UPDATE template_jobs SET task_document = '' WHERE job_id = ?",
+            (self.job_id,))
+        self.assertEqual(dict(creation.created_job_of(held["jobs"], healthy)), healthy_row)
+        reports = []
+        for _ in range(14):
+            reports.append(reconcile(held["jobs"], held["composed"], now=fixtures.NOW))
+            reports.append(sweep(held["jobs"], held["composed"], now=fixtures.NOW))
+        healthy_stage = self.stage_of(held["jobs"], held["composed"], healthy)
+        self.assertEqual(healthy_stage["state"], "waiting", reports[-1]["acts"])
+        self.assertIsNotNone(attempts.recorded_input_of(held["control"], healthy_stage["attempt_id"]))
+        refused = self.stage_of(held["jobs"], held["composed"], held["retry"])
+        self.assertEqual(refused["state"], "queued")
+        self.assertIsNone(refused["allocation"])
+        acts = [act for report in reports for act in report["acts"]
+                if act["stage_id"] == refused["stage_id"]]
+        self.assertTrue(acts)
+        for act in acts:
+            self.assertEqual((act["act"], act["outcome"]), ("admit", "deferred"))
+            self.assertEqual((act["detail"]["category"], act["detail"]["code"]),
+                             ("integrity", "schema"))
+            self.assertIn("task_document is durable text", act["detail"]["message"])
+        # Healthy execution can consume its command and settle even while
+        # every further admission of the corrupt retry continues to refuse.
+        self.turn(held["jobs"], held["control"], held["composed"],
+                  "implementation", healthy_stage["attempt_id"], job_id=healthy)
+        self.driven(held["jobs"], held["composed"], healthy, want="completed")
 
 
 class TheLineageRefusesWhatItCannotRead(RetryLineageCase):

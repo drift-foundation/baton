@@ -5668,7 +5668,15 @@ class StageExecution:
             runtime_state = attempt_runtime_of(self.deployment.control, stage["attempt_id"])
             if runtime_state is None or runtime_state["runtime_id"] is None:
                 continue
-            launched = worker._adopted(stage)
+            try:
+                launched = worker._adopted(stage)
+            except ContractRefusal:
+                # An unreadable launch must not stop unrelated inboxes or the
+                # serving sweep. Do not deliver through it: ordinary per-stage
+                # observation/admission retains the typed refusal. In particular
+                # a corrupt origin task must not prevent its retry's admission
+                # from reporting the integrity fault.
+                continue
             if launched is not None and launched.exchange is not None:
                 worker_inbox.exchange_tick(jobs, self.authority, row["job_id"], launched.exchange)
 

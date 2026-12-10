@@ -1663,11 +1663,30 @@ def created_job_rows(store):
 
 def created_job_of(store, job_id):
     """One creation's reservation, or `None` for a Job nobody created here."""
+    from . import schema
+
     boundaries.identity(job_id, "a Job id")
-    for row in created_job_rows(store):
-        if row["job_id"] == job_id:
-            return row
-    return None
+    record = store._connection.execute(
+        "SELECT * FROM template_jobs WHERE job_id = ?", (job_id,)).fetchone()
+    return (None if record is None else boundaries.row(
+        record, "a persisted template Job", schema.TEMPLATE_JOB_COLUMNS))
+
+
+def template_version_of(store, job_id):
+    """The admitted template selection, without reading task delivery bytes.
+
+    Projection needs this internal scheduling fact even when a retained task
+    cannot be delivered. The full creation/task reader still validates its row
+    and reports that integrity refusal at the affected Job's admission.
+    """
+    from . import schema
+
+    record = store._connection.execute(
+        "SELECT template_version FROM template_jobs WHERE job_id = ?",
+        (job_id,)).fetchone()
+    return (None if record is None else boundaries.row(
+        record, "a persisted template Job",
+        {"template_version": schema.TEMPLATE_JOB_COLUMNS["template_version"]})["template_version"])
 
 
 def _task_agrees(resolution, derived):
@@ -1810,14 +1829,24 @@ def resolution_of(store, job_id):
     back -- a store somebody edited by hand is exactly where an unchecked
     read would hand a consumer a resolution nobody resolved.
 
-    THIS IS THE PROVENANCE HALF. `created_job_of` gives the digest, which
-    says WHICH selected intent; this gives the document, which says what that
+    THIS IS THE PROVENANCE HALF. The retained resolution digest says
+    WHICH selected intent; this gives the document, which says what that
     intent was -- the statement, the acceptance contract and the selected
     work scope, none of which the submission has anywhere to carry.
     """
-    held = created_job_of(store, job_id)
+    from . import schema
+
+    boundaries.identity(job_id, "a Job id")
+    # Read only resolution provenance. Its schema and digest checks below
+    # remain independent of task delivery and its full-row integrity check.
+    held = store._connection.execute(
+        "SELECT resolution, resolution_digest FROM template_jobs WHERE job_id = ?",
+        (job_id,)).fetchone()
     if held is None:
         return None
+    held = boundaries.row(held, "a persisted template Job",
+                          {key: schema.TEMPLATE_JOB_COLUMNS[key]
+                           for key in ("resolution", "resolution_digest")})
     resolution = templates.owned_resolution(json.loads(held["resolution"]))
     found = digest(resolution)
     if found != held["resolution_digest"]:

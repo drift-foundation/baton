@@ -119,11 +119,19 @@ def legacy_resolution(value):
 
 
 def for_job(store, job_id):
-    from . import creation
+    from . import creation, schema
     import json
-    row = creation.created_job_of(store, job_id)
+    # Projection consumes the admitted verifier selection, not task delivery.
+    # Leave a corrupt task to the per-Job admission reader rather than making
+    # that unrelated field abort projection of every Job in the serving sweep.
+    row = store._connection.execute(
+        'SELECT request, resolution FROM template_jobs WHERE job_id = ?',
+        (job_id,)).fetchone()
     if row is None:
         return None
+    row = boundaries.row(row, 'a persisted template Job',
+                         {key: schema.TEMPLATE_JOB_COLUMNS[key]
+                          for key in ('request', 'resolution')})
     value = json.loads(row['resolution'])
     original = json.loads(row['request'])
     if type(value) is not dict or type(original) is not dict:
