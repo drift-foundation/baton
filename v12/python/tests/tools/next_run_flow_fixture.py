@@ -34,6 +34,7 @@ def main():
         if argv[1] == 'inspect' and engine.runtime_id is None:
             return engine.answer(status=1, stderr='Error response from daemon: No such container: ' + argv[-1])
         return original(argv, seconds=seconds)
+    origins = {}
     heads = {}
     blobs = {}
     def git(argv, **kwargs):
@@ -53,6 +54,7 @@ def main():
             source, destination = argv[-2:]
             shutil.copytree(source, destination)
             (Path(destination) / '.git/info').mkdir(parents=True)
+            origins[destination] = source
             heads[destination] = 'a'*40
             blobs[destination] = (Path(destination) / 'subject.py').read_bytes()
             return dict(returncode=0, stdout='', stderr='')
@@ -70,6 +72,8 @@ def main():
         if command == 'rev-parse':
             expression = args[-1]
             output = ('c'*40 if expression.endswith('^{tree}') else 'a'*40 if expression == 'HEAD^' else head) + '\n'
+        elif command == 'remote' and args[1:] == ['get-url', 'origin']:
+            output = origins[repository] + '\n'
         elif command == 'status':
             output = '' if current == blobs.get(repository, current) else ' M subject.py\0'
         elif command == 'ls-files':
@@ -81,7 +85,10 @@ def main():
             (Path(repository)/'.git/fixture-commit.json').write_text(json.dumps(dict(head=heads[repository], parent=head, identity=identity)))
         elif command in ('checkout', 'add', 'merge-base', 'update-ref'): pass
         elif command == 'diff':
-            output = ('M\0subject.py\0' if '--name-status' in args else 'subject.py\0' if '--name-only' in args else 'simulated patch for subject.py\n') if head != 'a'*40 else ''
+            if '--quiet' in args:
+                changed = current != blobs.get(repository, current) or ('a' * 40 in args and head != 'a' * 40)
+                return dict(returncode=int(changed), stdout='', stderr='')
+            output = ('M\0subject.py\0' if '--name-status' in args else 'subject.py\0' if '--name-only' in args else 'simulated patch for subject.py\n') if head != 'a'*40 or current != blobs.get(repository, current) else ''
         elif command == 'check-attr': output = 'subject.py\0filter\0unspecified\0'
         elif command == 'ls-tree': output = '100644 blob ' + hashlib.sha1(current).hexdigest() + '\tsubject.py\0'
         elif command == 'cat-file':
@@ -134,6 +141,13 @@ def main():
             import baton_worker, claude_agent
             mounts = {m['Destination']: m['Source'] for m in engine.mounts}
             record('worker-mounts', mounts)
+            # Model all attempt-local mounts, including the response and inbox;
+            # a fixture must never consume its native test runner's own Job.
+            import worker_inbox
+            worker_inbox.COMMAND_ROOT = mounts['/run/baton/exchange/command']
+            worker_inbox.EVENT_ROOT = mounts['/run/baton/exchange/events']
+            claude_agent.worker_response.ROOT = mounts['/baton/out']
+            claude_agent.worker_response.PATH = str(Path(mounts['/baton/out']) / 'response.json')
             baton_worker.INPUT_ROOT = claude_agent.INPUT_ROOT = mounts['/input']
             baton_worker.OUTPUT_ROOT = claude_agent.OUTPUT_ROOT = mounts['/output']
             credential = Path(os.environ['HOME']) / 'worker-credential'
@@ -153,6 +167,7 @@ def main():
                     if selected is None: raise RuntimeError('task instruction did not reach provider')
                     record('substantive-work', dict(monotonic=time.monotonic(), cwd=options['cwd'], task=selected))
                     (Path(options['cwd'])/'subject.py').write_text('print(' + repr('implemented ' + selected) + ')\n')
+                    Path(claude_agent.worker_response.PATH).write_text(json.dumps(dict(schema=claude_agent.worker_response.SCHEMA, outcome='proposal', body={}, attachments=[])))
                     return subprocess.CompletedProcess(argv, 0, None, None)
                 if argv != ['python3', 'subject.py']: raise RuntimeError('unexpected verification command')
                 return subprocess.run(argv, **options)
@@ -163,8 +178,20 @@ def main():
             place = mounts['/run/baton/launch.json']
             launch = baton_worker.launched(baton_worker.read_launch(place), place)
             record('worker-launch', {'schema': launch.get('schema'), 'members': sorted(launch)})
-            answer = baton_worker.serve_exchange(claude_agent.ClaudeAgent(run=provider, home=str(home)), launch, launch['session'], mounts['/run/baton/exchange/command'], mounts['/run/baton/exchange/events'])
+            agent = claude_agent.ClaudeAgent(run=provider, home=str(home))
+            work = agent.work
+            def observed_work(*args, **kwargs):
+                try:
+                    return work(*args, **kwargs)
+                except BaseException:
+                    import traceback
+                    record('adapter-error', traceback.format_exc())
+                    raise
+            agent.work = observed_work
+            answer = baton_worker.serve_exchange(agent, launch, launch['session'], mounts['/run/baton/exchange/command'], mounts['/run/baton/exchange/events'])
             record('worker-exit', answer)
+            result = Path(claude_agent.OUTPUT_ROOT) / 'proposal/result.json'
+            if result.is_file(): record('worker-result', json.loads(result.read_text()))
         except BaseException as error:
             import traceback
             record('worker-error', traceback.format_exc())
@@ -178,12 +205,28 @@ def main():
             worker_threads.append(thread)
             thread.start()
         return result
+    # The admission source probe uses the same simulated Git boundary as the
+    # legacy line fixture. All validation of its returned facts remains real.
+    real_run = subprocess.run
+    def admission_git(argv, **kwargs):
+        if argv[:1] == ['git'] and '--show-prefix' in argv:
+            record('admission-source-root', argv)
+            return subprocess.CompletedProcess(argv, 0, '', '')
+        if argv[:1] == ['git'] and '--batch-check=%(objectname) %(objecttype)' in argv:
+            record('admission-source-commit', argv)
+            commit = kwargs['input'].strip()
+            return subprocess.CompletedProcess(argv, 0, commit + (' commit\n' if commit == 'a' * 40 else ' missing\n'), '')
+        return real_run(argv, **kwargs)
+    subprocess.run = admission_git
     single_worker._engine_run = external
     stage_execution._git_run = git
     def git_read(repository, *args, **kwargs):
         record('simulated-git-read', list(args))
-        if args[:2] != ('cat-file', 'commit'): raise RuntimeError('unmodelled Git read')
         commit = json.loads((Path(repository)/'.git/fixture-commit.json').read_text())
+        if args[:2] == ('merge-base', '--is-ancestor'):
+            if args[2:] != (commit['parent'], commit['head']): raise RuntimeError('unknown simulated ancestry')
+            return ''
+        if args[:2] != ('cat-file', 'commit'): raise RuntimeError('unmodelled Git read')
         if args[2] != commit['head']: raise RuntimeError('unknown simulated commit')
         return 'tree ' + 'c'*40 + '\nparent ' + commit['parent'] + '\nauthor ' + commit['identity'] + ' 0 +0000\ncommitter ' + commit['identity'] + ' 0 +0000\n\nfixture commit\n'
     baseline._git_read = git_read

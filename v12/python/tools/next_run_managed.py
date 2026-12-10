@@ -185,7 +185,7 @@ def own_tree(host, path, uid, gid):
             st = item.lstat()
             if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)) or st.st_nlink > 1 and stat.S_ISREG(st.st_mode):
                 raise nr.Refusal('linked or special operational output')
-            os.chmod(item, 0o700 if item.is_dir() else 0o600)
+            os.chmod(item, 0o700 if item.is_dir() or st.st_mode & 0o111 else 0o600)
             host.chown(item, uid, gid)
     os.chmod(path, 0o700)
     host.chown(path, uid, gid)
@@ -236,8 +236,11 @@ def install(inputs, *, root=ROOT, storage=STORAGE, host=None):
     nr.bindings._base_object(template['base'])
     # Only an operator-selected template supplies paths, executable identity,
     # credentials, participants or limits. Routine input cannot replace them.
-    if set(template) != {'base', 'compose'}:
-        raise nr.Refusal('template names base and compose')
+    if set(template) != {'base', 'compose', 'project'}:
+        raise nr.Refusal('template names base, compose and explicit project selection')
+    project = template['project']
+    if type(project) is not dict or set(project) != {'project_uuid', 'team_uuid', 'project_name', 'team_name', 'owner_participant'}:
+        raise nr.Refusal('project selection requires project/team UUIDs, names and installed owner')
     selected = template['compose']
     if Path(selected['manager_source']).resolve() != Path(__file__).resolve().parents[1]:
         raise nr.Refusal('install from the reviewed running source tree')
@@ -355,6 +358,8 @@ class Broker:
         operational = Path(self.config['storage']) / name
         record = dict(account, run_id=name, storage=str(operational), groups=self.config['groups'], input_sha256=nr.sha(nr.encode(task)))
         record.update(recovery_from=recovery_from, continuation_of=continuation_of)
+        # Retain the client identity with the reservation before any preparation.
+        record['request_id'] = nr.document(protected(self.host, self.root / 'state' / ('account-' + str(index))))['allocation']['request_id'] if reserved else str(uuid.uuid4())
         reservation = dict(run_id=name, allocation=record)
         reservation_path = self.root / 'state' / ('account-' + str(index))
         # Under the broker lock no dispatch can precede a complete prepared
@@ -379,6 +384,8 @@ class Broker:
         # Bootstrap's public preparation creates this run's own identity,
         # then composes the selected Work/routes/grants. No raw SQL.
         initial = {'schema': bootstrap.SCHEMA, 'state_root': str(operational / 'instance'), 'checkpoint_profile': 'git', 'integration_profile': selected['instance']['integration_profile'], 'retention_policy_digest': selected['instance']['retention_policy_digest'], 'retention_disposition': 'retain', 'pool_generation': 1, 'policy_generation': 1, 'receipt_participants': selected['participants']['receipts']}
+        initial['owner_participant'] = template['project']['owner_participant']
+        admitted = bootstrap.admit(initial['state_root'], selected['instance']['runtime_path'])
         prepared = bootstrap.prepare(initial, stream=io.StringIO())
         instance = selected['instance']
         instance.update({key: prepared['places'][key] for key in ('authority_store', 'integration_store', 'job_store', 'control_store')}, authority_uuid=prepared['authority_uuid'])
@@ -396,6 +403,7 @@ class Broker:
         places = {key: str(operational / key) for key in ('workspaces', 'launch', 'credentials', 'private-contexts', 'deployment-state')}
         limits = task['limits']
         run = self.root / 'runs' / name
+        selected['admission'] = dict(request_id=record['request_id'], project_uuid=template['project']['project_uuid'], source_commit=task['base'], root=initial['state_root'], route=bootstrap.ROUTES['implementation'], request_file=str(operational / 'packet/admission-request.json'))
         docs = bindings.compose(**selected, run_root=str(run), run_id=name, base=task['base'], context_mode='fresh', task_instructions=task['instructions'], verification=task['verification'], verification_seconds=limits['verification'], runtime_uid=record['uid'], workspace_group=record['gid'], places=places, bounds={'turn_seconds': limits['provider'], 'total_seconds': limits['total'], 'cleanup_seconds': limits['cleanup'], 'implementer_invocations': 1, 'retry': False})
         docs['PACKET.json']['outcome_path'] = str(operational / 'packet/outcome.json')
         bindings.write(str(run), docs)
@@ -403,6 +411,22 @@ class Broker:
         workers = [dict(one, participant=one['deployment']['participant']) for one in docs['deployment.json']['workers']]
         full = dict(initial, workers=workers, jobs=[{'job_id': 'job-' + name, 'work_id': selected['participants']['work_id'], 'line_declared_base': task['base'], 'canonical_target_id': task['base'], 'source_worker_id': 'implementation-worker'}])
         bootstrap.prepare(full, stream=io.StringIO())
+        bootstrap.install(initial['state_root'], instance['runtime_path'], dict(full, authority_uuid=prepared['authority_uuid']), admitted=admitted, stream=io.StringIO())
+        # Catalog commands authenticate the installed owner and validate that the
+        # explicit project source is one of this deployment's nominated sources.
+        from baton_v12.job_manager import JobStore
+        from tools import project_catalog
+        with JobStore.open(instance['job_store'], authority_uuid=instance['authority_uuid'], incarnation='managed-prepare-' + name, clock=enforcement.utc):
+            pass
+        project = template['project']
+        selector = str(Path(initial['state_root']) / 'instance.json')
+        commands = [
+            ['register-team', '--team', project['team_uuid'], '--name', project['team_name'], '--operation-id', 'managed-team'],
+            ['register-project', '--project', project['project_uuid'], '--team', project['team_uuid'], '--name', project['project_name'], '--source', selected['source_root'], '--operation-id', 'managed-project']]
+        for command in commands:
+            output = io.StringIO()
+            if project_catalog.main([*command, '--instance', selector], stream=output):
+                raise nr.Refusal(output.getvalue())
         publish(run / 'input.json', task, mode=0o644)
         commands = {verb: [str(self.root / 'client.py'), verb, name] for verb in ('check', 'start', 'status')}
         (run / 'commands.json').write_bytes(nr.encode(commands))
@@ -554,7 +578,8 @@ class Broker:
                 reservation = nr.document(protected(self.host, reservation_path))
                 if reservation['run_id'] == name:
                     expected = dict(account, run_id=name, storage=str(Path(self.config['storage']) / name), groups=self.config['groups'], input_sha256=nr.sha(nr.encode(task)), recovery_from=recovery_from, continuation_of=continuation_of)
-                    if record != expected or reservation != dict(run_id=name, allocation=expected):
+                    expected['request_id'] = reservation['allocation'].get('request_id')
+                    if not expected['request_id'] or record != expected or reservation != dict(run_id=name, allocation=expected):
                         raise nr.Refusal('partial allocation binding drift; held')
                     reservations.append(nr.sha(nr.read(reservation_path)))
         if len(reservations) != 1:

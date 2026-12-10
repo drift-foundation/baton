@@ -777,3 +777,29 @@ Proposals still undergo sealed-byte, manifest and attachment validation.
 Adopted non-proposals, missing response claims and empty attachment lists deliver
 a read-only absence reason. Ordinary yielded request/handoff checkpoints still
 deliver no implementation evidence. Unadopted failed response claims still refuse.
+
+### Legacy packet admission
+
+`sh v12/python/verify-legacy-admission.sh` runs packet admission, all five JoinedFlow
+cases, and focused managed project-selection, partial-allocation and interrupted
+receipt recovery cases. It includes a new-document missing-admission refusal.
+It uses ambient worker Python >=3.13, two workers, disk-backed executable scratch,
+real installation/catalog/Authority/Job owners, and simulated packaged runtime,
+Git, engine and provider boundaries. No live services or deployment are selected.
+Set `BATON_LEGACY_ADMISSION_SUMMARY` to retain the exact ledger with before/after
+source identities; retain the console log alongside it. The existing registry
+entries belong to `tools-pure`. Prepared-interpreter touched-module verification
+uses `just test-one tests.tools.test_next_run tests.tools.test_next_run_managed tests.tools.test_next_run_flow`.
+
+Managed legacy installation templates now require an explicit `project` object
+beside `base` and `compose`: `project_uuid`, `team_uuid`, `project_name`, `team_name`
+and `owner_participant`. Preparation installs each isolated instance and registers
+that selected project/source through the supported catalog commands. It retains
+the request UUID in the allocation and delivers installed admission operands in
+the packet. Old templates without that selection refuse; no project is inferred.
+The supervisor retains its existing refusal for new packets without admission.
+
+The full managed module validates sudoers syntax with real `visudo`. A worker
+without `/usr/sbin/visudo` may select an extracted distribution binary through
+absolute `BATON_V12_TEST_VISUDO` (and its library search path if needed). Missing
+validator remains a failure, never a skip or a simulated syntax acceptance.

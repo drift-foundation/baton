@@ -96,6 +96,15 @@ class NextRun(unittest.TestCase):
         self.assertEqual(retained['request_id'], expected['request_id'])
         self.assertEqual(retained['document']['submission_id'], 'first-submission')
 
+    def test_new_packet_without_admission_still_refuses(self):
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import JobStore
+        self.prepare()
+        packet = baseline.held_packet(self.installation / 'runs/first/PACKET.json')
+        with JobStore.open(packet['deployment']['job_store'], authority_uuid=packet['deployment']['authority_uuid'], incarnation='missing-admission', clock=lambda: '2026-12-09T00:00:00.000Z') as store:
+            with self.assertRaisesRegex(ContractRefusal, 'requires request UUID, explicit project UUID, source commit and installed host authority'):
+                baseline._submit_packet(store, object(), packet)
+
     def test_invalid_prerequisite_does_not_consume_then_supported_start_recovers(self):
         self.prepare()
         run = self.installation / 'runs/first'
