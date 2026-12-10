@@ -28,50 +28,48 @@ class HeldUnableRetirement(unittest.TestCase):
         retained.scenario(case, owner_settled=True, interrupted_settlement=True)
 
     def test_e91df7bc_settlement_after_a_rollout_changed_the_composed_input(self):
-        # D-ag: a rollout between the attempt's start and the owner's
-        # settlement changes the input its stage would be composed with now.
-        # Settlement describes the delivered input and ends the attempt.
-        # Only the adapter's input description is rolled forward: the field
-        # attempt's launch delivery was already torn down, so adoption there
-        # answers absent rather than comparing today's composition.
+        # D-ag (00H): a rollout between the attempt's start and the owner's
+        # settlement changed the worker's composed input and its profile.
+        # Settlement and the cancellation's conclude still end the ENDED
+        # attempt. The rolled identities are applied where this worker
+        # COMPARES them (adapter description, stage match, offer claim);
+        # composing a whole new provider profile is beyond this fixture.
         from baton_v12.job_manager import owner_settlement
         from tools import single_worker
         case = providers.CodexToClaude()
         self.addCleanup(case.doCleanups)
         case.setUp()
-        original_given, original_adapter, settle = single_worker._SingleWorker._given_for, single_worker._SingleWorker._adapter, owner_settlement.settle
+        Worker = single_worker._SingleWorker
+        original_given, original_adapter, settle = Worker._given_for, Worker._adapter, owner_settlement.settle
         rolled, describing = [], []
         def given_for(worker, stage=None):
             given = original_given(worker, stage)
             if stage is None or not (rolled and describing):
                 return given
             return dict(given, input_manifest=dict(given["input_manifest"], manifest_digest="sha256:" + "4" * 64))
-        original_matches = single_worker._SingleWorker._matches
-        def matches(worker, stage, job):
-            # The field shape: the worker's profile changed in the rollout.
-            if not rolled:
-                return original_matches(worker, stage, job)
-            worker.given = dict(worker.given, profile_name="rolled-" + worker.given["profile_name"], profile_digest="sha256:" + "5" * 64)
-            try:
-                return original_matches(worker, stage, job)
-            finally:
-                worker.given = dict(worker.given, profile_name=worker.given["profile_name"][len("rolled-"):], profile_digest=saved[id(worker)])
-        saved = {}
         def adapter(worker, *args, **kwargs):
             describing.append(True)
             try:
                 return original_adapter(worker, *args, **kwargs)
             finally:
                 describing.pop()
+        def comparing(original):
+            def compare(worker, *args, **kwargs):
+                if not rolled:
+                    return original(worker, *args, **kwargs)
+                kept = worker.given
+                worker.given = dict(kept, profile_name="rolled-" + kept["profile_name"], profile_digest="sha256:" + "5" * 64)
+                try:
+                    return original(worker, *args, **kwargs)
+                finally:
+                    worker.given = kept
+            return compare
         def settle_after_rollout(*args, **kwargs):
             rolled.append(True)
             return settle(*args, **kwargs)
-        def remember(worker, stage, job):
-            saved.setdefault(id(worker), worker.given["profile_digest"])
-            return matches(worker, stage, job)
-        with mock.patch.object(single_worker._SingleWorker, "_matches", remember), \
-                mock.patch.object(single_worker._SingleWorker, "_given_for", given_for), \
-                mock.patch.object(single_worker._SingleWorker, "_adapter", adapter), \
+        with mock.patch.object(Worker, "_given_for", given_for), mock.patch.object(Worker, "_adapter", adapter), \
+                mock.patch.object(Worker, "_matches", comparing(Worker._matches)), \
+                mock.patch.object(Worker, "_claim", comparing(Worker._claim)), \
                 mock.patch.object(owner_settlement, "settle", settle_after_rollout):
             retained.scenario(case, owner_settled=True)
         self.assertTrue(rolled)

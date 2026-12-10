@@ -1665,6 +1665,12 @@ class _SingleWorker:
                         self._given_for(stage)["input_manifest"],
                         what="this single worker's configured input"),
                     "policy_digest": self._given_for(stage)["policy_digest"]}
+        if self._rolled_forward(stage["attempt_id"]):
+            # D-ag: the offer an ENDED pre-rollout attempt was claimed under
+            # names the profile, input and policy of that release. Ending it
+            # runs no provider, so the offer's own identity, Authority, Work
+            # and participant still have to match; the rolled axes do not.
+            expected = {key: expected[key] for key in ("offer_id", "authority_uuid", "work_id", "participant")}
         for member, value in expected.items():
             if row.get(member) != value:
                 _refuse(f"the claimed offer's {member} does not match this "
