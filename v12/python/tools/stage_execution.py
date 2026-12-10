@@ -8753,7 +8753,7 @@ class StageObservation:
         if any(stage['kind'] == 'integration' for stage in stages):
             from baton_v12.authority.read_snapshot import load as load_authority
             from baton_v12.integration.read_snapshot import load as load_integration
-            with Authority.open_readonly(self.given['authority_store'], expected_authority_uuid=self.given['authority_uuid']) as authority:
+            with _authority_read('read-only integration Authority', lambda: Authority.open_readonly(self.given['authority_store'], expected_authority_uuid=self.given['authority_uuid'])) as authority:
                 result.authority = load_authority(authority)
             targets = {self.target_for(stage['job_id']) for stage in stages if stage['kind'] == 'integration'}
             with IntegrationStore.open_readonly(self.given['integration_store'], incarnation=_incarnation(control), clock=_now) as coordinator:
@@ -8793,7 +8793,7 @@ class StageObservation:
         from contextlib import nullcontext
         authority = getattr(self, 'authority', None)
         coordinator = getattr(self, 'integration', None)
-        with (nullcontext(authority) if authority is not None else Authority.open_readonly(self.given['authority_store'], expected_authority_uuid=self.given['authority_uuid'])) as authority:
+        with (nullcontext(authority) if authority is not None else _authority_read('read-only integration Authority', lambda: Authority.open_readonly(self.given['authority_store'], expected_authority_uuid=self.given['authority_uuid']))) as authority:
             with (nullcontext(coordinator) if coordinator is not None else IntegrationStore.open_readonly(self.given['integration_store'], incarnation=_incarnation(self.control), clock=_now)) as coordinator:
                 context = SimpleNamespace(given=self.given, control=self.control, jobs=self.jobs,
                     authority=authority, integration=coordinator,

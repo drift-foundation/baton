@@ -33,6 +33,7 @@ names = ['tests.job_manager.test_status_snapshot',
          'tests.tools.test_job_task_delivery.ARestartAdoptsTheDeliveredAttempt.test_a_crash_at_the_boundary_resumes_delivered',
          'tests.tools.test_job_viewer.TheRealObservationReaderReachesTheView.test_the_view_renders_the_real_model_free_completion',
          'tests.tools.test_owner_commented_closure.OwnerCommentedClosure.test_field_failure_replay_restart_archive_restore_and_detail',
+         'tests.tools.test_stage_execution.OrdinaryTerminalLifecycle.test_fresh_process_observes_owned_completion_after_serving_closes',
          'tests.tools.test_job_observation',
          'tests.tools.test_job_tui',
          'tests.tools.test_offline_job_status.OfflineJobStatus.test_stopped_instance_reads_durable_jobs_without_execution']
