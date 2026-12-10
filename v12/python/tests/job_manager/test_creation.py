@@ -444,6 +444,49 @@ class TheCreation(CreationCase):
         self.assertEqual(held["work"]["state"], "created")
         self.assertEqual(self.authorization.created, [])
 
+    def test_single_job_lookup_contains_a_corrupt_task_row(self):
+        self.created()
+        self.jobs._connection.execute(
+            "UPDATE template_jobs SET task_document = '' WHERE job_id = ?",
+            (JOB,))
+        # An absent unrelated Job stays absent; enumeration and the corrupt
+        # Job's own full-row lookup still report the integrity fault.
+        self.assertIsNone(created_job_of(self.jobs, fixture_uuid("unrelated")))
+        for read in (lambda: created_job_of(self.jobs, JOB),
+                     lambda: created_job_rows(self.jobs)):
+            with self.assertRaises(ContractRefusal) as caught:
+                read()
+            self.assertEqual((caught.exception.category, caught.exception.code),
+                             ("integrity", "schema"))
+            self.assertIn("task_document is durable text", caught.exception.message)
+
+    def test_resolution_reads_keep_their_integrity_check_with_a_corrupt_task(self):
+        from baton_v12.job_manager import creation, verification_profiles
+
+        self.created()
+        expected = creation.resolution_of(self.jobs, JOB)
+        self.jobs._connection.execute(
+            "UPDATE template_jobs SET task_document = '' WHERE job_id = ?", (JOB,))
+        self.assertEqual(creation.resolution_of(self.jobs, JOB), expected)
+        self.assertIsNone(verification_profiles.for_job(self.jobs, JOB))
+        self.jobs._connection.execute(
+            "UPDATE template_jobs SET resolution_digest = ? WHERE job_id = ?",
+            ("sha256:" + "0" * 64, JOB))
+        with self.assertRaises(ContractRefusal):
+            creation.resolution_of(self.jobs, JOB)
+
+    def test_corrupt_task_does_not_open_the_design_approval_gate(self):
+        from baton_v12.job_manager import projection, role_contract
+
+        self.created()
+        self.jobs._connection.execute(
+            "UPDATE template_jobs SET task_document = '', template_version = ? WHERE job_id = ?",
+            (role_contract.DESIGN_TEMPLATE_2, JOB))
+        gate = projection._design_gate(self.jobs, {
+            "job_id": JOB, "stage_id": JOB + "/implementation", "kind": "implementation"})
+        self.assertEqual(gate["state"], "design-approval")
+        self.assertFalse(gate["open"])
+
     def test_a_work_that_does_not_exist_yet_is_created_replayably(self):
         self.authorization.known = False
         held = self.created(authorization=self.authorization)

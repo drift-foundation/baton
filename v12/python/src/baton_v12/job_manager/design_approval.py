@@ -21,8 +21,7 @@ def refuse(message):
 
 
 def selected(store, job_id):
-    record = creation.created_job_of(store, job_id)
-    return record is not None and record['template_version'] in (role_contract.DESIGN_TEMPLATE, role_contract.DESIGN_TEMPLATE_2)
+    return creation.template_version_of(store, job_id) in (role_contract.DESIGN_TEMPLATE, role_contract.DESIGN_TEMPLATE_2)
 
 
 def continuation(store, job_id):

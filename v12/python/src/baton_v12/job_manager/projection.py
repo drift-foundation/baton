@@ -846,8 +846,7 @@ def stage_states(store, operations, stages=None, snapshot=None):
 
 def _design_gate(store, stage):
     from . import creation, design_approval, role_contract
-    record = creation.created_job_of(store, stage['job_id'])
-    if stage['kind'] != 'implementation' or not record or record['template_version'] != role_contract.DESIGN_TEMPLATE_2:
+    if stage['kind'] != 'implementation' or creation.template_version_of(store, stage['job_id']) != role_contract.DESIGN_TEMPLATE_2:
         return None
     try:
         state = design_approval.eligible(store, stage['job_id'])
