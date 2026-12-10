@@ -292,6 +292,17 @@ owning Work explicitly selects one, its log is retained in that Work's
 evidence, and a retry after a fix is a NEW selected checkpoint, not an
 automatic rerun. Declare the affected groups in the handoff and run only those.
 
+### Disk syncs are disabled for test runs
+
+Owner ruling 2026-12-10 (Work 020). `just test-one`, `test-group` and
+`test-all` run under `eatmydata` when it is installed, so `fsync` and
+`fdatasync` are no-ops for the run's own processes. Profiling showed about half
+of a slow test's wall time was SQLite and file syncs, and 16 parallel shards
+queued on the shared disk: `tools-pure` took about 55 minutes with syncs and 6
+minutes without, all 4557 tests passing. No test depends on surviving a power
+loss, and deployed Baton keeps full syncs. Set `BATON_V12_TEST_SYNC=1` to run
+with real syncs; without `eatmydata` the recipes run exactly as before.
+
 ### Slow end-to-end classes stay out of implement/review loops
 
 Owner ruling 2026-12-10. Implementers and reviewers never run a whole logical

@@ -220,11 +220,15 @@ test-group GROUP JOBS='' SUMMARY='':
     esac
     if [[ -n "{{JOBS}}" ]]; then ARGS+=(--jobs "{{JOBS}}"); fi
     if [[ -n "{{SUMMARY}}" ]]; then ARGS+=(--summary "{{SUMMARY}}"); fi
-    exec "$PREPARED" tools/parallel_test.py "${ARGS[@]}"
+    # Test speed (owner ruling 2026-12-10, Work 020): run under eatmydata when
+    # installed, so fsync/fdatasync are no-ops for this run's own processes.
+    # Product code and deployments keep full syncs; BATON_V12_TEST_SYNC=1 opts out.
+    NOSYNC=(); if [[ -z "${BATON_V12_TEST_SYNC:-}" ]] && command -v eatmydata >/dev/null; then NOSYNC=(eatmydata); fi
+    exec "${NOSYNC[@]}" "$PREPARED" tools/parallel_test.py "${ARGS[@]}"
 
 # Run named unittest ids (package.module[.Class[.method]]) on the prepared interpreter.
 test-one +IDS:
-    cd "{{justfile_directory()}}" && PREPARED="$(python3 -m tools.environment interpreter)" && PYTHONPATH=src exec "$PREPARED" -m unittest -v {{IDS}}
+    cd "{{justfile_directory()}}" && PREPARED="$(python3 -m tools.environment interpreter)" && NOSYNC="$([ -z "${BATON_V12_TEST_SYNC:-}" ] && command -v eatmydata || true)" && PYTHONPATH=src exec $NOSYNC "$PREPARED" -m unittest -v {{IDS}}
 
 # THE full supported run, with a retained log. LOG is an absolute path outside
 # /tmp; the JSON ledger lands beside it as LOG-with-.summary.json and the
@@ -264,8 +268,13 @@ test-all LOG JOBS='':
     fi
     ARGS=(--phase all --with-supervised --account --keep-going --summary "${LOG%.log}.summary.json" --retain "$(dirname "$LOG")")
     if [[ -n "{{JOBS}}" ]]; then ARGS+=(--jobs "{{JOBS}}"); fi
+    # Test speed (owner ruling 2026-12-10, Work 020): run under eatmydata when
+    # installed, so fsync/fdatasync are no-ops for this run's own processes.
+    # Product code and deployments keep full syncs; BATON_V12_TEST_SYNC=1 opts out.
+    NOSYNC=(); if [[ -z "${BATON_V12_TEST_SYNC:-}" ]] && command -v eatmydata >/dev/null; then NOSYNC=(eatmydata); fi
+    echo "[test-all] syncs ${NOSYNC[*]:-enabled}" | tee -a "$LOG"
     set +e
-    "$PREPARED" tools/parallel_test.py "${ARGS[@]}" 2>&1 | tee -a "$LOG"
+    "${NOSYNC[@]}" "$PREPARED" tools/parallel_test.py "${ARGS[@]}" 2>&1 | tee -a "$LOG"
     CODE=${PIPESTATUS[0]}
     # DRIFT IS VISIBLE: the identity is taken again after the run; if the tested
     # bytes changed under the run, the evidence names it and the run fails.
