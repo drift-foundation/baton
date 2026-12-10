@@ -833,7 +833,9 @@ validator remains a failure, never a skip or a simulated syntax acceptance.
 `sh v12/python/verify-status-snapshot.sh` runs the exact collected IDs for the
 snapshot regressions, shared status/TUI modules, one offline installed read,
 and exact live-reclaim, nominated-Work admission, recovery-sweep and
-managed-preparation adoption regressions. Capacity
+managed-preparation adoption, integration representation and unreadable-deferral
+regressions, plus supplied task readers, completed-review views and closure with
+unused integration handles. Capacity
 reads are checked as plain built-in documents on both live and detached stores.
 It uses worker Python, two workers, real disposable stores and deterministic
 provider/engine fixtures. It selects no whole logical group or live service.

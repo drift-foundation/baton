@@ -5541,14 +5541,16 @@ class StageExecution:
         from baton_v12.integration.read_snapshot import load as load_integration
         result = copy(self)
         result.pooled = self.pooled.for_snapshot(snapshot)
-        if self.integrator is not None:
+        integration_stages = [one['stage'] for one in snapshot['owned'].values()
+                              if one['stage']['kind'] == 'integration' and one['episode'] is not None]
+        if self.integrator is not None and integration_stages:
             result.integrator = copy(self.integrator)
             deployment = copy(self.integrator.deployment)
             deployment.jobs = snapshot['store']
             from baton_v12.worker_manager.read_snapshot import load as load_control
             deployment.control = load_control(deployment.control, deployment.jobs, all_records=getattr(deployment.jobs, '_status_all_jobs', True))
             deployment.authority = load_authority(deployment.authority)
-            targets = {deployment.target_for(stage['job_id']) for stage in snapshot['stages'] if stage['kind'] == 'integration'}
+            targets = {deployment.target_for(stage['job_id']) for stage in integration_stages}
             deployment.integration = load_integration(deployment.integration, targets)
             result.integrator.deployment = deployment
         return result

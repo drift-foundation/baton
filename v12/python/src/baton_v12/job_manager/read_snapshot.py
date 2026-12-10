@@ -1,6 +1,7 @@
 """Set-based loading of Job-owned status records, before any external reads."""
 from copy import copy
 import json
+import sqlite3
 
 from ..records import Records
 
@@ -16,11 +17,12 @@ def load(store, job_ids=None):
     if isinstance(store._connection, Records):
         return store
     tables = {}
+    errors = {}
     with store.read_snapshot():
         connection = store._connection
         if job_ids is None:
             for table in TABLES:
-                tables[table] = [dict(row) for row in connection.execute('SELECT rowid AS rowid, * FROM ' + table + ' ORDER BY rowid')]
+                tables[table] = _table(connection, table, errors)
         else:
             # The related closure includes dependency states, MANUAL phases
             # and recovery ancestry. It never includes unrelated Jobs.
@@ -41,8 +43,7 @@ def load(store, job_ids=None):
             tables['fresh_attempts'] = [dict(row) for row in connection.execute('SELECT rowid AS rowid, * FROM fresh_attempts WHERE job_id IN (SELECT value FROM json_each(?)) OR prior_job_id IN (SELECT value FROM json_each(?)) ORDER BY rowid', (wanted, wanted))]
             stages = json.dumps([row['stage_id'] for row in tables['stages']])
             for table in ('episodes', 'receipts', 'deferrals', 'stage_allocations', 'integration_capacity_roots'):
-                tables[table] = [dict(row) for row in connection.execute(
-                    'SELECT rowid AS rowid, * FROM ' + table + ' WHERE stage_id IN (SELECT value FROM json_each(?)) ORDER BY rowid', (stages,))]
+                tables[table] = _table(connection, table, errors, ' WHERE stage_id IN (SELECT value FROM json_each(?))', (stages,))
             roots = json.dumps([row['orchestration_id'] for row in tables['integration_capacity_roots']])
             tables['integration_capacity_members'] = [dict(row) for row in connection.execute('SELECT rowid AS rowid, * FROM integration_capacity_members WHERE orchestration_id IN (SELECT value FROM json_each(?)) ORDER BY rowid', (roots,))]
             tables['creation_requests'] = []
@@ -60,7 +61,21 @@ def load(store, job_ids=None):
             for table in ('meta', 'pool_generations', 'pool_workers'):
                 tables[table] = [dict(row) for row in connection.execute('SELECT rowid AS rowid, * FROM ' + table + ' ORDER BY rowid')]
     result = copy(store)
-    result._connection = Records(tables)
+    result._connection = Records(tables, errors=errors)
     result._status_all_jobs = job_ids is None
     result._status_selected_jobs = None if job_ids is None else rendered
     return result
+
+
+def _table(connection, table, errors, where='', operands=()):
+    try:
+        return [dict(row) for row in connection.execute(
+            'SELECT rowid AS rowid, * FROM ' + table + where + ' ORDER BY rowid', operands)]
+    except sqlite3.DatabaseError as failure:
+        # Deferrals are an evidence surface, not execution state. Preserve
+        # their read failure for the existing projection owner to report;
+        # never turn missing evidence into an empty successful result.
+        if table != 'deferrals':
+            raise
+        errors[table] = failure
+        return []

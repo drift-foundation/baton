@@ -7,6 +7,7 @@ import json
 import os
 
 from ..contracts import ContractRefusal, digest, digest_of_bytes
+from ..records import read_rows
 from . import attempts, intake, review_cycles, answered_recovery, model_attribution
 from .store import manager_signature
 
@@ -28,7 +29,7 @@ def of_operation(store, operation):
 
 
 def current(store, line):
-    rows = store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid DESC", (KIND,))
+    rows = read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', KIND), ('state', 'committed')), order=('-rowid',))
     for row in rows:
         record = json.loads(row['result'])
         if record['line_id'] == line['line_id']:

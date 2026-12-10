@@ -250,6 +250,17 @@ class Snapshot(fixtures.JobManagerCase):
                 self.assertEqual(case.manual.execution_gate(frozen._connection, identity, at(12)),
                                  case.manual.execution_gate(case.jobs._connection, identity, at(12)))
 
+    def test_unreadable_deferrals_keep_the_live_evidence_error_and_execution_state(self):
+        identity = self.populate(1)
+        self.jobs._connection.execute('DROP TABLE deferrals')
+        expected = self.reference()
+        self.assertEqual(self.status(), expected)
+        self.assertEqual(self.status(job_ids=[identity]), expected)
+        stage = identity + '/implementation'
+        reason = projection.deferral_of(read_snapshot.load(self.jobs, [identity]), stage)
+        self.assertEqual(reason, projection.deferral_of(self.jobs, stage))
+        self.assertEqual(reason[0]['code'], 'unreadable')
+
     def test_record_selectors_match_sql_order_null_and_json_semantics(self):
         self.populate(1)
         snapshot = read_snapshot.load(self.jobs)

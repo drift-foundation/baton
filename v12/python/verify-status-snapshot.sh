@@ -23,10 +23,16 @@ from tools import parallel_test, source_identity
 
 names = ['tests.job_manager.test_status_snapshot',
          'tests.job_manager.test_status',
+         'tests.job_manager.test_sweep.AFailureToRecordTheREASONIsNotASuccess',
+         'tests.job_manager.test_admission_drain.JobBetweenPhases.test_ordinary_review_correction_and_internal_integration_during_drain',
+         'tests.integration.test_managed_storage.NeitherReaderAnswersADoubleRepresentation',
          'tests.job_manager.test_native_stop_restart.NativeStopRestart.test_cancellation_stops_exact_runtime_before_expiry_without_releasing_hold',
          'tests.job_manager.test_admission_drain.RequestAcceptance.test_nominated_same_job_recovery_uses_no_new_permit',
          'tests.job_manager.test_retained_recovery_execution.OneApprovedRecoveryVerifiesTheRetainedBytesAndReachesReview.test_the_gate_opens_only_on_the_handoff_and_the_tick_then_admits',
          'tests.integration.test_managed_storage.ThePreparationIsAdoptedFromWhatItCollected.test_the_collected_preparation_is_adopted_end_to_end',
+         'tests.tools.test_job_task_delivery.ARestartAdoptsTheDeliveredAttempt.test_a_crash_at_the_boundary_resumes_delivered',
+         'tests.tools.test_job_viewer.TheRealObservationReaderReachesTheView.test_the_view_renders_the_real_model_free_completion',
+         'tests.tools.test_owner_commented_closure.OwnerCommentedClosure.test_field_failure_replay_restart_archive_restore_and_detail',
          'tests.tools.test_job_observation',
          'tests.tools.test_job_tui',
          'tests.tools.test_offline_job_status.OfflineJobStatus.test_stopped_instance_reads_durable_jobs_without_execution']

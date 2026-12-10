@@ -2225,11 +2225,10 @@ def _one_representation(connection, canonical_target_id, source_proposal_id,
     """
     holding = [table for table in ("integration_results",
                                    "managed_integration_results")
-               if connection.execute(
-                   f"SELECT 1 FROM {table} WHERE canonical_target_id = ? "
-                   f"AND source_proposal_id = ? AND target_revision = ?",
-                   (canonical_target_id, source_proposal_id,
-                    target_revision)).fetchone() is not None]
+               if read_rows(connection, table, columns=('1',), equal=(
+                   ('canonical_target_id', canonical_target_id),
+                   ('source_proposal_id', source_proposal_id),
+                   ('target_revision', target_revision))).fetchone() is not None]
     if len(holding) > 1:
         raise ContractRefusal(
             "integrity", "schema",

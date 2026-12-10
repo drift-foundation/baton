@@ -36,14 +36,17 @@ class Records:
     """Detached rows. Any accidental SQL or write in derivation fails closed."""
     in_transaction = False
 
-    def __init__(self, tables):
+    def __init__(self, tables, *, errors=None):
         self.tables = tables
+        self.errors = errors or {}
         self.indexes = {}
 
     def execute(self, *args, **kwargs):
         raise RuntimeError('SQL is forbidden during snapshot derivation')
 
     def candidates(self, table, equal):
+        if table in self.errors:
+            raise self.errors[table]
         rows = self.tables[table]
         if not equal:
             return rows
