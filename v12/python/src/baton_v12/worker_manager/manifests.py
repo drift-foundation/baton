@@ -56,7 +56,7 @@ def _manifest_row(connection, key):
     longer read is caught where the row is adopted rather than by the caller
     that was about to compare declarations against it.
     """
-    found = read_rows(connection, 'manifests' ,equal=(('digest', key),)).fetchone()
+    found = read_rows(connection, 'manifests', equal=(('digest', key),)).fetchone()
     if found is None:
         return None
     return boundaries.row(found, "a retained manifest",

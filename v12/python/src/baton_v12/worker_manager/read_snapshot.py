@@ -1,6 +1,7 @@
 """A detached control-store read for one status operation's selected attempts."""
 from copy import copy
 import json
+import os
 
 from ..records import Records
 
@@ -8,12 +9,23 @@ from ..records import Records
 def load(store, jobs, *, all_records=False):
     if isinstance(store._connection, Records):
         return store
+    # Several composed readers can hold distinct handles for the same store.
+    # Share rows within this Job operation, retaining each handle's capability
+    # metadata and never retaining a snapshot across refreshes.
+    cache = getattr(jobs, '_status_controls', None)
+    if cache is None:
+        cache = jobs._status_controls = {}
+    key = (os.path.realpath(store.database), all_records)
+    if key in cache:
+        result = copy(store)
+        result._connection = cache[key]
+        return result
     if all_records:
         from .schema import TABLES
         with store.snapshot():
             tables = {table: [dict(row) for row in store._connection.execute('SELECT rowid AS rowid, * FROM ' + table + ' ORDER BY rowid')] for table in TABLES}
         result = copy(store)
-        result._connection = Records(tables)
+        result._connection = cache[key] = Records(tables)
         return result
     tables = {}
     attempts = {row['attempt_id'] for row in jobs._connection.tables['episodes']}
@@ -61,5 +73,5 @@ def load(store, jobs, *, all_records=False):
         selected('manifests', 'digest', digests)
         tables['meta'] = [dict(row) for row in connection.execute('SELECT rowid AS rowid, * FROM meta ORDER BY rowid')]
     result = copy(store)
-    result._connection = Records(tables)
+    result._connection = cache[key] = Records(tables)
     return result

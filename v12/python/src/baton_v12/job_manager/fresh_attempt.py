@@ -1098,7 +1098,7 @@ def fresh_attempt_of(store, job_id):
     from . import schema
 
     boundaries.identity(job_id, "a Job id")
-    found = read_rows(store._connection, 'fresh_attempts' ,equal=(('job_id', job_id),)).fetchone()
+    found = read_rows(store._connection, 'fresh_attempts', equal=(('job_id', job_id),)).fetchone()
     if found is None:
         return None
     return boundaries.row(found, "a persisted fresh attempt",
@@ -1112,7 +1112,7 @@ def successors_of(store, prior_job_id):
     boundaries.identity(prior_job_id, "a Job id")
     return [boundaries.row(record, "a persisted fresh attempt",
                            schema.FRESH_ATTEMPT_COLUMNS)
-            for record in read_rows(store._connection, 'fresh_attempts' ,equal=(('prior_job_id', prior_job_id),), order=('intended_at', 'job_id')).fetchall()]
+            for record in read_rows(store._connection, 'fresh_attempts', equal=(('prior_job_id', prior_job_id),), order=('intended_at', 'job_id')).fetchall()]
 
 
 # WHAT THE SIBLING RECOVERY ADMISSION READS OUT OF THIS MODULE, and three

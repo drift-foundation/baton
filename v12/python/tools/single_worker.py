@@ -2975,6 +2975,16 @@ class _SingleWorker:
     # the manager's lifetime is not the container's, so a restarted manager
     # reaches exactly the same delivery by rereading exactly the same files.
 
+    def for_snapshot(self, jobs, control):
+        from copy import copy
+        result = copy(self)
+        result.control = control
+        if self.execution_context is not None:
+            result.execution_context = job_execution_reader(jobs)
+        if self.job_task is not None:
+            result.job_task = job_task_reader(jobs)
+        return result
+
     def observed_exchange(self, stage):
         """This attempt's exchange, as an observation that never raises.
 

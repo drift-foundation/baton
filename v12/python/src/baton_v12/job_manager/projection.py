@@ -499,11 +499,10 @@ def materialized(store, stages=None, *, job_ids=None):
     that has no handle on the Worker Manager cannot reach it however it is
     edited later. `stage_states` acquires the observations AFTER this returns.
 
-    WHAT IS INSIDE IS THIS DATABASE AND BOUNDED VALIDATION, which is what
-    DB-1 permits: `submission`, `episodes`, `ending`, `scheduler` and
-    `integration_capacity` reads of the store already given, each still
-    through its own owner's public reader, plus the `boundaries` row checks
-    those readers perform in memory. No filesystem, no engine, no callback.
+    The store boundary loads raw records with bounded set queries. Owner
+    readers then validate those detached records without SQL, filesystem,
+    engine or external callbacks. The validation rules are the same rules
+    used by live transactional readers.
 
     AN EARLIER COHERENT MOMENT IS NOT AN OMISSION. A submission that commits
     after this view is taken is absent from it WHOLE -- its Job, its stages
@@ -512,8 +511,9 @@ def materialized(store, stages=None, *, job_ids=None):
     its stages, a stage reported without its Job, or an episode reported
     beside another episode's receipts.
 
-    `stages` is the caller's own row set, unchanged in meaning: it is still
-    whatever rows were handed in, and only the remaining tables are read.
+    `stages` is the caller's own row set, unchanged in meaning. Selected
+    Jobs include their execution phases; related ancestors are available for
+    provenance but do not appear as additional rendered Jobs.
     """
     from .integration_capacity import failed_integration_of
     from .publication_execution import execution_gate as publication_gate
@@ -530,10 +530,6 @@ def materialized(store, stages=None, *, job_ids=None):
                       for job in manual_jobs for phase in job["phases"]}
         rows = stages if stages is not None else submission.stage_rows(store)
         jobs = submission.job_rows(store)
-        selected = getattr(store, '_status_selected_jobs', None)
-        if selected is not None:
-            rows = [row for row in rows if row['job_id'] in selected]
-            jobs = [job for job in jobs if job['job_id'] in selected]
         owned = {}
         pool = scheduler.active_pool_document(store)
         settlements = owner_settlement.cessation_proofs(store)
@@ -1294,6 +1290,9 @@ def status(store, operations, *, observed_at, job_ids=None):
         job["archived"] = bool(receipt and receipt["archived"])
         if receipt:
             job["archive_receipt"] = receipt
+    selected = getattr(store, '_status_selected_jobs', None)
+    if selected is not None:
+        jobs = [job for job in jobs if job['job_id'] in selected]
     return documents.status(
         schema=version, observed_at=observed_at,
         incarnation=store.incarnation,

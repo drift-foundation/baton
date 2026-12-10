@@ -22,18 +22,20 @@ def load(store, job_ids=None):
             for table in TABLES:
                 tables[table] = [dict(row) for row in connection.execute('SELECT rowid AS rowid, * FROM ' + table + ' ORDER BY rowid')]
         else:
-            # Include a MANUAL Job's execution Jobs, but never other Jobs.
-            wanted = json.dumps(list(job_ids))
-            tables['manual_phases'] = [dict(row) for row in connection.execute(
-                'SELECT rowid AS rowid, * FROM manual_phases WHERE job_id IN (SELECT value FROM json_each(?)) ORDER BY rowid', (wanted,))]
-            selected = set(job_ids) | {row['execution_job_id'] for row in tables['manual_phases']}
-            rendered = set(selected)
-            # Recovery provenance can refer to ancestors. Load only that
-            # lineage, never an unrelated Job, in one recursive set query.
-            selected.update(row[0] for row in connection.execute(
-                "WITH RECURSIVE lineage(job_id) AS (SELECT value FROM json_each(?) UNION SELECT fresh.prior_job_id FROM fresh_attempts fresh JOIN lineage ON fresh.job_id = lineage.job_id UNION SELECT json_extract(op.result, '$.prior_job_id') FROM operations op JOIN lineage ON json_extract(op.result, '$.job_id') = lineage.job_id WHERE op.state = 'committed' AND json_extract(op.result, '$.prior_job_id') IS NOT NULL) SELECT job_id FROM lineage", (json.dumps(sorted(selected)),)))
+            # The related closure includes dependency states, MANUAL phases
+            # and recovery ancestry. It never includes unrelated Jobs.
+            rendered = set(job_ids)
+            selected = {row[0] for row in connection.execute(
+                "WITH RECURSIVE related(job_id) AS ("
+                "SELECT value FROM json_each(?) "
+                "UNION SELECT phase.execution_job_id FROM manual_phases phase JOIN related ON phase.job_id = related.job_id "
+                "UNION SELECT phase.job_id FROM manual_phases phase JOIN related ON phase.execution_job_id = related.job_id "
+                "UNION SELECT json_extract(dependency.value, '$.job_id') FROM stages stage JOIN related ON stage.job_id = related.job_id, json_each(stage.depends_on) dependency "
+                "UNION SELECT fresh.prior_job_id FROM fresh_attempts fresh JOIN related ON fresh.job_id = related.job_id "
+                "UNION SELECT json_extract(op.result, '$.prior_job_id') FROM operations op JOIN related ON json_extract(op.result, '$.job_id') = related.job_id WHERE op.state = 'committed' AND json_extract(op.result, '$.prior_job_id') IS NOT NULL"
+                ") SELECT job_id FROM related", (json.dumps(sorted(rendered)),))}
             wanted = json.dumps(sorted(selected))
-            for table in ('jobs', 'manual_jobs', 'stages', 'job_execution_limits', 'template_jobs', 'design_continuations', 'role_assignments'):
+            for table in ('jobs', 'manual_jobs', 'manual_phases', 'stages', 'job_execution_limits', 'template_jobs', 'design_continuations', 'role_assignments'):
                 tables[table] = [dict(row) for row in connection.execute(
                     'SELECT rowid AS rowid, * FROM ' + table + ' WHERE job_id IN (SELECT value FROM json_each(?)) ORDER BY rowid', (wanted,))]
             tables['fresh_attempts'] = [dict(row) for row in connection.execute('SELECT rowid AS rowid, * FROM fresh_attempts WHERE job_id IN (SELECT value FROM json_each(?)) OR prior_job_id IN (SELECT value FROM json_each(?)) ORDER BY rowid', (wanted, wanted))]

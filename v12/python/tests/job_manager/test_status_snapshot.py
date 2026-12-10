@@ -24,12 +24,18 @@ class Snapshot(fixtures.JobManagerCase):
     def populate(self, count, attempts=1):
         for number in range(count):
             identity = str(Uuid(int=number + 1))
-            fixtures.admitted_submit(self.jobs, fixtures.submission('submission-' + identity, [fixtures.job(identity)]))
+            fixtures.admitted_submit(self.jobs, fixtures.submission('submission-' + identity, [fixtures.job(identity, stages=[fixtures.stage(work_id='0000000a-W' + str(number + 1))])]))
             stage = identity + '/implementation'
             for _ in range(attempts - 1):
                 ended = episodes.end_episode(self.jobs, episodes.live_of(self.jobs, stage), 'abandoned-after-restart', 1)
                 episodes.open_next(self.jobs, stage, ended)
         return str(Uuid(int=1))
+
+    def admit_current(self, identity):
+        acts = self.operations(control=self.manager)
+        stage = self.attempting(self.jobs, identity + '/implementation')
+        self.session.open_work(stage['work_id'])
+        acts.admit(stage, submitted.job_of(self.jobs, identity))
 
     def counted(self, body):
         counts = [0, 0]
@@ -75,24 +81,26 @@ class Snapshot(fixtures.JobManagerCase):
         self.assertLess(sum(counts), 100)
 
     def test_select_counts_do_not_grow_with_jobs_or_attempts(self):
-        self.populate(1, 1)
+        self.admit_current(self.populate(1, 1))
         _, small = self.counted(self.status)
         for number in range(1, 8):
             identity = str(Uuid(int=number + 1))
-            fixtures.admitted_submit(self.jobs, fixtures.submission('more-' + identity, [fixtures.job(identity)]))
+            fixtures.admitted_submit(self.jobs, fixtures.submission('more-' + identity, [fixtures.job(identity, stages=[fixtures.stage(work_id='0000000a-W' + str(number + 1))])]))
             for _ in range(5):
                 stage = identity + '/implementation'
                 ended = episodes.end_episode(self.jobs, episodes.live_of(self.jobs, stage), 'abandoned-after-restart', 1)
                 episodes.open_next(self.jobs, stage, ended)
+            self.admit_current(identity)
         result, medium = self.counted(self.status)
         self.assertEqual(len(result['jobs']), 8)
         for number in range(8, 20):
             identity = str(Uuid(int=number + 1))
-            fixtures.admitted_submit(self.jobs, fixtures.submission('more-' + identity, [fixtures.job(identity)]))
+            fixtures.admitted_submit(self.jobs, fixtures.submission('more-' + identity, [fixtures.job(identity, stages=[fixtures.stage(work_id='0000000a-W' + str(number + 1))])]))
             for _ in range(11):
                 stage = identity + '/implementation'
                 ended = episodes.end_episode(self.jobs, episodes.live_of(self.jobs, stage), 'abandoned-after-restart', 1)
                 episodes.open_next(self.jobs, stage, ended)
+            self.admit_current(identity)
         _, large = self.counted(self.status)
         self.assertEqual(small, medium)
         self.assertEqual(small, large)
@@ -100,6 +108,8 @@ class Snapshot(fixtures.JobManagerCase):
 
     def test_selected_job_load_excludes_unrelated_rows_and_preserves_output(self):
         identity = self.populate(7, 3)
+        for number in range(1, 8):
+            self.admit_current(str(Uuid(int=number)))
         all_jobs = self.status()
         snapshot = read_snapshot.load(self.jobs, [identity])
         self.assertEqual([row['job_id'] for row in snapshot._connection.tables['jobs']], [identity])
@@ -107,6 +117,22 @@ class Snapshot(fixtures.JobManagerCase):
         selected, count = self.counted(lambda: self.status(job_ids=[identity]))
         self.assertEqual(selected['jobs'], [row for row in all_jobs['jobs'] if row['job_id'] == identity])
         self.assertLess(sum(count), 100)
+        from baton_v12.worker_manager.read_snapshot import load as load_control
+        control = load_control(self.manager, snapshot)
+        offers = control._connection.tables['offers']
+        self.assertEqual(len(offers), 1)
+        self.assertEqual(offers[0]['runtime_attempt_id'], episodes.live_of(self.jobs, identity + '/implementation')['attempt_id'])
+
+    def test_selected_job_keeps_dependency_states_without_unrelated_jobs(self):
+        first, second, other = [str(Uuid(int=n)) for n in (1, 2, 3)]
+        fixtures.admitted_submit(self.jobs, fixtures.submission('dependent', [
+            fixtures.job(first), fixtures.job(second, stages=[fixtures.stage(work_id=fixtures.WORK_B,
+                depends_on=[dict(job_id=first, kind='implementation')])]), fixtures.job(other)]))
+        expected = self.status()
+        selected = self.status(job_ids=[second])
+        self.assertEqual(selected['jobs'], [row for row in expected['jobs'] if row['job_id'] == second])
+        frozen = read_snapshot.load(self.jobs, [second])
+        self.assertEqual({row['job_id'] for row in frozen._connection.tables['jobs']}, {first, second})
 
     def test_derivation_cannot_execute_sql_and_snapshot_is_operation_local(self):
         identity = self.populate(1)
@@ -140,6 +166,24 @@ class Snapshot(fixtures.JobManagerCase):
         after = self.status()
         self.assertEqual(before['jobs'][0]['stages'][0]['state'], 'queued')
         self.assertEqual(after['jobs'][0]['stages'][0]['state'], 'claimed')
+        self.assertEqual(self.status(job_ids=[str(Uuid(int=1))]), after)
+
+    def test_composed_readers_share_one_control_snapshot_across_handles(self):
+        from baton_v12.worker_manager import ControlStore
+        from baton_v12.worker_manager.read_snapshot import load
+        self.populate(1)
+        jobs = read_snapshot.load(self.jobs)
+        first = load(self.manager, jobs, all_records=True)
+        self.admit_current(str(Uuid(int=1)))
+        with ControlStore.open_readonly(self.manager.database, incarnation=self.manager.incarnation, clock=self.clock) as other:
+            queries = []
+            other._connection.set_trace_callback(queries.append)
+            second = load(other, jobs, all_records=True)
+            self.assertIs(first._connection, second._connection)
+            self.assertEqual(queries, [])
+            self.assertEqual(second._connection.tables['offers'], [])
+            refreshed = load(other, read_snapshot.load(self.jobs), all_records=True)
+            self.assertEqual(len(refreshed._connection.tables['offers']), 1)
 
     def test_live_offer_provenance_checks_are_preserved(self):
         self.populate(1)
