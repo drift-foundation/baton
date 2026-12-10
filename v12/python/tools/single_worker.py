@@ -1556,6 +1556,12 @@ class _SingleWorker:
                     "work_id": manifest["work_ref"]["work_id"],
                     "profile_name": given["profile_name"],
                     "profile_digest": given["profile_digest"]}
+        if stage.get("attempt_id") and self._rolled_forward(stage["attempt_id"]):
+            # D-ag: an ENDED attempt admitted under an earlier release keeps the
+            # profile it was admitted with; a rollout since changed this
+            # worker's. Concluding it runs no provider, so only the role and
+            # Work still have to match. A live attempt keeps the full check.
+            expected = {key: expected[key] for key in ("kind", "work_id")}
         for member, value in expected.items():
             actual = "review" if member == "kind" and stage.get(member) == "design-review" else stage.get(member)
             if actual != value:
@@ -1759,6 +1765,8 @@ class _SingleWorker:
         return manifest
 
     def _rolled_forward(self, attempt_id):
+        if getattr(self, "control", None) is None:
+            return False
         runtime = attempts.attempt_runtime_of(self.control, attempt_id)
         return runtime is not None and runtime["execution_runtime"] == "destroyed"
 

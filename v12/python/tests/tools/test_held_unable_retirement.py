@@ -46,6 +46,17 @@ class HeldUnableRetirement(unittest.TestCase):
             if stage is None or not (rolled and describing):
                 return given
             return dict(given, input_manifest=dict(given["input_manifest"], manifest_digest="sha256:" + "4" * 64))
+        original_matches = single_worker._SingleWorker._matches
+        def matches(worker, stage, job):
+            # The field shape: the worker's profile changed in the rollout.
+            if not rolled:
+                return original_matches(worker, stage, job)
+            worker.given = dict(worker.given, profile_name="rolled-" + worker.given["profile_name"], profile_digest="sha256:" + "5" * 64)
+            try:
+                return original_matches(worker, stage, job)
+            finally:
+                worker.given = dict(worker.given, profile_name=worker.given["profile_name"][len("rolled-"):], profile_digest=saved[id(worker)])
+        saved = {}
         def adapter(worker, *args, **kwargs):
             describing.append(True)
             try:
@@ -55,7 +66,11 @@ class HeldUnableRetirement(unittest.TestCase):
         def settle_after_rollout(*args, **kwargs):
             rolled.append(True)
             return settle(*args, **kwargs)
-        with mock.patch.object(single_worker._SingleWorker, "_given_for", given_for), \
+        def remember(worker, stage, job):
+            saved.setdefault(id(worker), worker.given["profile_digest"])
+            return matches(worker, stage, job)
+        with mock.patch.object(single_worker._SingleWorker, "_matches", remember), \
+                mock.patch.object(single_worker._SingleWorker, "_given_for", given_for), \
                 mock.patch.object(single_worker._SingleWorker, "_adapter", adapter), \
                 mock.patch.object(owner_settlement, "settle", settle_after_rollout):
             retained.scenario(case, owner_settled=True)
