@@ -1374,6 +1374,9 @@ SYNTHETIC_RECORD_PATHS = {
     # LOCATOR and write its FINDING.md/PLAN.md themselves inside their own disposable
     # checkout; nothing is read from this tree's dossier of the same name.
     "work/records/2026/11/finding-v12-output-publication-recovery",
+    # W385695: test_boundary.DECLARED_LITERALS pins publication_recovery.py's
+    # provenance prose literal (a citation, never opened); the sweep reads the whole literal.
+    "work/records/2026/11/finding-v12-output-publication-recovery/FINDING.md: Consolidated owner selection — 2026-11-22",
     # a reference each dossier case creates inside its own temporary repository
     "work/records/2026/10/finding-v12-pilot-dossier-binding/FINDING.md",
     # the disposition command cases' temporary repository
