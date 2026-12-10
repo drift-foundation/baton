@@ -28,11 +28,15 @@ The additional `tools.next_run_managed` installer and fixed `next_run_entry.py`
 replace preprovisioned slot inputs for the managed path. They remain unaccepted
 candidate code; no host installation has occurred. The operator installation
 input is `baton.managed-next-run-installation/1`, with caller_uid, capacity2..64,
-explicit supplementary groups, one base/compose template, credential_sources and
+explicit supplementary groups, one base/compose/project template, credential_sources and
 source_digest. It contains no precreated run Work, store or slot inventory.
 The template retains existing composer runtime/image/profile/participant/base
-selections; runtime store paths, authority UUID, Work, principals, output roots,
-execution uid/group and credential registry are derived for each allocation.
+selections and names an explicit `project` (project_uuid, team_uuid, project_name,
+team_name, owner_participant); installation refuses without it. Each allocation
+admits its runtime, registers that team/project through the catalog commands and
+submits with installed admission (request UUID, project, source commit, route);
+there is no admission bypass. Runtime store paths, authority UUID, Work, principals,
+output roots, execution uid/group and credential registry are derived for each allocation.
 
 Installation holds source/runtime/vector bytes, compares their inventory digest
 (`payload_digest(source_payload(template['compose']))`) with reviewed source_digest,

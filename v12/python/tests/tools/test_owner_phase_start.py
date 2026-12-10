@@ -1898,7 +1898,11 @@ class FailedCodeRecovery(design_fixture.DesignApprovalCase):
         request = start.enqueue(held.job, selector, operands)
         with mock.patch.object(scheduler, 'active_pool_document', return_value=dict(pool, workers=workers)), \
                 mock.patch.object(type(self.engine), '__call__', engine_run), mock.patch.object(stopped_settlement, '_composed', side_effect=compose), \
-                mock.patch.object(single_worker._SingleWorker, '_adapter_manifest', historical_manifest):
+                mock.patch.object(single_worker._SingleWorker, '_adapter_manifest', historical_manifest), \
+                mock.patch.object(single_worker._SingleWorker, '_rolled_forward', return_value=False):
+            # D-ag: an ENDED pre-rollout producer is now described by its proved
+            # delivered input; only a live mismatched attempt still refuses, and
+            # that refusal is what this withdrawal case needs.
             cli.answer_requests(held.job, held.control, clock=lambda: fixtures.NOW)
         reason = start.request_answer(held.job, request)['refusal']['message']
         self.assertIn('was recorded against input', reason)

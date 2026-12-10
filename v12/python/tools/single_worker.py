@@ -1743,13 +1743,24 @@ class _SingleWorker:
         recorded = attempts.recorded_input_of(self.control, attempt_id)
         if stage is None:
             return self._delivered_manifest(roots, attempt_id, recorded)
-        if recorded is not None and recorded != manifest["manifest_digest"]:
+        if recorded is not None and recorded != manifest["manifest_digest"] and not self._rolled_forward(attempt_id):
             _refuse(f"attempt {attempt_id!r} was recorded against input "
                     f"{recorded!r} and the stage it is served under names "
                     f"{manifest['manifest_digest']!r}; an adapter will not "
                     f"describe an attempt with inputs it was not claimed "
                     f"against", category="integrity", code="digest")
+        if recorded is not None and recorded != manifest["manifest_digest"]:
+            # D-ag: an ENDED attempt started under an earlier release. The
+            # stage is now composed with another input, but the attempt still
+            # has to be described for settlement, cancellation and recovery:
+            # describe what it was DELIVERED, proved off its own root, and
+            # refuse if that cannot be proved. A live attempt still refuses.
+            return self._delivered_manifest(roots, attempt_id, recorded)
         return manifest
+
+    def _rolled_forward(self, attempt_id):
+        runtime = attempts.attempt_runtime_of(self.control, attempt_id)
+        return runtime is not None and runtime["execution_runtime"] == "destroyed"
 
     def _delivered_manifest(self, roots, attempt_id, recorded):
         """The input manifest THIS ATTEMPT WAS COMPOSED WITH, with no stage.

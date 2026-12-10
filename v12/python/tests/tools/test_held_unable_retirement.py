@@ -27,6 +27,40 @@ class HeldUnableRetirement(unittest.TestCase):
         case.setUp()
         retained.scenario(case, owner_settled=True, interrupted_settlement=True)
 
+    def test_e91df7bc_settlement_after_a_rollout_changed_the_composed_input(self):
+        # D-ag: a rollout between the attempt's start and the owner's
+        # settlement changes the input its stage would be composed with now.
+        # Settlement describes the delivered input and ends the attempt.
+        # Only the adapter's input description is rolled forward: the field
+        # attempt's launch delivery was already torn down, so adoption there
+        # answers absent rather than comparing today's composition.
+        from baton_v12.job_manager import owner_settlement
+        from tools import single_worker
+        case = providers.CodexToClaude()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        original_given, original_adapter, settle = single_worker._SingleWorker._given_for, single_worker._SingleWorker._adapter, owner_settlement.settle
+        rolled, describing = [], []
+        def given_for(worker, stage=None):
+            given = original_given(worker, stage)
+            if stage is None or not (rolled and describing):
+                return given
+            return dict(given, input_manifest=dict(given["input_manifest"], manifest_digest="sha256:" + "4" * 64))
+        def adapter(worker, *args, **kwargs):
+            describing.append(True)
+            try:
+                return original_adapter(worker, *args, **kwargs)
+            finally:
+                describing.pop()
+        def settle_after_rollout(*args, **kwargs):
+            rolled.append(True)
+            return settle(*args, **kwargs)
+        with mock.patch.object(single_worker._SingleWorker, "_given_for", given_for), \
+                mock.patch.object(single_worker._SingleWorker, "_adapter", adapter), \
+                mock.patch.object(owner_settlement, "settle", settle_after_rollout):
+            retained.scenario(case, owner_settled=True)
+        self.assertTrue(rolled)
+
     def test_e20a2225_auth_failure_settlement_then_fresh_review(self):
         class Fixture(starts.OwnerPhaseStart, providers.SelectedBase):
             def turn(self, control, role, *args, **kwargs):

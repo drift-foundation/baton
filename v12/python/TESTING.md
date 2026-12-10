@@ -292,6 +292,29 @@ owning Work explicitly selects one, its log is retained in that Work's
 evidence, and a retry after a fix is a NEW selected checkpoint, not an
 automatic rerun. Declare the affected groups in the handoff and run only those.
 
+### Slow end-to-end classes stay out of implement/review loops
+
+Owner ruling 2026-12-10. Implementers and reviewers never run a whole logical
+group (`just test-group ...`), and never run the classes below unless the Work
+changes their own test files or the code they exist to cover. Select the
+individual test ids for the touched behaviour instead; wide group runs happen
+only at host integration, compared against main's baseline.
+
+| Class | In-group seconds (2026-12-10) |
+| --- | --- |
+| `tests.tools.test_execution_limits.TheComposedHostVerificationUsesTheJobsCeiling` | 2472 |
+| `tests.tools.test_owner_phase_start.OwnerPhaseStart` | 1956 |
+| `tests.tools.test_nine_worker.Comparison` | 1814 |
+| `tests.tools.test_scheduler_trace.TheComposedOwnersSupplyAuthorizedTransitions` | 1608 |
+| `tests.tools.test_provider_selection.SelectedCase` | 1165 |
+| `tests.tools.test_dependency_observation_growth.ServingSweepsDoNotGrowObservations` | 1058 |
+| `tests.tools.test_stage_execution.TwoBoundJobsTraverseServingAndCorrection` | composed by several of the above |
+
+Most of this time is waiting and contention, not CPU: the first class takes
+229 s alone and about 11 times longer inside a 16-shard group. Work 020 owns
+finding and removing that waiting; remove a class from this table when its
+cost is fixed.
+
 
 ## Git fixture isolation
 
