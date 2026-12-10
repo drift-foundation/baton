@@ -218,6 +218,24 @@ class Snapshot(fixtures.JobManagerCase):
             job_archive.change(self.jobs, identity, archived=False, operation_id='restore', actor=actor, operations=self.reads)
         self.assertIsNone(self.jobs.operation_record('restore'))
 
+    def test_capacity_documents_are_plain_json_on_live_and_snapshot_reads(self):
+        from baton_v12.contracts.pod import own
+        from baton_v12.job_manager import integration_capacity
+        from tests.job_manager.test_managed_integration_capacity import CapacityCase
+        fixture = CapacityCase()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        jobs, stage, allocation, registered = fixture.registered()
+        expected = integration_capacity.integration_capacity_of(jobs, fixture.ORCHESTRATION)
+        for source in (jobs, read_snapshot.load(jobs, [stage['job_id']])):
+            document = integration_capacity.integration_capacity_of(source, fixture.ORCHESTRATION)
+            self.assertEqual(document, expected)
+            self.assertEqual(own(document), document)
+            self.assertIs(type(document['root']), dict)
+            self.assertTrue(all(type(member) is dict for member in document['members']))
+            self.assertEqual(integration_capacity.root_of_allocation(source, allocation['assignment_id']), expected['root'])
+        self.assertEqual(own(registered), registered)
+
     def test_record_selectors_match_sql_order_null_and_json_semantics(self):
         self.populate(1)
         snapshot = read_snapshot.load(self.jobs)

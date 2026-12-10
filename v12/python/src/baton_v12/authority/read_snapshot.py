@@ -1,5 +1,4 @@
 """Detached Authority facts for the read-only Job/Work catalog."""
-from copy import copy
 from ..records import Records
 
 TABLES = ('work', 'work_label', 'fenced_generation', 'work_creation',
@@ -19,8 +18,5 @@ def load(authority):
             tables[table] = [dict(row) for row in store._db.execute('SELECT rowid AS rowid, * FROM ' + table + ' ORDER BY rowid')] if table in present else []
         return tables
     tables = store.read_snapshot(read)
-    result = copy(authority)
-    result._core = copy(authority._core)
-    result._core._store = copy(store)
-    result._core._store._db = Records(tables)
-    return result
+    detached = type(store)(Records(tables), store._path, store.authority_uuid, readonly=True)
+    return type(authority)(detached, clock=authority._core._clock, new_uuid=authority._core._new_uuid)

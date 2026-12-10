@@ -831,7 +831,9 @@ validator remains a failure, never a skip or a simulated syntax acceptance.
 ### Operation-local status snapshots
 
 `sh v12/python/verify-status-snapshot.sh` runs the exact collected IDs for the
-snapshot regressions, shared status/TUI modules and one offline installed read.
+snapshot regressions, shared status/TUI modules, one offline installed read,
+and exact recovery-sweep and managed-preparation adoption regressions. Capacity
+reads are checked as plain built-in documents on both live and detached stores.
 It uses worker Python, two workers, real disposable stores and deterministic
 provider/engine fixtures. It selects no whole logical group or live service.
 Affected groups are `job_manager`, `tools-pure`, `authority`, `manager-pure` and
