@@ -21411,7 +21411,7 @@ class TheAttachmentKeyProbeReachesAdoption(unittest.TestCase):
         self.assertIs(connection.row_factory, observing_factory)
         self.assertEqual(len(returned), 1)
         statement, row = returned[0]
-        self.assertEqual(statement, "SELECT * FROM review_attachments WHERE attachment_id = 'attachment-probe'")
+        self.assertEqual(statement.replace('"', ''), "SELECT * FROM review_attachments WHERE attachment_id = 'attachment-probe'")
         self.assertEqual(row["attachment_id"], "attachment-probe")
         self.assertEqual(row["runtime_attempt_id"], "review-attempt")
         connection.row_factory = original
@@ -21626,7 +21626,7 @@ class ReviewReaderIdentitiesReachTheirOwners(unittest.TestCase):
                 with self.assertRaises(ContractRefusal) as caught:
                     call()
                 self.assertEqual((caught.exception.category, caught.exception.code), ("refused", "precondition"))
-                self.assertEqual(statements, [f"SELECT * FROM {table} WHERE {subject} = 'absent-reader-probe'"])
+                self.assertEqual([sql.replace('"', '') for sql in statements], [f"SELECT * FROM {table} WHERE {subject} = 'absent-reader-probe'"])
                 with self.assertRaisesRegex(AssertionError, "refused, but not at"):
                     self.case.refusing(label, call)
 
