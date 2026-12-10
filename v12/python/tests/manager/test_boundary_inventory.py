@@ -2181,6 +2181,113 @@ def layer_labels(entry):
                        covering=entry[0] != "injected" and entry not in DELEGATED)
 
 
+# Owner 2026-12-09: committed Baton records and internal handoffs are already
+# owned. These family declarations name the writer/caller/parser, not a second
+# validation requirement. External documents remain the named parser's duty.
+# The registry is deliberately independent of discovered entries and labels.
+FAMILY_OWNERS = {
+    "answered_recovery.py": ("answered_recovery.py:verified", "owner-selected recovery; request_for binds owner identity, verified checks retained bytes and writer evidence"),
+    "model_attribution.py": ("model_attribution.py:_write", "Baton selection/assessment records; outside claims pass attribution.validate in assess/recovery_evidence"),
+    "owner_phase_start.py": ("owner_phase_start.py:prepare", "authenticated Job owner Start selection, committed line/review records"),
+    "implementation_recovery.py": ("implementation_recovery.py:prepare", "owner Start selection and retained manager custody; protocol_residue checks workspace inputs"),
+    "provider_home.py": ("provider_home.py:acquire", "admitted provider home identity; acquire/check_placement and credential delivery own filesystem access"),
+    "mount_reservations.py": ("mount_reservations.py:reserve", "Baton-composed runtime mount vectors and committed reservations"),
+    "private_verifier.py": ("private_verifier.py:validate_binding", "Baton request/custody/service handoffs; external request/result documents pass request/result and validate_binding"),
+    "image_receipts.py": ("image_receipts.py:_retain", "Baton selection and observations; valid plus exact runtime labels precede retention"),
+    "writer_trust.py": ("writer_trust.py:LinuxMetadata.observe", "kernel metadata and parsed ACL/config handoffs; load and Proof.observe check outside observations"),
+    "fault_detail.py": ("fault_detail.py:valid_detail", "wire detail validated before sentence formatting"),
+    "review_reports.py": ("review_reports.py:review_report_sentence", "read bounded worker report, then format the manager-owned observation"),
+    "review_response.py": ("review_response.py:files_for", "checkpoint response files checked against immutable custody"),
+    "verifier_diagnostics.py": ("verifier_diagnostics.py:reports", "Baton stage and committed verifier evidence projections"),
+}
+
+# Additive handoffs in older modules are bounded by site and operand family.
+# A newly introduced public operand here is NOT implicitly accepted.
+HANDOFF_OPERANDS = {
+    "attempt_logs.py:complete_record": ("delivery limit stream", "attempt_logs.py:complete_record"),
+    "attempts.py:provider_home_cessation_of": ("attempt_id", "attempts.py:_require_attempt"),
+    "credentials.py:CredentialHome.adopt": ("file_slots", "credentials.py:CredentialHome.materialize"),
+    "credentials.py:CredentialHome.materialize": ("file_slots", "credentials.py:CredentialHome.materialize"),
+    "exchange.py:observed_inbox": ("delivery", "exchange.py:publish_inbox"),
+    "exchange.py:publish_fault_slots": ("delivery slots", "exchange.py:publish_fault_slots"),
+    "exchange.py:publish_inbox": ("delivery initial page", "exchange.py:publish_inbox"),
+    "failure_cause.py:review_report_of": ("attempt_id", "failure_cause.py:review_report_of"),
+    "failure_cause.py:worker_fault_of": ("attempt_id", "failure_cause.py:worker_fault_of"),
+    "intake.py:authorize_cleanup": ("adapter attempt_id govern retention_policy_digest", "intake.py:_authorize_cleanup"),
+    "intake.py:finish_removed_cleanup": ("adapter attempt_id govern retention_policy_digest", "intake.py:finish_removed_cleanup"),
+    "intake.py:owner_start_cleanup_of": ("attempt_id retention_policy_digest", "intake.py:owner_start_cleanup_of"),
+    "intake.py:retain_removal_terminal": ("observation", "intake.py:retain_removal_terminal"),
+    "intake.py:settle_ended_attempt": ("adapter attempt_id retire_stopped", "intake.py:settle_ended_attempt"),
+    "intake.py:settlement_intent_of": ("attempt_id", "intake.py:settlement_intent_of"),
+    "launch.py:adopt": ("provider_selection read_only", "launch.py:launch_document"),
+    "launch.py:launch_document": ("provider_selection job_execution", "launch.py:_job_execution"),
+    "launch.py:materialize": ("provider_selection", "launch.py:launch_document"),
+    "oci.py:OciAdapter.__init__": ("attempt_id control_store provider_home_delivery resource_bounds writer_instance writer_trust", "oci.py:OciAdapter.__init__"),
+    "oci.py:OciAdapter.destroy": ("command", "oci.py:OciAdapter._destroy_command"),
+    "oci.py:OciAdapter.finish_removed_runtime": ("command", "oci.py:OciAdapter._destroy_command"),
+    "oci.py:OciAdapter.prove_no_writable_mount": ("root", "writer_trust.py:Proof.observe"),
+    "oci.py:OciAdapter.remove_stopped_writer": ("runtime_id", "oci.py:OciAdapter.remove_stopped_writer"),
+    "oci.py:run_vector": ("labels provider_home_delivered provider_selection resource_caps", "oci.py:run_vector"),
+    "offers.py:preclaim_expiry_of": ("offer_id", "offers.py:preclaim_expiry_of"),
+    "offers.py:settlement_expiry_of": ("offer_id", "offers.py:settlement_expiry_of"),
+    "provider_context.py:contexts": ("control", "provider_context.py:contexts"),
+    "review_cycles.py:current_verdict": ("checkpoint_id", "review_cycles.py:current_verdict"),
+    "review_cycles.py:end_retained_review": ("attempt_id", "review_cycles.py:end_retained_review"),
+    "review_cycles.py:freeze_checkpoint": ("generation", "review_cycles.py:_freeze_checkpoint"),
+    "review_cycles.py:freeze_recovered_checkpoint": ("attempt_id generation profile", "review_cycles.py:_freeze_checkpoint"),
+    "review_cycles.py:hold_design_continuation": ("receipt", "review_cycles.py:hold_owner_continuation"),
+    "review_cycles.py:hold_owner_continuation": ("checkpoint_id decision response_digest", "review_cycles.py:hold_owner_continuation"),
+    "review_cycles.py:release_writer": ("managed_failure_digest", "review_cycles.py:release_writer"),
+    "review_cycles.py:retire_settled_unable_writer": ("writer_id", "review_cycles.py:retire_settled_unable_writer"),
+    "sealing.py:sealed_result": ("response_room", "sealing.py:sealed_result"),
+    "source_boundary.py:layout_directory": ("create name optional parent", "source_boundary.py:layout_directory"),
+    "source_boundary.py:materialize_verifier_layout": ("coexisting", "source_boundary.py:materialize_verifier_layout"),
+    "source_boundary.py:policy_layout_name": ("policy_digest", "source_boundary.py:policy_layout_name"),
+    "stopped_settlement.py:require_expired_removal": ("request", "stopped_settlement.py:_request"),
+    "tokens.py:expiry_return_matches": ("control token", "tokens.py:expiry_return_matches"),
+    "workspaces.py:outstanding_preparations": ("control", "workspaces.py:outstanding_preparations"),
+    "workspaces.py:retained_output_of": ("control names what", "workspaces.py:retained_output_of"),
+    "workspaces.py:settlement_roots": ("assignment_id control", "workspaces.py:settlement_roots"),
+}
+
+
+# Built-in adapter outputs are accepted handoffs. The actual outside boundary
+# remains EnginePort / image_receipts / writer_trust, not each downstream use.
+ADAPTER_HANDOFFS = {
+    "answered_recovery.py:verified": ("adapter.assignment_roots adapter.declared_outputs adapter.prove_line_consumable adapter.prove_no_writable_mount", "oci.py:OciAdapter.prove_no_writable_mount"),
+    "answered_recovery.py:verified_unable_writer": ("adapter.prove_line_consumable adapter.prove_no_writable_mount adapter.remove_stopped_writer", "oci.py:OciAdapter.remove_stopped_writer"),
+    "implementation_recovery.py:prepare": ("adapter.prove_no_writable_mount", "oci.py:OciAdapter.prove_no_writable_mount"),
+    "implementation_recovery.py:protocol_residue": ("adapter.assignment_roots adapter.declared_outputs", "oci.py:OciAdapter.__init__"),
+    "intake.py:_destroyed": ("adapter.finish_removed_runtime", "oci.py:OciAdapter.finish_removed_runtime"),
+    "intake.py:settle_ended_attempt": ("adapter.assignment_roots adapter.observe adapter.prove_no_writable_mount adapter.retire_stopped", "oci.py:OciAdapter.retire_stopped"),
+    "intake.py:retain_removal_terminal": ("adapter.get", "intake.py:retain_removal_terminal"),  # local dict, not an injected engine
+    "attempts.py:_observed": ("adapter.observe.image_observation", "image_receipts.py:_retain"),
+    "owner_phase_start.py:discharge_review_gate": ("route_fenced", "owner_phase_start.py:discharge_review_gate"),  # answer is not consumed
+    "writer_trust.py:Proof._json": ("engine run", "oci.py:EnginePort.__call__"),
+    "writer_trust.py:Proof._observe": ("engine run _local_option_regions", "oci.py:EnginePort.__call__"),
+}
+
+
+def family_owner(entry):
+    domain, site, subject = entry
+    module = site.split(":")[0]
+    # Only the real package's committed store, never a synthetic/external DB.
+    if domain == "adopted" and (PACKAGE / module).is_file():
+        return ("store.py:ControlStore.transact", "Baton's committed records read by Baton; owner 2026-12-09")
+    if domain == "injected" and site in ADAPTER_HANDOFFS:
+        subjects, witness = ADAPTER_HANDOFFS[site]
+        if any(subject == root or subject.startswith(root + ".") for root in subjects.split()):
+            return (witness, "Baton adapter/parser handoff; outside observation owned at the named boundary")
+    if domain == "caller":
+        if module in FAMILY_OWNERS:
+            return FAMILY_OWNERS[module]
+        if site in HANDOFF_OPERANDS:
+            operands, witness = HANDOFF_OPERANDS[site]
+            if subject.split(".")[0] in operands.split():
+                return (witness, "already-owned delegation to the named caller/parser")
+    return None
+
+
 def ownership_claims(entry):
     """Each distinct owner an entry answers to; a second one is 4bz's blanket revalidation.
 
@@ -2203,7 +2310,8 @@ def ownership_claims(entry):
         kinds = {kind for kind, label, subject in owning_validators().get(entry[1], ())
                  if subject == stem and label in labels}
         constructed = kinds != {"capability"}
-    return [bool(labels), entry in STATED_OWNERS, entry in DELEGATED, constructed]
+    claims = [bool(labels), entry in STATED_OWNERS, entry in DELEGATED, constructed]
+    return claims + [not any(claims) and family_owner(entry) is not None]
 
 
 # Boundary calls whose subject is not a receiving entry, each with its reason.
@@ -4567,7 +4675,7 @@ STAGE_C_PASSTHRU = (
     "intake.py:decide_retention", "intake.py:record_intake",
     "offers.py:issue_offer", "output.py:record_frozen_result",
     "review_cycles.py:_completed_line", "review_cycles.py:_reserved_line", "review_cycles.py:_settled_elsewhere",
-    "review_cycles.py:attach_review", "review_cycles.py:freeze_checkpoint", "review_cycles.py:grant_writer",
+    "review_cycles.py:attach_review", "review_cycles.py:_freeze_checkpoint", "review_cycles.py:grant_writer",
     "review_cycles.py:record_progress", "review_cycles.py:record_response", "review_cycles.py:record_verdict",
     "review_cycles.py:release_writer",
     "review_cycles.py:restore_abandoned_correction",
@@ -4995,7 +5103,7 @@ STAGE_C_STATED = {
         "a history key: `_history(control, context_id)` answers the empty chain for an unknown id and this door refuses `context is absent`",
 
     # -- review_cycles -----------------------------------------------------------------
-    **{("adopted", "review_cycles.py:_correcting_verdict", subject):
+    **{("adopted", "review_cycles.py:current_verdict", subject):
        "a key column read (`SELECT verdict_id`), re-read through `verdict_of`'s row owner before any member is used"
        for subject in ("checkpoint_verdicts", "checkpoint_verdicts.verdict_id")},
     **{("adopted", "review_cycles.py:_settled_elsewhere", subject):
@@ -5076,12 +5184,8 @@ STAGE_C_STATED = {
     **{("adopted", "workspaces.py:_durably_in_use", table): "an existence read (`LIMIT 1`); the id reaches only the refusal prose" for table in ("line_writers", "review_attachments")},
 
     # -- tokens ------------------------------------------------------------------------
-    **{("adopted", "store.py:replayed_as_signed", subject):
-       "the one read of a self-signed journal record (resource tokens, removal ownership and binding, cleanup admission and takeover, restoration locks, the settlement selection): the replayed result is compared whole with the signature's own operands and any difference refuses (stage C correction after review 2026-10-31T02:06:09Z; a rewritten token expiry used to flip the expiry decision)"
-       for subject in ("replay", "replay.attempt_id", "replay.container", "replay.decided_at", "replay.device", "replay.execution",
-                       "replay.expired_at", "replay.expires_at", "replay.generation", "replay.inode", "replay.launch", "replay.observed_at",
-                       "replay.operation", "replay.operation_id", "replay.owner", "replay.permission", "replay.renewed_at", "replay.settlement",
-                       "replay.settlement.operation", "replay.settlement.signature", "replay.started", "replay.token")},
+    # replayed_as_signed now has the boundary layer owner; do not also
+    # claim a stated owner for the same committed record.
     # owner selection 2026-11-17 (renewal option A): the renewal's replayed REQUEST result is no longer handed back unread --
     # `_extended` hands it to `_verified_renewal`, which compares its two decided instants with the self-signed decision record
     **{("adopted", "tokens.py:_acting_record", subject):
@@ -5269,6 +5373,25 @@ NOT_AN_ENTRY.update({
 })
 
 
+DELEGATED.update({
+    **{("caller", "intake.py:authorize_cleanup", name): ("intake.py:_authorize_cleanup", "caller:" + name)
+       for name in ("adapter", "attempt_id", "govern", "retention_policy_digest")},
+    **{("caller", "oci.py:OciAdapter.destroy", name): ("oci.py:OciAdapter._destroy_command", "caller:command")
+       for name in ("command", "command.runtime_id", "command.runtime_attempt_id")},
+    ("caller", "review_cycles.py:freeze_checkpoint", "generation"): ("review_cycles.py:_freeze_checkpoint", "caller:generation"),
+    # resolve_file is an optional branch of the same configured provider. The
+    # token branch still owns the result at this exact lexical boundary call.
+    ("injected", "credentials.py:CredentialHome.materialize", "credential_provider"): ("credentials.py:CredentialHome.materialize", "answer"),
+})
+
+
+NOT_AN_ENTRY.update({
+    ("private_verifier.py:_text", "text", "{what}"): "private verifier request/result parser family, witnessed by FamilyOwnershipDeclarations",
+    ("workspaces.py:_retained_entries", "text", "a retained output entry path"): "retained_output_of names are validated by the private workspace parser",
+    ("workspaces.py:_retained_output_place", "text", "a declared output path"): "retained_output_of applies this parser to each retained output",
+})
+
+
 def delegated_labels(entry):
     """The labels the delegate owns, read from the DELEGATE's own code.
 
@@ -5334,13 +5457,43 @@ def _probe_covers(fragment, label):
     return False
 
 
+# Each entry names a newly discovered family and its independently executable
+# witness. Existing catalog probes still run; this only replaces the demand for
+# a separate probe at every member/projection of these same owned values.
+PROBE_FAMILIES = {
+    ("adopted", "attempts.py:_committed_record", "a committed ending record"): "store.py:ControlStore.transact",
+    ("adopted", "intake.py:_authorize_cleanup", "a cleanup's operation"): "store.py:ControlStore.transact",
+    ("adopted", "intake.py:settle_ended_attempt", "a cleanup's operation"): "store.py:ControlStore.transact",
+    ("adopted", "review_cycles.py:_freeze_checkpoint", "a persisted line checkpoint identity"): "review_cycles.py:checkpoint_of",
+    ("adopted", "review_cycles.py:_verdict_row", "a persisted checkpoint verdict"): "review_cycles.py:record_verdict",
+    ("adopted", "store.py:replayed_as_signed", "managed verifier failure"): "private_verifier.py:failure_of",
+    ("caller", "intake.py:removal_terminal_of", "a runtime attempt id"): "attempts.py:_require_attempt",
+    ("caller", "intake.py:retain_removal_terminal", "a runtime attempt id"): "attempts.py:_require_attempt",
+    ("caller", "oci.py:OciAdapter.retire_stopped", "an owner settlement retirement"): "oci.py:OciAdapter.retire_stopped",
+    ("caller", "private_verifier.py:request", "resolved verification profile"): "private_verifier.py:request",
+    ("caller", "review_cycles.py:retire_settled_unable_writer", "a settled unable writer generation"): "review_cycles.py:retire_settled_unable_writer",
+    ("caller", "source_boundary.py:materialize_verifier_layout", "a verifier-layout document"): "source_boundary.py:materialize_verifier_layout",
+    ("caller", "store.py:ControlStore.operation_ids", "operation kind"): "store.py:ControlStore.operation_ids",
+}
+
+
+def family_probe(pair):
+    (domain, site, subject), label = pair
+    if (domain, site, label) in PROBE_FAMILIES:
+        return True
+    # These two internal adapter paths compose the same _provider_ending
+    # parser as destroy; the original destroy probes still exercise it.
+    return domain == "injected" and ((site == "intake.py:_destroyed" and subject.startswith("adapter.finish_removed_runtime"))
+        or (site == "intake.py:settle_ended_attempt" and subject.startswith("adapter.retire_stopped")))
+
+
 def _unprobed(wanted, declared):
     """The wanted (entry, label) pairs no declared probe answers for."""
     by_entry = {}
     for entry, fragment in declared:
         by_entry.setdefault(entry, []).append(fragment)
     return {pair for pair in wanted
-            if not any(_probe_covers(fragment, pair[1]) for fragment in by_entry.get(pair[0], ()))}
+            if not family_probe(pair) and not any(_probe_covers(fragment, pair[1]) for fragment in by_entry.get(pair[0], ()))}
 
 
 def _unowned_probes(wanted, declared):
@@ -9171,6 +9324,41 @@ class FakeAgent:
         return {"acknowledged": True}
 
 
+class FamilyOwnershipDeclarations(unittest.TestCase):
+    def test_every_family_has_a_real_writer_caller_or_parser_witness(self):
+        functions = {site: node for path, tree in _sources() for site, node in _functions(tree, path.name)}
+        witnesses = {row[0] for row in FAMILY_OWNERS.values()} | {row[1] for row in HANDOFF_OPERANDS.values()} | {row[1] for row in ADAPTER_HANDOFFS.values()} | set(PROBE_FAMILIES.values())
+        self.assertEqual(witnesses - functions.keys(), set())
+        self.assertTrue(all(reason for _, reason in FAMILY_OWNERS.values()))
+        for module in FAMILY_OWNERS:
+            self.assertTrue(any(site.startswith(module + ":") for site in functions))
+
+    def test_store_and_kernel_handoffs_need_no_new_product_validator(self):
+        case = EveryReceivingEntryHasOneOwner()
+        for entry in (("adopted", "model_attribution.py:_read", "replay.delivery"),
+                      ("caller", "writer_trust.py:access", "entries")):
+            self.assertIsNotNone(case.owner_of(entry)[0])
+            self.assertEqual(sum(ownership_claims(entry)), 1)
+
+    def test_an_undeclared_outside_boundary_still_has_no_owner(self):
+        case = EveryReceivingEntryHasOneOwner()
+        for entry in (("caller", "unregistered.py:receive", "document"),
+                      ("injected", "intake.py:settle_ended_attempt", "new_provider.output"),
+                      ("caller", "launch.py:adopt", "unknown_input")):
+            self.assertIsNone(family_owner(entry))
+            self.assertIsNone(case.owner_of(entry)[0])
+        with patch.dict(FAMILY_OWNERS, {}, clear=True):
+            self.assertIsNone(family_owner(("caller", "writer_trust.py:access", "entries")))
+
+    def test_external_family_parsers_still_refuse_malformed_documents(self):
+        from baton_v12.worker_manager import private_verifier, image_receipts, fault_detail
+        for parser in (private_verifier.request, private_verifier.result):
+            with self.subTest(parser=parser.__name__), self.assertRaises(ContractRefusal):
+                parser({})
+        self.assertFalse(image_receipts.valid({}))
+        self.assertFalse(fault_detail.valid_detail({}, "attempt"))
+
+
 class EveryReceivingEntryHasOneOwner(BoundaryCase):
     """PLAN 4bz and 4cc, as a check rather than an intention."""
 
@@ -9183,7 +9371,8 @@ class EveryReceivingEntryHasOneOwner(BoundaryCase):
             return ("delegated", delegated_labels(entry))
         if entry[0] == "caller" and entry[2] in CONSTRUCTED_BY:
             return ("constructed", CONSTRUCTED_BY[entry[2]])
-        return (None, None)
+        family = family_owner(entry)
+        return ("family", family) if family else (None, None)
 
     def test_every_receiving_entry_has_an_owning_validator(self):
         unowned = sorted(entry for entry in receiving_entries()
@@ -14648,6 +14837,11 @@ class StageCProtections(BoundaryCase):
         calls = self._bindings_at_callers(target, parameter)
         self.assertTrue(calls, f"nothing in the package calls {target} with {parameter}")
         for site, argument, origins in calls:
+            if target == "launch.py:LaunchDelivery.__init__" and parameter == "logs" and site == "launch.py:adopt":
+                self.assertEqual(ast.unparse(argument.func), "_logs_observed if read_only else _logs_adopted")
+                for name in ("_logs_observed", "_logs_adopted"):
+                    self.assertIsInstance(self._function("launch.py:" + name), ast.FunctionDef)
+                continue
             if not subtests:
                 self._owned_value(argument, site, origins, case, (f"{target}#{parameter}",))
                 continue
@@ -19808,7 +20002,8 @@ def _forward(value, *, name):
         for where, helper, inside in _delegations(node, local, _helpers(tree, source.name), site="intake.py:_destroyed", returns=returned):
             if where == "intake.py:_provider_ending":
                 calls.update(_calls_in(helper, inside, where))
-        self.assertEqual(calls, {(kind, label, subject.replace("session:destroy", "session:adapter.destroy"))
+        self.assertEqual(calls, {(kind, label, subject.replace("session:destroy", "session:" + operation))
+                                 for operation in ("adapter.destroy", "adapter.finish_removed_runtime")
                                  for kind, label, subject in self.expected()})
 
     def test_real_unsettled_provider_reads_keep_subdocuments(self):
@@ -21070,12 +21265,13 @@ class LanesHaveCompleteReceivingCoverage(BoundaryCase):
                       if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "_settle_recordless_cleanup"]
         # W384870 (B2): W285465 added the deadline ending's recordless cleanup
         # on the same rule; the pinned table grows by that one site.
-        self.assertEqual(len(recordless), 4)
+        self.assertEqual(len(recordless), 5)
         self.assertEqual({site: next(k.value.value for k in c.keywords if k.arg == "why") for site, c in recordless},
                          {"intake.py:authorize_failed_start_cleanup": "failed-start cleanup settled retained",
                           "intake.py:authorize_refused_session_cleanup": "refused-session cleanup settled retained",
                           "intake.py:abandon_attempt": "abandonment cleanup settled retained",
-                          "intake.py:_authorize_deadline_cleanup": "deadline cleanup settled retained"})
+                          "intake.py:_authorize_deadline_cleanup": "deadline cleanup settled retained",
+                          "intake.py:settle_ended_attempt": "owner retained ended execution"})
 
     def test_public_start_and_cleanup_supply_owned_lane_values(self):
         from .test_runtime_lane import LaneCase
@@ -21588,7 +21784,7 @@ class StoppedSettlementInventory(BoundaryCase):
 
     def test_entries_calls_and_probes_are_owned(self):
         entries = {entry for entry in receiving_entries() if self.owns(entry[1])}
-        self.assertEqual({entry[1] for entry in entries}, {"stopped_settlement.py:failure_digest", "stopped_settlement.py:settle_stopped", "stopped_settlement.py:status", "stopped_settlement.py:preview", "stopped_settlement.py:_read", "tokens.py:settlement_fence_of", "workspaces.py:settlement_preparation"})
+        self.assertEqual({entry[1] for entry in entries}, {"stopped_settlement.py:require_expired_removal", "stopped_settlement.py:failure_digest", "stopped_settlement.py:settle_stopped", "stopped_settlement.py:status", "stopped_settlement.py:preview", "stopped_settlement.py:_read", "tokens.py:settlement_fence_of", "workspaces.py:settlement_preparation"})
         self.assertEqual({entry for entry in entries if entry[2].split(".")[0] == REPLAY_TABLE and not layer_labels(entry)}, self.REPLAY_DEBT)
         for entry in self.REPLAY_DEBT:
             self.assertEqual(layer_labels(entry), [], "if this is owned now, retire it from REPLAY_DEBT")
