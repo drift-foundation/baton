@@ -72,11 +72,13 @@ class JoinedFlow(unittest.TestCase):
         from baton_v12.worker_manager import ControlStore, attempts
         outcome = json.loads(logs.get('outcome.json', '{}'))
         inventory = None  # No owner store yet is not a fabricated empty receipt.
+        preparation_failures = {}
         if Path(packet['deployment']['control_store']).exists():
             with ControlStore.open_readonly(packet['deployment']['control_store'], incarnation='flow-evidence', clock=managed.enforcement.utc) as control:
                 inventory = attempts.runtime_recovery_inventory(control)
+                preparation_failures = {item['attempt_id']: dict(preparation=attempts.attempt_preparation_failure_of(control, item['attempt_id']), start=attempts.attempt_start_failure_of(control, item['attempt_id'])) for item in inventory}
         sources = {c['attempt_id']: (Path(c['attribution']['line_path'])/'subject.py').read_text() for c in outcome.get('workload', {}).get('candidates', []) if c.get('attribution')}
-        self.results.append(dict(run_id=record['run_id'], returncode=result.returncode, stdout=result.stdout, stderr=result.stderr, logs=logs, trace=self.trace.read_text() if self.trace.exists() else '', packet=packet, inventory=inventory, outcome=outcome, sources=sources))
+        self.results.append(dict(run_id=record['run_id'], returncode=result.returncode, stdout=result.stdout, stderr=result.stderr, logs=logs, trace=self.trace.read_text() if self.trace.exists() else '', packet=packet, inventory=inventory, outcome=outcome, sources=sources, preparation_failures=preparation_failures))
         return result.returncode
 
     def task(self, name):
@@ -106,6 +108,18 @@ class JoinedFlow(unittest.TestCase):
         self.assertEqual(self.start(name), 0, json.dumps(self.results, indent=2))
         result = self.results[-1]
         outcome = result['outcome']
+        from baton_v12.job_manager import JobStore, request_acceptance
+        from baton_v12.authority import Authority
+        packet = result['packet']
+        admission = packet['submission']['admission']
+        self.assertTrue(os.access(Path(admission['root']) / 'distro/baton-v12-stack', os.X_OK))
+        with JobStore.open_readonly(packet['deployment']['job_store'], authority_uuid=packet['deployment']['authority_uuid'], incarnation='admission-evidence', clock=managed.enforcement.utc) as store:
+            bound = request_acceptance.document_binding(store, name + '-submission')
+            self.assertEqual(bound['request_id'], admission['request_id'])
+            self.assertEqual(bound['acceptance']['project_uuid'], admission['project_uuid'])
+            self.assertEqual(bound['acceptance']['source_commit'], admission['source_commit'])
+        with Authority.open_readonly(packet['deployment']['authority_store']) as authority:
+            self.assertEqual(authority.work_project(bound['binding']['work_id']), bound['binding'])
         self.assertEqual(outcome['state'], 'settled')
         self.assertEqual(outcome['stage_states'], {'implementation': 'completed'})
         self.assertEqual(outcome['held_because'], [])
@@ -145,7 +159,7 @@ class JoinedFlow(unittest.TestCase):
         self.fail_start = True
         self.assertNotEqual(self.start('failed'), 0)
         self.fail_start = False
-        self.assertIsNone(self.results[-1]['inventory'])
+        self.assertEqual(self.results[-1]['inventory'], [])  # Installed store, no runtime admission.
         state = self.fixture.install/'state'
         preserved = {p.name: p.read_bytes() for p in state.glob('failed.*')}
         with self.assertRaises(managed.nr.Refusal): self.start('failed')

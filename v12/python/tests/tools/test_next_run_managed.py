@@ -95,6 +95,13 @@ class ManagedAllocation(unittest.TestCase):
         registry.write_text(json.dumps({'schema': 'baton.user-credential-sources/1', 'sources': [{'provider': 'fixture', 'reference': 'fixture/one', 'path': str(secret)}]}))
         os.chmod(registry, 0o600)
         self.inputs = {'schema': managed.SCHEMA, 'caller_uid': 1000, 'capacity': 3, 'groups': [], 'template': self.fixture.inputs['slots']['one'], 'credential_sources': str(registry)}
+        self.inputs['template']['project'] = dict(project_uuid='00000000-0000-4000-8000-000000000001', team_uuid='00000000-0000-4000-8000-000000000002', project_name='Fixture project', team_name='Fixture team', owner_participant='baton.slaw')
+        # Only the packaged executable identity is simulated; installation,
+        # catalog custody and admission remain the real supported owners.
+        identity = dict(command='baton-v12-stack', frozen=True, python='3.13.5', platform='Linux', machine='x86_64')
+        self.runtime_identity = patch.object(managed.bootstrap, '_identity_of', return_value=identity)
+        self.runtime_identity.start()
+        self.addCleanup(self.runtime_identity.stop)
         self.inputs['source_digest'] = managed.payload_digest(managed.source_payload(self.inputs['template']['compose']))
         managed.install(self.inputs, root=self.install, storage=self.storage, host=self.host)
         self.broker = managed.Broker(self.install, host=self.host)
@@ -503,8 +510,9 @@ class ManagedAllocation(unittest.TestCase):
         self.assertEqual(rule, f'#1000 ALL=(root) NOPASSWD: {self.install / "entry.py"} request\n'.encode())
         self.assertNotIn(b'*', rule)
         policy = self.root / 'candidate.sudoers'; policy.write_bytes(rule)
-        self.assertTrue(Path('/usr/sbin/visudo').is_file(), 'environment prerequisite: /usr/sbin/visudo is required to validate sudoers syntax')
-        checked = subprocess.run(['/usr/sbin/visudo', '-cf', str(policy)], capture_output=True, text=True, timeout=10)
+        visudo = Path(os.environ.get('BATON_V12_TEST_VISUDO', '/usr/sbin/visudo'))
+        self.assertTrue(visudo.is_absolute() and visudo.is_file(), 'environment prerequisite: installed visudo or absolute BATON_V12_TEST_VISUDO is required to validate sudoers syntax')
+        checked = subprocess.run([str(visudo), '-cf', str(policy)], capture_output=True, text=True, timeout=10)
         self.assertEqual(checked.returncode, 0, checked.stderr)
         # Actual parser -> actual broker, not a permissive dispatcher mock.
         value = managed.read_request(io.BytesIO(json.dumps({'action': 'prepare', 'task': self.fixture.task()}).encode()))
@@ -538,6 +546,14 @@ class ManagedAllocation(unittest.TestCase):
             for argv in (['start', 'first'], ['request', 'first'], ['request', '--root', '/tmp'], ['status', '*']):
                 with self.assertRaises(nr.Refusal): managed.main(argv)
         self.assertFalse(self.host.dispatched)
+
+    def test_missing_project_selection_refuses_before_installation(self):
+        self.inputs['template'].pop('project')
+        root, storage = self.root / 'unselected', self.root / 'unselected-storage'
+        with self.assertRaisesRegex(nr.Refusal, 'explicit project selection'):
+            managed.install(self.inputs, root=root, storage=storage, host=self.host)
+        self.assertFalse(root.exists())
+        self.assertFalse(storage.exists())
 
     def test_reviewed_installation_drift_refuses_before_effects(self):
         self.inputs['source_digest'] = '0' * 64
