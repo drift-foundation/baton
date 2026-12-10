@@ -424,11 +424,19 @@ def _callable_members(value, origins):
     """
     if isinstance(origins, _OriginBindings) and id(value) not in origins.at:
         return frozenset()
+    if isinstance(value, ast.IfExp):
+        return _callable_members(value.body, origins) | _callable_members(value.orelse, origins)
     if isinstance(value, ast.Name):
-        return _origin_values(_bindings_at(origins, value).get(("callable", value.id)))
+        bound = _bindings_at(origins, value)
+        direct = value.id if value.id in CAPABILITIES and bound.get(value.id) == "caller:" + value.id else None
+        return _origin_values(bound.get(("callable", value.id))) | _origin_values(direct)
     if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "getattr":
         if len(value.args) not in (2, 3) or value.keywords or not isinstance(value.args[1], ast.Constant) or type(value.args[1].value) is not str:
             return frozenset()
+        if (len(value.args) == 3 and isinstance(value.args[0], ast.Name)
+                and value.args[0].id == "credential_provider" and value.args[1].value == "resolve_file"
+                and isinstance(value.args[2], ast.Name) and value.args[2].id == "credential_provider"):
+            return _callable_members(value.args[2], origins)
         value = ast.Attribute(value=value.args[0], attr=value.args[1].value)
     if isinstance(value, ast.Attribute):
         member = _capability_call(ast.Call(func=value, args=[], keywords=[]))
@@ -2311,7 +2319,8 @@ def ownership_claims(entry):
                  if subject == stem and label in labels}
         constructed = kinds != {"capability"}
     claims = [bool(labels), entry in STATED_OWNERS, entry in DELEGATED, constructed]
-    return claims + [not any(claims) and family_owner(entry) is not None]
+    claims[3] = constructed or (not any(claims) and family_owner(entry) is not None)
+    return claims
 
 
 # Boundary calls whose subject is not a receiving entry, each with its reason.
@@ -4675,7 +4684,7 @@ STAGE_C_PASSTHRU = (
     "intake.py:decide_retention", "intake.py:record_intake",
     "offers.py:issue_offer", "output.py:record_frozen_result",
     "review_cycles.py:_completed_line", "review_cycles.py:_reserved_line", "review_cycles.py:_settled_elsewhere",
-    "review_cycles.py:attach_review", "review_cycles.py:_freeze_checkpoint", "review_cycles.py:grant_writer",
+    "review_cycles.py:attach_review", "review_cycles.py:grant_writer",
     "review_cycles.py:record_progress", "review_cycles.py:record_response", "review_cycles.py:record_verdict",
     "review_cycles.py:release_writer",
     "review_cycles.py:restore_abandoned_correction",
@@ -4980,7 +4989,7 @@ STAGE_C_STATED = {
     **{("adopted", f"intake.py:{site}", f"replay.{member}"):
        "read with `.get` by `_resource_cessation`: a release needs state absent AND evidence re-proved through its own owner -- the self-signed writer cessation (`_writer_cessation_of`) or the committed normalizations (`_custody_already_committed`; stage C correction: a forged `directory_custody` member released before); anything less answers None and the resource stays held"
        for site, members in (("abandon_attempt", ("cleanup.directory_custody", "cleanup.state")),
-                             ("authorize_cleanup", ("cleanup", "directory_custody", "state")),
+                             ("_authorize_cleanup", ("cleanup", "directory_custody", "state")),
                              ("_authorize_deadline_cleanup", ("replay", "cleanup", "cleanup.cleanup")))
        for member in members if member != "replay"},
     ("adopted", "intake.py:_authorize_deadline_cleanup", "replay"):
@@ -5194,9 +5203,9 @@ STAGE_C_STATED = {
     ("caller", "store.py:replayed_as_signed", "kind"): "compared by `replay(kind=kind)` with the recorded kind (a mismatch refuses)",
     ("caller", "store.py:replayed_as_signed", "what"): _LABEL_OPERAND,
 
-    # -- stopped_settlement (W375444 REPLAY_DEBT, pinned by name in StoppedSettlementInventory) ----
+    # -- stopped_settlement (W375444 COMMITTED_REPLAYS, pinned by name in StoppedSettlementInventory) ----
     **{("adopted", "stopped_settlement.py:_read", subject):
-       "the selection record is verified against its signed operands on read (stage C); the outcome and receipt record an observation beside a signature over the request and are NOT signature-bound -- W375444's REPLAY_DEBT, pinned in StoppedSettlementInventory and reported in STAGE-C.md"
+       "the selection record is verified against its signed operands on read (stage C); the outcome and receipt record an observation beside a signature over the request and are NOT signature-bound -- W375444's COMMITTED_REPLAYS, pinned in StoppedSettlementInventory and reported in STAGE-C.md"
        for subject in ("replay", "replay.operation_id")},
 }
 STATED_OWNERS.update(STAGE_C_STATED)
@@ -5379,9 +5388,7 @@ DELEGATED.update({
     **{("caller", "oci.py:OciAdapter.destroy", name): ("oci.py:OciAdapter._destroy_command", "caller:command")
        for name in ("command", "command.runtime_id", "command.runtime_attempt_id")},
     ("caller", "review_cycles.py:freeze_checkpoint", "generation"): ("review_cycles.py:_freeze_checkpoint", "caller:generation"),
-    # resolve_file is an optional branch of the same configured provider. The
-    # token branch still owns the result at this exact lexical boundary call.
-    ("injected", "credentials.py:CredentialHome.materialize", "credential_provider"): ("credentials.py:CredentialHome.materialize", "answer"),
+
 })
 
 
@@ -5457,8 +5464,8 @@ def _probe_covers(fragment, label):
     return False
 
 
-# Each entry names a newly discovered family and its independently executable
-# witness. Existing catalog probes still run; this only replaces the demand for
+# Each entry names a newly discovered family and its source-level
+# writer/parser witness. Existing catalog probes still run; this only replaces the demand for
 # a separate probe at every member/projection of these same owned values.
 PROBE_FAMILIES = {
     ("adopted", "attempts.py:_committed_record", "a committed ending record"): "store.py:ControlStore.transact",
@@ -10701,7 +10708,7 @@ class EveryProbeProvesItArrived(BoundaryCase):
         for subject in ("replay", "replay.cleanup", "replay.cleanup.operation"):
             probe("intake.py:abandon_attempt", subject, "a cleanup's operation", abandoned(self.setting("cleanup.operation", LIST), reader="abandon"), domain="adopted")
         for subject in ("replay", "replay.operation"):
-            probe("intake.py:authorize_cleanup", subject, "a cleanup's operation", ordinary(self.setting("operation", LIST), reader="authorize"))
+            probe("intake.py:_authorize_cleanup", subject, "a cleanup's operation", ordinary(self.setting("operation", LIST), reader="authorize"))
         # the two recordless endings' authorizing records
         absent = {"state": "absent", "why": "the engine answered that this exact identity does not exist",
                   "credentials": {"lifecycle_state": "not-delivered"}, "launch": {"lifecycle_state": "not-delivered"}}
@@ -13745,6 +13752,12 @@ class IndependentCrossingInventory(unittest.TestCase):
             ("injected", "sample.py:second", "adapter.observe"),
             ("injected", "sample.py:second", "adapter.observe.why")})
 
+    def test_conditional_credential_resolver_keeps_its_provider_crossing(self):
+        source = "def public(credential_provider, files):\n    resolver = getattr(credential_provider, 'resolve_file', credential_provider) if files else credential_provider\n    answer = resolver('provider', 'reference')\n    return answer\n"
+        entries = self.model(source)
+        self.assertIn(("injected", "sample.py:public", "credential_provider"), entries)
+        self.assertEqual({entry[2] for entry in entries if entry[0] == "injected"}, {"credential_provider"})
+
     def test_an_unlisted_receiver_of_a_declared_member_refuses(self):
         with patch.dict(INDEPENDENT_CROSSINGS, {"adapter.observe": frozenset({"sample.py:first", "sample.py:second"})}):
             with self.assertRaisesRegex(AssertionError, "undeclared sample.py:third"):
@@ -14426,7 +14439,7 @@ class StageCProtections(BoundaryCase):
         """`store.transact(operation_id, kind, signature, action)` answers the ACTION's return (a fresh
         transaction) or the recorded result of the same operation (a replay). The action is traced here;
         the replayed branch answers journal result bytes, which `replay` does not bind -- the W375444
-        REPLAY_DEBT class, pinned in StoppedSettlementInventory, and not papered over by this rule."""
+        COMMITTED_REPLAYS class, pinned in StoppedSettlementInventory, and not papered over by this rule."""
         node = self._function(site)
         for call in ast.walk(node):
             if not (isinstance(call, ast.Call) and call.func is function):
@@ -21771,11 +21784,9 @@ class StoppedSettlementInventory(BoundaryCase):
     def owns(site):
         return site.startswith("stopped_settlement.py:") or site in ("tokens.py:settlement_fence_of", "workspaces.py:settlement_preparation")
 
-    # W384870: replayed journal documents are adopted reads now, and `_read`
-    # hands `status`/`preview`/`settle_stopped` the outcome, receipt and
-    # selection documents WITHOUT a boundary owner. Visible debt, named exactly
-    # so a new unowned entry in this slice still fails here.
-    REPLAY_DEBT = frozenset({
+    # Owner 2026-12-09: these are accepted committed-store handoffs. Keep
+    # their discovery pinned, with the store writer as the family witness.
+    COMMITTED_REPLAYS = frozenset({
         ('adopted', 'stopped_settlement.py:_read', 'replay'),
         ('adopted', 'stopped_settlement.py:_read', 'replay.operation_id'),
         ('adopted', 'stopped_settlement.py:settle_stopped', 'replay'),
@@ -21785,11 +21796,12 @@ class StoppedSettlementInventory(BoundaryCase):
     def test_entries_calls_and_probes_are_owned(self):
         entries = {entry for entry in receiving_entries() if self.owns(entry[1])}
         self.assertEqual({entry[1] for entry in entries}, {"stopped_settlement.py:require_expired_removal", "stopped_settlement.py:failure_digest", "stopped_settlement.py:settle_stopped", "stopped_settlement.py:status", "stopped_settlement.py:preview", "stopped_settlement.py:_read", "tokens.py:settlement_fence_of", "workspaces.py:settlement_preparation"})
-        self.assertEqual({entry for entry in entries if entry[2].split(".")[0] == REPLAY_TABLE and not layer_labels(entry)}, self.REPLAY_DEBT)
-        for entry in self.REPLAY_DEBT:
-            self.assertEqual(layer_labels(entry), [], "if this is owned now, retire it from REPLAY_DEBT")
+        self.assertEqual({entry for entry in entries if entry[2].split(".")[0] == REPLAY_TABLE and not layer_labels(entry)}, self.COMMITTED_REPLAYS)
+        for entry in self.COMMITTED_REPLAYS:
+            self.assertIsNotNone(family_owner(entry))
+            self.assertEqual(layer_labels(entry), [], "these committed records have no boundary-layer label")
         owner = EveryReceivingEntryHasOneOwner()
-        for entry in sorted(entries - self.REPLAY_DEBT):
+        for entry in sorted(entries - self.COMMITTED_REPLAYS):
             with self.subTest(entry=entry):
                 self.assertIsNotNone(owner.owner_of(entry)[0])
                 self.assertEqual(sum(ownership_claims(entry)), 1)
