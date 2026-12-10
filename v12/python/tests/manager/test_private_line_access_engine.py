@@ -21,7 +21,7 @@ from . import test_review_cycles
 class InitialPrivateLineEngine(unittest.TestCase):
     def setUp(self):
         if os.environ.get("BATON_V12_INITIAL_ACCESS_ENGINE") != "1":
-            self.skipTest("initial-access runtime setup is not explicitly enabled")
+            self.fail("required engine prerequisite: BATON_V12_INITIAL_ACCESS_ENGINE=1, BATON_V12_PRIVATE_LINE_IMAGE=sha256:<approved installed image>, and BATON_V12_WORKSPACE_GROUP=<dedicated gid>")
         self.image = os.environ.get("BATON_V12_PRIVATE_LINE_IMAGE", "")
         self.assertRegex(self.image, r"^sha256:[0-9a-f]{64}$",
                          "an operator-approved installed image ID is required")

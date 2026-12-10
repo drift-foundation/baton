@@ -2300,6 +2300,10 @@ class OciAdapter:
                  workspace_group=None, network=NETWORK_NONE,
                  interactive=False, resource_bounds=None, writer_trust=None, writer_instance=None, control_store=None, attempt_id=None):
         from ..job_manager import worker_resources
+        if launch_delivery is not None \
+                and type(launch_delivery) is not launch.LaunchDelivery:
+            _refuse(f"a launch delivery is one this manager materialized; "
+                    f"this is {name_value(launch_delivery)}")
         payload = launch.payload_of(launch_delivery.document) if launch_delivery else {}
         execution = payload.get("job_execution", {})
         # The sealed Job generation is authoritative; recovery never uses a
@@ -2447,10 +2451,6 @@ class OciAdapter:
         # So what crosses is a delivery that already exists, authored,
         # bounded, §13-walked and frozen by `launch.materialize`, and what this
         # adapter owns is composing exactly one read-only bind out of it.
-        if launch_delivery is not None \
-                and type(launch_delivery) is not launch.LaunchDelivery:
-            _refuse(f"a launch delivery is one this manager materialized; "
-                    f"this is {name_value(launch_delivery)}")
         self.removed_launch_root = None
         self.launch_delivery = launch_delivery
         # W325695: THE TRUSTED VERIFIER-LAYOUT SELECTION, owned at
