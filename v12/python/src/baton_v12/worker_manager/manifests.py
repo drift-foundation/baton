@@ -26,6 +26,8 @@ would let its similarly shaped output rows be read as trusted DECLARATIONS. A
 caller that has not said what it expects has not made the check that matters.
 """
 
+from ..records import read_rows
+
 import json
 
 from ..contracts import (ContractRefusal, canonical_bytes,
@@ -54,8 +56,7 @@ def _manifest_row(connection, key):
     longer read is caught where the row is adopted rather than by the caller
     that was about to compare declarations against it.
     """
-    found = connection.execute(
-        "SELECT * FROM manifests WHERE digest = ?", (key,)).fetchone()
+    found = read_rows(connection, 'manifests' ,equal=(('digest', key),)).fetchone()
     if found is None:
         return None
     return boundaries.row(found, "a retained manifest",

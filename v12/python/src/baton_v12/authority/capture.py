@@ -1,4 +1,6 @@
 """Owner capture of parked Work, wholly within Authority transaction ownership."""
+
+from ..records import read_documents as read_rows
 import json
 from uuid import UUID
 
@@ -11,9 +13,9 @@ from .labels import canonical_label_set
 def work_capture(core, work_id):
     """Immutable capture receipt, or None for an uncaptured/historical Work."""
     check_work_id(work_id)
-    if core._store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='work_capture'") is None:
+    if read_rows(core._store._db, 'sqlite_master', columns=('name',), equal=(('type', 'table'), ('name', 'work_capture'),)).fetchone() is None:
         return None
-    row = core._store.get("SELECT receipt FROM work_capture WHERE work_id=?", work_id)
+    row = read_rows(core._store._db, 'work_capture', columns=('receipt',), equal=(('work_id', work_id),)).fetchone()
     return None if row is None else json.loads(row['receipt'])
 
 

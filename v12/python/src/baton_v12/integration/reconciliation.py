@@ -26,6 +26,8 @@ identity from the row's own immutable operands -- row existence, or agreement
 between two documents a caller controls, is not a binding.
 """
 
+from ..records import read_rows
+
 import json
 import os
 import stat
@@ -1799,10 +1801,7 @@ def _integrated_entry(store, held, entry_id):
     import.
     """
     boundaries.identity(entry_id, "an integration entry id")
-    row = store._connection.execute(
-        "SELECT entry_id, canonical_target_id, state, proposal_id, "
-        "result_id, result_digest, candidate_digest, expected_target_revision "
-        "FROM entries WHERE entry_id = ?", (entry_id,)).fetchone()
+    row = read_rows(store._connection, 'entries', columns=('entry_id', 'canonical_target_id', 'state', 'proposal_id', 'result_id', 'result_digest', 'candidate_digest', 'expected_target_revision'), equal=(('entry_id', entry_id),)).fetchone()
     if row is None:
         _refuse(f"this coordinator holds no entry {name_value(entry_id)}; a "
                 f"terminal import is recorded against the entry that actually "
@@ -2027,9 +2026,7 @@ def result_of(store, result_id):
         # refused before this line. W133120's first real terminal readback is
         # what ran it. The three members this check actually uses are the ones
         # it now asks for.
-        entry = store._connection.execute(
-            "SELECT entry_id, canonical_target_id, state "
-            "FROM entries WHERE entry_id = ?", (held["entry_id"],)).fetchone()
+        entry = read_rows(store._connection, 'entries', columns=('entry_id', 'canonical_target_id', 'state'), equal=(('entry_id', held['entry_id']),)).fetchone()
         if entry is None:
             _refuse(f"result {name_value(result_id)} is imported through entry "
                     f"{name_value(held['entry_id'])}, which this coordinator "
@@ -2360,9 +2357,7 @@ def _committed_act(store, operation_id, signature):
                 f"the act committing as {name_value(operation_id)} is signed "
                 f"over operands these rows do not produce")
         return pending
-    found = store._connection.execute(
-        "SELECT * FROM operations WHERE operation_id = ?",
-        (operation_id,)).fetchone()
+    found = read_rows(store._connection, 'operations', equal=(('operation_id', operation_id),)).fetchone()
     if found is None:
         raise ContractRefusal(
             "integrity", "schema",
@@ -2426,7 +2421,7 @@ def _prove_managed_lifecycle(store, row):
     """
     result_id = row["managed_result_id"]
     current = _managed_proof({name: ("preparing" if name == "state" else None) for name in _MANAGED_FIELDS})
-    records = list(store._connection.execute("SELECT * FROM operations WHERE kind = ? AND state = 'committed'", (MANAGED_KIND,)))
+    records = list(read_rows(store._connection, 'operations', equal=(('kind', MANAGED_KIND), ('state', 'committed'),)))
     if store._pending is not None and store._pending["kind"] == MANAGED_KIND:
         records.append(store._pending)
     transitions = {}
@@ -3354,9 +3349,7 @@ def managed_result_of(store, managed_result_id):
     # the journal: reads at four instants would be a composite that never
     # existed.
     with store.snapshot():
-        found = store._connection.execute(
-            "SELECT * FROM managed_integration_results "
-            "WHERE managed_result_id = ?", (managed_result_id,)).fetchone()
+        found = read_rows(store._connection, 'managed_integration_results', equal=(('managed_result_id', managed_result_id),)).fetchone()
         if found is None:
             _refuse(f"no managed integration result "
                     f"{name_value(managed_result_id)}")
@@ -3376,10 +3369,7 @@ def managed_result_of(store, managed_result_id):
                             row["source_proposal_id"], row["target_revision"],
                             expected="managed_integration_results")
         stored = [{key: one[key] for key in one.keys()}
-                  for one in store._connection.execute(
-                      "SELECT * FROM managed_integration_phases "
-                      "WHERE managed_result_id = ? ORDER BY phase",
-                      (managed_result_id,))]
+                  for one in read_rows(store._connection, 'managed_integration_phases', equal=(('managed_result_id', managed_result_id),), order=('phase',))]
         accounts = {}
         for one in stored:
             task = managed_execution.adopt_managed_task(
@@ -3435,10 +3425,7 @@ def managed_result_of(store, managed_result_id):
         # authoritative answer: each act is signed over the result it belongs
         # to, so that is what is asked.
         committed = {found["operation_id"] for found in
-                     store._connection.execute(
-                         "SELECT operation_id, signature FROM operations "
-                         "WHERE kind = ? AND state = 'committed'",
-                         (MANAGED_KIND,))
+                     read_rows(store._connection, 'operations', columns=('operation_id', 'signature'), equal=(('kind', MANAGED_KIND), ('state', 'committed'),))
                      if _signed_attachment(found) == managed_result_id}
         missing = sorted(committed - attached)
         if missing:
@@ -3573,9 +3560,7 @@ def publication_of(store, managed_result_id, phase):
 
 
 def _publication_row(store, managed_result_id, phase):
-    found = store._connection.execute(
-        "SELECT * FROM managed_publications WHERE managed_result_id = ? "
-        "AND phase = ?", (managed_result_id, phase)).fetchone()
+    found = read_rows(store._connection, 'managed_publications', equal=(('managed_result_id', managed_result_id), ('phase', phase),)).fetchone()
     if found is None:
         return None
     row = {key: found[key] for key in found.keys()}
@@ -3609,9 +3594,7 @@ def _publication_row(store, managed_result_id, phase):
         signature = _signature(MANAGED_KIND,
                                {"publication_id": publication_id,
                                 "state": state})
-        committed = store._connection.execute(
-            "SELECT 1 FROM operations WHERE operation_id = ? "
-            "AND state = 'committed'", (identity,)).fetchone() is not None
+        committed = read_rows(store._connection, 'operations', columns=('1',), equal=(('operation_id', identity), ('state', 'committed'),)).fetchone() is not None
         if state in reached:
             _committed_act(store, identity, signature)
         elif committed:
@@ -3707,9 +3690,7 @@ def _publication_witness(store, row):
         _refuse(f"the act {name_value(row['operation_id'])} names no "
                 f"publication in its own operands",
                 category="integrity", code="schema")
-    found = store._connection.execute(
-        "SELECT managed_result_id, phase FROM managed_publications "
-        "WHERE publication_id = ?", (operands["publication_id"],)).fetchone()
+    found = read_rows(store._connection, 'managed_publications', columns=('managed_result_id', 'phase'), equal=(('publication_id', operands['publication_id']),)).fetchone()
     if found is None:
         if store._pending is not None \
                 and store._pending["operation_id"] == row["operation_id"]:
@@ -3721,9 +3702,7 @@ def _publication_witness(store, row):
 
 def _row(store, result_id):
     boundaries.identity(result_id, "an integration result identity")
-    found = store._connection.execute(
-        "SELECT * FROM integration_results WHERE result_id = ?",
-        (result_id,)).fetchone()
+    found = read_rows(store._connection, 'integration_results', equal=(('result_id', result_id),)).fetchone()
     if found is None:
         _refuse(f"no integration result {name_value(result_id)}")
     held = boundaries.row(found, "a persisted integration result",
@@ -3806,9 +3785,7 @@ def _stored(value):
 
 
 def _recorded(store, operation_id):
-    found = store._connection.execute(
-        "SELECT * FROM operations WHERE operation_id = ?",
-        (operation_id,)).fetchone()
+    found = read_rows(store._connection, 'operations', equal=(('operation_id', operation_id),)).fetchone()
     if found is None:
         return None
     return boundaries.row(found, "a persisted operation record",

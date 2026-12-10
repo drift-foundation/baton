@@ -48,6 +48,8 @@ The reasoning that was superseded lives in
 W6631's own record. It does not need to survive as the live module contract.
 """
 
+from ..records import read_rows
+
 import contextlib
 import errno
 import fcntl
@@ -674,9 +676,7 @@ def configure_workspace_group(store, gid):
 
 
 def _configured_gid(store):
-    found = store._connection.execute(
-        "SELECT value FROM meta WHERE key = ?",
-        (WORKSPACE_GROUP_KEY,)).fetchone()
+    found = read_rows(store._connection, 'meta', columns=('value',), equal=(('key', WORKSPACE_GROUP_KEY),)).fetchone()
     if found is None:
         return None
     # ADOPTED, not trusted. This is a persisted value this process did not
@@ -3360,8 +3360,7 @@ def standing_preparation(control, assignment_id):
 
 def outstanding_preparations(control):
     """Read all admitted host writers, including those with no runtime yet."""
-    identities = {json.loads(row[0])["attempt_id"] for row in control._connection.execute(
-        "SELECT result FROM operations WHERE kind=? AND state='committed'", (PREPARING_KIND,))}
+    identities = {json.loads(row[0])["attempt_id"] for row in read_rows(control._connection, 'operations', columns=('result',), equal=(('kind', PREPARING_KIND), ('state', 'committed'),))}
     return [dict(attempt_id=attempt, ordinal=ordinal) for attempt in sorted(identities)
             for ordinal, record in standing_preparation(control, attempt)]
 

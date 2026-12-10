@@ -4,6 +4,8 @@ The recovery owner calls this after validating its decision and reserving its
 exact document, before authorization or binding effects. No Authority I/O occurs
 inside a Job transaction. A reservation is the durable request identity.
 """
+from ..records import read_rows
+
 import json
 
 from ..contracts import ContractRefusal, digest
@@ -172,7 +174,7 @@ def pending(store):
     """Pending recovery operations in original acceptance order, including CUT A."""
     from . import fresh_attempt, retained_recovery, same_job_recovery, publication_recovery
     items = {}
-    for row in store._connection.execute("SELECT rowid, kind, result FROM operations WHERE state='committed' ORDER BY rowid"):
+    for row in read_rows(store._connection, 'operations', columns=('rowid', 'kind', 'result'), equal=(('state', 'committed'),), order=('rowid',)):
         if row["kind"] not in (ASSOCIATION, fresh_attempt.INTENT_KIND, retained_recovery.SUCCESSOR_INTENT_KIND, publication_recovery.INTENT_KIND):
             continue
         value = json.loads(row["result"])
@@ -197,7 +199,7 @@ def pending(store):
             item = dict(operation_id=operation, decision_id=value["decision_id"], job_id=value["job_id"], submission_id=value["submission_id"])
         if store.operation_record(operation) is not None or same_job_recovery.retired(store, item["job_id"]):
             continue
-        if store._connection.execute("SELECT 1 FROM jobs WHERE job_id=?", (item["job_id"],)).fetchone() is not None:
+        if read_rows(store._connection, 'jobs', columns=('job_id',), equal=(('job_id', item['job_id']),)).fetchone() is not None:
             continue
         if operation.startswith(retained_recovery.SUCCESSOR_KIND + ":"):
             item["decision_id"] = operation[len(retained_recovery.SUCCESSOR_KIND) + 1:]

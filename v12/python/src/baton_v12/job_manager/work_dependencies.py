@@ -4,6 +4,8 @@ Authority and prerequisite evidence are read outside Job write transactions.
 After nomination the graph only shrinks and successful DONE is final, so a
 ready observation remains safe. Pending removals are serialized with allocation.
 """
+
+from ..records import read_rows
 import json
 import sqlite3
 from dataclasses import asdict
@@ -20,7 +22,7 @@ IMPORT = 'work-dependencies.remove-import'
 
 
 def _records(store, kind, job_id):
-    return [value for row in store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (kind,))
+    return [value for row in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', kind), ('state', 'committed'),), order=('rowid',))
             for value in [json.loads(row[0])] if value['job_id'] == job_id]
 
 
@@ -30,9 +32,7 @@ def pending(store, job_id):
 
 
 def _latest(store, kind, job_id, accept=lambda value: True):
-    cursor = store._connection.execute(
-        "SELECT result FROM operations WHERE kind=? AND state='committed' "
-        "AND json_extract(result, '$.job_id')=? ORDER BY rowid DESC", (kind, job_id))
+    cursor = read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', kind), ('state', 'committed'), ('result.job_id', job_id),), order=('-rowid',))
     try:
         for row in cursor:
             value = json.loads(row[0])

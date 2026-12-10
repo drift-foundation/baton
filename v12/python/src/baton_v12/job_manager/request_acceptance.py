@@ -4,6 +4,8 @@ The immutable request and its original acceptance live in the Job journal.
 Eligibility observations are separate journal entries. No retry changes the
 request, its sequence, its source pin, or an attempt counter.
 """
+
+from ..records import read_rows
 import json
 
 from ..contracts import ContractRefusal, digest
@@ -65,7 +67,7 @@ def status(store, request_id):
     acceptance = _result(store, ACCEPT + ":" + request_id)
     if acceptance is None:
         return None
-    row = store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' AND json_extract(result,'$.request_id')=? ORDER BY rowid DESC LIMIT 1", (STATUS, request_id)).fetchone()
+    row = read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', STATUS), ('state', 'committed'), ('result.request_id', request_id),), order=('-rowid',), limit=1).fetchone()
     current = json.loads(row[0]) if row else dict(state="accepted", reason=None, admission=None)
     reserved = store.operation_record("admission.document-reserved:" + request_id)
     if reserved is not None and reserved["state"] == "refused":
@@ -74,7 +76,7 @@ def status(store, request_id):
 
 
 def pending(store):
-    requests = [json.loads(row[0]) for row in store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid, json_extract(result,'$.request_id')", (ACCEPT,))]
+    requests = [json.loads(row[0]) for row in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', ACCEPT), ('state', 'committed')), order=('rowid',))]
     return [current for item in requests if (current := status(store, item["request_id"]))["state"] not in ("admitted", "withdrawn", "refused")]
 
 

@@ -6,6 +6,8 @@ serving, draining or stopped (owner ruling for 00W); the drain epoch lives in
 the Job store and gates only first dispatch. Replay of a committed admission
 returns its original receipt.
 """
+
+from ..records import read_documents as read_rows
 import json
 
 from .catalog import _owner
@@ -34,7 +36,7 @@ def permit(core, *, instance_id, job_id, request_digest, operation_id, work_id, 
 
 def permits(core, instance_id):
     check_text(instance_id, "instance identity")
-    return [json.loads(row["receipt"]) for row in core._store.all("SELECT receipt FROM admission_permits WHERE instance_id=? ORDER BY rowid", instance_id)]
+    return [json.loads(row["receipt"]) for row in read_rows(core._store._db, 'admission_permits', columns=('receipt',), equal=(('instance_id', instance_id),), order=('rowid',)).fetchall()]
 
 
 class _Continuation:

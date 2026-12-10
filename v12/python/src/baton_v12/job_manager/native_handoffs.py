@@ -49,6 +49,8 @@ arrives as a frozen declared artifact and its bounded claim; everything else is
 read from the owner that holds it.
 """
 
+from ..records import read_rows
+
 import json
 import os
 import stat
@@ -486,9 +488,7 @@ def _committed(store, kind, operation_id, members, stage_id, episode):
     stage's own. So the record's own selectors are compared back against the
     stage and episode it was selected by.
     """
-    row = store._connection.execute(
-        "SELECT state, result FROM operations WHERE operation_id = ? AND "
-        "kind = ?", (operation_id, kind)).fetchone()
+    row = read_rows(store._connection, 'operations', columns=('state', 'result'), equal=(('operation_id', operation_id), ('kind', kind),)).fetchone()
     if row is None or row["state"] != "committed" or row["result"] is None:
         return None
     record = json.loads(row["result"])

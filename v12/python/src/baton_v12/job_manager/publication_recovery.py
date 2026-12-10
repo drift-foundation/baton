@@ -98,6 +98,8 @@ WHAT IT REFUSES, every one of them a ruling rather than a preference:
     fences and its deadlines are read and never written.
 """
 
+from ..records import read_rows
+
 import json
 
 from ..contracts import ContractRefusal, digest, digest_of_bytes
@@ -1532,9 +1534,7 @@ def _committed(store, kind, operation_id, members, *, named=None, value=None):
     asked for. `retained_recovery._committed`'s rule: a signature is not
     ownership, so a well-made record of another decision copied to this
     identity does not read as this one's."""
-    row = store._connection.execute(
-        "SELECT state, result FROM operations WHERE operation_id = ? AND "
-        "kind = ?", (operation_id, kind)).fetchone()
+    row = read_rows(store._connection, 'operations', columns=('state', 'result'), equal=(('operation_id', operation_id), ('kind', kind),)).fetchone()
     if row is None or row["state"] != "committed" or row["result"] is None:
         return None
     record = json.loads(row["result"])
@@ -1553,10 +1553,7 @@ def _committed(store, kind, operation_id, members, *, named=None, value=None):
 
 def _records_of(store, kind, members):
     held = []
-    for row in store._connection.execute(
-            "SELECT result FROM operations WHERE kind = ? AND state = "
-            "'committed' AND result IS NOT NULL ORDER BY operation_id",
-            (kind,)):
+    for row in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', kind), ('state', 'committed'),), nonnull=('result',), order=('operation_id',)):
         record = json.loads(row["result"])
         if type(record) is not dict or any(one not in record
                                            for one in members):
@@ -1652,10 +1649,7 @@ def prior_job_in(connection, job_id):
     """
     boundaries.identity(job_id, "a Job id")
     for kind in (ADMITTED_KIND, INTENT_KIND):
-        for row in connection.execute(
-                "SELECT result FROM operations WHERE kind = ? AND state = "
-                "'committed' AND result IS NOT NULL ORDER BY operation_id",
-                (kind,)):
+        for row in read_rows(connection, 'operations', columns=('result',), equal=(('kind', kind), ('state', 'committed'),), nonnull=('result',), order=('operation_id',)):
             record = json.loads(row["result"])
             if type(record) is dict and record.get("job_id") == job_id:
                 return record.get("prior_job_id")

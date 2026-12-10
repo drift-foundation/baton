@@ -32,6 +32,8 @@ reviewed semantics is the port; substituting the authority's would be a redesign
 this cut has no ruling for.
 """
 
+from ..records import read_rows
+
 import json
 import os
 import sqlite3
@@ -597,7 +599,11 @@ class ControlStore:
         handle. A caller already inside an action keeps that action's snapshot;
         this context never commits or rolls back its caller's transaction.
         """
+        from ..records import Records
         connection = self._connection
+        if isinstance(connection, Records):
+            yield self
+            return
         owns = not connection.in_transaction
         if owns:
             connection.execute("BEGIN")
@@ -1048,8 +1054,7 @@ class ControlStore:
     def operation_ids(self, kind):
         """Read journal identities of one kind; callers still validate each record."""
         boundaries.text(kind, "operation kind")
-        return [row[0] for row in self._connection.execute(
-            "SELECT operation_id FROM operations WHERE kind = ? ORDER BY operation_id", (kind,))]
+        return [row[0] for row in read_rows(self._connection, 'operations', columns=('operation_id',), equal=(('kind', kind),), order=('operation_id',))]
 
     def operation_record(self, operation_id):
         """The journal row as a FRESH document, or absence.
@@ -1073,9 +1078,7 @@ class ControlStore:
         Both sites read the whole row now, so there is one column contract per
         table rather than one per query.
         """
-        record = self._connection.execute(
-            "SELECT * FROM operations WHERE operation_id = ?",
-            (operation_id,)).fetchone()
+        record = read_rows(self._connection, 'operations', equal=(('operation_id', operation_id),)).fetchone()
         if record is None:
             return None
         return boundaries.row(record, "a persisted operation",

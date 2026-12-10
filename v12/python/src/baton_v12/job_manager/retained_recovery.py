@@ -81,6 +81,8 @@ execution that fills it -- and `successor_readiness` says out loud which act
 is owed next rather than implying one was performed.
 """
 
+from ..records import read_rows
+
 import json
 import os
 
@@ -640,9 +642,7 @@ def _committed(store, kind, operation_id, members, *, named=None,
     its reason: a well-made record of another decision, copied through the
     public journal to this identity, would otherwise read as this one's.
     """
-    row = store._connection.execute(
-        "SELECT state, result FROM operations WHERE operation_id = ? AND "
-        "kind = ?", (operation_id, kind)).fetchone()
+    row = read_rows(store._connection, 'operations', columns=('state', 'result'), equal=(('operation_id', operation_id), ('kind', kind),)).fetchone()
     if row is None or row["state"] != "committed" or row["result"] is None:
         return None
     record = json.loads(row["result"])
@@ -661,10 +661,7 @@ def _committed(store, kind, operation_id, members, *, named=None,
 
 def _records_of(store, kind, members):
     held = []
-    for row in store._connection.execute(
-            "SELECT result FROM operations WHERE kind = ? AND state = "
-            "'committed' AND result IS NOT NULL ORDER BY operation_id",
-            (kind,)):
+    for row in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', kind), ('state', 'committed'),), nonnull=('result',), order=('operation_id',)):
         record = json.loads(row["result"])
         if type(record) is not dict or any(one not in record
                                            for one in members):

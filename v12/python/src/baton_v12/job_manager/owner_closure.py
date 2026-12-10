@@ -1,4 +1,6 @@
 """An owner disposition beside, never in place of, ordinary execution history."""
+
+from ..records import read_rows
 import json
 
 from ..worker_manager import boundaries, attempts
@@ -10,7 +12,7 @@ refuse = main_thread._refuse
 
 
 def receipt_in(connection, job_id):
-    rows = connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (KIND,))
+    rows = read_rows(connection, 'operations', columns=('result',), equal=(('kind', KIND), ('state', 'committed'),), order=('rowid',))
     return next((receipt for row in rows for receipt in [json.loads(row[0])] if receipt['job_id'] == job_id), None)
 
 

@@ -4,6 +4,8 @@ Authority owns requests and reviewer replies. The Job journal owns notes and
 owner decisions; none is a second reply or an execution act. Manager admission
 consumes a decision through native_handoffs' existing continuation transaction.
 """
+
+from ..records import read_rows
 import json
 
 from ..contracts import ContractRefusal, digest
@@ -34,7 +36,7 @@ def _job(store, job_id):
 
 
 def _records(store, kind, job_id):
-    rows = store._connection.execute("SELECT result FROM operations WHERE kind = ? AND state = 'committed' ORDER BY rowid", (kind,)).fetchall()
+    rows = read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', kind), ('state', 'committed'),), order=('rowid',)).fetchall()
     return [record for row in rows if row["result"] is not None
             for record in [json.loads(row["result"])] if record.get("job_id") == job_id]
 

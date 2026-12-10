@@ -48,6 +48,11 @@ def catalog(document, path, authority_uuid, jobs=None):
     result = dict(document)
     try:
         with Authority.open_readonly(path, expected_authority_uuid=authority_uuid, clock=jobs._now if jobs is not None else None) as authority:
+            from ..authority.read_snapshot import load
+            authority = load(authority)
+            if jobs is not None:
+                from .read_snapshot import load as load_jobs
+                jobs = load_jobs(jobs)
             work_snapshot = authority.work_snapshot()
             if jobs is not None:
                 from . import work_dependencies

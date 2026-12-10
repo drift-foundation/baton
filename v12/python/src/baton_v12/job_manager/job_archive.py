@@ -1,4 +1,6 @@
 """Durable owner visibility decisions, independent of execution disposition."""
+
+from ..records import read_rows
 import json
 
 from ..contracts import ContractRefusal
@@ -13,7 +15,7 @@ MODES = ("visible", "archived", "all")
 def states(store):
     """Journal order, not wall time, decides the latest visibility of each Job."""
     result = {}
-    for row in store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (KIND,)):
+    for row in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', KIND), ('state', 'committed'),), order=('rowid',)):
         receipt = json.loads(row[0])
         result[receipt["job_id"]] = receipt
     return result
@@ -29,7 +31,8 @@ def change(store, job_id, *, archived, operation_id, actor, operations):
     if found:
         return receipt
     from . import projection
-    document = projection.status(store, operations, observed_at=store._now())
+    identity = job_integration._phase_identity(store, job_id)
+    document = projection.status(store, operations, observed_at=store._now(), job_ids=[job_id])
     job = next((job for job in document["jobs"] if job["job_id"] == job_id), None)
     if job is None:
         raise ContractRefusal("refused", "precondition", "unknown Job UUID: " + job_id)
@@ -39,7 +42,6 @@ def change(store, job_id, *, archived, operation_id, actor, operations):
     terminal = (job.get("lifecycle") == "closed" or job.get("integration") is not None
                 or job.get("integration_declined") is not None or job.get("successful_done") is not None
                 or (job.get("cancellation") or {}).get("shutdown") == "complete")
-    identity = job_integration._phase_identity(store, job_id)
 
     def apply(connection):
         job_integration._recheck_current(store, job_id, identity)

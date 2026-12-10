@@ -7,6 +7,8 @@ commands live behind an injected checkpoint profile; this component persists
 only its closed evidence.
 """
 
+from ..records import read_rows
+
 import json
 import os
 import threading
@@ -536,8 +538,7 @@ def _profile(profile, methods):
 
 def line_of(store, line_id):
     boundaries.identity(line_id, "a development line identity")
-    row = store._connection.execute(
-        "SELECT * FROM review_lines WHERE line_id = ?", (line_id,)).fetchone()
+    row = read_rows(store._connection, 'review_lines', equal=(('line_id', line_id),)).fetchone()
     if row is None:
         raise ContractRefusal("refused", "precondition",
                               f"no development line {name_value(line_id)}")
@@ -547,8 +548,7 @@ def line_of(store, line_id):
 
 def writer_of(store, writer_id):
     boundaries.identity(writer_id, "a line writer identity")
-    row = store._connection.execute(
-        "SELECT * FROM line_writers WHERE writer_id = ?", (writer_id,)).fetchone()
+    row = read_rows(store._connection, 'line_writers', equal=(('writer_id', writer_id),)).fetchone()
     if row is None:
         raise ContractRefusal("refused", "precondition",
                               f"no line writer {name_value(writer_id)}")
@@ -558,9 +558,7 @@ def writer_of(store, writer_id):
 
 def checkpoint_of(store, checkpoint_id):
     boundaries.identity(checkpoint_id, "a line checkpoint identity")
-    row = store._connection.execute(
-        "SELECT * FROM line_checkpoints WHERE checkpoint_id = ?",
-        (checkpoint_id,)).fetchone()
+    row = read_rows(store._connection, 'line_checkpoints', equal=(('checkpoint_id', checkpoint_id),)).fetchone()
     if row is None:
         raise ContractRefusal("refused", "precondition",
                               f"no line checkpoint {name_value(checkpoint_id)}")
@@ -703,9 +701,7 @@ def _verdict_row(store, verdict_id):
     adoption, and each caller decides what absence means for it.
     """
     boundaries.identity(verdict_id, "a checkpoint verdict identity")
-    row = store._connection.execute(
-        "SELECT * FROM checkpoint_verdicts WHERE verdict_id = ?",
-        (verdict_id,)).fetchone()
+    row = read_rows(store._connection, 'checkpoint_verdicts', equal=(('verdict_id', verdict_id),)).fetchone()
     if row is None:
         return None
     return boundaries.row(row, "a persisted checkpoint verdict",
@@ -804,9 +800,7 @@ def _one_by_attempt(store, table, columns, attempt_id, generation, what):
     pair selects one row or none and this reader never has to choose between
     two. A second row cannot exist for the query to find.
     """
-    found = store._connection.execute(
-        f"SELECT * FROM {table} WHERE runtime_attempt_id = ? "
-        f"AND assignment_generation = ?", (attempt_id, generation)).fetchall()
+    found = read_rows(store._connection, table, equal=(('runtime_attempt_id', attempt_id), ('assignment_generation', generation))).fetchall()
     if not found:
         return None
     if len(found) > 1:
@@ -1193,9 +1187,7 @@ def verdict_of(store, verdict_id):
 
 
 def _attachment_row(store, attachment_id):
-    row = store._connection.execute(
-        "SELECT * FROM review_attachments WHERE attachment_id = ?",
-        (attachment_id,)).fetchone()
+    row = read_rows(store._connection, 'review_attachments', equal=(('attachment_id', attachment_id),)).fetchone()
     if row is None:
         raise ContractRefusal("refused", "precondition",
                               f"no review attachment {name_value(attachment_id)}")
@@ -3198,9 +3190,7 @@ def continuation_hold_of(store, checkpoint_id):
     # families -- and every candidate row is then read through
     # `operation_record`, the store's one decoder, rather than its `result`
     # column being read raw out of the scan.
-    rows = store._connection.execute(
-        "SELECT operation_id FROM operations WHERE kind = ? ORDER BY rowid",
-        (RESPOND_KIND,)).fetchall()
+    rows = read_rows(store._connection, 'operations', columns=('operation_id',), equal=(('kind', RESPOND_KIND),), order=('rowid',)).fetchall()
     for row_id in rows:
         record = store.operation_record(row_id["operation_id"])
         if record is None or record["state"] != "committed" \
@@ -3658,15 +3648,12 @@ def current_verdict(store, checkpoint_id):
     Historical readers still use verdict_of. The custody Start journal fences
     the old outcome even before its replacement review has attached or ended.
     """
-    row = store._connection.execute(
-        "SELECT verdict_id FROM checkpoint_verdicts WHERE checkpoint_id=? ORDER BY rowid DESC LIMIT 1",
-        (checkpoint_id,)).fetchone()
+    row = read_rows(store._connection, 'checkpoint_verdicts', columns=('verdict_id',), equal=(('checkpoint_id', checkpoint_id),), order=('-rowid',), limit=1).fetchone()
     if row is None:
         return None
     verdict = verdict_of(store, row['verdict_id'])
     attachment = review_of(store, verdict['attachment_id'])
-    for record in store._connection.execute(
-            "SELECT result FROM operations WHERE kind='review-line.owner-start' AND state='committed' ORDER BY rowid DESC"):
+    for record in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', 'review-line.owner-start'), ('state', 'committed'),), order=('-rowid',)):
         selected = json.loads(record['result'])
         if selected.get('line_id') != verdict['line_id']:
             continue
@@ -3674,9 +3661,7 @@ def current_verdict(store, checkpoint_id):
                 selected.get('phase') != 'review' or selected.get('attempt_id') != attachment['runtime_attempt_id']):
             return None
         break
-    latest = store._connection.execute(
-        "SELECT attachment_id FROM review_attachments WHERE checkpoint_id=? ORDER BY rowid DESC LIMIT 1",
-        (checkpoint_id,)).fetchone()
+    latest = read_rows(store._connection, 'review_attachments', columns=('attachment_id',), equal=(('checkpoint_id', checkpoint_id),), order=('-rowid',), limit=1).fetchone()
     return verdict if latest and latest['attachment_id'] == verdict['attachment_id'] else None
 
 
@@ -4966,9 +4951,7 @@ def integration_checkpoint(store, line_id):
     from . import implementation_recovery
     if implementation_recovery.current(store, line) is not None:
         return None
-    eligibility_row = store._connection.execute(
-        "SELECT * FROM integration_eligibility WHERE line_id = ?", (line_id,)
-    ).fetchone()
+    eligibility_row = read_rows(store._connection, 'integration_eligibility', equal=(('line_id', line_id),)).fetchone()
     if eligibility_row is None:
         return None
     owned = boundaries.row(eligibility_row, "persisted integration eligibility",

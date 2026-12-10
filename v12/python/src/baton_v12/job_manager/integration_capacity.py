@@ -29,6 +29,8 @@ membership is not a stage, an attempt id here is the one a Worker Manager claim
 actually produced, and `outcome` says what the execution DID while the state
 says whether it is excluded -- two facts that must never be read off each other.
 """
+from ..records import read_rows
+
 import json
 
 from ..contracts import ContractRefusal, job_input_identity
@@ -583,16 +585,11 @@ def root_of_allocation(store, assignment_id):
     slice be additive rather than a change to how capacity already works.
     """
     boundaries.identity(assignment_id, "a stage assignment id")
-    return _row(store._connection,
-                "SELECT * FROM integration_capacity_roots "
-                "WHERE root_assignment_id = ?", (assignment_id,))
+    return read_rows(store._connection, 'integration_capacity_roots' ,equal=(('root_assignment_id', assignment_id),)).fetchone()
 
 
 def _members(connection, orchestration_id):
-    return _rows(connection,
-                 "SELECT * FROM integration_capacity_members "
-                 "WHERE orchestration_id = ? ORDER BY phase",
-                 (orchestration_id,))
+    return read_rows(connection, 'integration_capacity_members' ,equal=(('orchestration_id', orchestration_id),), order=('phase',)).fetchall()
 
 
 def integration_capacity_of(store, orchestration_id):
@@ -603,9 +600,7 @@ def integration_capacity_of(store, orchestration_id):
     which is exactly the moment an operator most needs to see it held.
     """
     boundaries.identity(orchestration_id, "an orchestration id")
-    root = _row(store._connection,
-                "SELECT * FROM integration_capacity_roots "
-                "WHERE orchestration_id = ?", (orchestration_id,))
+    root = read_rows(store._connection, 'integration_capacity_roots' ,equal=(('orchestration_id', orchestration_id),)).fetchone()
     if root is None:
         _refuse(f"no integration capacity root {name_value(orchestration_id)} "
                 f"is registered")
@@ -1568,8 +1563,8 @@ def release_blocker(store, assignment_id):
 
 def _failed_parent(store, root):
     allocation = allocation_of(store, root["root_assignment_id"])
-    stage = _row(store._connection, "SELECT * FROM stages WHERE stage_id = ?", (root["stage_id"],))
-    episode = _row(store._connection, "SELECT * FROM episodes WHERE stage_id = ? AND episode = ?", (root["stage_id"], root["episode"]))
+    stage = read_rows(store._connection, 'stages' ,equal=(('stage_id', root['stage_id']),)).fetchone()
+    episode = read_rows(store._connection, 'episodes' ,equal=(('stage_id', root['stage_id']), ('episode', root['episode']),)).fetchone()
     if allocation is None or stage is None or episode is None or stage["kind"] != "integration":
         _refuse("the failed integration has no owned parent stage and allocation")
     expected = {"stage_id": stage["stage_id"], "episode": episode["episode"], "job_id": stage["job_id"], "work_id": stage["work_id"]}
@@ -1585,7 +1580,7 @@ def _failed_parent(store, root):
 
 def failed_integration_of(store, stage_id, episode):
     """Pure, bound failure account; released capacity is a separate fact."""
-    row = _row(store._connection, "SELECT * FROM integration_capacity_roots WHERE stage_id = ? AND episode = ?", (stage_id, episode))
+    row = read_rows(store._connection, 'integration_capacity_roots' ,equal=(('stage_id', stage_id), ('episode', episode),)).fetchone()
     if row is None:
         return None
     kind = "integration-capacity.failed"
@@ -1671,9 +1666,7 @@ def releasable(connection, assignment_id):
     is capacity somebody may still be executing under -- and a completion
     observed for the parent stage says nothing about that.
     """
-    root = _row(connection,
-                "SELECT * FROM integration_capacity_roots "
-                "WHERE root_assignment_id = ?", (assignment_id,))
+    root = read_rows(connection, 'integration_capacity_roots' ,equal=(('root_assignment_id', assignment_id),)).fetchone()
     if root is None:
         return None
     if root["lifecycle"] == "open":

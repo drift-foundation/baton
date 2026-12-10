@@ -1,0 +1,213 @@
+"""Operation-local status snapshots: real stores, deterministic provider boundary."""
+import contextlib
+import io
+import json
+from unittest import mock
+from uuid import UUID as Uuid
+
+from baton_v12.contracts import ContractRefusal
+from baton_v12.job_manager import projection, read_snapshot, job_archive, job_signature, worker_inbox
+from baton_v12.job_manager import episodes, submission as submitted
+from baton_v12.job_manager.reading import _ReadOnly
+from baton_v12.records import Records, read_rows
+from tests.job_manager import fixtures
+from tools import job_viewer, stack
+
+
+class Snapshot(fixtures.JobManagerCase):
+    def setUp(self):
+        super().setUp()
+        self.jobs = self.store()
+        self.manager = self.control()
+        self.reads = _ReadOnly(self.manager)
+
+    def populate(self, count, attempts=1):
+        for number in range(count):
+            identity = str(Uuid(int=number + 1))
+            fixtures.admitted_submit(self.jobs, fixtures.submission('submission-' + identity, [fixtures.job(identity)]))
+            stage = identity + '/implementation'
+            for _ in range(attempts - 1):
+                ended = episodes.end_episode(self.jobs, episodes.live_of(self.jobs, stage), 'abandoned-after-restart', 1)
+                episodes.open_next(self.jobs, stage, ended)
+        return str(Uuid(int=1))
+
+    def counted(self, body):
+        counts = [0, 0]
+        def trace(index, sql):
+            if sql.lstrip().upper().startswith(('SELECT', 'WITH')):
+                counts[index] += 1
+        self.jobs._connection.set_trace_callback(lambda sql: trace(0, sql))
+        self.manager._connection.set_trace_callback(lambda sql: trace(1, sql))
+        try:
+            result = body()
+        finally:
+            self.jobs._connection.set_trace_callback(None)
+            self.manager._connection.set_trace_callback(None)
+        return result, tuple(counts)
+
+    def status(self, **kwargs):
+        return projection.status(self.jobs, self.reads, observed_at=fixtures.NOW, **kwargs)
+
+    def reference(self):
+        # Same owner validators and projection, reading live rows as before.
+        # This explicitly disables only the new batched-loading boundaries.
+        with mock.patch.object(read_snapshot, 'load', side_effect=lambda store, job_ids=None: store), mock.patch.object(_ReadOnly, 'for_snapshot', lambda self, snapshot: self):
+            return self.status()
+
+    def test_output_and_cli_tui_equivalence_with_history_and_owner_records(self):
+        identity = self.populate(3, 4)
+        for kind, result in [('owner.take-manual-control', dict(job_id=identity, in_flight=[], sequence=1)),
+                             ('owner.close-job', dict(job_id=identity, recorded_at=fixtures.NOW, recorded_by=dict(participant='owner'), comment='retained')),
+                             (job_archive.KIND, dict(job_id=identity, archived=True))]:
+            self.jobs.transact(kind, kind, job_signature(kind, result), lambda connection, result=result: result)
+        expected = self.reference()
+        actual, counts = self.counted(self.status)
+        self.assertEqual(actual, expected)
+        for document in (expected, actual):
+            output = io.StringIO()
+            stack._print_job_outcomes(dict(state='fresh', canonical=True, document=document), output)
+            view = job_viewer.read_snapshot(document, received_at=0)
+            rendered = (output.getvalue(), job_viewer.render_list(view, now=0, wall_now=0), job_viewer.render_detail(view, identity, now=0, wall_now=0))
+            if document is expected:
+                baseline = rendered
+            else:
+                self.assertEqual(rendered, baseline)
+        self.assertLess(sum(counts), 100)
+
+    def test_select_counts_do_not_grow_with_jobs_or_attempts(self):
+        self.populate(1, 1)
+        _, small = self.counted(self.status)
+        for number in range(1, 8):
+            identity = str(Uuid(int=number + 1))
+            fixtures.admitted_submit(self.jobs, fixtures.submission('more-' + identity, [fixtures.job(identity)]))
+            for _ in range(5):
+                stage = identity + '/implementation'
+                ended = episodes.end_episode(self.jobs, episodes.live_of(self.jobs, stage), 'abandoned-after-restart', 1)
+                episodes.open_next(self.jobs, stage, ended)
+        result, medium = self.counted(self.status)
+        self.assertEqual(len(result['jobs']), 8)
+        for number in range(8, 20):
+            identity = str(Uuid(int=number + 1))
+            fixtures.admitted_submit(self.jobs, fixtures.submission('more-' + identity, [fixtures.job(identity)]))
+            for _ in range(11):
+                stage = identity + '/implementation'
+                ended = episodes.end_episode(self.jobs, episodes.live_of(self.jobs, stage), 'abandoned-after-restart', 1)
+                episodes.open_next(self.jobs, stage, ended)
+        _, large = self.counted(self.status)
+        self.assertEqual(small, medium)
+        self.assertEqual(small, large)
+        self.assertLess(sum(large), 100)
+
+    def test_selected_job_load_excludes_unrelated_rows_and_preserves_output(self):
+        identity = self.populate(7, 3)
+        all_jobs = self.status()
+        snapshot = read_snapshot.load(self.jobs, [identity])
+        self.assertEqual([row['job_id'] for row in snapshot._connection.tables['jobs']], [identity])
+        self.assertTrue(all(row['job_id'] == identity for row in snapshot._connection.tables['stages']))
+        selected, count = self.counted(lambda: self.status(job_ids=[identity]))
+        self.assertEqual(selected['jobs'], [row for row in all_jobs['jobs'] if row['job_id'] == identity])
+        self.assertLess(sum(count), 100)
+
+    def test_derivation_cannot_execute_sql_and_snapshot_is_operation_local(self):
+        identity = self.populate(1)
+        frozen = read_snapshot.load(self.jobs)
+        before = projection.status(frozen, self.reads, observed_at=fixtures.NOW)
+        stage = identity + '/implementation'
+        ended = episodes.end_episode(self.jobs, episodes.live_of(self.jobs, stage), 'abandoned-after-restart', 1)
+        episodes.open_next(self.jobs, stage, ended)
+        self.assertEqual(projection.status(frozen, self.reads, observed_at=fixtures.NOW), before)
+        self.assertEqual(self.status()['jobs'][0]['stages'][0]['episode'], 2)
+        with self.assertRaisesRegex(RuntimeError, 'SQL is forbidden'):
+            frozen._connection.execute('SELECT * FROM jobs')
+
+    def test_control_snapshot_sees_concurrent_admission_on_next_refresh(self):
+        self.populate(1)
+        acts = self.operations(control=self.manager)
+        fired = []
+        original = self.reads.for_snapshot
+        def prepare(snapshot):
+            result = original(snapshot)
+            if not fired:
+                fired.append(True)
+                stage = next(iter(snapshot['owned'].values()))
+                acts.admit(stage['attempt'], stage['job'])
+                from baton_v12.worker_manager import accept_offer
+                accept_offer(self.manager, acts.port, offer_id=stage['attempt']['offer_id'], decision='accept', bearer=self.delivered[-1]['bearer'], now=fixtures.NOW, runtime_attempt_id=stage['attempt']['attempt_id'], work_ref=dict(authority_uuid=fixtures.UUID, work_id=stage['stage']['work_id']))
+                acts.claim(stage['attempt'])
+            return result
+        with mock.patch.object(self.reads, 'for_snapshot', side_effect=prepare):
+            before = self.status()
+        after = self.status()
+        self.assertEqual(before['jobs'][0]['stages'][0]['state'], 'queued')
+        self.assertEqual(after['jobs'][0]['stages'][0]['state'], 'claimed')
+
+    def test_live_offer_provenance_checks_are_preserved(self):
+        self.populate(1)
+        acts = self.operations(control=self.manager)
+        stage = self.attempting(self.jobs, str(Uuid(int=1)) + '/implementation')
+        acts.admit(stage, submitted.job_of(self.jobs, stage['job_id']))
+        self.assertEqual(self.status(), self.reference())
+        # A valid signed operation for a different input is still refused by
+        # the canonical binding proof; the snapshot does not bless its bytes.
+        record = self.manager.operation_record('offer.issue:' + stage['offer_id'])
+        signature = json.loads(record['signature'])
+        signature['operands']['input_digest'] = 'sha256:' + 'f' * 64
+        from baton_v12.worker_manager import manager_signature
+        self.manager._connection.execute('UPDATE operations SET signature=? WHERE operation_id=?',
+            (manager_signature(record['kind'], signature['operands']), record['operation_id']))
+        with self.assertRaises(ContractRefusal):
+            self.status()
+
+    def test_archive_revalidates_changed_phase_inside_write_transaction(self):
+        identity = self.populate(2)
+        # Restore is allowed without terminal state, but cannot adopt a raced
+        # phase identity. The real journal transaction keeps the guard.
+        original = projection.status
+        def raced(*args, **kwargs):
+            document = original(*args, **kwargs)
+            stage = identity + '/implementation'
+            ended = episodes.end_episode(self.jobs, episodes.live_of(self.jobs, stage), 'abandoned-after-restart', 1)
+            episodes.open_next(self.jobs, stage, ended)
+            return document
+        actor = dict(authority_uuid=fixtures.UUID, principal='owner', participant='owner')
+        with mock.patch.object(projection, 'status', side_effect=raced), self.assertRaises(ContractRefusal):
+            job_archive.change(self.jobs, identity, archived=False, operation_id='restore', actor=actor, operations=self.reads)
+        self.assertIsNone(self.jobs.operation_record('restore'))
+
+    def test_record_selectors_match_sql_order_null_and_json_semantics(self):
+        self.populate(1)
+        snapshot = read_snapshot.load(self.jobs)
+        selections = [('jobs', dict(order=('submission_id', 'ordinal'))),
+                      ('episodes', dict(null=('ended_state',), order=('-episode',))),
+                      ('operations', dict(equal=(('state', 'committed'),), columns=('result',), order=('-rowid',))),
+                      ('operations', dict(equal=(('result.job_id', str(Uuid(int=1))),), columns=('kind',), order=('rowid',)))]
+        for table, kwargs in selections:
+            with self.subTest(table=table, kwargs=kwargs):
+                self.assertEqual([dict(row) for row in read_rows(snapshot._connection, table, **kwargs)],
+                                 [dict(row) for row in read_rows(self.jobs._connection, table, **kwargs)])
+
+    def test_authority_snapshot_counts_equivalence_and_next_refresh(self):
+        from pathlib import Path
+        from baton_v12.authority import Authority, V12
+        from baton_v12.authority.read_snapshot import load
+        authority = Authority.create(str(Path(self.root, 'authority.sqlite3')), authority_uuid=fixtures.UUID, clock=self.clock)
+        self.addCleanup(authority.__exit__, None, None, None)
+        counts = []
+        for size in (1, 7, 21):
+            for number in range(len(authority.works_with_labels()) + 1, size + 1):
+                authority.create_work('0000000a-W' + str(number), 'impl', contract=V12, operation_id='create-' + str(number), labels=['snapshot'])
+            calls = []
+            authority._core._store._db.set_trace_callback(lambda sql: calls.append(sql) if sql.startswith('SELECT') else None)
+            try:
+                frozen = load(authority)
+                document = frozen.work_snapshot()
+            finally:
+                authority._core._store._db.set_trace_callback(None)
+            counts.append(len(calls))
+            self.assertEqual(len(document['works']), size)
+            expected = [dict(authority.project_work(work), capture=authority.work_capture(work), nomination=authority.work_selection(work), prerequisites=authority.prerequisites(work)) for work in authority.works_with_labels()]
+            self.assertEqual(document['works'], expected)
+        self.assertEqual(counts, [counts[0]] * 3)
+        authority.create_work('0000000a-W22', 'impl', contract=V12, operation_id='late')
+        self.assertEqual(len(frozen.work_snapshot()['works']), 21)
+        self.assertEqual(len(authority.work_snapshot()['works']), 22)

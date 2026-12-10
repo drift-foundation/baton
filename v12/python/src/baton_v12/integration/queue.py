@@ -46,6 +46,8 @@ of an ALREADY-owned snapshot rather than second doors, so their answers are
 deliberately not rebound.
 """
 
+from ..records import read_rows
+
 import json
 
 from ..contracts import ContractRefusal, digest
@@ -261,9 +263,7 @@ def lease_of(store, lease_id):
 
 
 def _lease_of(store, lease_id):
-    found = store._connection.execute(
-        "SELECT canonical_target_id FROM leases WHERE lease_id = ?",
-        (lease_id,)).fetchone()
+    found = read_rows(store._connection, 'leases', columns=('canonical_target_id',), equal=(('lease_id', lease_id),)).fetchone()
     if found is None:
         # ABSENCE IS AN ANSWER ONLY IF NOTHING SAYS OTHERWISE. A lease this
         # store recorded granting and no longer holds is a deletion, and
@@ -295,9 +295,7 @@ def _entry(store, entry_id):
 
 
 def _entry_of(store, entry_id):
-    found = store._connection.execute(
-        "SELECT canonical_target_id FROM entries WHERE entry_id = ?",
-        (entry_id,)).fetchone()
+    found = read_rows(store._connection, 'entries', columns=('canonical_target_id',), equal=(('entry_id', entry_id),)).fetchone()
     if found is None:
         _refuse(f"no integration entry {name_value(entry_id)}")
     whole = _relationship(store, boundaries.identity(
@@ -335,12 +333,8 @@ def _relationship(store, canonical_target_id):
 
 def _whole(store, canonical_target_id):
     target = _target_row(store, canonical_target_id)
-    entries = [_entry_row(row) for row in store._connection.execute(
-        "SELECT * FROM entries WHERE canonical_target_id = ? ORDER BY rank",
-        (canonical_target_id,))] if target is not None else []
-    leases = [_lease_row(row) for row in store._connection.execute(
-        "SELECT * FROM leases WHERE canonical_target_id = ? ORDER BY fence",
-        (canonical_target_id,))] if target is not None else []
+    entries = [_entry_row(row) for row in read_rows(store._connection, 'entries', equal=(('canonical_target_id', canonical_target_id),), order=('rank',))] if target is not None else []
+    leases = [_lease_row(row) for row in read_rows(store._connection, 'leases', equal=(('canonical_target_id', canonical_target_id),), order=('fence',))] if target is not None else []
     history = _history(store)
     pending = _pending_act(store)
     if target is None:
@@ -812,8 +806,7 @@ def _history(store):
     """
     acts = []
     position = 0
-    for row in store._connection.execute(
-            "SELECT * FROM operations ORDER BY seq"):
+    for row in read_rows(store._connection, 'operations', order=('seq',)):
         record = boundaries.row(row, "a persisted operation record",
                                 schema.OPERATION_COLUMNS)
         position += 1
@@ -1271,9 +1264,7 @@ def _target_row(store, canonical_target_id):
     identity in its key and another in its configuration. Redundant evidence
     that nothing compares is worse than none: it reads as corroboration.
     """
-    found = _row(store._connection.execute(
-        "SELECT * FROM targets WHERE canonical_target_id = ?",
-        (canonical_target_id,)).fetchone(),
+    found = _row(read_rows(store._connection, 'targets', equal=(('canonical_target_id', canonical_target_id),)).fetchone(),
         "a persisted integration target", schema.TARGET_COLUMNS)
     if found is None:
         return None

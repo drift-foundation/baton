@@ -38,6 +38,8 @@ decline path -- which carries no secret by ruling -- would have no
 caller-specific proof at all.
 """
 
+from ..records import read_rows
+
 import hmac
 import json
 import sqlite3
@@ -123,8 +125,8 @@ def claimed_offers_for(store, attempt_id):
     does -- a second reader is a second chance to forget.
     """
     boundaries.identity(attempt_id, "a runtime attempt id")
-    return _offers(store, "WHERE runtime_attempt_id = ? AND state = 'claimed'",
-                   (attempt_id,))
+    return [boundaries.row(record, "a persisted offer", schema.OFFER_COLUMNS)
+            for record in read_rows(store._connection, 'offers', equal=(('runtime_attempt_id', attempt_id), ('state', 'claimed')))]
 
 
 def preclaim_expiry_of(store, offer_id):
@@ -210,7 +212,8 @@ def _offer_row(store, offer_id):
     # caller is how a rule ends up applied at some of its sites; proving it
     # where the lookup happens is how it ends up applied at all of them.
     boundaries.identity(offer_id, "an offer id")
-    found = _offers(store, "WHERE offer_id = ?", (offer_id,))
+    found = [boundaries.row(record, "a persisted offer", schema.OFFER_COLUMNS)
+             for record in read_rows(store._connection, 'offers', equal=(('offer_id', offer_id),))]
     return found[0] if found else None
 
 
@@ -1058,8 +1061,8 @@ def outstanding_offers(store):
     crossing every other offer read uses. `issued`, `accepted` and `claimed`
     are the live states: an offer in any of them names work that is not over.
     """
-    return _offers(store, "WHERE state IN ('issued', 'accepted', 'claimed') "
-                          "ORDER BY issued_at")
+    return [boundaries.row(record, "a persisted offer", schema.OFFER_COLUMNS)
+            for record in read_rows(store._connection, 'offers', within=(('state', ('issued', 'accepted', 'claimed')),), order=('issued_at',))]
 
 
 def recover_on_restart(store, *, now):

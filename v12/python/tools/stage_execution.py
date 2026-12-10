@@ -47,6 +47,7 @@ import re
 import stat
 from types import SimpleNamespace
 
+from baton_v12.records import read_rows
 from baton_v12.worker_manager import source_boundary
 from baton_v12 import checkpoint_profiles
 from baton_v12.authority import MAX_SAFE_INTEGER, Authority, Refusal
@@ -4030,10 +4031,8 @@ class Integration:
         # THE SELECTOR IS AN IMMUTABLE OPERAND AND NOT A GUESS. W133117 records
         # `integration_attempt_id` on the result and nothing rewrites it, so
         # this stage's attempt names its own result and no other attempt's.
-        reconciled = deployment.integration._connection.execute(
-            "SELECT result_id FROM integration_results "
-            "WHERE integration_attempt_id = ?",
-            (stage["attempt_id"],)).fetchone()
+        from baton_v12.records import read_rows
+        reconciled = read_rows(deployment.integration._connection, 'integration_results', columns=('result_id',), equal=(('integration_attempt_id', stage['attempt_id']),)).fetchone()
         if reconciled is not None:
             return self._reconciled_account(stage, row,
                                             reconciled["result_id"])
@@ -4219,9 +4218,7 @@ class Integration:
                        entries_of(deployment.integration, target_id)
                        if one["entry_id"] == held["entry_id"]]
             leases = [one for one in
-                      deployment.integration._connection.execute(
-                          "SELECT lease_id FROM leases WHERE entry_id = ?",
-                          (held["entry_id"],)).fetchall()]
+                      read_rows(deployment.integration._connection, 'leases', columns=('lease_id',), equal=(('entry_id', held['entry_id']),)).fetchall()]
         if len(entries) != 1 or len(leases) != 1:
             _refuse("the reconciled result names no exact entry and lease",
                     category="refused", code="operation-collision")
@@ -5537,6 +5534,24 @@ class StageExecution:
         # every later tick. `recover` runs on every resume, so that is where an
         # ongoing guard belongs.
         self.no_capacity_stores = None
+
+    def for_snapshot(self, snapshot):
+        from copy import copy
+        from baton_v12.authority.read_snapshot import load as load_authority
+        from baton_v12.integration.read_snapshot import load as load_integration
+        result = copy(self)
+        result.pooled = self.pooled.for_snapshot(snapshot)
+        if self.integrator is not None:
+            result.integrator = copy(self.integrator)
+            deployment = copy(self.integrator.deployment)
+            deployment.jobs = snapshot['store']
+            from baton_v12.worker_manager.read_snapshot import load as load_control
+            deployment.control = load_control(deployment.control, deployment.jobs, all_records=getattr(deployment.jobs, '_status_all_jobs', True))
+            deployment.authority = load_authority(deployment.authority)
+            targets = {deployment.target_for(stage['job_id']) for stage in snapshot['stages'] if stage['kind'] == 'integration'}
+            deployment.integration = load_integration(deployment.integration, targets)
+            result.integrator.deployment = deployment
+        return result
 
     def __getattr__(self, name):
         # THE POOLED SURFACE IS STILL THE SURFACE for everything a stage does
@@ -7021,6 +7036,13 @@ class _PerJobIntegration:
         self.held = dict(held)
         self.shared = self.held[sorted(self.held)[0]]
         self.port = self.shared.port
+
+    @property
+    def control(self):
+        return self.shared.control
+
+    def for_snapshot(self, snapshot, *, control=None):
+        return type(self)({key: held.for_snapshot(snapshot, control=control) for key, held in self.held.items()})
 
     @property
     def _worker(self):
@@ -8720,6 +8742,22 @@ class StageObservation:
                 raw[one["worker_id"]], control_store, job_store=job_store,
                 roles=WORKER_ROLES, worker_id=one["worker_id"])
 
+    def for_snapshot(self, jobs, control):
+        from copy import copy
+        result = copy(self)
+        result.jobs, result.control = jobs, control
+        result.readers = {key: reader.for_snapshot(jobs, control) for key, reader in self.readers.items()}
+        stages = jobs._connection.tables['stages']
+        if any(stage['kind'] == 'integration' for stage in stages):
+            from baton_v12.authority.read_snapshot import load as load_authority
+            from baton_v12.integration.read_snapshot import load as load_integration
+            with Authority.open_readonly(self.given['authority_store'], expected_authority_uuid=self.given['authority_uuid']) as authority:
+                result.authority = load_authority(authority)
+            targets = {self.target_for(stage['job_id']) for stage in stages if stage['kind'] == 'integration'}
+            with IntegrationStore.open_readonly(self.given['integration_store'], incarnation=_incarnation(control), clock=_now) as coordinator:
+                result.integration = load_integration(coordinator, targets)
+        return result
+
     def observe_exchange(self, stage):
         """The durable exchange of whichever worker holds this stage.
 
@@ -8750,17 +8788,17 @@ class StageObservation:
         """
         if stage.get("kind") != "integration":
             return None
-        authority = _authority_read("read-only integration Authority", lambda: Authority.open_readonly(
-            self.given["authority_store"], expected_authority_uuid=self.given["authority_uuid"]))
-        with authority:
-            with IntegrationStore.open_readonly(self.given["integration_store"],
-                    incarnation=_incarnation(self.control), clock=_now) as coordinator:
-                context = SimpleNamespace(given=self.given, control=self.control,
+        from contextlib import nullcontext
+        authority = getattr(self, 'authority', None)
+        coordinator = getattr(self, 'integration', None)
+        with (nullcontext(authority) if authority is not None else Authority.open_readonly(self.given['authority_store'], expected_authority_uuid=self.given['authority_uuid'])) as authority:
+            with (nullcontext(coordinator) if coordinator is not None else IntegrationStore.open_readonly(self.given['integration_store'], incarnation=_incarnation(self.control), clock=_now)) as coordinator:
+                context = SimpleNamespace(given=self.given, control=self.control, jobs=self.jobs,
                     authority=authority, integration=coordinator,
                     binding_for=self.binding_for, works_for=self.works_for,
                     target_for=self.target_for, worker_for=self.worker_for,
                     integration_profile=integration_from(self.given),
-                    integration_root=os.path.join(self.given["state_root"], INTEGRATION_HOME),
+                    integration_root=os.path.join(self.given['state_root'], INTEGRATION_HOME),
                     workspace_group=configured_workspace_group(self.control))
                 return Integration(context).observe(stage)
 

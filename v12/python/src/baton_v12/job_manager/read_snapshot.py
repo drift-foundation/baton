@@ -1,0 +1,64 @@
+"""Set-based loading of Job-owned status records, before any external reads."""
+from copy import copy
+import json
+
+from ..records import Records
+
+# Only records used by the status owners. The active pool is instance metadata;
+# historical generations are needed to prove allocations against their profile.
+TABLES = ('meta', 'operations', 'submissions', 'jobs', 'job_execution_limits',
+          'stages', 'episodes', 'receipts', 'deferrals', 'fresh_attempts',
+          'template_jobs', 'pool_generations', 'pool_workers', 'stage_allocations',
+          'manual_jobs', 'manual_phases', 'design_continuations', 'role_assignments', 'creation_requests', 'integration_capacity_roots', 'integration_capacity_members')
+
+
+def load(store, job_ids=None):
+    if isinstance(store._connection, Records):
+        return store
+    tables = {}
+    with store.read_snapshot():
+        connection = store._connection
+        if job_ids is None:
+            for table in TABLES:
+                tables[table] = [dict(row) for row in connection.execute('SELECT rowid AS rowid, * FROM ' + table + ' ORDER BY rowid')]
+        else:
+            # Include a MANUAL Job's execution Jobs, but never other Jobs.
+            wanted = json.dumps(list(job_ids))
+            tables['manual_phases'] = [dict(row) for row in connection.execute(
+                'SELECT rowid AS rowid, * FROM manual_phases WHERE job_id IN (SELECT value FROM json_each(?)) ORDER BY rowid', (wanted,))]
+            selected = set(job_ids) | {row['execution_job_id'] for row in tables['manual_phases']}
+            rendered = set(selected)
+            # Recovery provenance can refer to ancestors. Load only that
+            # lineage, never an unrelated Job, in one recursive set query.
+            selected.update(row[0] for row in connection.execute(
+                "WITH RECURSIVE lineage(job_id) AS (SELECT value FROM json_each(?) UNION SELECT fresh.prior_job_id FROM fresh_attempts fresh JOIN lineage ON fresh.job_id = lineage.job_id UNION SELECT json_extract(op.result, '$.prior_job_id') FROM operations op JOIN lineage ON json_extract(op.result, '$.job_id') = lineage.job_id WHERE op.state = 'committed' AND json_extract(op.result, '$.prior_job_id') IS NOT NULL) SELECT job_id FROM lineage", (json.dumps(sorted(selected)),)))
+            wanted = json.dumps(sorted(selected))
+            for table in ('jobs', 'manual_jobs', 'stages', 'job_execution_limits', 'template_jobs', 'design_continuations', 'role_assignments'):
+                tables[table] = [dict(row) for row in connection.execute(
+                    'SELECT rowid AS rowid, * FROM ' + table + ' WHERE job_id IN (SELECT value FROM json_each(?)) ORDER BY rowid', (wanted,))]
+            tables['fresh_attempts'] = [dict(row) for row in connection.execute('SELECT rowid AS rowid, * FROM fresh_attempts WHERE job_id IN (SELECT value FROM json_each(?)) OR prior_job_id IN (SELECT value FROM json_each(?)) ORDER BY rowid', (wanted, wanted))]
+            stages = json.dumps([row['stage_id'] for row in tables['stages']])
+            for table in ('episodes', 'receipts', 'deferrals', 'stage_allocations', 'integration_capacity_roots'):
+                tables[table] = [dict(row) for row in connection.execute(
+                    'SELECT rowid AS rowid, * FROM ' + table + ' WHERE stage_id IN (SELECT value FROM json_each(?)) ORDER BY rowid', (stages,))]
+            roots = json.dumps([row['orchestration_id'] for row in tables['integration_capacity_roots']])
+            tables['integration_capacity_members'] = [dict(row) for row in connection.execute('SELECT rowid AS rowid, * FROM integration_capacity_members WHERE orchestration_id IN (SELECT value FROM json_each(?)) ORDER BY rowid', (roots,))]
+            tables['creation_requests'] = []
+            submissions = {row['submission_id'] for row in tables['jobs']}
+            tables['submissions'] = [dict(row) for row in connection.execute(
+                'SELECT rowid AS rowid, * FROM submissions WHERE submission_id IN (SELECT value FROM json_each(?)) ORDER BY rowid', (json.dumps(sorted(submissions)),))]
+            identities = selected | submissions | {row['stage_id'] for row in tables['stages']}
+            identities.update(row['attempt_id'] for row in tables['episodes'])
+            identities.update(row['offer_id'] for row in tables['episodes'])
+            # Journals bind their subject in the signed operands or result.
+            # Filtering at the store boundary also retains refused operations.
+            keys = json.dumps(sorted(identities))
+            tables['operations'] = [dict(row) for row in connection.execute(
+                "SELECT rowid AS rowid, * FROM operations WHERE EXISTS (SELECT 1 FROM json_tree(signature) WHERE atom IN (SELECT value FROM json_each(?))) OR EXISTS (SELECT 1 FROM json_tree(result) WHERE atom IN (SELECT value FROM json_each(?))) ORDER BY rowid", (keys, keys))]
+            for table in ('meta', 'pool_generations', 'pool_workers'):
+                tables[table] = [dict(row) for row in connection.execute('SELECT rowid AS rowid, * FROM ' + table + ' ORDER BY rowid')]
+    result = copy(store)
+    result._connection = Records(tables)
+    result._status_all_jobs = job_ids is None
+    result._status_selected_jobs = None if job_ids is None else rendered
+    return result

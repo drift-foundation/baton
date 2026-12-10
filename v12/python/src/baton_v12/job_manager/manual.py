@@ -1,4 +1,6 @@
 """Owner-paced Jobs. Selection and settlement are the two clock boundaries."""
+
+from ..records import read_rows
 import json
 import re
 from datetime import datetime, timedelta
@@ -86,7 +88,7 @@ def _phase(connection, job_id, phase):
 
 
 def _phase_rows(connection, job_id):
-    return list(connection.execute("SELECT * FROM manual_phases WHERE job_id=? ORDER BY selected_at,phase", (job_id,)))
+    return list(read_rows(connection, 'manual_phases', equal=(('job_id', job_id),), order=('selected_at', 'phase')))
 
 
 def refuse_reserved(connection, job_id, submission_id):
@@ -297,14 +299,14 @@ def _phase_snapshot(row):
 
 
 def phase_for_execution(store, execution_job_id):
-    row = store._connection.execute("SELECT * FROM manual_phases WHERE execution_job_id=?", (execution_job_id,)).fetchone()
+    row = read_rows(store._connection, 'manual_phases', equal=(('execution_job_id', execution_job_id),)).fetchone()
     return None if row is None else _phase_snapshot(row)
 
 
 def snapshot_in(connection, now):
     watermark = job_control.watermark_in(connection)
     result = []
-    for job in connection.execute("SELECT * FROM manual_jobs ORDER BY job_id"):
+    for job in read_rows(connection, 'manual_jobs', order=('job_id',)):
         document = json.loads(job["document"])
         rows = _phase_rows(connection, job["job_id"])
         phases = [_phase_snapshot(row) for row in rows]

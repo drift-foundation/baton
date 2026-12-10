@@ -1,4 +1,6 @@
 """Closed, provider-independent verifier selection. No engine or store effects."""
+
+from ..records import read_rows
 from ..contracts import digest, own
 from ..worker_manager import boundaries
 from ..worker_manager.private_verifier import refuse
@@ -124,9 +126,7 @@ def for_job(store, job_id):
     # Projection consumes the admitted verifier selection, not task delivery.
     # Leave a corrupt task to the per-Job admission reader rather than making
     # that unrelated field abort projection of every Job in the serving sweep.
-    row = store._connection.execute(
-        'SELECT request, resolution FROM template_jobs WHERE job_id = ?',
-        (job_id,)).fetchone()
+    row = read_rows(store._connection, 'template_jobs', columns=('request', 'resolution'), equal=(('job_id', job_id),)).fetchone()
     if row is None:
         return None
     row = boundaries.row(row, 'a persisted template Job',

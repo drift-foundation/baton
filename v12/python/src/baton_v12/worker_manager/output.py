@@ -58,6 +58,8 @@ compares against the RECORDED `worker_disposition` axis rather than accepting a
 turn outcome from its caller. A proof the caller can write is not a proof.
 """
 
+from ..records import read_rows
+
 from . import answered_recovery
 from ..contracts import (ContractRefusal, canonical_bytes,
                          check_manifest_structure, digest,
@@ -84,9 +86,7 @@ def _attempt_of(connection, attempt_id):
     operational finding in this Work's dossier; avoided here rather than
     worked around silently.
     """
-    found = connection.execute(
-        "SELECT * FROM attempts WHERE runtime_attempt_id = ?",
-        (attempt_id,)).fetchone()
+    found = read_rows(connection, 'attempts', equal=(('runtime_attempt_id', attempt_id),)).fetchone()
     if found is None:
         raise ContractRefusal(
             "refused", "precondition",
@@ -580,19 +580,14 @@ def frozen_output_of(store, attempt_id):
     and the evidence.
     """
     boundaries.identity(attempt_id, "a runtime attempt id")
-    found = store._connection.execute(
-        "SELECT * FROM outputs WHERE runtime_attempt_id = ?",
-        (attempt_id,)).fetchone()
+    found = read_rows(store._connection, 'outputs', equal=(('runtime_attempt_id', attempt_id),)).fetchone()
     if found is None:
         return None
     row = boundaries.row(found, "a persisted frozen output",
                          schema.OUTPUT_COLUMNS)
     artifacts = [boundaries.row(entry, "a persisted output artifact",
                                 schema.OUTPUT_ARTIFACT_COLUMNS)
-                 for entry in store._connection.execute(
-                     "SELECT * FROM output_artifacts WHERE "
-                     "runtime_attempt_id = ? ORDER BY output_name",
-                     (attempt_id,)).fetchall()]
+                 for entry in read_rows(store._connection, 'output_artifacts', equal=(('runtime_attempt_id', attempt_id),), order=('output_name',)).fetchall()]
     return documents.frozen_output(
         attempt_id=row["runtime_attempt_id"], result_id=row["result_id"],
         disposition=row["disposition"], manifest_digest=row["manifest_digest"],

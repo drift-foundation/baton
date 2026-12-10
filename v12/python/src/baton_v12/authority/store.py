@@ -63,6 +63,8 @@ UUID is durable, and a store reachable through a link somebody else can repoint
 is not durable in the sense that matters.
 """
 
+from ..records import read_documents as read_rows
+
 import json
 import os
 import sqlite3
@@ -383,8 +385,7 @@ class Store:
     # -- the operation journal ----------------------------------------------
 
     def operation_row(self, operation_id):
-        return self.get("SELECT * FROM operation WHERE operation_id = ?",
-                        operation_id)
+        return read_rows(self._db, 'operation', equal=(('operation_id', operation_id),)).fetchone()
 
     def operation_record(self, operation_id):
         """What the journal durably says about one identity.
@@ -523,6 +524,9 @@ class Store:
         `transact`'s rule and for its reason: a read composed inside a write
         already has the strongest view there is.
         """
+        from ..records import Records
+        if isinstance(self._db, Records):
+            return body()
         if self._depth > 0:
             # A READ JOINS A WRITE, which is the approved direction: a read
             # composed inside a write already has the strongest view there is.

@@ -107,6 +107,8 @@ WHAT IT REFUSES, every one a ruling rather than a preference:
     handoff is composed only when every binding above is present and agrees.
 """
 
+from ..records import read_rows
+
 import json
 import os
 import stat
@@ -464,9 +466,7 @@ def _committed(store, kind, operation_id, members, *, named=None, value=None):
     asked for. `publication_recovery._committed`'s rule: a signature is not
     ownership, so a well-made record of another recovery copied to this
     identity does not read as this one's."""
-    row = store._connection.execute(
-        "SELECT state, result FROM operations WHERE operation_id = ? AND "
-        "kind = ?", (operation_id, kind)).fetchone()
+    row = read_rows(store._connection, 'operations', columns=('state', 'result'), equal=(('operation_id', operation_id), ('kind', kind),)).fetchone()
     if row is None or row["state"] != "committed" or row["result"] is None:
         return None
     record = json.loads(row["result"])

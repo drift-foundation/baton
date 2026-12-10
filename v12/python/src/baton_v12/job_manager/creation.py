@@ -82,6 +82,8 @@ created Job then RUNS is the serving loop's, and this module stops at a
 recorded, bound, servable Job.
 """
 
+from ..records import read_rows
+
 import json
 import sqlite3
 import uuid
@@ -1656,9 +1658,7 @@ def created_job_rows(store):
 
     return [boundaries.row(record, "a persisted template Job",
                            schema.TEMPLATE_JOB_COLUMNS)
-            for record in store._connection.execute(
-                "SELECT * FROM template_jobs ORDER BY intended_at, job_id"
-            ).fetchall()]
+            for record in read_rows(store._connection, 'template_jobs', order=('intended_at', 'job_id')).fetchall()]
 
 
 def created_job_of(store, job_id):
@@ -1666,8 +1666,7 @@ def created_job_of(store, job_id):
     from . import schema
 
     boundaries.identity(job_id, "a Job id")
-    record = store._connection.execute(
-        "SELECT * FROM template_jobs WHERE job_id = ?", (job_id,)).fetchone()
+    record = read_rows(store._connection, 'template_jobs', equal=(('job_id', job_id),)).fetchone()
     return (None if record is None else boundaries.row(
         record, "a persisted template Job", schema.TEMPLATE_JOB_COLUMNS))
 
@@ -1681,9 +1680,7 @@ def template_version_of(store, job_id):
     """
     from . import schema
 
-    record = store._connection.execute(
-        "SELECT template_version FROM template_jobs WHERE job_id = ?",
-        (job_id,)).fetchone()
+    record = read_rows(store._connection, 'template_jobs', columns=('template_version',), equal=(('job_id', job_id),)).fetchone()
     return (None if record is None else boundaries.row(
         record, "a persisted template Job",
         {"template_version": schema.TEMPLATE_JOB_COLUMNS["template_version"]})["template_version"])
@@ -1815,9 +1812,7 @@ def _retried_from(store, job_id):
     lineage out of a string an operator may have overridden with
     `--job-id`. The row is the fact.
     """
-    held = store._connection.execute(
-        "SELECT prior_job_id FROM fresh_attempts WHERE job_id = ?",
-        (job_id,)).fetchone()
+    held = read_rows(store._connection, 'fresh_attempts', columns=('prior_job_id',), equal=(('job_id', job_id),)).fetchone()
     return None if held is None else held[0]
 
 
@@ -1839,9 +1834,7 @@ def resolution_of(store, job_id):
     boundaries.identity(job_id, "a Job id")
     # Read only resolution provenance. Its schema and digest checks below
     # remain independent of task delivery and its full-row integrity check.
-    held = store._connection.execute(
-        "SELECT resolution, resolution_digest FROM template_jobs WHERE job_id = ?",
-        (job_id,)).fetchone()
+    held = read_rows(store._connection, 'template_jobs', columns=('resolution', 'resolution_digest'), equal=(('job_id', job_id),)).fetchone()
     if held is None:
         return None
     held = boundaries.row(held, "a persisted template Job",
@@ -1863,7 +1856,7 @@ def project_pool_of(store, job_id):
     snapshots = [row for row in snapshots if row is not None]
     if not snapshots:
         from . import same_job_recovery, recovery_admission
-        for row in store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed'", (recovery_admission.KIND,)):
+        for row in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', recovery_admission.KIND), ('state', 'committed'),)):
             receipt = json.loads(row[0])
             if receipt.get("job_id") == job_id:
                 return receipt["root"].get("project_pool", False) is True

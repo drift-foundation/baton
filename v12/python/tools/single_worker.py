@@ -4953,6 +4953,14 @@ class _Observation:
         # accept one belonging to another group's workspace.
         self.group = configured_workspace_group(control_store)
 
+    def for_snapshot(self, jobs, control):
+        from copy import copy
+        result = copy(self)
+        result.control = control
+        result.execution_context = job_execution_reader(jobs)
+        result.job_task = job_task_reader(jobs)
+        return result
+
     @staticmethod
     def _session_of(attempt_id):
         """The same derivation `_SingleWorker` uses, for the same reason.

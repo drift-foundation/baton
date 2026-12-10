@@ -1,4 +1,6 @@
 """Owner-selected first Job on captured Work. No Job-store or runtime effects."""
+
+from ..records import read_documents as read_rows
 import json
 import hashlib
 from .catalog import _owner, _uuid, select_project
@@ -9,9 +11,9 @@ from .identity import V12, check_work_id, check_text, signature_of
 
 def work_selection(core, work_id):
     check_work_id(work_id)
-    if core._store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='work_job_selection'") is None:
+    if read_rows(core._store._db, 'sqlite_master', columns=('name',), equal=(('type', 'table'), ('name', 'work_job_selection'),)).fetchone() is None:
         return None
-    row = core._store.get('SELECT receipt, activation FROM work_job_selection WHERE work_id=?', work_id)
+    row = read_rows(core._store._db, 'work_job_selection', columns=('receipt', 'activation'), equal=(('work_id', work_id),)).fetchone()
     if row is None:
         return None
     return dict(state='activated' if row['activation'] else 'reserved',

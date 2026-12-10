@@ -28,6 +28,8 @@ Treating the vocabulary's order as a transition order is how
 ANSWER, not a later stage of the same one.
 """
 
+from ..records import read_rows
+
 import json
 from types import MappingProxyType
 
@@ -187,7 +189,8 @@ def _attempt_row(store, attempt_id):
     that was never asked.
     """
     boundaries.identity(attempt_id, "a runtime attempt id")
-    found = _attempts(store, "WHERE runtime_attempt_id = ?", (attempt_id,))
+    found = [boundaries.row(record, "a persisted attempt", schema.ATTEMPT_COLUMNS)
+             for record in read_rows(store._connection, 'attempts', equal=(('runtime_attempt_id', attempt_id),))]
     return found[0] if found else None
 
 
@@ -281,7 +284,8 @@ def runtime_recovery_inventory(store):
     """
     from . import tokens
     result = []
-    for row in _attempts(store, "ORDER BY runtime_attempt_id"):
+    for record in read_rows(store._connection, "attempts", order=("runtime_attempt_id",)):
+        row = boundaries.row(record, "a persisted attempt", schema.ATTEMPT_COLUMNS)
         token = None
         identity = row['runtime_attempt_id']
         if row['workspace_device'] is not None and row['workspace_inode'] is not None:
