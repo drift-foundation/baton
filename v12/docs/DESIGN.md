@@ -1,6 +1,8 @@
 # Baton v12 — normative system design
 
 Status: owner-selected v12 specification. Author: baton.prompt, 2026-09-26.
+01L amendment: specification proposal for independent review and owner approval,
+2026-12-11; implementation is not authorized by this draft.
 Independent review status, findings and exact document digests belong in the
 [design record](../../work/records/2026/09/finding-v12-normative-design/PLAN.md).
 
@@ -38,21 +40,21 @@ The records have distinct purposes:
 | FINDING | Chronological observations, decisions, rationale and explicit supersessions |
 | Author PROGRESS | Attributable implementation account |
 | Append-only review | Independent assessment of exact candidate bytes and evidence |
-| Baton authority | Current Work relationships, routing, claims, gates and disposition |
+| Baton authority | Current Job relationships, routing, claims, gates and disposition |
 
-## Primary v12 Job lifecycle — owner selection 2026-09-28
+## Primary v12 Run lifecycle — owner selection 2026-09-28
 
-The selected fresh-job path is exactly:
+The selected fresh-run path is exactly:
 
 1. **Prepare on the host.** Under exclusive attempt ownership, prepare private
    folders, inputs and initial permissions. Finish preparation before launch.
-2. **Start one job container under a lease.** Bind the lease and launch record
-   to the exact Docker execution. All running job writers, including agent tools
+2. **Start one run container under a lease.** Bind the lease and launch record
+   to the exact Docker execution. All execution writers, including agent tools
    and subprocesses, are confined to that container. The host does not continue
    preparation writes alongside it; this path starts no maintenance/helper container.
 3. **Confirm it ended.** Observe natural termination, or stop it on expiry,
    cancellation or failure, and positively confirm the exact container stopped.
-   Under this confinement, that confirms its job writers stopped. A sent stop
+   Under this confinement, that confirms its run writers stopped. A sent stop
    request, provider exit or expired lease alone is insufficient. Do not require
    a separate hypothetical-writer proof after confirmed Docker termination.
 4. **Record execution status and release the gate.** Durably record the exact
@@ -93,8 +95,8 @@ layout or SDK objects MUST NOT become host protocol vocabulary.
 ```mermaid
 flowchart TB
     U[Human and interactive copilot] --> C[V12 command and query surfaces]
-    C --> A[Work authority]
-    C --> J[Job manager and scheduler]
+    C --> A[Job authority]
+    C --> J[Run manager and scheduler]
     J --> A
     J --> H[Host Worker Manager]
     H --> T[Durable token and operation ownership]
@@ -126,49 +128,155 @@ rules below. This is per-instance exclusivity, not a machine-wide singleton.
 
 | Component | Owns | Must not claim |
 | --- | --- | --- |
-| Work authority | Work identity, route, claim, assignment generation, authorization and durable workflow gates | That a process has stopped merely because a claim ended |
-| Job manager/scheduler | Submitted intent, stages, eligibility, capacity allocation, corrections and ending obligations | That a reserved worker executed, or a producer result was accepted |
+| Job authority | Job identity, route, claim, assignment generation, authorization and durable workflow gates | That a process has stopped merely because a claim ended |
+| Run manager/scheduler | Submitted intent, stages, eligibility, capacity allocation, corrections and ending obligations | That a reserved worker executed, or a producer result was accepted |
 | Host Worker Manager | Exact attempts, token ownership, launch journal, runtime reconciliation, delivery, custody and cleanup coordination | Git semantics, provider inference, self-authored reviewer verdicts, or unobserved runtime death |
-| Docker adapter | Closed create/start/inspect/stop/destroy operations and correlated engine observations | Work authorization or candidate acceptance |
-| Optional separately selected maintenance executor | An explicitly selected future resource operation; not part of the primary Job lifecycle or its completion gate | Automatic launch for normalization/retention/reset, authority DB access, token grants or acceptance of its own output |
+| Docker adapter | Closed create/start/inspect/stop/destroy operations and correlated engine observations | Job authorization or candidate acceptance |
+| Optional separately selected maintenance executor | An explicitly selected future resource operation; not part of the primary Run lifecycle or its completion gate | Automatic launch for normalization/retention/reset, authority DB access, token grants or acceptance of its own output |
 | Inside-container manager | Validate delivered assignment, receipt commands, invoke provider, supervise tools, publish bounded events and completion | Host lifecycle authority, direct DB access, token grants or self-renewal |
 | Provider adapter/agent | Conversation, reasoning and authorized task/tool work within confinement | Authority inferred from prose or tool success |
 | Source/artifact driver | Format-specific acquisition, Git or other payload interpretation, explicit result consumption | Generic Worker Manager authority |
 | Reviewer | Independent verdict and evidence on exact retained candidate | Owner approval or official-mainline integration |
 | Human and copilot | Select outcomes, resolve product questions, inspect proposals and coordinate owner decisions | A managed claim or runtime proof merely from conversation |
 
-## 3. Work, Jobs, identities and agents
+## 3. Jobs, runs, identities and agents
 
-**ID-1.** Work is durable coordination identity. A Job is a bounded executable
-deliverable with explicit inputs, scope, acceptance and result policy. Campaigns
-roll up Jobs; they are not one indefinitely growing implementation assignment.
-Containment expresses organization; explicit dependencies express execution order.
+**ID-1. Jobs and job runs (owner 2026-12-09; 01L plan 2026-12-11).**
+A Job is one durable backlog item: objective, scope, success criteria, project,
+dependencies and stable display ID. A Run is one bounded execution of that Job,
+with its own UUID, admitted input, workspace, worker selection, attempts, receipts
+and result. Say “job runs”; “instance” continues to mean the deployment.
+A Job may have several runs over its lifetime, but at most one Run may act for it
+at a time. A parked Job has zero runs. A Run may contain many phase attempts;
+replacing a Run is distinct from retrying an attempt inside it. Campaigns roll up
+Jobs, and containment does not imply an execution dependency.
 
-Terminology:
-
-| Term | Meaning |
+| Term | Meaning and identity |
 | --- | --- |
-| Job specification | What needs doing: sources and other inputs, requested outcome, shared constraints, acceptance criteria and result policy. |
-| Execution specification | How a selected execution will handle the Job: provider, role-specific instructions, runtime/profile/image and applicable execution settings, within the Job's constraints. The runtime/input manifest describes this setup; it is not the execution itself. |
-| Attempt | One actual run under an execution specification, with its own identity, lifecycle and attributed results. |
+| Job (formerly Work) | Durable item; retain its full existing Work ID and stable display ID, such as `00H`. |
+| Run (formerly Job) | One execution contract and history; retain its existing Job UUID. |
+| Job specification | Objective and acceptance that remain unchanged across replacement runs. |
+| Run specification | Frozen source, exact input revision, execution plan, limits and result policy selected for this run of the Job. |
+| Execution specification | Provider, role, immutable runtime/profile/image and settings for an attempt within a Run. |
+| Attempt | One admitted phase execution, with its own lifecycle, assignment, token and attributed results. |
 
-The Job specification remains stable while the process of handling it can vary.
-Different providers, execution configurations or retries do not by themselves
-change the Job specification. Changes to its inputs, requested outcome or shared
-constraints change that specification and must not silently reinterpret earlier
-attempts or their evidence. These terms distinguish intent, execution setup and
-actual execution; they do not prescribe additional schema objects or manifests.
+This is a presentation and user-model vocabulary change, not an identity rewrite.
+Existing schema names, serialized `work_id` and `job_id` fields, signatures,
+UUIDs, full Work IDs, display IDs, message IDs and receipt bytes retain their
+original meaning. In old data `work_id` identifies the Job and `job_id` identifies
+the Run. Historical quoted commands, wire symbols and linked document filenames
+below keep their original spelling for traceability; prose uses the new terms.
+Labels, help, documentation and UI MUST use Job/Run consistently when the
+corresponding implementation slice ships. Section 15 defines the target CLI;
+old verbs and flags need not remain accepted. Data compatibility is mandatory.
+
+### Job run selection and explicit replacement
+
+**JR-1. Ordinary selection stays single-winner.** `start-work` (target
+`job schedule`) selects the first Run once. Its original `selection_epoch`,
+operation and receipt remain immutable. Exact retries after interruption or a
+lost reply return that same Run, even after replacement; a new request cannot
+use ordinary start to obtain another Run. Report the current Run separately.
+The existing first-selection refusal for a different UUID remains. Replacement
+MUST use the separate authenticated owner operation below, never a reset of
+nomination state or an implicit second nomination.
+
+**JR-2. Replace-run acceptance.** `job replace-run JOB --expect-run RUN_UUID`
+requires a durable client operation ID, a fresh proposed Run UUID, reason,
+unchanged Job objective/acceptance, exact source selection and resolved execution
+operands. Atomically compare the expected Run and current selection revision
+at the Job authority, record one replacement winner and advance the selection
+revision. Two distinct replacements expecting the same Run cannot both win.
+Same operation and operands replay its complete original receipt, including the
+reserved successor; changed operands or stale expected Run refuse without effects.
+The API accepts and durably records a valid replacement while the Scheduler is
+stopped or admission is draining. Scheduler availability is not an acceptance
+gate. Invalid authorization, closed Job, foreign Run or changed success criteria
+still refuse. Acceptance is a pending replacement, never a claim of safe dispatch.
+
+Authority owns the ordered selection and current selected Run. The run store
+owns the successor's frozen contract and admission journal. Reserve inert inputs
+and identity before electing the replacement, compose owners through durable
+intents, then publish and validate the binding. A losing reservation is permanently
+ineligible for dispatch and remains attributable. Restart resumes the same
+operation at every cut; no new UUID, receipt, worker or submission is invented.
+No cross-store transaction or external I/O under a DB transaction is permitted.
+While a replacement is pending, reject another replacement rather than stacking
+unbounded pending successors; exact replay remains available.
+
+**JR-3. Dispatch barrier and acting Run.** Acceptance fences further old-Run
+admission and publication and records the requested transition. The old Run may
+still have physical writers or effects to settle. Keep its acting reservation
+until its exact outstanding launches, attempts, tokens, writable workspace/context
+uses and publication operations are positively ended or fenced through their
+owning APIs. Unknown launch or cessation holds; a deadline, stop request or stale
+status is not proof. Retain recoverable output and original failure/hold evidence.
+Earlier integration must have an authoritative disposition: completed integration
+and final dispositions remain immutable, pending/uncertain integration is reconciled,
+and unconsumed candidates remain retained without being accepted. Serialize the
+replacement fence against integration admission and commit. If successful final
+completion wins first, replacement refuses; if replacement wins, no late old-Run
+completion can satisfy the Job or authorize new integration. An already admitted
+external integration effect must be accounted for before dispatch, never repeated
+speculatively. A committed final outcome that closes the Job prevents successor
+launch and leaves its selection visibly unlaunched.
+
+Only after this barrier may authority transfer the one acting reservation to the
+selected successor. Allocation and first dispatch also recheck Job openness,
+selection revision, prerequisites, approval/owner decisions, admission drain,
+worker eligibility, limits and capacity. A queued replacement reserves no worker
+before eligibility. Manager restart, two dispatchers and delayed old results MUST
+converge on one successor dispatch; stale generations can retain evidence but
+cannot publish current results or clear a newer reservation. Reads expose each
+outstanding barrier with its exact Run/attempt/operation and required owner act.
+
+**JR-4. Recovery boundaries.** Clarification and routine correction continue the
+same attempt chain within the same Run, under its admitted clocks and limits.
+An explicit phase retry/settlement remains available under section 12 and does
+not silently replace a Run. An owner restarting a failed Run with unchanged
+objective and acceptance uses a fresh Run on the same Job. It has a separate
+workspace, worker selection, receipts and explicit finite limits; record its
+predecessor Run, original review base, exact retained head/tree and producing
+attempt. Retained material is attributed input, never a fresh success or accepted
+checkpoint merely because it was copied. Validate custody and writer exclusion
+before materialization; preserve the original delta for substantive review.
+No mutable provider home/context is shared between runs. Qualified context reuse,
+if explicitly selected, still requires CTX-2 through CTX-4.
+
+A fresh Run may select a fresh independent reviewer under SCH-3a and REV-2,
+including independence from all producers of carried material. Prior review
+rounds, unresolved findings, owner decisions and applicable rulings MUST be
+delivered and remain visible across runs; replacement is not a way to reset
+review escalation or bypass an outstanding decision. New finite execution limits
+do not rewrite old clocks, cost, failures or correction history.
+
+Changed success criteria require a successor Job with an explicit relationship,
+not another Run pretending to meet the old objective. The owner decides, edge by
+edge, whether dependents follow the successor; no automatic retargeting. An
+explicit carry to a newer base continues to use CARRY-1 through CARRY-9; replace-run
+does not silently rebase a retained line or widen that separate owner operation.
+
+**JR-5. Supersession.** The December 9 selection extends the first-start-only
+model in parked nomination below: its permanent winner remains permanent for
+ordinary start, but is no longer the only Run the Job can ever have. The old
+“later nomination epochs deferred” limit does not prohibit explicit replacement.
+REC-7's fresh recovery must use JR-2 when the objective is unchanged; it must not
+create an unrelated Job to escape that Job's obligations. REC-8, owner phase
+Start, same-Run retry and failed-implementation recovery remain same-Run paths.
+REC-9's separately selected publication recovery is a linked Run subject to the
+same one-acting-Run exclusion and replacement barrier. These amendments preserve
+all earlier identities and receipts; they do not authorize live migration.
 
 Owner ruling 2026-11-28 (M386851), ordinary creation: the client MUST
 create a UUIDv4 using operating-system cryptographic randomness and durably
 retain that UUID and the original creation operands before first dispatch.
 The manager MUST require that UUID and a nonblank display name. Distinct UUIDs
-may share a name; a name neither reserves nor selects a Job. Exact retries,
-including after a lost reply or restart, MUST resolve the same Job and Work
+may share a name; a name neither reserves nor selects a Run. Exact retries,
+including after a lost reply or restart, MUST resolve the same Run and Job
 and return the full original durable receipt without additional effects.
 Changed intent under that UUID MUST refuse before additional effects. An
 interrupted reservation MUST resume under exclusive instance ownership.
-Document-level multi-Job submission replay remains independent. Store migration,
+Document-level multi-Run submission replay remains independent. Store migration,
 existing-name backfill and general UUID cutover are separately selected work.
 
 **ID-2.** Route, Handler and Next answer different questions: who may claim, who
@@ -176,36 +284,36 @@ currently holds the claim, and where the result should go. Only a successful
 atomic claim authorizes assignment execution. Ready, offered, reserved, heartbeating
 and an agent saying “working” are not claims.
 
-**ID-3.** Durable assignment identity includes authority UUID, full Work identity,
-participant and an authority-minted monotonically increasing per-Work generation.
+**ID-3.** Durable assignment identity includes authority UUID, full Job identity,
+participant and an authority-minted monotonically increasing per-Job generation.
 Offer, attempt, provider session, process incarnation and event sequence are
 separate identities. None substitutes for assignment generation.
 
 **ID-4.** Every physical execution has a fresh attempt identity, exact role and
 principal, selected runtime/profile/image provenance and its original assignment
 binding. Reattachment observes that same execution; replacement is a new attempt.
-Different authorities MUST NOT collide merely because local Job labels match.
+Different authorities MUST NOT collide merely because local Run labels match.
 
-Owner clarification 2026-09-28: one Job may fan out to N providers (for example,
+Owner clarification 2026-09-28: one Run may fan out to N providers (for example,
 Claude, Codex and Gemini), including providers performing the same role. Sources,
-requested task and shared constraints define the common Job input identity;
+requested task and shared constraints define the common Run input identity;
 provider, image, runtime configuration and role-specific instructions belong to
 each execution. Each execution has its own attempt, token binding and attributed
 results, subject to the existing resource-exclusion rules. Different runtime
-identities do not create different Jobs. Compare Job inputs with Job inputs and
+identities do not create different Runs. Compare Run inputs with Run inputs and
 bind each execution to its exact runtime configuration; do not require runtime
 identity equality across executions. This specifies the distinction, not a new
 manifest format or permission to weaken identity checks.
 
-The tool-permission and environment policy a Job is admitted under is
-provider-neutral and shared by every execution of the Job. Each execution's
+The tool-permission and environment policy a Run is admitted under is
+provider-neutral and shared by every execution of the Run. Each execution's
 provider-specific command and environment configuration is bound to its own
 adapter identity and MUST implement that shared policy. Different provider
 commands are allowed; a different policy or an adapter that does not implement
 it MUST be refused.
 
 
-Owner clarification 2026-11-24: for Jobs under explicit model-attribution
+Owner clarification 2026-11-24: for Runs under explicit model-attribution
 composition, publication recovery MUST carry and validate the original producing
 attempt's contributor evidence, bound to that attempt and the exact retained
 candidate. The requested model MUST appear in the validated contributor set.
@@ -256,28 +364,28 @@ protected-main boundaries. See the [instruction-context ruling](../../work/recor
 **ID-5.** Principals are distinct from team-scoped role bindings. Capacity and
 review independence resolve actual principals rather than counting aliases as
 different workers. Organizational hierarchy does not imply shared repositories,
-Work containment or dependency. Authorization resolution must be inspectable and
+Job containment or dependency. Authorization resolution must be inspectable and
 fail closed on ambiguity. Rich hierarchy/inheritance policy is separately scoped.
 
 Owner ruling 2026-11-29, catalog slice of design checkpoint `03bd0ace`
-(design Job `abcdaf9e-2596-4071-92ea-e3ec7e705c39`): Authority owns the project
+(design Run `abcdaf9e-2596-4071-92ea-e3ec7e705c39`): Authority owns the project
 catalog. Each project MUST have a UUIDv4 stable across rename and restart, a
 required nonblank display name (duplicates allowed), exactly one stable registered
 owning team assigned at registration, and an explicit allowed installed source.
 Multiple projects MAY share both team and repository. Slawomir alone registers
 projects and performs audited rename by UUID, through authenticated owner authority,
-never a caller-supplied actor name. The host copilot MAY submit owner-approved Jobs
+never a caller-supplied actor name. The host copilot MAY submit owner-approved Runs
 but gains no catalog stewardship. Supported host operations MUST provide registration,
 rename, readback and minimal team provisioning, with durable exact replay returning
 the original receipt and conflicting reuse refusing without effects. Rename MUST
 preserve registration receipts and durable history. This slice excludes team transfer,
-archive/delete, Job admission changes, worker-originated creation, parked Work, TUI,
+archive/delete, Run admission changes, worker-originated creation, parked Job, TUI,
 live migration and deployment. Additive catalog storage MUST preserve existing store
-records and their replay contracts; no existing Job or Work is reinterpreted.
+records and their replay contracts; no existing Run or Job is reinterpreted.
 
 **ID-6.** Roles describe intent: design, implementation, research, review, tuning,
 integration and approval. Providers/models are independently configured runtime
-capabilities. A capable worker may serve multiple intents serially. Implementation and review each retain their assigned worker for the Job under SCH-3a.
+capabilities. A capable worker may serve multiple intents serially. Implementation and review each retain their assigned worker for the Run under SCH-3a.
 Release execution capacity between attempts when settlement permits it. Required independent review
 is a hard separation constraint.
 
@@ -286,9 +394,9 @@ consume their configured assignments. A deployment MUST NOT run hidden duplicate
 consumers under one participant. One claim and its capacity cannot authorize two
 concurrent mutable executions.
 
-### Ordinary Job project ownership — owner ruling 2026-11-29
+### Ordinary Run project ownership — owner ruling 2026-11-29
 
-Each newly created ordinary Job and its Work MUST bind to one explicitly
+Each newly created ordinary Run and its Job MUST bind to one explicitly
 selected registered project UUID, its owning team and its allowed installed
 source. Creation is host-initiated only: Slawomir or the host copilot acting on
 owner approval. Team membership and worker messages grant no creation authority.
@@ -296,87 +404,89 @@ No name, source match or singleton may supply an omitted project selection.
 This selects slice B of PROJECT-OWNERSHIP-PLAN and supersedes its proposed
 ordinary-actor project creation grants for this path.
 
-The client MUST retain the project UUID with its original Job UUID and creation
+The client MUST retain the project UUID with its original Run UUID and creation
 operands before dispatch. Direct commands and serving-manager admission MUST
-validate the same selection. Authority owns the immutable Work association; the
-Job store retains its admission receipt before runnable submission. Recoverable
+validate the same selection. Authority owns the immutable Job association; the
+Run store retains its admission receipt before runnable submission. Recoverable
 operations MUST preserve these identities across interruption and concurrent
 exact requests. Completed retries return the original complete receipt.
-Existing unbound Jobs and their original receipts remain readable and exactly
-replayable; no historical project association may be invented. Parked Work start,
+Existing unbound Runs and their original receipts remain readable and exactly
+replayable; no historical project association may be invented. Parked Job start,
 views/filters, catalog stewardship extensions and live migration are not selected.
 
-### Parked Work capture — owner approval 2026-11-29
+### Parked Job capture — owner approval 2026-11-29
 
 Approved design `c1d15c2e`, after independent verdict
 `verdict-8129f1b5a81d11cbcbc9bc5a00d4e6720e2b37b62bf7683094d2338d6d202750`:
 an authenticated installed owner may capture a nonblank name, immutable objective
 revision 1, a registered project and optional ordinary labels as one durable open
-parked Work. The client MUST retain a cryptographically random UUIDv4 capture
+parked Job. The client MUST retain a cryptographically random UUIDv4 capture
 operation and its operands before dispatch. Exact replay, races and lost replies
-MUST resolve the same Work and original typed receipt; changed intent under that
+MUST resolve the same Job and original typed receipt; changed intent under that
 operation MUST refuse without additional effects. Duplicate display names are
 valid. Project/source validation and all capture writes belong to one Authority
-transaction. Capture creates no Job identity, allocation or runtime launch and
-parked Works remain unclaimable even with idle workers.
+transaction. Capture creates no Run identity, allocation or runtime launch and
+parked Jobs remain unclaimable even with idle workers.
 
-Later nomination permits one automatic Job on the same Work and project.
+Ordinary nomination permits the first automatic Run on the same Job and project;
+JR-2 separately permits later replacement runs.
 Same-intent interrupted starts resume; visible holds do not expire. Withdrawal,
-automatic repark and manual-mode expansion are deferred. Legacy unassigned Works
+automatic repark and manual-mode expansion are deferred. Legacy unassigned Jobs
 remain readable and initially cannot be nominated. Planned host surfaces are
 `work capture`, `manager start-work` and a read-only Backlog tab. The first slice
 selects only Authority capture, persistence, replay and public reads; nomination,
 CLI, scheduler, read model, TUI and field migration remain later slices. Existing
-ordinary creation and historical Work/project reads and receipts retain their
+ordinary creation and historical Job/project reads and receipts retain their
 meaning and bytes.
 
-### Parked Work nomination — owner selection 2026-11-30
+### Parked Job nomination — owner selection 2026-11-30
 
 The selected nomination slice of [PARKED-WORK-PLAN](PARKED-WORK-PLAN.md)
 supersedes the capture-only deferral above for `manager start-work`. The
 installed authenticated owner MAY select one captured, project-bound parked
-Work by its full identity and supply ordinary automatic template operands.
-The original Work, project, owning team, immutable objective revision and labels
-MUST be preserved. Implementation and independent review receive that Work and
-project; nomination MUST NOT generate a replacement Work. Direct ordinary
+Job by its full identity and supply ordinary automatic template operands.
+The original Job, project, owning team, immutable objective revision and labels
+MUST be preserved. Implementation and independent review receive that Job and
+project; nomination MUST NOT generate a replacement Job. Direct ordinary
 creation retains its existing behavior and historical receipts.
 
 Owner decision 2026-12-04 supersedes optional nomination pins: the caller MUST
 supply a full exact Git commit at nomination. Omitted, unresolved, unavailable
-commits and moving references MUST refuse before Job creation or Work reservation.
+commits and moving references MUST refuse before Run creation or Job reservation.
 Verify the commit in the registered project source, expose it in the owner receipt,
-and bind the identical commit in the task and worker checkout. Parked Work remains
-revision-free. Exact retries replay the original Job; changing the commit under
+and bind the identical commit in the task and worker checkout. Parked Job remains
+revision-free. Exact retries replay the original Run; changing the commit under
 the same request identity refuses. Successive nominations MAY select different
-commits without instance restart or reconfiguration; existing Job pins remain
+commits without instance restart or reconfiguration; existing Run pins remain
 unchanged. The installed default and HEAD MUST NOT supply a nomination pin.
 
-The client MUST retain the Job UUID, full Authority/capture association and
+The client MUST retain the Run UUID, full Authority/capture association and
 executable operands before dispatch. Direct and queued requests use the same
-instance ownership, permission checks and admission composition. The Job store
+instance ownership, permission checks and admission composition. The Run store
 reserves identity and retains the resolved inputs before Authority elects one
-permanent first-start winner. Selection leaves Work parked until its inert
-binding is published and validated. Authority activation queues that exact Work;
+permanent first-start winner. Before selection the Job is parked with no runs. Once a Run is selected the
+Job shows pending admission until its inert binding is published and validated.
+Authority activation queues that exact Job;
 the manager journals activation before submission. Incomplete selection or
-activation authorizes no scheduler reservation, offer or launch. Generic Job
+activation authorizes no scheduler reservation, offer or launch. Generic Run
 submission and phase Start MUST NOT bypass this selection.
 
 Exact replay, concurrent clients and restart MUST converge on the original
-complete receipt, one Job and one submission, without another implementation
-launch. A different UUID for the selected Work or conflicting intent under the
+complete receipt, one Run and one submission, without another implementation
+launch. A different UUID for the selected Job or conflicting intent under the
 same UUID MUST refuse. Pending admission retains its identity and resolved
 inputs; changed eligibility, permission or source holds it without expiry,
 reparking or replacement. Capture and selection alone start no execution budget;
 the ordinary accepted-creation and stage-admission clock origins remain in force.
 Ordinary independent review, correction and explicit supported recovery keep
-the original line. Withdrawal, later nomination epochs, MANUAL expansion,
+the original line. Withdrawal, implicit later nomination epochs, MANUAL expansion,
 backlog/TUI views, live providers and deployment remain outside this slice.
 
-### Captured Work prerequisites — owner selection 2026-12-01
+### Captured Job prerequisites — owner selection 2026-12-01
 
 The accepted [dependency design](PARKED-WORK-DEPENDENCIES.md) selects durable
-same-Authority, same-project captured Work ordering. B requires A means B MUST
-wait until A's selected fully admitted Job has successful canonical DONE, backed
+same-Authority, same-project captured Job ordering. B requires A means B MUST
+wait until A's selected fully admitted Run has successful canonical DONE, backed
 by its integration receipt or explicit authenticated owner successful disposition.
 Every remaining prerequisite MUST satisfy this condition. Review acceptance,
 phase completion, failure, cancellation, archive and closure comments alone do
@@ -391,14 +501,14 @@ its first allocation. A durable removal intent serializes with allocation;
 restart resumes that same intent and retains removal history. Removing B→A
 changes neither A nor other dependents. Removed edges are not blockers.
 
-Nomination remains separate. Unselected Work stays parked even when all edges
-are satisfied or removed. Nominated blocked Work reserves no worker, role,
+Nomination remains separate. Unselected Job stays parked even when all edges
+are satisfied or removed. Nominated blocked Job reserves no worker, role,
 offer or runtime. Level-triggered evaluation reads durable selections and DONE
 facts outside write transactions and retains observation provenance. Projection
 and allocation both gate on readiness; missing new-feature coverage fails closed.
 Historical bindings retain explicit no-edge compatibility. Existing cancellation,
 deadline, stage and review gates still apply. Races and replay MUST converge on
-one initial execution, and read-only status MUST never schedule or mutate Work.
+one initial execution, and read-only status MUST never schedule or mutate Job.
 Ordering supplies no source, artifact, integration or input binding.
 
 Dependency observations MUST journal changes to the current facts only. An
@@ -407,11 +517,30 @@ that timestamp means when the current facts were first recorded, not the latest
 poll time. A transition from A to B and back to A MUST record both changes.
 Unavailable evidence and recovery MUST remain observable transitions. Current
 gate reads MUST avoid repeatedly decoding historical observations on aged stores,
-while preserving that history. The Job store indexes journal operations by kind
-and state, and committed operations by kind and Job. Schema 17 differs from 16
-only by the per-Job index; a schema-16 store reaches 17 through the one-time
+while preserving that history. The Run store indexes journal operations by kind
+and state, and committed operations by kind and Run. Schema 17 differs from 16
+only by the per-Run index; a schema-16 store reaches 17 through the one-time
 converter described under DEP-3. Pending removal fences, restart recovery and the fresh allocation-time dependency recheck
 MUST remain in force; a retained observation is not a substitute for that recheck.
+
+### Item completion across runs
+
+**JR-6.** Dependencies continue to point at the Job (the existing Work ID), never
+at a newly allocated Run UUID. Record which exact Run's canonical DONE and which
+integration or authenticated successful-owner receipt satisfied the Job. This
+fact is immutable and distinct from the current selected or acting Run pointer.
+Failure, replacement acceptance, review acceptance, phase completion, cancellation,
+archive and closure alone do not satisfy an edge. Existing satisfied-elsewhere
+citations retain their D-g semantics: SATISFIED is an honest closed-Job outcome,
+not invented canonical DONE or automatic dependency satisfaction.
+
+A dependent rechecks this Job completion fact at admission. A replacement pending
+or running does not unblock it; the replacement's qualifying DONE can do so once
+recorded. Job closure, completion, replacement and dependency mutation must
+serialize at their owning decision boundaries. A completed Job cannot be reopened
+by replacing its Run. Removing or redirecting an edge requires the existing
+explicit owner operation and its pre-allocation fence. Integrated source
+requirements still require the accepted base containing the actual changes.
 
 ## 4. Database use and authoritative facts
 
@@ -434,7 +563,7 @@ exact operation and token generation. The token preserves exclusivity between
 transactions. Moving I/O outside a transaction without durable ownership is not
 a fix.
 
-**DB-4.** Each fact has one owning store/API. Work authorization, Job scheduling,
+**DB-4.** Each fact has one owning store/API. Job authorization, Run scheduling,
 runtime/resource control and immutable bytes have different owners. Multiple
 stores MUST NOT pretend to share an atomic transaction. Compose them through
 durable intents, idempotent operations and explicit incomplete states; never call
@@ -475,6 +604,37 @@ correlation and renewal-decision integrity remain required; this is not a
 blanket bypass of ownership or other lifecycle guards.
 Decision: [revoked replay ruling](../../work/records/2026/10/finding-v12-controlled-test-groups/OWNER-REVOKED-REPLAY-20261118.md).
 
+**DB-8. Job run history (01L).** Authority retains every existing item identity
+and an ordered, append-only selection history per Job: monotonic selection
+revision, operation and original operands digest, predecessor/expected Run,
+selected Run, owner, time, and binding/activation/replacement disposition. Keep
+separate current-selected and current-acting Run references so acceptance during
+a stop/drain cannot imply dispatch. Keep the satisfying Run and its DONE receipt
+separately. A parked Job has an empty history and no Run references. Completed
+selection history never changes the old first-start receipt or its epoch.
+
+Run records retain frozen inputs, source/base/head lineage, attempts, worker and
+reviewer assignments, messages, holds, rulings, deadlines, verdicts, integration
+and other receipts. New projections reference these originals; they do not copy
+or rewrite history to make a replacement appear successful. The shared read API
+joins through authoritative Job/Run associations and reports absent or ambiguous
+legacy associations honestly. Never merge historical items by matching names.
+
+Forward conversion under DEP-3 preserves every existing Work ID, Job UUID,
+record, receipt, signature and exact replay. For an existing proved one-to-one
+selection, add a history entry referencing its original receipt and current
+Run without changing that receipt. Historical linked recovery runs are imported
+only from proved associations, in evidenced order; ambiguous order or acting
+ownership holds conversion/admission rather than guessing. Unbound historical
+runs remain addressable and labelled unbound in detail/diagnostics until an
+explicit validated association exists. No new display ID is minted for an old
+item. Conversion validates before/after identity sets, receipt bytes/replay,
+associations, completion provenance and pending operations before cutover; it
+must not initialize new execution permission. Older formats remain readable
+through their retained build or explicit forward conversion, never silent
+migration on open. New schema numbers are selected by implementation, not guessed
+from this specification.
+
 ## 5. The resource token: Baton's exclusive permission to act
 
 Three mechanisms MUST stay distinct:
@@ -482,14 +642,14 @@ Three mechanisms MUST stay distinct:
 | Mechanism | Meaning | Expiry/end consequence |
 | --- | --- | --- |
 | Offer acceptance token/reservation | One bounded opportunity to obtain a claim | No claim or execution is authorized by an expired offer |
-| Work claim and assignment generation | Current workflow authority | Stale generation loses mutation/publication authority; physical execution still requires reconciliation |
+| Job claim and assignment generation | Current workflow authority | Stale generation loses mutation/publication authority; physical execution still requires reconciliation |
 | Resource token (“baton”) | Exclusive expiring permission for a controlled execution to act on a governed resource/conflict domain | Revoke, stop the bound Docker execution, prove cessation, settle effects, then permit reset/reassignment |
 
 **TOK-1.** Resource ownership is durable and shared across threads, processes and
 manager restarts. Acquisition atomically checks the current operation, resource
 identity/checkpoint, existing holds and all conflicting ownership. Aliases and
 overlapping resources must resolve to the same conflict domain. Unrelated resources
-may progress concurrently; this is not one global lock serializing all Jobs.
+may progress concurrently; this is not one global lock serializing all Runs.
 
 **TOK-2.** A token binds its unique identity, monotonically increasing resource
 generation, resource/conflict domain, exact authorized operation and limits,
@@ -551,13 +711,13 @@ database operation or heartbeat. Independent resources may still run in parallel
 
 **TOK-6. Expiry requires Docker shutdown.** Record revocation and block further
 admission; stop the exact bound container outside all DB transactions; positively
-confirm termination (which proves job-writer cessation under the primary path's confinement); settle known effects
+confirm termination (which proves run-writer cessation under the primary path's confinement); settle known effects
 and retain uncertain ones; only then allow reset or a new token generation.
 Sending `stop`, seeing a provider exit, or passing a deadline is not that proof.
 The holder's voluntary polling is not the enforcement mechanism.
 
 **TOK-7. Writer placement.** The primary lifecycle defines two non-overlapping
-writer phases: trusted host preparation, then the one leased job container.
+writer phases: trusted host preparation, then the one leased run container.
 The single Host manager prepares a fresh private attempt: directories, source
 mountpoints, task/input/assignment files and initial permissions. Preparation
 requires exclusive ownership and current claim/eligibility, finishes before
@@ -565,7 +725,7 @@ container launch, and is durably recorded. A failed or interrupted preparation
 cannot launch partial inputs; reconcile its actual state before retry. Do not
 start detached host writers that can outlive this preparation phase unaccounted.
 
-During job execution all job writes occur inside its confined container. No
+During run execution all run writes occur inside its confined container. No
 maintenance container is required for preparation, completion, access checking
 or status settlement. After confirmed termination the host preserves the private storage and records
 its authoritative execution outcome. Output inspection is a later consumer act,
@@ -611,7 +771,7 @@ The host MAY explicitly renew a still-unexpired, unrevoked token for the same
 resource, generation, operation and execution under the selected bounded policy.
 Renewal is an atomic conditional control-store decision with a durable operation
 ID, expected deadline revision and recorded new deadline. It does not create a
-new writer or reset Job execution limits. Same-operation replay returns the
+new writer or reset Run execution limits. Same-operation replay returns the
 recorded renewal without extending again. A lost renewal reply grants nothing
 beyond the committed authority state.
 
@@ -622,13 +782,13 @@ clock adjustment revives the token. Follow TOK-6 before admitting replacement.
 
 **Owner clarification 2026-10-21 — lease policy must support the selected execution.**
 A fixed 900-second lease is not a v12 requirement and MUST NOT be an incidental
-ceiling that repeatedly interrupts an otherwise authorized longer Job. Select and
-record bounded permission durations compatible with the Job's execution limits
+ceiling that repeatedly interrupts an otherwise authorized longer Run. Select and
+record bounded permission durations compatible with the Run's execution limits
 and required cleanup reserve. A shorter renewable lease is valid only when the
 actual execution path supplies timely eligible renewal; an unused renewal API
 does not establish that support. Correct the deployed execution path or its
 bounded initial-duration policy rather than repeatedly truncating development
-at an arbitrary profile constant. Do not reset or exceed selected Job limits,
+at an arbitrary profile constant. Do not reset or exceed selected Run limits,
 disable cancellation/expiry enforcement, revive expired permission, or silently
 reinterpret existing tokens. Historical 900-second/four-renewal profile bounds
 may be revised through the owned correction and independent verification; they
@@ -647,7 +807,7 @@ active generation 2. Revoked or superseded reservations cannot acquire a late
 container binding. String truthiness, a caller's boolean assertion, or an old
 cleanup receipt cannot substitute for the trusted adapter's correlated evidence.
 
-**TOK-12. Reset is separate work.** The primary Job lifecycle does not perform
+**TOK-12. Reset is separate work.** The primary Run lifecycle does not perform
 an automatic repair/reset and does not require a fresh maintenance generation
 before reporting the outcome and releasing stopped execution ownership. Preserve
 failed output and report its error. Any later reset/deletion requires explicit
@@ -688,7 +848,7 @@ Broad freedom inside the container does not imply host-root authority.
 **HOST-4a. CPU and RAM caps (owner task, 2026-12-07).** New execution
 admissions MUST default to 2 CPUs and 4 GiB RAM. Worker profiles declare CPU
 and RAM ceilings; each task template or phase MAY request its own caps,
-including different implementation/review caps within one Job and different
+including different implementation/review caps within one Run and different
 caps for the same role in different templates. Precedence is explicit phase
 request, then template role setting, then versioned default, independently for
 each resource. The effective values MUST be validated at admission against the
@@ -699,7 +859,7 @@ this selection does not introduce a swap policy.
 
 Historical admissions MUST retain their 2 CPU / 2 GiB defaults and explicit
 pins on replay, restart and retry. A new default MUST NOT rewrite an existing
-Job, launch or runtime. Missing resource declarations in older profiles have
+Run, launch or runtime. Missing resource declarations in older profiles have
 an explicit compatibility rule; they MUST NOT mean unlimited resources.
 Installed pool rollout must preserve workers needed by existing profile pins.
 This selection supersedes the fixed 2 GiB execution default for new admissions;
@@ -710,7 +870,7 @@ Validate its declared structure and report actual access failures; do not invent
 mandatory startup probe containers or recursive permission normalization. Shared
 UID/GID is an access arrangement, not the isolation boundary.
 
-Jobs must create files with the configured shared group and modes sufficient
+Runs must create files with the configured shared group and modes sufficient
 for required host access. No proactive permission scan is required to complete
 an execution. If a later consumer encounters inaccessible output, report the
 permission error at that operation and preserve the files. Do not repair permissions, run a helper,
@@ -766,7 +926,7 @@ a complete coding agent. Capabilities must be declared honestly.
 **RUN-4.** Inside the certified container the agent may use available shells,
 compilers, tests and destructive tools against its private writable area without
 per-command human approval. The container's confinement is the security boundary.
-Host approval policy is not copied into the inner task loop. The provider CLI MUST run with its inner approval and sandbox bypass activated; no additional agent sandbox or command/tool approval allowlist is imposed inside the container. The owner selects available tools through the released worker image and access through the Docker configuration. This does not expand container access or the assigned Work scope.
+Host approval policy is not copied into the inner task loop. The provider CLI MUST run with its inner approval and sandbox bypass activated; no additional agent sandbox or command/tool approval allowlist is imposed inside the container. The owner selects available tools through the released worker image and access through the Docker configuration. This does not expand container access or the assigned Job scope.
 
 **RUN-5.** On cancellation or loss of permission the runner stops dispatching and
 drains/terminates its descendants as supported. These are useful cooperative
@@ -822,8 +982,8 @@ When a provider turn ends with a missing or invalid phase response, the runner
 MUST deliver the actual contract error to the same agent for exactly one repair
 turn on the same attempt and candidate, within the original limits. A valid
 initial response proceeds immediately. Revalidate repaired bytes; success follows
-the ordinary settlement path, while repeat failure leaves the Job BLOCKED with
-the final validation error in Job detail. Preserve the one-turn bound across
+the ordinary settlement path, while repeat failure leaves the Run BLOCKED with
+the final validation error in Run detail. Preserve the one-turn bound across
 retries. This applies to all supported providers and phase contracts; repair is
 not a new execution attempt or a waiver of attribution, custody or verification.
 
@@ -931,7 +1091,7 @@ partial output, logs, private context and disposable scratch. Preserve existing
 output and immutable historical evidence; execution-gate release does not authorize
 deletion or overwrite. Any later deletion/copy/reset is a separately selected
 operation with exact resource and retention authority. It is not required for
-Job completion, and no automatic maintenance container is selected for it.
+Run completion, and no automatic maintenance container is selected for it.
 A digest by itself is not a recovery backup.
 
 ## 9. Context reuse and correction continuity
@@ -942,7 +1102,7 @@ workspace across handoffs, while the outgoing container/process stops and the
 next execution restores that state. Keeping the live process across a mount
 detach/reattach is deferred; required context reuse remains a v12 deliverable.
 
-**CTX-2.** A reusable context is bound to the actual producer, purpose, Job/Work
+**CTX-2.** A reusable context is bound to the actual producer, purpose, Run/Job
 line, provider/model/profile and protected context identity. Reuse must be backed
 by supported provider evidence. A requested session ID or copied log is not proof
 that the provider resumed the intended conversation.
@@ -982,24 +1142,24 @@ end-of-turn is not evidence of provider exhaustion.
 
 ## 10. Scheduling, parallelism and dependencies
 
-**SCH-1.** Submission pins one normalized Job contract: objective, inputs, scope,
+**SCH-1.** Submission pins one normalized Run contract: objective, inputs, scope,
 stage requirements, worker capabilities, limits, test expectations and terminal
 policy. Same submission identity replays exactly; changed intent requires a new
-explicit revision/operation. Mutable configuration must not reinterpret active Jobs.
+explicit revision/operation. Mutable configuration must not reinterpret active Runs.
 
-**SCH-1a. Versioned template creation (owner 2026-10-24).** Ordinary Job creation
+**SCH-1a. Versioned template creation (owner 2026-10-24).** Ordinary Run creation
 MUST accept an explicit template selection, task, source, scope, acceptance
 criteria and permitted explicit overrides. Resolve, record and show the exact
 template version and resolved selection. A configured default may save typing
-but MUST NOT hide that selection or reinterpret an already submitted Job.
+but MUST NOT hide that selection or reinterpret an already submitted Run.
 The reusable template defines stages/roles, dependencies and consumed results,
 input/output contracts including candidate, verification evidence and review
 findings, completion/correction/failure rules, and default execution/verification
 limits with permitted overrides. Start with implementation followed by independent
 review, not a general workflow framework. Deployment supplies workers, credentials
-and capacity; these are not operator-authored per-Job manifests.
+and capacity; these are not operator-authored per-Run manifests.
 
-The Job manager owns validation and admission of the instantiated workflow through
+The Run manager owns validation and admission of the instantiated workflow through
 the existing owning APIs. The CLI requests the operation and reports its result.
 Ordinary creation MUST NOT require operator-authored manifests or bespoke launch
 packets, nor duplicate admission, uniqueness or recovery in a helper. Preserve
@@ -1013,32 +1173,33 @@ creation command MUST work whether or not the instance's manager is serving.
 While it serves, that manager is the instance's sole owner: the command MUST
 durably record the request without taking manager ownership or performing any
 creation effect, and the serving manager MUST perform it through the same owning
-APIs, record the answer or the typed refusal, and serve the created Job without a
+APIs, record the answer or the typed refusal, and serve the created Run without a
 restart. By default the command waits up to 30 seconds for the answer; it MAY be
 told to return once the request is recorded. A request not yet answered MUST be
 reported as pending with its request identity, and repeating the same request
-MUST report its status without creating a second Job or Work. Running and stopped
-managers MUST honor one durable intent: a recorded request reserves its Job
+MUST report its status without creating a second Run or Job. Running and stopped
+managers MUST honor one durable intent: a recorded request reserves its Run
 identity before any creation effect, so a different request under that identity
 is refused before anything is created, and the recorded request still recovers
-exactly one Job and one Work with the same receipt. Every ordinary Job
-MUST be created under its own Work, so independent Jobs never share a claim; Jobs
-created earlier keep the Work they recorded. Decision:
+exactly one Run and one Job with the same receipt. Every ordinary initial Run
+MUST be created under its own Job, so independent Jobs never share a claim; Runs
+created earlier keep the Job they recorded. JR-2 permits later replacement runs
+on that same Job, with only one acting Run. Decision:
 [submission while serving](../../work/records/2026/11/finding-v12-submission-while-serving/FINDING.md).
 
 **Development role-contract admission (owner 2026-10-28).**
 A versioned development template MUST bind its supported task/source and
 role-specific consumed and produced result contracts, including concrete output
 declarations and results required for successful stage consumption. Before fresh
-creation effects, the Job manager MUST validate that contract against trusted,
+creation effects, the Run manager MUST validate that contract against trusted,
 versioned capabilities of the installed role adapters and the actual composed
-inputs. The selected contract and capabilities MUST be retained with the Job's
+inputs. The selected contract and capabilities MUST be retained with the Run's
 resolved provenance and checked against the selected execution before dispatch.
 Unsupported or changed contracts MUST refuse without silently reinterpreting
-admitted Jobs. Shared optional declarations MUST NOT waive role-required result
+admitted Runs. Shared optional declarations MUST NOT waive role-required result
 validation. This compatibility validation uses closed data and owning APIs,
 without provider imports into the generic host or external callbacks inside
-database transactions. Job-scoped identity and per-execution runtime identity
+database transactions. Run-scoped identity and per-execution runtime identity
 remain distinct; execution cessation is not result acceptance.
 Decision: [selected admission contract](../../work/records/2026/10/finding-v12-workflow-fragility-assessment/findings/finding-template-adapter-admission-plan/FINDING.md).
 
@@ -1052,7 +1213,7 @@ NOT later execute. A wait timeout does not cancel the request. Partial creation
 effects recover under their original identities and selections rather than
 rederiving changed defaults. Admission, configuration publication and dispatch
 use a common ownership fence; while serving, configuration changes are limited
-to unrelated additive Job bindings that preserve existing selections. HOST-8's
+to unrelated additive Run bindings that preserve existing selections. HOST-8's
 single-manager exclusion and the role-contract checks above remain required.
 This development targets fresh supported schemas, with no migration or
 backward-compatibility work; replay and identity safety within the supported
@@ -1061,29 +1222,29 @@ schema remain mandatory. Decision: [joined startup ruling](../../work/records/20
 **SCH-2.** Persistent scheduling advances eligible stages without a human manually
 driving each ordinary handoff. Admission reserves real principal capacity and checks
 stage gates atomically. Capacity uncertainty remains occupied; liveness timeout
-alone cannot release it. Unrelated healthy Jobs remain observable and can progress
-when one Job is held.
+alone cannot release it. Unrelated healthy Runs remain observable and can progress
+when one Run is held.
 
-**SCH-2m. Owner-paced MANUAL Jobs (owner 2026-11-25).** The operator may opt a Job into MANUAL advancement. Each named phase needs its own durable explicit selection before admission. Only ready phases may be selected. Concurrent independent selections are permitted within existing capacity and isolation boundaries. A new selection cannot arise from predecessor completion or manager restart. The Job wall budget counts the union of intervals beginning at selection, including capacity waits. End each interval at the attempt’s verifiable frozen-result time when available, otherwise at settlement. An authenticated owner can finish a held phase by Job and phase name with success or failure. Preserve the worker evidence and record the authenticated identity on the final decision. After final disposition and confirmation that the same attempt’s runtime stopped, return its worker capacity automatically while retaining the evidence and decision. Replay an exact retry and refuse a conflicting decision. On explicit closure show MANUAL · CLOSED with counts of completed, failed and never-selected phases. Intervals with no outstanding selection cost zero. Restart preserves charged time, active selections and attempt identity. Provider, phase and verification limits still apply. Publish mode and open/closed state beside the Job headline. Display each phase's actual progress, dependencies and retained results. An open idle Job remains on the operator's to-do list, including when all planned phases have finished. Permit further scoped assignments and require explicit owner closure. Routine idle waiting does not require an owner decision item. The first MANUAL assignment contract is report-only research over pinned, scoped inputs. Completion retains the findings and attempt evidence. Closing a Job settles no outstanding selection and preserves unselected phases as unrun. See the [owner ruling](../../work/records/2026/11/finding-v12-owner-paced-manual-jobs/FINDING.md).
+**SCH-2m. Owner-paced MANUAL Runs (owner 2026-11-25).** The operator may opt a Run into MANUAL advancement. Each named phase needs its own durable explicit selection before admission. Only ready phases may be selected. Concurrent independent selections are permitted within existing capacity and isolation boundaries. A new selection cannot arise from predecessor completion or manager restart. The Run wall budget counts the union of intervals beginning at selection, including capacity waits. End each interval at the attempt’s verifiable frozen-result time when available, otherwise at settlement. An authenticated owner can finish a held phase by Run and phase name with success or failure. Preserve the worker evidence and record the authenticated identity on the final decision. After final disposition and confirmation that the same attempt’s runtime stopped, return its worker capacity automatically while retaining the evidence and decision. Replay an exact retry and refuse a conflicting decision. On explicit closure show MANUAL · CLOSED with counts of completed, failed and never-selected phases. Intervals with no outstanding selection cost zero. Restart preserves charged time, active selections and attempt identity. Provider, phase and verification limits still apply. Publish mode and open/closed state beside the Run headline. Display each phase's actual progress, dependencies and retained results. An open idle Run remains on the operator's to-do list, including when all planned phases have finished. Permit further scoped assignments and require explicit owner closure. Routine idle waiting does not require an owner decision item. The first MANUAL assignment contract is report-only research over pinned, scoped inputs. Completion retains the findings and attempt evidence. Closing a Run settles no outstanding selection and preserves unselected phases as unrun. See the [owner ruling](../../work/records/2026/11/finding-v12-owner-paced-manual-jobs/FINDING.md).
 
-**Ordinary Job manual takeover (owner selection 2026-11-30).** The authenticated
-owner may take manual control of an ordinary Job on the same UUID and Work,
-including an ended failed Job. Acknowledgment durably fences automatic phase
+**Ordinary Run manual takeover (owner selection 2026-11-30).** The authenticated
+owner may take manual control of an ordinary Run on the same UUID and Job,
+including an ended failed Run. Acknowledgment durably fences automatic phase
 admission across dispatch races and manager restart. Identify attempts whose
 admission has already started and allow those exact attempts to finish. Each
 later phase requires an explicit owner selection, with optional instructions.
 Preserve phase outcomes, evidence, independent review requirements and receipts;
 takeover neither supplies acceptance nor rewrites the original failure. Show the
-control mode on reads. Takeover alone does not close the Job. The separately
-selected early-closure Work depends on takeover and provides explicit closure
+control mode on reads. Takeover alone does not close the Run. The separately
+selected early-closure Job depends on takeover and provides explicit closure
 with an owner comment. Existing ordinary execution limits and safety gates still
-apply; takeover does not convert the Job into a research-only MANUAL container.
+apply; takeover does not convert the Run into a research-only MANUAL container.
 
 **MANUAL phase direction (owner 2026-12-05).** This work takes priority now;
 waiting for the nine-worker pool is superseded. An authenticated owner MUST be
 able to give one reason/message, exact retained candidate and externally obtained
 verification evidence, and select the next declared phase and eligible provider
-on the same Job. A held verification-failed implementation may advance directly
+on the same Run. A held verification-failed implementation may advance directly
 to substantive independent review without another implementation or analyst turn.
 The manager validates attempt, base/head, retained bytes, command, evidence digest,
 producer attribution, settled runtime and writer exclusion before admitting review.
@@ -1094,27 +1255,27 @@ it never silently changes the candidate covered by verification. Exact operation
 replay returns the original result; stale or conflicting inputs refuse actionably.
 Provider selection cannot waive role eligibility, immutable profiles, principal
 separation or review independence. Normal Docker execution and custody apply.
-An open Job under manual control has MANUAL as its headline, with failed phases
+An open Run under manual control has MANUAL as its headline, with failed phases
 still visible. Owner closure is distinct from successful integration. This extends
 ART-8 and REC-8 for explicit owner adoption; automatic recovery remains unchanged.
 Decision record: [manual direction](../../work/records/2026/12/finding-v12-manual-phase-direction).
 
-**Ordinary Job owner closure (owner selection 2026-12-01).** Early closure
+**Ordinary Run owner closure (owner selection 2026-12-01).** Early closure
 requires an explicit existing manual takeover; direct closure of an automatic
-Job refuses without effects. The authenticated owner may close the same Job UUID
-and Work with a nonblank comment once execution and runtime cleanup have ended,
+Run refuses without effects. The authenticated owner may close the same Run UUID
+and Job with a nonblank comment once execution and runtime cleanup have ended,
 including failed implementation with review never started. Persist the exact
 comment, owner and timestamp separately from original outcomes and receipts.
 Exact replay returns that receipt; conflicting reuse refuses. Closure fences
 future dispatch and owner phase starts across restart and scheduling races.
 Show closure alongside execution history and make it eligible for the separate
-archive/restore visibility actions. Existing MANUAL Jobs retain their lifecycle.
+archive/restore visibility actions. Existing MANUAL Runs retain their lifecycle.
 
-**SCH-2n. Owner approval of a reviewed design.** Select the design-to-code workflow by frozen template version at Job creation. It carries design, independent design review, owner approval, code implementation and independent code review with correction. Existing ordinary template versions retain their bytes and outcomes. Only an opted-in Job with a matching accepted design verdict shows “Awaiting design approval” and the reviewed revision.
+**SCH-2n. Owner approval of a reviewed design.** Select the design-to-code workflow by frozen template version at Run creation. It carries design, independent design review, owner approval, code implementation and independent code review with correction. Existing ordinary template versions retain their bytes and outcomes. Only an opted-in Run with a matching accepted design verdict shows “Awaiting design approval” and the reviewed revision.
 
-Through v12, show the proposed implementation assignment and accept approval from the authenticated owner. Bind the Job and its Work, design checkpoint, head and tree, exact accepted independent verdict ID for that design, owner identity, implementation work scope, test scope and verification, and the ID and content digest of each active owner ruling. Commit the receipt and one pending continuation together in a single Job Store transaction. The decision identity is the Job and the continuation’s approval epoch, which starts at zero. The rest of the binding is the decision’s content. Only an authenticated owner request reaches the lookup, which runs in this order. An existing decision under that identity with identical content returns its original receipt and leaves launch eligibility unchanged, even after its epoch is superseded. Different content under an existing identity refuses and names the recorded decision. With no decision recorded under that identity, a stale or unknown epoch refuses. Otherwise refuse a stale design revision, a foreign or unaccepted verdict, or a ruling digest that is no longer current; else commit, rechecking the epoch inside the transaction. No refusal changes a receipt, the epoch or eligibility.
+Through v12, show the proposed implementation assignment and accept approval from the authenticated owner. Bind the Run and its Job, design checkpoint, head and tree, exact accepted independent verdict ID for that design, owner identity, implementation work scope, test scope and verification, and the ID and content digest of each active owner ruling. Commit the receipt and one pending continuation together in a single Run Store transaction. The decision identity is the Run and the continuation’s approval epoch, which starts at zero. The rest of the binding is the decision’s content. Only an authenticated owner request reaches the lookup, which runs in this order. An existing decision under that identity with identical content returns its original receipt and leaves launch eligibility unchanged, even after its epoch is superseded. Different content under an existing identity refuses and names the recorded decision. With no decision recorded under that identity, a stale or unknown epoch refuses. Otherwise refuse a stale design revision, a foreign or unaccepted verdict, or a ruling digest that is no longer current; else commit, rechecking the epoch inside the transaction. No refusal changes a receipt, the epoch or eligibility.
 
-Deliver the approved design bytes, scope, verification and frozen ruling snapshot to the code worker. New rulings arrive through the inbox. Before launch, invalidation follows the recorded replacement chain from each ruling message bound by the latest approval. The chain is that message, the message recorded as replacing it, the message replacing that one, and so on. Each recorded replacement or withdrawal event on a chain advances the epoch once and holds dispatch until a fresh owner approval at the new epoch binds the current snapshot. Identify an event by its recorded replacement or withdrawal message, not its text. Replaying or redelivering an event, including after restart, returns the recorded hold without advancing the epoch again. A ruling outside every chain is a new ruling delivered through the inbox. It does not advance the epoch, even if its text matches a bound ruling. For example, R0 binds message A0, B1 replaces A0, and A2 restores A0’s text by replacing B1. Each replacement advances the epoch once, leaving it at 2. A delayed approval for epoch 1 is refused at epoch 2. Replaying R0 returns R0 and keeps dispatch held. Only a fresh approval at epoch 2 binding A2 makes the continuation eligible. Launch authorization requires a committed approval at the current epoch whose bound rulings are all current. Retain every receipt and the same continuation. Replaying an earlier receipt cannot reinstate a superseded approval. After restart between approval commit and dispatch, the eligible continuation launches exactly one implementation attempt on the original Job and Work. Preserve the design verdict while the code candidate receives its own independent review. The owner retains integration authority. See the [owner ruling and acceptance case](../../work/records/2026/11/finding-v12-approved-design-continuation/FINDING.md).
+Deliver the approved design bytes, scope, verification and frozen ruling snapshot to the code worker. New rulings arrive through the inbox. Before launch, invalidation follows the recorded replacement chain from each ruling message bound by the latest approval. The chain is that message, the message recorded as replacing it, the message replacing that one, and so on. Each recorded replacement or withdrawal event on a chain advances the epoch once and holds dispatch until a fresh owner approval at the new epoch binds the current snapshot. Identify an event by its recorded replacement or withdrawal message, not its text. Replaying or redelivering an event, including after restart, returns the recorded hold without advancing the epoch again. A ruling outside every chain is a new ruling delivered through the inbox. It does not advance the epoch, even if its text matches a bound ruling. For example, R0 binds message A0, B1 replaces A0, and A2 restores A0’s text by replacing B1. Each replacement advances the epoch once, leaving it at 2. A delayed approval for epoch 1 is refused at epoch 2. Replaying R0 returns R0 and keeps dispatch held. Only a fresh approval at epoch 2 binding A2 makes the continuation eligible. Launch authorization requires a committed approval at the current epoch whose bound rulings are all current. Retain every receipt and the same continuation. Replaying an earlier receipt cannot reinstate a superseded approval. After restart between approval commit and dispatch, the eligible continuation launches exactly one implementation attempt on the original Run and Job. Preserve the design verdict while the code candidate receives its own independent review. The owner retains integration authority. See the [owner ruling and acceptance case](../../work/records/2026/11/finding-v12-approved-design-continuation/FINDING.md).
 
 Owner amendment 2026-12-05 (finding-v12-manual-phase-direction): a native
 reviewer response MUST support up to and including 65,536 UTF-8 bytes PER FIELD
@@ -1126,16 +1287,16 @@ field and the inclusive 65,536-byte limit. Response transport envelopes MUST all
 JSON escaping and metadata overhead for both fields together; unrelated request,
 evidence, escalation, attachment and other outcome limits remain unchanged.
 
-**SCH-2a. Native handoffs and discovery (owner 2026-11-20).** Configurable routing and ownership transitions are system-enforced; agents choose permitted destinations. Routine implementation, review and correction handoffs MUST NOT require a human courier or mandatory coordinator-agent intermediary. Durable Work/Job messages carry decisions, questions and candidate/evidence references; a message alone does not transfer execution ownership. Clarification requests, submission for review and requests for correction are distinct transitions. A clarification answer does not itself approve code or silently revise the specification.
+**SCH-2a. Native handoffs and discovery (owner 2026-11-20).** Configurable routing and ownership transitions are system-enforced; agents choose permitted destinations. Routine implementation, review and correction handoffs MUST NOT require a human courier or mandatory coordinator-agent intermediary. Durable Job/Run messages carry decisions, questions and candidate/evidence references; a message alone does not transfer execution ownership. Clarification requests, submission for review and requests for correction are distinct transitions. A clarification answer does not itself approve code or silently revise the specification.
 
-The first discovery slice permits an implementer to yield a retained candidate and continuation with a finding needing disposition, distinct from completion or failure. An authorized reviewer classifies it: continue within scope; record/link nonblocking Work and resume; record/link a blocking prerequisite and hold; or request an authorized design decision. Blocking disposition MUST coherently record the prerequisite relationship and dependency gate so the affected execution waits without losing its continuation. Only the required satisfying accepted outcome makes it eligible to resume; rejection or cancellation cannot silently satisfy that gate. Containment alone is not a dependency. Filing Work does not launch a Job. Retries/restarts preserve attribution, messages, dispositions and ownership without duplicate Work or effects. Existing cessation, admission, accepted-base and human integration requirements remain. Worker discovery initially returns through the worker/host protocol, not direct host-store access. See [owner decision](../../work/records/2026/11/finding-v12-native-agent-handoffs-discovery/FINDING.md).
+The first discovery slice permits an implementer to yield a retained candidate and continuation with a finding needing disposition, distinct from completion or failure. An authorized reviewer classifies it: continue within scope; record/link nonblocking Job and resume; record/link a blocking prerequisite and hold; or request an authorized design decision. Blocking disposition MUST coherently record the prerequisite relationship and dependency gate so the affected execution waits without losing its continuation. Only the required satisfying accepted outcome makes it eligible to resume; rejection or cancellation cannot silently satisfy that gate. Containment alone is not a dependency. Filing Job does not launch a Run. Retries/restarts preserve attribution, messages, dispositions and ownership without duplicate Job or effects. Existing cessation, admission, accepted-base and human integration requirements remain. Worker discovery initially returns through the worker/host protocol, not direct host-store access. See [owner decision](../../work/records/2026/11/finding-v12-native-agent-handoffs-discovery/FINDING.md).
 
 Owner clarification: ordinary pipeline transitions and design-resolvable questions MUST proceed without human relay or renewed confirmation. The responsible agent resolves them within accepted design and delegated authority. Escalate to the human only a concrete decision that those sources do not determine, or an explicitly reserved owner action, with evidence, options and a recommendation. Status remains observable without demanding acknowledgment. This does not transfer human Git ownership or expand selected execution authority.
 
 **SCH-3.** The intended useful parallel configuration supports at least two coder
 and two independent reviewer lanes. Smaller pools are valid configurations but
 do not prove that target. Contention on one resource serializes that resource;
-independent Jobs may share an immutable base and run concurrently.
+independent Runs may share an immutable base and run concurrently.
 
 Owner selection, 2026-12-02 UTC. The Baton-v12 project pool target is nine distinct workers. Each of the codex-default, codex-pushcoin and Claude subscriptions backs one designer, one implementer and one reviewer per project. Design phases select from designers. Each worker has its own ID, context and serial execution capacity. Independent workers may execute concurrently on the same subscription. Smaller configured pools remain supported. [Decision record](../../work/records/2026/12/finding-v12-nine-project-workers-79800f5a/FINDING.md).
 
@@ -1146,12 +1307,12 @@ assignment roles are design, review, implementation and review respectively.
 One independent sticky reviewer serves both phases; corrections retain the
 relevant producer and that reviewer. `design-code/1` remains the legacy workflow
 with one implementation assignment producing both design and code. New design
-Jobs without eligible designers wait or report missing eligibility, never fall
+Runs without eligible designers wait or report missing eligibility, never fall
 back to implementation workers.
 
 Each worker MUST have a distinct canonical principal, private writable home,
 execution checkout and provider context. Context identity includes Authority,
-Job and exact worker; neither a subscription nor a phase transition permits
+Run and exact worker; neither a subscription nor a phase transition permits
 sibling context inheritance. Review independence excludes every design, code
 and publication-recovery producer. Rank review diversity against the candidate
 being reviewed. With required diversity, code assignment MUST exclude the
@@ -1161,16 +1322,16 @@ provider. Two Codex subscriptions never constitute provider diversity. Preserve
 accepted design verdicts, exact approved bytes, scopes, verification, rulings,
 epoch invalidation and exactly-once continuation across the phase boundary.
 
-**SCH-3a. First assignment and continuity (owner 2026-11-30).** At first assignment for a Job role, consider available project workers satisfying the Job’s allowed profiles and all hard independence requirements. For review, prefer a provider different from the implementer’s. Distinct subscriptions to the same provider count as one provider for this comparison. If only same-provider reviewers are available, select one when the Job permits it. A hard cross-provider requirement waits for a qualifying reviewer. Within the highest eligible rank, select the worker least recently given a new assignment, considering never-assigned workers first. Break an exact tie by ascending stable worker ID. Continuing an existing assignment does not count as a new assignment.
+**SCH-3a. First assignment and continuity (owner 2026-11-30).** Assignment stickiness is per Run. JR-4 governs fresh selection on a replacement Run and carries forward review history and independence obligations. At first assignment for a Run role, consider available project workers satisfying the Run’s allowed profiles and all hard independence requirements. For review, prefer a provider different from the implementer’s. Distinct subscriptions to the same provider count as one provider for this comparison. If only same-provider reviewers are available, select one when the Run permits it. A hard cross-provider requirement waits for a qualifying reviewer. Within the highest eligible rank, select the worker least recently given a new assignment, considering never-assigned workers first. Break an exact tie by ascending stable worker ID. Continuing an existing assignment does not count as a new assignment.
 
 
-Owner selection 2026-12-02: an unpinned Job MUST freeze its registered project
+Owner selection 2026-12-02: an unpinned Run MUST freeze its registered project
 source, starting revision and eligible role profiles independently of execution
-worker identity. Ordinary creation and parked-Work nomination MUST NOT require a
+worker identity. Ordinary creation and parked-Job nomination MUST NOT require a
 worker name merely because several qualified workers exist. First dispatch MUST
 atomically reserve one available qualified project worker; all eligible workers
 busy means wait without taking an assignment. A worker's configured checkout is
-not the Job's input: delivery and private line materialization MUST use the exact
+not the Run's input: delivery and private line materialization MUST use the exact
 frozen project source and revision, never an unrelated checkout with matching
 profile or commit bytes. Different workers may serve that input in distinct
 private workspaces. Keep hard independence, provider diversity, and recovery holds.
@@ -1182,30 +1343,30 @@ Explicit worker pins constrain first assignment. Authenticated owner reassignmen
 after safe settlement changes execution selection without changing project input.
 
 Compatibility: existing sticky assignments remain authoritative. Existing queued
-Jobs with explicit worker pins retain those pins. Historical admissions without
+Runs with explicit worker pins retain those pins. Historical admissions without
 an explicit durable record of pool selection retain their original source-worker
 restriction; absence of a pin in ambiguous historical data MUST NOT be interpreted
 as permission to widen eligibility. Restart and exact creation retries reuse the
 recorded selection and frozen source, rather than deriving them from today's pool.
 
-Persist the chosen worker for that Job and role across handoffs, corrections and manager restarts. When the assigned worker is unavailable, the attempt waits until that worker is available or the authenticated owner explicitly reassigns the role. Execution capacity is serialized per worker. Independent workers may execute concurrently using the same subscription. Context restoration remains subject to CTX-2 and CTX-3.
+Persist the chosen worker for that Run and role across handoffs, corrections and manager restarts. When the assigned worker is unavailable, the attempt waits until that worker is available or the authenticated owner explicitly reassigns the role. Execution capacity is serialized per worker. Independent workers may execute concurrently using the same subscription. Context restoration remains subject to CTX-2 and CTX-3.
 
 **SCH-4.** Dependencies name the stage they constrain: an outcome needed for all
 useful work, implementation eligibility, or later acceptance/integration. Planning
 may proceed ahead when its inputs are already valid. Recheck the gate at admission.
 Containment, filesystem ancestry or a role name cannot supply a dependency.
 
-**SCH-5.** A dependent Job that requires integrated predecessor changes waits for
+**SCH-5.** A dependent Run that requires integrated predecessor changes waits for
 the accepted base containing those exact results. Producer termination or even
 technical review alone does not supply that base. Record omitted/rejected results
-honestly. Private retained directories are not implicit inputs for later Jobs.
+honestly. Private retained directories are not implicit inputs for later Runs.
 
 **SCH-6.** Pool/profile changes are explicit immutable configuration generations.
 Existing allocations keep their original identities and recovery obligations;
 new policy affects new admissions. After worker failure, offering the assigned role to another worker requires
 explicit owner reassignment under SCH-3a and safe resolution of the old offer or execution.
 
-A stopped instance may explicitly replace one configured provider worker’s image and CLI build while retaining its Jobs. Match the selected image’s installed adapter and entrypoint to the provider contract. New admissions for affected stages use the selected worker profile. Existing attempts remain bound to their original generation, and an interrupted replacement is safe to retry. A reserved or recovery-required allocation on the selected worker holds replacement before any write and identifies the stage and attempt to the operator. Other workers keep their configured images.
+A stopped instance may explicitly replace one configured provider worker’s image and CLI build while retaining its Runs. Match the selected image’s installed adapter and entrypoint to the provider contract. New admissions for affected stages use the selected worker profile. Existing attempts remain bound to their original generation, and an interrupted replacement is safe to retry. A reserved or recovery-required allocation on the selected worker holds replacement before any write and identifies the stage and attempt to the operator. Other workers keep their configured images.
 
 ## 11. Review, acceptance and integration
 
@@ -1222,12 +1383,12 @@ must enumerate limitations and bind the candidate digest/checkpoint it assessed.
 
 **REV-3.** A changes-requested result records concrete defects within the selected
 scope. Routine repairs may iterate directly. Materially distinct unstarted work
-becomes a separately selected bounded Job rather than an endless enlarged thread.
+becomes a separately selected bounded Run rather than an endless enlarged thread.
 Earlier review journals remain immutable; a changed candidate requires a new
 review disposition for those exact bytes.
 
 Native Codex review qualification (2026-11-30): a separately configured Codex
-worker MAY perform ordinary review on the same Job's exact frozen checkpoint,
+worker MAY perform ordinary review on the same Run's exact frozen checkpoint,
 including a Codex-produced candidate when the frozen selection permits
 same-provider review. It MUST use a distinct participant/principal, allocation,
 review runtime profile, credential reference and fresh private context. Use the
@@ -1237,10 +1398,10 @@ shared adapter policy and worker instructions. Configured-model attribution
 retains its stated limitations for both roles.
 
 Capacity pressure MUST NOT change frozen review requirements or installed
-selections. A Job bound to a provider-diverse reviewer remains ineligible for
+selections. A Run bound to a provider-diverse reviewer remains ineligible for
 Codex reviewing Codex, even with a different subscription. Exact review profile
 eligibility and all hard identity/context separations remain mandatory. A pool's
-descriptive provider-diversity label is not a per-Job grant or a fallback policy.
+descriptive provider-diversity label is not a per-Run grant or a fallback policy.
 Deterministic qualification MUST exercise ordinary composition, worker protocol,
 checkpoint/verdict binding and actual allocation with Claude capacity occupied;
 live credentials, provider behavior and deployed image qualification remain
@@ -1254,9 +1415,9 @@ that the selected reviewed proposal is durably available, not silently merged.
 **REV-5.** Human plus copilot may inspect and combine proposals. In this project
 Slawomir alone owns the canonical Git index, commits, branches and mainline changes.
 Certified isolated Git workers may create their own private output commits when
-their Job contract permits; that does not authorize host repository Git mutations.
+their Run contract permits; that does not authorize host repository Git mutations.
 
-**REV-6.** An integration Job is optional ordinary isolated work: consume selected
+**REV-6.** An integration Run is optional ordinary isolated work: consume selected
 proposals against a named base, resolve the specified conflicts, verify and return
 a new proposal for independent review and human acceptance. No permanent singleton
 integrator or automatic integration stage is required after every producer.
@@ -1269,10 +1430,10 @@ after checking base, target, path ownership and drift. Never improvise a correct
 while claiming it is the already-reviewed candidate.
 
 **REV-8.** Owner amendment 2026-11-28 (W386746, declined integration): for an
-ordinary Job whose accepted, importable candidate the owner deliberately does not
+ordinary Run whose accepted, importable candidate the owner deliberately does not
 import, the owner records a final `decline-integration` disposition bound to the
-Job, that accepted candidate and the owner's reason. It is final for the Job: one
-owner integration disposition per Job, either the integration receipt or the
+Run, that accepted candidate and the owner's reason. It is final for the Run: one
+owner integration disposition per Run, either the integration receipt or the
 decline, never both. If `record-integration` and `decline-integration` race,
 exactly one succeeds; an identical retry returns the original receipt, also after
 restart, and a conflicting decision is refused naming the disposition that exists.
@@ -1280,9 +1441,9 @@ Status, monitor and TUI show NOT INTEGRATED with the candidate and reason, also
 with every service stopped. The accepted review, its verdict and the candidate
 stay readable; no stage, attempt, line, custody or verdict changes.
 
-**REV-9.** Owner ruling 2026-11-30 (VCS-independent ordinary Job integration):
+**REV-9.** Owner ruling 2026-11-30 (VCS-independent ordinary Run integration):
 `record-integration` and DONE remain the owner operation and resulting status.
-The Job manager binds the current exact accepted verdict/candidate to a selected
+The Run manager binds the current exact accepted verdict/candidate to a selected
 opaque target identity/revision and proof issued by its configured trusted adapter.
 Caller-asserted proof is not evidence. Repository object syntax, commands,
 ancestry and delta semantics belong inside that adapter. Existing Git exact-tree
@@ -1303,34 +1464,34 @@ The operation never mutates the target repository or performs merge automation.
 One final disposition, owner authentication and byte-identical replay after restart
 continue to apply.
 
-### Work satisfied elsewhere — owner selection D-g (2026-12-08)
+### Job satisfied elsewhere — owner selection D-g (2026-12-08)
 
-An authorized owner may close a Work whose objective was delivered elsewhere
+An authorized owner may close a Job whose objective was delivered elsewhere
 as `satisfied-elsewhere`, recording a rationale and typed delivering evidence
-(a main commit, another Work, or a Job identity). This is distinct from
-`cancelled` and from `satisfying`, which accepts this Work's reviewed candidate.
-The disposition, evidence and rationale remain visible in status, the Work read
+(a main commit, another Job, or a Run identity). This is distinct from
+`cancelled` and from `satisfying`, which accepts this Job's reviewed candidate.
+The disposition, evidence and rationale remain visible in status, the Job read
 model and durable operation history. An identical close replays without another
 effect; conflicting replay refuses. Existing closure outcomes retain their
 behavior. This owner citation creates no review or integration receipt and does
-not itself establish a Job's canonical DONE or satisfy a Job prerequisite.
+not itself establish a Run's canonical DONE or satisfy a Run prerequisite.
 
 ### Carrying reviewed work to a newer base (owner ruling 2026-12-01)
 
-**CARRY-1, CARRY-2.** Development-line bases are immutable. Only the authenticated owner may select a successor Work and Job on an exact upstream revision. A worker may request a carry. The predecessor retains its line, custody, checkpoints and verdicts.
+**CARRY-1, CARRY-2.** Development-line bases are immutable. Only the authenticated owner may select a successor Job and Run on an exact upstream revision. A worker may request a carry. The predecessor retains its line, custody, checkpoints and verdicts.
 
 **CARRY-3, CARRY-4.** Carry only a frozen checkpoint with exact base, head and tree, while the predecessor has no running attempt. The successor starts at the selected upstream revision. Its first commit contains the carried change with recorded provenance. Final review covers the entire delta above that upstream base.
 
-**CARRY-3 extension and CARRY-8 disposition (owner ruling 2026-12-06).** A settled predecessor attempt may also supply an exact recoverable Git commit when its proposal was never sealed. Bind the Work, Job, producing attempt, base, head and tree and supply the commit as unreviewed input. The derived Work has its own stable ID. Its worker may resolve port conflicts on the selected base. The resulting delta requires verification and independent review. Keep the predecessor open until a durable takeover receipt establishes admission of the derived Job on that base and availability of the exact carried input to its worker. Then record the predecessor as DISMISSED with a link to the derived Work. Replay converges on the same successor and disposition.
+**CARRY-3 extension and CARRY-8 disposition (owner ruling 2026-12-06).** A settled predecessor attempt may also supply an exact recoverable Git commit when its proposal was never sealed. Bind the Job, Run, producing attempt, base, head and tree and supply the commit as unreviewed input. The derived Job has its own stable ID. Its worker may resolve port conflicts on the selected base. The resulting delta requires verification and independent review. Keep the predecessor open until a durable takeover receipt establishes admission of the derived Run on that base and availability of the exact carried input to its worker. Then record the predecessor as DISMISSED with a link to the derived Job. Replay converges on the same successor and disposition.
 
 **CARRY-7.** Reuse of an approval or verdict requires byte identity of the carried material it certified and a recorded justification. A doc-only design always qualifies. Changed material requires fresh approval or review.
 
-**CARRY-9.** Bind a stable owner operation ID to the actor, predecessor Job, Work, line and checkpoint, successor base, delta and bundle digests, port outcome and approval reuse. Exact replay returns the original receipt, conflicting reuse refuses, and recovery converges on one successor. [Owner carry decision](../../work/records/2026/12/finding-v12-work-carry-over/FINDING.md).
+**CARRY-9.** Bind a stable owner operation ID to the actor, predecessor Run, Job, line and checkpoint, successor base, delta and bundle digests, port outcome and approval reuse. Exact replay returns the original receipt, conflicting reuse refuses, and recovery converges on one successor. [Owner carry decision](../../work/records/2026/12/finding-v12-work-carry-over/FINDING.md).
 
 ## 12. Failure, cancellation and recovery
 
 **REC-1.** Keep workflow, runtime, permission, provider invocation, artifact,
-verification, review and cleanup axes separate. A failed Job may still own a live
+verification, review and cleanup axes separate. A failed Run may still own a live
 container. A stopped container may have an unresolved result. A retained reviewed
 candidate may still have cleanup owed. Status must show these combinations.
 
@@ -1360,19 +1521,19 @@ intake, retention, authorized routing and cleanup. Their exact ordering follows
 the selected normal or cancellation contract. A partial ending cannot manufacture
 a passed review or erase an allocation. Each substep has its own stable replay.
 
-Owner decision 2026-11-26 (W386413): each Job has a durable default thread named main, with stable identity and implicit selection in ordinary clients. Notes carry no scheduling effect. An owner reply identifies one open request, its Job, phase and checkpoint. Clients can record and read the reply with instance services stopped. The manager reconciles that answer once across retries and restarts, delivering it to the requesting phase; other requests remain open. Status exposes outstanding owner questions, and clients use the same library API. [Decision and field case](../../work/records/2026/11/finding-v12-job-main-thread/FINDING.md).
+Owner decision 2026-11-26 (W386413): each Run has a durable default thread named main, with stable identity and implicit selection in ordinary clients. Notes carry no scheduling effect. An owner reply identifies one open request, its Run, phase and checkpoint. Clients can record and read the reply with instance services stopped. The manager reconciles that answer once across retries and restarts, delivering it to the requesting phase; other requests remain open. Status exposes outstanding owner questions, and clients use the same library API. [Decision and field case](../../work/records/2026/11/finding-v12-job-main-thread/FINDING.md).
 
-Owner amendment 2026-11-26 (M386423, worker inbox): a native worker of either provider reads its own Job's main thread through one provider-independent, Job-scoped read interface backed by the shared library API. Phase start delivers the relevant main-thread entries and the last sequence delivered. During the same turn the worker can fetch entries after a sequence without a restart, and its delivered instructions tell it to check before handing off a candidate or verdict. Entries posted later remain available to the next attempt. The interface never exposes another Job's thread, Authority or control-plane state. The last sequence fetched by each attempt is recorded and shown in status and TUI as delivery evidence only; it implies neither comprehension nor action. Notes keep no scheduling effect; targeted owner answers keep the W386413 semantics. [Ruling](../../work/records/2026/11/finding-v12-job-main-thread/FINDING.md).
+Owner amendment 2026-11-26 (M386423, worker inbox): a native worker of either provider reads its own Run's main thread through one provider-independent, Run-scoped read interface backed by the shared library API. Phase start delivers the relevant main-thread entries and the last sequence delivered. During the same turn the worker can fetch entries after a sequence without a restart, and its delivered instructions tell it to check before handing off a candidate or verdict. Entries posted later remain available to the next attempt. The interface never exposes another Run's thread, Authority or control-plane state. The last sequence fetched by each attempt is recorded and shown in status and TUI as delivery evidence only; it implies neither comprehension nor action. Notes keep no scheduling effect; targeted owner answers keep the W386413 semantics. [Ruling](../../work/records/2026/11/finding-v12-job-main-thread/FINDING.md).
 
-Owner amendment 2026-11-26 (M386442, inbox publication order): inbox sequences follow first-publication order within each Job. Gaps are valid; a store-wide counter is fine. Once sequence N is visible, no entry for that Job may later become visible at or below N. Retries reuse the original sequence. Each attempt fetches its own Job after its cursor. Keep existing main-thread display order. [Ruling](../../work/records/2026/11/finding-v12-job-main-thread/FINDING.md).
+Owner amendment 2026-11-26 (M386442, inbox publication order): inbox sequences follow first-publication order within each Run. Gaps are valid; a store-wide counter is fine. Once sequence N is visible, no entry for that Run may later become visible at or below N. Retries reuse the original sequence. Each attempt fetches its own Run after its cursor. Keep existing main-thread display order. [Ruling](../../work/records/2026/11/finding-v12-job-main-thread/FINDING.md).
 
-Owner amendment 2026-11-27 (W386530, standing rulings): a Job-scoped owner ruling stays available to every later implementation and review attempt of that Job until the owner supersedes it. Resuming a held attempt is a separate matter: only a targeted owner answer to the matching request, phase and checkpoint can do that. A standing ruling never resumes or releases anything by itself. Supersession is explicit. An owner ruling may name one or more earlier owner rulings of the same Job, each by its stable message ID. The named rulings stay readable as history and are marked superseded. Every other standing ruling stays active. A replacement should state the full rule that now applies. If active rulings conflict and no explicit replacement exists, the attempt asks the owner. Supersession alone has no scheduling effect. The owner can publish a standalone ruling or explicitly designate a targeted answer as standing. [Ruling](../../work/records/2026/11/finding-v12-job-main-thread/findings/finding-v12-owner-decision-continuity/FINDING.md).
+Owner amendment 2026-11-27 (W386530, standing rulings): a Run-scoped owner ruling stays available to every later implementation and review attempt of that Run until the owner supersedes it. Resuming a held attempt is a separate matter: only a targeted owner answer to the matching request, phase and checkpoint can do that. A standing ruling never resumes or releases anything by itself. Supersession is explicit. An owner ruling may name one or more earlier owner rulings of the same Run, each by its stable message ID. The named rulings stay readable as history and are marked superseded. Every other standing ruling stays active. A replacement should state the full rule that now applies. If active rulings conflict and no explicit replacement exists, the attempt asks the owner. Supersession alone has no scheduling effect. The owner can publish a standalone ruling or explicitly designate a targeted answer as standing. [Ruling](../../work/records/2026/11/finding-v12-job-main-thread/findings/finding-v12-owner-decision-continuity/FINDING.md).
 
 
 ### Mandatory inbox catch-up (owner 2026-12-08, D-j)
 
 R1. Every phase of every role (design, design-review, implementation, review,
-research) reads its Job main thread after the delivered last_sequence and the
+research) reads its Run main thread after the delivered last_sequence and the
 standing ruling history at phase start, at each agent turn end, and immediately
 before any terminal response (proposal, verdict, request, unable). Use
 `python3 /opt/baton/worker_inbox.py --after SEQUENCE` and
@@ -1415,22 +1576,22 @@ continuation can update that research submission. No shell capability is added.
 
 Both provider profiles deliver these same canonical instruction bytes. Rollout
 requires `upgrade-runtime --worker-images`; a host-only upgrade is insufficient.
-Owner amendment 2026-12-08 (D-i, Work 016): authenticated owner posts on the
-Work's threads, including standing owner guidance, reach every attempt of that
-Work's Jobs through the same read-only inbox and cursor at phase start and
-mid-run. Preserve authorship, label Work/thread origin, deduplicate replay and
-retain the existing size bounds. Non-owner Work messages are not rulings.
-Inbox sequence semantics remain first publication per Job; existing Job main
+Owner amendment 2026-12-08 (D-i, Job 016): authenticated owner posts on the
+Job's threads, including standing owner guidance, reach every attempt of that
+Job's Runs through the same read-only inbox and cursor at phase start and
+mid-run. Preserve authorship, label Job/thread origin, deduplicate replay and
+retain the existing size bounds. Non-owner Job messages are not rulings.
+Inbox sequence semantics remain first publication per Run; existing Run main
 behavior and scheduling boundaries remain unchanged. Instance-wide ruling
 delivery remains separately scoped.
 
 **REC-7. Manager-owned fresh-attempt admission (owner 2026-10-23).**
-Routine fresh-attempt retry MUST be a supported deterministic Job manager operation
-exposed through the CLI, without a model preparing the run. A new Job identity is
-permitted; preserve the selected Job specification and link the fresh execution to
+Routine fresh-attempt retry MUST be a supported deterministic Run manager operation
+exposed through the CLI, without a model preparing the run. A new Run identity is
+permitted; preserve the selected Run specification and link the fresh execution to
 the prior failed attempt and its retained evidence. The manager MUST allocate or
-validate Job identity uniqueness atomically at its owning store boundary and own
-admission, replay and binding consistency. Compose Work authorization and host
+validate Run identity uniqueness atomically at its owning store boundary and own
+admission, replay and binding consistency. Compose Job authorization and host
 runtime/resource exclusion through their owning APIs under DB-3 through DB-5;
 this does not imply a cross-store transaction or transfer physical runtime facts
 to the scheduler. Unknown prior execution must not permit conflicting effects.
@@ -1457,9 +1618,9 @@ A candidate failing identity or digest validation MUST be reported and is not
 recovery input. Verification output MUST NOT become a new candidate.
 
 The owner approves the exact verifier correction and independent review scope
-against the retained candidate identity and digest. For the same Work and scope,
+against the retained candidate identity and digest. For the same Job and scope,
 the manager MUST admit a fresh isolated verification attempt in the original
-Job under its existing nomination. Preserve the original task, failed attempt,
+Run under its existing nomination. Preserve the original task, failed attempt,
 candidate and historical evidence. Implementation is never redispatched by this
 operation. Successful verification hands the same candidate and attributable
 evidence to independent substantive review automatically. Before advancing
@@ -1469,10 +1630,10 @@ in history. Unrelated comments and priority changes do not invalidate the result
 Renewed verification failure produces one new analysis and owner item. A further
 attempt requires a new owner decision.
 
-When an earlier recovery already reserved a successor Job identity for the same
+When an earlier recovery already reserved a successor Run identity for the same
 decision, reconcile the existing intent before admission. If the reservation
 has produced no admission or launch and competing effects have been excluded,
-consume the existing approval on the original Job and durably retire the old
+consume the existing approval on the original Run and durably retire the old
 reservation from dispatch. Restart and replay MUST converge on one verification
 attempt and one review handoff. Unknown or already-started execution requires
 reconciliation before the manager can launch another verifier.
@@ -1497,9 +1658,9 @@ classification remains a separately delivered capability, not an expansion of
 this first verification-failure trigger.
 
 Decision record: [W9901 Stage 1 rulings](../../work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-team-hierarchy-shared-approvers/FINDING.md#owner-selected-stage-1-analysis-role--2026-11-22),
-including retained recovery, post-verification expiry and approved finite profiles. The [2026-12-05 owner decision on same-Job verification](../../work/records/2026/11/finding-v12-retained-recovery-verification/FINDING.md#2026-12-05--owner-decision-on-same-job-verification-recovery) supersedes the separate Job requirement for same-Work, same-scope verification.
+including retained recovery, post-verification expiry and approved finite profiles. The [2026-12-05 owner decision on same-Run verification](../../work/records/2026/11/finding-v12-retained-recovery-verification/FINDING.md#2026-12-05--owner-decision-on-same-job-verification-recovery) supersedes the separate Run requirement for same-Job, same-scope verification.
 
-**REC-9. Owner-approved retained-output publication recovery.** After completed implementation fails at output publication, the owner MUST be able to inspect the failure and retained output, approve an exact corrective publication disposition, and resume publication, collection and independent substantive review without redispatching implementation. The original Job, accepted task identity, admitted inputs, terminal, deadlines and historical evidence MUST remain unchanged. A new linked recovery Job reuses the original open Work and effective scope, with fresh execution assignments and separately selected finite limits. It MUST NOT publish as the stopped producer or claim that the failed Job succeeded.
+**REC-9. Owner-approved retained-output publication recovery.** After completed implementation fails at output publication, the owner MUST be able to inspect the failure and retained output, approve an exact corrective publication disposition, and resume publication, collection and independent substantive review without redispatching implementation. The original Run, accepted task identity, admitted inputs, terminal, deadlines and historical evidence MUST remain unchanged. A new linked recovery Run reuses the original open Job and effective scope, with fresh execution assignments and separately selected finite limits. It MUST NOT publish as the stopped producer or claim that the failed Run succeeded.
 
 The trust root is the original attempt output held by the host owner, resolved from that attempt and read through its owner under positive writer cessation and exclusion. Dossier or other copies MAY be used only after byte-for-byte agreement with that original is established. A missing, unreadable, substituted or unverifiable original MUST hold recovery; an agent-authored manifest or copied artifact MUST NOT become the sole trust root. Original bytes MUST be protected from writable reuse and delivered read-only to the new execution.
 
@@ -1527,9 +1688,9 @@ and a replay never overwrites them. Known outcomes are preserved: a completed
 attempt stays completed. For a removal that predates this retention only what the
 product recorded is reported: `Stopped — runtime removed by settlement. Original
 ending unknown.` When a fault was retained, the phase shows that fault and the
-settlement reason. A recorded failure keeps FAILED priority, with the Job's
+settlement reason. A recorded failure keeps FAILED priority, with the Run's
 cancellation shown separately, whatever the cancellation target history (an
-`ended-before-request` or a `ceased` target); a legacy unknown ending whose Job
+`ended-before-request` or a `ceased` target); a legacy unknown ending whose Run
 cancellation has completed reads CANCELLED. A removal is reported as done
 ("Runtime removed by settlement") only once the attempt's runtime record confirms
 it: runtime `destroyed` with its cleanup settled. A removal that has only been
@@ -1548,7 +1709,7 @@ episodes; retain the refusal as history. The dispatch guard remains mandatory.
 ### Standalone owner settlement — owner selection 2026-11-30
 
 The authenticated installed owner may request `manager settle-attempt` for a
-Job, declared phase and exact attempt, immediately and while the manager serves.
+Run, declared phase and exact attempt, immediately and while the manager serves.
 Eligibility follows execution facts for any phase, including an answered `unable`
 review with sealed evidence, no accepted verdict, an exited exact container and
 an outstanding unexpired token. Settlement MUST prove exact termination, retire
@@ -1561,7 +1722,7 @@ holds remain separate and MUST NOT be cleared by settlement.
 The action MUST journal attributable intent and a durable receipt. Exact retries,
 concurrent callers and interruption/restart converge without duplicate effects
 or release of a later assignment. It MUST NOT choose a verdict, alter prior phase
-outcomes, reopen/start a phase, cancel a Job or discard evidence. A later deliberate
+outcomes, reopen/start a phase, cancel a Run or discard evidence. A later deliberate
 `start-phase` remains a separate owner operation. This extends the stopped and
 already-absent settlement paths; token expiry and manager shutdown are not
 prerequisites for this action.
@@ -1571,7 +1732,7 @@ capture title): for any selected Baton attempt in any declared phase and on any
 provider, the owner can take MANUAL control and stop or kill the runtime, even
 mid-write. Stop MUST NOT depend on successful cleanup; a runtime that is already
 exited or removed proceeds to settlement. The act MUST NOT cancel the entire
-Job; the original attempt identity is kept and automatic continuation is fenced.
+Run; the original attempt identity is kept and automatic continuation is fenced.
 Settlement resolves the attempt through its RECORDED allocation and that
 allocation's actual worker: a stage kind is routed to its lane through the
 declared stage-lane table and is never compared raw against the lane, so a
@@ -1581,9 +1742,9 @@ and the interruption recorded honestly; the exact writer, allocation and
 runtime are reconciled under the existing safety checks, and cleanup that
 cannot complete names the outstanding obligation and stays under owner control.
 Exact retries and interrupted operations are safe. After settlement the owner
-can retry the Job through a deliberate `start-phase` where that contract serves
+can retry the Run through a deliberate `start-phase` where that contract serves
 the phase, or dismiss it through `take-manual-control` and `close-job`; a
-dismissed phase's released worker is ordinary capacity a different eligible Job
+dismissed phase's released worker is ordinary capacity a different eligible Run
 may claim. A settlement selecting a foreign attempt or allocation MUST refuse
 by name and MUST NOT stop, settle or release any other attempt.
 
@@ -1604,7 +1765,7 @@ as an interruption, never as the worker's answer — and freezes that exact
 head. A design-review retry accepts a reviewer that ended before launch or
 one that launched and settled; both are the same positive cessation. A Start
 naming an unknown phase MUST refuse actionably without opening an attempt.
-The former design-phase refusal is superseded by the same-Job retry ruling below:
+The former design-phase refusal is superseded by the same-Run retry ruling below:
 design resumes its retained draft under its original brief.
 
 
@@ -1686,10 +1847,10 @@ launches. Inherited regions require a fresh proof before preparation, followed b
 applicable custody checks. Historical release evidence never authorizes reuse.
 Fresh endpoint/inventory/root evidence and exact runtime absence are required
 immediately before cleanup commitment. Observed changes invalidate uncommitted
-proof; interrupted proof is repeated. Disjoint Jobs remain independent.
+proof; interrupted proof is repeated. Disjoint Runs remain independent.
 
 Settlement order is fresh proof, cleanup commitment, exact token return,
-attributable ending of the exact Authority Work/participant/generation, then
+attributable ending of the exact Authority Job/participant/generation, then
 scheduler capacity release. If the current claim differs, its historical ending
 MUST be verified through `assignment_events`; any legitimate ending owner counts.
 Missing evidence holds and newer claims MUST remain untouched. Replay resumes
@@ -1705,13 +1866,13 @@ required before retirement of the field workaround.
 ### Owner-directed Start phase — owner selection 2026-11-29
 
 The authenticated host CLI MUST support an explicit Start action selecting a
-declared phase of an existing Job, optionally with an instruction and exact
+declared phase of an existing Run, optionally with an instruction and exact
 candidate and evidence references. Each admitted deliberate invocation creates
-a fresh attempt on the SAME Job and Work. Exact replay MUST return the original
+a fresh attempt on the SAME Run and Job. Exact replay MUST return the original
 receipt and attempt across restart and concurrent callers. Ordinary thread notes
 MUST NOT schedule work. With no instruction, the selected phase uses its normal
 role, inputs, process and output contract. An optional instruction MUST reach the
-Job thread/inbox, bound to the selected attempt, before its provider starts.
+Run thread/inbox, bound to the selected attempt, before its provider starts.
 
 Start MUST use actual manager dispatch, the phase-specific worker, Authority
 assignment, writer exclusion, verification and independent review gates. Read-only
@@ -1740,14 +1901,14 @@ implementation attempt MUST have a supported, identity-validated way to access
 the original retained Git commit, a prepared correction and separate evidence.
 Unsafe or ambiguous imports and conflicting execution or approvals MUST refuse.
 After corrected handoff, native independent review receives the exact smaller
-candidate on the original Job. Ordinary output caps remain unchanged; bulky test
+candidate on the original Run. Ordinary output caps remain unchanged; bulky test
 logs belong in worker evidence areas, with concise references in the proposal.
 
-Start admission retains the original Job and stage deadlines and clock origins
-under LIM-5. It passes the unchanged Job-control gate; expired, cancelled,
-fenced, uncertain or writer-unsafe Jobs refuse without launch. Exact committed
+Start admission retains the original Run and stage deadlines and clock origins
+under LIM-5. It passes the unchanged Run-control gate; expired, cancelled,
+fenced, uncertain or writer-unsafe Runs refuse without launch. Exact committed
 replay returns before re-evaluating admission. No new budget or profile is
-created. Subsequent review uses the same Job budget and its stage's earliest
+created. Subsequent review uses the same Run budget and its stage's earliest
 execution-admission origin. Any deadline exception requires a separate explicit
 owner ruling; none is selected here.
 
@@ -1755,7 +1916,7 @@ Deliberate owner Starts have their own journal operation kind and do not consume
 automatic correction rounds or continuation allowances. They introduce no counted
 allowance pool and do not modify historical controls, fences or limits.
 
-Owner retry ruling 2026-12-07 (Work ba2410b7-W222363668025047995574513278866249514604):
+Owner retry ruling 2026-12-07 (Job ba2410b7-W222363668025047995574513278866249514604):
 **Owner clarification 2026-12-08:** retry addresses an existing phase instance,
 regardless of its name. Resolve that instance through the admitted template and
 use its phase contract for inputs and outputs. Preserve original inputs and any
@@ -1763,7 +1924,7 @@ recoverable draft with producing-attempt provenance; without a draft, reuse the
 original inputs. Only explicit owner action starts a replacement. A newly named
 template phase does not require a manager branch for its name.
 
-Retry opens ONE replacement attempt for the same phase of the same Job, for every
+Retry opens ONE replacement attempt for the same phase of the same Run, for every
 supported role and phase, through this Start operation. The original inputs,
 approvals, discussion, attempt history and recoverable progress are preserved.
 A replacement is admitted only after the exact prior writer can no longer write,
@@ -1774,9 +1935,9 @@ never-released writer's retained head is frozen as its recovery checkpoint, neve
 as a reviewed result. Implementation resumes its edits against the original base;
 review stays pinned to the exact candidate and can resume notes or test evidence;
 design resumes its draft against the original brief, and is served by Start until
-owner approval — an approved design is final for its Job. Replaying the same
+owner approval — an approved design is final for its Run. Replaying the same
 retry, including across manager interruption and restart, yields exactly one
-replacement attempt. A deliberate change of base or objective uses derived Work,
+replacement attempt. A deliberate change of base or objective uses derived Job,
 never a retry. The demonstration cases are the 008 shape (a retained
 implementation commit one commit past its entry checkpoint — the c5d81fe0-on-
 b1b7e347 shape — with a mid-write interruption, and a reviewer pinned to its
@@ -1788,9 +1949,9 @@ selected deterministic verification.
 
 An authenticated owner with scoped `start-phase` authority and explicit ordinary
 manual takeover MAY permanently withdraw one exact unadmitted Start by original
-caller operation and Job. The approved [recovery contract](REFUSED-START-RECOVERY.md)
+caller operation and Run. The approved [recovery contract](REFUSED-START-RECOVERY.md)
 is normative. A durable withdrawal intent fences that Start against admission in
-the same Job Store decision transaction. Shared instance ownership excludes
+the same Run Store decision transaction. Shared instance ownership excludes
 cross-owner preparation/routing effects. A separate completion receipt requires
 accounting for all historical runtime, token, allocation, writer, checkpoint and
 routing effects. Preserve safe forward effects; uncertain effects hold. Never
@@ -1805,7 +1966,7 @@ replay returns the original receipt after restart, closure and archive; conflict
 operands or competing recovery identities refuse. Retired Start replay cannot
 prepare, route, admit or dispatch. Reads expose withdrawal history without effects.
 
-Withdrawal neither closes the Job nor proves successful delivery. Existing
+Withdrawal neither closes the Run nor proves successful delivery. Existing
 commented owner closure and archive retain all guards and remain separate actions.
 No live repair, failed implementation resumption, research MANUAL change or new
 budget is implied.
@@ -1813,7 +1974,7 @@ budget is implied.
 ## 13. Security, credentials and trust
 
 **SEC-1.** This v12 deployment uses trusted selected worker images with strict
-cross-Job and host confinement. It does not claim protection against a malicious
+cross-Run and host confinement. It does not claim protection against a malicious
 kernel or engine administrator. Agent tools may damage their private attempt;
 they must not acquire authority or writable access outside the declared boundary.
 
@@ -1837,7 +1998,7 @@ fall back to a writable credential. This supersedes Claude's legacy symlink
 realization; Codex's selected seeded-retained behavior below is unchanged.
 
 For a selected seeded-retained provider credential, configure the source once.
-The host manager MUST automatically initialize each Job/worker home once, retain
+The host manager MUST automatically initialize each Run/worker home once, retain
 provider-refreshed credentials across restart without reading the original
 source, and preserve that home for separately supported resume. Missing
 credentials after initialization or incomplete lifecycle evidence MUST produce
@@ -1846,7 +2007,7 @@ launchers MUST automate the selected copy under the same rule. No copy is
 written back to the source; credential access and live execution still require
 explicit selection. See the [credential lifecycle ruling](../../work/records/2026/11/finding-v12-native-provider-selection/FINDING.md).
 
-Owner selection 2026-12-08 (Work 00H, Codex credential refresh): every new
+Owner selection 2026-12-08 (Job 00H, Codex credential refresh): every new
 Codex attempt MUST receive the current credential of its assigned subscription,
 including when it reuses a retained private provider home. The Codex
 realization is `seeded-refreshed`: the first use of a home seeds it under the
@@ -1887,7 +2048,7 @@ permission to mutate host credentials.
 **SEC-4.** Same-UID processes inside one credential-bearing container are not
 separate kernel security domains. HOME separation alone must not be described as
 credential isolation from arbitrary code in that container. Independent review and
-cross-Job secrecy rely on their separate runtime and delivery boundaries.
+cross-Run secrecy rely on their separate runtime and delivery boundaries.
 
 **SEC-5.** Validate all external documents, worker events and artifact references
 against closed versions, size limits and exact identities. Unknown versions or
@@ -1897,29 +2058,29 @@ not direct authority mutation by the worker.
 
 ## 14. Limits, clocks and resource accounting
 
-**LIM-1.** Per-Job provider-turn and verification-command timeouts are distinct
+**LIM-1.** Per-Run provider-turn and verification-command timeouts are distinct
 positive per-invocation limits, with explicit units and effective runner values.
-Use Job-wide overrides initially and preserve the selected versioned runner
+Use Run-wide overrides initially and preserve the selected versioned runner
 defaults when omitted. Corrections/restarts keep their original resolved settings.
 Do not impose a universal five-minute total-working-time limit.
 
-Owner ruling 2026-12-02 (Work f86a9f41-W110529270421642282022911999812729168220):
-new Jobs omitting `provider_turn_seconds` MUST pin compatibility generation 2,
+Owner ruling 2026-12-02 (Job f86a9f41-W110529270421642282022911999812729168220):
+new Runs omitting `provider_turn_seconds` MUST pin compatibility generation 2,
 whose unpinned default is 7200 seconds for each provider invocation. Admission, status,
 launch delivery and the actual provider runner MUST agree on that effective
-value. Generations 0 and 1 remain frozen at 3600 seconds; existing Jobs, reopen
+value. Generations 0 and 1 remain frozen at 3600 seconds; existing Runs, reopen
 and exact submission replay retain their admitted generation and explicit
-settings. Explicit Job overrides remain authoritative. Verification defaults
-(900 ordinary, 1800 integration, 300 host seconds) and stage/overall Job ceilings
+settings. Explicit Run overrides remain authoritative. Verification defaults
+(900 ordinary, 1800 integration, 300 host seconds) and stage/overall Run ceilings
 are separate and unchanged. This supersedes the previous default for new
 admissions only, not historical records or explicitly selected control profiles.
 
 The context-free worker fallback (`claude_agent.PROVIDER_SECONDS`, also inherited
-by the Codex adapter) remains 3600 seconds for legacy launches without Job
-context. It is not the default for newly admitted Jobs: those carry their resolved
+by the Codex adapter) remains 3600 seconds for legacy launches without Run
+context. It is not the default for newly admitted Runs: those carry their resolved
 limits. Opt-in `job_control.PROFILES`, including `native-handoff/1` and
-`native-handoff-heavy/1`, retain their explicit provider, stage and Job limits;
-profile selection is distinct from omission of a Job provider limit. This ruling
+`native-handoff-heavy/1`, retain their explicit provider, stage and Run limits;
+profile selection is distinct from omission of a Run provider limit. This ruling
 selects no field deployment.
 
 Owner clarification 2026-12-02 (W154601309775194903127514179320037994051),
@@ -1930,7 +2091,7 @@ launch carrier, while preserving the original creation/submission operands for
 exact replay. A matching explicit setting is accepted; a conflicting explicit
 setting is refused. No immutable profile revision changes. Historical generations
 retain their exact stored settings, resolution bytes and replay behavior.
-Verification-command defaults and overrides, stage deadlines and overall Job
+Verification-command defaults and overrides, stage deadlines and overall Run
 limits remain separate and unchanged.
 
 
@@ -1950,13 +2111,13 @@ owed on task timeout. A timed-out test is not passing evidence. Ordinary develop
 verification accounting must not become an extra owner gate merely because an
 old cumulative stopwatch allowance is exhausted or historically unknown.
 
-**LIM-5. Finite native Job control (owner 2026-10-29, W321608).**
-A versioned per-Job contract MUST persist the admitted correction-round allowance
-and stage/Job wall deadlines. The selected first documentation profile permits
+**LIM-5. Finite native Run control (owner 2026-10-29, W321608).**
+A versioned per-Run contract MUST persist the admitted correction-round allowance
+and stage/Run wall deadlines. The selected first documentation profile permits
 one implementation and one independent review with zero correction rounds,
-4800 seconds per stage, 9960 seconds per Job, 3600 seconds per provider invocation
+4800 seconds per stage, 9960 seconds per Run, 3600 seconds per provider invocation
 and 900 seconds per verification command. Stage time starts at execution admission,
-before preparation; Job time starts at durable accepted creation and includes
+before preparation; Run time starts at durable accepted creation and includes
 queue time. These explicitly selected limits may end an otherwise valid long
 invocation earlier than its native resource-token expiry; they do not enlarge or
 replace that expiry. A changes-requested verdict remains a verdict, not acceptance
@@ -1965,7 +2126,7 @@ owners where applicable.
 
 An explicit cancellation that observed the exact implementation episode may retire its attribution-held, frozen `unable` result when custody and retention are verified. “No new candidate” here means no candidate is published or accepted by retirement; retained failed-turn commits are preserved under the retained-proposal extension below. The manager fences the exact assignment, excludes all remaining writers, releases the implementation line, and finishes governed cleanup against the original reservation. Uncertain identity or writer safety holds settlement across restart. The frozen failure and prior review verdict remain readable. This retirement publishes no candidate and schedules no further work.
 
-The retained-proposal cancellation assignment (2026-11-29, Work
+The retained-proposal cancellation assignment (2026-11-29, Job
 94f6c0a9-W167218635092623103689962756918744341401) extends that ending to an
 unfinished proposal from the same frozen `unable` turn. Before releasing its
 writer, prove the exact retained envelope, output custody, proposal base and
@@ -1975,14 +2136,14 @@ acceptance or integration. Replay settles the original reservation once and
 preserves the timeout, attribution failure, prior checkpoint and review history.
 The unchanged-entry no-proposal ending remains supported.
 
-D-l / Work 01I (2026-12-08) exercises both orders of these existing owners:
+D-l / Job 01I (2026-12-08) exercises both orders of these existing owners:
 cancellation before ordinary cleanup, and cancellation resumed after explicit
 owner settlement has already returned the exact token and released capacity.
 The latter still owes retirement of the original line writer and the composed
 ending, using the committed settlement custody and fresh writer exclusion. It
 MUST NOT cancel a later assignment, publish the retained commit, invent a review
 verdict or erase the original attribution assessment. Completed cancellation
-makes that assessment historical, rather than an actionable Job hold.
+makes that assessment historical, rather than an actionable Run hold.
 
 For an attribution-held unable review, settlement alone remains distinct from
 retry. The existing deliberate `start-phase` operation opens one fresh review
@@ -2007,18 +2168,18 @@ before changing it. Neither classification authorizes automatic retry or proves
 runtime cessation.
 
 Owner 2026-11-22 additionally selects immutable `native-handoff-heavy/1` for
-future implementation/review Jobs: 7200 seconds per provider invocation,
-9000 seconds per stage and 21600 seconds per Job including queue time; ordinary
+future implementation/review Runs: 7200 seconds per provider invocation,
+9000 seconds per stage and 21600 seconds per Run including queue time; ordinary
 verification remains 900 seconds. Preserve the existing clock origins, zero
 correction rounds, one resolved clarification continuation, retry and shutdown
-policies. Select the matching per-Job provider override through existing
+policies. Select the matching per-Run provider override through existing
 admission; do not change verification defaults or reinterpret any old admission.
 The existing `native-handoff/1` and Stage 1 recovery profiles remain unchanged.
 Decision: [approved heavy profile](../../work/records/2026/11/finding-v12-heavy-native-profile/FINDING.md).
 
 The first deadline or explicit cancellation MUST durably fence future admission
 and order cessation of the exact active execution through existing owning APIs.
-Expose installed instance/Job-addressed cancellation: pending/queued cancellation
+Expose installed instance/Run-addressed cancellation: pending/queued cancellation
 retires admission; active cancellation targets the exact generation. Persist stable
 request identity and fences before external effects. Replay, late launch replies,
 concurrent admission and restart MUST NOT reopen cancelled work or stop a
@@ -2033,7 +2194,7 @@ never reset admitted deadlines. Ambiguous timing or runtime state holds admissio
 and reports uncertainty. Independent review, human acceptance, retained results
 and stopped-failure settlement remain distinct.
 
-This explicitly selects bounded aggregate Job control under LIM-3, superseding
+This explicitly selects bounded aggregate Run control under LIM-3, superseding
 its previously unselected status for this contract only. General cumulative cost
 accounting, role pools and advanced shared-capacity scheduling remain separately
 scoped. It authorizes development, not build, installation, live execution or
@@ -2085,8 +2246,8 @@ requirements preserve OBS-0's 60-second bound and OBS-1's SQLite sidecar allowan
 Decision: [joined startup ruling](../../work/records/2026/10/finding-v12-workflow-fragility-assessment/findings/finding-routine-startup-prerequisites-plan/FINDING.md).
 
 **OBS-1.** Structured command/JSON surfaces own mutation. The initial v12 monitor
-is read-only and shows Jobs, stages, workers, attempts, tokens/expiry, gates,
-activity, results, diagnostics and outstanding cleanup. Merely viewing status
+is read-only and shows Jobs, with runs, stages, workers, attempts, tokens/expiry, gates,
+activity, results, diagnostics and outstanding cleanup in detail. Merely viewing status
 must not claim, renew, reconcile, acknowledge, retry or delete anything.
 
 Owner clarification 2026-10-18 (W316915, 01:24:52Z) supersedes the earlier
@@ -2098,25 +2259,96 @@ report the failure clearly; successful reading of every filesystem permission or
 WAL/sidecar configuration is not required. No custom snapshot reader is required
 merely to avoid SQLite-managed filesystem effects.
 
-Owner decision carried forward 2026-11-30: the owner may archive an individual
-closed or retired Job by UUID and restore normal visibility. The owner clarified
-on 2026-12-06 that every successfully DONE Job qualifies, whether completion
-is recorded by integration or an authenticated owner mark-done receipt. Archive state is
-durable on the Job across restart and shared across operator views. Default
-lists hide archived Jobs and retain unarchived terminal Jobs; explicit filters
-select archived or all Jobs. Direct lookup, history, receipts and terminal
-disposition remain available and unchanged. Owner writes use the CLI; the TUI
-only views and filters. Parked Work visibility is unaffected.
+### Jobs are the everyday user model
+
+**OBS-J1 (owner 2026-12-09, reaffirmed 2026-12-11).** Users create/schedule,
+inspect status, mark done, close and archive/restore a Job by its stable display
+ID. The normal list, monitor and TUI have one row per Job, including parked Jobs
+and closed unarchived Jobs. The Job name and display ID survive every replacement.
+Runs, their UUIDs, phase attempts and lineage appear in detail and explicit
+recovery actions. Do not create a second index row when a new Run is selected.
+An active row uses the selected/acting Run's evidenced progress and names a
+pending replacement barrier; it must not hide a still-unsettled old Run merely
+because the successor is queued. Unbound historical runs have a separately
+labelled diagnostic view, not fabricated Jobs in the normal list.
+
+Closed Jobs show exactly one of **DONE**, **SATISFIED**, **CANCELLED**,
+**REJECTED**, **UNSATISFIED** until archived. These are presentation outcomes
+from authoritative disposition, not new wire states: DONE is qualifying canonical
+success under JR-6; SATISFIED is `satisfied-elsewhere`; CANCELLED is owner
+cancellation; REJECTED is explicit rejection (including declined integration);
+UNSATISFIED is closed without delivery or another qualifying disposition.
+Retain the original disposition code, reason, failed phases and receipts in
+detail. A failed Run alone does not close its Job. A conflicting or missing
+historical closure outcome is reported as unavailable, never guessed as DONE.
+Run-level historical wording such as NOT INTEGRATED, DISMISSED or MANUAL · CLOSED
+remains evidence in detail, not the closed Job's index headline. Mode, archive
+filter and historical failures must not lengthen that one-word outcome.
+
+**OBS-J2. Job archive and restore (owner 2026-12-09; reaffirmed 2026-12-11).**
+Archive applies to the Job (formerly Work), hiding it and all its runs from
+normal lists. Authenticated `job archive JOB` and `job restore JOB` are CLI
+visibility operations with stable operation IDs and exact replay, shared across
+all read surfaces and restart. Only a closed Job whose every Run has ended may
+be archived. Pending replacement, active/uncertain runtime, outstanding launch
+or unfinished ending refuses by naming the Run/operation; closure alone cannot
+prove these have ended. A closed Job with zero runs may be archived. Archive
+never closes, cancels, settles, marks done, deletes or frees resources. Restore
+only restores visibility; it never reopens the Job, clears a hold or dispatches.
+
+Default views hide archived Jobs; archived/all filters and direct Job lookup
+show them with full run history. History, receipts, dependencies, completion
+provenance, source, result and review evidence remain unchanged. Archive and
+restore serialize with closure/replacement at the Job authority and preserve
+original operation receipts on replay; changed intent refuses. The TUI remains
+read-only. Archiving an individual Run is at most a detail-view nicety, never
+the Job lifecycle or an eligibility gate.
+
+This explicitly supersedes the November 30 per-Run archive model and its
+December 6 DONE extension, and the December 9 initial 01L brief's “archive stays
+per-run visibility” sentence. The later December 9 archive ruling, reaffirmed
+December 11, selects Job-wide visibility. Existing per-Run archive receipts and
+flags remain unchanged historical detail; they MUST NOT silently archive an open
+Job or all of its sibling runs. New Job archive state defaults visible unless
+there is an explicit Job-level archive decision. Conversion may expose the old
+flags in detail without inferring a new owner act.
+
+### Worked Job 00H example
+
+This is a normative worked scenario, not a claim of a live run or settlement.
+Use `e91df7bc` only as the supplied shortened reference; all operations resolve
+and bind its full existing UUID. Initially Job `00H` has that Run with its
+recorded credential/recovery hold. The index has one row, `00H`, and its detail
+shows the hold, original input/review base, retained head, attempts and decisions.
+
+The owner records `job replace-run 00H --expect-run <full-e91df7bc-uuid>` with
+operation R and a fresh Run UUID S, unchanged acceptance and explicit input pins.
+The API records R and S even with the Scheduler stopped/draining. The same R
+returns S; a competing request expecting e91df7bc loses. The single `00H` row
+shows replacement waiting; detail shows both e91df7bc's hold and S's barrier.
+Old `start-work` replay still returns e91df7bc, not a third Run.
+
+Prove the original runtime cannot write, fence publication, account for any
+integration, retain the failed output, and settle the exact old reservations.
+After drain ends and other gates pass, S obtains its own workspace and eligible
+workers exactly once. A fresh independent reviewer receives prior rounds and
+outstanding decisions; the old hold remains historical once actually resolved.
+S's failure would leave 00H unresolved. If S instead receives qualifying canonical
+DONE, record S and that receipt as 00H's satisfying Run. Dependents pointing at
+00H now observe completion without an edge rewrite (and still check their exact
+source requirements). The one index row shows DONE. `job archive 00H` hides that
+row and both runs only after closure and all run endings; `job restore 00H`
+returns the same DONE row with both runs and receipts unchanged.
 
 **OBS-2.** Separate configured/reported activity from manager-observed evidence.
 Show reserved, starting, command-published, receipted, running, answering and
 retained-result states with observation time and freshness. A live container or
-claimed Work alone must not be rendered as proof the model is doing useful work.
+claimed Job alone must not be rendered as proof the model is doing useful work.
 
 Owner clarification 2026-11-19 (W385263): the installed publisher's versioned
 JSON snapshot is the shared observation interface for status, monitor and the
 future TUI. Their shared read model owns interpretation and freshness; readers
-do not independently collect Job activity. The selected first increment reuses
+do not independently collect Run activity. The selected first increment reuses
 existing schemas and sources, keeps CLI execution and existing service-health
 checks, and adds no telemetry collector or TUI. Snapshot observations at least
 15 seconds old are stale, independent of UI refresh frequency. Reads do not
@@ -2132,7 +2364,7 @@ the published document only, takes every word from the read model, and performs
 no act; leaving it does not affect execution. Decision:
 [read-only operator TUI](../../work/records/2026/11/finding-v12-readonly-operator-tui/FINDING.md).
 
-Owner revision 2026-11-26 (W321608) supersedes the periodic file as the normal client interface selected by W385263 and W386308. The shared read model still owns interpretation and freshness, including the 15-second staleness threshold. Observation remains read-only. Retire the periodic publisher only after accounting for its remaining consumers and service readiness checks. The shared library MUST expose durable Job state through a read-only API with all instance services stopped. CLI and TUI query that API for normal operation. A caller may serialize the same read as versioned JSON on demand or replay a retained export. Reads must preserve original observation times, report unknown live activity honestly, and never start services or execute work. The acceptance case includes a newly queued Job and prior results with no published status file. [Owner ruling and adoption plan](../../work/records/2026/10/finding-v12-development-coordination-pilot/FINDING.md).
+Owner revision 2026-11-26 (W321608) supersedes the periodic file as the normal client interface selected by W385263 and W386308. The shared read model still owns interpretation and freshness, including the 15-second staleness threshold. Observation remains read-only. Retire the periodic publisher only after accounting for its remaining consumers and service readiness checks. The shared library MUST expose durable Run state through a read-only API with all instance services stopped. CLI and TUI query that API for normal operation. A caller may serialize the same read as versioned JSON on demand or replay a retained export. Reads must preserve original observation times, report unknown live activity honestly, and never start services or execute work. The acceptance case includes a newly queued Run and prior results with no published status file. [Owner ruling and adoption plan](../../work/records/2026/10/finding-v12-development-coordination-pilot/FINDING.md).
 
 Owner clarification (W385263): operator surfaces MUST distinguish a
 planned phase from an admitted attempt. An identity that exists only
@@ -2161,7 +2393,7 @@ be presented as proof that a model ran.
 A requested or ordered stop is reported as stopping. An attempt is
 reported as stopped only when its cessation is positively recorded. An
 attempt fenced before its execution began is reported as cancelled before
-start, which describes that attempt and not the cancellation of its Job.
+start, which describes that attempt and not the cancellation of its Run.
 An exceptional execution ending without such evidence is reported as
 failed, with its recorded reason.
 
@@ -2196,7 +2428,7 @@ provider or library message mask credential-shaped text. Protect registered
 credential values on both surfaces. The full, bounded traceback belongs only
 in the attempt's permission-controlled worker.stderr log.
 
-**Work 024 owner ruling (2026-12-11).** A new unable response requires a
+**Job 024 owner ruling (2026-12-11).** A new unable response requires a
 cause category (`dependency/tooling`, `environment/resource`, `test-failure`,
 `other`), a one-line reason, the failing step and known failing test IDs.
 Owner option B (2026-12-11): task verification MUST run with provider
@@ -2210,10 +2442,10 @@ This supersedes the earlier exclusion of verification output from result
 artifacts only for these bounded redacted diagnostics; it grants no permission
 to disclose credentials or turn producer claims into acceptance.
 
-**OBS-4.** New v12 dossiers are a flat set of stable canonical locations. Work
+**OBS-4.** New v12 dossiers are a flat set of stable canonical locations. Job
 containment, dependency, promotion and routing live in authority, not directory
 ancestry. Existing permanent records retain their locators. Disposable navigation
-indexes are views, never lifecycle state. A dossier has one owning Work.
+indexes are views, never lifecycle state. A dossier has one owning Job.
 
 **OBS-5.** After resume, read the current canonical scope, checkpoint, handoff,
 latest review and new discussion/obligations. Expand into history when those are
@@ -2221,26 +2453,26 @@ stale or contradictory. Human-owned WIP commits are useful after major accepted
 milestones and before context replacement; recommend them with a useful message.
 They are recovery aids, not acceptance evidence or mandatory continuation gates.
 
-Owner ruling 2026-12-11 (Work 021): a ready stage waiting only for reserved
+Owner ruling 2026-12-11 (Job 021): a ready stage waiting only for reserved
 worker/principal capacity MUST display WAITING (one word), never BLOCKED.
 This supersedes the earlier QUEUED wording for that display case; scheduler
 QUEUED semantics remain unchanged. BLOCKED means an action is needed. Status
 text and the TUI MUST name a pending owner act and its command, including owner
-Start after an answered request on a MANUAL Job. Outstanding deferrals MUST
-show their act and message in Job detail and a short reason on the index line.
+Start after an answered request on a MANUAL Run. Outstanding deferrals MUST
+show their act and message in Run detail and a short reason on the index line.
 These are read-only observations, not scheduling authority.
 
-Job headlines aggregate the published phase facts. Failure has first priority,
+Run headlines aggregate the published phase facts. Failure has first priority,
 then a pending owner decision (with its cause on the following line), a recorded
 cancellation request, active work, confirmed admission and ready work, in that
 order. ADMITTED applies when admission is the furthest confirmed progress.
 BLOCKED requires a closed dependency path from each unfinished phase to a named
 external dependency. Each phase retains its own position,
 dependency and attempt cessation evidence. A stopped attempt alone does not
-imply a pending owner decision. When every phase of an ordinary Job is done, the
+imply a pending owner decision. When every phase of an ordinary Run is done, the
 headline is ALL PHASES COMPLETE (owner 2026-11-26, W385263). It replaces the
 earlier UNKNOWN for that case. When a durable review verdict is bound to this
-Job's own review attempt and to the candidate checkpoint the review examined,
+Run's own review attempt and to the candidate checkpoint the review examined,
 which is still its line's current checkpoint, show the verdict beside it, for
 example ALL PHASES COMPLETE · REVIEW ACCEPTED. A missing, ambiguous or unreadable
 verdict, or one for another attempt or checkpoint, shows no verdict and never
@@ -2252,7 +2484,7 @@ for an ordinary implementation and review delivery:
   no blocking hold remains, and no integration disposition has been recorded.
   ALL PHASES COMPLETE stays the fallback when only
   completion is established.
-- DONE applies once the owner records integration of the Job's accepted
+- DONE applies once the owner records integration of the Run's accepted
   candidate through the shared API or CLI (`manager record-integration`).
   REV-9 defines the adapter proof for the selected target revision. An exact
   retry returns the original receipt. The recorded disposition replaces READY
@@ -2260,7 +2492,7 @@ for an ordinary implementation and review delivery:
   a decline. REV-8 governs conflicting dispositions.
   The verdict and phase evidence stay readable.
 
-Neither headline is produced by phase completion alone. MANUAL Jobs keep their
+Neither headline is produced by phase completion alone. MANUAL Runs keep their
 owner-close rules (SCH-2m). Status, monitor and TUI read the verdict and the
 receipt through the one shared read API, also with services stopped. Snapshot
 freshness qualifies the entire observation (W385263).
@@ -2274,7 +2506,112 @@ specific sentences; unclassified and qualifying historical logs show
 sentence. The held conclusion carries the same typed observation and words.
 Attribution holds keep priority, with both evidenced facts visible when present.
 This observation changes no verdict, retry, owner item, cleanup authorization or
-Job headline (owner ruling M386301, 2026-11-25).
+Run headline (owner ruling M386301, 2026-11-25).
+
+### CLI realignment — complete installed command inventory at 58c2f95c
+
+This is a target layout, not a claim these verbs are implemented. The installed
+entry is `baton-v12-stack`; omit that prefix in the table. Revalidated against
+`tools/stack_command.py`, its delegated parsers and
+`tests/fixtures/command-entry-points.json` at
+`58c2f95c089bc522f1090dce0dbf6733074dacf9`. The fixture omits top-level
+`identity`, help and version because they do not take mutation operands; include
+them here. Capture exists as an Authority API, not an installed `work capture`
+parser at this base. No new behavior may be inferred from a renamed parser.
+
+Notation: **J** = existing full Work ID or its exact stable display ID;
+**R** = existing Job UUID; **A** = exact attempt ID; **P** = admitted phase name;
+**O** = retained operation/request ID; **I** = installed instance selector.
+Every mutation still requires its authenticated authority and replay identity.
+A display ID resolves exactly in the selected Authority; ambiguous/foreign IDs
+refuse, never prefix-select a Run. Names are not identifiers. Target Job actions
+resolve and pin the current selection revision once; a concurrent replacement
+must refuse/reconcile, never retarget the effect to the new Run silently.
+
+| Current command(s), each leaf included | Noun acted on; current identity | Target layout and identity |
+| --- | --- | --- |
+| `work capture` (API only; no current CLI leaf) | Parked item; capture O and project UUID, returns J | `job create`, returns J with zero runs |
+| `manager create` (automatic and `--mode manual`) | New Run and item; request/Run UUID, project UUID | `job create --schedule`, returns J and initial R; optional manual control retained |
+| `manager submit` | Admission document; request O and document Run IDs | `job submit --document`, explicitly identified batch Jobs/runs and replay O |
+| `manager start-work` (both forwarding paths) | Captured item; `--work` J, new R, exact commit | `job schedule J`, first selection only; exact replay always original R |
+| `manager fresh-attempt` | Recovery admission; `--prior-job` R, optional successor R/full Work ID | `job replace-run J --expect-run R`; same objective stays on J under JR-2; changed acceptance uses successor Job |
+| No existing replace-run leaf | Expected current Run of J; new O and R | `job replace-run J --expect-run R --operation O`; explicit retry-run may be an alias with identical CAS, never ordinary schedule |
+| `work list`, `work show` | Item list or J | `job list`, `job status J` (detail includes runs) |
+| `work label-work`, `work unlabel-work`, `work labels` | Item labels; J and O for mutation | `job label J`, `job unlabel J`, `job labels J` |
+| `work tag-work`, `work untag-work`, `work tags` | Item key/value tags; J and O | `job tag J`, `job untag J`, `job tags J` |
+| `work open-thread`, `work post`, `work discussion` | Item thread; J, thread identity and O | `job thread open J`, `job thread post J`, `job discussion J` |
+| `work upgrade-display-ids` | Authority-wide existing ID allocation; Authority UUID | `admin upgrade-display-ids`; never renumber existing display IDs |
+| `work prerequisite add`, `work prerequisite remove`, `work prerequisites`, `work dependents` | Item edges; dependent/prerequisite J, O | `job prerequisite add J`, `job prerequisite remove J`, `job prerequisites J`, `job dependents J`; edges keep full item identities |
+| `manager mark-done` | Successful Run disposition; `--job` R, O | `job mark-done J`; bind exact current R and receipt under JR-6 |
+| `disposition pending`, `disposition approve`, `disposition deny` | Item's proposal decisions; J plus proposal/review/digest and approval IDs | `job decisions J`, `job approve J`, `job reject J`; preserve exact candidate/Run pins and existing approval semantics |
+| `disposition integrated` | Item proposal integration evidence; J, proposal, integration/evidence O | `job integrated J`; pin the exact R/proposal/target evidence, never infer integration |
+| `disposition close`, `disposition satisfied-elsewhere` | Item closure; J, outcome/reason, evidence and O | `job close J`, `job satisfied-elsewhere J`; preserve closure and dependency semantics |
+| `manager close-job` | Manual/owner Run closure; R, comment and O | `job close J`; compose applicable Run closure and Job closure safely, retain manual-takeover requirements |
+| `manager archive-job`, `manager restore-job` | Run visibility; R and O | `job archive J`, `job restore J`; OBS-J2 deliberately changes the target noun |
+| `manager cancel-job`, `manager cancel-status` | Run cancellation and its exact episodes; R | `job cancel J`, `job cancel-status J`; pin selected R/episodes and await all required endings before closed outcome |
+| `manager take-manual-control` | Run advancement mode; R and O | `job take-manual-control J`; pin selected R and fence automatic admission |
+| `manager add-phase`, `manager finish-phase` | MANUAL Run plan/phase; R, P and O | `run add-phase R`, `run finish-phase R`; explicit detail/advanced control |
+| `manager start-phase` (ordinary owner `--operation` route and MANUAL route) | Attempt in Run; R, P, O and retained candidate/evidence | `run start-phase R`; `run retry-attempt R` uses the same phase contract, not replace-run |
+| `manager settle-attempt` | Attempt ending; R, P, A and O | `run settle-attempt R --phase P --attempt A`; never settle another Run by current-pointer lookup |
+| `manager withdraw-start` | Unadmitted selection; R, original Start O and withdrawal O | `run withdraw-start R`; exact operation tombstone retained |
+| `manager reassign-worker` | Sticky Run role assignment; R, role, worker ID, O | `run reassign-worker R`; existing independence and settlement gates |
+| `manager design-proposal`, `manager approve-design` | Run design checkpoint/approval epoch; R and exact proposal/verdict | `run design-proposal R`, `run approve-design R`; current owner approval required before code |
+| `manager recover-answered` | Exact answered implementation attempt; R, A, completion/head | `run recover-answered R`; retained-output recovery, no implicit rerun |
+| `manager record-integration`, `manager decline-integration` | Run's accepted candidate and final disposition; R and target/candidate evidence | `job record-integration J`, `job decline-integration J`; bind current R, update Job completion/closure only through the owning APIs |
+| `manager thread read`, `manager thread note`, `manager thread ruling` | Run main/named thread; R, thread, message/O | `run thread read R`, `run thread note R`, `run thread ruling R`; Job detail also displays inherited applicable history |
+| `manager thread withdraw`, `manager thread answer` | Run ruling/request; R, exact message/request, phase/checkpoint, O | `run thread withdraw R`, `run thread answer R`; preserve targeted continuation and supersession |
+| `manager credential-recovery-withdraw` | Failed credential initialization receipt; `--attempt` A, receipt and decision IDs in the control store | `run credential-recovery-withdraw`; retain exact credential receipt selector, no Job-ID shortcut |
+| `manager review-uncertainty-items` | Run review decision items; Run store/optional runs selection | `run review-uncertainty-items`; read-only list with R and J links |
+| `manager recovery-item`, `manager recovery-decide` | Failure recovery decision; `--failure` key, decision ID and evidence pins bound to R/stage/episode | `run recovery-item R`, `run recovery-decide R`; JR-2 applies if a fresh Run is selected |
+| `manager publication-inspect`, `manager publication-decide`, `manager publication-status` | Publication recovery; R/stage/episode, expected A and decision ID | `run publication-inspect R`, `run publication-decide R`, `run publication-status R`; preserve original producer and exact output |
+| `manager settlement-preview`, `manager settle-stopped`, `manager settlement-status`, `manager settlement-remove` | Exact stopped episode; I, R/stage/episode or emitted request document/O | `run settlement-preview R`, `run settle-stopped`, `run settlement-status`, `run settlement-remove`; retain request-document identity and runtime proof |
+| `manager status`, top-level `status` | Run-store/instance observation; store or I | `status` for instance and Job list; `job status J` for item; `run status R` for explicit run detail |
+| `manager serve` | Scheduler service; store/incarnation/Authority UUID | `scheduler serve`; no Job/Run selector |
+| `manager drain-admissions`, `manager resume-admissions`, `manager drain-status` | Instance dispatch drain; I and O | `scheduler drain`, `scheduler resume`, `scheduler drain-status`; gates dispatch, not Job/replacement acceptance |
+| `manager prepare-stop`, `manager lossless-stop`, `manager resume-execution` | Instance execution lifecycle; I and O | `instance prepare-stop`, `instance lossless-stop`, `instance resume-execution` |
+| `manager close-worker`, `manager reopen-worker`, `manager retire-worker` | Worker lifecycle; I, worker ID, O | `pool close-worker`, `pool reopen-worker`, `pool retire-worker` |
+| `record bind`, `record read`, `record cite`, `record verify` | Item dossier association; J, record locator/citation and O for writes | `job record bind J`, `job record read J`, `job record cite J`, `job record verify J` |
+| `record recovery-manifest`, `record recovery-check` | Durable recovery set; record root/manifest and Authority | `admin recovery-manifest`, `admin recovery-check`; preserve recorded J/R identities |
+| `logs locators`, `logs read`, `logs follow` | Attempt log/stream; A, stream/locator | `attempt logs locators A`, `attempt logs read A`, `attempt logs follow A` |
+| `attempt-diagnostics` | Attempt projection; status document, attempt selector | `attempt diagnostics A`; retain document replay mode |
+| `view` | Retained status document; path and optional `--job` R | `view`; Job list by default, explicit Run detail filter |
+| `monitor`, `tui` | Instance/retained read model; I and filters | Same names; one Job row, runs in detail, no writes |
+| `start`, `stop`, `publish`, `repository`, `upgrade-runtime` | Deployment/runtime; I, build/image selections where applicable | `instance start`, `instance stop`, `instance publish`, `instance repository`, `instance upgrade-runtime`; no Job/Run ID |
+| `job-store convert`, `job-store verify`, `job-store cutover`, `job-store show` | Existing execution store conversion; I, source/output/settled evidence | `admin run-store convert`, `admin run-store verify`, `admin run-store cutover`, `admin run-store show`; physical data identities unchanged |
+| `authority-store convert`, `authority-store verify`, `authority-store cutover`, `authority-store show` | Authority conversion; I and settled evidence | `admin authority-store convert`, `admin authority-store verify`, `admin authority-store cutover`, `admin authority-store show` |
+| `bootstrap` | Installation inputs/destination, optional build | `instance bootstrap`; existing input contracts preserved |
+| `writer-preflight` | Configured writer proof; installed instance/configuration and proof inputs | `admin writer-preflight`; no inferred Job authorization |
+| `pool add-worker`, `pool compose-worker`, `pool upgrade-image` | Pool worker/profile/image; I, worker/profile IDs, image | Same names under `pool`; any historical Work binding remains a Job binding |
+| `pool transition-policy`, `pool policy-identity` | Pool policy generation; I, policy identity/O | Same names; no Job/Run reinterpretation |
+| `catalog list-projects`, `catalog list-teams`, `catalog show-project` | Project/team catalog; Authority, project UUID for show | Same names and IDs |
+| `catalog register-team`, `catalog register-project`, `catalog rename-project` | Team/project registration or rename; UUID and O | Same names and owner authorization |
+| `identity`, `--version`, `--help` (including delegated help) | Build/parser metadata; no item ID | Same names; target vocabulary and ID types in every help surface |
+
+Command and flag backward compatibility is **not required** (owner 2026-12-09).
+Remove old verbs/flags when the corresponding target ships; do not preserve a
+second ambiguous public Work/Job vocabulary. Wire/data compatibility **is
+required**: retained request documents and receipts keep their original parser-era
+operands and signatures for owning-API replay. Renaming flags must not rewrite
+those operands. Unknown legacy invocation can fail with the replacement command;
+it cannot silently reinterpret an old `--job` Run UUID as a Job identity.
+
+The common target entry selects `--instance I`; routine actions use `job VERB J`.
+Run/attempt recovery commands require explicit typed selectors and retain exact
+phase, operation, candidate and receipt pins. `job create --schedule` composes
+capture and first schedule with retained sub-operation identities; a crash after
+capture resumes that same J. `job close` must not silently convert cancellation
+or SATISFIED into DONE. No action in this table waives manual takeover, finality,
+independence, cessation, source, authentication or owner-approval gates.
+
+Host callers are part of the CLI follow-up: inventory and update
+`recovery/*/nominate.sh`, `recovery/*/rollout.sh` and `rollout.sh` alongside the
+new entry/help/runbook examples, including retained request-file handling. These
+host paths are absent from this admitted private tree and outside this design
+patch; the host owner supplies them to that implementation slice. Do not claim
+those scripts were changed or silently leave them invoking removed flags.
+Source-only build, test, qualification and worker-internal Python modules are
+not additional public command aliases; retain their contracts and update any
+calls into the installed dispatcher in the CLI slice.
 
 ## 16. Deployment and compatibility
 
@@ -2303,9 +2640,9 @@ contracts. Refuse unsupported versions without silent repair. Preserve operation
 signatures, immutable evidence and original attempt identities across migration;
 an upgrade cannot turn an unresolved old runtime into free capacity.
 
-Owner policy 2026-12-03 (Job store): upgrades move forward. The serving engine
+Owner policy 2026-12-03 (Run store): upgrades move forward. The serving engine
 (manager, status reads, publisher, TUI and owner commands) opens only the
-current Job store format. It refuses an older store unchanged and neither
+current Run store format. It refuses an older store unchanged and neither
 migrates on open nor reads older formats. For the immediately preceding format
 it names the converter; for an older one it says the converter requires that
 preceding format and to use the documented forward conversion for the store's
@@ -2331,8 +2668,8 @@ contracts.
 
 **DEP-4.** Rollout and authority cutover are explicit operational decisions.
 This v12 design neither prescribes the running v11 architecture nor authorizes
-a migration, backlog copy, deployment replacement or live execution. A v12 Job
-store is not a second source of truth for the same Work authorization.
+a migration, backlog copy, deployment replacement or live execution. A v12 Run
+store is not a second source of truth for the same Job authorization.
 
 ## 17. Conformance and verification
 
@@ -2349,19 +2686,19 @@ label simulated and live evidence accurately and reuse applicable accepted proof
 | Token return/handoff | Every normal role/resource handoff, including maintenance, waits for confirmed exact outgoing-container termination and settlement; done/output/detach/stop-request alone refuse; unknown/stale termination and surviving writers keep the hold; replay returns once without repeating effects |
 | Expiry | Still-live container cannot be replaced; exact stop and positive cessation precede reset/new acquisition; delayed launch, engine failure and unknown helpers remain held |
 | Renewal | Valid same-execution renewal is recorded once; competing expiry/renewal serialize; stale expiry cannot defeat a committed renewal; expired/revoked/stale/cross-execution renewal refuses; lost reply/replay does not extend twice |
-| Primary completion/recovery | Host preparation completes before one leased job container; exact Docker termination and durable execution status permit release with workspace preserved; result/access checks happen at later consumption, not as a release gate; zero maintenance/helper launches; restart reconciles the same lifecycle |
+| Primary completion/recovery | Host preparation completes before one leased run container; exact Docker termination and durable execution status permit release with workspace preserved; result/access checks happen at later consumption, not as a release gate; zero maintenance/helper launches; restart reconciles the same lifecycle |
 | Recovery | Manager restart at each selected external-effect cut preserves identities, unknowns and custody, with no duplicate container/provider dispatch |
 | Workspace/review | Writer and reviewer cannot overlap on mutable line; review binds exact retained checkpoint; changed bytes/identity refuse |
 | Context | Useful correction in a new container restores the qualified conversation and retained workspace after confirmed old-container shutdown; fresh execution/token identity, competing-use/wrong-profile refusal, failed-save visibility and credential exclusion remain proved |
 | Result | Partial/missing/malformed output cannot pass; byte custody survives ordinary cleanup; dead generations cannot publish as current |
-| Parallel Jobs | Actual independent concurrent admissions and progress; correct capacity/principal accounting; one held Job does not falsely succeed or corrupt another |
+| Parallel Runs | Actual independent concurrent admissions and progress; correct capacity/principal accounting; one held Run does not falsely succeed or corrupt another |
 | Review/delivery | Exact independent verdict and required test evidence, reviewed proposal handback, explicit accepted base for dependent work; no automatic mainline success |
 | Observation | Read-only status leaves state unchanged; stale/unknown, received commands and measured activity remain distinguishable |
 
 A passing subset supports only its named claim. A source audit cannot certify
 all dynamic paths; a fake provider cannot certify authentication or real session
 restoration; old candidate hashes do not prove current code. Pin exact candidate,
-commands, environment, results and limitations in the owning Work. Keep ordinary
+commands, environment, results and limitations in the owning Job. Keep ordinary
 verification focused, with sensible per-run termination and cleanup boundaries.
 
 
@@ -2410,7 +2747,7 @@ errors; a different passing subset does not substitute for that obligation.
 
 ## 18. Delivery boundary and change discipline
 
-V12 must deliver reliable parallel useful Jobs, Docker confinement and enforced
+V12 must deliver reliable parallel useful Runs, Docker confinement and enforced
 token exclusion, durable reviewed result collection, actionable failure/recovery,
 working context reuse through shutdown/restoration handoffs and an honest read-only
 monitor. Known work loss, duplicate
@@ -2424,14 +2761,14 @@ interfaces should allow extension without making unproved features delivery clai
 
 **Owner clarification 2026-10-22 — bounded native coordination versus generalized
 operator replacement.** The native v12 coordination workflow needed to prepare,
-execute, inspect and independently accept useful parallel Jobs is part of the
+execute, inspect and independently accept useful parallel Runs is part of the
 current v12 adoption target. The temporary v11-to-v12 preparation and result
 collection bridge is transitional, not the target workflow. "Generalized operator
 replacement" above means broader workflow, organizational and UI capabilities
 beyond that bounded path; it does not defer native v12 coordination itself.
 This supersedes any interpretation of that phrase that postpones the bounded
 native cutover. Use an explicit supported cutover preserving one coordination
-authority and existing Work/evidence; this requirement alone authorizes neither
+authority and existing Job/evidence; this requirement alone authorizes neither
 migration nor deployment. Minor polish and broader hardening must not become
 adoption gates; concrete correctness, isolation, recovery, attribution and
 false-success defects needed by the selected path remain blockers. Decision:
@@ -2443,9 +2780,9 @@ the mechanism was demonstrated, not disproved. Reconsider adoption only through
 a separately selected change with measured benefit and complete isolation/recovery
 proof. Historical retained/restored turnaround observations were separately timed,
 not a matched performance comparison. V12 does not require that optimization to
-deliver useful parallel Jobs or working context reuse.
+deliver useful parallel Runs or working context reuse.
 
-Translate code/spec gaps into bounded Jobs with exact ownership and acceptance.
+Translate code/spec gaps into bounded Runs with exact ownership and acceptance.
 First make a useful end-to-end path true, then extend it. Do not perfect speculative
 matrices while the integrated path is broken, and do not waive a concrete safety
 defect to call that path working. A spec review signs the specification; it does
@@ -2454,11 +2791,11 @@ not sign off implementation, deployments or historical experiments.
 ### Named verifier profiles — approved checkpoint 520cfe384a (2026-12-05)
 
 The approved [Python verifier design](PYTHON-VERIFIER-PROFILE.md) specifies the
-provider-independent `baton-python` revision 1 contract. New profile-aware Jobs
-MUST freeze explicit Job selection, then template default, then project default,
+provider-independent `baton-python` revision 1 contract. New profile-aware Runs
+MUST freeze explicit Run selection, then template default, then project default,
 including configuration identity, origin, immutable image/toolchain, environment,
 source context and limits. Unknown explicit selections MUST refuse without
-fallback. Historical unselected Jobs retain their original contracts.
+fallback. Historical unselected Runs retain their original contracts.
 
 Before each coding invocation (including corrections and MANUAL implementation),
 a separately identified, journalled base preflight MUST prepare and probe the
@@ -2484,11 +2821,11 @@ Deployment and live provider qualification remain separately selected operations
 Owner selection, 2026-09-26, resolves the first draft's open choices:
 
 1. **Primary four-step lifecycle (owner 2026-09-28).** Host preparation, one leased
-   job container, confirmed Docker termination, then durable execution status and
+   run container, confirmed Docker termination, then durable execution status and
    execution-gate release. No automatic maintenance/helper launch, normalization
    receipt or repair-generation chain. Permission errors preserve files and report
    failure; they are not evidence of a running writer. This supersedes earlier
-   blanket container-only mutation and mandatory post-job maintenance policies.
+   blanket container-only mutation and mandatory post-run maintenance policies.
 2. **Host enforcement and renewable permission.** The host grants, explicitly
    renews, revokes and enforces tokens using its trusted deadline authority. The
    inside-container manager can use the execution's granted token but cannot
@@ -2521,19 +2858,19 @@ in those records are not automatically requirements.
 
 | Source | Current rule carried here; superseded interpretation |
 | --- | --- |
-| [V12 owner decision history](../../work/records/2026/08/finding-v12-isolated-agent-workers/FINDING.md) | Python host, inside-worker provider code, one claimed execution, artifact-neutral control, pooled agents, stage gates, parallel Jobs; older Node-host, consent-container and core Git-aware designs are superseded |
+| [V12 owner decision history](../../work/records/2026/08/finding-v12-isolated-agent-workers/FINDING.md) | Python host, inside-worker provider code, one claimed execution, artifact-neutral control, pooled agents, stage gates, parallel Runs; older Node-host, consent-container and core Git-aware designs are superseded |
 | [Assignment contract](../../work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-assignment-state-machine/SPEC.md) | Full identity, monotonic generations, distinct owners and replay; transition-era v11 selectors are not the v12 design |
 | [Worker-control/manifests](../../work/records/2026/08/finding-v12-isolated-agent-workers/findings/finding-v12-worker-contract/findings/finding-worker-control-api-manifests/SPEC.md) | Read-only input pair, worker completion versus custody receipt, generic payload boundary; pre-claim consent wording is superseded by the later one-runtime ruling |
 | [Token-baton owner decision](../../work/records/2026/09/finding-v12-workspace-removal-outside-locks/OWNER-TOKEN-BATON-20260926.md) | Short DB transactions, exclusive resource ownership and mandatory Docker cessation on expiry; token polling, mere expiry and report-only liveness cannot supply this guarantee |
-| [Consolidated design owner decisions](../../work/records/2026/09/finding-v12-normative-design/FINDING.md) | September 28 primary four-step lifecycle supersedes mandatory maintenance preparation/normalization/retention/reset gates; host preparation, one leased job container, confirmed shutdown, execution status and release; later consumer output acceptance; explicit renewal only before expiry |
+| [Consolidated design owner decisions](../../work/records/2026/09/finding-v12-normative-design/FINDING.md) | September 28 primary four-step lifecycle supersedes mandatory maintenance preparation/normalization/retention/reset gates; host preparation, one leased run container, confirmed shutdown, execution status and release; later consumer output acceptance; explicit renewal only before expiry |
 | [Live-session detach and restoration evidence](../../work/records/2026/09/finding-v12-live-session-workspace-detach/FINDING.md) | Preserve independently accepted live-process detach/reattach and separate new-process restoration proofs; live-runtime handoff is deferred from v12, with no matched speed comparison or implicit production adoption |
 | [Container permission boundary](../../work/records/2026/09/finding-v12-container-is-the-agent-security-boundary/FINDING.md) | Broad tools inside confinement; per-command approval inside an accepted worker is superseded |
 | [Trusted identity ruling](../../work/records/2026/09/finding-v12-workspace-shared-identity/OWNER-TRUSTED-IDENTITY-20260917.md) | Deliberately configured UID/GID; automatic identity-probe lifecycle is superseded |
-| [Flat dossiers](../../work/records/2026/08/finding-v12-flat-dossier-storage/FINDING.md) | Stable record set; filesystem nesting as v12 Work hierarchy is superseded |
-| [Per-Job limits decision history](../../work/records/2026/09/finding-v12-per-job-budgets/FINDING.md) | Owner-selected per-invocation Job overrides and retained defaults; cumulative accounting and role pools deferred |
+| [Flat dossiers](../../work/records/2026/08/finding-v12-flat-dossier-storage/FINDING.md) | Stable record set; filesystem nesting as v12 Job hierarchy is superseded |
+| [Per-Run limits decision history](../../work/records/2026/09/finding-v12-per-job-budgets/FINDING.md) | Owner-selected per-invocation Run overrides and retained defaults; cumulative accounting and role pools deferred |
 | [Context design](../../work/records/2026/09/finding-v12-context-reuse-design/DESIGN.md) | Protected generations, actual provider qualification and serial use; proposed field names/layouts are not universal wire requirements |
 | [Required reuse](../../work/records/2026/08/finding-v12-isolated-agent-workers/OWNER-REQUIRED-REUSE-20260923.md) | Reuse required for v12, initial adoption allowed on fresh contexts; optional-reuse final-delivery reading superseded |
-| [Reviewed proposal handback](../../work/records/2026/09/finding-v12-initial-claude-worker-pool/OWNER-HANDOFF-PR-JOBS-2026-09-20T11-02-49Z.md) | Human/copilot integration is an ongoing selected workflow; mandatory automatic per-Job integration/singleton integrator superseded |
+| [Reviewed proposal handback](../../work/records/2026/09/finding-v12-initial-claude-worker-pool/OWNER-HANDOFF-PR-JOBS-2026-09-20T11-02-49Z.md) | Human/copilot integration is an ongoing selected workflow; mandatory automatic per-Run integration/singleton integrator superseded |
 | [Source/workspace boundary](../../work/records/2026/09/finding-v12-standalone-multi-job-pipeline/findings/finding-source-workspace-mounts/FINDING.md) | Exact nominated source mounted read-only, persistent private disk workspace, worker-owned format acquisition; mandatory host source-tree copy/hash superseded |
 | [Project agent policy](../../AGENTS.md) | Durable decisions, exact ownership, focused deterministic checks, continuity, independent acceptance and human Git ownership |
 
@@ -2557,11 +2894,11 @@ participation requirements and historical decisions retain their evidence basis.
 
 W386542 (2026-11-27), REC-6. An owner may explicitly select the exact answered implementation attempt, completion digest and candidate head for recovery on its original line. A destroyed runtime alone is insufficient. Establish exclusive writer cessation, exact reservation, generation, base checkpoint and unchanged measured output. Preserve the destroyed runtime observation. Reuse ordinary attribution, intake, publication, checkpoint and review. Interruption and replay must converge on one checkpoint and one review without another implementation turn. Uncertain evidence leaves the reservation held.
 
-### Same-Job failed implementation input — approved design cb715f3a
+### Same-Run failed implementation input — approved design cb715f3a
 
 An authenticated owner Start of implementation MAY recover the unique latest
 settled, sealed verification-failed producer pinned by that Start's prior episodes
-on the existing Job. This selects a fresh implementation attempt, not a successful
+on the existing Run. This selects a fresh implementation attempt, not a successful
 publication or a verification-only attempt. The complete contract and focused
 acceptance matrix are in [FAILED-IMPLEMENTATION-RECOVERY.md](FAILED-IMPLEMENTATION-RECOVERY.md).
 
@@ -2571,9 +2908,9 @@ historical checkpoint, exact failed head/tree, immutable custody and positive
 settlement. The source profile MUST prove clean exact correspondence, ancestry and
 durable retention of both object graphs before writable reuse. Foreign, dirty,
 missing or uncertain evidence refuses; no reset or replacement import is
-authorized. Owner D-n / Work 01O clarification (2026-12-09): the Git checkpoint/source
+authorized. Owner D-n / Job 01O clarification (2026-12-09): the Git checkpoint/source
 adapter accounts for exact sealed product exchange outputs and discards regenerable
-ignored bytecode before same-Job retry. Unknown ignored content still refuses by
+ignored bytecode before same-Run retry. Unknown ignored content still refuses by
 name. This narrowly selects bytecode removal during writer-excluded recovery, not
 blanket ignored-output cleanup. An already pending/refused Start resumes with its
 original operation identity. Filesystem and engine effects stay outside database
@@ -2598,24 +2935,24 @@ separate work.
 
 ### Admission drain and lossless stop — approved queue ruling
 
-**Owner ruling for 00W (2026-12).** The API assigns and durably stores the Job
+**Owner ruling for 00W (2026-12).** The API assigns and durably stores the Run
 ID at successful submission, whether the Scheduler is serving, draining or
-stopped. A retry with the same request and operands returns the same Job ID.
+stopped. A retry with the same request and operands returns the same Run ID.
 Clients submit, claim or report through the API according to role; scheduling
-is a consumer role. Drain gates first dispatch of newly queued Jobs; already
-underway Jobs can finish. Resume dispatches each eligible queued Job once.
+is a consumer role. Drain gates first dispatch of newly queued Runs; already
+underway Runs can finish. Resume dispatches each eligible queued Run once.
 This supersedes the earlier design wherever it queued only a creation request
-until resume. API authorization and existing Job pins are preserved; the
+until resume. API authorization and existing Run pins are preserved; the
 ruling grants a launcher no new privileges.
 
 [Admission drain](ADMISSION-DRAIN.md) defines separate request acceptance,
-Job submission and dispatch boundaries under that ruling. Submission completes
+Run submission and dispatch boundaries under that ruling. Submission completes
 during drain with its original identity and frozen source; the drain epoch,
-owned by the Job store, holds only the first dispatch of Jobs that have never
+owned by the Run store, holds only the first dispatch of Runs that have never
 reserved a worker, and the level-triggered scheduler dispatches each eligible
-queued Job exactly once after resume. Invalid requests refuse through existing
+queued Run exactly once after resume. Invalid requests refuse through existing
 validation; terminal refusals replay and leave the pending queue. Internal
-review, correction and integration episodes of an underway Job continue while
+review, correction and integration episodes of an underway Run continue while
 admission is drained.
 
 Execution stop is separate from admission drain. Safe stop requires positive
@@ -2639,3 +2976,93 @@ evidence, including refused turns. Size limits and incomplete capture must be
 visible. Side branches belong to the evidence and do not enlarge the selected
 delta. Display commit messages as quoted agent data. Never execute them or
 insert them into a worker-authored commit message.
+
+## 21. 01L implementation decomposition and acceptance
+
+This is the specification deliverable for existing Work `01L` (new vocabulary:
+Job 01L), revalidated against main `58c2f95c089bc522f1090dce0dbf6733074dacf9`.
+Independent design review and the owner's approval of these exact bytes precede
+any implementation assignment. This change implements no store, scheduler, CLI
+or UI behavior and selects no deployment. The short dated ruling record is
+[01L decisions](JOB-RUN-DECISIONS.md).
+
+### Revalidated gaps at the admitted base
+
+| Current owner/file (relative to `v12/python/`) | Confirmed gap and required change |
+| --- | --- |
+| `src/baton_v12/authority/nomination.py`: `reserve_work_job`, `work_selection` | One `work_job_selection` row and `selection_epoch=1`; preserve first-start replay and add separate ordered replacement selections/current acting ownership. |
+| `src/baton_v12/authority/prerequisites.py`, `src/baton_v12/job_manager/work_dependencies.py` | Edges already address the item; readiness must read the immutable satisfying-Run fact without changing edge identities. |
+| `src/baton_v12/job_manager/fresh_attempt.py`, `creation_requests.py`, `scheduler.py` | Fresh recovery and scheduling need explicit item-bound CAS replacement and exclusion through dispatch/publication/integration; a renamed command alone cannot supply it. |
+| `src/baton_v12/job_manager/job_archive.py`, `tools/job_archive_command.py` | Existing visibility is Run-addressed; add Job archive ownership, all-runs-ended eligibility and shared projection. Preserve historical flags/receipts. |
+| `tools/job_observation.py`, `job_status.py`, `job_viewer.py`, `job_tui.py` | Existing Run and Work wording/read paths need one Job projection and run history in detail. Do not duplicate interpretation in the TUI. |
+| `tools/stack_command.py` and delegated parsers in section 15 | Existing Work/Job/manager verbs have mixed nouns and selectors. Realign help, flags, examples and all callers without rewriting persisted requests. |
+
+### Bounded slices and file ownership
+
+Paths below are relative to `v12/`. A path belongs to only one active slice at
+a time. “After” is a required dependency, not a suggestion to run two writers on
+that file. New paths are explicitly labelled. Shared API exports, schema and
+test registries are serialized with their owning slice, never concurrently edited.
+Every slice retains deterministic logs, JSON accounting and exact source identity;
+new test modules belong to exactly one registry and group. Focused test IDs only
+under `python/TESTING.md`; slow unrelated end-to-end classes and whole-group runs
+are not implementation/review gates.
+
+| Slice and finite outcome | Exclusive file ownership | Acceptance and dependency |
+| --- | --- | --- |
+| S1 — durable Job/Run history and compatibility | `python/src/baton_v12/authority/{schema,nomination,store,api,session}.py`, new `python/src/baton_v12/authority/run_selection.py`; `python/src/baton_v12/job_manager/{schema,store,reading}.py`; `python/tools/{authority_conversion,job_store_conversion}.py`; `python/tests/authority/test_run_selection.py` (new), `python/tests/tools/test_job_store_conversion.py`, new `python/tests/tools/test_authority_conversion.py`; registry `python/tools/parallel_test.py` | After approved 01L. Prove old identity sets, receipt bytes/signatures and replay survive conversion; zero-run parked, one-run existing and proved linked recovery histories; reject ambiguous acting/order evidence. Read both selected and acting references and original first receipt; no dispatch added. |
+| S2 — explicit replacement acceptance and lineage | `python/src/baton_v12/authority/run_selection.py` and `nomination.py` transferred after S1; `python/src/baton_v12/job_manager/{creation_requests,request_acceptance,fresh_attempt,recovery_admission}.py`, new `python/src/baton_v12/job_manager/run_replacement.py`; `python/tests/authority/test_run_selection.py` transferred; new `python/tests/job_manager/test_run_replacement.py`; registry transferred after S1 | After S1. Two real callers expecting one predecessor elect one successor; exact/conflicting replay, lost reply and restart at reservation/election/binding cuts; accept with Scheduler stopped/draining; reject closed/foreign Job and changed acceptance. Original schedule always returns original Run. Record predecessor, original review base and retained head; failed reservation cannot dispatch. |
+| S3 — single acting Run, completion and recovery barriers | `python/src/baton_v12/job_manager/{scheduler,manager,submission,job_integration,successful_done,work_dependencies,owner_phase_start,publication_recovery,worker_inbox}.py`; `python/src/baton_v12/authority/{prerequisites,run_selection}.py` (latter transferred after S2); `python/tools/stage_execution.py`; new `python/tests/job_manager/test_run_replacement_dispatch.py`, existing `python/tests/tools/test_parked_work_nomination.py`; registry transferred | After S2. Exercise real owning APIs with deterministic engine/provider boundaries: old live/unknown/delayed launch and publication block successor; settle exact old generation before one launch; drain/resume; stale completion cannot satisfy item; integration-before/after-fence race retains finality. Prove inherited owner decisions/review rounds, fresh independent reviewer, separate workspace and preserved candidate provenance. DONE records satisfying Run and unblocks item edges once; unrelated Jobs progress. |
+| S4 — shared Job projection | `python/src/baton_v12/authority/read_snapshot.py`; `python/src/baton_v12/job_manager/{read_snapshot,work_views,project_views,projection}.py`; `python/tools/{job_observation,job_status}.py`; `python/tests/job_manager/{test_status,test_status_snapshot}.py`, `python/tests/tools/test_offline_job_status.py` | After S3. One row per Job with 0/1/many runs; correct selected/acting/barrier, inherited decisions and satisfying Run; stopped services, absent/stale evidence, unbound historical diagnostic view, all five closed outcomes. Pure reads have no scheduling/settlement effects. Expose archive field for S7, initially visible absent an explicit Job archive act. |
+| S5 — display wording in TUI/status/docs | `python/tools/{job_tui,job_viewer}.py`; `python/tests/tools/{test_job_tui,test_job_viewer}.py`; `docs/STACK.md`, `python/DEPLOYMENT.md`, `python/REVIEW-CYCLES.md`; presentation text in `python/tools/{job_observation,job_status}.py` transferred after S4 | After S4. Wide/narrow lists show stable Job IDs once, runs only in detail; closed outcomes one word; correct selection/search/filter across replacement and refresh; explain Run/attempt recovery without calling deployment an execution instance. Preserve read-only behavior and evidence wording; docs distinguish target behavior from still-undelivered slices. |
+| S6 — CLI verbs and all callers | `python/tools/{stack_command,stack,job_manager,work_command,work_show,work_annotations,prerequisite_command,disposition_command,dossier_command,job_archive_command,manual_job,owner_phase_start,owner_settlement,job_thread,worker_assignment,manual_takeover,start_withdrawal,design_approval_command,recover_answered,job_integration_command,credential_recovery,review_uncertainty,stopped_settlement,job_cancellation,recovery_decision,publication_decision,attempt_logs_command,attempt_diagnostics,admission_control,start_work,request_file}.py`; `python/tests/fixtures/command-entry-points.json`; `python/tests/tools/{test_command_refusals,test_absolute_instance,test_work_command,test_job_control_command}.py`; `python/COMMAND-REFUSALS.md`, `docs/STACK.md` transferred after S5 | After S3 and S5; archive verbs land only after S7 API. Inventory every section 15 leaf, help and selector. Job actions resolve exact J and pin revision; Run actions reject J in R slot and vice versa; cross-Authority, stale selection and changed replay refuse. Existing persisted operands remain readable/replayable through owners despite removed flags. Host owner updates `recovery/*/nominate.sh`, `recovery/*/rollout.sh`, `rollout.sh` as separately supplied exact paths before CLI rollout; they are not writable authority for this worker. |
+| S7 — Job archive/restore | New `python/src/baton_v12/authority/job_archive.py`; `python/src/baton_v12/authority/{schema,api,session,read_snapshot}.py` transferred after S1/S4; `python/src/baton_v12/job_manager/job_archive.py`; new `python/tests/authority/test_job_archive.py`; `python/tests/tools/test_terminal_job_archive.py`; registry transferred after S3 | After S3/S4, before S6 archive exposure. Authenticate Job-addressed operation; archive closed zero-run and all-ended multi-run Jobs; refuse open, live, uncertain, pending replacement/integration/ending cases. Exact replay/restart and close/replace/archive races. Restore leaves closure and every receipt unchanged; default/all/archived lists agree; historical per-Run flag never silently archives Job. |
+| S8 — joined consumer and conversion evidence | New `python/tests/tools/test_job_runs_workflow.py`, registry transferred after S7; `python/tests/tools/test_job_tui.py` transferred after S5; `docs/STACK.md` transferred after S6 | After S5/S6/S7. Deterministic worked 00H flow through installed source dispatcher, real stores, shared reader and TUI: held e91df7bc, one pending replacement during drain, safe dispatch, independent review history, satisfying S, dependent readiness, archive and restore. Prove identity/receipt sets before and after conversion and replay. No live qualification claimed. |
+
+Brace lists above enumerate exact files, not package-wide ownership. New test
+paths are planned, not added by this design Job. A slice needing an additional
+owner path must name it and serialize ownership before editing; no broad
+supervisor refactor or internal Python package rename is selected. S5 and S7 may
+proceed independently after S4 because their files are disjoint; S6 waits for
+both and consumes their reviewed APIs. Schema/export/registry handoffs remain
+serial even where other work can progress independently.
+
+### Existing backlog and release ordering
+
+**Sequencing decision for 00Q, 01F and 015:** retain these three existing Job
+identities and sequence their remaining implementation against this approved
+specification; do not absorb/delete them or create duplicate competing CLI/UI
+work. Approved 01L is their specification prerequisite. Their delivered pieces
+are reused, and any remaining work that overlaps S5, S6 or S7 is performed under
+the existing item's identity with that slice's exclusive ownership and acceptance.
+Before assigning one, read its then-current recorded scope, candidate and verdict
+and record the exact slice allocation; the admitted source contains no canonical
+records for these three, so this design does not invent their titles, completion
+or historical acceptance. Non-overlapping remaining outcomes keep their own
+acceptance. Joined S8 and public CLI rollout wait for all applicable remaining
+00Q/01F/015 outcomes; independent delivery does not require an artificial serial
+order among disjoint files. This is the dependency plan, not a claim that graph
+edges or assignments have already been changed.
+
+016 and 018 are already delivered per the owner. Reuse them as accepted inputs;
+do not reopen or reimplement them merely for terminology. Existing identities,
+review history and receipts remain. Host script updates and any deployment/data
+conversion are separate owner-selected operations after joined review; this
+specification is neither a live-run request nor approval to migrate.
+
+### Design-only verification
+
+`sh v12/python/verify-01l-design.sh` uses plain `python3 -B`, one worker, exact
+existing documentation/consistency test IDs and no prepared-interpreter resolver
+or frozen build. At this base the scans modules do not read DESIGN.md directly;
+the gate must say so rather than claim nonexistent DESIGN coverage. It includes
+existing documentation checks and registry consistency, then checks the new
+specification's local decision link and completeness of the CLI inventory against
+the maintained installed command inventory. These structural checks do not prove
+runtime semantics or replace independent substantive design review.
+
+Run on the final candidate only and retain the console log, JSON ledger with
+collected/executed IDs, measured duration, environment and before/after source
+identity. No test modules or expectations need changing for this spec patch.
+Reviewers review statically with targeted reproductions for concrete concerns;
+the recorded worker gate counts and is not routinely rerun.
