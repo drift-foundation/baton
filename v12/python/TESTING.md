@@ -1052,3 +1052,14 @@ collected/executed IDs, measured duration, interpreter and before/after source
 identity; retain the console log alongside it. Run the gate on the final
 candidate only and reuse its evidence for review. The selected individual IDs
 cover both touched test modules without selecting slow end-to-end classes.
+### Absolute owner instance selectors
+
+`sh v12/python/verify-absolute-instance.sh` uses plain worker `python3 -B`, one
+process and exact IDs in `tools-pure`, including all new tests and focused
+regressions from affected command modules. It does not require the prepared
+host venv or build a frozen distribution. Set `BATON_ABSOLUTE_INSTANCE_SUMMARY`
+to retain the ledger and adjacent source identities; retain the console log.
+The new `tests.tools.test_absolute_instance` is registered once in the parallel
+registry and in `tools-pure`. Run on the final candidate only. See
+[ABSOLUTE-INSTANCE.md](ABSOLUTE-INSTANCE.md) for the command inventory and the
+real versus simulated boundaries. Existing expectations are unchanged.

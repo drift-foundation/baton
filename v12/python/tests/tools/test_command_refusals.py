@@ -200,18 +200,37 @@ with mock.patch.object(job_manager, 'main', side_effect=ContractRefusal('refused
         self.refused((done.returncode, done.stdout, done.stderr), 'held manager lock')
 
     def test_start_phase_and_settle_attempt_dispatch_after_parsing(self):
+        from tests.tools import test_owner_phase_start as fixtures
         from tools import owner_phase_start, owner_settlement
+        fixture = fixtures.OwnerPhaseStart()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
         for verb, module, function, extra in (
             ('start-phase', owner_phase_start, 'start', []),
             ('settle-attempt', owner_settlement, 'settle', ['--attempt', 'attempt-a'])):
-            argv = ['manager', verb, '--instance', '/fixture', '--job', 'job-a', '--phase', 'implementation', '--operation', 'stable-operation', *extra]
+            argv = ['manager', verb, '--instance', fixture.places['instance'], '--job', 'job-a', '--phase', 'implementation', '--operation', 'stable-operation', *extra]
             with self.subTest(verb=verb), mock.patch.object(module, function, side_effect=refusal('precondition held')) as owner:
                 self.refused(self.invoke(argv), 'precondition held')
                 owner.assert_called_once()
+                self.assertEqual(owner.call_args.args[0], fixture.places['instance'])
             with mock.patch.object(module, function, return_value={'replay': True}) as owner:
                 for _ in range(2):
                     code, out, err = self.invoke(argv)
                     self.assertEqual((code, json.loads(out), err), (0, {'replay': True}, ''))
+                self.assertEqual(owner.call_count, 2)
+
+    def test_start_phase_and_settle_attempt_missing_instance_refused_before_dispatch(self):
+        import tempfile
+        from tools import owner_phase_start, owner_settlement
+        with tempfile.TemporaryDirectory(prefix='missing-owner-instance-') as directory:
+            selector = str(Path(directory, 'missing-instance.json'))
+            for verb, module, function, extra in (
+                ('start-phase', owner_phase_start, 'start', []),
+                ('settle-attempt', owner_settlement, 'settle', ['--attempt', 'attempt-a'])):
+                argv = ['manager', verb, '--instance', selector, '--job', 'job-a', '--phase', 'implementation', '--operation', 'stable-operation', *extra]
+                with self.subTest(verb=verb), mock.patch.object(module, function) as owner:
+                    self.refused(self.invoke(argv), 'there is no instance at ' + selector)
+                    owner.assert_not_called()
 
 
 class RealOwnerRefusals(CommandAssertions, unittest.TestCase):
