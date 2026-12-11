@@ -1818,6 +1818,7 @@ class TheFailureMatrix(Fixture):
         authority.bind_request(
             WORK, disposition_command._closure_request(
                 argparse_namespace(
+                    verb="close",
                     participant=OWNER, work=WORK, outcome="satisfying",
                     rationale="pilot delivered", proposal="proposal-1",
                     expect_candidate_digest=CANDIDATE), None),

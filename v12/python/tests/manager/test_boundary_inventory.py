@@ -18586,8 +18586,20 @@ class TheProjectionContractMatchesTheAuthorityItReads(BoundaryCase):
                     for piece in ast.walk(node):
                         if isinstance(piece, ast.Return) \
                                 and isinstance(piece.value, ast.Dict):
-                            return sorted(key.value
-                                          for key in piece.value.keys)
+                            # A conditional member is written as
+                            # `**({"k": ...} if ... else {})` (01B's
+                            # delivery_evidence); its keys are members too.
+                            names = []
+                            for key, value in zip(piece.value.keys,
+                                                  piece.value.values):
+                                if key is not None:
+                                    names.append(key.value)
+                                    continue
+                                for part in ast.walk(value):
+                                    if isinstance(part, ast.Dict):
+                                        names.extend(k.value for k in part.keys
+                                                     if k is not None)
+                            return sorted(names)
         raise AssertionError("the authority's projection was not found")
 
     def test_the_contract_names_exactly_what_the_authority_answers(self):

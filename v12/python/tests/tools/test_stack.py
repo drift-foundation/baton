@@ -2285,7 +2285,10 @@ class ValidIdleComposition(_stage_case.ServingCase if _stage_case else unittest.
         self.assertNotIn("ready:", stream.getvalue())
         # THE CHILD'S OWN REASON, carried out of its log rather than paraphrased.
         self.assertIn("did not stay up", str(raised.exception))
-        self.assertIn("ContractRefusal", str(raised.exception))
+        # Work 018: the child reports a refusal as one `refused:` line, not a
+        # ContractRefusal traceback.
+        self.assertIn("refused:", str(raised.exception))
+        self.assertNotIn("Traceback", str(raised.exception))
         self.assertIn("f" * 32, str(raised.exception))
         # And it never acknowledged, because it never composed.
         self.assertNotIn(stack.SERVING_ACKNOWLEDGEMENT,
