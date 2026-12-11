@@ -7,8 +7,8 @@ SETTLED instance, and not in the runtime. There is no downgrade, reverse
 conversion, dual writing or post-cutover restore: once the new engine accepts
 writes, schema 19 is authoritative.
 
-WHAT 18 -> 19 IS. One additive admission lineage table and the version stamp.
-Original MANUAL create receipts supply historical root lineage; original rows stay unchanged.
+WHAT 18 -> 19 IS. One additive Run lineage table and the version stamp.
+Original creation and recovery receipts supply lineage; original rows stay unchanged.
 No row is transformed, so the conversion is a consistent SQLite copy (the
 backup API copies pages, so every rowid -- and with it the journal order -- is
 the source's) followed by the lineage table and the stamp, in one transaction, in a

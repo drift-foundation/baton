@@ -17,6 +17,8 @@ from tools import parallel_test, source_identity
 
 # Exact ids: no whole logical group or slow end-to-end class selection.
 ids = [
+    'tests.authority.test_dossier.TheSchemaBoundaryIsClosedAndExplicit.test_this_build_speaks_the_version_that_carries_the_binding',
+    'tests.authority.test_work_messages.TheSchemaBoundaryIsExplicit.test_this_build_speaks_the_version_that_carries_the_message',
     'tests.authority.test_run_selection.RunSelection.test_original_start_replays_after_later_selection_without_reinterpretation',
     'tests.authority.test_run_selection.RunSelection.test_parked_has_no_run_and_session_read_is_read_only',
     'tests.authority.test_run_selection.RunSelection.test_reserved_selected_is_separate_from_acting_and_first_replays',
