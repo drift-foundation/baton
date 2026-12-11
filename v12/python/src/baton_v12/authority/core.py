@@ -82,7 +82,7 @@ GATE_KINDS = frozenset({GATE_QUIESCENCE, GATE_CONTRACT_RUNTIME,
 RELEASE_DISPOSITIONS = frozenset({"release", "recovered"})
 # The terminal outcomes a close may record.
 INTAKE_OUTCOMES = frozenset({"satisfying", "non-satisfying", "rejected",
-                             "cancelled"})
+                             "cancelled", "satisfied-elsewhere"})
 # The configured capabilities §7's actor column names.  Exported so a deployment
 # configures them from one list rather than from string literals scattered
 # across its setup.
@@ -1400,6 +1400,7 @@ class Core:
         return self._store.read_snapshot(lambda: self._projected(work_id))
 
     def _projected(self, work_id):
+        from . import satisfied_elsewhere
         work = self._work(work_id)
         fenced = read_rows(self._store._db, 'fenced_generation', columns=('generation', 'cause', 'reason'), equal=(('work_id', work_id),), order=('generation',)).fetchall()
         gate = None
@@ -1420,6 +1421,8 @@ class Core:
             "phase": work["phase"],
             "outcome": work["outcome"],
             "rationale": work["rationale"],
+            **({"delivery_evidence": satisfied_elsewhere.parse(work["rationale"], work_id)[1]}
+               if work["outcome"] == satisfied_elsewhere.OUTCOME else {}),
             "handler": work["handler"],
             "contract": work["contract"],
             # W16821: the scope is READ beside the route, never derived from
@@ -2797,6 +2800,9 @@ class Core:
         check_work_id(work_id)
         _text(outcome, "an outcome")
         _text(rationale, "a rationale")
+        if outcome == "satisfied-elsewhere":
+            from .satisfied_elsewhere import parse
+            parse(rationale, work_id)
         if expect is not ABSENT:
             expect = normalize_assignment(expect)
             # The cut-2 lesson: an identity is compared against the Work it

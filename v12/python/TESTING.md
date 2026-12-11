@@ -858,3 +858,20 @@ collected/executed counts and measured duration beside the console log. Prepared
 focused verification uses `just test-one tests.job_manager.test_status_snapshot
 tests.job_manager.test_status`. The selector-signature expectation adds the
 optional Job set; existing behavioral expectations are unchanged.
+
+
+### Work satisfied elsewhere
+
+`sh v12/python/verify-satisfied-elsewhere.sh` selects individual test IDs for
+owner delivery citations, closure replay/refusal, captured Work read/status,
+assignment settlement and unchanged reviewed-candidate dispositions. It uses
+ambient worker `python3`, installed dependencies and two child processes, real
+disposable stores and deterministic fixtures; no provider, engine or deployed
+instance is used. Set `BATON_SATISFIED_ELSEWHERE_SUMMARY` to retain the JSON
+ledger, collected/executed counts, duration and before/after source identities.
+Keep the console log with that ledger. Affected logical groups: `authority`,
+`job_manager`, `tools-pure`; this gate selects no whole group or slow end-to-end
+class. `tests.tools.test_satisfied_elsewhere` belongs once to the parallel
+registry and `tools-pure`. Prepared-interpreter verification uses `just test-one`
+with its individual new test IDs, on the final candidate only. Existing test
+expectations and existing disposition outcomes are unchanged.
