@@ -2231,13 +2231,15 @@ class ClaudeAgent:
             raise TaskRefusal(
                 "a provider turn's launch delivery is the document its caller "
                 "proved, or nothing at all")
-        scratch = self._scratch()
-        environments = self._child_environments(scratch)
         # `task` IS UNUSED WHEN A PROMPT IS SUPPLIED -- `_provider` reads it
         # only to compose the default one -- so `None` is passed deliberately
         # rather than a document this adapter would have to invent.
         held, self._seen = self._seen, seen
         try:
+            # Environment preparation and provider invocation must use the
+            # same proved launch, including its selected provider home.
+            scratch = self._scratch()
+            environments = self._child_environments(scratch)
             return self._provider(None, room, scratch,
                                   environments["provider"], prompt=prompt, outcomes=outcomes)
         finally:
