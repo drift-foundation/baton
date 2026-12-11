@@ -29,6 +29,7 @@ a Work already bound as this document binds it is left alone; a Work bound
 DIFFERENTLY is refused rather than rewritten, because a Job's line and target
 are not something a setup command may quietly move.
 """
+from tools import command_errors
 import argparse
 import contextlib
 import json
@@ -3786,7 +3787,7 @@ def _identity_of(command, runtime=None, distro=None):
 
 
 def main(argv=None, *, stream=sys.stdout, runner=None):
-    parser = argparse.ArgumentParser(
+    parser = command_errors.ArgumentParser(
         prog="bootstrap",
         description="Prepare the v12 stack's one-time deployment.")
     parser.add_argument("--inputs", required=True,
@@ -3922,7 +3923,7 @@ def main(argv=None, *, stream=sys.stdout, runner=None):
                   "configuration)", file=stream)
         return 0
     except BootstrapRefusal as refusal:
-        print("refused: " + str(refusal), file=stream)
+        command_errors.diagnostic("refused: " + str(refusal), file=stream)
         return 2
     except OSError as failure:
         # AN EXPECTED INSTALLATION FAILURE, ANSWERED HERE. `install` raises the
@@ -3940,7 +3941,7 @@ def main(argv=None, *, stream=sys.stdout, runner=None):
         # removed -- every effect is retained and named -- so a sentence
         # inviting an operator to read about removals describes a cleanup this
         # command does not perform.
-        print("refused: the installation could not finish ("
+        command_errors.diagnostic("refused: the installation could not finish ("
               + type(failure).__name__ + ": " + str(failure) + "). Nothing was "
               "deleted. See the cleanup messages above for every path this "
               "attempt left behind and what is known about each; anything this "

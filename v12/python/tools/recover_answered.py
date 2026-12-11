@@ -1,4 +1,5 @@
 """Select a particular completed implementation for host recovery by its manager."""
+from tools import command_errors
 from contextlib import ExitStack
 import argparse
 import json
@@ -14,7 +15,7 @@ from tools.manual_job import _owner_actor
 
 def main(argv, *, clock=None, stream=None):
     from tools.job_manager import _utc_clock
-    parser = argparse.ArgumentParser(prog="manager recover-answered", description=__doc__)
+    parser = command_errors.ArgumentParser(prog="manager recover-answered", description=__doc__)
     for name in ("instance", "job", "attempt", "manifest", "head"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--episode", type=int, required=True)

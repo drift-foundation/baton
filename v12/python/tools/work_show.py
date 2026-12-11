@@ -1,4 +1,5 @@
 """Read captured Work and its nomination without mutation."""
+from tools import command_errors
 import argparse
 import json
 from datetime import datetime, timezone
@@ -9,7 +10,7 @@ def main(argv):
     from baton_v12.authority import Authority
     from baton_v12.job_manager import JobStore, creation, creation_requests
     from tools import instance
-    parser = argparse.ArgumentParser(prog="work show")
+    parser = command_errors.ArgumentParser(prog="work show")
     parser.add_argument("--instance", required=True)
     parser.add_argument("--work", required=True)
     args = parser.parse_args(argv)

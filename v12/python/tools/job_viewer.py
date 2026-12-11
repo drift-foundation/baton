@@ -32,6 +32,7 @@ WHAT IT IS NOT, and each of these is a decision rather than an omission:
   moment it was observed. When it stops being refreshed, the view says so
   conspicuously rather than continuing to show numbers that were true once.
 """
+from tools import command_errors
 
 import argparse
 import datetime
@@ -686,7 +687,7 @@ def main(argv=None, *, stream=sys.stdout, source=None):
     is watchable and a retained export can never be shown over a newer durable
     fact. Without one, `--status` names a file to replay, as before.
     """
-    parser = argparse.ArgumentParser(
+    parser = command_errors.ArgumentParser(
         prog="job_viewer",
         description="Read-only view of submitted Jobs. Performs no act.")
     parser.add_argument("--status", required=source is None,
@@ -730,7 +731,7 @@ def main(argv=None, *, stream=sys.stdout, source=None):
             return render_detail(snapshot, taken.job, **timing)
         viewer.run(ticks=max(1, taken.ticks), render=render, stream=stream)
     except ViewerRefusal as refusal:
-        print("refused: " + str(refusal), file=stream)
+        command_errors.diagnostic("refused: " + str(refusal), file=stream)
         return 2
     return 0
 
@@ -743,13 +744,13 @@ def _drilled(viewer, taken, stream):
     following here and no second refresh.
     """
     if taken.job is None or taken.stage is None:
-        print("refused: --artifact needs --job and --stage, because an "
+        command_errors.diagnostic("refused: --artifact needs --job and --stage, because an "
               "artifact is selected by identity out of the snapshot rather "
               "than by a path", file=stream)
         return 2
     viewer.refresh()
     if not viewer.snapshot.connected:
-        print("refused: this snapshot could not be read ("
+        command_errors.diagnostic("refused: this snapshot could not be read ("
               + str(viewer.snapshot.failure) + ")", file=stream)
         return 2
     artifact = select_artifact(viewer.snapshot, taken.job, taken.stage,

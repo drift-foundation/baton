@@ -18,6 +18,7 @@ frozen except where the argv must be: `python3 -m tools.stack_command serve ...`
 and `<distro>/baton-v12-stack serve ...` reach the same code. That is what makes
 the bundle checkable without a second implementation to keep in step.
 """
+from tools import command_errors
 import argparse
 import os
 from pathlib import Path
@@ -346,7 +347,7 @@ def main(argv=None):
     # correctly.
     if argv and argv[0] in ("-V", "--version"):
         return _version()
-    parser = argparse.ArgumentParser(
+    parser = command_errors.ArgumentParser(
         prog=COMMAND, add_help=False,
         description="The deployed v12 stack: one command, several subcommands.")
     parser.add_argument("subcommand", nargs="?", choices=sorted(COMMANDS))
@@ -354,17 +355,23 @@ def main(argv=None):
         parser.print_help()
         print("\nEvery operand after the subcommand is that subcommand's own.",
               file=sys.stdout)
+        print("--debug before the subcommand enables unexpected-error tracebacks.", file=sys.stdout)
         print("--version (-V) says what this build is and needs nothing else.",
               file=sys.stdout)
         return 0
     subcommand, operands = argv[0], argv[1:]
     if subcommand not in COMMANDS:
-        print("refused: no subcommand named " + repr(subcommand)
+        command_errors.diagnostic("refused: no subcommand named " + repr(subcommand)
               + "; this command serves " + ", ".join(sorted(COMMANDS)),
               file=sys.stderr)
         return 2
     return COMMANDS[subcommand](operands)
 
 
+def cli(argv=None):
+    """Installed/source executable boundary; main remains the Python dispatcher."""
+    return command_errors.run(main, sys.argv[1:] if argv is None else argv)
+
+
 if __name__ == "__main__":                                  # pragma: no cover
-    raise SystemExit(main())
+    raise SystemExit(cli())

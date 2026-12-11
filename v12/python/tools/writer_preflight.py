@@ -1,4 +1,5 @@
 """Read-only qualification of an administrator-selected writer-trust manifest."""
+from tools import command_errors
 import argparse
 import json
 import subprocess
@@ -19,7 +20,7 @@ def run(argv, *, seconds=5):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = command_errors.ArgumentParser(description=__doc__)
     parser.add_argument('--configuration', required=True)
     args = parser.parse_args(argv)
     try:
@@ -31,6 +32,9 @@ def main(argv=None):
             adapter.writer_instance = instance
             result[instance] = writer_trust.Proof(adapter, config).observe(roots)
     except ContractRefusal as failure:
+        if command_errors.active():
+            command_errors.diagnostic('refused: ' + failure.message)
+            return 1
         print(json.dumps(dict(outcome='unknown', reason=failure.message)))
         return 1
     print(json.dumps(result, sort_keys=True))

@@ -14,6 +14,7 @@ installed-owner acts (the same authentication capture and prerequisites use);
 the reads open the store read-only and take no write lock on a deployment
 somebody is serving from.
 """
+from tools import command_errors
 import argparse
 import json
 import sys
@@ -44,7 +45,7 @@ def main(argv=None, *, stream=None):
     from baton_v12.authority.errors import Refusal
     from tools import instance, project_catalog
 
-    parser = argparse.ArgumentParser(prog="baton-v12-stack work", description=__doc__)
+    parser = command_errors.ArgumentParser(prog="baton-v12-stack work", description=__doc__)
     verbs = parser.add_subparsers(dest="verb", required=True)
 
     def shared(one, *, acting):
@@ -152,10 +153,10 @@ def main(argv=None, *, stream=None):
                      "tags": authority.work_tags(taken.work)["tags"]})
         return 0
     except Refusal as refusal:
-        print("refused: " + str(refusal), file=sys.stderr)
+        command_errors.diagnostic("refused: " + str(refusal), file=sys.stderr)
         return 2
     except OSError as failure:
-        print(f"refused: {type(failure).__name__}: {failure}", file=sys.stderr)
+        command_errors.diagnostic(f"refused: {type(failure).__name__}: {failure}", file=sys.stderr)
         return 2
 
 

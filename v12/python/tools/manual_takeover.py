@@ -1,4 +1,5 @@
 """Authenticated takeover, serialized with the serving manager's dispatch."""
+from tools import command_errors
 import argparse
 from contextlib import ExitStack
 import json
@@ -86,7 +87,7 @@ def answer_requests(jobs, control, *, clock):
 
 def main(argv, *, clock=None, stream=None):
     from tools.job_manager import _utc_clock
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = command_errors.ArgumentParser(description=__doc__)
     for name in ('instance', 'job', 'operation'):
         parser.add_argument('--' + name, required=True)
     args = parser.parse_args(argv)

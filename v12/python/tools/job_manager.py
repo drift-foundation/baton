@@ -32,6 +32,7 @@ canonical act against the persisted Job/stage intent instead, and a control
 store holding somebody else's offer under this store's derived identity refuses
 rather than being adopted or projected.
 """
+from tools import command_errors
 
 import importlib
 from pathlib import Path
@@ -1678,7 +1679,7 @@ def main(argv, *, clock=None, stream=None):
     if argv and argv[0] in publication_decision.COMMANDS:
         return publication_decision.main(argv, clock=clock, stream=stream)
 
-    parser = argparse.ArgumentParser(
+    parser = command_errors.ArgumentParser(
         prog="job_manager",
         description="Submit Jobs to the v12 Job manager, read its status, or "
                     "run its control loop. Instance-addressed commands: "
@@ -1965,7 +1966,7 @@ def main(argv, *, clock=None, stream=None):
     try:
         return taken.run(taken, clock or _utc_clock(), stream if stream is not None else sys.stdout)
     except ImplementationWorkerRequired as refusal:
-        print(f"refused: {refusal}", file=sys.stderr)
+        command_errors.diagnostic(f"refused: {refusal}", file=sys.stderr)
         return 1
 
 

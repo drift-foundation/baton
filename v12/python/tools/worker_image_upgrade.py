@@ -1,4 +1,5 @@
 """Replace one stopped instance worker's immutable image, preserving attempt history."""
+from tools import command_errors
 from contextlib import ExitStack
 from copy import deepcopy
 import hashlib
@@ -282,7 +283,7 @@ def run(args, stream):
         return 0
     except (pool.PoolRefusal, runtime_upgrade.UpgradeRefusal, instance.InstanceRefusal, stack.StackRefusal,
             installed_worker.Unreadable, ContractRefusal, OSError, ValueError) as error:
-        print("refused: " + str(error), file=stream)
+        command_errors.diagnostic("refused: " + str(error), file=stream)
         return 2
 
 

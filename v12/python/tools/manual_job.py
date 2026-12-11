@@ -1,4 +1,5 @@
 """Instance-addressed operator decisions for owner-paced Jobs."""
+from tools import command_errors
 import argparse
 import json
 import os
@@ -93,7 +94,7 @@ def _owner_actor(selector, selector_path):
 def main(argv, *, clock=None, stream=None):
     from tools.job_manager import _read, _utc_clock
 
-    parser = argparse.ArgumentParser(prog="manager", description=__doc__)
+    parser = command_errors.ArgumentParser(prog="manager", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for command in COMMANDS:
         sub = commands.add_parser(command)

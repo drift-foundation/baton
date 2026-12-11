@@ -41,6 +41,7 @@ one. It reads no repository file, opens no Job or control store, and starts
 nothing. The read verbs take the read-only authority handle, so asking a
 serving deployment what it carries takes no write lock on it.
 """
+from tools import command_errors
 import argparse
 import json
 import sys
@@ -62,7 +63,7 @@ def _say(value):
 
 
 def _refused(message):
-    print("refused: " + message, file=sys.stderr)
+    command_errors.diagnostic("refused: " + message, file=sys.stderr)
     return 2
 
 
@@ -322,7 +323,7 @@ def main(argv=None):
                             "tag-work", "untag-work", "tags", "upgrade-display-ids"):
         from tools import work_annotations
         return work_annotations.main(argv)
-    parser = argparse.ArgumentParser(
+    parser = command_errors.ArgumentParser(
         prog="baton-v12-stack work",
         description="This deployment's Work labels: plain cross-cutting "
                     "values carried by a Work. A label is one opaque key, "

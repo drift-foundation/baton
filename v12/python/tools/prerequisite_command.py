@@ -3,6 +3,7 @@
 Generate and retain a UUIDv4 request before dispatch. Retry the same operands and
 request after interruption. Reads neither nominate nor schedule Work.
 """
+from tools import command_errors
 import argparse
 import json
 import sys
@@ -14,7 +15,7 @@ from tools import instance, project_catalog, manual_job
 
 def main(argv, *, stream=None):
     from tools.job_manager import _utc_clock
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = command_errors.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     prerequisite = commands.add_parser('prerequisite').add_subparsers(dest='action', required=True)
     add = prerequisite.add_parser('add')

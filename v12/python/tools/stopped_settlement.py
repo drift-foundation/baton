@@ -1,4 +1,5 @@
 """Instance-addressed retained failure settlement; no serving composition."""
+from tools import command_errors
 import argparse
 import hashlib
 from contextlib import ExitStack
@@ -297,7 +298,7 @@ def execute(command, selector_path, *, document=None, job_id=None, stage_id=None
 
 
 def main(argv, *, clock=None, stream=None):
-    parser = argparse.ArgumentParser(prog="manager settlement")
+    parser = command_errors.ArgumentParser(prog="manager settlement")
     parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("--instance", required=True, help="installed instance.json selector")
     parser.add_argument("--document", help="exact request emitted by preview")

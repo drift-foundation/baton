@@ -28,6 +28,7 @@ retry prints the same receipt; a different commit or candidate for a Job that
 already has one is refused, as is a candidate that is not the Job's accepted,
 retained and importable candidate, or a commit whose tree is not that candidate's.
 """
+from tools import command_errors
 import argparse
 import json
 import sys
@@ -44,7 +45,7 @@ def main(argv, *, clock=None, stream=None):
     from tools.job_manager import _utc_clock
     from tools.manual_job import _owner_actor
 
-    parser = argparse.ArgumentParser(prog="manager record-integration", description=__doc__,
+    parser = command_errors.ArgumentParser(prog="manager record-integration", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("--instance", required=True, help="the installed instance.json selector")

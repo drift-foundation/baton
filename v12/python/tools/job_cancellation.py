@@ -14,6 +14,7 @@ exactly when an operator needs it. The Job store's own journal serialises the
 request: the same Job and reason replay one committed record, another reason
 collides, and the serving ticks interleave with it by the database's lock.
 """
+from tools import command_errors
 import argparse
 import hashlib
 from contextlib import ExitStack
@@ -109,7 +110,7 @@ def execute(command, selector_path, *, job_id, reason=None, clock=None):
 
 
 def main(argv, *, clock=None, stream=None):
-    parser = argparse.ArgumentParser(prog="manager cancellation")
+    parser = command_errors.ArgumentParser(prog="manager cancellation")
     parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("--instance", required=True,
                         help="installed instance.json selector")

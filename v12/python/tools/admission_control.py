@@ -1,4 +1,5 @@
 """Installed owner controls and read-only drain status."""
+from tools import command_errors
 from pathlib import Path
 import argparse
 import json
@@ -17,7 +18,7 @@ COMMANDS = ("drain-admissions", "resume-admissions", "drain-status", "prepare-st
 def main(argv, *, stream=None, clock=None):
     from tools.job_manager import _utc_clock
     from tools.fresh_attempt_ports import InstanceOwnership, instance_identity, DeploymentBinding
-    parser = argparse.ArgumentParser(prog="manager")
+    parser = command_errors.ArgumentParser(prog="manager")
     parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("worker_id", nargs="?")
     parser.add_argument("--instance", required=True)
@@ -108,7 +109,7 @@ def main(argv, *, stream=None, clock=None):
         print(json.dumps(result, sort_keys=True), file=stream)
         return 0
     except (Refusal, ContractRefusal, OSError, ValueError, instance.InstanceRefusal) as exc:
-        print("refused: " + str(exc), file=stream)
+        command_errors.diagnostic("refused: " + str(exc), file=stream)
         return 2
 
 

@@ -41,6 +41,7 @@ honest capture state, the writer's own word where there is one, and `declaration
 saying whether that word was readable at all -- so "nobody has said anything"
 and "the writer said nothing" are distinguishable at a glance.
 """
+from tools import command_errors
 
 import argparse
 import json
@@ -158,7 +159,7 @@ def _pending(found):
 
 def main(argv=None, *, stream=None):
     stream = sys.stdout if stream is None else stream
-    parser = argparse.ArgumentParser(
+    parser = command_errors.ArgumentParser(
         prog="baton-v12-stack logs",
         description="Read one attempt's retained raw output. Opens no store "
                     "and reaches no engine.")
@@ -209,7 +210,7 @@ def main(argv=None, *, stream=None):
         # can produce names a stream that is not one of the six, a room this
         # manager did not make, or an operand out of range -- each actionable
         # as it stands.
-        print("refused: " + refusal.message, file=sys.stderr)
+        command_errors.diagnostic("refused: " + refusal.message, file=sys.stderr)
         return 2
 
 

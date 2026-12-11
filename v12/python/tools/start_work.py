@@ -1,4 +1,5 @@
 """Installed owner interface for nominating one captured Work."""
+from tools import command_errors
 import argparse
 from baton_v12.authority import Authority
 from baton_v12.contracts import ContractRefusal
@@ -10,7 +11,7 @@ def main(argv, *, clock=None, stream=None):
         from tools import job_manager
         return job_manager.main(["--store", "unused", "--incarnation", "help", "--authority-uuid", "0" * 32,
                                  "start-work", "--help"], clock=clock, stream=stream)
-    parser = argparse.ArgumentParser(prog="manager start-work", add_help=False)
+    parser = command_errors.ArgumentParser(prog="manager start-work", add_help=False)
     parser.add_argument("--instance", required=True)
     parser.add_argument("--work", required=True)
     args, rest = parser.parse_known_args(argv)

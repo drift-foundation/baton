@@ -1,4 +1,5 @@
 """Read main, post notes or rulings, or answer a request while services run or are stopped."""
+from tools import command_errors
 import argparse
 import json
 import sys
@@ -12,7 +13,7 @@ def main(argv=None, *, clock=None, stream=None):
     from tools.job_manager import _utc_clock
     from tools.manual_job import _owner_actor
 
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = command_errors.ArgumentParser(description=__doc__)
     parser.add_argument("action", nargs="?", default="read", choices=("read", "note", "ruling", "withdraw", "answer"))
     parser.add_argument("--instance", required=True)
     parser.add_argument("--job", required=True)

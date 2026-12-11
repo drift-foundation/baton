@@ -64,6 +64,7 @@ destination the way an installation does -- `nominated_source` and
 `workspace_storage` are named by the document you supply, and are proved to be
 real and outside the checkout by the accepted validator.
 """
+from tools import command_errors
 import argparse
 import json
 import os
@@ -1224,7 +1225,7 @@ def compose(place, *, into, stream=sys.stdout, admit_into_pool=False,
 
 
 def main(argv=None, *, stream=sys.stdout):
-    parser = argparse.ArgumentParser(
+    parser = command_errors.ArgumentParser(
         prog="pool",
         description="Compose a worker document for an installed instance, "
                     "or admit one into its pool.")
@@ -1386,7 +1387,7 @@ def main(argv=None, *, stream=sys.stdout):
         admit(taken.deployment, read_worker(taken.worker), stream=stream)
         return 0
     except PoolRefusal as refusal:
-        print("refused: " + str(refusal), file=stream)
+        command_errors.diagnostic("refused: " + str(refusal), file=stream)
         return 2
 
 

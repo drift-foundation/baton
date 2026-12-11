@@ -1,4 +1,5 @@
 """Authenticated, replay-safe owner reassignment of one safely settled Job role."""
+from tools import command_errors
 import argparse
 import json
 import sys
@@ -56,7 +57,7 @@ def reassign(selector_path, *, job_id, role, worker_id, expected_worker_id, oper
 
 def main(argv, *, clock=None, stream=None):
     from tools.job_manager import _utc_clock
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = command_errors.ArgumentParser(description=__doc__)
     for name in ('instance', 'job', 'role', 'worker', 'expected-worker', 'operation'):
         parser.add_argument('--' + name, required=True)
     args = parser.parse_args(argv)
