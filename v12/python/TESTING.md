@@ -121,7 +121,7 @@ checked mechanically before every run:
 | `manager-engine` | the serial Docker engine gates (builds images, starts containers) |
 | `scans` | the whole-universe inventories: boundary_inventory, dependencies, contracts_inventory, text_sweep, source_boundary |
 | `tools-pure` | `tests/tools` except `tools-packaged` and the two dogfood engine gates (which are in `manager-engine`) |
-| `tools-packaged` | test_packaging, test_packaged_creation: examine a BUILT bundle |
+| `tools-packaged` | test_packaging, test_packaged_creation, test_packaged_conversion: examine a BUILT bundle |
 | `supervised` | test_runtime_deadline_engine, run only through its reviewed supervisor |
 
 Execution registries are separate and also complete: every module is in exactly
@@ -944,3 +944,30 @@ in the parallel registry and belongs to `tools-pure`. Prepared verification uses
 `just test-one` with each individual ID from that module. Run the gate and these
 IDs on the final candidate only; retain the evidence for static review instead
 of routinely rerunning the gate. See [WORK-THREAD-DELIVERY.md](WORK-THREAD-DELIVERY.md).
+
+### Converter identity in source and frozen builds
+
+`sh v12/python/verify-convert-source.sh` selects individual test IDs from
+`tests.tools.test_job_store_conversion` (`tools-pure`), including ConverterIdentity
+and the conversion regressions. It uses plain `python3 -B` and installed worker
+dependencies, with one worker and disposable local stores. It does not resolve
+the prepared venv or build a frozen distribution. Set
+`BATON_CONVERT_SOURCE_SUMMARY` to retain its JSON ledger and adjacent before/after
+source identities; retain the console log alongside them. Run on the final
+candidate only; do not routinely rerun this gate during review.
+
+`sh v12/python/verify-convert-frozen.sh` is a separate host/release qualification
+gate using the prepared interpreter and a fresh build selected through
+`BATON_V12_STACK_DISTRO`. Build that distro on the host with `just build` first.
+It selects the two individual IDs in `tests.tools.test_packaged_conversion`,
+registered once in the parallel registry and only in `tools-packaged`. Missing
+bundle or identity fails. Set `BATON_CONVERT_FROZEN_SUMMARY` to retain equivalent
+evidence. The actual frozen command converts, replays and cuts over with no
+checkout environment; the isolated source fixture supplies verification's status
+reader while exercising real row, receipt and access validation. Neither gate
+uses a live engine/provider or changes existing test expectations.
+
+Packaging captures the SHA-256 of the converter source in the build stamp,
+including dirty/no-Git source. Frozen conversion requires that exact digest;
+source conversion hashes its current file and ignores stale stamps. Missing or
+malformed identity refuses before touching conversion outputs.

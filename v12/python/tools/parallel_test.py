@@ -658,6 +658,7 @@ PARALLEL_MODULES = ("tests.tools.test_command_refusals",
     "tests.tools.test_operator_verification_view",
     "tests.tools.test_private_verifier_host",
     "tests.tools.test_packaged_creation",
+    "tests.tools.test_packaged_conversion",
     "tests.tools.test_pool",
     "tests.tools.test_retry_task_lineage",
     "tests.tools.test_startup_prerequisites",
@@ -860,7 +861,8 @@ GROUP_MODULES = {
               "tests.manager.test_source_boundary"),
     # The cases that examine a BUILT bundle and refuse to stand in for one.
     "tools-packaged": ("tests.tools.test_packaging",
-                       "tests.tools.test_packaged_creation"),
+                       "tests.tools.test_packaged_creation",
+                       "tests.tools.test_packaged_conversion"),
 }
 GROUP_PACKAGES = {"tests.authority": "authority",
                   "tests.job_manager": "job_manager",
