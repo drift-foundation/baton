@@ -1991,6 +1991,20 @@ class ConciseIndexStatus(Case):
                     session.key('open')
                     self.assertIn(marker, self.text(session, rows=30, columns=columns))
 
+    def test_a_closed_work_shows_its_one_word_outcome(self):
+        # Owner 2026-12-11: a closed Work never shows its absent phase ("NONE")
+        # or "NOMINATED" for a Job it once had; it shows one outcome word.
+        cases = {"satisfying": "DONE", "satisfied-elsewhere": "SATISFIED", "cancelled": "CANCELLED",
+                 "rejected": "REJECTED", "non-satisfying": "UNSATISFIED", "unheard-of": "CLOSED"}
+        for outcome, word in cases.items():
+            for job_id in (None, "job-1"):
+                with self.subTest(outcome=outcome, job_id=job_id):
+                    record = dict(work_id="W9", status="closed", phase=None, outcome=outcome, job_id=job_id)
+                    self.assertEqual(job_observation.index_status(record, {"kind": "work"}), (word, ""))
+                    self.assertNotIn(" ", word)
+        open_parked = dict(work_id="W9", status="open", phase="parked", outcome=None)
+        self.assertEqual(job_observation.index_status(open_parked, {"kind": "work"})[0], "PARKED")
+
     def test_parked_prerequisite_and_nomination_variants(self):
         from baton_v12.job_manager import project_views, work_views
         variants = [({}, 'PARKED'),

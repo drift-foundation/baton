@@ -1784,10 +1784,19 @@ def tui_job_headline(headline):
     return headline.upper().replace("IN PROGRESS", "PROGRESS")
 
 
+# Closing outcome -> the one index word a closed Work shows (owner, 2026-12-11).
+CLOSED_WORK_WORDS = {"satisfying": "DONE", "satisfied-elsewhere": "SATISFIED",
+                     "cancelled": "CANCELLED", "rejected": "REJECTED",
+                     "non-satisfying": "UNSATISFIED"}
+
+
 def index_status(record, observed):
     """Index words only; preserve full observations and explanations for detail."""
     if observed.get("kind") == "work" and record.get("phase") == "parked":
         return "PARKED", ""
+    if observed.get("kind") == "work" and record.get("status") == "closed":
+        # One word per closing outcome (owner, 2026-12-11), never the absent phase.
+        return CLOSED_WORK_WORDS.get(record.get("outcome"), "CLOSED"), ""
     if observed.get("kind") == "work":
         return "NOMINATED" if record.get("job_id") else str(record.get("phase", "unknown")).upper(), ""
     headline = observed["headline"]
