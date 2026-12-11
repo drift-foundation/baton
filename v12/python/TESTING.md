@@ -837,3 +837,24 @@ The full managed module validates sudoers syntax with real `visudo`. A worker
 without `/usr/sbin/visudo` may select an extracted distribution binary through
 absolute `BATON_V12_TEST_VISUDO` (and its library search path if needed). Missing
 validator remains a failure, never a skip or a simulated syntax acceptance.
+
+
+### Operation-local status snapshots
+
+`sh v12/python/verify-status-snapshot.sh` runs the exact collected IDs for the
+snapshot regressions, shared status/TUI modules, one offline installed read,
+and exact live-reclaim, nominated-Work admission, recovery-sweep and
+managed-preparation adoption, integration representation and unreadable-deferral
+regressions, plus supplied task readers, completed-review views and closure with
+unused integration handles. Capacity
+reads are checked as plain built-in documents on both live and detached stores.
+It uses worker Python, two workers, real disposable stores and deterministic
+provider/engine fixtures. It selects no whole logical group or live service.
+Affected groups are `job_manager`, `tools-pure`, `authority`, `manager-pure` and
+`integration`. The new `tests.job_manager.test_status_snapshot` module belongs
+once to the parallel registry and to `job_manager`.
+Set `BATON_STATUS_SNAPSHOT_SUMMARY` to retain the JSON ledger, source identities,
+collected/executed counts and measured duration beside the console log. Prepared
+focused verification uses `just test-one tests.job_manager.test_status_snapshot
+tests.job_manager.test_status`. The selector-signature expectation adds the
+optional Job set; existing behavioral expectations are unchanged.

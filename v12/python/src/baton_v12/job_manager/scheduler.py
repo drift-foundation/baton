@@ -6,6 +6,8 @@ capacity before the Worker Manager is asked to issue an offer.  Runtime,
 offer, claim, output and cleanup state remain owned by the Worker Manager.
 """
 
+from ..records import read_rows
+
 import json
 
 from ..contracts import ContractRefusal, canonical_text, digest
@@ -196,9 +198,7 @@ def _principals(principals, workers):
 
 
 def active_generation(store):
-    row = store._connection.execute(
-        "SELECT * FROM pool_generations ORDER BY generation DESC LIMIT 1"
-    ).fetchone()
+    row = read_rows(store._connection, 'pool_generations', order=('-generation',), limit=1).fetchone()
     return dict(row) if row is not None else None
 
 
@@ -241,9 +241,7 @@ def pool_workers(store, generation=None):
         if active is None:
             return []
         generation = active["generation"]
-    return [dict(row) for row in store._connection.execute(
-        "SELECT * FROM pool_workers WHERE generation = ? ORDER BY worker_id",
-        (generation,))]
+    return [dict(row) for row in read_rows(store._connection, 'pool_workers', equal=(('generation', generation),), order=('worker_id',))]
 
 
 def _required_workers(store):
@@ -366,7 +364,27 @@ def _generation_document(row):
              "activated_at")}
 
 
+def _snapshot_allocations(store, equal=()):
+    from ..records import Records
+    connection = store._connection
+    if not isinstance(connection, Records):
+        return None
+    if 'status_allocations' not in connection.tables:
+        generations = {row['generation']: row for row in read_rows(connection, 'pool_generations')}
+        workers = {(row['generation'], row['worker_id']): row for row in read_rows(connection, 'pool_workers')}
+        connection.tables['status_allocations'] = [dict(row, variant=generations[row['generation']]['variant'],
+            separation_class=generations[row['generation']]['separation_class'], generation_digest=generations[row['generation']]['digest'],
+            worker_profile_name=workers[row['generation'], row['worker_id']]['profile_name'],
+            worker_profile_digest=workers[row['generation'], row['worker_id']]['profile_digest'])
+            for row in read_rows(connection, 'stage_allocations')
+            if row['generation'] in generations and (row['generation'], row['worker_id']) in workers]
+    return [dict(row) for row in read_rows(connection, 'status_allocations', equal=equal, order=('reserved_at', 'assignment_id'))]
+
+
 def allocation_rows(store, stage_id=None):
+    rows = _snapshot_allocations(store, () if stage_id is None else (('stage_id', stage_id),))
+    if rows is not None:
+        return rows
     sql = ("SELECT allocation.*, generation.variant, "
            "generation.separation_class, generation.digest AS generation_digest, "
            "worker.profile_name AS worker_profile_name, "
@@ -384,6 +402,9 @@ def allocation_rows(store, stage_id=None):
 
 
 def allocation_of(store, assignment_id):
+    rows = _snapshot_allocations(store, (('assignment_id', assignment_id),))
+    if rows is not None:
+        return rows[0] if rows else None
     row = store._connection.execute(
         "SELECT allocation.*, generation.variant, "
         "generation.separation_class, generation.digest AS generation_digest, "
@@ -399,9 +420,7 @@ def allocation_of(store, assignment_id):
 
 
 def allocation_refusal_of(store, assignment_id):
-    row = store._connection.execute(
-        "SELECT state, refusal FROM operations WHERE operation_id = ?",
-        ("allocation.reserve:" + assignment_id,)).fetchone()
+    row = read_rows(store._connection, 'operations', columns=('state', 'refusal'), equal=(('operation_id', 'allocation.reserve:' + assignment_id),)).fetchone()
     return (None if row is None or row["state"] != "refused"
             else json.loads(row["refusal"]))
 
@@ -1001,6 +1020,24 @@ class PooledManagerOperations:
                         f"{name_value(resolved[row['participant']])}; "
                         f"attachment refuses before any stage operation "
                         f"rather than acting for another principal")
+
+    def for_snapshot(self, snapshot):
+        from copy import copy
+        result = copy(self)
+        result.store = snapshot['store']
+        # A pool shares one control owner. Reuse its detached records across
+        # worker capabilities instead of loading once per worker.
+        controls = {}
+        result.workers = {}
+        for key, worker in self.workers.items():
+            prepare = getattr(worker, 'for_snapshot', None)
+            control = getattr(worker, 'control', None)
+            if control is not None:
+                from ..worker_manager.read_snapshot import load
+                if id(control) not in controls:
+                    controls[id(control)] = load(control, snapshot['store'], all_records=getattr(snapshot['store'], '_status_all_jobs', True))
+            result.workers[key] = prepare(snapshot, control=controls.get(id(control))) if prepare else worker
+        return result
 
     def _any(self):
         """Any attached worker, for an answer that is not stage-specific.

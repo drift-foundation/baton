@@ -1,4 +1,6 @@
 """Durable owner settlement requests and exact attributable receipts."""
+
+from ..records import read_rows
 import json
 
 from ..contracts import digest
@@ -29,8 +31,7 @@ def replay(store, operands, actor, binding):
 def cessation_proofs(store):
     """Summarize only committed settlement receipts within the status read snapshot."""
     # The primary-key prefix bounds this status read even on a large journal.
-    rows = store._connection.execute("SELECT result FROM operations WHERE operation_id GLOB ? AND kind=? AND state='committed'",
-                                     (KIND + ':*', KIND))
+    rows = read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', KIND), ('state', 'committed'),), glob=(('operation_id', KIND + ':*'),))
     proofs = {}
     for row in rows:
         result = json.loads(row['result'])
@@ -66,7 +67,7 @@ def request_answer(store, request):
 
 
 def queued(store):
-    rows = store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (QUEUE,))
+    rows = read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', QUEUE), ('state', 'committed'),), order=('rowid',))
     return [request for row in rows for request in [json.loads(row['result'])] if request_answer(store, request) is None]
 
 

@@ -11,6 +11,8 @@ request under the same identity is refused before any Job exists; a refused
 request asked again with identical operands is queued again. A recorded UUID
 retains its original intent even when the request was refused.
 """
+
+from ..records import read_rows
 import json
 
 from ..contracts import ContractRefusal, canonical_text, digest
@@ -51,8 +53,7 @@ def _current(store, row):
     result["acceptance"] = dict(schema="baton.v12.request-accepted/1", request_id=row["request_id"],
                                 job_id=row["job_id"], request_digest=row["request_digest"],
                                 authority_uuid=store.authority_uuid, at=row["recorded_at"])
-    holds = [json.loads(item[0]) for item in store._connection.execute(
-        "SELECT result FROM operations WHERE kind='template_job.request-hold' AND state='committed' AND json_extract(result, '$.job_id')=? ORDER BY rowid DESC LIMIT 1", (row["job_id"],))]
+    holds = [json.loads(item[0]) for item in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', 'template_job.request-hold'), ('state', 'committed'), ('result.job_id', row['job_id']),), order=('-rowid',), limit=1)]
     result["source"] = json.loads(row["document"]).get("source")
     result["hold"] = holds[0] if holds and row["state"] == "pending" else None
     return result
@@ -71,7 +72,7 @@ def hold(store, held, *, code, message):
 
 
 def _row(connection, job_id):
-    return connection.execute("SELECT * FROM creation_requests WHERE job_id=?", (job_id,)).fetchone()
+    return read_rows(connection, 'creation_requests', equal=(('job_id', job_id),)).fetchone()
 
 
 def _place(place):
@@ -175,8 +176,7 @@ def status(store, job_id):
 
 def pending(store):
     """Every request the serving manager has not answered, oldest first."""
-    return [dict(_current(store, row), **json.loads(row["document"])) for row in store._connection.execute(
-        "SELECT * FROM creation_requests WHERE state='pending' ORDER BY recorded_at, request_id")]
+    return [dict(_current(store, row), **json.loads(row["document"])) for row in read_rows(store._connection, 'creation_requests', equal=(('state', 'pending'),), order=('recorded_at', 'request_id'))]
 
 
 def has_pending(store):

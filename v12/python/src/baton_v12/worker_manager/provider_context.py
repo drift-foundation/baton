@@ -7,6 +7,8 @@ Candidate execution requires a bounded grant; production requires retained
 qualification evidence and independent acceptance.
 """
 
+from ..records import read_rows
+
 import json
 import os
 import re
@@ -582,7 +584,7 @@ def _pins(value):
 
 def _history(control, context_id=None):
     # Only this owner reads its journal family. Refusals never advance the head.
-    rows = control._connection.execute("SELECT operation_id FROM operations WHERE kind = ? ORDER BY rowid", (TRANSITION_KIND,)).fetchall()
+    rows = read_rows(control._connection, 'operations', columns=('operation_id',), equal=(('kind', TRANSITION_KIND),), order=('rowid',)).fetchall()
     histories = {}
     for row_id in rows:
         row = control.operation_record(row_id["operation_id"])

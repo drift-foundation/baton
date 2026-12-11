@@ -25,6 +25,8 @@ answers the same question about a scheduler's acts. One store's identity is
 not another store's, however identical the serialization looks.
 """
 
+from ..records import read_rows
+
 import contextlib
 import json
 import os
@@ -695,7 +697,8 @@ class JobStore:
         # of everything below, so a caller got the driver's vocabulary for a
         # condition DB-6 names a typed refusal. `holds_transaction` is the one
         # place that answers it.
-        if self.holds_transaction():
+        from ..records import Records
+        if isinstance(self._connection, Records) or self.holds_transaction():
             yield self
             return
         connection = self._connection
@@ -937,9 +940,7 @@ class JobStore:
 
     def _operation_row(self, operation_id):
         """THE ONE CROSSING out of the journal table."""
-        record = self._connection.execute(
-            "SELECT * FROM operations WHERE operation_id = ?",
-            (operation_id,)).fetchone()
+        record = read_rows(self._connection, 'operations', equal=(('operation_id', operation_id),)).fetchone()
         if record is None:
             return None
         return boundaries.row(record, "a persisted job operation",

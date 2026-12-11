@@ -4,6 +4,8 @@ The installed composition owns instance exclusion. These transactions own the
 admission/withdrawal decision across connections; no external owner is called
 inside them. Incomplete reconciliation retains the effective pending Start.
 """
+
+from ..records import read_rows
 import json
 
 from ..contracts import ContractRefusal, digest
@@ -27,7 +29,7 @@ def target_operation(job_id, caller):
 
 
 def withdrawal_of(store, operation):
-    for row in store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed'", (INTENT,)):
+    for row in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', INTENT), ('state', 'committed'),)):
         intent = json.loads(row['result'])
         if intent['start_operation'] == operation:
             return record(store, intent['operation_id']) or intent
@@ -212,7 +214,7 @@ def views(store, job_id):
         if withdrawal and withdrawal['state'] == 'withdrawal-pending' and holds:
             withdrawal = holds[-1]
         answers = []
-        for row in store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed'", (start.QUEUE,)):
+        for row in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', start.QUEUE), ('state', 'committed'),)):
             request = json.loads(row['result'])
             if target_operation(request['operands']['job_id'], request['operands']['operation_id']) == selection['operation_id']:
                 answer = start.request_answer(store, request)
@@ -262,7 +264,7 @@ def request_answer(store, request):
 
 def queued(store):
     import json
-    rows = store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (QUEUE,))
+    rows = read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', QUEUE), ('state', 'committed'),), order=('rowid',))
     return [request for row in rows for request in [json.loads(row['result'])]
             if store.operation_record(request['request_id'] + ':answer') is None]
 

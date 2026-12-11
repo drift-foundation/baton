@@ -4,6 +4,8 @@ The trusted host authenticates the installed owner before minting _Owner. Python
 bootstrap access is trusted, like Authority itself; a participant name or an
 actor document supplied by a command is never an owner capability.
 """
+
+from ..records import read_documents as read_rows
 from dataclasses import dataclass
 import json
 from uuid import UUID
@@ -51,15 +53,15 @@ def _name(value):
 def _present(core):
     # An old schema-7 read-only store has no catalog. Writable open adds these
     # independent tables; it changes no old columns, signatures or receipts.
-    return core._store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='catalog_project'") is not None
+    return read_rows(core._store._db, 'sqlite_master', columns=('name',), equal=(('type', 'table'), ('name', 'catalog_project'),)).fetchone() is not None
 
 
 def teams(core):
-    return core._store.all("SELECT * FROM catalog_team ORDER BY team_uuid") if _present(core) else []
+    return read_rows(core._store._db, 'catalog_team', order=('team_uuid',)).fetchall() if _present(core) else []
 
 
 def projects(core):
-    return core._store.all("SELECT * FROM catalog_project ORDER BY project_uuid") if _present(core) else []
+    return read_rows(core._store._db, 'catalog_project', order=('project_uuid',)).fetchall() if _present(core) else []
 
 
 def project(core, project_uuid):

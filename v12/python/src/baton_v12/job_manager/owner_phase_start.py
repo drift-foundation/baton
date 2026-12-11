@@ -4,6 +4,8 @@ The installed entry point holds the instance execution guard while preparing
 custody. The Job journal reserves the selection before any cross-owner effect;
 that reservation closes ordinary scheduling until admission completes.
 """
+
+from ..records import read_rows
 from ..contracts import ContractRefusal, digest
 from ..worker_manager import boundaries
 from . import episodes, job_control, main_thread, submission
@@ -315,7 +317,7 @@ def request_answer(store, request):
 
 def queued(store):
     import json
-    rows = store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (QUEUE,))
+    rows = read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', QUEUE), ('state', 'committed'),), order=('rowid',))
     return [request for row in rows for request in [json.loads(row['result'])]
             if store.operation_record(request['request_id'] + ':answer') is None]
 

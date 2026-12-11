@@ -32,6 +32,8 @@ placeholder values for them here would put a fact in an operator's hands that
 nothing produced.
 """
 
+from ..records import read_rows
+
 import json
 
 from ..contracts import ContractRefusal
@@ -72,9 +74,7 @@ _RUNNING = {"design": "running", "design-review": "reviewing", "research": "runn
 def receipt_rows(store):
     return [boundaries.row(record, "a persisted receipt",
                            schema.RECEIPT_COLUMNS)
-            for record in store._connection.execute(
-                "SELECT * FROM receipts ORDER BY stage_id, episode, act"
-            ).fetchall()]
+            for record in read_rows(store._connection, 'receipts', order=('stage_id', 'episode', 'act')).fetchall()]
 
 
 def receipts_of(store, stage_id, episode):
@@ -89,9 +89,7 @@ def receipts_of(store, stage_id, episode):
     return {record["act"]: record for record in
             [boundaries.row(entry, "a persisted receipt",
                             schema.RECEIPT_COLUMNS)
-             for entry in store._connection.execute(
-                 "SELECT * FROM receipts WHERE stage_id = ? AND episode = ? "
-                 "ORDER BY act", (stage_id, episode)).fetchall()]}
+             for entry in read_rows(store._connection, 'receipts', equal=(('stage_id', stage_id), ('episode', episode),), order=('act',)).fetchall()]}
 
 
 def replaceable(entry):
@@ -479,7 +477,7 @@ def _ending_owed(entry):
     return type(observed.get("output")) is dict
 
 
-def materialized(store, stages=None):
+def materialized(store, stages=None, *, job_ids=None):
     """Every JOB-OWNED row a derivation composes, read at ONE moment.
 
     W319114. WHY THIS IS A SEPARATE FUNCTION AND WHY IT TAKES NO
@@ -501,11 +499,10 @@ def materialized(store, stages=None):
     that has no handle on the Worker Manager cannot reach it however it is
     edited later. `stage_states` acquires the observations AFTER this returns.
 
-    WHAT IS INSIDE IS THIS DATABASE AND BOUNDED VALIDATION, which is what
-    DB-1 permits: `submission`, `episodes`, `ending`, `scheduler` and
-    `integration_capacity` reads of the store already given, each still
-    through its own owner's public reader, plus the `boundaries` row checks
-    those readers perform in memory. No filesystem, no engine, no callback.
+    The store boundary loads raw records with bounded set queries. Owner
+    readers then validate those detached records without SQL, filesystem,
+    engine or external callbacks. The validation rules are the same rules
+    used by live transactional readers.
 
     AN EARLIER COHERENT MOMENT IS NOT AN OMISSION. A submission that commits
     after this view is taken is absent from it WHOLE -- its Job, its stages
@@ -514,8 +511,9 @@ def materialized(store, stages=None):
     its stages, a stage reported without its Job, or an episode reported
     beside another episode's receipts.
 
-    `stages` is the caller's own row set, unchanged in meaning: it is still
-    whatever rows were handed in, and only the remaining tables are read.
+    `stages` is the caller's own row set, unchanged in meaning. Selected
+    Jobs include their execution phases; related ancestors are available for
+    provenance but do not appear as additional rendered Jobs.
     """
     from .integration_capacity import failed_integration_of
     from .publication_execution import execution_gate as publication_gate
@@ -523,6 +521,8 @@ def materialized(store, stages=None):
     from . import same_job_recovery
 
     from . import verification_profiles, creation, project_views, manual, main_thread, owner_phase_start, start_withdrawal, owner_settlement, job_archive, manual_takeover, owner_closure, work_dependencies, successful_done
+    from .read_snapshot import load
+    store = load(store, job_ids)
     with store.read_snapshot():
         manual_jobs = manual.snapshot_in(store._connection, store._now())
         selections = {phase["execution_job_id"]: dict(job_id=job["job_id"], phase=phase["phase"], state=phase["state"],
@@ -653,7 +653,7 @@ def materialized(store, stages=None):
         grouped = {job["job_id"]: [] for job in jobs}
         for stage in rows:
             grouped.setdefault(stage["job_id"], []).append(stage)
-        return {"closures": {job["job_id"]: owner_closure.receipt_in(store._connection, job["job_id"]) for job in jobs},
+        return {"store": store, "closures": {job["job_id"]: owner_closure.receipt_in(store._connection, job["job_id"]) for job in jobs},
                 "takeovers": {job["job_id"]: manual_takeover.receipt_of(store, job["job_id"]) for job in jobs},
                 "archives": job_archive.states(store), "jobs": jobs, "stages": rows, "owned": owned, "manual_jobs": manual_jobs,
                 "project_bindings": {job["job_id"]: project_views.binding(store, job["job_id"]) for job in jobs},
@@ -787,6 +787,7 @@ def stage_states(store, operations, stages=None, snapshot=None):
     _observing_outside_a_boundary(store, "a stage-state derivation")
     snapshot = (snapshot if snapshot is not None
                 else materialized(store, stages))
+    store = snapshot["store"]
     held = {}
     for stage_id, owned in snapshot["owned"].items():
         live = owned["episode"]
@@ -1060,9 +1061,7 @@ def _settled_acts(store, stage_id, live):
     # reason `deferral_of` gives: an evidence surface must not take the
     # projection down with it.
     try:
-        held = store._connection.execute(
-            "SELECT DISTINCT episode FROM deferrals WHERE stage_id = ? "
-            "AND act = 'conclude'", (stage_id,)).fetchall()
+        held = read_rows(store._connection, 'deferrals', columns=('episode',), equal=(('stage_id', stage_id), ('act', 'conclude'),), distinct=True).fetchall()
     except Exception:                                        # noqa: BLE001
         return settled
     for row in held:
@@ -1105,9 +1104,7 @@ def deferral_of(store, stage_id, settled=()):
     # that pass exists for. The episode travels on each entry, so an operator
     # can still tell which attempt a reason belongs to.
     try:
-        found = store._connection.execute(
-            "SELECT * FROM deferrals WHERE stage_id = ?",
-            (stage_id,)).fetchall()
+        found = read_rows(store._connection, 'deferrals', equal=(('stage_id', stage_id),)).fetchall()
     except Exception as failure:                             # noqa: BLE001
         # AN EVIDENCE SURFACE MUST NOT TAKE THE PROJECTION DOWN. This is the
         # reason an act has not happened; a reader that raised because it could
@@ -1153,7 +1150,7 @@ def deferral_of(store, stage_id, settled=()):
             for one in sorted(held, key=lambda one: (one["episode"],
                                                        one["act"]))]
 
-def status(store, operations, *, observed_at):
+def status(store, operations, *, observed_at, job_ids=None):
     """The read-only status document, versioned and whole.
 
     ONE DOCUMENT FOR EVERY SUBMISSION IN THE STORE, because an operator asking
@@ -1181,7 +1178,11 @@ def status(store, operations, *, observed_at):
     # too is what makes the refusal precede the materialization rather than
     # follow a read whose answer would be thrown away.
     _observing_outside_a_boundary(store, "a status document")
-    snapshot = materialized(store)
+    snapshot = materialized(store, job_ids=job_ids)
+    store = snapshot["store"]
+    prepare = getattr(operations, "for_snapshot", None)
+    if prepare is not None:
+        operations = prepare(snapshot)
     held = stage_states(store, operations, snapshot=snapshot)
     jobs = []
     for job in snapshot["jobs"]:
@@ -1289,6 +1290,9 @@ def status(store, operations, *, observed_at):
         job["archived"] = bool(receipt and receipt["archived"])
         if receipt:
             job["archive_receipt"] = receipt
+    selected = getattr(store, '_status_selected_jobs', None)
+    if selected is not None:
+        jobs = [job for job in jobs if job['job_id'] in selected]
     return documents.status(
         schema=version, observed_at=observed_at,
         incarnation=store.incarnation,

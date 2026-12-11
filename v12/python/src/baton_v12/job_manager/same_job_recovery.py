@@ -3,6 +3,8 @@
 The journal is append-only. An old successor reservation is retained, but a
 separate binding retires its dispatch identity and selects the original Job.
 """
+
+from ..records import read_rows
 from datetime import datetime, timedelta
 
 from ..contracts import digest
@@ -21,8 +23,7 @@ def of_decision(store, decision_id, *, intent=False):
 
 def intents(store):
     import json
-    return [json.loads(row['result']) for row in store._connection.execute(
-        "SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (INTENT,))]
+    return [json.loads(row['result']) for row in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', INTENT), ('state', 'committed'),), order=('rowid',))]
 
 
 def records(store, job_id):
@@ -47,7 +48,7 @@ def key(store, job_id):
 def retired(store, job_id):
     import json
     return any(json.loads(row['result']).get('retired_job_id') == job_id for row in
-        store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed'", (INTENT,)))
+        read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', INTENT), ('state', 'committed'),)))
 
 
 def require_dispatch(store, job_id):

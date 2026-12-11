@@ -34,6 +34,8 @@ row. A duplicate abandonment notice cannot mint a second offer for the same
 reason, in whatever order it arrives.
 """
 
+from ..records import read_rows
+
 from ..contracts import ContractRefusal, digest
 from ..contracts.errors import name_value
 from ..worker_manager import boundaries
@@ -136,16 +138,12 @@ def episodes_of(store, stage_id):
     boundaries.identity(stage_id, "a stage id")
     return [boundaries.row(record, "a persisted stage episode",
                            schema.EPISODE_COLUMNS)
-            for record in store._connection.execute(
-                "SELECT * FROM episodes WHERE stage_id = ? ORDER BY episode",
-                (stage_id,)).fetchall()]
+            for record in read_rows(store._connection, 'episodes', equal=(('stage_id', stage_id),), order=('episode',)).fetchall()]
 
 
 def episode_of(store, stage_id, episode):
     boundaries.identity(stage_id, "a stage id")
-    found = store._connection.execute(
-        "SELECT * FROM episodes WHERE stage_id = ? AND episode = ?",
-        (stage_id, episode)).fetchone()
+    found = read_rows(store._connection, 'episodes', equal=(('stage_id', stage_id), ('episode', episode),)).fetchone()
     if found is None:
         return None
     return boundaries.row(found, "a persisted stage episode",
@@ -160,9 +158,7 @@ def live_of(store, stage_id):
     replacement is opened, and it is how the sweep knows a replacement is owed.
     """
     boundaries.identity(stage_id, "a stage id")
-    found = store._connection.execute(
-        "SELECT * FROM episodes WHERE stage_id = ? AND ended_state IS NULL",
-        (stage_id,)).fetchall()
+    found = read_rows(store._connection, 'episodes', equal=(('stage_id', stage_id),), null=('ended_state',)).fetchall()
     if not found:
         return None
     if len(found) > 1:
@@ -187,8 +183,7 @@ def episode_by_offer(store, offer_id):
     consumer's resynchronization fail on somebody else's row.
     """
     boundaries.identity(offer_id, "an offer id")
-    found = store._connection.execute(
-        "SELECT * FROM episodes WHERE offer_id = ?", (offer_id,)).fetchone()
+    found = read_rows(store._connection, 'episodes', equal=(('offer_id', offer_id),)).fetchone()
     if found is None:
         return None
     return boundaries.row(found, "a persisted stage episode",

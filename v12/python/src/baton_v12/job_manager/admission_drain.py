@@ -4,6 +4,8 @@ Admission is owned by Authority. These independent controls serialize with
 the scheduler in the Job journal. No control deletes storage or settles a
 runtime. Unknown evidence never supplies a safety answer.
 """
+
+from ..records import read_rows
 import json
 import os
 import threading
@@ -32,7 +34,7 @@ def _owner(store, owner):
 
 
 def _records(connection, kind):
-    return [json.loads(row[0]) for row in connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (kind,))]
+    return [json.loads(row[0]) for row in read_rows(connection, 'operations', columns=('result',), equal=(('kind', kind), ('state', 'committed'),), order=('rowid',))]
 
 
 def execution_state(store):
@@ -326,7 +328,7 @@ def reopen_worker(store, owner, *, operation_id, worker_id):
 
 def outstanding_bindings(store, worker_id=None):
     from . import owner_closure, job_integration, successful_done
-    rows = store._connection.execute("SELECT * FROM role_assignments ORDER BY job_id, role").fetchall()
+    rows = read_rows(store._connection, 'role_assignments', order=('job_id', 'role')).fetchall()
     result = []
     for row in rows:
         if worker_id is not None and row["worker_id"] != worker_id:
@@ -573,7 +575,8 @@ def safety(store, control):
 
 
 def revision(store):
-    return store._connection.execute("SELECT COALESCE(MAX(rowid), 0) FROM operations").fetchone()[0]
+    row = read_rows(store._connection, 'operations', columns=('rowid',), order=('-rowid',), limit=1).fetchone()
+    return row[0] if row else 0
 
 
 def worker_safety(store, control, worker_id):
@@ -663,7 +666,7 @@ def report(store, control, authority, instance_id, *, target=None, authority_sto
     pending = request_acceptance.pending(store)
     observations = {row["request_id"]: row for row in _records(store._connection, recovery_admission.HOLD)}
     recovery = [dict(row, status=observations.get(row["operation_id"])) for row in recovery_admission.pending(store)]
-    workers = sorted({row[0] for row in store._connection.execute("SELECT DISTINCT worker_id FROM pool_workers")})
+    workers = sorted({row[0] for row in read_rows(store._connection, 'pool_workers', columns=('worker_id',), distinct=True)})
     return dict(instance_id=instance_id, observed_at=store._now(), drain=drain,
                 stop=execution_state(store), pending_stops=pending_stops(store), safety=safety(store, control),
                 lossless_stop_history=_records(store._connection, LOSSLESS_KIND),

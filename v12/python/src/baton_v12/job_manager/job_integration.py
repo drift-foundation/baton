@@ -38,7 +38,7 @@ def accepted_candidate(store, job_id, operations, control):
         _refuse('owner Start is pending; wait for its new outcome')
     from . import start_withdrawal
     start_withdrawal.require_fresh_integration(store, job_id)
-    snapshot = projection.materialized(store)
+    snapshot = projection.materialized(store, job_ids=[job_id])
     job = next((row for row in snapshot["jobs"] if row["job_id"] == job_id), None)
     if job is None:
         manual = store._connection.execute("SELECT 1 FROM manual_jobs WHERE job_id=?", (job_id,)).fetchone()

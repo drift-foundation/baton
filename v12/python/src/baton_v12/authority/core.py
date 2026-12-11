@@ -28,6 +28,9 @@ replay of somebody else's result, and that is only true if the text rides the
 signature.
 """
 
+from ..records import read_documents as read_rows
+
+
 import json
 from datetime import datetime, timezone
 
@@ -464,9 +467,7 @@ class Core:
         WOULD be authorized under now rather than what it was performed under
         -- which is the one thing a history is for.
         """
-        row = self._store.get(
-            "SELECT * FROM authorization_decision WHERE act = ? AND act_id = ?",
-            act, str(act_id))
+        row = read_rows(self._store._db, 'authorization_decision', equal=(('act', act), ('act_id', str(act_id)),)).fetchone()
         if row is None:
             return None
         return {"endpoint": row["endpoint"], "principal": row["principal_id"],
@@ -810,8 +811,7 @@ class Core:
         honest than a decision row with invented operands in it.
         """
         check_work_id(work_id)
-        row = self._store.get(
-            "SELECT * FROM work_creation WHERE work_id = ?", work_id)
+        row = read_rows(self._store._db, 'work_creation', equal=(('work_id', work_id),)).fetchone()
         if row is None:
             return None
         return {"work_id": row["work_id"],
@@ -1122,9 +1122,7 @@ class Core:
         to distinguish "no labels" from "no such member" would be reading the
         projection's shape instead of the Work's facts.
         """
-        return [row["label"] for row in self._store.all(
-            "SELECT label FROM work_label WHERE work_id = ? ORDER BY label",
-            self._work(work_id)["work_id"])]
+        return [row["label"] for row in read_rows(self._store._db, 'work_label', columns=('label',), equal=(('work_id', self._work(work_id)['work_id']),), order=('label',)).fetchall()]
 
     def _add_label(self, work_id, label, *, act_id, act_kind, at=None):
         """Add one canonical label inside the caller's transaction.
@@ -1328,11 +1326,10 @@ class Core:
     def _matching(self, wanted, unwanted):
         """Both halves decided from ONE read view -- see `read_snapshot`."""
         held = {}
-        for row in self._store.all("SELECT work_id, label FROM work_label"):
+        for row in read_rows(self._store._db, 'work_label', columns=('work_id', 'label')).fetchall():
             held.setdefault(row["work_id"], set()).add(row["label"])
         return sorted(
-            row["work_id"] for row in self._store.all(
-                "SELECT work_id FROM work")
+            row["work_id"] for row in read_rows(self._store._db, 'work', columns=('work_id',)).fetchall()
             if set(wanted) <= held.get(row["work_id"], set())
             and not (set(unwanted) & held.get(row["work_id"], set())))
 
@@ -1369,7 +1366,7 @@ class Core:
 
     def _work(self, work_id):
         check_work_id(work_id)
-        row = self._store.get("SELECT * FROM work WHERE work_id = ?", work_id)
+        row = read_rows(self._store._db, 'work', equal=(('work_id', work_id),)).fetchone()
         if row is None:
             raise Refusal(f"no such Work {name_of(work_id)}")
         return row
@@ -1404,9 +1401,7 @@ class Core:
 
     def _projected(self, work_id):
         work = self._work(work_id)
-        fenced = self._store.all(
-            "SELECT generation, cause, reason FROM fenced_generation WHERE "
-            "work_id = ? ORDER BY generation", work_id)
+        fenced = read_rows(self._store._db, 'fenced_generation', columns=('generation', 'cause', 'reason'), equal=(('work_id', work_id),), order=('generation',)).fetchall()
         gate = None
         if work["gate"] is not None:
             parsed = parse_gate(work["gate"])
@@ -2452,8 +2447,7 @@ class Core:
 
     def proposal(self, proposal_id):
         check_opaque_id(proposal_id, "a proposal id")
-        row = self._store.get(
-            "SELECT * FROM proposal WHERE proposal_id = ?", proposal_id)
+        row = read_rows(self._store._db, 'proposal', equal=(('proposal_id', proposal_id),)).fetchone()
         if row is None:
             raise Refusal("no such proposal")
         return {"proposal_id": row["proposal_id"],
@@ -2509,16 +2503,12 @@ class Core:
 
     def receipts(self, proposal_id):
         check_opaque_id(proposal_id, "a proposal id")
-        return [self._receipt_document(row) for row in self._store.all(
-            "SELECT * FROM receipt WHERE proposal_id = ? "
-            "ORDER BY recorded_at, kind", proposal_id)]
+        return [self._receipt_document(row) for row in read_rows(self._store._db, 'receipt', equal=(('proposal_id', proposal_id),), order=('recorded_at', 'kind')).fetchall()]
 
     def receipt(self, proposal_id, kind):
         check_opaque_id(proposal_id, "a proposal id")
         _text(kind, "a receipt kind")
-        row = self._store.get(
-            "SELECT * FROM receipt WHERE proposal_id = ? AND kind = ?",
-            proposal_id, kind)
+        row = read_rows(self._store._db, 'receipt', equal=(('proposal_id', proposal_id), ('kind', kind),)).fetchone()
         return None if row is None else self._receipt_document(row)
 
     def _require_capability(self, actor, capability, what, *, scope):

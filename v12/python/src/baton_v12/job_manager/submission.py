@@ -14,6 +14,8 @@ recorded under ANOTHER submission is refused durably, because the conflict is
 a fact about the store rather than a transient condition a retry could clear.
 """
 
+from ..records import read_rows
+
 import json
 
 from ..contracts import ContractRefusal
@@ -367,16 +369,12 @@ def _stage(connection, store, job_id, ordinal, stage, recorded_at):
 def submission_rows(store):
     return [boundaries.row(record, "a persisted submission",
                            schema.SUBMISSION_COLUMNS)
-            for record in store._connection.execute(
-                "SELECT * FROM submissions ORDER BY recorded_at, "
-                "submission_id").fetchall()]
+            for record in read_rows(store._connection, 'submissions', order=('recorded_at', 'submission_id')).fetchall()]
 
 
 def submission_of(store, submission_id):
     boundaries.identity(submission_id, "a submission id")
-    found = store._connection.execute(
-        "SELECT * FROM submissions WHERE submission_id = ?",
-        (submission_id,)).fetchone()
+    found = read_rows(store._connection, 'submissions', equal=(('submission_id', submission_id),)).fetchone()
     if found is None:
         return None
     return boundaries.row(found, "a persisted submission",
@@ -385,9 +383,7 @@ def submission_of(store, submission_id):
 
 def job_rows(store):
     return [boundaries.row(record, "a persisted Job", schema.JOB_COLUMNS)
-            for record in store._connection.execute(
-                "SELECT * FROM jobs ORDER BY submission_id, ordinal"
-            ).fetchall()]
+            for record in read_rows(store._connection, 'jobs', order=('submission_id', 'ordinal')).fetchall()]
 
 
 def execution_limits_of(store, job_id):
@@ -403,9 +399,7 @@ def execution_limits_of(store, job_id):
     one.
     """
     boundaries.identity(job_id, "a Job id")
-    found = store._connection.execute(
-        "SELECT * FROM job_execution_limits WHERE job_id = ?",
-        (job_id,)).fetchone()
+    found = read_rows(store._connection, 'job_execution_limits', equal=(('job_id', job_id),)).fetchone()
     if found is None:
         # A JOB ADMITTED BEFORE THIS FEATURE. It configured nothing and ran
         # under the four numbers generation 0 freezes, and saying so is what
@@ -446,7 +440,8 @@ def job_execution_context(store, job_id, *, attempt_id,
     unable to reinterpret it.
     """
     held = execution_limits_of(store, job_id)
-    phase = store._connection.execute("SELECT stages.kind FROM episodes JOIN stages USING(stage_id) WHERE episodes.attempt_id=? AND stages.job_id=?", (attempt_id, job_id)).fetchone()
+    episode = read_rows(store._connection, 'episodes', columns=('stage_id',), equal=(('attempt_id', attempt_id),)).fetchone()
+    phase = None if episode is None else read_rows(store._connection, 'stages', columns=('kind',), equal=(('stage_id', episode['stage_id']), ('job_id', job_id))).fetchone()
     phase_pins = {}
     if phase is not None and held["compatibility_generation"] >= 3:
         from . import worker_resources
@@ -531,8 +526,7 @@ def job_of(store, job_id):
     the process rather than that the caller asked for something optional.
     """
     boundaries.identity(job_id, "a Job id")
-    found = store._connection.execute(
-        "SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+    found = read_rows(store._connection, 'jobs', equal=(('job_id', job_id),)).fetchone()
     if found is None:
         raise ContractRefusal(
             "refused", "precondition",
@@ -544,28 +538,24 @@ def job_of(store, job_id):
 def jobs_of(store, submission_id):
     boundaries.identity(submission_id, "a submission id")
     return [boundaries.row(record, "a persisted Job", schema.JOB_COLUMNS)
-            for record in store._connection.execute(
-                "SELECT * FROM jobs WHERE submission_id = ? ORDER BY ordinal",
-                (submission_id,)).fetchall()]
+            for record in read_rows(store._connection, 'jobs', equal=(('submission_id', submission_id),), order=('ordinal',)).fetchall()]
 
 
 def stage_rows(store):
     return [_stage_record(store, record)
-            for record in store._connection.execute(
-                "SELECT * FROM stages ORDER BY job_id, ordinal").fetchall()]
+            for record in read_rows(store._connection, 'stages', order=('job_id', 'ordinal')).fetchall()]
 
 
 def stages_of(store, job_id):
     boundaries.identity(job_id, "a Job id")
     return [_stage_record(store, record)
-            for record in store._connection.execute(
-                "SELECT * FROM stages WHERE job_id = ? ORDER BY ordinal",
-                (job_id,)).fetchall()]
+            for record in read_rows(store._connection, 'stages', equal=(('job_id', job_id),), order=('ordinal',)).fetchall()]
 
 
 def _stage_record(store, record):
     stage = boundaries.row(record, "a persisted stage", schema.STAGE_COLUMNS)
-    row = store._connection.execute("SELECT document FROM submissions JOIN jobs USING (submission_id) WHERE jobs.job_id=?", (stage["job_id"],)).fetchone()
+    job = job_of(store, stage["job_id"])
+    row = None if job is None else read_rows(store._connection, 'submissions', columns=('document',), equal=(('submission_id', job['submission_id']),)).fetchone()
     document = json.loads(row["document"])
     original = next((s for j in document.get("jobs", []) if j["job_id"] == stage["job_id"] for s in j["stages"] if s["kind"] == stage["kind"]), {})
     from .profile_choices import own

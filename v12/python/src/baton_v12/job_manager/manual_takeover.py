@@ -1,4 +1,6 @@
 """Durable owner control of an ordinary Job; never an ending or acceptance."""
+
+from ..records import read_rows
 from ..contracts import digest
 from ..worker_manager import boundaries
 from . import episodes, main_thread, owner_phase_start, submission
@@ -113,7 +115,7 @@ def request_answer(store, request):
 
 def queued(store):
     import json
-    rows = store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (QUEUE,))
+    rows = read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', QUEUE), ('state', 'committed'),), order=('rowid',))
     return [request for row in rows for request in [json.loads(row['result'])]
             if request_answer(store, request) is None]
 

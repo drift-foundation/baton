@@ -7,50 +7,43 @@ from .projection import status
 from . import review_verdicts
 
 
-def read_status(job_store, *, authority_uuid, incarnation, clock, control_store=None, observation_factory=None, authority_store=None, instance_id=None):
-    from . import project_views
-    document = _read_status(job_store, authority_uuid=authority_uuid, incarnation=incarnation, clock=clock,
-                            control_store=control_store, observation_factory=observation_factory)
-    if authority_store is None:
-        return document
-    with JobStore.open_readonly(job_store, authority_uuid=authority_uuid, incarnation=incarnation, clock=clock) as jobs:
-        document = project_views.catalog(document, authority_store, authority_uuid, jobs)
-        if instance_id is not None:
-            from contextlib import ExitStack
-            from baton_v12.authority import Authority, Refusal
-            from . import admission_drain
-            try:
-                with ExitStack() as stack:
-                    authority = stack.enter_context(Authority.open_readonly(authority_store, expected_authority_uuid=authority_uuid))
-                    control = None if control_store is None else stack.enter_context(ControlStore.open_readonly(control_store, incarnation=incarnation, clock=clock))
-                    document["admission_control"] = admission_drain.report(jobs, control, authority, instance_id, authority_store=authority_store)
-            except (OSError, Refusal, ContractRefusal) as exc:
-                document["admission_control"] = dict(instance_id=instance_id, unavailable=str(exc))
-        return document
-
-
-def _read_status(job_store, *, authority_uuid, incarnation, clock, control_store=None, observation_factory=None):
-    """Read existing stores without initialization, migration, or execution.
-
-    The optional factory contributes durable exchange/integration reads only.
-    The document observation time is the read time; nested activity timestamps
-    remain those recorded by their source. No runtime refresh is performed.
-    """
+def read_status(job_store, *, authority_uuid, incarnation, clock, control_store=None, observation_factory=None, authority_store=None, instance_id=None, job_ids=None):
+    """Load each owner's records once, release its boundary, then derive views."""
+    from contextlib import ExitStack
+    from . import project_views, admission_drain
+    from .read_snapshot import load as load_jobs
+    from ..worker_manager.read_snapshot import load as load_control
+    from ..authority.read_snapshot import load as load_authority
+    from ..authority import Authority, Refusal
     if observation_factory is not None and control_store is None:
         raise ValueError('an observation factory requires a control store')
-    with JobStore.open_readonly(job_store, authority_uuid=authority_uuid, incarnation=incarnation, clock=clock) as jobs:
-        if control_store is None:
-            return status(jobs, Unobserved(), observed_at=clock())
-        with ControlStore.open_readonly(control_store, incarnation=incarnation, clock=clock) as control:
-            if observation_factory is None:
-                return status(jobs, _ReadOnly(control), observed_at=clock())
-            observed = observation_factory(jobs, control)
+    with ExitStack() as stack:
+        jobs = stack.enter_context(JobStore.open_readonly(job_store, authority_uuid=authority_uuid, incarnation=incarnation, clock=clock))
+        jobs = load_jobs(jobs, job_ids)
+        control = None
+        if control_store is not None:
+            control = stack.enter_context(ControlStore.open_readonly(control_store, incarnation=incarnation, clock=clock))
+            control = load_control(control, jobs, all_records=job_ids is None)
+        observed = observation_factory(jobs, control) if observation_factory is not None else None
+        if observed is not None and getattr(observed, 'close', None) is not None:
+            stack.callback(observed.close)
+        operations = _Observing(control, observed) if observed is not None else _ReadOnly(control) if control is not None else Unobserved()
+        document = status(jobs, operations, observed_at=clock())
+        if authority_store is None:
+            return document
+        document = project_views.catalog(document, authority_store, authority_uuid, jobs)
+        if instance_id is not None:
             try:
-                return status(jobs, _Observing(control, observed), observed_at=clock())
-            finally:
-                close = getattr(observed, 'close', None)
-                if close is not None:
-                    close()
+                authority = stack.enter_context(Authority.open_readonly(authority_store, expected_authority_uuid=authority_uuid))
+                authority = load_authority(authority)
+                document['admission_control'] = admission_drain.report(jobs, control, authority, instance_id, authority_store=authority_store)
+            except (OSError, Refusal, ContractRefusal) as exc:
+                document['admission_control'] = dict(instance_id=instance_id, unavailable=str(exc))
+        return document
+
+
+def _read_status(job_store, **kwargs):
+    return read_status(job_store, **kwargs)
 
 
 class _Observing:
@@ -75,6 +68,7 @@ class _Observing:
 
     def __init__(self, control, observed):
         self._control = control
+        self._observed = observed
         self._operations = ManagerOperations(
             control, None, mint_bearer=_refuses, deliver_bearer=_refuses,
             observe_exchange=_exchange_read(observed),
@@ -86,6 +80,20 @@ class _Observing:
             # passing the object would hand this composition whatever else it
             # happened to carry.
             observe_integration=_integration_read(observed))
+
+    def for_snapshot(self, snapshot):
+        from copy import copy
+        from ..worker_manager.read_snapshot import load
+        result = copy(self)
+        result._control = load(self._control, snapshot['store'], all_records=getattr(snapshot['store'], '_status_all_jobs', True))
+        result._operations = copy(self._operations)
+        result._operations.control = result._control
+        prepare = getattr(self._observed, 'for_snapshot', None)
+        if prepare is not None:
+            result._observed = prepare(snapshot['store'], result._control)
+            result._operations._observe_exchange = _exchange_read(result._observed)
+            result._operations._observe_integration = _integration_read(result._observed)
+        return result
 
     def canonical_operation(self, act, offer_id):
         return self._operations.canonical_operation(act, offer_id)
@@ -173,6 +181,15 @@ class _ReadOnly:
         # nothing to use.
         self._operations = ManagerOperations(
             control, None, mint_bearer=_refuses, deliver_bearer=_refuses)
+
+    def for_snapshot(self, snapshot):
+        from copy import copy
+        from ..worker_manager.read_snapshot import load
+        result = copy(self)
+        result._control = load(self._control, snapshot['store'], all_records=getattr(snapshot['store'], '_status_all_jobs', True))
+        result._operations = copy(self._operations)
+        result._operations.control = result._control
+        return result
 
     def canonical_operation(self, act, offer_id):
         return self._operations.canonical_operation(act, offer_id)

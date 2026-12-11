@@ -4,6 +4,8 @@ The Job transaction owns approval, epoch invalidation and launch authorization.
 Custody owns the accepted design and the subsequent writer. Historical decisions
 are immutable, and replay never writes the current continuation.
 """
+
+from ..records import read_rows
 import json
 
 from ..contracts import ContractRefusal, canonical_text, digest
@@ -25,7 +27,7 @@ def selected(store, job_id):
 
 
 def continuation(store, job_id):
-    row = store._connection.execute('SELECT * FROM design_continuations WHERE job_id = ?', (job_id,)).fetchone()
+    row = read_rows(store._connection, 'design_continuations', equal=(('job_id', job_id),)).fetchone()
     if row is None:
         return None
     return {key: json.loads(row[key]) if key in ('receipt', 'chains', 'invalidations', 'opened', 'launched') and row[key] is not None else row[key] for key in row.keys()}

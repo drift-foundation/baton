@@ -730,18 +730,22 @@ class NeitherReaderAnswersADoubleRepresentation(ManagedStorageCase):
         store = self.coordinator()
         self.record(store)
         self.legacy(store)
-        with self.assertRaises(ContractRefusal) as caught:
-            managed_result_of(store, ORCHESTRATION)
-        self.assertIn("cannot be read as either", str(caught.exception))
-        self.assertEqual(caught.exception.category, "integrity")
+        from baton_v12.integration.read_snapshot import load
+        for source in (store, load(store, [fixtures.TARGET])):
+            with self.subTest(snapshot=source is not store), self.assertRaises(ContractRefusal) as caught:
+                managed_result_of(source, ORCHESTRATION)
+            self.assertIn("cannot be read as either", str(caught.exception))
+            self.assertEqual(caught.exception.category, "integrity")
 
     def test_the_legacy_reader_refuses_it(self):
         store = self.coordinator()
         self.record(store)
         legacy_id = self.legacy(store)
-        with self.assertRaises(ContractRefusal) as caught:
-            result_of(store, legacy_id)
-        self.assertIn("cannot be read as either", str(caught.exception))
+        from baton_v12.integration.read_snapshot import load
+        for source in (store, load(store, [fixtures.TARGET])):
+            with self.subTest(snapshot=source is not store), self.assertRaises(ContractRefusal) as caught:
+                result_of(source, legacy_id)
+            self.assertIn("cannot be read as either", str(caught.exception))
 
     def test_the_managed_writer_refuses_a_key_the_legacy_side_holds(self):
         """Write order one, through the actual writer."""
@@ -794,6 +798,8 @@ class NeitherReaderAnswersADoubleRepresentation(ManagedStorageCase):
         # snapshot, so nothing is doubly represented and the guard says
         # nothing about it.
         self.assertEqual(managed_result_of(store, ORCHESTRATION), recorded)
+        from baton_v12.integration.read_snapshot import load
+        self.assertEqual(managed_result_of(load(store, [fixtures.TARGET]), ORCHESTRATION), recorded)
         # AND THE LEGACY READER IS NOT ASSERTED ON HERE. Measured, step 71:
         # `result_of` re-derives the identity AND asks the journal for the
         # committed act its state claims, which a hand-inserted row does not

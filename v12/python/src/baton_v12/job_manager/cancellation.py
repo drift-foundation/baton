@@ -23,6 +23,8 @@ read by the callers AFTER this store's boundary is released, and are handed in
 as plain documents.
 """
 
+from ..records import read_rows
+
 import json
 from datetime import datetime, timezone
 
@@ -167,9 +169,7 @@ def request(store, *, job_id, reason):
 
 
 def _request_in(connection, job_id):
-    row = connection.execute(
-        "SELECT state, result FROM operations WHERE operation_id = ? AND "
-        "kind = ?", (request_operation_id(job_id), REQUEST_KIND)).fetchone()
+    row = read_rows(connection, 'operations', columns=('state', 'result'), equal=(('operation_id', request_operation_id(job_id)), ('kind', REQUEST_KIND),)).fetchone()
     if row is None or row["state"] != "committed" or row["result"] is None:
         return None
     return json.loads(row["result"])
@@ -228,9 +228,7 @@ def refuse_fenced(connection, job_id, what):
 def requests_of(store):
     """Every committed cancellation this store holds, by Job."""
     held = {}
-    for row in store._connection.execute(
-            "SELECT result FROM operations WHERE kind = ? AND state = "
-            "'committed' AND result IS NOT NULL", (REQUEST_KIND,)):
+    for row in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', REQUEST_KIND), ('state', 'committed'),), nonnull=('result',)):
         record = json.loads(row["result"])
         held[record["job_id"]] = record
     return held
@@ -249,10 +247,7 @@ def fences_of(store):
 def targets_of(store, job_id=None):
     """Every committed order record, by Job, oldest first."""
     held = {}
-    for row in store._connection.execute(
-            "SELECT result FROM operations WHERE kind = ? AND state = "
-            "'committed' AND result IS NOT NULL ORDER BY settled_at",
-            (TARGET_KIND,)):
+    for row in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', TARGET_KIND), ('state', 'committed'),), nonnull=('result',), order=('settled_at',)):
         record = json.loads(row["result"])
         if job_id is None or record["job_id"] == job_id:
             held.setdefault(record["job_id"], []).append(record)

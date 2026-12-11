@@ -489,7 +489,7 @@ def _replay_read(node):
             and node.func.attr == "replay" and len(node.args) >= 2)
 
 
-def _read_table(node, origins=None):
+def _read_table(node, origins=None, *, site=None, returns=None):
     """The table this call reads, or None if it is not a SELECT.
 
     The SQL is assembled from its literal pieces, so a query built by
@@ -507,6 +507,9 @@ def _read_table(node, origins=None):
     """
     if _replay_read(node):
         return REPLAY_TABLE
+    if isinstance(node, ast.Call) and len(node.args) >= 2 and _helper_site(node.func, site, returns) in ("records.py:read_rows", "records.py:read_documents"):
+        table = _literal_text(node.args[1], origins or {})
+        return table if table is not None else "{" + ast.unparse(node.args[1]) + "}"
     if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
             and node.func.attr == "execute" and node.args):
         return None
@@ -518,6 +521,9 @@ def _read_table(node, origins=None):
             pieces.append(item.value)
         elif isinstance(item, ast.BinOp):
             stack[:0] = [item.left, item.right]
+        elif isinstance(item, ast.Name):
+            value = _literal_text(item, origins) if origins is not None else None
+            pieces.append(value if value is not None else "{" + item.id + "}")
         elif isinstance(item, ast.JoinedStr):
             stack[:0] = list(item.values)
         elif isinstance(item, ast.FormattedValue):
@@ -672,7 +678,7 @@ def _source(value, origins, site=None, returns=None):
     if isinstance(value, ast.Name):
         return _bindings_at(origins, value).get(value.id)
     if site is not None:
-        table = _read_table(value, origins)
+        table = _read_table(value, origins, site=site, returns=returns)
         if table is not None:
             # THE SITE IS PART OF THE ORIGIN. `meta` is read at two places and a
             # crossing belongs where it happened, so an adopted origin names the
@@ -822,6 +828,10 @@ def _returned_origins(sources):
 
     def imports_at(site, nodes):
         for piece in nodes:
+            if isinstance(piece, ast.ImportFrom) and piece.level == 2 and piece.module == "records":
+                for alias in piece.names:
+                    if alias.name in ("read_rows", "read_documents"):
+                        found[("import", site, alias.asname or alias.name)] = "records.py:" + alias.name
             if not isinstance(piece, ast.ImportFrom) or piece.level != 1:
                 continue
             for alias in piece.names:
@@ -1428,7 +1438,7 @@ def receiving_entries():
             for piece in ast.walk(node):
                 for member in _discovered_capabilities(piece, origins):
                     found.add(("injected", _crossing_of(crossings, member, site), member))
-                table = _read_table(piece, origins)
+                table = _read_table(piece, origins, site=site, returns=returns)
                 if table is not None:
                     found.add(("adopted", site, table))
                 for origin, member in _member_origins(piece, origins):
@@ -1651,9 +1661,9 @@ def _through_helpers(crossings, site, node, origins, helpers, returns=None, reso
     found = set()
     for where, helper, inside in _delegations(node, origins, helpers, site=site, returns=returns):
         for step in _scope_nodes(helper):
-            placeholder = _read_table(step)
+            placeholder = _read_table(step, site=where, returns=returns)
             if placeholder is not None and "{" in placeholder:
-                actual = _read_table(step, inside)
+                actual = _read_table(step, inside, site=where, returns=returns)
                 if "{" in actual:
                     if resolutions is not None:
                         resolutions["unresolved"].add((where, placeholder))
@@ -1803,6 +1813,9 @@ _DUPLICATE_COLUMN_ENTRIES = (
 )
 
 # W120785: reviewed relations, never automatically refreshed after source drift.
+# 00N correction: checkpoint_of, integration_checkpoint and _verdict_row now
+# select through read_rows; the same row owners, fence/identity rules, nullable
+# guards and signed-record checks remain. Fingerprints pin those reviewed bytes.
 # Each tuple names the row label, later helper/kind/label, column declaration,
 # and normalized receiver/helper/column fingerprints. Boundary semantics are
 # separately pinned below; source spans are always taken from the current AST.
@@ -1816,15 +1829,15 @@ _DUPLICATE_COLUMN_CHECKS = {
         # `_fence` repeat and the nullable guard this relation witnesses are the
         # same statements (`test_row_result_flow_and_nullable_guard_match_the_
         # reviewed_relations` still pins them); the receiver fingerprint moves.
-        "sha256:6a80d36ac09a46e27ce706a7ff5161f152822229016cbf38c477076a2b5503b2",
+        "sha256:ee9b5ba9e323774909aea9a35cd1575701b2fa442761b14cca6affd5df678194",
         "sha256:c78baefcecee401ebc78736a2d5cb234f8abb08c62cc519fa46ca16dbdde9eca",
         "sha256:be6932d1a17b8b457fd9358de46fcb812c77868707c78b1c8f2f17486a60d5e2"),
     _DUPLICATE_COLUMN_ENTRIES[1]: (
         "persisted integration eligibility", "_verdict_row", "identity", "a checkpoint verdict identity", "INTEGRATION_ELIGIBILITY_COLUMNS",
         # Recovery eligibility and current-verdict guards were added around
         # the unchanged row -> verdict_id -> _verdict_row relation.
-        "sha256:6330f4347d82246ea716d0f188fed7a3994e8fec2aed84b9c08d29878b4babef",
-        "sha256:cbf8c8bda0b9e4f8b8640bce901fe523cd5c609e390a86158158c3552a1f4aaf",
+        "sha256:566b2c3ac961f7fdc30a49dc798cd7cc3e8673ed67d0c59d7485e88b2d18ed12",
+        "sha256:ec4f2987efc7ee3e5cd342dd2691a66b2f45d4559872f8d7272ade353e774f83",
         "sha256:82f4d9b3ae3b9f6c3fb574022a0cde25607dec2ac8c230190018b44672e3d303"),
 }
 _DUPLICATE_COLUMN_RULE = "sha256:58cd8a456eccd398647c36292ba22a74fafaeb7ec8ae387b4171684d819a3a60"
@@ -2212,6 +2225,7 @@ FAMILY_OWNERS = {
 # Additive handoffs in older modules are bounded by site and operand family.
 # A newly introduced public operand here is NOT implicitly accepted.
 HANDOFF_OPERANDS = {
+    "read_snapshot.py:load": ("jobs all_records", "read_snapshot.py:load"),
     "attempt_logs.py:complete_record": ("delivery limit stream", "attempt_logs.py:complete_record"),
     "attempts.py:provider_home_cessation_of": ("attempt_id", "attempts.py:_require_attempt"),
     "credentials.py:CredentialHome.adopt": ("file_slots", "credentials.py:CredentialHome.materialize"),
@@ -20052,6 +20066,29 @@ class DynamicTableReadsStayVisible(unittest.TestCase):
     def call(source):
         return ast.parse(source).body[0].value
 
+    def test_record_selectors_follow_imports_aliases_and_dynamic_tables(self):
+        source = pathlib.Path('fixture.py')
+        tree = ast.parse("""
+from ..records import read_rows as selected
+from ..records import read_documents
+
+def read(store, table):
+    return selected(store._connection, table).fetchone()
+
+def documents(store):
+    return read_documents(store._connection, 'line_writers').fetchall()
+
+def shadow(store, selected):
+    return selected(store, 'foreign')
+""")
+        returns = _returned_origins(((source, tree),))
+        self.assertEqual(returns['fixture.py:read'][0], 'read:fixture.py:read|{table}')
+        self.assertEqual(returns['fixture.py:documents'][0], 'read:fixture.py:documents|line_writers')
+        call = self.call("selected(store, 'line_writers')")
+        self.assertEqual(_read_table(call, site='fixture.py:read', returns=returns), 'line_writers')
+        self.assertIsNone(_read_table(call, site='fixture.py:shadow', returns=returns))
+        self.assertIsNone(_read_table(call, site='unrelated.py:read', returns=returns))
+
     def test_a_static_from_keeps_its_table_under_a_dynamic_predicate(self):
         node = self.call('connection.execute(f"SELECT * FROM line_writers WHERE runtime_attempt_id = {attempt}")')
         self.assertEqual(_read_table(node, {}), "line_writers")
@@ -20061,6 +20098,11 @@ class DynamicTableReadsStayVisible(unittest.TestCase):
         node = self.call('store._connection.execute(f"SELECT * FROM {table} WHERE runtime_attempt_id = ?", (attempt_id,))')
         self.assertEqual(_read_table(node, {("literal", "table"): "line_writers"}), "line_writers")
         self.assertEqual(_read_table(node, {("literal", "table"): "review_attachments"}), "review_attachments")
+
+    def test_a_concatenated_table_remains_a_placeholder_until_bound(self):
+        node = self.call("connection.execute('SELECT * FROM ' + table + ' WHERE id = ?', (key,))")
+        self.assertEqual(_read_table(node), '{table}')
+        self.assertEqual(_read_table(node, {('literal', 'table'): 'attempts'}), 'attempts')
 
     def test_an_unresolved_dynamic_from_is_a_read_with_a_placeholder_table(self):
         node = self.call('store._connection.execute(f"SELECT * FROM {table} WHERE runtime_attempt_id = ?", (attempt_id,))')
@@ -21369,7 +21411,7 @@ class TheAttachmentKeyProbeReachesAdoption(unittest.TestCase):
         self.assertIs(connection.row_factory, observing_factory)
         self.assertEqual(len(returned), 1)
         statement, row = returned[0]
-        self.assertEqual(statement, "SELECT * FROM review_attachments WHERE attachment_id = 'attachment-probe'")
+        self.assertEqual(statement.replace('"', ''), "SELECT * FROM review_attachments WHERE attachment_id = 'attachment-probe'")
         self.assertEqual(row["attachment_id"], "attachment-probe")
         self.assertEqual(row["runtime_attempt_id"], "review-attempt")
         connection.row_factory = original
@@ -21584,7 +21626,7 @@ class ReviewReaderIdentitiesReachTheirOwners(unittest.TestCase):
                 with self.assertRaises(ContractRefusal) as caught:
                     call()
                 self.assertEqual((caught.exception.category, caught.exception.code), ("refused", "precondition"))
-                self.assertEqual(statements, [f"SELECT * FROM {table} WHERE {subject} = 'absent-reader-probe'"])
+                self.assertEqual([sql.replace('"', '') for sql in statements], [f"SELECT * FROM {table} WHERE {subject} = 'absent-reader-probe'"])
                 with self.assertRaisesRegex(AssertionError, "refused, but not at"):
                     self.case.refusing(label, call)
 

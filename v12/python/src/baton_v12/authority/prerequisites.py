@@ -1,4 +1,6 @@
 """Durable owner-selected Work ordering, independent of nomination."""
+
+from ..records import read_documents as read_rows
 import json
 from dataclasses import dataclass
 
@@ -22,8 +24,8 @@ def graph(core, work_id):
     check_work_id(work_id)
     def read():
         core._work(work_id)
-        present = core._store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='work_prerequisite'")
-        rows = core._store.all('SELECT receipt, removal FROM work_prerequisite WHERE dependent=? ORDER BY rowid', work_id) if present else []
+        present = read_rows(core._store._db, 'sqlite_master', columns=('name',), equal=(('type', 'table'), ('name', 'work_prerequisite'),)).fetchone()
+        rows = read_rows(core._store._db, 'work_prerequisite', columns=('receipt', 'removal'), equal=(('dependent', work_id),), order=('rowid',)).fetchall() if present else []
         edges = [dict(json.loads(row['receipt']), removal=json.loads(row['removal']) if row['removal'] else None) for row in rows]
         return dict(authority_uuid=core.authority_uuid, work_id=work_id,
                     revision=sum(1 + bool(row['removal']) for row in rows), edges=edges)

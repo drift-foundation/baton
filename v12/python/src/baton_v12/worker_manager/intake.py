@@ -59,6 +59,8 @@ positive observation. That is refused with the reason stated, rather than
 worked around by writing the terminal value some other way.
 """
 
+from ..records import read_rows
+
 import json
 import os
 import stat
@@ -229,9 +231,7 @@ def _committed(store, operation, kind, what):
 
 def _attempt_of(connection, attempt_id):
     """THE ONE CROSSING out of the attempts table for this module."""
-    found = connection.execute(
-        "SELECT * FROM attempts WHERE runtime_attempt_id = ?",
-        (attempt_id,)).fetchone()
+    found = read_rows(connection, 'attempts', equal=(('runtime_attempt_id', attempt_id),)).fetchone()
     if found is None:
         raise ContractRefusal(
             "refused", "precondition",
@@ -812,18 +812,13 @@ def intake_receipt_of(store, attempt_id):
     reason `blocked-on-intake` is a state rather than a retry.
     """
     boundaries.identity(attempt_id, "a runtime attempt id")
-    found = store._connection.execute(
-        "SELECT * FROM intakes WHERE runtime_attempt_id = ?",
-        (attempt_id,)).fetchone()
+    found = read_rows(store._connection, 'intakes', equal=(('runtime_attempt_id', attempt_id),)).fetchone()
     if found is None:
         return None
     row = boundaries.row(found, "a persisted intake", schema.INTAKE_COLUMNS)
     artifacts = [boundaries.row(entry, "a persisted intake artifact",
                                 schema.INTAKE_ARTIFACT_COLUMNS)
-                 for entry in store._connection.execute(
-                     "SELECT * FROM intake_artifacts WHERE "
-                     "runtime_attempt_id = ? ORDER BY artifact_id",
-                     (attempt_id,)).fetchall()]
+                 for entry in read_rows(store._connection, 'intake_artifacts', equal=(('runtime_attempt_id', attempt_id),), order=('artifact_id',)).fetchall()]
     attempt = _attempt_of(store._connection, attempt_id)
     # THE OPERATION IS RE-DERIVED, NOT REBUILT FROM THE ROW.
     #
@@ -1025,9 +1020,7 @@ def retentions_of(store, attempt_id):
     boundaries.identity(attempt_id, "a runtime attempt id")
     decisions = [boundaries.row(entry, "a persisted retention",
                                 schema.RETENTION_COLUMNS)
-                 for entry in store._connection.execute(
-                     "SELECT * FROM retentions WHERE runtime_attempt_id = ? "
-                     "ORDER BY artifact_id", (attempt_id,)).fetchall()]
+                 for entry in read_rows(store._connection, 'retentions', equal=(('runtime_attempt_id', attempt_id),), order=('artifact_id',)).fetchall()]
     answered = tuple(documents.retention(
         artifact_id=entry["artifact_id"], disposition=entry["disposition"],
         retention_policy_digest=entry["retention_policy_digest"],

@@ -74,6 +74,8 @@ runtime had ceased would be the pilot's helper again, wearing this module's
 name.
 """
 
+from ..records import read_rows
+
 import json
 import os
 import sqlite3
@@ -1096,8 +1098,7 @@ def fresh_attempt_of(store, job_id):
     from . import schema
 
     boundaries.identity(job_id, "a Job id")
-    found = store._connection.execute(
-        "SELECT * FROM fresh_attempts WHERE job_id = ?", (job_id,)).fetchone()
+    found = read_rows(store._connection, 'fresh_attempts', equal=(('job_id', job_id),)).fetchone()
     if found is None:
         return None
     return boundaries.row(found, "a persisted fresh attempt",
@@ -1111,9 +1112,7 @@ def successors_of(store, prior_job_id):
     boundaries.identity(prior_job_id, "a Job id")
     return [boundaries.row(record, "a persisted fresh attempt",
                            schema.FRESH_ATTEMPT_COLUMNS)
-            for record in store._connection.execute(
-                "SELECT * FROM fresh_attempts WHERE prior_job_id = ? "
-                "ORDER BY intended_at, job_id", (prior_job_id,)).fetchall()]
+            for record in read_rows(store._connection, 'fresh_attempts', equal=(('prior_job_id', prior_job_id),), order=('intended_at', 'job_id')).fetchall()]
 
 
 # WHAT THE SIBLING RECOVERY ADMISSION READS OUT OF THIS MODULE, and three

@@ -1,4 +1,6 @@
 """Successful Job completion is a durable owner fact, never a display string."""
+
+from ..records import read_rows
 import json
 from ..worker_manager import attempts, boundaries, events, offers
 from . import creation, episodes, job_integration, main_thread, projection, scheduler, submission
@@ -8,7 +10,7 @@ KIND = 'owner.mark-done'
 
 
 def owner_receipt(connection, job_id):
-    return next((value for row in connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (KIND,))
+    return next((value for row in read_rows(connection, 'operations', columns=('result',), equal=(('kind', KIND), ('state', 'committed'),), order=('rowid',))
                  for value in [json.loads(row[0])] if value['job_id'] == job_id and value.get('outcome') == 'success'), None)
 
 

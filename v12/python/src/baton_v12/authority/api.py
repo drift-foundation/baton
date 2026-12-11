@@ -187,6 +187,8 @@ class Authority:
 
     def work_snapshot(self):
         """Consistent read-only Work, capture and nomination facts."""
+        from .read_snapshot import load
+        self = load(self)
         def read():
             return dict(authority_uuid=self.authority_uuid, observed_at=self._core._now(), works=[
                 dict(self.project_work(work_id), capture=self.work_capture(work_id),

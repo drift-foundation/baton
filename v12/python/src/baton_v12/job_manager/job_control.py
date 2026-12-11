@@ -36,6 +36,8 @@ fence the existing owners read, and the serving sweep orders exact-generation
 cessation through the owners that already prove whether anything ceased.
 """
 
+from ..records import read_rows
+
 import json
 from datetime import datetime, timezone
 
@@ -393,9 +395,7 @@ def record_within(store, connection, *, job_id, control, limits):
 
 
 def _committed(connection, operation_id, kind):
-    row = connection.execute(
-        "SELECT state, result FROM operations WHERE operation_id = ? AND "
-        "kind = ?", (operation_id, kind)).fetchone()
+    row = read_rows(connection, 'operations', columns=('state', 'result'), equal=(('operation_id', operation_id), ('kind', kind),)).fetchone()
     if row is None or row["state"] != "committed" or row["result"] is None:
         return None
     return json.loads(row["result"])
@@ -412,9 +412,7 @@ def control_of(store, job_id):
 
 def _by_job(store, kind):
     held = {}
-    for row in store._connection.execute(
-            "SELECT result FROM operations WHERE kind = ? AND state = "
-            "'committed' AND result IS NOT NULL", (kind,)):
+    for row in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', kind), ('state', 'committed'),), nonnull=('result',)):
         record = json.loads(row["result"])
         held[record["job_id"]] = record
     return held
@@ -450,8 +448,7 @@ def _instant(value):
 
 
 def watermark_in(connection):
-    row = connection.execute("SELECT value FROM meta WHERE key = ?",
-                             (WATERMARK_KEY,)).fetchone()
+    row = read_rows(connection, 'meta', columns=('value',), equal=(('key', WATERMARK_KEY),)).fetchone()
     return None if row is None else row["value"]
 
 
@@ -491,11 +488,9 @@ def observe(store, now):
 # -- the durable origins -----------------------------------------------------
 
 def job_origin_in(connection, job_id):
-    row = connection.execute(
-        "SELECT recorded_at FROM submissions WHERE submission_id = "
-        "(SELECT submission_id FROM jobs WHERE job_id = ?)",
-        (job_id,)).fetchone()
-    return None if row is None else row["recorded_at"]
+    job = read_rows(connection, 'jobs', columns=('submission_id',), equal=(('job_id', job_id),)).fetchone()
+    row = None if job is None else read_rows(connection, 'submissions', columns=('recorded_at',), equal=(('submission_id', job['submission_id']),)).fetchone()
+    return None if row is None else row['recorded_at']
 
 
 def stage_origin_in(connection, stage_id):
@@ -508,9 +503,7 @@ def stage_origin_in(connection, stage_id):
     store learned, which a delayed reply or a restart moves.
     """
     earliest = None
-    for row in connection.execute(
-            "SELECT detail FROM receipts WHERE stage_id = ? AND act = 'admit' "
-            "AND state IN ('performed', 'adopted')", (stage_id,)):
+    for row in read_rows(connection, 'receipts', columns=('detail',), equal=(('stage_id', stage_id), ('act', 'admit'),), within=(('state', ('performed', 'adopted',)),)):
         detail = json.loads(row["detail"])
         settled = detail.get("settled_at")
         if type(settled) is not str:
@@ -558,13 +551,10 @@ def evaluate(connection, job_id, now, *, stages=None):
     watermark = watermark_in(connection)
     job_origin = job_origin_in(connection, job_id)
     stage_rows = stages if stages is not None else [
-        row["stage_id"] for row in connection.execute(
-            "SELECT stage_id FROM stages WHERE job_id = ? ORDER BY ordinal",
-            (job_id,))]
+        row["stage_id"] for row in read_rows(connection, 'stages', columns=('stage_id',), equal=(('job_id', job_id),), order=('ordinal',))]
     # W385695: WHICH KIND EACH STAGE IS, because a sub-bound is a fact about a
     # stage KIND and the caller may have handed in stage ids alone.
-    kinds = {row["stage_id"]: row["kind"] for row in connection.execute(
-        "SELECT stage_id, kind FROM stages WHERE job_id = ?", (job_id,))}
+    kinds = {row["stage_id"]: row["kind"] for row in read_rows(connection, 'stages', columns=('stage_id', 'kind'), equal=(('job_id', job_id),))}
     origins = {stage_id: stage_origin_in(connection, stage_id)
                for stage_id in stage_rows}
     evidence = [one for one in (watermark, job_origin, *origins.values())
@@ -820,9 +810,7 @@ def rounds_used_in(connection, job_id):
     from .episodes import CORRECT_KIND
 
     used = 0
-    for row in connection.execute(
-            "SELECT result FROM operations WHERE kind = ? AND state = "
-            "'committed' AND result IS NOT NULL", (CORRECT_KIND,)):
+    for row in read_rows(connection, 'operations', columns=('result',), equal=(('kind', CORRECT_KIND), ('state', 'committed'),), nonnull=('result',)):
         if json.loads(row["result"]).get("job_id") == job_id:
             used += 1
     return used
@@ -852,9 +840,7 @@ def continuations_used_in(connection, job_id):
     from .native_handoffs import CONTINUE_KIND
 
     used = 0
-    for row in connection.execute(
-            "SELECT result FROM operations WHERE kind = ? AND state = "
-            "'committed' AND result IS NOT NULL", (CONTINUE_KIND,)):
+    for row in read_rows(connection, 'operations', columns=('result',), equal=(('kind', CONTINUE_KIND), ('state', 'committed'),), nonnull=('result',)):
         if json.loads(row["result"]).get("job_id") == job_id:
             used += 1
     return used

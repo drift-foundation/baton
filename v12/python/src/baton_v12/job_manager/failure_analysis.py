@@ -70,6 +70,8 @@ assignment and the cessation axis are read through their accepted owners in
 store's own rows. This module composes, deduplicates and journals.
 """
 
+from ..records import read_rows
+
 import json
 
 from ..contracts import ContractRefusal, digest, digest_of_bytes, own
@@ -1016,9 +1018,7 @@ def _committed(store, kind, operation_id, members, key):
     journal to this identity, would otherwise read as this one's. So the
     record's own key is compared back against the key it was selected by.
     """
-    row = store._connection.execute(
-        "SELECT state, result FROM operations WHERE operation_id = ? AND "
-        "kind = ?", (operation_id, kind)).fetchone()
+    row = read_rows(store._connection, 'operations', columns=('state', 'result'), equal=(('operation_id', operation_id), ('kind', kind),)).fetchone()
     if row is None or row["state"] != "committed" or row["result"] is None:
         return None
     record = json.loads(row["result"])
@@ -1063,9 +1063,7 @@ def owner_item_of(store, key):
 def failures_of(store):
     """Every failure record this store holds, by key."""
     held = {}
-    for row in store._connection.execute(
-            "SELECT result FROM operations WHERE kind = ? AND state = "
-            "'committed' AND result IS NOT NULL", (FAILURE_KIND,)):
+    for row in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', FAILURE_KIND), ('state', 'committed'),), nonnull=('result',)):
         record = json.loads(row["result"])
         held[record["failure_key"]] = record
     return held

@@ -749,7 +749,7 @@ class ConcurrentSubmission(StatusCase):
 
         self.assertEqual(
             list(inspect.signature(projection.materialized).parameters),
-            ["store", "stages"])
+            ["store", "stages", "job_ids"])
 
     def test_the_read_view_is_released_even_when_the_body_raises(self):
         submit(self.jobs, submission())

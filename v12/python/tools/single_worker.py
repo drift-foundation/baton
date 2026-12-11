@@ -2975,6 +2975,14 @@ class _SingleWorker:
     # the manager's lifetime is not the container's, so a restarted manager
     # reaches exactly the same delivery by rereading exactly the same files.
 
+    def for_snapshot(self, jobs, control):
+        from copy import copy
+        result = copy(self)
+        result.control = control
+        result.execution_context = _snapshot_reader(self.execution_context, jobs)
+        result.job_task = _snapshot_reader(self.job_task, jobs)
+        return result
+
     def observed_exchange(self, stage):
         """This attempt's exchange, as an observation that never raises.
 
@@ -4341,6 +4349,13 @@ def given_for_job(given, reader, stage):
                 task_bytes=composer.delivered_bytes(held))
 
 
+def _snapshot_reader(reader, jobs):
+    # Only a store-backed reader knows how to rebind itself. Supplied readers
+    # remain the same delivery contract; replacing one changes launch identity.
+    prepare = getattr(reader, 'for_snapshot', None)
+    return reader if prepare is None else prepare(jobs)
+
+
 def job_task_reader(job_store):
     """A NARROW, READ-ONLY reader for ONE Job's own task document.
 
@@ -4407,6 +4422,7 @@ def job_task_reader(job_store):
         return None if prior is None else job_creation.job_work_of(job_store,
                                                                    prior)
 
+    reader.for_snapshot = job_task_reader
     reader.created_work = created_work
     from baton_v12.job_manager import submission
     reader.policy = lambda job_id: submission.job_of(job_store, job_id)["policy_digest"]
@@ -4445,6 +4461,7 @@ def job_execution_reader(job_store):
             runtime_input_digest=runtime_input_digest,
             runtime_policy_digest=runtime_policy_digest)
 
+    reader.for_snapshot = job_execution_reader
     return reader
 
 
@@ -4952,6 +4969,14 @@ class _Observation:
         # that skipped it would either refuse every real launch or -- worse --
         # accept one belonging to another group's workspace.
         self.group = configured_workspace_group(control_store)
+
+    def for_snapshot(self, jobs, control):
+        from copy import copy
+        result = copy(self)
+        result.control = control
+        result.execution_context = _snapshot_reader(self.execution_context, jobs)
+        result.job_task = _snapshot_reader(self.job_task, jobs)
+        return result
 
     @staticmethod
     def _session_of(attempt_id):

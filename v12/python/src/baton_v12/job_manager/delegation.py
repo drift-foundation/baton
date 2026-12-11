@@ -880,6 +880,19 @@ class ManagerOperations:
         # nothing, and every accepted deployment behaves exactly as it did.
         self.recovery_publication = recovery_publication
 
+    def for_snapshot(self, snapshot, *, control=None):
+        from copy import copy
+        from ..worker_manager.read_snapshot import load
+        result = copy(self)
+        result.control = control if control is not None else load(self.control, snapshot['store'], all_records=getattr(snapshot['store'], '_status_all_jobs', True))
+        for name in ('_observe_exchange', '_observe_integration'):
+            observer = getattr(self, name)
+            owner = getattr(observer, '__self__', None)
+            prepare = getattr(owner, 'for_snapshot', None)
+            if prepare is not None:
+                setattr(result, name, getattr(prepare(snapshot['store'], result.control), observer.__name__))
+        return result
+
     def canonical_operation(self, act, offer_id):
         return canonical_operation(act, offer_id)
 

@@ -87,7 +87,10 @@ class Ownership(JobManagerCase):
             # The statement planned below is the one production ran, as SQLite expanded it.
             for job in ("a", "b"):
                 bound = QUERY.replace("kind=?", f"kind='{OBSERVE}'").replace("')=?", f"')='{job}'")
-                self.assertIn(bound, executed)
+                # Identifier quoting and spacing are selector implementation details;
+                # the expanded predicate and ordering must still be this query.
+                normalize = lambda sql: ''.join(sql.replace('"', '').split())
+                self.assertIn(normalize(bound), [normalize(sql) for sql in executed])
             return newest, qualifying, absent
         expected = ({"job_id": "a", "ready": False, "reason": "evidence unavailable"},
                     {"job_id": "a", "ready": False, "graph": {"revision": 1}}, None)

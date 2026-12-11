@@ -41,6 +41,8 @@ AND IT OWNS THE SNAPSHOT THOSE PROOFS OBSERVE. `snapshot` is the read
 transaction that makes a multi-statement proof one observation of one state.
 """
 
+from ..records import read_rows
+
 import json
 import os
 import re
@@ -844,9 +846,7 @@ class IntegrationStore:
         # between two of them made a SOUND retry assemble one proof from two
         # committed states and report corruption instead of its first outcome.
         with self.snapshot():
-            found = self._connection.execute(
-                "SELECT * FROM operations WHERE operation_id = ?",
-                (operation_id,)).fetchone()
+            found = read_rows(self._connection, 'operations', equal=(('operation_id', operation_id),)).fetchone()
             if found is None:
                 return (False, None)
             # THE ROW IS PERSISTED INPUT, adopted here as it is adopted
@@ -888,7 +888,9 @@ class IntegrationStore:
         be an error rather than a stronger guarantee. So this yields to the
         transaction in progress and owns only the case where there is none.
         """
-        return _Snapshot(self._connection)
+        from contextlib import nullcontext
+        from ..records import Records
+        return nullcontext(self) if isinstance(self._connection, Records) else _Snapshot(self._connection)
 
     def close(self):
         self._connection.close()

@@ -4,6 +4,8 @@ The writable schema upgrade reserves all issued references before allocating
 missing ones in canonical Work order. Read-only consumers never assign IDs.
 Historical receipts and longer work_display aliases remain immutable.
 """
+
+from ..records import read_documents as read_rows
 import re
 import itertools
 
@@ -17,15 +19,14 @@ _FULL = re.compile(r"\A[0-9a-f]{8}-W[1-9][0-9]*\Z")
 
 
 def _table(core):
-    return core._store.get(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name='work_display'") is not None
+    return read_rows(core._store._db, 'sqlite_master', columns=('name',), equal=(('type', 'table'), ('name', 'work_display'),)).fetchone() is not None
 
 
 ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 
 def _short_table(core):
-    return core._store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='work_short_id'") is not None
+    return read_rows(core._store._db, 'sqlite_master', columns=('name',), equal=(('type', 'table'), ('name', 'work_short_id'),)).fetchone() is not None
 
 
 def _available(taken):
@@ -81,10 +82,10 @@ def display_of(core, work_id):
     if not _table(core):
         return None
     if _short_table(core):
-        row = core._store.get("SELECT display_id FROM work_short_id WHERE work_id=?", work_id)
+        row = read_rows(core._store._db, 'work_short_id', columns=('display_id',), equal=(('work_id', work_id),)).fetchone()
         if row is not None:
             return row["display_id"]
-    row = core._store.get("SELECT display_id FROM work_display WHERE work_id=?", work_id)
+    row = read_rows(core._store._db, 'work_display', columns=('display_id',), equal=(('work_id', work_id),)).fetchone()
     return None if row is None else row["display_id"]
 
 
