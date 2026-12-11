@@ -1034,3 +1034,21 @@ boundary inventory records the sealed-result and retained-log readers' owners.
 Focused correction evidence also selects individual IDs from job_control,
 execution_limits, claude_agent, cancel_retained_proposal and design_approval,
 plus the status-snapshot gate; no whole logical group or frozen build is needed.
+
+### Selected Job main-thread inbox
+
+`sh v12/python/verify-tui-thread.sh` selects individual test IDs for the
+read-only main-thread screen, canonical read-only store adapter, interleaved
+messages, owner decisions, answered requests, ruling history, full long bodies,
+empty/unavailable threads, narrow terminals and selected-Job background refresh.
+It also selects existing TUI refresh, compact worker-header and navigation
+regressions from the touched modules. Affected logical group: `tools-pure`.
+No whole group, live provider, engine or frozen build is selected. Existing
+expectations and registry membership are unchanged.
+
+The portable gate uses plain `python3 -B` with installed worker dependencies and
+one worker. `BATON_TUI_THREAD_SUMMARY` retains its JSON accounting ledger with
+collected/executed IDs, measured duration, interpreter and before/after source
+identity; retain the console log alongside it. Run the gate on the final
+candidate only and reuse its evidence for review. The selected individual IDs
+cover both touched test modules without selecting slow end-to-end classes.

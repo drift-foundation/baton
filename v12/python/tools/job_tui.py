@@ -1,16 +1,10 @@
 """W386308 -- the read-only terminal interface for watching v12 Jobs, first slice.
 
-ONE PROGRAM, TWO SCREENS. A compact list of the Jobs in one instance's
-published snapshot and, for a selected Job, its phases. It refreshes in place,
-keeps the selection, says when what it shows is stale or unreadable, and exits
-without touching execution.
-
-IT ADDS NO SOURCE OF TRUTH AND NO WORDS (DESIGN OBS-1, OBS-2). The only input is
-the status file `monitor` reads. The bounded read, the last-good retention and
-the DISCONNECTED state are `job_viewer.JobViewer`'s; every headline, reason,
-position and fact comes from the shared read models.
-Detail retains the expanded explanation, and a value the read model gives as `unknown` is shown as
-`unknown`. No store, engine, network, child process, log or cache file.
+The list and phase detail use the shared status read model. From a selected
+Job detail, the inbox reads that Job's canonical main conversation separately;
+message bodies never enter the all-Jobs snapshot. File-only exports explicitly
+report that a thread source is unavailable. All reads are observational: no
+acknowledgement, answer, execution or inbox delivery cursor is recorded.
 
 THE TERMINAL IS THE THIN PART. `settle`, `step` and `frame` are pure: a state
 value, a key name and a snapshot go in; a state value and text lines come out.
@@ -62,13 +56,13 @@ DECISION_NEEDED = "DECISION"
 BLINK_SECONDS = 3.0
 ABSENT = " — not in the current snapshot"
 
-LIST, DETAIL = "list", "detail"
+LIST, DETAIL, THREAD = "list", "detail", "thread"
 
 LIST_KEYS = " / search   L labels    ↑↓ select   Enter open   p project   a archive filter   r read now   q quit   M manual; blank automatic/no Job"
-DETAIL_KEYS = " M manual; blank automatic/no Job | ↑↓ phase   Esc back   r read now   q quit"
+DETAIL_KEYS = " i inbox | M manual; blank automatic/no Job | ↑↓ phase Esc back r read q quit"
 # When the selected phase has more lines than the screen: ↑↓ move through its
 # lines first and reach the neighbouring phase only at its first or last line.
-SCROLL_KEYS = " ↑↓ lines (%d above, %d below)   Esc back   r read   q quit"
+SCROLL_KEYS = " i inbox | ↑↓ lines (%d above, %d below)   Esc back   r read   q quit"
 ABSENT_KEYS = " Esc back   r read now   q quit"
 
 
@@ -85,6 +79,7 @@ class State:
     stage_id: object = None     # the selected phase's identity on the detail screen
     stage_at: int = 0
     stage_top: int = 0
+    thread_line: int = 0        # independent scrolling in the selected Job main thread
     stage_line: int = 0         # lines of the selected phase scrolled past, when it is taller than the screen
     query: str = ""
     labels: str = ""
@@ -97,6 +92,8 @@ class State:
 class View:
     """The read model's answer for one snapshot: Jobs in the snapshot's own order."""
 
+    thread: object = None
+    thread_failure: object = None
     failure: object = None
     transitions: tuple = ()    # (full Work identity, linked Job identity)
     jobs: tuple = ()            # ((job_id, job_view dict, job document), ...)
@@ -278,6 +275,18 @@ def step(state, key, view, *, page=10, rows=None, columns=None):
             return settle(dataclasses.replace(state, screen=DETAIL, stage_id=None,
                                               stage_at=0, stage_top=0), view)
         return state
+    if state.screen == THREAD:
+        if key == "back":
+            return dataclasses.replace(state, screen=DETAIL)
+        if key in ("up", "down", "pgup", "pgdn", "home", "end"):
+            limit = max(0, len(_thread_lines(view, columns or 80)) - max(1, (rows or 8) - 4))
+            line = {"up": state.thread_line - 1, "down": state.thread_line + 1,
+                    "pgup": state.thread_line - page, "pgdn": state.thread_line + page,
+                    "home": 0, "end": limit}[key]
+            return dataclasses.replace(state, thread_line=max(0, min(limit, line)))
+        return state
+    if key == "inbox" and view.job(state.job_id) is not None and not isinstance(state.job_id, tuple):
+        return dataclasses.replace(state, screen=THREAD, thread_line=0)
     if key == "back":
         return dataclasses.replace(state, screen=LIST, stage_id=None, stage_at=0, stage_top=0)
     if key in ("up", "down", "pgup", "pgdn", "home", "end"):
@@ -477,6 +486,80 @@ def _detail_lines(details, columns):
     return [part for line in details for part in textwrap.wrap(line, width=max(1, columns), replace_whitespace=False, drop_whitespace=False)]
 
 
+def _body_lines(value):
+    """Readable complete structured request/reply content, including evidence."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield str(key) + ":"
+            yield from _body_lines(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield "-"
+            yield from _body_lines(item)
+    else:
+        yield from str(value).split("\n")
+
+
+def _thread_lines(view, columns):
+    if view.thread_failure:
+        raw = ["Main thread unavailable: " + str(view.thread_failure)]
+    elif view.thread is None:
+        raw = ["Loading main thread…"]
+    else:
+        thread = view.thread
+        entries = thread["entries"]
+        numbers = {entry["message_id"]: index for index, entry in enumerate(entries, 1)}
+        requests = {entry["request_id"]: entry for entry in thread["requests"]}
+        rulings = {entry["message_id"]: entry for entry in thread["rulings"]}
+        replies = {}
+        for entry in entries:
+            target = entry.get("reply_to") or entry.get("request_id")
+            if target:
+                replies.setdefault(target, []).append(entry)
+        def link(identity):
+            return "#" + str(numbers[identity]) + " " + identity if identity in numbers else str(identity)
+        raw = ["Thread: " + thread["thread_id"]] if entries else ["No messages in main thread."]
+        for index, entry in enumerate(entries, 1):
+            identity = entry["message_id"]
+            kind = entry["kind"]
+            raw.extend(["", "#%d %s | %s | %s" % (index, entry["author"], entry["recorded_at"], kind),
+                        "Message: " + identity])
+            if entry.get("phase"):
+                raw.append("Phase: " + entry["phase"])
+            target = entry.get("reply_to") or entry.get("request_id")
+            if target:
+                raw.append("Reply to " + link(target))
+            linked = replies.get(identity, [])
+            if kind in ("finding-request", "clarification-request"):
+                question = requests.get(identity)
+                if question and question["state"] != "open":
+                    raw.append("ANSWERED — " + question["state"])
+                elif any(reply["kind"] == "escalation" for reply in linked):
+                    raw.append("OWNER DECISION REQUIRED")
+                elif linked:
+                    raw.append("ANSWERED")
+                else:
+                    raw.append("Awaiting reviewer reply")
+            elif kind == "main.note":
+                raw.append("Routine note — no scheduling effect")
+            if linked:
+                raw.append("Replies: " + "; ".join(link(reply["message_id"]) for reply in linked))
+            if identity in rulings:
+                ruling = rulings[identity]
+                raw.append("RULING — " + ruling["status"])
+                if ruling.get("supersedes"):
+                    raw.append("Supersedes: " + "; ".join(link(target) for target in ruling["supersedes"]))
+            raw.extend(_body_lines(entry["body"]))
+    # Preserve paragraph breaks and every character; terminal control bytes are
+    # visible escapes, never executable terminal controls. No body ellipsis.
+    lines = []
+    for line in raw:
+        safe = "".join(char if char.isprintable() else repr(char)[1:-1] for char in line.expandtabs(4))
+        lines.extend(textwrap.wrap(safe, width=max(1, columns), replace_whitespace=False,
+                                   drop_whitespace=False, break_on_hyphens=False) or [""])
+    return lines
+
+
 def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()):
     """The whole screen as text. Pure: the same inputs paint the same lines.
 
@@ -496,7 +579,17 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
     if view.failure:
         lines = ["Project filter unavailable", _cut(said, columns), _cut(view.failure, columns)]
         return Frame(tuple(lines + [""] * (rows - 4) + [_cut(LIST_KEYS, columns)]), None, state)
-    if state.screen == LIST:
+    if state.screen == THREAD:
+        held = view.job(state.job_id)
+        head = [_cut("Main inbox | " + str(state.job_id), columns), _cut(said, columns),
+                _cut("Read only; no acknowledgement. Use CLI to reply.", columns)]
+        details = _thread_lines(view, columns) if held else [str(state.job_id) + ABSENT]
+        height = rows - len(head) - 1
+        top = max(0, min(state.thread_line, len(details) - height))
+        body = details[top:top + height]
+        state = dataclasses.replace(state, thread_line=top)
+        at, keys = None, " ↑↓ PgUp/PgDn Home/End | Esc detail | r refresh | q quit"
+    elif state.screen == LIST:
         waiting = sum(1 for one in view.jobs if one[1]["headline"] == DECISION_NEEDED)
         count = sum(not isinstance(one[0], tuple) for one in view.jobs)
         work_count = len(view.jobs) - count
@@ -600,6 +693,9 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
 class _Display:
     snapshot: object
     views: dict
+    thread_job: object = None
+    thread: object = None
+    thread_failure: object = None
 
     def view(self, project, archive):
         if self.snapshot.document is None:
@@ -616,7 +712,7 @@ class _Display:
         return View()
 
 
-def _refresh(viewer, previous, results):
+def _refresh(viewer, previous, results, thread_source=None, thread_job=None):
     """Worker-owned reading and complete display preparation; no UI state."""
     snapshot = viewer.refresh()
     try:
@@ -639,6 +735,16 @@ def _refresh(viewer, previous, results):
                                       published_at=old.published_at)
         viewer.snapshot = snapshot
         display = _Display(snapshot, previous.views)
+    if thread_job is not None:
+        try:
+            if thread_source is None:
+                raise ValueError("this status source has no thread reader; open the TUI with --instance")
+            thread = copy.deepcopy(thread_source(thread_job))
+            if thread["job_id"] != thread_job:
+                raise ValueError("thread reader returned a different Job")
+            display = dataclasses.replace(display, thread_job=thread_job, thread=thread)
+        except Exception as exc:
+            display = dataclasses.replace(display, thread_job=thread_job, thread_failure=type(exc).__name__ + ": " + str(exc))
     results.put(display)
 
 
@@ -646,6 +752,7 @@ class Session:
     """UI-owned navigation and completed displays, with one background read."""
 
     def __init__(self, source, *, clock=time.monotonic, wall=time.time, interval=INTERVAL_SECONDS, project=None, archive="visible", max_snapshot_bytes=job_viewer.MAX_SNAPSHOT_BYTES):
+        self.thread_source = getattr(source, "read_thread", None)
         self.interval = job_viewer.checked_interval(interval)
         self.viewer = job_viewer.JobViewer(source, clock=clock, wall=wall, interval=self.interval,
                                            sleeper=lambda seconds: None, max_snapshot_bytes=max_snapshot_bytes)
@@ -672,7 +779,10 @@ class Session:
 
     @property
     def view(self):
-        return label_view(self._display.view(self.state.project, self.state.archive), self.state.labels)
+        view = label_view(self._display.view(self.state.project, self.state.archive), self.state.labels)
+        if self.state.screen == THREAD and self._display.thread_job == self.state.job_id:
+            return dataclasses.replace(view, thread=self._display.thread, thread_failure=self._display.thread_failure)
+        return view
 
     def read(self):
         """Request a refresh; overlapping requests coalesce into the active read."""
@@ -680,7 +790,8 @@ class Session:
             return False
         # A blocked read must not keep the terminal process alive on quit.
         # The daemon owns only its reader and result queue, never curses/state.
-        self._reader = threading.Thread(target=_refresh, args=(self.viewer, self._display, self._results),
+        self._reader = threading.Thread(target=_refresh, args=(self.viewer, self._display, self._results, self.thread_source,
+                                              self.state.job_id if self.state.screen == THREAD else None),
                                         name="job-tui-refresh", daemon=True)
         self._reader.start()
         return True
@@ -694,6 +805,8 @@ class Session:
         self.read_at = self.clock()
         self._observe_headlines()
         self.state = settle(self.state, self.view)
+        if self.state.screen == THREAD and self._display.thread_job != self.state.job_id:
+            self.read_at = None  # selected while the previous single-flight read was in progress
         return True
 
     def _observe_headlines(self):
@@ -739,6 +852,7 @@ class Session:
         return not self._closed and self._reader is None and (self.read_at is None or self.clock() - self.read_at >= self.interval)
 
     def key(self, name, *, page=10):
+        previous_screen = self.state.screen
         if self.state.editing:
             if name == 'open':
                 field = 'query' if self.state.editing == 'search' else 'labels'
@@ -765,6 +879,8 @@ class Session:
             self.read()
         elif name is not None:
             self.state = step(self.state, name, self.view, page=page, rows=self.rows, columns=getattr(self, "columns", None))
+        if self.state.screen == THREAD and previous_screen != THREAD:
+            self.read()
         return self.state
 
     def frame(self, rows, columns):
@@ -794,7 +910,7 @@ def source_from(place, *, max_snapshot_bytes=job_viewer.MAX_SNAPSHOT_BYTES):
     return read
 
 
-_NAMED = {"/": "search", "L": "labels", "P": "project-filter", "a": "archive-filter", "p": "filter", "k": "up", "j": "down", "g": "home", "G": "end", "n": "next", "r": "read",
+_NAMED = {"i": "inbox", "/": "search", "L": "labels", "P": "project-filter", "a": "archive-filter", "p": "filter", "k": "up", "j": "down", "g": "home", "G": "end", "n": "next", "r": "read",
           "q": "quit", "\n": "open", "\r": "open", "l": "open", "h": "back",
           "\x1b": "back", "\x7f": "back", "\x08": "back", "\x03": "quit"}
 

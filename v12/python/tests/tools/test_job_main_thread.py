@@ -95,6 +95,67 @@ class MainConversation(fixture.HandoffCase):
     def conversation(self):
         return main_thread.read(self.jobs, self.authority, 'job-a')
 
+    def test_tui_reads_canonical_thread_without_writes_and_refreshes_owner_answer(self):
+        from tools import job_status
+        from tests.tools import test_job_tui as tui_fixture
+        import sqlite3
+
+        main_thread.note(self.jobs, self.authority, 'job-a', 'owner before request', actor=self.actor, operation_id='tui-before')
+        held, answered = self.escalation()
+        main_thread.ruling(self.jobs, self.authority, 'job-a', 'standing guidance', actor=self.actor, operation_id='tui-rule')
+        config = Path(self.root, 'thread-config.json')
+        config.write_text(json.dumps({'authority_store': str(Path(self.root, 'authority.sqlite3'))}))
+        settings = dict(BATON_V12_STAGE_EXECUTION_CONFIG=str(config), BATON_V12_AUTHORITY_UUID=self.AUTHORITY,
+                        BATON_V12_JOB_STORE=str(Path(self.root, 'handoff-jobs.sqlite3')))
+        def contents():
+            with contextlib.closing(sqlite3.connect(Path(self.root, 'authority.sqlite3'))) as authority:
+                return list(self.jobs._connection.iterdump()), list(authority.iterdump())
+        before = contents()
+        expected = self.conversation()
+        source = job_status.source(settings)
+        # The status fixture supplies only the index; the production thread
+        # adapter opens real validated read-only stores with services absent.
+        with mock.patch.object(job_status, 'read', return_value=tui_fixture.document(tui_fixture.queued_job('job-a'))), \
+             mock.patch.object(main_thread, 'read', wraps=main_thread.read) as reading_thread:
+            session = job_tui.Session(source)
+            self.addCleanup(session.close)
+            tui_fixture.read(session)
+            reading_thread.assert_not_called()
+            session.key('open')
+            session.key('inbox')
+            session._reader.join(5)
+            self.assertTrue(session.poll())
+            self.assertIsNone(session.view.thread_failure)
+            self.assertEqual(session.view.thread, expected)
+            self.assertEqual([one['author'] for one in session.view.thread['entries']],
+                             [fixture.OWNER, fixture.WRITER, fixture.REVIEWER, fixture.OWNER])
+            text = '\n'.join(job_tui._thread_lines(session.view, 180))
+            self.assertIn('OWNER DECISION REQUIRED', text)
+            self.assertIn('RULING — active', text)
+            self.assertIn(QUESTION, text)
+            self.assertIn('Phase: job-a/review', text)
+            self.assertEqual(contents(), before)
+            self.answer(held)
+            answered_state = contents()
+            session.key('read')
+            session._reader.join(5)
+            self.assertTrue(session.poll())
+            text = '\n'.join(job_tui._thread_lines(session.view, 180))
+            self.assertNotIn('OWNER DECISION REQUIRED', text)
+            self.assertIn('ANSWERED — answer-recorded', text)
+            self.assertIn(ANSWER, text)
+            self.assertEqual(session.state.job_id, 'job-a')
+            self.assertEqual(contents(), answered_state)
+            session.key('back')
+            session.key('back')
+            self.assertNotIn(QUESTION, '\n'.join(session.frame(24, 180).lines))
+            self.assertNotIn('entries', session.snapshot.document)
+        # Missing stores refuse; the read path never initializes them.
+        missing = Path(self.root, 'absent-jobs.sqlite3')
+        with self.assertRaises((ContractRefusal, OSError, sqlite3.Error)):
+            job_status.read_thread(dict(settings, BATON_V12_JOB_STORE=str(missing)), 'job-a')
+        self.assertFalse(missing.exists())
+
     def test_case_1_legacy_main_and_stable_identity(self):
         first = self.conversation()
         self.assertEqual(first['entries'], [])
