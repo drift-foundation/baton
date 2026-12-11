@@ -298,3 +298,49 @@ class Snapshot(fixtures.JobManagerCase):
         authority.create_work('0000000a-W22', 'impl', contract=V12, operation_id='late')
         self.assertEqual(len(frozen.work_snapshot()['works']), 21)
         self.assertEqual(len(authority.work_snapshot()['works']), 22)
+
+
+    # Work 020: whole-store derivations run once per detached snapshot.
+
+    def test_pending_endings_is_derived_once_per_snapshot_and_never_on_a_live_store(self):
+        from baton_v12.job_manager import ending
+        for number in range(4):
+            identity = str(Uuid(int=number + 1))
+            fixtures.admitted_submit(self.jobs, fixtures.submission('memo-' + identity, [fixtures.job(identity, stages=[fixtures.stage(work_id='0000000a-W' + str(number + 1))])]))
+        derive = ending._pending_endings
+        with mock.patch.object(ending, '_pending_endings', side_effect=derive) as counted:
+            self.status()
+            self.assertEqual(counted.call_count, 1)
+            ending.pending_endings(self.jobs)
+            ending.pending_endings(self.jobs)
+            self.assertEqual(counted.call_count, 3)
+        self.assertEqual(self.status(), self.reference())
+
+    def test_a_memoized_answer_is_a_copy_and_a_refusal_is_not_kept(self):
+        from baton_v12.records import snapshot_memo
+        snapshot = read_snapshot.load(self.jobs)
+        calls = []
+        def compute(store):
+            calls.append(1)
+            return [{'k': 1}]
+        first = snapshot_memo(snapshot, 'probe', compute)
+        first[0]['k'] = 2
+        self.assertEqual(snapshot_memo(snapshot, 'probe', compute), [{'k': 1}])
+        self.assertEqual(len(calls), 1)
+        def refuse(store):
+            calls.append(1)
+            raise ContractRefusal('refused', 'precondition', 'refused')
+        for _ in range(2):
+            with self.assertRaises(ContractRefusal):
+                snapshot_memo(snapshot, 'refusing', refuse)
+        self.assertEqual(len(calls), 3)
+        snapshot_memo(self.jobs, 'probe', compute)
+        snapshot_memo(self.jobs, 'probe', compute)
+        self.assertEqual(len(calls), 5)
+
+
+class LoneSurrogate(fixtures.JobManagerCase):
+    def test_lone_surrogates_are_found_and_astral_characters_are_not(self):
+        from baton_v12.contracts import canonical
+        for text, expected in (('', False), ('plain', False), ('a\U0001F600b', False), ('a\ud800b', True), ('\udfff', True), ('x' * 10000 + '\udc00', True)):
+            self.assertEqual(canonical._has_lone_surrogate(text), expected, repr(text[-3:]))
