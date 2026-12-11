@@ -26,6 +26,12 @@ import attempt_log_format
 class FailureCause(adapter.LineCase):
     def setUp(self):
         super().setUp()
+        # These private descriptor-layout fixtures have no selected topology.
+        # Never inherit the containing worker image's marker or Job selection.
+        self.enterContext(mock.patch.object(claude_agent.ClaudeAgent, 'LAYOUT_DOCUMENT',
+                                            os.path.join(self.home, 'no-layout-selection')))
+        self.enterContext(mock.patch.object(claude_agent.ClaudeAgent, 'LAYOUT_MARKER',
+                                            os.path.join(self.home, 'no-layout-marker')))
         self.logs = Path(self.home, 'logs')
         self.logs.mkdir()
         owner = log_fixture.LogRoom()
