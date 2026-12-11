@@ -334,6 +334,7 @@ PARALLEL_MODULES = ("tests.tools.test_command_refusals",
                     "tests.tools.test_design_approval",
                     "tests.tools.test_nine_worker",
                     "tests.tools.test_worker_inbox",
+                    "tests.tools.test_work_thread_delivery",
     # W110935: the integration worker's additive provider wrapper. PARALLEL:
     # every case owns one temporary root, the process seam is a recording
     # callable and no provider, credential, engine or network is reached.
