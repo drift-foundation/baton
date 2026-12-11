@@ -1737,7 +1737,15 @@ def raw_logs_of(store, attempt_id):
             unavailable.append(dict(native, stream="native"))
         if unavailable:
             one = unavailable[0]
-            reason = one["why"][:300]
+            # Sidecar reasons are worker data. Status reports only a closed
+            # observation, never arbitrary raw-log prose (or a credential).
+            reason = {"absent": "no retained stream file", "inaccessible": "storage could not be opened or inspected",
+                      "failed": "capture did not complete", "corrupt": "capture metadata is invalid"}[one["state"]]
+            if one["state"] == "inaccessible":
+                errors = ("FileNotFoundError", "PermissionError", "NotADirectoryError", "OSError")
+                error = next((name for name in errors if name in one.get("why", "")), None)
+                if error:
+                    reason += ": " + error
             return ("raw logs unavailable or incomplete: " + one["stream"] + ": " + one["state"] + " (" + reason + ")"
                     + (f"; {len(unavailable) - 1} other unavailable streams; use logs locators" if len(unavailable) > 1 else ""))
         return "raw logs readable in retained attempt storage (capture completeness remains per stream)"

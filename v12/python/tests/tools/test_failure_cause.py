@@ -215,3 +215,16 @@ class ResponseContract(unittest.TestCase):
         self.assertLessEqual(len(line), 512)
         self.assertNotIn('sk-sensitive', line)
         self.assertIn('...', line)
+
+
+    def test_log_availability_never_copies_sidecar_prose(self):
+        for state in ('failed', 'inaccessible'):
+            with self.subTest(state=state), mock.patch.object(model_attribution, 'selection_of', return_value={'logs_root': '/scratch/logs'}), mock.patch.object(
+                    attempt_logs, 'locators', return_value={'streams': [{'stream': 'verification.stderr', 'state': state,
+                        'why': 'PermissionError opaque-fixture-credential-value'}],
+                        'native': {'state': 'absent', 'why': 'opaque-fixture-credential-value'}}):
+                line = failure_cause.raw_logs_of(None, 'attempt-fixture')
+                self.assertNotIn('opaque-fixture-credential-value', line)
+                self.assertIn(state, line)
+                if state == 'inaccessible':
+                    self.assertIn('PermissionError', line)
