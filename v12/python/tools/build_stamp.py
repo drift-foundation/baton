@@ -23,6 +23,7 @@ READ-ONLY, ALWAYS. `rev-parse` and `status --porcelain --untracked-files=normal`
 observe; nothing here writes, stages, commits or tags, and no agent performs a
 version-control mutation.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -147,6 +148,11 @@ def _is_generated(line):
         if one.endswith("/") and said.rstrip("/") + "/" == one:
             return True
     return False
+
+
+def converter_sha256(distribution):
+    """Exact converter source bytes, captured before freezing (not a Git identity)."""
+    return hashlib.sha256((Path(distribution) / "tools" / "job_store_conversion.py").read_bytes()).hexdigest()
 
 
 def write(place, stamp):

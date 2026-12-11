@@ -48,7 +48,7 @@ from urllib.parse import quote
 from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import JobStore, job_archive, schema, work_dependencies
 from baton_v12.job_manager.schema import STORE_KIND, check_authority
-from tools import instance, runtime_upgrade, stack
+from tools import build_stamp, instance, runtime_upgrade, stack, stack_command
 
 RECORD_SCHEMA = "baton.v12.job-store-conversion/1"
 SOURCE_VERSION = 17
@@ -95,6 +95,21 @@ def _sha256(path):
         for block in iter(lambda: reading.read(CHUNK), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _converter_sha256():
+    """Source and frozen runs name the same source bytes; never guess provenance."""
+    if stack_command.frozen():
+        stamp = build_stamp.stamped()
+        digest = stamp.get("job_store_converter_sha256") if isinstance(stamp, dict) else None
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ConversionRefusal("this build has no valid converter source identity; rebuild the runtime. Nothing was changed.")
+        return digest
+    try:
+        # Ignore any stale build stamp beside a mutable source checkout.
+        return _sha256(__file__)
+    except OSError as failure:
+        raise ConversionRefusal("the converter source identity cannot be read; nothing was changed.") from failure
 
 
 def _files(store):
@@ -541,6 +556,7 @@ def _discard(*places):
 
 
 def convert(place, settled_status, *, stream, now=_now):
+    converter_digest = _converter_sha256()
     document = instance.read(place)
     places, authority_uuid = _held(document)
     shapes = _shapes()
@@ -630,7 +646,7 @@ def convert(place, settled_status, *, stream, now=_now):
                   "from_version": SOURCE_VERSION, "to_version": TARGET_VERSION,
                   "authority_uuid": authority_uuid,
                   "converter": {"module": "tools/job_store_conversion.py",
-                                "sha256": _sha256(__file__), "step": STEP,
+                                "sha256": converter_digest, "step": STEP,
                                 "shapes": SHAPE_DIGESTS},
                   "settled_status": {"path": str(settled_status),
                                      "sha256": status_digest,

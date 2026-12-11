@@ -148,6 +148,65 @@ class Fixture(unittest.TestCase):
             connection.close()
 
 
+class ConverterIdentity(Fixture):
+    def test_source_identity_is_exact_and_ignores_stale_stamps(self):
+        from tools import build_stamp
+        expected = hashlib.sha256(Path(conversion.__file__).read_bytes()).hexdigest()
+        with mock.patch.object(build_stamp, "stamped", side_effect=AssertionError("source must not read a stamp")):
+            self.assertEqual(conversion._converter_sha256(), expected)
+            self.run_step("convert")
+        record = json.loads(Path(self.names["record"]).read_text())
+        self.assertEqual(record["converter"]["sha256"], expected)
+        self.assertEqual(build_stamp.converter_sha256(_DISTRIBUTION), expected)
+
+    def test_packaging_captures_exact_dirty_bytes_without_git(self):
+        from tools import build_stamp
+        source = self.root / "source"
+        (source / "tools").mkdir(parents=True)
+        path = source / "tools" / "job_store_conversion.py"
+        for raw in (b"first source", b"dirty source"):
+            path.write_bytes(raw)
+            self.assertEqual(build_stamp.converter_sha256(source), hashlib.sha256(raw).hexdigest())
+        path.unlink()
+        with self.assertRaises(OSError):
+            build_stamp.converter_sha256(source)
+
+    def test_frozen_identity_uses_captured_bytes_without_a_source_file(self):
+        from tools import build_stamp
+        expected = build_stamp.converter_sha256(_DISTRIBUTION)
+        stamp = dict(schema=build_stamp.SCHEMA, job_store_converter_sha256=expected)
+        build_stamp.write(self.root / build_stamp.FILENAME, stamp)
+        with mock.patch.object(stack_command, "frozen", return_value=True), mock.patch.object(stack_command, "resources", return_value=self.root), mock.patch.object(conversion, "__file__", str(self.root / "absent.py")):
+            self.assertEqual(conversion._converter_sha256(), expected)
+            self.run_step("convert")
+        self.assertEqual(json.loads(Path(self.names["record"]).read_text())["converter"]["sha256"], expected)
+        self.assertSourceIntact()
+
+    def test_missing_or_malformed_frozen_identity_refuses_before_changing_outputs(self):
+        from tools import build_stamp
+        stamp_path = self.root / build_stamp.FILENAME
+        Path(self.names["partial"]).write_bytes(b"retained partial")
+        bad = [None, b"not json", b"[]", b'{"schema":"unknown"}']
+        bad += [json.dumps(dict(schema=build_stamp.SCHEMA, job_store_converter_sha256=value)).encode()
+                for value in (None, "", "a" * 63, "g" * 64, "A" * 64, 123, [], {})]
+        with mock.patch.object(stack_command, "frozen", return_value=True), mock.patch.object(stack_command, "resources", return_value=self.root):
+            for raw in bad:
+                with self.subTest(stamp=raw):
+                    if raw is not None:
+                        stamp_path.write_bytes(raw)
+                    self.assertIn("no valid converter source identity", self.refused("convert"))
+                    self.assertEqual(Path(self.names["partial"]).read_bytes(), b"retained partial")
+                    self.assertFalse(Path(self.names["record"]).exists())
+                    self.assertFalse(Path(self.names["converted"]).exists())
+                    self.assertSourceIntact()
+
+    def test_unreadable_source_refuses_without_falling_back_to_a_stamp(self):
+        with mock.patch.object(conversion, "__file__", str(self.root / "absent.py")):
+            self.assertIn("source identity cannot be read", self.refused("convert"))
+        self.assertFalse(Path(self.names["partial"]).exists())
+        self.assertSourceIntact()
+
+
 class HistoricalManualLineage(Fixture):
     def build_store(self):
         super().build_store()

@@ -46,7 +46,10 @@ _sys.path.insert(0, HERE)
 from tools import build_stamp as _stamp                      # noqa: E402
 
 STAMP = os.path.join(SPECPATH, _stamp.FILENAME)
-_stamp.write(STAMP, _stamp.capture())
+# PyInstaller archives Python modules: their runtime __file__ need not exist.
+# Keep the exact converter source identity even for dirty/no-Git builds.
+_stamp.write(STAMP, dict(_stamp.capture(),
+                         job_store_converter_sha256=_stamp.converter_sha256(HERE)))
 
 hidden = [
     # Resolved from deployment documents by `module:attribute`, never imported
