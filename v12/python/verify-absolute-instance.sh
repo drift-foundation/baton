@@ -26,6 +26,8 @@ ids = ['tests.tools.test_absolute_instance.AbsoluteInstance.test_settle_attempt_
     'tests.tools.test_absolute_instance.AbsoluteInstance.test_cancel_job_relative_selector_and_replay',
     'tests.tools.test_absolute_instance.AbsoluteInstance.test_invalid_selector_refuses_before_enqueue',
     'tests.tools.test_absolute_instance.AbsoluteInstance.test_changed_runtime_refuses_before_enqueue',
+    'tests.tools.test_command_refusals.InstalledErrors.test_start_phase_and_settle_attempt_dispatch_after_parsing',
+    'tests.tools.test_command_refusals.InstalledErrors.test_start_phase_and_settle_attempt_missing_instance_refused_before_dispatch',
     'tests.tools.test_instance.EveryPathIsDerived.test_a_prepared_instance_reads_back',
     'tests.tools.test_instance.EveryPathIsDerived.test_a_selector_read_from_another_place_is_refused',
     'tests.tools.test_instance.TheRuntimeIsBoundWhole.test_a_changed_runtime_is_refused_by_verify',
