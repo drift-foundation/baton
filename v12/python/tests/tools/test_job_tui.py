@@ -2766,3 +2766,143 @@ class AttemptCauses(Case):
         read(session)
         session.key("open")
         self.assertNotIn(job_observation.NO_RECORDED_CAUSE, self.text(session, 45, 240))
+
+
+class CompactWorkerHeader(Case):
+    def snapshot(self, count=1):
+        doc = document(queued_job("visible-job"))
+        doc["admission_control"] = dict(
+            drain=dict(open=None), stop=dict(open=None), requests=[], creation_requests=[], recovery_requests=[],
+            safety=dict(safe_to_stop=False, held_unstarted=[]), switch=dict(ready_to_switch=False),
+            workers=[dict(worker_id="worker-" + str(index), classification="IDLE", closed=False,
+                          allocations=[], outstanding_bindings=[], runtime_revision=1, blockers=[])
+                     for index in range(count)])
+        return doc
+
+    def header(self, doc, columns=240):
+        session = self.session(doc)
+        read(session)
+        return session, self.painted(session, rows=12, columns=columns)
+
+    def test_one_worker_line_for_one_four_and_thirteen_workers(self):
+        for count in (1, 4, 13):
+            with self.subTest(count=count):
+                doc = self.snapshot(count)
+                original = copy.deepcopy(doc)
+                session, painted = self.header(doc)
+                self.assertEqual(painted.lines[4], f"Workers {count} · busy 0 · idle {count} · held 0 · unavailable 0 · bound 0 · draining 0")
+                self.assertEqual(sum(line.startswith("Workers ") for line in painted.lines), 1)
+                self.assertEqual(sum(NOW in line for line in painted.lines), 1)
+                self.assertFalse(any(line.startswith("Safe to stop:") for line in painted.lines))
+                self.assertFalse(any("worker-" in line for line in painted.lines))
+                self.assertIn("visible-job", self.selected_line(session, rows=12, columns=240))
+                self.assertEqual(doc, original)
+
+    def test_busy_requires_current_runtime_bound_counts_workers_and_closure_overlaps(self):
+        doc = self.snapshot(4)
+        held = doc["admission_control"]
+        running = running_job("running-job")
+        doc["jobs"].append(running)
+        workers = held["workers"]
+        workers[0].update(classification="ACTIVE", allocations=[dict(assignment_id="attempt-running-job", allocation_state="reserved")],
+                          outstanding_bindings=[dict(job_id="running-job", role="implementation"), dict(job_id="other", role="review")], closed=True)
+        workers[1].update(classification="ACTIVE", allocations=[dict(assignment_id="not-started", allocation_state="reserved")])
+        held["safety"]["held_unstarted"] = ["not-started"]
+        workers[2]["outstanding_bindings"] = [dict(job_id="waiting-job", role="review")]
+        # The old safety classification is UNKNOWN solely because another
+        # worker is live; this idle worker has valid runtime observation.
+        workers[2].update(classification="UNKNOWN", blockers=["live or uncertain runtime: attempt-running-job"])
+        workers[3].update(classification="UNKNOWN", runtime_revision=None)
+        _, painted = self.header(doc)
+        self.assertEqual(painted.lines[4], "Workers 4 · busy 1 · idle 1 · held 1 · unavailable 1 · bound 2 · draining 1")
+        self.assertIn("Safe to stop: no/unknown", painted.lines[3])
+        self.assertIn("ready to switch: no/unknown", painted.lines[3])
+
+    def test_recovery_missing_and_uncertain_observations_are_unavailable(self):
+        for runtime, allocation, revision, blockers in (
+                ("running", "recovery-required", 1, []),
+                ("uncertain", "reserved", 1, []),
+                (None, "reserved", 1, []),
+                ("running", "reserved", None, []),
+                ("running", "reserved", 1, ["owner evidence changed during observation"])):
+            with self.subTest(runtime=runtime, allocation=allocation, revision=revision, blockers=blockers):
+                doc = self.snapshot()
+                job = running_job("busy")
+                job["stages"][0]["runtime"]["execution_runtime"] = runtime
+                doc["jobs"].append(job)
+                doc["admission_control"]["workers"][0].update(
+                    allocations=[dict(assignment_id="attempt-busy", allocation_state=allocation)], runtime_revision=revision, blockers=blockers)
+                _, painted = self.header(doc)
+                self.assertIn("busy 0 · idle 0 · held 0 · unavailable 1", painted.lines[4])
+        # A runtime for a different attempt must not prove this allocation busy.
+        doc["admission_control"]["workers"][0].update(
+            allocations=[dict(assignment_id="another-attempt", allocation_state="reserved")], runtime_revision=1, blockers=[])
+        _, painted = self.header(doc)
+        self.assertIn("busy 0 · idle 0 · held 0 · unavailable 1", painted.lines[4])
+
+    def test_safety_answers_are_preserved_and_not_inferred_from_idle_counts(self):
+        for safe in (False, True):
+            for ready in (False, True):
+                doc = self.snapshot(0)
+                held = doc["admission_control"]
+                held["safety"]["safe_to_stop"] = safe
+                held["switch"]["ready_to_switch"] = ready
+                held["drain"]["open"] = dict(epoch=7)
+                held["stop"]["open"] = dict(epoch=8)
+                _, painted = self.header(doc)
+                self.assertIn("Admission: drained epoch 7; Safe to stop: " + ("yes" if safe else "no/unknown"), painted.lines[3])
+                self.assertIn("ready to switch: " + ("yes" if ready else "no/unknown"), painted.lines[3])
+                self.assertIn("execution: stopped epoch 8; pending: 0", painted.lines[3])
+                self.assertTrue(painted.lines[4].startswith("Workers 0 · busy 0 · idle 0"))
+
+    def test_narrow_terminal_truncates_without_consuming_job_rows(self):
+        doc = self.snapshot(13)
+        for columns in (60, 79, 100):
+            _, painted = self.header(doc, columns)
+            self.assertEqual(len(painted.lines), 12)
+            self.assertTrue(all(len(line) <= columns for line in painted.lines))
+            self.assertEqual(sum(line.startswith("Workers ") for line in painted.lines), 1)
+            self.assertIn("Safe to stop: no/unknown", painted.lines[3])
+            self.assertIsNotNone(painted.selected)
+        _, painted = self.header(doc, 20)
+        self.assertTrue(painted.lines[0].startswith("terminal too small"))
+        self.assertTrue(all(len(line) <= 20 for line in painted.lines))
+
+    def test_project_filter_keeps_combined_workers_and_decision_count(self):
+        from baton_v12.job_manager import project_views
+        doc = self.snapshot(4)
+        project = "11111111-1111-4111-8111-111111111111"
+        doc["project_catalog"] = dict(state="available", projects=[dict(project_uuid=project, display_name="Only project")])
+        job = held_job("decision-job")
+        job["project_binding"] = dict(schema=project_views.SCHEMA, state="bound", project_id=project, team_id="team", project_name="Only project")
+        doc["jobs"].append(job)
+        session, initial = self.header(doc)
+        session.filter(project)
+        filtered = self.painted(session, rows=12, columns=240)
+        self.assertEqual(initial.lines[4], filtered.lines[4])
+        self.assertIn("1 needs a decision", initial.lines[0])
+        self.assertIn("1 needs a decision", filtered.lines[0])
+
+    def test_cli_worker_and_request_details_are_preserved(self):
+        from baton_v12.job_manager.admission_drain import summary
+        doc = self.snapshot(4)
+        held = doc["admission_control"]
+        held["requests"] = [dict(request_id="request-one", state="accepted")]
+        held["creation_requests"] = [dict(request_id="creation-one", state="held", hold=dict(code="source-unavailable"))]
+        held["recovery_requests"] = [dict(operation_id="recovery-one", status=dict(state="held"))]
+        detail = summary(doc)
+        self.assertEqual(detail[2:6], [f"worker-{index}: IDLE; outstanding bindings: 0" for index in range(4)])
+        self.assertTrue(detail[1].startswith("Safe to stop:"))
+        _, painted = self.header(doc)
+        self.assertEqual(list(painted.lines[5:8]), detail[6:])
+        self.assertIn("pending: 3", painted.lines[3])
+
+    def test_absent_and_unavailable_admission_do_not_invent_counts(self):
+        for admission in (None, dict(unavailable="simulated read failure")):
+            doc = document(queued_job("visible-job"))
+            if admission is not None:
+                doc["admission_control"] = admission
+            _, painted = self.header(doc)
+            self.assertFalse(any(line.startswith("Workers ") for line in painted.lines))
+            if admission is not None:
+                self.assertIn("Admission control: unknown (owner evidence unavailable)", painted.lines)

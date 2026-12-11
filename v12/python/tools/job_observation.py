@@ -1148,6 +1148,47 @@ def confirmed_running(stage):
     return _mapping(stage.get("runtime")).get("execution_runtime") in CONFIRMED_RUNNING_RUNTIMES
 
 
+def admission_header(document, lines):
+    """Bounded worker presentation of the existing instance-wide observations.
+
+    Bindings and closures overlap activity counts. UNKNOWN worker *safety* can
+    result from another worker's runtime, so it is not an activity/health fact.
+    Keep the detailed CLI summary and the authoritative safety answers intact.
+    """
+    held = document.get("admission_control")
+    if not held or "unavailable" in held:
+        return lines
+    workers = held["workers"]
+    stages = {stage.get("attempt_id"): stage for job in document.get("jobs", [])
+              for stage in job.get("stages", []) if stage.get("attempt_id")}
+    unstarted = set(held["safety"].get("held_unstarted", []))
+    counts = dict(busy=0, idle=0, held=0, unavailable=0)
+    for worker in workers:
+        allocations = worker["allocations"]
+        attempts = [stages.get(row["assignment_id"], {}) for row in allocations]
+        unavailable = (worker.get("runtime_revision") is None
+                       or "owner evidence changed during observation" in worker.get("blockers", [])
+                       or any(row["allocation_state"] == "recovery-required" for row in allocations))
+        if unavailable:
+            state = "unavailable"
+        elif any(confirmed_running(stage) for stage in attempts):
+            state = "busy"
+        elif any(row["assignment_id"] not in unstarted and
+                 _mapping(stage.get("runtime")).get("execution_runtime") in (None, "uncertain")
+                 for row, stage in zip(allocations, attempts)):
+            state = "unavailable"
+        else:
+            state = "held" if allocations else "idle"
+        counts[state] += 1
+    worker_line = "Workers " + str(len(workers)) + "".join(" · " + key + " " + str(value) for key, value in counts.items())
+    worker_line += " · bound " + str(sum(bool(worker["outstanding_bindings"]) for worker in workers))
+    worker_line += " · draining " + str(sum(bool(worker["closed"]) for worker in workers))
+    # Summary's first two lines are admission and safety; its next N lines
+    # are the per-worker CLI detail. Pending request detail remains visible.
+    admission, rest = lines[0].split("; ", 1)
+    return [admission + "; " + lines[1] + "; " + rest, worker_line] + lines[2 + len(workers):]
+
+
 def _recorded_runtime_word(stage):
     """The recorded runtime axis for a sentence, `not observed` when absent."""
     axis = _mapping(_mapping(stage).get("runtime")).get("execution_runtime")

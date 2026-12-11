@@ -916,3 +916,31 @@ class. `tests.tools.test_satisfied_elsewhere` belongs once to the parallel
 registry and `tools-pure`. Prepared-interpreter verification uses `just test-one`
 with its individual new test IDs, on the final candidate only. Existing test
 expectations and existing disposition outcomes are unchanged.
+
+
+### Compact TUI worker header
+
+`sh v12/python/verify-tui-header.sh` selects individual test IDs for the combined
+instance-wide worker line (1, 4 and 13 workers), exact-attempt running evidence,
+idle versus held/unavailable observations, overlapping bindings and closures,
+safe-to-stop/switch answers, project filters, narrow terminals and retained CLI
+detail. It includes existing decision, WAITING/owner-action and background
+refresh regressions. No scheduling, snapshot schema or refresh threading changes
+are selected. Worker counts deliberately do not follow the project filter.
+
+Busy requires a confirmed running current attempt matched to a worker allocation;
+held means allocated but not running; idle means no allocation. Missing runtime
+observation and recovery-required allocations count as unavailable. Bound counts
+workers with outstanding bindings, not the number of bindings; draining counts
+closed workers and overlaps activity. Instance-wide safety UNKNOWN caused by
+another worker's activity does not make an observed idle worker unavailable.
+The safety and switch answers remain the authoritative report's answers.
+
+The portable gate uses worker Python and installed dependencies, one worker,
+deterministic snapshots and disposable stores; no live provider, engine or
+whole-group run is selected. `BATON_TUI_HEADER_SUMMARY` retains its JSON ledger,
+collected/executed counts, duration, interpreter and before/after source identity;
+retain its log alongside. Affected logical group: `tools-pure`. Prepared checks
+use `just test-one` with the same individual IDs from the touched TUI module and
+shared observation regressions on the final candidate only. Existing test
+expectations are unchanged; the existing test registry needs no changes.
