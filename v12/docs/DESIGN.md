@@ -2182,8 +2182,11 @@ in the attempt's permission-controlled worker.stderr log.
 **Work 024 owner ruling (2026-12-11).** A new unable response requires a
 cause category (`dependency/tooling`, `environment/resource`, `test-failure`,
 `other`), a one-line reason, the failing step and known failing test IDs.
-Task verification retains bounded, credential-redacted stdout/stderr tails with
-its result. Status, published observations, TUI and review input carry the same
+Owner option B (2026-12-11): task verification MUST run with provider
+credentials absent or unreadable to that process before its bounded stdout/stderr
+tails may enter the result. Masking is a backstop, not the credential boundary.
+Where credentials remain readable (including agent-turn output), preserve the
+existing withholding. Status, published observations, TUI and review input carry the same
 one-line cause. Raw attempt logs survive settlement; unavailable storage must
 be reported truthfully. Historical results without these fields remain readable.
 This supersedes the earlier exclusion of verification output from result

@@ -15,6 +15,23 @@ and explicit unittest/pytest failure lines identify tests. Other nonzero exits
 remain `other` unless output explicitly reports a missing dependency. Causes
 are worker observations, not independent verdicts.
 
+Task verification runs under a Linux Landlock read/execute allowlist installed
+before exec, inherited by descendants. It requires ABI >= 3, no capabilities
+and no mount changes. Only the candidate working directory, declared Python
+imports, pinned verifier ephemeral directories, system runtime directories and
+minimal devices are readable. Provider HOME and credential-root overlap refuses;
+`/proc` and `/sys` have no grant. Symlinks cannot grant access to their targets,
+and process memory reads across the Landlock domain are denied. Passed handles
+are directory-only, stdin is `/dev/null`, and the environment has closed keys.
+An unavailable kernel facility or refused enforcement prevents command execution
+and produces an environment/resource cause. No unsandboxed fallback exists.
+A matched image rebuild is needed to include `verification_isolation.py`.
+
+This does not remove provider access during an agent turn, nor claim to erase
+secrets already copied by a provider into candidate content. Agent-turn output
+withholding is unchanged. Masking remains a backstop for incidental or copied
+values; it is not the verification credential-access boundary.
+
 Each tail retains at most 4096 UTF-8 bytes, read from the invocation's own span
 of its held regular log inode. The read window is 64 KiB; a clipped first line
 is dropped. Registered credential values and credential-shaped text are masked

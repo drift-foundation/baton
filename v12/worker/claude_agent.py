@@ -4048,6 +4048,7 @@ class ClaudeAgent:
         verification_home = self._new_directory(scratch, VERIFICATION_HOME)
         _verification_root, verification_roots = self._new_ephemera(
             scratch, VERIFICATION_EPHEMERA)
+        self._verification_provider_home = self._retained_home() or provider_home
         return {
             "provider": self._closed_environment(
                 home=provider_home, roots=provider_roots, scratch=scratch),
@@ -5764,9 +5765,10 @@ class ClaudeAgent:
     def _ran(self, argv, *, cwd, seconds, env, pass_fds=()):
         """Run the command with durable raw streams and bounded redacted diagnostics.
 
-        Work 024 permits a redacted tail in the result. Raw streams retain the
-        existing private attempt-log policy. The tail reader holds the same
-        regular inode before launch, never a path the command can replace.
+        Work 024 option B: enforce a credential-unreadable Landlock child
+        before exec; only then retain tails. Agent-turn output still follows
+        its existing withholding policy. Raw streams retain the private log
+        policy; tail readers hold the original inode before launch.
         """
         room, fmt = _log_room()
         out = _Captured(room, fmt, "verification.stdout")
@@ -5791,11 +5793,34 @@ class ClaudeAgent:
                 if reader is not None:
                     os.close(reader)
         mask = self._diagnostic_mask()
+        boundary = None
+        isolated = False
         try:
-            answered = self._run(argv, cwd=cwd, env=env, timeout=seconds,
-                                 pass_fds=pass_fds,
-                                 stdout=out.fileno_or_devnull,
-                                 stderr=err.fileno_or_devnull)
+            import verification_isolation
+            forbidden = [CREDENTIAL_ROOT]
+            provider_home = getattr(self, "_verification_provider_home", None)
+            if provider_home:
+                forbidden.append(provider_home)
+            import baton_worker
+            forbidden.append(baton_worker._CREDENTIAL_ROOT)
+            boundary = verification_isolation.Boundary(cwd=cwd, environment=env, pass_fds=pass_fds, forbidden=forbidden)
+            # Only declared environment keys reach the verifier, never provider
+            # credentials inherited from the adapter process environment.
+            allowed = {"PATH", "HOME", "TMPDIR", "XDG_CACHE_HOME", "PYTHONPYCACHEPREFIX", "PYTHONPATH"}
+            if set(env) - allowed:
+                raise verification_isolation.IsolationError("verification environment contains undeclared keys")
+            try:
+                answered = self._run(argv, cwd=cwd, env=env, timeout=seconds,
+                                     pass_fds=(*pass_fds, boundary.fd), preexec_fn=boundary.enter,
+                                     stdin=subprocess.DEVNULL,
+                                     stdout=out.fileno_or_devnull,
+                                     stderr=err.fileno_or_devnull)
+            except subprocess.SubprocessError as failed:
+                if isinstance(failed, subprocess.TimeoutExpired):
+                    isolated = True
+                    raise
+                raise verification_isolation.IsolationError("verification credential isolation could not be enforced") from failed
+            isolated = True
         except subprocess.TimeoutExpired:
             outcome = _Outcome.INTERRUPTED
             raise
@@ -5808,8 +5833,13 @@ class ClaudeAgent:
             outcome = _Outcome.COMPLETED
             return answered.returncode
         finally:
+            if boundary is not None:
+                boundary.close()
+            self._verification_isolation = "enforced: Linux Landlock read allowlist" if isolated else "not run: credential isolation or command startup failed"
             for name, reader, offset in readers:
                 try:
+                    if not isolated:
+                        continue
                     size = os.fstat(reader).st_size
                     start = max(offset, size - 65536)
                     raw = os.pread(reader, 65536, start)
@@ -5867,6 +5897,8 @@ class ClaudeAgent:
         elif failure is not None:
             category = "dependency/tooling" if isinstance(failure, (FileNotFoundError, PermissionError)) else "environment/resource"
             reason = f"verification could not start ({type(failure).__name__})"
+            if type(failure).__name__ == "IsolationError":
+                reason += ": " + str(failure)
         elif status != 0:
             category = "test-failure" if tests else "other"
             reason = f"verification exited {status}"
@@ -5883,7 +5915,7 @@ class ClaudeAgent:
             cause = {"category": category, "reason": reason,
                      "step": fault_detail.safe_detail(" ".join(task["verification"]), mask_exact=self._diagnostic_mask()),
                      "test_ids": list(dict.fromkeys(tests))[:20]}
-        return {"cause": cause, "stdout_tail": tails.get("stdout_tail", ""),
+        return {"cause": cause, "isolation": getattr(self, "_verification_isolation", "not run"), "stdout_tail": tails.get("stdout_tail", ""),
                 "stderr_tail": tails.get("stderr_tail", ""),
                 "tail_state": ("unavailable: attempt log capture could not be read" if len(tails) != 2 else
                                "retained" if getattr(self, "_diagnostic_redaction", None) == "complete" else self._diagnostic_redaction)}
@@ -6348,9 +6380,9 @@ class ClaudeAgent:
     def _verify(self, task, candidate, environment, directories):
         """The task's command, with the admitted bound and retained diagnostics.
 
-        Its private HOME does not provide credential isolation (SEC-4). Only
-        redacted bounded tails enter the result; raw streams stay in attempt
-        storage. These observations are producer evidence, not acceptance.
+        `_ran` enforces credential-unreadable verification before exec. Only
+        its bounded, backstop-redacted tails enter the result; raw streams stay
+        in attempt storage. These are producer observations, not acceptance.
         """
         self._verification_tails = {}
         try:
@@ -6380,37 +6412,12 @@ class ClaudeAgent:
 
 
 def _transcript(task, ending):
-    """`verification.txt`, composed ENTIRELY from things a child did not write.
-
-    W39357 review (2026-08-30T04:01:29Z) [P1]. The parent finding requires this
-    file to carry no credential and no provider diagnostic content, and the
-    previous form copied the command's stdout and stderr into it verbatim --
-    from provider-edited code, running with the attempt's credential mount
-    readable. There is no rule this adapter can apply to those bytes that does
-    not require reading the bearer.
-
-    So the file carries the frozen command, which the OPERATOR wrote into
-    `/input/task.json` and this adapter read from a read-only mount, and the
-    ending, which this adapter got from `wait` rather than from a stream. Both
-    are already published in `result.json`; stating them here keeps the
-    transcript a transcript rather than an empty file.
-
-    AND IT SAYS WHAT IS MISSING AND WHY, because a reader who does not know
-    the output was withheld will read its absence as the command being silent.
-    """
-    return (f"$ {' '.join(task['verification'])}\n"
-            f"{ending}\n"
-            f"\n"
-            f"The command's own stdout and stderr are deliberately not\n"
-            f"reproduced here. It is code from the candidate tree this turn's\n"
-            f"provider edited, and it runs with the attempt's credential mount\n"
-            f"readable -- so its output is exactly the content this proposal\n"
-            f"must not carry, and nothing here can tell one of its bytes from\n"
-            f"another without reading the bearer.\n"
-            f"\n"
-            f"Rerun the command yourself, from the collected candidate tree,\n"
-            f"outside the worker. The acceptance already says that rerun and\n"
-            f"not this file is what an operator trusts.\n")
+    """Structural transcript; bounded isolated output is in result.json."""
+    return (f"$ {' '.join(task['verification'])}\n{ending}\n\n"
+            "The command's own stdout and stderr are deliberately not\n"
+            "reproduced here. See result.json for credential-isolated task\n"
+            "verification tails and their capture/isolation state. Output from\n"
+            "processes with readable credentials remains withheld.\n")
 
 
 def _failure_reason(record, *, partial):

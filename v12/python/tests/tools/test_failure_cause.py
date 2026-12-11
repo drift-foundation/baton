@@ -156,20 +156,77 @@ unittest.main()
     def test_tail_bound_and_next_invocation_do_not_reuse_old_bytes(self):
         agent = claude_agent.ClaudeAgent(run=subprocess.run)
         first = [sys.executable, '-c', "print('old-marker'); print('x' * 70000); print('token=sk-hidden'); print('new-marker')"]
-        agent._ran(first, cwd=self.home, seconds=5, env={})
+        agent._ran(first, cwd=self.command, seconds=5, env={})
         tail = agent._verification_tails['stdout_tail']
         self.assertLessEqual(len(tail.encode()), 4096)
         self.assertNotIn('old-marker', tail)
         self.assertNotIn('sk-hidden', tail)
         self.assertIn('new-marker', tail)
-        agent._ran([sys.executable, '-c', "print('next invocation')"], cwd=self.home, seconds=5, env={})
+        agent._ran([sys.executable, '-c', "print('next invocation')"], cwd=self.command, seconds=5, env={})
         self.assertEqual(agent._verification_tails['stdout_tail'], 'next invocation')
 
     def test_unreadable_registered_credential_suppresses_output(self):
         Path(self.credentials, 'fixture').unlink()
         agent = claude_agent.ClaudeAgent(run=subprocess.run)
-        agent._ran([sys.executable, '-c', "print('opaque-fixture-credential-value')"], cwd=self.home, seconds=5, env={})
+        agent._ran([sys.executable, '-c', "print('opaque-fixture-credential-value')"], cwd=self.command, seconds=5, env={})
         self.assertEqual(agent._verification_tails['stdout_tail'], '[redacted]')
+
+
+    def test_verifier_cannot_read_credentials_or_parent_process(self):
+        credential = str(Path(self.credentials, 'fixture'))
+        link = self.command / 'credential-alias'
+        link.symlink_to(credential)
+        code = f'''import os, pathlib, subprocess, sys
+paths = {[credential, str(link)]!r}
+paths += [f'/proc/{{os.getppid()}}/environ', '/proc/self/root' + paths[0]]
+for path in paths:
+    try:
+        pathlib.Path(path).read_bytes()
+    except PermissionError:
+        print('denied credential/process read')
+    else:
+        raise AssertionError('credential boundary allowed a read')
+probe = subprocess.run([sys.executable, '-c', 'open(' + repr(paths[0]) + ').read()'], capture_output=True)
+assert probe.returncode != 0
+assert b'PermissionError' in probe.stderr
+assert 'opaque-fixture-credential-value' not in str(dict(os.environ))
+print('credential isolation proved for verifier and descendant')
+sys.exit(1)
+'''
+        record = self.run_turn(code)
+        details = record['verification']
+        self.assertIn('isolation proved for verifier and descendant', details['stdout_tail'])
+        self.assertNotIn('AssertionError', details['stderr_tail'])
+        self.assertEqual(details['isolation'], 'enforced: Linux Landlock read allowlist')
+        self.assertNotIn('opaque-fixture-credential-value', json.dumps(details))
+
+    def test_unavailable_isolation_refuses_without_running_task(self):
+        import verification_isolation
+        with mock.patch.object(verification_isolation, 'Boundary', side_effect=verification_isolation.IsolationError('verification requires Linux Landlock')):
+            record = self.run_turn("print('must not execute')\n")
+        details = record['verification']
+        self.assertIsNone(details['status'])
+        self.assertEqual(details['stdout_tail'], '')
+        self.assertEqual(details['stderr_tail'], '')
+        self.surfaces(record, 'verification requires Linux Landlock')
+
+    def test_failed_enforcement_and_overlapping_root_never_run_task(self):
+        import verification_isolation
+        agent = claude_agent.ClaudeAgent(run=subprocess.run)
+        with mock.patch.object(verification_isolation.Boundary, 'enter', side_effect=OSError('refused')):
+            with self.assertRaises(verification_isolation.IsolationError):
+                agent._ran([sys.executable, '-c', "print('must not execute')"], cwd=self.command, seconds=5, env={})
+        self.assertEqual(agent._verification_tails, {})
+        with self.assertRaisesRegex(verification_isolation.IsolationError, 'overlaps'):
+            agent._ran([sys.executable, '-c', "print('must not execute')"], cwd=self.home, seconds=5, env={})
+        self.assertEqual(agent._verification_tails, {})
+
+    def test_verifier_refuses_inherited_secret_environment(self):
+        import verification_isolation
+        agent = claude_agent.ClaudeAgent(run=subprocess.run)
+        with self.assertRaisesRegex(verification_isolation.IsolationError, 'undeclared keys'):
+            agent._ran([sys.executable, '-c', "print('must not execute')"], cwd=self.command, seconds=5, env={'TOKEN': 'opaque-fixture-credential-value'})
+        self.assertEqual(agent._verification_tails, {})
 
 
 class ResponseContract(unittest.TestCase):

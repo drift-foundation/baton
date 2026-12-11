@@ -923,7 +923,10 @@ expectations and existing disposition outcomes are unchanged.
 `sh v12/python/verify-failure-cause.sh` selects individual IDs covering missing
 executables, failing test IDs, timeouts, structured unable responses, credential
 redaction, bounded per-invocation tails, sealed-result reads, status/publisher/TUI,
-review input and raw-log survival/unavailability. Providers are deterministic
+review input and raw-log survival/unavailability. It also proves real Landlock
+credential denial by direct read, symlink, process-root alias and a descendant,
+plus fail-closed unavailable/enforcement/overlap and environment cases. Linux
+Landlock ABI >= 3 is required; absence fails, never skips. Providers are deterministic
 fixtures; verification children, custody and display code are real. No engine,
 frozen-binary build, live provider or whole group is selected. Affected logical
 groups are `manager-pure`, `tools-pure` and `job_manager`.
