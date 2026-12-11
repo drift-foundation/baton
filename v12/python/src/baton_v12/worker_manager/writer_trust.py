@@ -511,7 +511,8 @@ class Proof:
         except (ValueError, KeyError):
             unknown()
         socket_regions = [region for e in self.config['endpoints'] for region in prospective_regions(e['socket'])]
-        classes, inventories = [], []
+        scope = [region for paths in self.config['managed_roots'].values() for path in paths for region in prospective_regions(path)]
+        classes, inventories, skipped = [], [], []
         for endpoint in self.config['endpoints']:
             identity = self._json(endpoint, ['info'], '{{json .ID}}')
             engine_root = self._json(endpoint, ['info'], '{{json .DockerRootDir}}')
@@ -538,21 +539,29 @@ class Proof:
                     unknown()
                 baton = any(key.startswith('baton.v12.') for key in (labelled or {}))
                 inventories.append(digest(dict(runtime=runtime, mounts=mounts, labels=labelled)))
+                outside = not baton
                 for mount in mounts:
                     if time.monotonic() > self.deadline:
                         unknown()
                     if type(mount) is not dict or type(mount.get('RW')) is not bool:
                         unknown()
                     source = mount.get('Source')
+                    owned = baton
                     if mount.get('Type') == 'tmpfs':
                         continue
                     if mount.get('Type') == 'volume':
                         name = mount.get('Name')
                         if not isinstance(name, str) or not name or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-' for c in name):
                             unknown()
-                        volume = self._json(endpoint, ['volume', 'inspect', name], '{"Driver":{{json .Driver}},"Options":{{json .Options}},"Mountpoint":{{json .Mountpoint}}}')
+                        volume = self._json(endpoint, ['volume', 'inspect', name], '{"Driver":{{json .Driver}},"Options":{{json .Options}},"Mountpoint":{{json .Mountpoint}},"Labels":{{json .Labels}}}')
                         if type(volume) is not dict or volume.get('Driver') != 'local' or mount.get('Source') != volume.get('Mountpoint'):
                             unknown()
+                        labels = volume.get('Labels')
+                        if 'Labels' not in volume or (labels is not None and (type(labels) is not dict or any(not isinstance(key, str) or not isinstance(value, str) for key, value in labels.items()))):
+                            unknown()
+                        owned = baton or any(key.startswith('baton.v12.') for key in (labels or {}))
+                        outside = outside and not owned
+                        inventories.append(digest(dict(runtime=runtime, volume=name, observation=volume)))
                         options = volume.get('Options') or {}
                         if type(options) is not dict:
                             unknown()
@@ -576,26 +585,34 @@ class Proof:
                         unknown()
                     if not isinstance(source, str) or not os.path.isabs(source):
                         unknown()
-                    self.metadata.path(source)
                     try:
                         regions = prospective_regions(source)
                     except Exception as error:
                         from ..contracts import ContractRefusal
-                        if not isinstance(error, ContractRefusal) or baton:
+                        if not isinstance(error, ContractRefusal) or owned:
                             unknown()
                         # Both protected regions and socket regions participate;
                         # visible topology must not conceal either kind of overlap.
                         try:
-                            classification = inaccessible(source, protected + socket_regions)
+                            classification = inaccessible(source, protected + scope + socket_regions)
                         except (OSError, ValueError):
                             unknown()
                         classes.append(dict(classification, container=runtime))
                         continue
                     if overlaps(regions, socket_regions):
                         refuse('writer proof unknown: container exposes an engine socket')
-                    if mount['RW'] and overlaps(regions, protected):
+                    scoped = overlaps(regions, scope)
+                    if not owned and not scoped and not overlaps(regions, protected):
+                        # Outside containers need overlap evidence, not Baton filesystem
+                        # qualification (e.g. Docker's unrelated database volumes).
+                        continue
+                    outside = False
+                    self.metadata.path(source)
+                    if mount['RW'] and (overlaps(regions, protected) or (not owned and scoped)):
                         refuse('writer-present: container retains a writable protected mount')
+                if outside:
+                    skipped.append(runtime)
         after = self.metadata.observe(self.config)
-        if before != after or pins != root_pins(roots) or time.monotonic() - started > SECONDS or protected != [region for root in roots for region in prospective_regions(root)]:
+        if before != after or pins != root_pins(roots) or time.monotonic() - started > SECONDS or protected != [region for root in roots for region in prospective_regions(root)] or scope != [region for paths in self.config['managed_roots'].values() for path in paths for region in prospective_regions(path)]:
             unknown()
-        return dict(schema='baton.writer-proof/1', outcome='absent', session=uuid.uuid4().hex, duration_ms=int((time.monotonic() - started) * 1000), root_identities=pins, trust=before, inventory=digest(inventories), classifications=classes)
+        return dict(schema='baton.writer-proof/1', outcome='absent', session=uuid.uuid4().hex, duration_ms=int((time.monotonic() - started) * 1000), root_identities=pins, trust=before, inventory=digest(inventories), classifications=classes, skipped_containers=skipped)

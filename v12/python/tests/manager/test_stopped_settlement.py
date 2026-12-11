@@ -728,7 +728,7 @@ class TrustScopedWriterProof(AttemptCase):
         self.mounts = []
         self.labels = {}
         self.volume = None
-        self.config = dict(endpoints=[dict(socket=str(self.socket), engine_id='engine')], managed_roots={'fixture': [str(self.root)]})
+        self.config = dict(endpoints=[dict(socket=str(self.socket), engine_id='engine')], managed_roots={'fixture': [str(self.protected)]})
         self.metadata = SimpleNamespace(observe=lambda config: dict(configuration='simulated', sockets=[]), path=lambda path: None)
         self.adapter = SimpleNamespace(engine='docker', run=self.engine, writer_instance='fixture')
         self.adapter._local_option_regions = lambda name, options: oci.OciAdapter._local_option_regions(self.adapter, name, options)
@@ -815,7 +815,7 @@ class TrustScopedWriterProof(AttemptCase):
     def test_volume_devices_not_names_and_inconsistent_options_hold(self):
         point = str(self.root / 'engine/volumes/vol/_data')
         self.mounts = [dict(Type='volume', Name='vol', Source=point, RW=True)]
-        self.volume = dict(Driver='local', Mountpoint=point, Options=dict(type='none', o='bind', device=str(self.protected)))
+        self.volume = dict(Driver='local', Labels=None, Mountpoint=point, Options=dict(type='none', o='bind', device=str(self.protected)))
         with self.assertRaisesRegex(ContractRefusal, 'writer-present'):
             self.proof()
         for changed in (dict(Driver='plugin'), dict(Options=dict(type='tmpfs', o='bind', device=str(self.protected))), dict(Mountpoint='/different')):
@@ -825,6 +825,90 @@ class TrustScopedWriterProof(AttemptCase):
             self.volume = original
         self.volume['Options'] = dict(type='tmpfs', device='tmpfs', o='nosuid')
         self.assertEqual(self.proof()['outcome'], 'absent')
+
+    def test_unrelated_running_and_stopped_named_and_anonymous_volumes_are_skipped(self):
+        # ps --all deliberately includes both states; neither state grants an exemption.
+        containers = {'b' * 64: 'running', 'c' * 64: 'exited'}
+        original_engine = self.engine
+        def engine(argv, **kwargs):
+            if 'ps' in argv:
+                self.assertIn('--all', argv)
+                return dict(status=0, stdout=''.join(runtime + '\n' for runtime in containers), stderr='')
+            return original_engine(argv, **kwargs)
+        for name in ('d' * 64, 'unrelated-database'):
+            with self.subTest(volume=name):
+                point = str(self.root / 'engine' / 'volumes' / name / '_data')
+                self.mounts = [dict(Type='volume', Name=name, Source=point, RW=True)]
+                self.volume = dict(Driver='local', Mountpoint=point, Options=None, Labels=None)
+                # Qualifying an unrelated filesystem used to fail the whole proof.
+                def path(source):
+                    if source == point:
+                        self.trust.unknown()
+                with mock.patch.object(self.metadata, 'path', side_effect=path), mock.patch.object(self.adapter, 'run', side_effect=engine):
+                    proof = self.proof()
+                self.assertEqual(proof['outcome'], 'absent')
+                self.assertEqual(proof['skipped_containers'], list(containers))
+                self.assertEqual(proof['classifications'], [])
+
+    def test_unrelated_bind_skips_filesystem_qualification_but_owned_mounts_do_not(self):
+        source = str(self.root / 'unrelated')
+        self.mounts = [dict(Type='bind', Source=source, RW=True)]
+        def path(value):
+            if value == source:
+                self.trust.unknown()
+        with mock.patch.object(self.metadata, 'path', side_effect=path):
+            self.labels = {'org.example.service': 'database'}
+            self.assertEqual(self.proof()['skipped_containers'], [self.runtime])
+            self.labels = {'baton.v12.any-label': 'unknown'}
+            with self.assertRaises(ContractRefusal):
+                self.proof()
+
+    def test_baton_volume_labels_prevent_skip_even_on_unlabelled_container(self):
+        point = str(self.root / 'engine/volumes/vol/_data')
+        self.mounts = [dict(Type='volume', Name='vol', Source=point, RW=True)]
+        self.volume = dict(Driver='local', Mountpoint=point, Options=None, Labels={'baton.v12.owner': 'unknown'})
+        def path(source):
+            if source == point:
+                self.trust.unknown()
+        with mock.patch.object(self.metadata, 'path', side_effect=path), self.assertRaises(ContractRefusal):
+            self.proof()
+        self.volume['Labels'] = {'org.example.owner': 'database'}
+        self.assertEqual(self.proof()['skipped_containers'], [self.runtime])
+
+    def test_unlabelled_mounts_of_other_managed_roots_still_refuse(self):
+        # Instance, repository, workspace, launch and credential roots may extend
+        # beyond the single attempt root passed to observe().
+        for kind in ('instance', 'repos', 'workspaces', 'launch', 'credentials'):
+            root = self.root / kind
+            root.mkdir()
+            self.config['managed_roots'][kind] = [str(root)]
+            for volume in (False, True):
+                with self.subTest(kind=kind, volume=volume):
+                    if volume:
+                        point = str(self.root / 'engine/volumes/vol/_data')
+                        self.mounts = [dict(Type='volume', Name='vol', Source=point, RW=True)]
+                        self.volume = dict(Driver='local', Mountpoint=point, Labels=None, Options=dict(type='none', o='bind', device=str(root)))
+                    else:
+                        self.mounts = [dict(Type='bind', Source=str(root), RW=True)]
+                    with self.assertRaisesRegex(ContractRefusal, 'writer-present'):
+                        self.proof()
+
+    def test_unlabelled_volume_unknown_or_unreadable_inspect_still_refuses(self):
+        point = str(self.root / 'engine/volumes/vol/_data')
+        self.mounts = [dict(Type='volume', Name='vol', Source=point, RW=True)]
+        for volume in (None, dict(Driver='plugin', Mountpoint=point, Options=None, Labels=None),
+                       dict(Driver='local', Mountpoint=point, Options=None),
+                       dict(Driver='local', Mountpoint=point, Options=None, Labels=['invalid'])):
+            self.volume = volume
+            with self.subTest(volume=volume), self.assertRaises(ContractRefusal):
+                self.proof()
+        original_engine = self.engine
+        def engine(argv, **kwargs):
+            if 'volume' in argv:
+                return dict(status=1, stdout='', stderr='unreadable')
+            return original_engine(argv, **kwargs)
+        with mock.patch.object(self.adapter, 'run', side_effect=engine), self.assertRaises(ContractRefusal):
+            self.proof()
 
     def test_changed_metadata_partial_inventory_and_unknown_access_hold(self):
         with mock.patch.object(self.metadata, 'observe', side_effect=[dict(version=1), dict(version=2)]), self.assertRaises(ContractRefusal):
