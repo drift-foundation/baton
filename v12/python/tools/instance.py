@@ -234,6 +234,18 @@ def malformed(document, place):
     return None
 
 
+def selector_path(place):
+    """Bind CLI input to its caller's cwd before recording durable operands.
+
+    Keep symlinks visible: resolving them would turn a noncanonical selector
+    (such as current/instance.json) into an authenticated owner selector.
+    Stored requests bypass this intake helper and retain their exact bytes.
+    """
+    path = os.path.abspath(place)
+    verify(read(path))
+    return path
+
+
 def read(place):
     """One instance selector, validated before anything is derived from it."""
     place = Path(place)

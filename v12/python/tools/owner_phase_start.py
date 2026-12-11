@@ -403,6 +403,7 @@ def main(argv, *, clock=None, stream=None):
     parser.add_argument('--verification', help='owner-verification JSON file; retain its exact bytes and digest as evidence')
     parser.add_argument('--evidence', action='append', default=[], help='JSON path/digest reference (repeatable)')
     args = parser.parse_args(argv)
+    args.instance = instance.selector_path(args.instance)
     candidate = None if args.candidate is None else json.loads(Path(args.candidate).read_text())
     evidence = [json.loads(one) for one in args.evidence]
     if args.verification is not None:

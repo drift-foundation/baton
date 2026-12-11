@@ -96,6 +96,7 @@ def main(argv, *, clock=None, stream=None):
     for name in ('instance', 'job', 'start-operation', 'operation', 'reason'):
         parser.add_argument('--' + name, required=True)
     args = parser.parse_args(argv)
+    args.instance = instance.selector_path(args.instance)
     result = withdraw(args.instance, job_id=args.job, start_operation=args.start_operation,
                       operation_id=args.operation, reason=args.reason, clock=clock or _utc_clock())
     print(json.dumps(result, sort_keys=True), file=stream or sys.stdout)

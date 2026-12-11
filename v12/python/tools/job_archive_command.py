@@ -19,6 +19,7 @@ def main(argv, *, clock=None, stream=None):
     parser.add_argument("--job", required=True, help="exact Job UUID")
     parser.add_argument("--operation", required=True, help="unique request identity; retain for exact retries")
     args = parser.parse_args(argv)
+    args.instance = instance.selector_path(args.instance)
     selector = instance.read(args.instance)
     instance.verify(selector)
     actor = _owner_actor(selector, args.instance)

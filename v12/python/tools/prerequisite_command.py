@@ -34,6 +34,7 @@ def main(argv, *, stream=None):
     done.add_argument('--job', required=True)
     done.add_argument('--reason', required=True)
     args = parser.parse_args(argv)
+    args.instance = instance.selector_path(args.instance)
     selector = instance.read(args.instance)
     instance.verify(selector)
     places = instance.layout(selector['destination'])

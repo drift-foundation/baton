@@ -119,6 +119,7 @@ def main(argv, *, clock=None, stream=None):
                         help="the operator's own reason; required by "
                              "cancel-job and refused by cancel-status")
     args = parser.parse_args(argv)
+    args.instance = instance.selector_path(args.instance)
     if args.command == "cancel-job" and args.reason is None:
         parser.error("cancel-job needs --reason")
     if args.command == "cancel-status" and args.reason is not None:
