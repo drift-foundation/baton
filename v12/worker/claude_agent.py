@@ -905,6 +905,15 @@ def _aggregate(fmt, state, carried, reason=None):
                    f"ended {state!r}, and what is in the file is not whole")
 
 
+
+# Owner 2026-12-11 (Work 024 follow-up, option C): Landlock verification
+# isolation is opt-in until a compatibility sweep of the project's gates passes.
+VERIFICATION_ISOLATION_VARIABLE = "BATON_VERIFICATION_ISOLATION"
+
+
+def verification_isolation_enabled():
+    return os.environ.get(VERIFICATION_ISOLATION_VARIABLE) == "landlock"
+
 class _Captured:
     """One stream's log handle, its byte count, and its honest ending.
 
@@ -5799,6 +5808,33 @@ class ClaudeAgent:
         mask = self._diagnostic_mask()
         boundary = None
         isolated = False
+        if not verification_isolation_enabled():
+            # Owner 2026-12-11 (option C): Landlock isolation is opt-in until a
+            # compatibility sweep passes. Without it the verifier can read the
+            # credential mount, so NO tail is retained (owner ruling B); the
+            # cause category, exit status and step are still reported.
+            try:
+                answered = self._run(argv, cwd=cwd, env=env, timeout=seconds, pass_fds=pass_fds,
+                                     stdin=subprocess.DEVNULL,
+                                     stdout=out.fileno_or_devnull,
+                                     stderr=err.fileno_or_devnull)
+            except subprocess.TimeoutExpired:
+                outcome = _Outcome.INTERRUPTED
+                raise
+            else:
+                outcome = _Outcome.COMPLETED
+                return answered.returncode
+            finally:
+                self._verification_isolation = "off: isolation not enabled; output withheld"
+                for _name, reader, _offset in readers:
+                    os.close(reader)
+                out.declare(outcome)
+                err.declare(outcome)
+                if room is not None:
+                    try:
+                        os.close(room)
+                    except OSError:
+                        pass
         try:
             import verification_isolation
             forbidden = [CREDENTIAL_ROOT]

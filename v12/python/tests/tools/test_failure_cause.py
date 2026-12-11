@@ -32,6 +32,8 @@ class FailureCause(adapter.LineCase):
                                             os.path.join(self.home, 'no-layout-selection')))
         self.enterContext(mock.patch.object(claude_agent.ClaudeAgent, 'LAYOUT_MARKER',
                                             os.path.join(self.home, 'no-layout-marker')))
+        # Isolation is opt-in (owner 2026-12-11, option C); these cases prove it when ON.
+        self.enterContext(mock.patch.dict(os.environ, {claude_agent.VERIFICATION_ISOLATION_VARIABLE: 'landlock'}))
         self.logs = Path(self.home, 'logs')
         self.logs.mkdir()
         owner = log_fixture.LogRoom()
@@ -228,6 +230,18 @@ sys.exit(1)
         self.assertNotIn('AssertionError', details['stderr_tail'])
         self.assertEqual(details['isolation'], 'enforced: Linux Landlock read allowlist')
         self.assertNotIn('opaque-fixture-credential-value', json.dumps(details))
+
+    def test_isolation_off_by_default_withholds_output_but_names_the_cause(self):
+        # Owner 2026-12-11 option C: without the opt-in the verifier could read
+        # credentials, so no tail is retained; the failure is still explained.
+        with mock.patch.dict(os.environ):
+            os.environ.pop(claude_agent.VERIFICATION_ISOLATION_VARIABLE, None)
+            self.assertFalse(claude_agent.verification_isolation_enabled())
+            record = self.run_turn('import sys\nprint("SECRET-SHAPED-OUTPUT")\nsys.exit(3)\n')
+        details = json.dumps(record)
+        self.assertNotIn('SECRET-SHAPED-OUTPUT', details)
+        self.assertIn('off: isolation not enabled; output withheld', details)
+        self.assertIn('exited 3', details)
 
     def test_unavailable_isolation_refuses_without_running_task(self):
         import verification_isolation
