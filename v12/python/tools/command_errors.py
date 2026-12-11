@@ -91,7 +91,9 @@ def run(command, argv):
     except Exception as error:
         if _expected(error):
             diagnostic('refused: ' + str(error))
-            return 2
+            # A refusal exits 1, as it always did before Work 018; a command
+            # line the parser rejects keeps argparse's status 2.
+            return 2 if isinstance(error, CommandRefusal) else 1
         diagnostic('error: ' + type(error).__name__ + ': ' + str(error))
         if debug:
             traceback.print_exc(file=sys.stderr)

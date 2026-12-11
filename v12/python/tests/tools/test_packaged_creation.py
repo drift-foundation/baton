@@ -193,8 +193,9 @@ class PackagedCreationCase(connected.ConnectedCreationCase):
         # rather than in each case's own assertions.
         self.assertEqual(done.returncode, 1, done.stderr or done.stdout)
         self.assertEqual(done.stdout, "")
-        self.assertIn("baton_v12.contracts.errors.ContractRefusal",
-                      done.stderr)
+        # Work 018: one `refused:` line and no traceback.
+        self.assertIn("refused: ", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
         return done
 
     # -- what the instance holds afterwards ---------------------------------
@@ -426,9 +427,9 @@ class TheFrozenCommandRefusesTruthfully(PackagedCreationCase):
             "--override", "terminal_policy=report-and-hold")
         self.assertEqual(done.returncode, 2, done.stderr)
         self.assertIn("unrecognized arguments: --override", done.stderr)
-        # AND THE SUBCOMMANDS IN THAT USAGE ARE THIS BUILD'S OWN.
-        self.assertIn("{submit,fresh-attempt,create,start-work,status,serve}",
-                      done.stderr)
+        # Work 018: a parser error is one `refused:` line with no usage block.
+        self.assertTrue(done.stderr.startswith("refused: "), done.stderr)
+        self.assertEqual(len(done.stderr.strip().splitlines()), 1, done.stderr)
         self.nothing_was_created(fixture_job_id("job-pkg-override"))
 
     def test_the_permitted_override_reaches_the_resolved_limits(self):
