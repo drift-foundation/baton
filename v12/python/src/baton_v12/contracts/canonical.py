@@ -27,6 +27,7 @@ regression pins a document that distinguishes the two.
 
 import hashlib
 import json
+import re
 
 from .errors import ContractRefusal, name_value, type_name_of
 
@@ -82,7 +83,12 @@ def _has_lone_surrogate(text):
     requires invalid Unicode to FAIL rather than be repaired into a digestible
     document.
     """
-    return any(0xD800 <= ord(character) <= 0xDFFF for character in text)
+    return _LONE_SURROGATE.search(text) is not None
+
+
+# One native scan instead of a Python-level loop per character (Work 020,
+# 2026-12-11: 54 million generator steps in one status read).
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 def canonical_text(value):

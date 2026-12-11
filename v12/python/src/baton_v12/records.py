@@ -132,3 +132,23 @@ def read_rows(connection, table, *, columns=None, equal=(), null=(), nonnull=(),
 def read_documents(connection, table, **selection):
     """Authority readers historically expose fresh dictionaries, not SQL rows."""
     return Rows(dict(row) for row in read_rows(connection, table, **selection))
+
+
+def snapshot_memo(store, key, compute):
+    """One derivation per detached snapshot, or a fresh one on a live store.
+
+    Work 020 (2026-12-11). A status read asks some whole-store questions once
+    per stage or worker; a detached `Records` snapshot cannot change, so the
+    first complete answer is kept on it and every caller receives a copy. A
+    refusal is never kept: it raises again on every call. A live store is
+    never memoized.
+    """
+    import copy
+    connection = getattr(store, "_connection", None)
+    if not isinstance(connection, Records):
+        return compute(store)
+    held = connection.indexes.get(("memo", key))
+    if held is None:
+        held = compute(store)
+        connection.indexes[("memo", key)] = held
+    return copy.deepcopy(held)

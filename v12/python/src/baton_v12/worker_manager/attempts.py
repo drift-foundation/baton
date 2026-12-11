@@ -283,7 +283,15 @@ def runtime_recovery_inventory(store):
     Includes attempts not yet linked to Job episodes. Absence of a workspace
     token is explicit uncertainty, never a synthetic non-launch proof. The
     caller must exclude concurrent writers before using this inventory.
+
+    One derivation per detached snapshot (Work 020): admission safety asks it
+    once per worker.
     """
+    from ..records import snapshot_memo
+    return snapshot_memo(store, "runtime_recovery_inventory", _runtime_recovery_inventory)
+
+
+def _runtime_recovery_inventory(store):
     from . import tokens
     result = []
     for row in _attempts(store, order=("runtime_attempt_id",)):

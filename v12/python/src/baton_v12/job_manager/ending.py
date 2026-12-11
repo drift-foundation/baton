@@ -57,6 +57,7 @@ from ..contracts.errors import name_value
 from ..worker_manager import boundaries
 from . import episodes, schema, submission
 from .store import job_signature
+from ..records import snapshot_memo
 
 __all__ = ["ASSIGNMENT_MEMBERS", "EVIDENCE_MEMBERS", "EVIDENCE_OPTIONAL",
            "INTENT_KIND", "INTENT_MEMBERS", "SELECTORS", "SETTLED_KIND",
@@ -624,7 +625,15 @@ def pending_endings(store):
     successors in one act, so an ending interrupted before its settlement is
     an obligation of an episode that is no longer live -- and a sweep that
     looked only at live episodes would walk past it forever.
+
+    ONE PROOF PER DETACHED SNAPSHOT (Work 020, 2026-12-11): a status read
+    asks this once per stage, and each answer re-proved every ending record:
+    124 stages made 50,700 signature proofs, two thirds of an 11-second read.
     """
+    return snapshot_memo(store, "pending_endings", _pending_endings)
+
+
+def _pending_endings(store):
     rows = {one["stage_id"]: one for one in submission.stage_rows(store)}
     pending = []
     for stage_id in rows:
