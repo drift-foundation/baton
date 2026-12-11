@@ -1620,6 +1620,16 @@ effective group/other write access may receive the administrator-controlled
 classification; inaccessible protected roots never qualify. Unknown metadata,
 ACLs, accounts, topology, inventory or attribution MUST hold.
 
+Owner clarification 2026-12-08 (D-b): unrelated containers without any
+`baton.v12.*` ownership label are outside this proof's filesystem qualification
+scope, whether running or stopped. Inventory them and retain their skipped IDs.
+Before excluding them, prove their bind and volume backing disjoint from Baton
+protected regions (instance, repositories, workspaces, launch and credentials)
+and engine sockets. Anonymous and named local volumes without Baton ownership
+labels qualify alike; names alone do not establish ownership. Baton-labelled
+containers or volumes still require the existing full proof. Unreadable engine
+answers, unproven backing and potential protected writers still hold.
+
 The selected profile is a systemd-managed local Linux host Docker service.
 The manager UID MUST be able to observe bounded systemd MainPID, executable,
 active/sub-state and socket Listen projections, world-readable process status,

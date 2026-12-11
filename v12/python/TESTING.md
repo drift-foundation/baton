@@ -916,3 +916,16 @@ class. `tests.tools.test_satisfied_elsewhere` belongs once to the parallel
 registry and `tools-pure`. Prepared-interpreter verification uses `just test-one`
 with its individual new test IDs, on the final candidate only. Existing test
 expectations and existing disposition outcomes are unchanged.
+
+### Writer-trust scope smoke
+
+`sh v12/python/verify-writer-trust-scope.sh` runs exact writer-proof and Linux
+trust test IDs in `tests.manager.test_stopped_settlement` (`manager-pure`).
+It uses the worker Python and installed dependencies, with simulated daemon and
+host projections and real local path resolution; no live engine or provider is
+used. It covers unrelated named/anonymous volumes, skipped container evidence,
+protected bind/volume backing, ownership labels, and unknown metadata refusals.
+Set `BATON_WRITER_TRUST_SCOPE_SUMMARY` to an external JSON path to retain the
+accounting ledger and adjacent before/after source identity documents; retain
+stdout/stderr as the log. Prepared-interpreter checks use `just test-one` with
+the individual IDs from the touched module. No whole group is selected.
