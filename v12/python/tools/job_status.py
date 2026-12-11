@@ -25,4 +25,22 @@ def read(settings, *, clock=None):
 
 def source(settings):
     """The bounded viewers accept serialized documents from any read source."""
-    return lambda: json.dumps(read(settings)).encode('utf-8')
+    def snapshot():
+        return json.dumps(read(settings)).encode('utf-8')
+    snapshot.read_thread = lambda job_id: read_thread(settings, job_id)
+    return snapshot
+
+
+def read_thread(settings, job_id):
+    """Selected-Job conversation only; no bodies in the status document.
+
+    Open fresh validated read-only connections in the calling reader thread.
+    The canonical API performs no delivery acknowledgement or continuation.
+    """
+    from baton_v12.authority import Authority
+    from baton_v12.job_manager import JobStore, main_thread
+    document = json.loads(Path(settings['BATON_V12_STAGE_EXECUTION_CONFIG']).read_text())
+    with JobStore.open_readonly(settings['BATON_V12_JOB_STORE'], authority_uuid=settings['BATON_V12_AUTHORITY_UUID'],
+                                incarnation='v12-thread-reader', clock=lambda: datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')) as jobs:
+        with Authority.open_readonly(document['authority_store'], expected_authority_uuid=settings['BATON_V12_AUTHORITY_UUID']) as authority:
+            return main_thread.read(jobs, authority, job_id)

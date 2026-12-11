@@ -2920,3 +2920,177 @@ class CompactWorkerHeader(Case):
             self.assertFalse(any(line.startswith("Workers ") for line in painted.lines))
             if admission is not None:
                 self.assertIn("Admission control: unknown (owner evidence unavailable)", painted.lines)
+
+
+class MainThreadInbox(Case):
+    def thread(self, job='job-a', entries=None):
+        return dict(job_id=job, thread_id='main-' + job, entries=entries or [], requests=[], rulings=[])
+
+    def entry(self, identity, body, **kw):
+        return dict(message_id=identity, author='owner', recorded_at=NOW, kind='main.note', body=body, phase=None, **kw)
+
+    def open_inbox(self, thread=None):
+        session = self.session(document(queued_job('job-a'), queued_job('job-b')))
+        calls = []
+        self.fed.read_thread = lambda job: calls.append(job) or copy.deepcopy(thread or self.thread(job))
+        session.thread_source = self.fed.read_thread
+        read(session)
+        self.assertEqual(calls, [])
+        session.key('open')
+        session.key('inbox')
+        session._reader.join(5)
+        self.assertTrue(session.poll())
+        self.assertEqual(calls, ['job-a'])
+        return session, calls
+
+    def test_empty_thread_navigation_and_file_source_unavailable(self):
+        session, calls = self.open_inbox()
+        self.assertIn('No messages in main thread.', self.text(session))
+        self.assertIn('Read only; no acknowledgement.', self.text(session))
+        self.assertEqual(job_tui.key_name(ord('i')), 'inbox')
+        session.key('back')
+        self.assertEqual(session.state.screen, job_tui.DETAIL)
+        session.key('back')
+        session.key('inbox')
+        self.assertEqual(session.state.screen, job_tui.LIST)
+        session.thread_source = None
+        session.key('open')
+        session.key('inbox')
+        session._reader.join(5)
+        self.assertTrue(session.poll())
+        self.assertIn('no thread reader', self.text(session))
+        self.assertNotIn('No messages', self.text(session))
+
+    def test_full_structured_body_and_long_text_reachable_at_narrow_width(self):
+        body = 'first paragraph\n\n' + ('Long body words ' * 100) + '\nLAST BODY LINE'
+        thread = self.thread(entries=[self.entry('message-one', dict(body=body, evidence=[{'reference': 'path', 'note': 'complete evidence'}], continuation='continue here'))])
+        session, calls = self.open_inbox(thread)
+        lines = job_tui._thread_lines(session.view, 60)
+        self.assertIn('', lines)
+        self.assertTrue(all(len(line) <= 60 for line in lines))
+        self.assertEqual(''.join(lines).count('Long body words'), 100)
+        visited = []
+        for _ in range(len(lines)):
+            painted = session.frame(8, 60)
+            self.assertEqual(len(painted.lines), 8)
+            self.assertTrue(all(len(line) <= 60 for line in painted.lines))
+            visited.extend(painted.lines)
+            session.key('down')
+        self.assertIn('LAST BODY LINE', visited)
+        self.assertIn('complete evidence', visited)
+        session.key('home')
+        self.assertEqual(session.state.thread_line, 0)
+        session.key('end')
+        self.assertIn('continue here', self.text(session, rows=8, columns=60))
+        session.frame(8, 59)
+        self.assertEqual(session.state.job_id, 'job-a')
+        session.key('back')
+        session.key('back')
+        self.assertNotIn('Long body words', self.text(session))
+        self.assertNotIn('entries', session.snapshot.document)
+        self.assertEqual(calls, ['job-a'])
+
+    def test_owner_decision_answered_question_links_and_ruling_history(self):
+        request = dict(message_id='question', author='implementer', recorded_at=NOW,
+                       kind='finding-request', phase='implementation', body={'body': 'Question?'})
+        escalation = dict(message_id='escalation', author='reviewer', recorded_at=NOW,
+                          kind='escalation', phase='review', body={'body': 'Owner must decide'}, reply_to='question')
+        pending = dict(request, message_id='pending', body={'body': 'Reviewer question'})
+        answered = dict(request, message_id='answered', body={'body': 'Answered question'})
+        reply = dict(escalation, message_id='reply', kind='answer', reply_to='answered', body={'body': 'Reviewer answer'})
+        old = self.entry('old', 'old rule')
+        old['kind'] = 'main.ruling'
+        new = dict(old, message_id='new', body='new rule', supersedes=['old'])
+        thread = self.thread(entries=[self.entry('note', 'Routine'), request, escalation, pending, answered, reply, old, new])
+        thread['requests'] = [dict(request_id='question', state='open'), dict(request_id='pending', state='open')]
+        thread['rulings'] = [dict(old, status='superseded'), dict(new, status='active')]
+        session, _ = self.open_inbox(thread)
+        text = '\n'.join(job_tui._thread_lines(session.view, 160))
+        self.assertEqual(text.count('OWNER DECISION REQUIRED'), 1)
+        self.assertIn('Awaiting reviewer reply', text)
+        self.assertIn('ANSWERED', text)
+        self.assertIn('Reply to #2 question', text)
+        self.assertIn('Replies: #3 escalation', text)
+        self.assertIn('RULING — superseded', text)
+        self.assertIn('RULING — active', text)
+        self.assertIn('Supersedes: #7 old', text)
+        self.assertIn('Phase: review', text)
+        self.assertIn(NOW, text)
+        thread['requests'][0]['state'] = 'answer-recorded'
+        thread['entries'].append(dict(self.entry('decision', 'Owner answer'), kind='main.owner-answer', request_id='question'))
+        session.thread_source = lambda job: thread
+        read(session)
+        text = '\n'.join(job_tui._thread_lines(session.view, 160))
+        self.assertNotIn('OWNER DECISION REQUIRED', text)
+        self.assertIn('ANSWERED — answer-recorded', text)
+        self.assertIn('Reply to #2 question', text)
+
+    def test_blocked_refresh_selection_race_failure_and_recovery(self):
+        session, calls = self.open_inbox(self.thread(entries=[self.entry('first', 'first body')]))
+        entered, release = threading.Event(), threading.Event()
+        def blocked(job):
+            calls.append(job)
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError('test did not release thread reader')
+            return self.thread(job, [self.entry('late', 'only job-a body')])
+        session.thread_source = blocked
+        session.key('read')
+        self.assertTrue(entered.wait(5))
+        try:
+            self.assertFalse(session.read())
+            self.assertIn('first body', self.text(session))
+            session.key('back')
+            session.key('back')
+            session.key('down')
+            session.key('open')
+            session.key('inbox')
+            self.assertEqual(session.state.job_id, 'job-b')
+            self.assertIn('Loading main thread', self.text(session))
+        finally:
+            release.set()
+            session._reader.join(5)
+        self.assertTrue(session.poll())
+        self.assertNotIn('only job-a body', self.text(session))
+        self.assertTrue(session.due())
+        session.thread_source = lambda job: self.thread(job, [self.entry('b', 'job-b body')])
+        read(session)
+        self.assertIn('job-b body', self.text(session))
+        self.assertEqual(session.state.job_id, 'job-b')
+        def failed(job):
+            raise OSError('thread read failed')
+        session.thread_source = failed
+        read(session)
+        self.assertIn('thread read failed', self.text(session))
+        self.assertNotIn('job-b body', self.text(session))
+        session.thread_source = lambda job: self.thread(job)
+        read(session)
+        self.assertIn('No messages', self.text(session))
+        session.key('quit')
+        self.assertTrue(session.state.quit)
+        session.close()
+
+    def test_open_during_status_refresh_requests_thread_after_completion(self):
+        session = self.session(document(queued_job('job-a')))
+        read(session)
+        entered, release = threading.Event(), threading.Event()
+        def source():
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError('test did not release snapshot reader')
+            return document(queued_job('job-a'))
+        session.viewer._source = source
+        session.thread_source = lambda job: self.thread(job)
+        session.key('read')
+        self.assertTrue(entered.wait(5))
+        try:
+            session.key('open')
+            session.key('inbox')
+            self.assertIn('Loading main thread', self.text(session))
+        finally:
+            release.set()
+            session._reader.join(5)
+        self.assertTrue(session.poll())
+        self.assertTrue(session.due())
+        read(session)
+        self.assertIn('No messages', self.text(session))
