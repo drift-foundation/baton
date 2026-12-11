@@ -686,6 +686,20 @@ boundary with deterministic fixtures. No live services or field stores are used.
 belongs to `job_manager` and `tools-pure`. See [DECISION-STATUS.md](DECISION-STATUS.md)
 for the complete positive/negative hold inventory and command substitutions.
 
+### TUI background refresh
+
+`sh v12/python/verify-tui-refresh.sh` selects exact test IDs for blocked reading,
+background display preparation, single-flight refresh, navigation and quit,
+identity-preserving adoption, initial loading and last-good failure retention.
+It uses worker Python and installed dependencies with deterministic sources and
+a simulated curses screen; no live instance, engine or provider is used.
+Set `BATON_TUI_REFRESH_SUMMARY` to retain its JSON ledger, measured duration and
+before/after source identities, and keep the console log alongside it. Coverage
+extends the existing `tests.tools.test_job_tui` module in `tools-pure`; prepared
+checks use `just test-one` with individual IDs from that module. No registry or
+group changes are needed. The initial-display expectation now requires a loading
+line instead of a zero-Job list before the first reading completes.
+
 
 ### Retained continuation delivery
 

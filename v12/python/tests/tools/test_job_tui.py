@@ -143,6 +143,8 @@ class BackgroundRefresh(Case):
             entered.set()
             if not release.wait(5):
                 raise RuntimeError("test did not release reader")
+            if isinstance(replacement, Exception):
+                raise replacement
             return replacement
 
         session.viewer._source = source
@@ -236,6 +238,71 @@ class BackgroundRefresh(Case):
         self.assertEqual(session.snapshot.jobs()[0]["job_id"], "a")
         read(session)
         self.assertEqual(session.view.ids(), ["b"])
+
+    def test_first_blocked_read_shows_loading_until_complete(self):
+        session = self.session()
+        entered, release, calls = self.blocked(session, document(held_job("a")))
+        session.read()
+        self.assertTrue(entered.wait(5))
+        try:
+            for key in ("down", "open", "read", "archive-filter", "project-filter"):
+                session.key(key)
+                painted = session.frame(24, 100)
+                self.assertIn("Loading first snapshot…", painted.lines)
+                self.assertIsNone(painted.selected)
+                self.assertNotIn("0 Jobs", "\n".join(painted.lines))
+                self.assertFalse(session.poll())
+            self.assertEqual(len(calls), 1)
+            session.key("quit")
+            self.assertTrue(session.state.quit)
+            self.assertTrue(session._reader.is_alive())
+        finally:
+            session.close()
+            release.set()
+            session._reader.join(5)
+        self.assertFalse(session.poll())
+
+    def test_loading_is_replaced_by_success_or_initial_failure(self):
+        for result in (document(), FileNotFoundError("missing snapshot")):
+            with self.subTest(result=type(result).__name__):
+                session = self.session(result)
+                self.assertIn("Loading first snapshot…", self.text(session))
+                read(session)
+                self.assertNotIn("Loading", self.text(session))
+                if isinstance(result, Exception):
+                    self.assertIn("not read yet: FileNotFoundError", self.text(session))
+                    self.assertIn("no snapshot has been read", self.text(session))
+                else:
+                    self.assertIn("no Jobs in this snapshot", self.text(session))
+
+    def test_blocked_failure_keeps_last_good_view_and_current_selection(self):
+        session = self.session(document(held_job("a"), held_job("b")))
+        read(session)
+        old = session.snapshot
+        entered, release, calls = self.blocked(session, OSError("reader unavailable"))
+        session.read()
+        self.assertTrue(entered.wait(5))
+        try:
+            session.key("down")
+            session.key("open")
+            session.key("down")
+            self.assertIs(session.snapshot, old)
+            self.assertIn("b", self.text(session))
+            session.key("read")
+            self.assertEqual(len(calls), 1)
+        finally:
+            self.finish(session, release)
+        self.assertIs(session.snapshot.document, old.document)
+        self.assertEqual(session.snapshot.received_at, old.received_at)
+        self.assertEqual((session.state.job_id, session.state.stage_id), ("b", "b/review"))
+        self.assertEqual(session.view.ids(), ["a", "b"])
+        self.assertIn("DISCONNECTED", self.text(session))
+        self.assertEqual(session.snapshot.failure, "OSError")
+        self.fed.next = document(held_job("b"), held_job("a"))
+        session.viewer._source = self.fed
+        read(session)
+        self.assertTrue(session.snapshot.connected)
+        self.assertEqual((session.state.job_id, session.state.stage_id), ("b", "b/review"))
 
     def test_curses_loop_navigates_and_quits_before_reader_is_released(self):
         import curses
@@ -849,9 +916,8 @@ class Freshness(Case):
     def test_case_09_no_status_file_at_start_says_not_read_yet_and_stays_up(self):
         session = self.session(FileNotFoundError(2, "No such file or directory"))
         first = self.painted(session)
-        self.assertEqual(first.lines[1], "not read yet")
-        self.assertIn("0 Jobs · 0 need a decision", first.lines[0])
-        self.assertIn("no snapshot has been read", "\n".join(first.lines))
+        self.assertEqual(first.lines[1], "Loading first snapshot…")
+        self.assertNotIn("0 Jobs", first.lines[0])
         read(session)
         said = self.painted(session).lines[1]
         self.assertTrue(said.startswith("not read yet"), said)

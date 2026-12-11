@@ -483,6 +483,9 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
     if rows < MIN_ROWS or columns < MIN_COLUMNS:
         said = _cut("terminal too small: needs %dx%d" % (MIN_COLUMNS, MIN_ROWS), max(1, columns))
         return Frame(tuple([said] + [""] * max(0, rows - 1))[:max(1, rows)], None, state)
+    if snapshot.document is None and snapshot.failure in (None, "not read yet"):
+        lines = ["Baton v12 Jobs", "Loading first snapshot…"]
+        return Frame(tuple(lines + [""] * (rows - 3) + [_cut(LIST_KEYS, columns)]), None, state)
     if view is None:
         view = label_view(view_of(snapshot, state.project, state.archive), state.labels)
     state = settle(state, view)
