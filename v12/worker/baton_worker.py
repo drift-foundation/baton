@@ -2830,11 +2830,13 @@ def _adapter_failure(failed, operation, operation_id, selected):
 _CREDENTIAL_ROOT = "/run/baton/credentials"
 
 
-def _fault_credentials(command_root, attempt):
+def _fault_credentials(command_root, attempt, *, strict=False):
     """Read only regular files named in this container's mount contract."""
     values = set()
     raw = _exchange_read(command_root, ".fault-slots.json")
     if raw is None:
+        if strict:
+            raise ValueError("missing diagnostic credential manifest")
         return values
     manifest = json.loads(raw)
     if type(manifest) is not dict or manifest.get("attempt_id") != attempt or type(manifest.get("slots")) is not list:
@@ -2846,13 +2848,21 @@ def _fault_credentials(command_root, attempt):
             path = os.path.join(_CREDENTIAL_ROOT, slot)
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    if strict:
+                        raise ValueError("diagnostic credential is not regular")
                     continue
                 with open(fd, "rb", closefd=False) as stream:
-                    text = stream.read().decode("utf-8")
+                    raw = stream.read(1048577) if strict else stream.read()
+                    if strict and len(raw) > 1048576:
+                        raise ValueError("diagnostic credential exceeds bound")
+                    text = raw.decode("utf-8")
             finally:
                 os.close(fd)
         except (OSError, UnicodeError):
+            if strict:
+                raise
             continue
         try:
             payload = json.loads(text) if text.lstrip().startswith(("{", "[", '"')) else text

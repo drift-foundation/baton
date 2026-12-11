@@ -1042,7 +1042,7 @@ class ResponsePreflight(unittest.TestCase):
             check(1, 'body.rationale', '65536 UTF-8 bytes', phase='reply')
             for phase, body in [('proposal', {}), ('request', REQUEST),
                                 ('review', {'schema': claude_agent.REVIEW_UNCERTAINTY_SCHEMA, 'findings': 'uncertain'}),
-                                ('unable', {'reason': 'cannot finish'})]:
+                                ('unable', {'category': 'other', 'reason': 'cannot finish', 'step': 'fixture', 'test_ids': []})]:
                 response.update(outcome=phase, body=body)
                 check(0, 'VALID', phase='proposal' if phase == 'unable' else phase)
             response.update(outcome='proposal', body={'extra': True})
@@ -1130,7 +1130,7 @@ class ResponsePreflight(unittest.TestCase):
                                 (root / 'attachments/report.txt').write_text('findings')
                                 response['attachments'] = ['attachments/report.txt']
                             if initial == 'unable':
-                                response.update(outcome='unable', body={'reason': 'cannot finish'}, attachments=[])
+                                response.update(outcome='unable', body={'category': 'other', 'reason': 'cannot finish', 'step': 'fixture', 'test_ids': []}, attachments=[])
                             path = root / channel.NAME
                             if len(calls) == 1 and initial == 'missing':
                                 pass  # progress-only provider turn, no response

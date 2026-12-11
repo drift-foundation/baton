@@ -69,7 +69,8 @@ ROOT = HERE.parents[1]
 # mechanically, so a new module is a loud failure rather than a silent
 # assumption. `tests/tools/test_parallel_runner.py` owns that check.
 
-PARALLEL_MODULES = ("tests.tools.test_command_refusals",
+PARALLEL_MODULES = ("tests.tools.test_failure_cause",
+                    "tests.tools.test_command_refusals",
                     "tests.job_manager.test_status_snapshot",
                     "tests.job_manager.test_accepted_offer_retirement",
                     "tests.tools.test_stack",

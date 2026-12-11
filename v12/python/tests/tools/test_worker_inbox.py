@@ -623,14 +623,14 @@ class TerminalInboxCatchup(TestCase):
                     if role != 'research':
                         (response / inbox.CATCHUP_ATTACHMENT).write_text(json.dumps(report))
                     names.append(inbox.CATCHUP_ATTACHMENT)
-                body = {'reason': 'fixture unable'} if outcome == 'unable' else {}
+                body = {'category': 'other', 'reason': 'fixture unable', 'step': 'fixture', 'test_ids': []} if outcome == 'unable' else {}
                 if outcome == 'review':
                     body = dict(schema='baton.review-report/1', verdict='accepted', findings='fixture reviewed')
                 elif outcome == 'request':
                     body = dict(kind='clarification-request', body='Which accepted option?', evidence=[], continuation='apply the answer')
                 if role == 'research':
                     import research_submission
-                    arguments = {'findings': 'fixture findings'} if outcome == 'research' else {'unable': body['reason']}
+                    arguments = {'findings': 'fixture findings'} if outcome == 'research' else {'unable': body}
                     if names:
                         arguments['inbox_catchup'] = report
                         # The submission tool owns the response attachment bytes.

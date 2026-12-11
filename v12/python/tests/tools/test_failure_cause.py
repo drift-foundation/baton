@@ -1,0 +1,217 @@
+"""Work 024: fake providers, real verification children, sealed results and views."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from baton_v12 import worker_response
+from baton_v12.worker_manager import attempt_logs, failure_cause, launch, model_attribution, review_response
+from tests.manager import test_claude_agent as adapter
+from tests.manager import test_attempt_failure_cause as sealed
+from tests.manager import test_attempt_logs as log_fixture
+from tests.tools import test_job_observation as observation
+from tests.tools import test_job_tui as tui
+
+import claude_agent
+import baton_worker
+import worker_inbox
+import attempt_log_format
+
+
+class FailureCause(adapter.LineCase):
+    def setUp(self):
+        super().setUp()
+        self.logs = Path(self.home, 'logs')
+        self.logs.mkdir()
+        owner = log_fixture.LogRoom()
+        owner.setUp()
+        self.addCleanup(owner.doCleanups)
+        self.delivery = attempt_logs.materialize(str(self.logs), attempt_id=sealed.ATTEMPT, workspace_group=owner.group)
+        self.enterContext(mock.patch.dict(os.environ, {claude_agent.ROOM_VARIABLE: self.delivery.log_root}))
+        self.command = Path(self.home, 'command')
+        self.command.mkdir()
+        (self.command / '.inbox.json').write_text(json.dumps({'attempt_id': sealed.ATTEMPT}))
+        (self.command / '.fault-slots.json').write_text(json.dumps({'attempt_id': sealed.ATTEMPT, 'slots': ['fixture']}))
+        Path(self.credentials, 'fixture').write_text(json.dumps({'token': 'opaque-fixture-credential-value'}))
+        self.enterContext(mock.patch.object(baton_worker, '_CREDENTIAL_ROOT', self.credentials))
+        self.enterContext(worker_inbox.channel(str(self.command), str(self.command)))
+        self.task_doc = dict(adapter.LINE_TASK, declared_base=self.base, verification=[sys.executable, 'harness.py'])
+        self.task(self.task_doc)
+
+    def run_turn(self, code, *, missing=False, timeout=False, unable=None):
+        if missing:
+            self.task_doc['verification'] = ['definitely-no-such-verifier-024']
+            self.task(self.task_doc)
+        fake = self.provider(edits={'harness.py': code})
+        def run(argv, **options):
+            if argv[0] == "git":
+                return subprocess.run(argv, env=self.environment(), **options)
+            if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                result = fake(argv, **options)
+                if unable:
+                    Path(claude_agent.worker_response.PATH).write_text(json.dumps(dict(
+                        schema=worker_response.SCHEMA, outcome='unable', body=unable, attachments=[])))
+                return result
+            return subprocess.run(argv, **options)
+        agent = claude_agent.ClaudeAgent(run=run, home=self.scratch)
+        if timeout:
+            self.enterContext(mock.patch.object(agent, '_bound', return_value=1))
+        answered = agent.work({'contract': 'the frozen task'}, list(adapter.DECLARED))
+        self.assertEqual(answered['disposition'], 'unable')
+        return self.result()
+
+    def surfaces(self, record, expected):
+        # Freeze the bytes the adapter actually wrote through the real manager.
+        holder = sealed.TheWorkerDeclaredAxisIsComposedFromSEALEDEVIDENCE()
+        holder.setUp()
+        self.addCleanup(holder.doCleanups)
+        holder.freeze(holder.candidate(json.dumps(record).encode()))
+        diagnostic = holder.composed()
+        line = failure_cause.decode(diagnostic['worker_declaration']['failure_cause'])[1]
+        self.assertIsNotNone(line, record)
+        self.assertIn(expected, line)
+        self.assertEqual(line, failure_cause.retained_cause_of(holder.store, sealed.ATTEMPT))
+        doc = observation.document()
+        stage = doc['jobs'][0]['stages'][0]
+        stage.update(state='exceptional', attempt_id=sealed.ATTEMPT, attempt_diagnostics=diagnostic,
+                     episodes=[{'episode': 1, 'attempt_id': sealed.ATTEMPT}],
+                     allocation={'episode': 1, 'assignment_id': sealed.ATTEMPT})
+        # JSON round trip represents publisher bytes, not an invented display cause.
+        doc = json.loads(json.dumps(doc))
+        self.assertIn(expected, json.dumps(doc))
+        for rendered in observation.views(doc):
+            self.assertIn(expected, rendered)
+            self.assertNotIn('its verification command and a failing test ID are not recorded', rendered)
+        screen = tui.Case()
+        self.addCleanup(screen.doCleanups)
+        session = screen.session(doc)
+        tui.read(session)
+        session.key('open')
+        self.assertIn(expected, screen.text(session, rows=80, columns=500))
+        with mock.patch.object(review_response.review_cycles, 'checkpoint_of', return_value={'writer_id': 'writer'}), \
+                mock.patch.object(review_response.review_cycles, 'writer_of', return_value={'runtime_attempt_id': sealed.ATTEMPT}):
+            files = review_response.files_for(holder.store, 'checkpoint')
+        self.assertEqual(json.loads(files[review_response.DOCUMENT])['failure_cause'], line)
+        return line
+
+    def test_missing_executable_has_specific_cause_everywhere(self):
+        record = self.run_turn("print('changed')\n", missing=True)
+        cause = record['verification']['cause']
+        self.assertEqual(cause['category'], 'dependency/tooling')
+        self.assertIn('FileNotFoundError', cause['reason'])
+        self.assertIn('definitely-no-such-verifier-024', cause['step'])
+        self.surfaces(record, 'FileNotFoundError')
+
+    def test_failed_test_retains_id_and_redacted_tails_everywhere(self):
+        code = '''import unittest, sys
+print('Authorization: Bearer sk-fixture-token')
+print('opaque-fixture-credential-value')
+class Check(unittest.TestCase):
+    def test_expected_behavior(self):
+        self.assertEqual(1, 2)
+unittest.main()
+'''
+        record = self.run_turn(code)
+        details = record['verification']
+        self.assertEqual(details['status'], 1)
+        self.assertEqual(details['cause']['category'], 'test-failure')
+        self.assertIn('test_expected_behavior', details['cause']['test_ids'][0])
+        self.assertIn('AssertionError', details['stderr_tail'])
+        self.assertIn('[redacted]', details['stdout_tail'])
+        self.assertNotIn('sk-fixture-token', json.dumps(record))
+        self.assertNotIn('opaque-fixture-credential-value', json.dumps(record))
+        self.surfaces(record, 'test_expected_behavior')
+        # Settlement destroys launch exchange only; its sibling raw log room survives.
+        launch_root = Path(self.home, 'attempt-launch')
+        launch_root.mkdir()
+        (launch_root / 'launch.json').write_text('{}')
+        self.assertTrue(launch.discard(str(launch_root)))
+        self.assertIn('AssertionError', attempt_logs.read(self.delivery, 'verification.stderr')['text'])
+        with mock.patch.object(model_attribution, 'selection_of', return_value={'logs_root': str(self.logs)}):
+            self.assertIn('unavailable or incomplete', failure_cause.raw_logs_of(None, sealed.ATTEMPT))
+            shutil.rmtree(self.delivery.log_root)
+            line = failure_cause.raw_logs_of(None, sealed.ATTEMPT)
+            self.assertIn('FileNotFoundError', line)
+            self.assertLessEqual(len(line), 512)
+
+    def test_timeout_is_distinct_from_a_test_failure(self):
+        record = self.run_turn("import time\nprint('started verification', flush=True)\ntime.sleep(5)\n", timeout=True)
+        self.assertIsNone(record['verification']['status'])
+        self.assertEqual(record['verification']['cause']['category'], 'environment/resource')
+        self.assertIn('started verification', record['verification']['stdout_tail'])
+        self.surfaces(record, 'verification timed out after 1s')
+        self.assertEqual(attempt_logs.capture_state(self.delivery, 'verification.stdout')['state'], 'partial')
+
+    def test_provider_unable_keeps_its_structured_reason(self):
+        record = self.run_turn("print('changed')\n", unable=dict(category='dependency/tooling',
+            reason='required fixture package is absent', step='python -m fixture_tests', test_ids=['tests.example.case']))
+        self.assertIsNone(record['verification'])
+        self.surfaces(record, 'required fixture package is absent')
+
+    def test_tail_bound_and_next_invocation_do_not_reuse_old_bytes(self):
+        agent = claude_agent.ClaudeAgent(run=subprocess.run)
+        first = [sys.executable, '-c', "print('old-marker'); print('x' * 70000); print('token=sk-hidden'); print('new-marker')"]
+        agent._ran(first, cwd=self.home, seconds=5, env={})
+        tail = agent._verification_tails['stdout_tail']
+        self.assertLessEqual(len(tail.encode()), 4096)
+        self.assertNotIn('old-marker', tail)
+        self.assertNotIn('sk-hidden', tail)
+        self.assertIn('new-marker', tail)
+        agent._ran([sys.executable, '-c', "print('next invocation')"], cwd=self.home, seconds=5, env={})
+        self.assertEqual(agent._verification_tails['stdout_tail'], 'next invocation')
+
+    def test_unreadable_registered_credential_suppresses_output(self):
+        Path(self.credentials, 'fixture').unlink()
+        agent = claude_agent.ClaudeAgent(run=subprocess.run)
+        agent._ran([sys.executable, '-c', "print('opaque-fixture-credential-value')"], cwd=self.home, seconds=5, env={})
+        self.assertEqual(agent._verification_tails['stdout_tail'], '[redacted]')
+
+
+class ResponseContract(unittest.TestCase):
+    def test_new_unable_requires_category_reason_step_and_ids(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, 'response.json')
+            body = dict(category='test-failure', reason='assertion failed', step='python -m unittest', test_ids=['tests.example.case'])
+            envelope = dict(schema=worker_response.SCHEMA, outcome='unable', body=body, attachments=[])
+            path.write_text(json.dumps(envelope))
+            self.assertEqual(worker_response.collect(root, ('proposal',))[0]['body'], body)
+            checked = subprocess.run([sys.executable, worker_response.__file__, '--check', 'proposal', '--root', root], capture_output=True, text=True, timeout=10)
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            self.assertIn('VALID: unable', checked.stdout)
+            for key in body:
+                with self.subTest(missing=key):
+                    path.write_text(json.dumps(dict(envelope, body={k: v for k, v in body.items() if k != key})))
+                    with self.assertRaisesRegex(worker_response.Refusal, 'unable requires'):
+                        worker_response.collect(root, ('proposal',))
+            for changes in ({'category': 'unknown'}, {'reason': 'two\nlines'}, {'test_ids': ['x'] * 21}):
+                path.write_text(json.dumps(dict(envelope, body=dict(body, **changes))))
+                with self.assertRaises(worker_response.Refusal):
+                    worker_response.collect(root, ('proposal',))
+
+    def test_historical_response_and_result_remain_readable(self):
+        raw = json.dumps(dict(schema=worker_response.SCHEMA, outcome='unable', body={'reason': 'historical reason'}, attachments=[])).encode()
+        response, _ = worker_response.collect_retained(lambda name, limit: raw, ('proposal',))
+        self.assertEqual(response['body'], {'reason': 'historical reason'})
+        doc = observation.document()
+        stage = doc['jobs'][0]['stages'][0]
+        stage['state'] = 'exceptional'
+        stage['attempt_diagnostics'] = dict(schema='baton.v12.attempt-failure-cause/1', attempt_id='attempt-a',
+            worker_declaration=observation.TheWorkerDeclaredEndingReachesBothSurfaces.wrapped(
+                dict(disposition='unable', declared_ending='verification-failed', verification_attempted=True, verification_status=2)))
+        for rendered in observation.views(doc):
+            self.assertIn('verification ended 2', rendered)
+        self.assertIn('its verification command and a failing test ID are not recorded',
+                      observation.model.attempt_cause_lines(stage, 'attempt-a')[0])
+
+    def test_summary_is_bounded_single_line_and_shape_redacted(self):
+        cause = dict(category='other', reason='Authorization: Bearer sk-sensitive ' + 'a' * 1900,
+                     step='x' * 2000, test_ids=['tests.' + 'a' * 1900] * 20)
+        line = worker_response.cause_line(cause)
+        self.assertLessEqual(len(line), 512)
+        self.assertNotIn('sk-sensitive', line)
+        self.assertIn('...', line)

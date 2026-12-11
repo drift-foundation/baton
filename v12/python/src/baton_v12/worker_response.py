@@ -5,6 +5,11 @@ import stat
 from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 
+try:
+    from . import fault_detail
+except ImportError:  # the worker image installs these as top-level modules
+    import fault_detail
+
 ROOT = "/baton/out"
 NAME = "response.json"
 PATH = ROOT + "/" + NAME
@@ -34,7 +39,7 @@ def instruction(*outcomes):
     return (INSTRUCTION.replace("/baton/out/response.json", PATH) + '\nUse exactly {"schema":"' + SCHEMA
             + '","outcome":"...","body":{},"attachments":[]}. '
             + "Choose outcome from " + ", ".join((*outcomes, "unable"))
-            + '. For unable, provide {"reason":"..."} as body.\n'
+            + '. For unable, body must contain category (dependency/tooling, environment/resource, test-failure, or other), reason (one line), step (the failing command or step, or unknown), and test_ids (known failing IDs, otherwise []).\n'
             + preflight_instruction(outcomes))
 
 
@@ -128,8 +133,10 @@ def _collect(root, outcomes, read=None):
             body = response["body"]
             if type(body) is not dict:
                 raise Refusal("body must be an object")
-            if response["outcome"] == "unable" and (set(body) != {"reason"} or type(body["reason"]) is not str or not body["reason"].strip()):
-                raise Refusal("unable requires a reason")
+            if response["outcome"] == "unable":
+                legacy = read is not None and set(body) == {"reason"} and type(body["reason"]) is str and bool(body["reason"].strip())
+                if not legacy and not valid_cause(body):
+                    raise Refusal("unable requires category, one-line reason, step and test_ids")
             names = response["attachments"]
             if type(names) is not list or len(names) > MAX_ENTRIES:
                 raise Refusal(f"attachments must list at most {MAX_ENTRIES} files")
@@ -288,6 +295,46 @@ def main(argv=None):
         return 1
     print(f"VALID: {response['outcome']} response; current bytes only, final settlement remains authoritative")
     return 0
+
+
+
+CAUSE_CATEGORIES = ("dependency/tooling", "environment/resource", "test-failure", "other")
+CAUSE_TEXT_BYTES = 2048
+
+
+def valid_cause(value):
+    if type(value) is not dict or set(value) != {"category", "reason", "step", "test_ids"}:
+        return False
+    if type(value["category"]) is not str or value["category"] not in CAUSE_CATEGORIES:
+        return False
+    texts = [value["reason"], value["step"]]
+    if type(value["test_ids"]) is not list or len(value["test_ids"]) > 20:
+        return False
+    texts += value["test_ids"]
+    return all(type(one) is str and one.strip() and len(one.encode("utf-8", "surrogatepass")) <= CAUSE_TEXT_BYTES
+               and fault_detail.single_line(one) == one for one in texts)
+
+
+def safe_cause(value, *, mask_exact=fault_detail.unchanged):
+    if not valid_cause(value):
+        return None
+    return {"category": value["category"],
+            "reason": fault_detail.safe_detail(value["reason"], mask_exact=mask_exact) or "...",
+            "step": fault_detail.safe_detail(value["step"], mask_exact=mask_exact) or "...",
+            "test_ids": [fault_detail.safe_detail(one, mask_exact=mask_exact) or "..." for one in value["test_ids"]]}
+
+
+def cause_line(value):
+    cause = safe_cause(value)
+    if cause is None:
+        return None
+    def short(text, limit):
+        return text if len(text) <= limit else text[:limit - 3] + "..."
+    # Full fields remain in the sealed result; summaries respect the existing
+    # 512-character diagnostic leaf bound, including an explicit truncation.
+    return (cause["category"] + ": " + short(cause["reason"], 180)
+            + "; step: " + short(cause["step"], 120)
+            + ("; tests: " + short(", ".join(cause["test_ids"]), 140) if cause["test_ids"] else ""))
 
 
 if __name__ == "__main__":

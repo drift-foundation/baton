@@ -11,7 +11,7 @@ REPORT = "report.txt"
 MAX_FINDINGS = 65536
 TOOL = {"name": "submit", "description": "Submit research findings, or explain inability to complete the research.",
         "inputSchema": {"type": "object", "properties": {"findings": {"type": "string"},
-                        "unable": {"type": "string"}, "inbox_catchup": {"type": "object"}}, "oneOf": [{"required": ["findings"]}, {"required": ["unable"]}],
+                        "unable": {"type": "object", "description": "Required category, one-line reason, failing step and test_ids", "properties": {"category": {"enum": list(channel.CAUSE_CATEGORIES)}, "reason": {"type": "string"}, "step": {"type": "string"}, "test_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["category", "reason", "step", "test_ids"], "additionalProperties": False}, "inbox_catchup": {"type": "object"}}, "oneOf": [{"required": ["findings"]}, {"required": ["unable"]}],
                         "additionalProperties": False}}
 
 
@@ -54,17 +54,19 @@ def submit(arguments):
         raise ValueError("provide exactly one of findings and unable, with optional inbox_catchup")
     kind = 'findings' if 'findings' in arguments else 'unable'
     text = arguments[kind]
+    if kind == 'unable' and not channel.valid_cause(text):
+        raise ValueError("unable requires category, one-line reason, step and test_ids")
     catchup = arguments.get('inbox_catchup')
     if 'inbox_catchup' in arguments and (type(catchup) is not dict or len(json.dumps(catchup).encode()) > worker_inbox.MAX_BYTES):
         raise ValueError('inbox_catchup must be a bounded JSON object')
-    if type(text) is not str or not text.strip() or len(text.encode()) > MAX_FINDINGS:
+    if kind == "findings" and (type(text) is not str or not text.strip() or len(text.encode()) > MAX_FINDINGS):
         raise ValueError("submission text must be nonempty UTF-8 within 64 KiB")
     findings = kind == "findings"
     references = ["attachments/" + REPORT] if findings else []
     if catchup is not None:
         references.append(worker_inbox.CATCHUP_ATTACHMENT)
     response = {"schema": channel.SCHEMA, "outcome": "research" if findings else "unable",
-                "body": {} if findings else {"reason": text}, "attachments": references}
+                "body": {} if findings else text, "attachments": references}
     raw = json.dumps(response, ensure_ascii=False).encode()
     if len(raw) > channel.MAX_RESPONSE:
         raise ValueError("response exceeds its encoded byte limit")

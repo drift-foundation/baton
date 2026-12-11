@@ -916,3 +916,23 @@ class. `tests.tools.test_satisfied_elsewhere` belongs once to the parallel
 registry and `tools-pure`. Prepared-interpreter verification uses `just test-one`
 with its individual new test IDs, on the final candidate only. Existing test
 expectations and existing disposition outcomes are unchanged.
+
+
+### Verification failure causes
+
+`sh v12/python/verify-failure-cause.sh` selects individual IDs covering missing
+executables, failing test IDs, timeouts, structured unable responses, credential
+redaction, bounded per-invocation tails, sealed-result reads, status/publisher/TUI,
+review input and raw-log survival/unavailability. Providers are deterministic
+fixtures; verification children, custody and display code are real. No engine,
+frozen-binary build, live provider or whole group is selected. Affected logical
+groups are `manager-pure`, `tools-pure` and `job_manager`.
+
+The portable gate uses worker Python and one test process. Set
+`BATON_FAILURE_CAUSE_SUMMARY` to retain its JSON ledger with collected/executed
+IDs, measured duration, environment and before/after source identity beside the
+console log. Prepared-interpreter checks use `just test-one` with the individual
+IDs selected in the gate, on the final candidate only. The new module
+`tests.tools.test_failure_cause` is registered once in `tools-pure`. Existing
+unable-response fixtures now supply the required category, reason, step and
+known test IDs; their lifecycle and replay expectations are unchanged.

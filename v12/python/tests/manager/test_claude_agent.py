@@ -5679,9 +5679,9 @@ class ResearchFindings(LineCase):
 
     def test_submission_tool_can_declare_inability(self):
         import research_submission as server
-        server.submit({"unable": "insufficient evidence"})
+        server.submit({"unable": {"category": "other", "reason": "insufficient evidence", "step": "research", "test_ids": []}})
         body = json.loads(pathlib.Path(self.response_room, "response.json").read_text())
-        self.assertEqual((body["outcome"], body["body"]), ("unable", {"reason": "insufficient evidence"}))
+        self.assertEqual((body["outcome"], body["body"]), ("unable", {"category": "other", "reason": "insufficient evidence", "step": "research", "test_ids": []}))
         self.assertFalse(list(pathlib.Path(self.response_room, "attachments").iterdir()))
 
     def report(self):
