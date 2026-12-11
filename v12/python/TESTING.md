@@ -998,3 +998,39 @@ retain its log alongside. Affected logical group: `tools-pure`. Prepared checks
 use `just test-one` with the same individual IDs from the touched TUI module and
 shared observation regressions on the final candidate only. Existing test
 expectations are unchanged; the existing test registry needs no changes.
+
+### Verification failure causes
+
+`sh v12/python/verify-failure-cause.sh` selects individual IDs covering missing
+executables, failing test IDs, timeouts, structured unable responses, credential
+redaction, bounded per-invocation tails, sealed-result reads, status/publisher/TUI,
+review input and raw-log survival/unavailability. It also proves real Landlock
+credential denial by direct read, symlink, process-root alias and a descendant,
+plus fail-closed unavailable/enforcement/overlap and environment cases. Linux
+Landlock ABI >= 3 is required; absence fails, never skips. Providers are deterministic
+fixtures; verification children, custody and display code are real. No engine,
+frozen-binary build, live provider or whole group is selected. Affected logical
+groups are `manager-pure`, `tools-pure` and `job_manager`.
+
+The portable gate uses worker Python and one test process. Set
+`BATON_FAILURE_CAUSE_SUMMARY` to retain its JSON ledger with collected/executed
+IDs, measured duration, environment and before/after source identity beside the
+console log. Prepared-interpreter checks use `just test-one` with the individual
+IDs selected in the gate, on the final candidate only. The new module
+`tests.tools.test_failure_cause` is registered once in `tools-pure`. Existing
+unable-response fixtures now supply the required category, reason, step and
+known test IDs; their lifecycle and replay expectations are unchanged.
+
+Work 024 correction coverage also runs the real `verify-tui-refresh.sh` gate
+(ten individual IDs) under the verification Landlock boundary with a preset
+`TMPDIR`, and checks that an actual denied read names the isolation boundary
+in all failure surfaces. Sibling portable gates preserve delivered temporary
+roots in both shell setup and Python temporary-directory allocation.
+
+Work 024 regression correction adds real isolated-child checks for selected
+Claude/Codex provider-home exclusion and missing working-directory startup.
+The integration image copy inventory includes the isolation module, and the
+boundary inventory records the sealed-result and retained-log readers' owners.
+Focused correction evidence also selects individual IDs from job_control,
+execution_limits, claude_agent, cancel_retained_proposal and design_approval,
+plus the status-snapshot gate; no whole logical group or frozen build is needed.

@@ -71,6 +71,7 @@ COPY worker/baton_worker.py /opt/baton/baton_worker.py
 # Standard-library-only, nothing from `baton_v12`.
 COPY worker/adapter_refusal.py /opt/baton/adapter_refusal.py
 COPY worker/claude_agent.py /opt/baton/claude_agent.py
+COPY worker/verification_isolation.py /opt/baton/verification_isolation.py
 COPY worker/integration_contract.py /opt/baton/integration_contract.py
 COPY worker/integration_workload.py /opt/baton/integration_workload.py
 COPY worker/integration_entry.py /opt/baton/integration_entry.py

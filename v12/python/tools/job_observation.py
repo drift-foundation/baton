@@ -953,6 +953,9 @@ def _declared_ending(stage, attempt=None):
     if _declared_fact(held, "disposition") != _DECLARED_UNABLE:
         return None
     said = "worker declared unable"
+    cause = _declared_fact(held, "failure_cause")
+    if type(cause) is str and cause:
+        return said + ": " + _status_text(cause)
     ending = _declared_word(held, "declared_ending", _DECLARED_ENDINGS)
     if ending is None:
         return said + "; its declared ending is unknown"
@@ -1696,7 +1699,8 @@ def attempt_cause_lines(stage, attempt, fault_sentence=None):
     credential-free verifier operations (their command and exit status).
     Nothing is parsed out of logs and no cause is inferred; the command of the
     worker's OWN verification and a failing test id are reported only when a
-    record carries them, and this producer's declaration carries neither.
+    record carries them. New producer declarations carry a bounded redacted
+    cause; older ones retain the explicit absence sentence.
     An attempt no attempt-bound record explains reads the one explicit absence.
     """
     if type(attempt) is not str or not attempt:
@@ -1709,9 +1713,12 @@ def attempt_cause_lines(stage, attempt, fault_sentence=None):
     if declared:
         held = _mapping(_diagnostic(stage, attempt).get(_DECLARATION_MEMBER))
         said = "worker declaration: " + declared
-        if _declared_fact(held, "verification_attempted") is True:
+        if _declared_fact(held, "verification_attempted") is True and not _declared_fact(held, "failure_cause"):
             said += "; its verification command and a failing test ID are not recorded"
         lines.append(said)
+        raw_logs = _declared_fact(held, "raw_logs")
+        if type(raw_logs) is str and raw_logs:
+            lines.append(_status_text(raw_logs))
     if attempt == stage.get("attempt_id"):
         terminal = _mapping(_mapping(stage.get("exchange")).get("terminal"))
         if terminal.get("ending") == "faulted":

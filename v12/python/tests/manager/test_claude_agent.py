@@ -1992,6 +1992,12 @@ class FailureIsHonest(AdapterCase):
         self.assertEqual(self.ended(), ("unable", "no-candidate"))
 
     def test_a_candidate_whose_verification_failed_is_not_completed(self):
+        # This descriptor-layout fixture must not consume the enclosing
+        # worker image's topology marker or trusted Job layout selection.
+        self.enterContext(mock.patch.object(ClaudeAgent, "LAYOUT_DOCUMENT",
+                                            os.path.join(self.home, "no-layout-selection")))
+        self.enterContext(mock.patch.object(ClaudeAgent, "LAYOUT_MARKER",
+                                            os.path.join(self.home, "no-layout-marker")))
         self.assertEqual(
             self.ended(edits={"harness.py": "raise SystemExit(1)\n"},
                        verify=1),
@@ -5679,9 +5685,9 @@ class ResearchFindings(LineCase):
 
     def test_submission_tool_can_declare_inability(self):
         import research_submission as server
-        server.submit({"unable": "insufficient evidence"})
+        server.submit({"unable": {"category": "other", "reason": "insufficient evidence", "step": "research", "test_ids": []}})
         body = json.loads(pathlib.Path(self.response_room, "response.json").read_text())
-        self.assertEqual((body["outcome"], body["body"]), ("unable", {"reason": "insufficient evidence"}))
+        self.assertEqual((body["outcome"], body["body"]), ("unable", {"category": "other", "reason": "insufficient evidence", "step": "research", "test_ids": []}))
         self.assertFalse(list(pathlib.Path(self.response_room, "attachments").iterdir()))
 
     def report(self):

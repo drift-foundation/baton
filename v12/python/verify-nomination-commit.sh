@@ -21,7 +21,7 @@ loaded = unittest.TestLoader().loadTestsFromNames(names)
 ids = [test.id() for test in parallel_test.iterate(loaded)]
 print("[nomination] Python", sys.version.split()[0], "jsonschema", importlib.metadata.version("jsonschema"), flush=True)
 started = time.monotonic()
-with tempfile.TemporaryDirectory(prefix="nomination-check-", dir="/scratch" if Path("/scratch").is_dir() else None) as directory:
+with tempfile.TemporaryDirectory(prefix="nomination-check-", dir=os.environ.get("TMPDIR") or ("/scratch" if Path("/scratch").is_dir() else None)) as directory:
     plan, report = Path(directory, "plan.json"), Path(directory, "report.json")
     plan.write_text(json.dumps(dict(ids=ids, report=str(report))))
     status = parallel_test.run_shard(plan)

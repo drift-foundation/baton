@@ -4,7 +4,7 @@ set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 export PYTHONPATH="$PWD/src:$PWD"
 export PYTHONDONTWRITEBYTECODE=1
-if [ -d /scratch ]; then export TMPDIR=/scratch; fi
+if [ -z "${TMPDIR:-}" ] && [ -d /scratch ]; then export TMPDIR=/scratch; fi
 python3 -B - <<'CHECK'
 import importlib.metadata
 import json

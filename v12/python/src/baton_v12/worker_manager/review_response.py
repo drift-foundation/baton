@@ -6,7 +6,7 @@ from urllib.parse import unquote, urlsplit
 
 from .. import worker_response
 from ..contracts import ContractRefusal, digest_of_bytes
-from . import manifests, output, review_cycles
+from . import manifests, output, review_cycles, failure_cause
 
 DOCUMENT = 'implementation-response.json'
 
@@ -62,11 +62,13 @@ def files_for(control, checkpoint_id, *, adoption=None):
                        dict(attempt_id=producer, base=checkpoint['evidence']['base'], head=checkpoint['evidence']['head']).items())):
             refuse('owner adoption does not bind this checkpoint and producer')
 
+    cause_line = failure_cause.retained_cause_of(control, producer)
+
     def absent(reason):
-        if adoption is None:
+        if adoption is None and not cause_line:
             return {}
         document = dict(schema='baton.review-response-evidence/1', checkpoint_id=checkpoint_id,
-                        producer_attempt=producer, files={}, reason=reason)
+                        producer_attempt=producer, files={}, reason=reason, failure_cause=cause_line)
         return {DOCUMENT: (json.dumps(document, sort_keys=True) + '\n').encode()}
 
     frozen = output.frozen_output_of(control, producer)
@@ -140,6 +142,6 @@ def files_for(control, checkpoint_id, *, adoption=None):
         paths[name] = {'path': '/input/' + target, 'digest': claim[name], 'bytes': len(raw)}
     document = {'schema': 'baton.review-response-evidence/1', 'checkpoint_id': checkpoint_id,
                 'producer_attempt': producer, 'result_manifest_digest': frozen['manifest_digest'],
-                'worker_response_manifest': claim, 'files': paths}
+                'worker_response_manifest': claim, 'files': paths, 'failure_cause': cause_line}
     delivered[DOCUMENT] = (json.dumps(document, sort_keys=True) + '\n').encode()
     return delivered

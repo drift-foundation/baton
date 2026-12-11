@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 export PYTHONDONTWRITEBYTECODE=1
 # Native workers provide disk-backed scratch; other checkouts may set the root.
 if [ -z "${BATON_V12_DISK_ROOT:-}" ] && [ -w /scratch ]; then
-    export BATON_V12_DISK_ROOT=/scratch
+    export BATON_V12_DISK_ROOT="${TMPDIR:-/scratch}"
 fi
 if [ -n "${BATON_V12_DISK_ROOT:-}" ]; then
     TMPDIR=$(mktemp -d "$BATON_V12_DISK_ROOT/reply-size.XXXXXX")

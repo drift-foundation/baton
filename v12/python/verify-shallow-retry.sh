@@ -7,8 +7,8 @@ cd "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
 if [ -w /scratch ]; then
-    export TMPDIR=/scratch
-    export BATON_V12_DISK_ROOT="${BATON_V12_DISK_ROOT:-/scratch}"
+    export TMPDIR="${TMPDIR:-/scratch}"
+    export BATON_V12_DISK_ROOT="${BATON_V12_DISK_ROOT:-${TMPDIR:-/scratch}}"
 fi
 exec python3 -B - <<'CHECK'
 import importlib.metadata

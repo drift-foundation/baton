@@ -192,6 +192,8 @@ WORKER_DECLARATION_MEMBERS = (
     ("verification_attempted", (bool,)),
     ("verification_status", (int,)),
     ("review_report", (str,)),
+    ("failure_cause", (str,)),
+    ("raw_logs", (str,)),
 )
 
 # THE CLOSED VALUES, NOT ONLY THE CLOSED NAMES -- the same rule

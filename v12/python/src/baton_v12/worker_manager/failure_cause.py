@@ -1296,7 +1296,7 @@ def _returned(store, domain, generation):
 WORKER_DECLARATION_MEMBERS = ("disposition", "result_id", "frozen_at",
                               "declared_ending", "failure_reason",
                               "seconds_bound", "seconds_bound_source",
-                              "verification_attempted", "verification_status", "review_report")
+                              "verification_attempted", "verification_status", "review_report", "failure_cause", "raw_logs")
 
 # THE WORKER'S OWN TYPED ENDINGS. Mirrored by value rather than imported: the
 # producing vocabulary lives in the worker image, which carries no `baton_v12`
@@ -1611,6 +1611,13 @@ def _declared_members(document):
                       "is unknown")
         answer["verification_attempted"] = _unknown(unreadable)
         answer["verification_status"] = _unknown(unreadable)
+    from .. import worker_response
+    cause = provider.get("cause")
+    if isinstance(verification, dict) and verification.get("cause") is not None:
+        cause = verification["cause"]
+    line = worker_response.cause_line(cause)
+    answer["failure_cause"] = (_known(line, "retained result cause") if line else
+                               _unknown("the retained result carries no structured failure cause"))
     return answer
 
 
@@ -1685,6 +1692,7 @@ def _worker_declaration(store, attempt_id):
                       _unknown("this manager stamped no instant on the "
                                "freeze of this result")),
     }
+    answer["raw_logs"] = _known(raw_logs_of(store, attempt_id), "attempt log storage observation")
     answer["review_report"] = review_report_of(store, attempt_id)
     document, why = _retained_declaration(store, attempt_id, frozen)
     if document is None and answer["review_report"]["known"]:
@@ -1701,6 +1709,48 @@ def _worker_declaration(store, attempt_id):
         answer["git_range"] = dict(zip(("entry", "provider", "head"), revisions))
     answer.update(_declared_members(document))
     return answer
+
+
+def retained_cause_of(store, attempt_id):
+    """One line from the exact sealed result, for review input composition."""
+    frozen = output.frozen_output_of(store, attempt_id)
+    if frozen is None:
+        return None
+    document, _why = _retained_declaration(store, attempt_id, frozen)
+    if document is None:
+        return None
+    known, value = decode(_declared_members(document)["failure_cause"])
+    return value if known else None
+
+
+def raw_logs_of(store, attempt_id):
+    """Observe the persisted provider selection's log room, never recreate it."""
+    from . import model_attribution, attempt_logs
+    try:
+        selected = model_attribution.selection_of(store, attempt_id)
+        if not selected or not selected.get("logs_root"):
+            return "raw logs availability unknown: no retained log delivery locator"
+        found = attempt_logs.locators(attempt_logs.AttemptLogs(root=selected["logs_root"], attempt_id=attempt_id))
+        unavailable = [one for one in found["streams"] if one["state"] in ("absent", "inaccessible", "failed", "corrupt")]
+        native = found["native"]
+        if native["state"] in ("absent", "inaccessible"):
+            unavailable.append(dict(native, stream="native"))
+        if unavailable:
+            one = unavailable[0]
+            # Sidecar reasons are worker data. Status reports only a closed
+            # observation, never arbitrary raw-log prose (or a credential).
+            reason = {"absent": "no retained stream file", "inaccessible": "storage could not be opened or inspected",
+                      "failed": "capture did not complete", "corrupt": "capture metadata is invalid"}[one["state"]]
+            if one["state"] == "inaccessible":
+                errors = ("FileNotFoundError", "PermissionError", "NotADirectoryError", "OSError")
+                error = next((name for name in errors if name in one.get("why", "")), None)
+                if error:
+                    reason += ": " + error
+            return ("raw logs unavailable or incomplete: " + one["stream"] + ": " + one["state"] + " (" + reason + ")"
+                    + (f"; {len(unavailable) - 1} other unavailable streams; use logs locators" if len(unavailable) > 1 else ""))
+        return "raw logs readable in retained attempt storage (capture completeness remains per stream)"
+    except (OSError, ValueError, KeyError, TypeError, ContractRefusal):
+        return "raw logs unavailable: retained log delivery could not be read"
 
 
 def worker_fault_of(store, attempt_id):

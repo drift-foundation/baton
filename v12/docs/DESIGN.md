@@ -2196,6 +2196,20 @@ provider or library message mask credential-shaped text. Protect registered
 credential values on both surfaces. The full, bounded traceback belongs only
 in the attempt's permission-controlled worker.stderr log.
 
+**Work 024 owner ruling (2026-12-11).** A new unable response requires a
+cause category (`dependency/tooling`, `environment/resource`, `test-failure`,
+`other`), a one-line reason, the failing step and known failing test IDs.
+Owner option B (2026-12-11): task verification MUST run with provider
+credentials absent or unreadable to that process before its bounded stdout/stderr
+tails may enter the result. Masking is a backstop, not the credential boundary.
+Where credentials remain readable (including agent-turn output), preserve the
+existing withholding. Status, published observations, TUI and review input carry the same
+one-line cause. Raw attempt logs survive settlement; unavailable storage must
+be reported truthfully. Historical results without these fields remain readable.
+This supersedes the earlier exclusion of verification output from result
+artifacts only for these bounded redacted diagnostics; it grants no permission
+to disclose credentials or turn producer claims into acceptance.
+
 **OBS-4.** New v12 dossiers are a flat set of stable canonical locations. Work
 containment, dependency, promotion and routing live in authority, not directory
 ancestry. Existing permanent records retain their locators. Disposable navigation

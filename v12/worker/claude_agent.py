@@ -2231,13 +2231,15 @@ class ClaudeAgent:
             raise TaskRefusal(
                 "a provider turn's launch delivery is the document its caller "
                 "proved, or nothing at all")
-        scratch = self._scratch()
-        environments = self._child_environments(scratch)
         # `task` IS UNUSED WHEN A PROMPT IS SUPPLIED -- `_provider` reads it
         # only to compose the default one -- so `None` is passed deliberately
         # rather than a document this adapter would have to invent.
         held, self._seen = self._seen, seen
         try:
+            # Environment preparation and provider invocation must use the
+            # same proved launch, including its selected provider home.
+            scratch = self._scratch()
+            environments = self._child_environments(scratch)
             return self._provider(None, room, scratch,
                                   environments["provider"], prompt=prompt, outcomes=outcomes)
         finally:
@@ -2402,7 +2404,8 @@ class ClaudeAgent:
         self._response_manifest = worker_response.manifest(files)
         self._response_files = files
         if response["outcome"] == "unable":
-            reason = response["body"]["reason"][:MAX_RECAP]
+            self._unable_cause = worker_response.safe_cause(response["body"], mask_exact=self._diagnostic_mask())
+            reason = worker_response.cause_line(self._unable_cause)[:MAX_RECAP]
             failure = worker_response.Refusal(f"provider declared unable: {reason}", "unable")
             raise TaskRefusal(str(failure)) from failure
         return response
@@ -2413,6 +2416,8 @@ class ClaudeAgent:
         self._context_label = None  # set by `_provider` under a selection
         self._response_manifest = None
         self._history_repository = None
+        self._unable_cause = None
+        self._verification_tails = {}
         try:
             answer = self._work(seen, declared)
         finally:
@@ -2680,6 +2685,11 @@ class ClaudeAgent:
                     except _verification.ContextRefusal as refusal:
                         verification = {
                             "status": None,
+                            "diagnostics": {"cause": {"category": "environment/resource",
+                                "reason": f"verification context refused at {refusal.stage}",
+                                "step": fault_detail.safe_detail(" ".join(task["verification"]), mask_exact=self._diagnostic_mask()),
+                                "test_ids": []}, "stdout_tail": "", "stderr_tail": "",
+                                "tail_state": "not run: verification context refused"},
                             "text": _transcript(
                                 task, f"did not run: the verification "
                                       f"context was refused at the "
@@ -2750,11 +2760,13 @@ class ClaudeAgent:
                                           "status": provider["status"],
                                           "failure_reason":
                                               provider.get("failure_reason"),
+                                          "cause": getattr(self, "_unable_cause", None),
                                           **_bound_member(provider),
                                           **_diagnostic_member(provider)},
                                       "verification": (
                                           {"status": verification["status"],
-                                           "argv": list(task["verification"])}
+                                           "argv": list(task["verification"]),
+                                           **verification.get("diagnostics", {})}
                                           if verification is not None
                                           else None)}
                 if declared_context and not managed_verification:
@@ -2783,11 +2795,13 @@ class ClaudeAgent:
                                      "status": provider["status"],
                                      "failure_reason":
                                          provider.get("failure_reason"),
+                                     "cause": getattr(self, "_unable_cause", None),
                                      **_bound_member(provider),
                                      **_diagnostic_member(provider)},
                                  "verification": (
                                      {"status": verification["status"],
-                                      "argv": list(task["verification"])}
+                                      "argv": list(task["verification"]),
+                                      **verification.get("diagnostics", {})}
                                      if verification is not None else None)}
                 if declared_context and not managed_verification:
                     record = _context_result(record, verification, observation,
@@ -3154,6 +3168,7 @@ class ClaudeAgent:
                                  "status": provider["status"],
                                  "failure_reason":
                                      provider.get("failure_reason"),
+                                 "cause": getattr(self, "_unable_cause", None),
                                  **_bound_member(provider),
                                  **_diagnostic_member(provider)},
                              "verification": checked,
@@ -4035,6 +4050,7 @@ class ClaudeAgent:
         verification_home = self._new_directory(scratch, VERIFICATION_HOME)
         _verification_root, verification_roots = self._new_ephemera(
             scratch, VERIFICATION_EPHEMERA)
+        self._verification_provider_home = self._retained_home() or provider_home
         return {
             "provider": self._closed_environment(
                 home=provider_home, roots=provider_roots, scratch=scratch),
@@ -4114,7 +4130,9 @@ class ClaudeAgent:
         directory exists, so the loop below makes each one at the same mode as
         its parent before either child is started.
         """
-        composed = {"HOME": self._retained_home() if self._provider_selection() is not None else self._context_home() if self._context_bound() is not None and home == os.path.join(CONTEXT_ROOT, "home") else self._checked_directory(scratch, home),
+        # A provider selection does not select the verifier's HOME. Preserve
+        # the supplied private root for that child, including on revalidation.
+        composed = {"HOME": self._retained_home() if self._provider_selection() is not None and home == self._retained_home() else self._context_home() if self._context_bound() is not None and home == os.path.join(CONTEXT_ROOT, "home") else self._checked_directory(scratch, home),
                     "PATH": "/usr/local/bin:/usr/bin:/bin"}
         for name, _leaf in self.EPHEMERA_ROOTS:
             # `compileall` WRITES BYTECODE AS ITS PURPOSE and ignores
@@ -4122,14 +4140,14 @@ class ClaudeAgent:
             # decides WHERE, and it is the one that keeps the candidate clean.
             composed[name] = self._checked_directory(scratch, roots[name])
         selected = self._provider_selection()
-        if selected is not None and "CODEX_HOME" in selected["contract"]["adapter"]["environment_policy"]:
+        if selected is not None and home == self._retained_home() and "CODEX_HOME" in selected["contract"]["adapter"]["environment_policy"]:
             composed["CODEX_HOME"] = composed["HOME"] + "/codex"
         return composed
 
     def _revalidated_environment(self, scratch, environment):
         """Re-prove the prepared paths after the provider had write access."""
         checked = dict(environment)
-        checked["HOME"] = self._retained_home() if self._provider_selection() is not None else self._context_home() if self._context_bound() is not None and checked["HOME"] == os.path.join(CONTEXT_ROOT, "home") else self._checked_directory(scratch, checked["HOME"])
+        checked["HOME"] = self._retained_home() if self._provider_selection() is not None and checked["HOME"] == self._retained_home() else self._context_home() if self._context_bound() is not None and checked["HOME"] == os.path.join(CONTEXT_ROOT, "home") else self._checked_directory(scratch, checked["HOME"])
         for name, _leaf in self.EPHEMERA_ROOTS:
             checked[name] = self._checked_directory(scratch, checked[name])
         return checked
@@ -5749,71 +5767,64 @@ class ClaudeAgent:
         return return_code, bytes(held), partial[0]
 
     def _ran(self, argv, *, cwd, seconds, env, pass_fds=()):
-        """One child, bounded, WITH BOTH STREAMS ON `/dev/null`.
+        """Run the command with durable raw streams and bounded redacted diagnostics.
 
-        THIS IS THE WHOLE BOUNDARY, and it is one line rather than a
-        discipline, which is the point. W39357 review (2026-08-30T04:01:29Z)
-        [P1]: no pathname race and no link were needed to put the mounted
-        bearer in the host-visible proposal. The provider is handed the
-        credential and its stderr was interpolated into `result.json`; the
-        task's verification command is code out of the candidate the provider
-        just edited, running as the same uid with the same mount readable, and
-        its two streams were copied verbatim into `verification.txt`. Printing
-        the bearer was enough.
-
-        THE OTHER REMEDY WAS UNAVAILABLE, and it is worth saying which. Making
-        the mount unreachable to a child would end the class outright -- but
-        the accepted posture is `--cap-drop ALL`, `--security-opt
-        no-new-privileges`, one fixed uid and a read-only root, so this adapter
-        has no mount namespace to alter, no second identity to drop to, and no
-        way to revoke a read-only bind mount. Whatever the provider can read,
-        a child of this process can read; if it could not, the provider could
-        not authenticate and there would be no turn.
-
-        REDACTION WAS NOT AVAILABLE EITHER, and for a better reason than
-        difficulty: a redactor has to know the bearer's bytes, which means
-        reading them, which the confirmed boundary forbids -- and a program
-        holding the bearer in its own memory to scrub it is one formatting bug
-        away from being the discloser.
-
-        So the bytes are not read. Not bounded, not windowed, not held and
-        discarded: `subprocess.DEVNULL` at both call sites, so there is no
-        descriptor, no capture file, no buffer and no variable in this module
-        that a later edit could interpolate somewhere. The two previous review
-        rounds were both about capture plumbing -- a pathname a child could
-        replace, then a descriptor read back too late -- and deleting the
-        plumbing retires that class rather than defending it a third time.
-
-        WHAT IS LOST IS REAL and is recorded rather than shrugged off: a failed
-        provider turn now says only that it failed. The parent finding already
-        rules that the evidence carries no provider diagnostic, and the
-        operator's authoritative signal was always its own rerun of the frozen
-        command against the collected candidate, never this file. If bringing
-        up the first live turn (W39364) needs provider diagnostics, that is an
-        explicitly operator-authorized diagnostic mode for a later pass and not
-        a reason to publish untrusted bytes by default.
+        Work 024 option B: enforce a credential-unreadable Landlock child
+        before exec; only then retain tails. Agent-turn output still follows
+        its existing withholding policy. Raw streams retain the private log
+        policy; tail readers hold the original inode before launch.
         """
-        # W198667: AND THESE TWO ARE RETAINED NOW, under the owner supersession
-        # recorded at `_Captured`. EVERYTHING ABOVE REMAINS TRUE about what
-        # W39357 was deciding and why -- the bearer is still never read, still
-        # never interpolated, and no redactor exists here. What changed is the
-        # OWNER's requirement: for these private development deployments the
-        # evidence is worth more than the discard, and the destination is the
-        # manager's own per-attempt room rather than the result surface.
-        #
-        # THE DESCRIPTOR, NOT A BUFFER. The child writes to the log directly and
-        # this process never holds the bytes, which keeps the exact property the
-        # discard was protecting: there is no variable here to interpolate.
         room, fmt = _log_room()
         out = _Captured(room, fmt, "verification.stdout")
         err = _Captured(room, fmt, "verification.stderr")
         # THE OUTCOME IS DECIDED BY WHAT HAPPENED, not by reaching a `finally`.
         outcome = _Outcome.NEVER_STARTED
+        self._verification_tails = {}
+        readers = []
+        for stream in (out, err):
+            reader = None
+            try:
+                if stream._handle is not None:
+                    reader = os.open(fmt.log_name(stream._name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=room)
+                    held, written = os.fstat(reader), os.fstat(stream._handle)
+                    if not stat.S_ISREG(held.st_mode) or held.st_nlink != 1 or (held.st_dev, held.st_ino) != (written.st_dev, written.st_ino):
+                        raise OSError("capture identity changed")
+                    readers.append((stream._name, reader, held.st_size))
+                    reader = None
+            except OSError:
+                pass
+            finally:
+                if reader is not None:
+                    os.close(reader)
+        mask = self._diagnostic_mask()
+        boundary = None
+        isolated = False
         try:
-            answered = self._run(argv, cwd=cwd, env=env, timeout=seconds,
-                                 pass_fds=pass_fds,
-                                 stdout=out.fileno_or_devnull,
-                                 stderr=err.fileno_or_devnull)
+            import verification_isolation
+            forbidden = [CREDENTIAL_ROOT]
+            provider_home = getattr(self, "_verification_provider_home", None)
+            if provider_home:
+                forbidden.append(provider_home)
+            import baton_worker
+            forbidden.append(baton_worker._CREDENTIAL_ROOT)
+            boundary = verification_isolation.Boundary(cwd=cwd, environment=env, pass_fds=pass_fds, forbidden=forbidden)
+            # Only declared environment keys reach the verifier, never provider
+            # credentials inherited from the adapter process environment.
+            allowed = {"PATH", "HOME", "TMPDIR", "XDG_CACHE_HOME", "PYTHONPYCACHEPREFIX", "PYTHONPATH"}
+            if set(env) - allowed:
+                raise verification_isolation.IsolationError("verification environment contains undeclared keys")
+            try:
+                answered = self._run(argv, cwd=cwd, env=env, timeout=seconds,
+                                     pass_fds=(*pass_fds, boundary.fd), preexec_fn=boundary.enter,
+                                     stdin=subprocess.DEVNULL,
+                                     stdout=out.fileno_or_devnull,
+                                     stderr=err.fileno_or_devnull)
+            except subprocess.SubprocessError as failed:
+                if isinstance(failed, subprocess.TimeoutExpired):
+                    isolated = True
+                    raise
+                raise verification_isolation.IsolationError("verification credential isolation could not be enforced") from failed
+            isolated = True
         except subprocess.TimeoutExpired:
             outcome = _Outcome.INTERRUPTED
             raise
@@ -5826,6 +5837,30 @@ class ClaudeAgent:
             outcome = _Outcome.COMPLETED
             return answered.returncode
         finally:
+            if boundary is not None:
+                boundary.close()
+            self._verification_isolation = "enforced: Linux Landlock read allowlist" if isolated else "not run: credential isolation or command startup failed"
+            for name, reader, offset in readers:
+                try:
+                    if not isolated:
+                        continue
+                    size = os.fstat(reader).st_size
+                    start = max(offset, size - 65536)
+                    raw = os.pread(reader, 65536, start)
+                    # Discard a clipped first line rather than expose the suffix
+                    # of a credential whose prefix fell outside the window.
+                    if start > offset:
+                        raw = raw.partition(b"\n")[2]
+                    text = raw.decode("utf-8", "replace")
+                    text = mask(fault_detail.mask_shapes(mask(text)))
+                    lines = [fault_detail.single_line(line) for line in text.splitlines()]
+                    text = mask(fault_detail.mask_shapes("\n".join(lines)))
+                    # Redact before truncating; the retained tail is at most 4 KiB.
+                    self._verification_tails[name.split(".")[1] + "_tail"] = text.encode("utf-8")[-4096:].decode("utf-8", "ignore")
+                except OSError:
+                    pass
+                finally:
+                    os.close(reader)
             out.declare(outcome)
             err.declare(outcome)
             if room is not None:
@@ -5833,6 +5868,68 @@ class ClaudeAgent:
                     os.close(room)
                 except OSError:
                     pass
+
+    def _diagnostic_mask(self):
+        # Reuse the wrapper's registered-slot redaction contract. An absent or
+        # unreadable contract suppresses child prose; it never disables masking.
+        try:
+            import baton_worker
+            import worker_inbox
+            if not worker_inbox.bound():
+                raise ValueError("no bound diagnostic contract")
+            root = worker_inbox.roots()[0]
+            attempt = worker_inbox._binding(root)["attempt_id"]
+            if worker_inbox._read(root, ".fault-slots.json").get("attempt_id") != attempt:
+                raise ValueError("foreign diagnostic contract")
+            values = baton_worker._fault_credentials(root, attempt, strict=True)
+            self._diagnostic_redaction = "complete"
+            return lambda text: fault_detail.mask_values(text, values)
+        except Exception:
+            self._diagnostic_redaction = "unavailable: registered credential redaction contract could not be read; child output suppressed"
+            return lambda text: fault_detail.MASK if text else ""
+
+    def _verification_details(self, task, *, status=None, timeout=None, failure=None):
+        tails = getattr(self, "_verification_tails", {})
+        cause = None
+        tests = []
+        for line in (tails.get("stdout_tail", "") + "\n" + tails.get("stderr_tail", "")).splitlines():
+            match = re.match(r"(?:FAIL|ERROR): ([^\r\n]+)|FAILED (\S+::\S+)", line)
+            if match:
+                tests.append(fault_detail.safe_detail(next(one for one in match.groups() if one)))
+        if timeout is not None:
+            category, reason = "environment/resource", f"verification timed out after {timeout}s"
+        elif failure is not None:
+            category = "dependency/tooling" if isinstance(failure, (FileNotFoundError, PermissionError)) else "environment/resource"
+            reason = f"verification could not start ({type(failure).__name__})"
+            if type(failure).__name__ == "IsolationError":
+                reason += ": " + str(failure)
+        elif status != 0:
+            category = "test-failure" if tests else "other"
+            reason = f"verification exited {status}"
+            lines = (tails.get("stderr_tail", "") or tails.get("stdout_tail", "")).splitlines()
+            dependency = next((line for line in lines if re.search(r"ModuleNotFoundError|No module named|command not found|No such file or directory", line)), None)
+            if dependency and not tests:
+                category = "dependency/tooling"
+            detail = dependency or (lines[-1] if lines else None)
+            denied = next((line for line in lines if re.search(r"PermissionError|\[Errno 13\]|Permission denied|EACCES", line)), None)
+            if denied and getattr(self, "_verification_isolation", "").startswith("enforced:"):
+                # EACCES does not distinguish DAC from Landlock. Name the
+                # enforced boundary without claiming which policy denied it.
+                category = "environment/resource"
+                reason += " under Linux Landlock read isolation: permission denied"
+                detail = denied
+            if detail:
+                reason += ": " + fault_detail.safe_detail(detail)[:1024]
+        else:
+            category, reason = None, None
+        if category:
+            cause = {"category": category, "reason": reason,
+                     "step": fault_detail.safe_detail(" ".join(task["verification"]), mask_exact=self._diagnostic_mask()),
+                     "test_ids": list(dict.fromkeys(tests))[:20]}
+        return {"cause": cause, "isolation": getattr(self, "_verification_isolation", "not run"), "stdout_tail": tails.get("stdout_tail", ""),
+                "stderr_tail": tails.get("stderr_tail", ""),
+                "tail_state": ("unavailable: attempt log capture could not be read" if len(tails) != 2 else
+                               "retained" if getattr(self, "_diagnostic_redaction", None) == "complete" else self._diagnostic_redaction)}
 
     def provider_credential_slot(self, selected):
         from provider_policy import credential_slot
@@ -6252,6 +6349,7 @@ class ClaudeAgent:
         composed = dict(environment)
         composed["PYTHONPATH"] = ":".join(
             os.path.join(root, one) for one in _verification.import_path(context))
+        self._verification_tails = {}
         try:
             pass_fds = self._revalidated_directories(environment, directories)
             seconds = self._bound(self._seen, "ordinary_verification",
@@ -6266,6 +6364,7 @@ class ClaudeAgent:
             # as `failed` would be a verdict about code nobody finished
             # measuring.
             return {"status": None,
+                    "diagnostics": self._verification_details(task, timeout=seconds),
                     "text": _transcript(task, f"did not finish within "
                                               f"{seconds}s"),
                     "context": _verification.ready(),
@@ -6275,13 +6374,14 @@ class ClaudeAgent:
             # never ran, so there is no command outcome to report and no
             # status any child supplied.
             return {"status": None,
+                    "diagnostics": self._verification_details(task, failure=failed),
                     "text": _transcript(task, f"could not be started "
                                               f"({type(failed).__name__})"),
                     "context": _verification.refused(
                         _verification.START_FAILURE, "verification",
                         stage=_verification.VIEW_STAGE),
                     "command": _verification.NOT_RUN, "exit_status": None}
-        return {"status": status,
+        return {"status": status, "diagnostics": self._verification_details(task, status=status),
                 "text": _transcript(task, f"exit: {status}"),
                 "context": _verification.ready(),
                 "command": (_verification.PASSED if status == 0
@@ -6289,40 +6389,13 @@ class ClaudeAgent:
                 "exit_status": status}
 
     def _verify(self, task, candidate, environment, directories):
-        """The task's OWN command, in the candidate copy, bounded.
+        """The task's command, with the admitted bound and retained diagnostics.
 
-        Run here so the proposal carries evidence the worker produced; the
-        operator reruns it outside the container, and the acceptance says
-        plainly that this answer is not what an operator trusts.
-
-        ITS OUTPUT IS NOT PUBLISHED AT ALL -- see `_ran`. This command is
-        provider-edited code running with the attempt's credential mount
-        readable, and its two streams were copied verbatim into the
-        host-visible transcript.
-
-        The capture this once handed the command is gone entirely, which
-        retires two earlier corrections with it: the first round put the
-        adapter's stream files in the command's own working directory, and the
-        third moved them to an anonymous descriptor. There is nothing left to
-        place safely.
+        `_ran` enforces credential-unreadable verification before exec. Only
+        its bounded, backstop-redacted tails enter the result; raw streams stay
+        in attempt storage. These are producer observations, not acceptance.
         """
-        # REMOVING THE PROVIDER'S CREDENTIAL LINK FIRST WAS CONSIDERED AND
-        # REJECTED, because it is the shape this record has already ruled
-        # against once. It would take away ONE NAME that points at the slot
-        # while the slot's own fixed absolute path stays readable to anything
-        # running as this uid, so it narrows nothing an attacker relies on --
-        # it only makes the module look defended. The capture-directory move
-        # was rejected for the same reason in the third round: a defence that
-        # depends on the child not knowing a path is not a boundary. `_ran` is
-        # the boundary.
-        #
-        # ITS HOME IS NO LONGER THE CANDIDATE, which W85497 corrects. `HOME`
-        # pointed at the tree being measured, so anything the command wrote to
-        # its own home wrote into the proposal. It now gets a private,
-        # CREDENTIAL-FREE home beside the candidate rather than inside it: the
-        # provider's prepared home is deliberately NOT shared with this child,
-        # because that home exists to hold the link to the bearer and this
-        # command is provider-edited code.
+        self._verification_tails = {}
         try:
             pass_fds = self._revalidated_directories(environment, directories)
             seconds = self._bound(self._seen, "ordinary_verification",
@@ -6337,48 +6410,25 @@ class ClaudeAgent:
             # re-deriving it here is how a sentence and the number beside it
             # came to disagree one layer up.
             return {"status": None,
+                    "diagnostics": self._verification_details(task, timeout=seconds),
                     "text": _transcript(
                         task,
                         f"did not finish within {seconds}s")}
         except OSError as failed:
             return {"status": None,
+                    "diagnostics": self._verification_details(task, failure=failed),
                     "text": _transcript(task, f"could not be started "
                                               f"({type(failed).__name__})")}
-        return {"status": status, "text": _transcript(task, f"exit: {status}")}
+        return {"status": status, "diagnostics": self._verification_details(task, status=status), "text": _transcript(task, f"exit: {status}")}
 
 
 def _transcript(task, ending):
-    """`verification.txt`, composed ENTIRELY from things a child did not write.
-
-    W39357 review (2026-08-30T04:01:29Z) [P1]. The parent finding requires this
-    file to carry no credential and no provider diagnostic content, and the
-    previous form copied the command's stdout and stderr into it verbatim --
-    from provider-edited code, running with the attempt's credential mount
-    readable. There is no rule this adapter can apply to those bytes that does
-    not require reading the bearer.
-
-    So the file carries the frozen command, which the OPERATOR wrote into
-    `/input/task.json` and this adapter read from a read-only mount, and the
-    ending, which this adapter got from `wait` rather than from a stream. Both
-    are already published in `result.json`; stating them here keeps the
-    transcript a transcript rather than an empty file.
-
-    AND IT SAYS WHAT IS MISSING AND WHY, because a reader who does not know
-    the output was withheld will read its absence as the command being silent.
-    """
-    return (f"$ {' '.join(task['verification'])}\n"
-            f"{ending}\n"
-            f"\n"
-            f"The command's own stdout and stderr are deliberately not\n"
-            f"reproduced here. It is code from the candidate tree this turn's\n"
-            f"provider edited, and it runs with the attempt's credential mount\n"
-            f"readable -- so its output is exactly the content this proposal\n"
-            f"must not carry, and nothing here can tell one of its bytes from\n"
-            f"another without reading the bearer.\n"
-            f"\n"
-            f"Rerun the command yourself, from the collected candidate tree,\n"
-            f"outside the worker. The acceptance already says that rerun and\n"
-            f"not this file is what an operator trusts.\n")
+    """Structural transcript; bounded isolated output is in result.json."""
+    return (f"$ {' '.join(task['verification'])}\n{ending}\n\n"
+            "The command's own stdout and stderr are deliberately not\n"
+            "reproduced here. See result.json for credential-isolated task\n"
+            "verification tails and their capture/isolation state. Output from\n"
+            "processes with readable credentials remains withheld.\n")
 
 
 def _failure_reason(record, *, partial):
@@ -6529,7 +6579,9 @@ def _disposition(provider, patch, verification):
         return "no-candidate", "no verification was attempted"
     if verification["status"] != 0:
         return "verification-failed", (
-            f"the task's own command ended {verification['status']}")
+            (worker_response.cause_line(verification.get("diagnostics", {}).get("cause"))
+             or f"the task's own command ended {verification['status']}")
+        )
     return "candidate", "the candidate changed the source and its own "\
                         "verification passed"
 
@@ -7703,6 +7755,8 @@ def _review_prompt(task, source, report, checked=None):
         document = json.loads(evidence)
         if document.get("schema") != "baton.review-response-evidence/1":
             raise TaskRefusal("unsupported implementation response evidence")
+        if type(document.get("failure_cause")) is str:
+            context += "Producer failure (reported): " + fault_detail.safe_detail(document["failure_cause"]) + "\n"
         context += ("The checkpoint producer's response evidence (or the reason none is available) is delivered "
                     "read-only at the /input paths below. Verify their bytes against the recorded "
                     "worker-response manifest digests. These are producer claims and retained evidence, "

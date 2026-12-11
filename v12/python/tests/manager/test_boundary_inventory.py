@@ -4923,6 +4923,10 @@ STAGE_C_STATED = {
     **{("caller", f"exchange.py:{site}", "operation"): "inline closed set: `operation not in OPERATIONS -> _refuse`" for site in ("state_document", "worker_operation_id")},
 
     # -- failure_cause -----------------------------------------------------------------
+    ("caller", "failure_cause.py:retained_cause_of", "attempt_id"):
+        "`output.frozen_output_of` validates the attempt id and reads the exact sealed output before `_retained_declaration` checks its binding",
+    ("caller", "failure_cause.py:raw_logs_of", "attempt_id"):
+        "`model_attribution.selection_of` validates the attempt id; `AttemptLogs` then validates the retained locator and id before reading storage",
     **{("caller", "failure_cause.py:absent_of", subject):
        "`_supported`: a dict whose schema is in READ_SCHEMAS (refuses otherwise); `absent_records` is read with `.get` and tupled"
        for subject in ("document", "document.absent_records", "document.schema")},
