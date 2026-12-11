@@ -49,6 +49,7 @@
   {"module": "disposition_command", "argv": ["disposition", "deny"]},
   {"module": "disposition_command", "argv": ["disposition", "integrated"]},
   {"module": "disposition_command", "argv": ["disposition", "close"]},
+  {"module": "disposition_command", "argv": ["disposition", "satisfied-elsewhere"]},
   {"module": "dossier_command", "argv": ["record", "bind"]},
   {"module": "dossier_command", "argv": ["record", "read"]},
   {"module": "dossier_command", "argv": ["record", "cite"]},

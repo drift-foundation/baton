@@ -147,7 +147,12 @@ PROJECTION_UNREAD = ("work_id", "outcome", "rationale", "contract",
                      # the same rule as `labels`: display syntax for operators,
                      # with no runtime meaning here. Offers, claims and
                      # assignments keep the full canonical Work identity.
-                     "display_id")
+                     "display_id",
+                     # ...and Work 01B's delivery citation, present only on a
+                     # Work closed `satisfied-elsewhere`. UNREAD under the same
+                     # rule: evidence for operators, no runtime meaning here;
+                     # leaving it unnamed refused every such Work at this port.
+                     "delivery_evidence")
 
 # EACH VARIANT'S OWN SHAPE, because knowing WHICH answer arrived tells you
 # nothing about what it carries.

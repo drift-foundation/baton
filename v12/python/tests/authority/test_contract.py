@@ -924,7 +924,7 @@ class AuthorizedClose(WorkflowCase):
         self.work()
         self.assertEqual(sorted(INTAKE_OUTCOMES),
                          ["cancelled", "non-satisfying", "rejected",
-                          "satisfying"])
+                          "satisfied-elsewhere", "satisfying"])
         for what, kwargs in [
                 ("an unknown outcome",
                  {"outcome": "finished", "rationale": "done"}),
