@@ -59,3 +59,9 @@ allowlist. A failing child that reports permission denial under the enforced
 Landlock read boundary is classified as `environment/resource` and names that
 boundary. The diagnostic does not claim to distinguish Landlock from ordinary
 filesystem permissions, which can both return EACCES.
+
+Selected Claude and Codex homes remain provider-only. Environment composition
+and descriptor revalidation preserve the separately created verifier HOME;
+CODEX_HOME is never carried into verification. A missing working directory
+receives no Landlock grant and is reported by the process launcher as a missing
+path, preserving the existing invocation and verification limit contract.

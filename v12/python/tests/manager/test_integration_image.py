@@ -142,6 +142,7 @@ class TheRecipeSaysWhatItWasReviewedToSay(unittest.TestCase):
             "worker/integration_contract.py",
             "worker/integration_entry.py",
             "worker/integration_workload.py",
+            "worker/verification_isolation.py",
             "worker/worker-control-1.0.schema.json",
             "worker/worker_inbox.py"])
         for one in targets:

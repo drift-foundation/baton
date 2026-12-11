@@ -42,7 +42,12 @@ class Boundary:
             self.fd = self._call(444, ctypes.byref(rule), ctypes.sizeof(rule), 0)
             denied = [os.path.realpath(p) for p in forbidden]
             denied += ['/proc', '/sys', '/run/baton/credentials']
-            roots = [cwd, '/usr', '/bin', '/lib', '/lib64', '/etc', sys.prefix]
+            roots = ['/usr', '/bin', '/lib', '/lib64', '/etc', sys.prefix]
+            # A missing cwd grants nothing. Let the process launcher report its
+            # ordinary FileNotFoundError (and preserve injected runner semantics).
+            # If created later, it still has no grant from this ruleset.
+            if os.path.exists(cwd):
+                roots.append(cwd)
             roots += [environment[key] for key in ('HOME', 'TMPDIR', 'XDG_CACHE_HOME', 'PYTHONPYCACHEPREFIX') if key in environment]
             roots += environment.get('PYTHONPATH', '').split(os.pathsep) if environment.get('PYTHONPATH') else []
             # A passed descriptor is allowed only for a verification directory.

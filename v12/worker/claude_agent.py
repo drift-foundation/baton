@@ -4128,7 +4128,9 @@ class ClaudeAgent:
         directory exists, so the loop below makes each one at the same mode as
         its parent before either child is started.
         """
-        composed = {"HOME": self._retained_home() if self._provider_selection() is not None else self._context_home() if self._context_bound() is not None and home == os.path.join(CONTEXT_ROOT, "home") else self._checked_directory(scratch, home),
+        # A provider selection does not select the verifier's HOME. Preserve
+        # the supplied private root for that child, including on revalidation.
+        composed = {"HOME": self._retained_home() if self._provider_selection() is not None and home == self._retained_home() else self._context_home() if self._context_bound() is not None and home == os.path.join(CONTEXT_ROOT, "home") else self._checked_directory(scratch, home),
                     "PATH": "/usr/local/bin:/usr/bin:/bin"}
         for name, _leaf in self.EPHEMERA_ROOTS:
             # `compileall` WRITES BYTECODE AS ITS PURPOSE and ignores
@@ -4136,14 +4138,14 @@ class ClaudeAgent:
             # decides WHERE, and it is the one that keeps the candidate clean.
             composed[name] = self._checked_directory(scratch, roots[name])
         selected = self._provider_selection()
-        if selected is not None and "CODEX_HOME" in selected["contract"]["adapter"]["environment_policy"]:
+        if selected is not None and home == self._retained_home() and "CODEX_HOME" in selected["contract"]["adapter"]["environment_policy"]:
             composed["CODEX_HOME"] = composed["HOME"] + "/codex"
         return composed
 
     def _revalidated_environment(self, scratch, environment):
         """Re-prove the prepared paths after the provider had write access."""
         checked = dict(environment)
-        checked["HOME"] = self._retained_home() if self._provider_selection() is not None else self._context_home() if self._context_bound() is not None and checked["HOME"] == os.path.join(CONTEXT_ROOT, "home") else self._checked_directory(scratch, checked["HOME"])
+        checked["HOME"] = self._retained_home() if self._provider_selection() is not None and checked["HOME"] == self._retained_home() else self._context_home() if self._context_bound() is not None and checked["HOME"] == os.path.join(CONTEXT_ROOT, "home") else self._checked_directory(scratch, checked["HOME"])
         for name, _leaf in self.EPHEMERA_ROOTS:
             checked[name] = self._checked_directory(scratch, checked[name])
         return checked

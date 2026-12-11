@@ -250,6 +250,48 @@ sys.exit(1)
             agent._ran([sys.executable, '-c', "print('must not execute')"], cwd=self.home, seconds=5, env={})
         self.assertEqual(agent._verification_tails, {})
 
+    def test_selected_provider_home_never_becomes_verifier_home(self):
+        # Real environment composition, descriptor pinning and Landlock child;
+        # only the provider selection/home mount is a deterministic fixture.
+        for provider in ('claude', 'codex'):
+            with self.subTest(provider=provider):
+                scratch = Path(self.scratch, provider)
+                scratch.mkdir(mode=0o700)
+                retained = Path(self.home, provider + '-retained')
+                retained.mkdir(mode=0o700)
+                secret = retained / 'credential'
+                secret.write_text('fixture-provider-secret')
+                policy = {'CODEX_HOME': 'selected'} if provider == 'codex' else {}
+                agent = claude_agent.ClaudeAgent()
+                selected = {'contract': {'adapter': {'environment_policy': policy}}}
+                with mock.patch.object(agent, '_provider_selection', return_value=selected), mock.patch.object(
+                        agent, '_retained_home', return_value=str(retained)), mock.patch.object(
+                        agent, '_prepared_home', return_value=str(retained)):
+                    environments = agent._child_environments(str(scratch))
+                    self.assertEqual(environments['provider']['HOME'], str(retained))
+                    self.assertEqual('CODEX_HOME' in environments['provider'], provider == 'codex')
+                    self.assertNotIn('CODEX_HOME', environments['verification'])
+                    self.assertEqual(environments['verification']['HOME'], str(scratch / claude_agent.VERIFICATION_HOME))
+                    environment, directories = agent._pinned_environment(str(scratch), environments['verification'])
+                    try:
+                        script = ("import os; from pathlib import Path\n"
+                                  "Path(os.environ['HOME'], 'ok').write_text('ok')\n"
+                                  f"try: open({str(secret)!r}).read()\n"
+                                  "except PermissionError: pass\n"
+                                  "else: raise AssertionError('provider home readable')")
+                        self.assertEqual(agent._ran([sys.executable, '-c', script], cwd=self.command, seconds=10,
+                                                    env=environment, pass_fds=tuple(fd for _, fd in directories)), 0)
+                    finally:
+                        for _, fd in directories:
+                            os.close(fd)
+
+    def test_missing_working_directory_is_a_launch_failure(self):
+        agent = claude_agent.ClaudeAgent()
+        with self.assertRaises(FileNotFoundError):
+            agent._ran([sys.executable, '-c', "raise AssertionError('must not run')"],
+                       cwd=str(self.command / 'absent'), seconds=5, env={})
+        self.assertEqual(agent._verification_tails, {})
+
     def test_verifier_refuses_inherited_secret_environment(self):
         import verification_isolation
         agent = claude_agent.ClaudeAgent(run=subprocess.run)

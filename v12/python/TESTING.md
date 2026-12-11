@@ -945,3 +945,11 @@ Work 024 correction coverage also runs the real `verify-tui-refresh.sh` gate
 `TMPDIR`, and checks that an actual denied read names the isolation boundary
 in all failure surfaces. Sibling portable gates preserve delivered temporary
 roots in both shell setup and Python temporary-directory allocation.
+
+Work 024 regression correction adds real isolated-child checks for selected
+Claude/Codex provider-home exclusion and missing working-directory startup.
+The integration image copy inventory includes the isolation module, and the
+boundary inventory records the sealed-result and retained-log readers' owners.
+Focused correction evidence also selects individual IDs from job_control,
+execution_limits, claude_agent, cancel_retained_proposal and design_approval,
+plus the status-snapshot gate; no whole logical group or frozen build is needed.
