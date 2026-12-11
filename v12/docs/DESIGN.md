@@ -1303,6 +1303,18 @@ The operation never mutates the target repository or performs merge automation.
 One final disposition, owner authentication and byte-identical replay after restart
 continue to apply.
 
+### Work satisfied elsewhere — owner selection D-g (2026-12-08)
+
+An authorized owner may close a Work whose objective was delivered elsewhere
+as `satisfied-elsewhere`, recording a rationale and typed delivering evidence
+(a main commit, another Work, or a Job identity). This is distinct from
+`cancelled` and from `satisfying`, which accepts this Work's reviewed candidate.
+The disposition, evidence and rationale remain visible in status, the Work read
+model and durable operation history. An identical close replays without another
+effect; conflicting replay refuses. Existing closure outcomes retain their
+behavior. This owner citation creates no review or integration receipt and does
+not itself establish a Job's canonical DONE or satisfy a Job prerequisite.
+
 ### Carrying reviewed work to a newer base (owner ruling 2026-12-01)
 
 **CARRY-1, CARRY-2.** Development-line bases are immutable. Only the authenticated owner may select a successor Work and Job on an exact upstream revision. A worker may request a carry. The predecessor retains its line, custody, checkpoints and verdicts.

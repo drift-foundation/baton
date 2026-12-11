@@ -35,7 +35,7 @@ def join(document, snapshot, projects, teams):
 def backlog(document):
     jobs = set(document.get('known_job_ids', [])) | {job['job_id'] for job in document.get('jobs', [])}
     return [work for work in document.get('works', []) if work.get('job_id') not in jobs
-            and (work.get('phase') == 'parked' or work.get('job_id'))]
+            and (work.get('phase') == 'parked' or work.get('job_id') or work.get('outcome') == 'satisfied-elsewhere')]
 
 
 def availability(document):
@@ -48,10 +48,13 @@ def availability(document):
 def view(document, work):
     labels = project_views.labels(dict(document, jobs=document.get('works', [])), dict(work, job_id=work['work_id']))
     state = 'NOMINATED — admission incomplete / join pending' if work.get('job_id') else str(work.get('phase', 'unknown')).upper()
+    elsewhere = work.get("status") == "closed" and work.get("outcome") == "satisfied-elsewhere"
+    if elsewhere:
+        state = "CLOSED — SATISFIED ELSEWHERE"
     dependencies = work.get('dependency_view')
-    if dependencies is not None:
+    if dependencies is not None and not elsewhere:
         state += ' — ' + (('prerequisites complete; not nominated' if not work.get('job_id') else 'prerequisites complete') if dependencies['ready'] else dependencies['reason'])
-    elif work.get('prerequisites', {}).get('edges'):
+    elif not elsewhere and work.get('prerequisites', {}).get('edges'):
         state += ' — prerequisite observation unavailable'
     # The compact operator-facing Work ID leads the detail, before every other
     # fact; the full canonical identity stays beside it on its own line.
@@ -66,6 +69,9 @@ def view(document, work):
                'Status: ' + str(work.get('status')), 'Phase: ' + str(work.get('phase')),
                'Association: ' + str(work.get('project_binding')), 'Nomination: ' + str(work.get('nomination')),
                'Job: ' + str(work.get('job_id') or 'none'), 'Gate: ' + str(work.get('gate'))]
+    if elsewhere:
+        details += ["Outcome: satisfied-elsewhere", "Delivery evidence: " + str(work.get("delivery_evidence")),
+                    "Rationale: " + str(work.get("rationale"))]
     return dict(labels, kind='work', work_display=display, headline=state, labelled_headline=state, headline_reason='', phases=[], details=details)
 
 

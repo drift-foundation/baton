@@ -80,7 +80,7 @@ pair and appends the verb).
 | `attempt-diagnostics $DEST/state/status.json` | a read-only diagnostic projection over one status document |
 | `logs --logs $DEST/state/launch/$WORKER_ID/logs --attempt <attempt-id> …` | one attempt's retained raw output; opens no store and reaches no engine |
 | `record …` | the canonical dossier (`read`, `bind`, `cite`, `verify`) and the retained-instance recovery set (`recovery-manifest`, `recovery-check`) |
-| `disposition …` | the owner's own surface: `pending`, `approve`/`deny`, `integrated`, `close` |
+| `disposition …` | the owner's own surface: `pending`, `approve`/`deny`, `integrated`, `close`, `satisfied-elsewhere` |
 
 The authority uuid above is this instance's own, as
 `$DEST/authority-identity.json` records it — never a preflight or fixture
@@ -307,8 +307,8 @@ An honest ending is a closure that claims nothing:
         --outcome non-satisfying --rationale "<the operator's own reason>" \
         --operation-id <yours> [--expect-assignment <file>]
 
-The terminal outcomes are `satisfying`, `non-satisfying`, `rejected` and
-`cancelled`, and only `satisfying` records an acceptance. A non-satisfying
+The ordinary `close` outcomes are `satisfying`, `non-satisfying`, `rejected` and
+`cancelled`, and only `satisfying` records a reviewed-candidate acceptance. A non-satisfying
 closure records none, and the parser's `--proposal`,
 `--expect-candidate-digest` and `--root` are **refused at the verb** when the
 outcome is not `satisfying`, because an ending that is not satisfying checks
@@ -325,6 +325,47 @@ receipts and citations are reported at closure either way, and the recovery set
 is `record recovery-manifest` with `record recovery-check` over a restored
 one — a clean check is a precondition for an operator's admission and never an
 admission itself. Slawomir owns backup, restore and every Git operation.
+
+### Closing a Work already delivered elsewhere
+
+Use `disposition satisfied-elsewhere` when another change delivered the
+objective, including a captured Work with no Job or candidate:
+
+```sh
+baton-v12-stack disposition satisfied-elsewhere \
+    --authority-store /absolute/instance/stores/authority.sqlite3 \
+    --authority-uuid <authority-uuid> --participant <owner-participant> \
+    --work <full-work-id> --operation-id <unique-operation-id> \
+    --evidence-kind main-commit --evidence-reference <full-commit-hash> \
+    --rationale "The consolidated change delivered this objective"
+```
+
+Supply the actual installed authority path and UUID. `--evidence-kind` accepts
+`main-commit` (a full lowercase 40- or 64-digit Git hash), `work` (another
+canonical full Work ID), or `job` (the delivering Job identity).
+The reference is an **owner attestation**, not an automatic check of a foreign
+repository or another Job's review. The rationale must be nonblank. The owner
+needs the Work-scoped `close` capability; if a live assignment exists, supply
+`--expect-assignment <file>` with its exact identity. Closing the Work does not
+prove runtime cessation.
+
+The terminal outcome is `satisfied-elsewhere`. It does not accept a candidate
+of this Work, create review/integration receipts, or mark a Job DONE. Existing
+prerequisite rules still apply. `disposition pending` shows the rationale and
+`delivery_evidence`; `work show --instance <selector> --work <id>` includes them
+in the Work projection. The read-only status/Work detail shows **CLOSED —
+SATISFIED ELSEWHERE**, including unnominated captured Work in the backlog view.
+The canonical rationale retains a versioned evidence clause. Authority's
+`operation_record(<operation-id>)` retains the request and
+`operation_record(<operation-id>:close)` retains the attributed close history;
+a live assignment also retains its `close:satisfied-elsewhere` ending event.
+
+Keep the operation ID and all operands for recovery. An identical retry after
+restart returns the same close receipt without another event. Changing the
+rationale, citation kind/reference, actor or assignment precondition refuses;
+a new operation ID cannot close an already closed Work. The existing
+`disposition close --outcome satisfying` still requires its reviewed candidate,
+approval and integration evidence. `cancelled` still means cancelled.
 
 ### Cancelling a Job
 

@@ -683,7 +683,7 @@ def _closure_request(taken, expect):
     close signature distinguishes. `None` here means "no precondition was
     named", which is a different request from any identity at all.
     """
-    return {"verb": "close", "participant": taken.participant,
+    return {"verb": taken.verb, "participant": taken.participant,
             "work": taken.work, "outcome": taken.outcome,
             "rationale": taken.rationale, "proposal": taken.proposal,
             "candidate_digest": taken.expect_candidate_digest,
@@ -714,6 +714,9 @@ def _pending(taken):
         # here either -- so the one surface an operator uses to ask about a
         # Work went quiet at exactly the point the record matters most.
         operator_text, accepted = _rationale_parts(work["rationale"])
+        if work["outcome"] == "satisfied-elsewhere":
+            from baton_v12.authority.satisfied_elsewhere import parse
+            operator_text, _ = parse(work["rationale"], taken.work)
         answer = {
             "authority_uuid": authority.authority_uuid,
             "work": {name: work[name] for name in
@@ -721,6 +724,7 @@ def _pending(taken):
                       "outcome", "handler", "assignment")},
             "rationale": operator_text,
             "closure_acceptance": accepted,
+            **({"delivery_evidence": work["delivery_evidence"]} if "delivery_evidence" in work else {}),
             "close_decision": work["close_decision"],
             "dossier": dossier,
             "evidence": (authority.dossier_evidence(taken.work)
@@ -1022,7 +1026,9 @@ def _close(taken):
     integration record still intact where the dossier cites it. Any one of them
     missing refuses, and the refusal names which.
 
-    EVERY OTHER OUTCOME IS AN ORDINARY ENDING and requires none of that --
+    Other outcomes require none of that candidate acceptance. The separate
+    satisfied-elsewhere verb supplies a typed owner delivery citation. Ordinary
+    endings retain their existing behavior --
     denied work, abandoned work and cancelled work all close honestly. What
     they must not do is lose the account of why, so the answer reports every
     receipt and citation that exists at closure either way. Nothing here
@@ -1050,6 +1056,8 @@ def _close(taken):
     """
     from baton_v12.authority.core import INTAKE_OUTCOMES
 
+    if taken.outcome == "satisfied-elsewhere" and taken.verb != "satisfied-elsewhere":
+        return _refused("use disposition satisfied-elsewhere with typed delivering evidence")
     if taken.outcome not in INTAKE_OUTCOMES:
         return _refused(
             f"{taken.outcome!r} is not a terminal outcome; this authority "
@@ -1226,15 +1234,26 @@ def _close(taken):
             answer["evidence_now"] = _evidence_now(
                 taken.root, acceptance["evidence_reference"],
                 acceptance["evidence_digest"])[0]
+        if taken.outcome == "satisfied-elsewhere":
+            from baton_v12.authority.satisfied_elsewhere import parse
+            answer["rationale"], answer["delivery_evidence"] = parse(taken.rationale, taken.work)
         _say(answer)
     return 0
+
+
+def _satisfied_elsewhere(taken):
+    from baton_v12.authority.satisfied_elsewhere import compose
+
+    taken.rationale = compose(taken.rationale, taken.evidence_kind, taken.evidence_reference, taken.work)
+    return _close(taken)
 
 
 VERBS = {"pending": _pending,
          "approve": lambda taken: _decide(taken, "approved"),
          "deny": lambda taken: _decide(taken, "denied"),
          "integrated": _integrated,
-         "close": _close}
+         "close": _close,
+         "satisfied-elsewhere": _satisfied_elsewhere}
 
 
 def main(argv=None):
@@ -1314,6 +1333,18 @@ def main(argv=None):
     closing.add_argument("--expect-assignment", default=None,
                          help="a JSON document holding the exact assignment "
                               "identity this close ends, when one is live")
+
+    elsewhere = verbs.add_parser(
+        "satisfied-elsewhere", help="close a Work already delivered elsewhere, with owner-attested evidence",
+        description="Record delivery elsewhere without accepting a candidate of this Work. Evidence is an owner citation, not a verified review or integration receipt.")
+    acting(elsewhere)
+    elsewhere.add_argument("--rationale", required=True)
+    elsewhere.add_argument("--evidence-kind", required=True, choices=("main-commit", "work", "job"))
+    elsewhere.add_argument("--evidence-reference", required=True,
+                           help="full lowercase commit hash, canonical full Work ID, or Job identity")
+    elsewhere.add_argument("--expect-assignment", default=None,
+                           help="JSON file naming the exact live assignment being ended")
+    elsewhere.set_defaults(outcome="satisfied-elsewhere", proposal=None, expect_candidate_digest=None, root=None)
 
     taken = parser.parse_args(argv)
     from baton_v12.authority.errors import Refusal

@@ -788,7 +788,7 @@ def assignment_ending(assignment, ending):
         return False
     causes = {"release", "recovered", "pass", "owner-start", "cancelled",
               "plan-rejected", "gate-arrival", "contract-advanced",
-              "close:satisfying", "close:non-satisfying", "close:rejected", "close:cancelled"}
+              "close:satisfied-elsewhere", "close:satisfying", "close:non-satisfying", "close:rejected", "close:cancelled"}
     return (isinstance(assignment, dict) and isinstance(ending, dict)
             and set(ending) == {"seq", "decision", "assignment_ref", "cause", "fenced", "reason", "gate", "phase", "at"}
             and ending["assignment_ref"] == assignment
