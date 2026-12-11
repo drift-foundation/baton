@@ -157,7 +157,7 @@ def decision_actions(job, phases):
                       and phase["state"] in HELD_STATES and not stage.get("selected_at"))
         # Do not propose Start for a dependent phase whose prerequisite is shut,
         # or for a Start already queued with the serving manager.
-        if phase["state"] in (*HELD_STATES, "awaiting-answer", "answered") and not _mapping(job.get("budget")).get("expired") and (manual or unselected) and not stage.get("owner_start_pending") and all(gate.get("state") == "manual-control" for gate in closed):
+        if phase["state"] in (*HELD_STATES, "awaiting-answer", "answered") and not _mapping(job.get("budget")).get("expired") and (manual or unselected or stage.get("owner_start_required") is True) and not stage.get("owner_start_pending") and all(gate.get("state") == "manual-control" for gate in closed):
             add(identity, "Owner Start required", "manager start-phase" + common + " --phase " + kind + " --operation <stable-operation-id>")
     return actions
 
@@ -291,6 +291,8 @@ def _job_headline(job, phases):
                 unconfirmed.append(sentence)
     if unconfirmed:
         return "UNKNOWN", "; ".join(unconfirmed)
+    if any(_mapping(stage.get("capacity_wait")).get("state") == "WAITING" and phase["state"] == "queued" for stage, phase in zip(stages, phases)):
+        return "WAITING", "Waiting for worker capacity"
     if manual_open and all(state in ("completed", "blocked", "queued") for state in states):
         if _externally_blocked(stages):
             return "BLOCKED", ""
@@ -798,6 +800,10 @@ def _stage_line(stage, observed_at, job=None, *, fault_sentence=None):
             held["facts"].append("Agent commits " + history["entry"] + ".." + history["provider"])
         if history["head"] != history["provider"]:
             held["facts"].append("Worker commit for remaining edits " + history["head"])
+    held["facts"].extend(deferral_lines(stage))
+    if state == "queued" and _mapping(stage.get("capacity_wait")).get("state") == "WAITING":
+        held["position"] = held["row_position"] = "WAITING; worker capacity"
+        held["facts"].append("WAITING: " + _status_text(stage["capacity_wait"].get("reason")))
     held["verifier_details"] = verifier_detail_lines(stage)
     if job and job.get("mode") == "MANUAL":
         if job.get("lifecycle") == "closed" and not stage.get("selected_at"):
@@ -1172,6 +1178,32 @@ def outstanding_refusals(stage):
         sentences.append(_status_text(act) + " refused: "
                          + "".join(ch if ch.isprintable() else " " for ch in message[:512]))
     return sentences
+
+
+def deferral_lines(stage):
+    """Outstanding acts, including older episodes still owing settlement.
+
+    Retained settled rows are history, not current reasons. An unreadable axis
+    remains visible. No free-text message determines a state or owner action.
+    """
+    lines = []
+    for row in _rows(stage.get("deferral")):
+        if row.get("outstanding") is not True:
+            if row.get("code") == "unreadable":
+                lines.append("Deferrals unavailable: " + _status_text(row.get("message")))
+            continue
+        lines.append("Deferral: " + _status_text(row.get("act")) + ": " + _status_text(row.get("message"))
+                     + " [attempt " + _status_text(row.get("attempt_id")) + "; episode " + str(row.get("episode")) + "]")
+    return lines
+
+
+def index_reason(observed):
+    """A bounded one-line reason; full messages and commands stay in detail."""
+    reasons = observed.get("wait_reasons", [])
+    if not reasons:
+        return ""
+    text = reasons[0]
+    return text if len(text) <= 48 else text[:47] + "…"
 
 
 def exit_hold(stage):
@@ -1731,6 +1763,13 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
     actions = decision_actions(job, phases)
     if phases:
         phases[0]["facts"].extend("Pending action: " + action["phase"] + ": " + action["reason"] + "; " + action["command"] for action in actions)
+    wait_reasons = [action["reason"] for action in actions if action["reason"] == "Owner Start required"]
+    for stage in _rows(job.get("stages")):
+        for row in _rows(stage.get("deferral")):
+            if row.get("outstanding") is True:
+                wait_reasons.append(_status_text(row.get("act")) + ": " + _status_text(row.get("message")))
+    if headline == "WAITING" and not wait_reasons:
+        wait_reasons.append("Waiting for worker capacity")
     label = ""
     summary = str(count) + " admitted attempt(s) in nonterminal phases"
     if job.get("mode") == "MANUAL":
@@ -1749,7 +1788,7 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
         reason = ("Owner closure by " + _status_text(closure["recorded_by"]["participant"]) + " at "
                   + _status_text(closure["recorded_at"]) + "; comment: " + json.dumps(closure["comment"], ensure_ascii=True)
                   + ("; " + reason if reason else ""))
-    return {**{key: _status_text(value) for key, value in _mapping(labels).items()}, "headline": headline, "labelled_headline": label + headline + (" · ARCHIVED" if job.get("archived") else ""), "headline_reason": reason, "phases": phases, "open_admitted": count,
+    return {**{key: _status_text(value) for key, value in _mapping(labels).items()}, "headline": headline, "labelled_headline": label + headline + (" · ARCHIVED" if job.get("archived") else ""), "headline_reason": reason, "wait_reasons": wait_reasons, "phases": phases, "open_admitted": count,
             "review_verdict": review_verdict(job), "integration": integration_receipt(job),
             "integration_declined": integration_declined(job),
             "recorded_runtimes": sum(stage.get("runtime") is not None for stage in _rows(_mapping(job).get("stages"))),

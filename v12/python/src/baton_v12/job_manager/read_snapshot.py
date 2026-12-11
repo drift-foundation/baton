@@ -60,6 +60,9 @@ def load(store, job_ids=None):
                 "SELECT rowid AS rowid, * FROM operations WHERE EXISTS (SELECT 1 FROM json_tree(signature) WHERE atom IN (SELECT value FROM json_each(?))) OR EXISTS (SELECT 1 FROM json_tree(result) WHERE atom IN (SELECT value FROM json_each(?))) ORDER BY rowid", (keys, keys))]
             for table in ('meta', 'pool_generations', 'pool_workers'):
                 tables[table] = [dict(row) for row in connection.execute('SELECT rowid AS rowid, * FROM ' + table + ' ORDER BY rowid')]
+        # Capacity is instance-wide even when the requested Job view is scoped.
+        tables["capacity_allocations"] = [dict(row) for row in connection.execute(
+            "SELECT worker_id, canonical_principal, allocation_state FROM stage_allocations WHERE allocation_state IN ('reserved', 'recovery-required')")]
     result = copy(store)
     result._connection = Records(tables, errors=errors)
     result._status_all_jobs = job_ids is None

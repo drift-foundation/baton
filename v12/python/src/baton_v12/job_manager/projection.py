@@ -1190,6 +1190,9 @@ def status(store, operations, *, observed_at, job_ids=None):
         for row in snapshot["stages_by_job"][job["job_id"]]:
             entry = held[row["stage_id"]]
             stage = _with_review_verdict(_stage_status(entry, held), operations)
+            if entry["state"] == "queued" and entry.get("attempt") and not entry.get("allocation") and not entry.get("cancellation"):
+                from . import scheduler
+                stage["capacity_wait"] = scheduler.capacity_wait(store, entry["attempt"])
             read_verifier = getattr(operations, "verifier_diagnostics", None)
             if read_verifier is not None:
                 reports = read_verifier(stage)
@@ -1380,6 +1383,17 @@ def _with_review_verdict(stage, operations):
     return documents.stage_status(**stage, review_verdict=verdict)
 
 
+def _owner_start_after_answer(entry, held):
+    """A MANUAL continuation needs a new Start, even if its old attempt was allowed."""
+    request = entry.get("handoff")
+    if not entry.get("manual_takeover") or entry["state"] != "awaiting-answer" or not request or entry.get("continuation") or entry.get("owner_start_pending"):
+        return False
+    return any(other["stage"]["job_id"] == entry["stage"]["job_id"] and other["state"] == "answered"
+               and (other.get("answer") or {}).get("request_id") == request["message_id"]
+               and (other.get("answer") or {}).get("disposition") == "answer"
+               for other in held.values())
+
+
 def _stage_status(entry, held):
     """One stage's reported document, composed from already-read rows.
 
@@ -1399,6 +1413,7 @@ def _stage_status(entry, held):
         **({"settlement": entry["settlement"]} if entry.get("settlement") else {}),
         # Integration's held state projects as exceptional but is not a terminal
         # failure. Do not mask the earlier canonical failure guards.
+        owner_start_required=_owner_start_after_answer(entry, held),
         integration_hold=((observed.get("integration") or {}).get("target_hold")
                           if live is not None and not (entry.get("managed_failure") or {}).get("settled")
                           and observed.get("start_failure") is None and observed.get("preparation_failure") is None

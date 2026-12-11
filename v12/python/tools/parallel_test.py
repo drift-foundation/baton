@@ -485,6 +485,7 @@ PARALLEL_MODULES = ("tests.job_manager.test_status_snapshot",
     # a pseudo-terminal this module allocates itself; case-owned temporary
     # files, no engine, provider, network or shared resource.
     "tests.tools.test_job_tui",
+    "tests.tools.test_wait_states",
     # 00P: the ported v11 row-change cue over deterministic clocks and fed
     # documents; pure screen functions, no terminal, engine, provider,
     # network or shared resource. The tests.tools package assigns this
