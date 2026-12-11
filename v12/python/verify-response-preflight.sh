@@ -5,7 +5,7 @@ cd "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 export PYTHONPATH="$PWD/src:$PWD/src/baton_v12:$PWD/../worker${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
 # Native workers have small tmpfs roots; use delivered private disk scratch.
-if [ -d /scratch ]; then export TMPDIR=/scratch; fi
+if [ -z "${TMPDIR:-}" ] && [ -d /scratch ]; then export TMPDIR=/scratch; fi
 python3 -B - <<'CHECK'
 import importlib.metadata
 import json

@@ -5,9 +5,9 @@ cd "$(dirname "$0")"
 # The worker's /tmp is a small noexec tmpfs. All fixtures require executable,
 # writable disk storage outside a repository; callers may explicitly select it.
 if [ -d /scratch ]; then
-    TMPDIR="${BATON_LEGACY_ADMISSION_TMPDIR:-/scratch/legacy-admission-tmp}"
+    TMPDIR="${TMPDIR:-${BATON_LEGACY_ADMISSION_TMPDIR:-/scratch/legacy-admission-tmp}}"
 else
-    TMPDIR="${BATON_LEGACY_ADMISSION_TMPDIR:-${TMPDIR:-/var/tmp}}"
+    TMPDIR="${TMPDIR:-${BATON_LEGACY_ADMISSION_TMPDIR:-/var/tmp}}"
 fi
 mkdir -p "$TMPDIR"
 export TMPDIR

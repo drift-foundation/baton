@@ -147,6 +147,29 @@ unittest.main()
         self.surfaces(record, 'verification timed out after 1s')
         self.assertEqual(attempt_logs.capture_state(self.delivery, 'verification.stdout')['state'], 'partial')
 
+    def test_denied_read_names_enforced_boundary_everywhere(self):
+        denied = Path(self.home, 'outside-verification-roots')
+        denied.write_text('not a credential')
+        # Readable without isolation, denied by the real child boundary.
+        self.assertEqual(denied.read_text(), 'not a credential')
+        record = self.run_turn(f'from pathlib import Path\nPath({str(denied)!r}).read_text()\n')
+        details = record['verification']
+        self.assertEqual(details['cause']['category'], 'environment/resource')
+        self.assertIn('PermissionError', details['stderr_tail'])
+        self.surfaces(record, 'Linux Landlock read isolation: permission denied')
+
+    def test_gate_preserves_tmpdir_under_real_boundary(self):
+        repo = Path(__file__).resolve().parents[4]
+        agent = claude_agent.ClaudeAgent(run=subprocess.run)
+        environment = {'PATH': os.path.dirname(sys.executable) + os.pathsep + '/usr/bin:/bin',
+                       'TMPDIR': str(self.command), 'HOME': str(self.command)}
+        # This real gate has both the shell fallback and a Python temporary
+        # directory. /scratch itself is deliberately absent from the allowlist.
+        status = agent._ran(['sh', 'v12/python/verify-tui-refresh.sh'], cwd=repo, seconds=120, env=environment)
+        self.assertEqual(status, 0, agent._verification_tails)
+        self.assertIn('-> OK', agent._verification_tails['stdout_tail'])
+        self.assertEqual(agent._verification_isolation, 'enforced: Linux Landlock read allowlist')
+
     def test_provider_unable_keeps_its_structured_reason(self):
         record = self.run_turn("print('changed')\n", unable=dict(category='dependency/tooling',
             reason='required fixture package is absent', step='python -m fixture_tests', test_ids=['tests.example.case']))

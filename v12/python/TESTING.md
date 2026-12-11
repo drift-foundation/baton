@@ -939,3 +939,9 @@ IDs selected in the gate, on the final candidate only. The new module
 `tests.tools.test_failure_cause` is registered once in `tools-pure`. Existing
 unable-response fixtures now supply the required category, reason, step and
 known test IDs; their lifecycle and replay expectations are unchanged.
+
+Work 024 correction coverage also runs the real `verify-tui-refresh.sh` gate
+(ten individual IDs) under the verification Landlock boundary with a preset
+`TMPDIR`, and checks that an actual denied read names the isolation boundary
+in all failure surfaces. Sibling portable gates preserve delivered temporary
+roots in both shell setup and Python temporary-directory allocation.

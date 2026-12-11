@@ -5907,6 +5907,13 @@ class ClaudeAgent:
             if dependency and not tests:
                 category = "dependency/tooling"
             detail = dependency or (lines[-1] if lines else None)
+            denied = next((line for line in lines if re.search(r"PermissionError|\[Errno 13\]|Permission denied|EACCES", line)), None)
+            if denied and getattr(self, "_verification_isolation", "").startswith("enforced:"):
+                # EACCES does not distinguish DAC from Landlock. Name the
+                # enforced boundary without claiming which policy denied it.
+                category = "environment/resource"
+                reason += " under Linux Landlock read isolation: permission denied"
+                detail = denied
             if detail:
                 reason += ": " + fault_detail.safe_detail(detail)[:1024]
         else:

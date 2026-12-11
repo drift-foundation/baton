@@ -51,3 +51,11 @@ The `logs ... locators` and `logs ... read` commands remain the detailed readers
 A historical attempt without a retained locator reports availability unknown.
 Rebuild matched worker images to deliver the changed adapter/response contract;
 this change selects no deployment or live run.
+
+Verification gates preserve an already composed `TMPDIR`, including their Python
+temporary directories and default disk-fixture roots. `/scratch` remains only a
+fallback when no temporary root was delivered; it is not added to the Landlock
+allowlist. A failing child that reports permission denial under the enforced
+Landlock read boundary is classified as `environment/resource` and names that
+boundary. The diagnostic does not claim to distinguish Landlock from ordinary
+filesystem permissions, which can both return EACCES.

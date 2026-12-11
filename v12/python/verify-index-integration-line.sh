@@ -4,7 +4,7 @@ set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
-if [ -d /scratch ]; then export TMPDIR=/scratch; fi
+if [ -z "${TMPDIR:-}" ] && [ -d /scratch ]; then export TMPDIR=/scratch; fi
 exec python3 -B - <<'CHECK'
 import importlib.metadata
 import json
@@ -22,7 +22,7 @@ loaded = unittest.TestLoader().loadTestsFromNames(names)
 ids = [test.id() for test in parallel_test.iterate(loaded)]
 print("[index-integration-line] Python", sys.version.split()[0], "jsonschema", importlib.metadata.version("jsonschema"), flush=True)
 started = time.monotonic()
-with tempfile.TemporaryDirectory(prefix="index-integration-line-check-", dir="/scratch" if Path("/scratch").is_dir() else None) as directory:
+with tempfile.TemporaryDirectory(prefix="index-integration-line-check-", dir=os.environ.get("TMPDIR") or ("/scratch" if Path("/scratch").is_dir() else None)) as directory:
     plan, report = Path(directory, "plan.json"), Path(directory, "report.json")
     plan.write_text(json.dumps(dict(ids=ids, report=str(report))))
     status = parallel_test.run_shard(plan)

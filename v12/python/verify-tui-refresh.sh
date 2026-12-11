@@ -4,7 +4,7 @@ set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
-if [ -d /scratch ]; then export TMPDIR=/scratch; fi
+if [ -z "${TMPDIR:-}" ] && [ -d /scratch ]; then export TMPDIR=/scratch; fi
 exec python3 -B - <<'CHECK'
 import importlib.metadata
 import json
@@ -34,7 +34,7 @@ print("[tui-refresh] Python", sys.version.split()[0], "jsonschema", importlib.me
 root = Path.cwd().parents[1]
 before = source_identity.identity(str(root), ["v12"], parallel_test.consumed_inputs())
 started = time.monotonic()
-with tempfile.TemporaryDirectory(prefix="tui-refresh-check-", dir="/scratch" if Path("/scratch").is_dir() else None) as directory:
+with tempfile.TemporaryDirectory(prefix="tui-refresh-check-", dir=os.environ.get("TMPDIR") or ("/scratch" if Path("/scratch").is_dir() else None)) as directory:
     plan, report = Path(directory, "plan.json"), Path(directory, "report.json")
     plan.write_text(json.dumps(dict(ids=ids, report=str(report))))
     status = parallel_test.run_shard(plan)

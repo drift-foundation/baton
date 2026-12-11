@@ -5,7 +5,7 @@ set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
-if [ -d /scratch ]; then export TMPDIR=/scratch; fi
+if [ -z "${TMPDIR:-}" ] && [ -d /scratch ]; then export TMPDIR=/scratch; fi
 exec python3 -B - <<'CHECK'
 import importlib.metadata
 import concurrent.futures
@@ -27,7 +27,7 @@ loaded = unittest.TestLoader().loadTestsFromNames(names)
 ids = [test.id() for test in parallel_test.iterate(loaded)]
 print("[inbox-catchup] Python", sys.version.split()[0], "jsonschema", importlib.metadata.version("jsonschema"), flush=True)
 started = time.monotonic()
-with tempfile.TemporaryDirectory(prefix="inbox-catchup-check-", dir="/scratch" if Path("/scratch").is_dir() else None) as directory:
+with tempfile.TemporaryDirectory(prefix="inbox-catchup-check-", dir=os.environ.get("TMPDIR") or ("/scratch" if Path("/scratch").is_dir() else None)) as directory:
     def shard(number):
         plan, report = Path(directory, f"plan-{number}.json"), Path(directory, f"report-{number}.json")
         plan.write_text(json.dumps(dict(ids=ids[number::2], report=str(report))))

@@ -9,7 +9,7 @@ cd "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
 if [ -z "${BATON_V12_DISK_ROOT:-}" ] && [ -w /scratch ]; then
-    export BATON_V12_DISK_ROOT=/scratch
+    export BATON_V12_DISK_ROOT="${TMPDIR:-/scratch}"
 fi
 exec python3 -B -m unittest -v \
     tests.authority.test_work_display \

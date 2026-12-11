@@ -12,8 +12,8 @@ cd "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
 if [ -w /scratch ]; then
-    export TMPDIR=/scratch
-    export BATON_V12_DISK_ROOT="${BATON_V12_DISK_ROOT:-/scratch}"
+    export TMPDIR="${TMPDIR:-/scratch}"
+    export BATON_V12_DISK_ROOT="${BATON_V12_DISK_ROOT:-${TMPDIR:-/scratch}}"
 fi
 exec python3 -B - <<'CHECK'
 import json
@@ -58,7 +58,7 @@ if missing:
 print("[exit-not-progress] Python", sys.version.split()[0], flush=True)
 started = time.monotonic()
 with tempfile.TemporaryDirectory(prefix="exit-not-progress-",
-                                 dir="/scratch" if Path("/scratch").is_dir() else None) as directory:
+                                 dir=os.environ.get("TMPDIR") or ("/scratch" if Path("/scratch").is_dir() else None)) as directory:
     plan, report = Path(directory, "plan.json"), Path(directory, "report.json")
     plan.write_text(json.dumps(dict(ids=ids, report=str(report))))
     status = parallel_test.run_shard(plan)
