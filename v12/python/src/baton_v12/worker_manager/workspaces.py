@@ -2448,7 +2448,8 @@ def _admitted_adoption(control, assignment_id, what, preparing=None):
         # preparation.
         refusal = _task_token_refusal(
             control, assignment_id, what,
-            mine=assignment_id if preparing is not None else None)
+            mine=assignment_id if preparing is not None else None,
+            quiesced=True)
         if refusal is not None:
             raise refusal
 
@@ -3612,7 +3613,50 @@ def _ceased_generation(control, domain, held, assignment_id, operation_id):
     return established.get("container") == current["container"]
 
 
-def _task_token_refusal(control, assignment_id, what, mine=None, ceased=None):
+def _quiesced_generation(control, domain, held, assignment_id):
+    """D-ah: whether the JOURNAL proves this outstanding generation can no longer write.
+
+    The adoption-side counterpart of `_ceased_generation`, for ONE situation: an ending
+    re-entered after its output was sealed, by a manager that no longer holds the mount it
+    composed (a restart, or a recomposition that carried nothing). It cannot admit a
+    preparation -- the material is offered -- so without this it is refused by the very
+    generation only it can return, forever.
+
+    NOTHING IS PRESENTED by the caller; every fact is a committed record of this manager:
+
+      * the generation was acquired FOR THIS ATTEMPT (`attempt`) and is not returned;
+      * it journalled a launch and this manager BOUND a container to it;
+      * the attempt's own runtime is that container, and its execution axis records the
+        positive observation `quiescent` -- an axis that never returns to `running`;
+      * the attempt's output is `sealed`: the worker's material is frozen and offered, so
+        nothing writes in these roots any more.
+
+    The generation is NOT returned here and ownership does not move: the adoption is a
+    short read-only window that stands beside it, and the ending's own cleanup returns the
+    generation through the accepted `ceased` transfer. A running or uncertain runtime,
+    another attempt's generation, an unbound or unlaunched one, and unsealed output all
+    answer `False`, and the refusal stands.
+    """
+    from . import attempts as _attempts
+    from . import tokens
+
+    if held.get("attempt") != assignment_id:
+        return False
+    current = tokens.token_of(control, domain, held["generation"])
+    if current is None or current.get("returned") \
+            or current.get("launch") is None or current.get("container") is None:
+        return False
+    try:
+        attempt = _attempts._require_attempt(control, assignment_id)
+    except ContractRefusal:
+        return False
+    return (attempt.get("execution_runtime") == "quiescent"
+            and attempt.get("runtime_id") == current["container"]
+            and attempt.get("output") == "sealed")
+
+
+def _task_token_refusal(control, assignment_id, what, mine=None, ceased=None,
+                        quiesced=False):
     """The refusal a LIVE TASK TOKEN earns an ownership-transferring act, or `None`.
 
     W285464 review 2026-09-27T17-48-17Z. The task acquisition now decides the
@@ -3670,6 +3714,11 @@ def _task_token_refusal(control, assignment_id, what, mine=None, ceased=None):
             # not look at expiry, and it accepts no evidence a caller composed about a
             # container this manager did not bind. Anything short of that match refuses
             # below, unchanged.
+            continue
+        if quiesced and _quiesced_generation(control, domain, held,
+                                             assignment_id):
+            # D-ah: A READ-ONLY ADOPTION BESIDE A GENERATION THAT PROVABLY NO LONGER
+            # WRITES. See `_quiesced_generation`; only `_admitted_adoption` asks.
             continue
         if mine is not None and held["execution"] == mine:
             # THE ATTEMPT'S OWN LIVE EXECUTION IS NOT A COMPETITOR WITH ITS OWN

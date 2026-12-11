@@ -1539,3 +1539,186 @@ class PreManifestFaultSettlement(HandoffJobCase):
     def test_typed_after_provider_return_survives_settlement_and_detail(self):
         import baton_worker
         self.check_fault(baton_worker.WorkerFault('output', 'publication failed for the report file'), 'output')
+
+
+
+class ARecomposedServingConcludesADeferredReply(HandoffJobCase):
+    """D-ah, observed live on Jobs 00N and 013: a reply review whose first
+    `conclude` deferred AFTER intake sealed its output, re-entered after the
+    serving loop recomposed its operations in the same process (the
+    adopted-created-Job path in `tools/job_manager._serve`), was refused every
+    tick by its OWN outstanding `runtime.start` workspace token:
+
+        adopting this attempt's workspace roots is refused: ... held by token
+        generation 1 ... which has not been returned
+
+    The sealed output makes the ending re-entry skip `admit_preparation`, so
+    it cannot present this attempt's preparation capability, and the fresh
+    composition's empty mount cache made it ADOPT the roots again. The
+    transient fault is SIMULATED at the reviewer's reply seam with the
+    `unavailable` category the response ending deliberately lets escape for
+    retry; everything else is the real composed serving path.
+    """
+
+    def deferrals(self, job):
+        return [tuple(one) for one in job._connection.execute(
+            "SELECT act, category, code, message FROM deferrals")]
+
+    def recomposed(self, held):
+        """What `_serve` does on an adopted created Job: release the
+        operations and compose them again over the SAME open stores. The new
+        compositions' mount caches are empty."""
+        previous = held.composed
+        previous.close()
+        serving = stage_execution.operations_from(
+            self.composed_document(line_declared_base=self.base), held.job,
+            held.control, engine_run=self.engine,
+            credential_provider=lambda *_: self.secret,
+            clock=lambda: fixtures.NOW, checkout=self.checkout)
+        self.addCleanup(serving.close)
+        self._composed = serving
+        held.composed = serving
+        return held
+
+    def deferred_reply(self):
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import sweep as tick
+
+        held = self.answered(self.yielded())
+        with mock.patch.object(
+                native_handoffs.HandoffPort, "answer",
+                side_effect=ContractRefusal(
+                    "unavailable", "transport",
+                    "simulated: the Authority did not answer")):
+            tick(held.job, held.composed, now=fixtures.NOW)
+        return held
+
+    def test_without_the_proof_the_reentry_is_refused_by_its_own_token(self):
+        """The live defect as it was, reproduced by disabling ONLY the
+        journal proof (`workspaces._quiesced_generation`): the re-entry is
+        refused every tick by its own outstanding generation."""
+        from baton_v12.job_manager import sweep as tick
+        from baton_v12.worker_manager import workspaces
+
+        held = self.recomposed(self.deferred_reply())
+        with mock.patch.object(workspaces, "_quiesced_generation",
+                               lambda *_: False):
+            for _ in range(3):
+                tick(held.job, held.composed, now=fixtures.NOW)
+        self.assertEqual(self.states(held.job, held.composed)["review"],
+                         "answering")
+        refused = [one for one in self.deferrals(held.job)
+                   if "has not been returned" in one[3]]
+        self.assertEqual(len(refused), 1, self.deferrals(held.job))
+        self.assertEqual(refused[0][:3], ("conclude", "refused",
+                                          "precondition"))
+        self.assertIn(held.review[:32], refused[0][3])
+
+    def test_the_reply_concludes_after_an_in_process_recomposition(self):
+        held = self.deferred_reply()
+        # THE FIRST CONCLUDE GOT AS FAR AS THE SEAL AND DEFERRED THERE.
+        self.assertEqual(self.states(held.job, held.composed)["review"],
+                         "answering")
+        self.assertEqual(held.control._connection.execute(
+            "SELECT output FROM attempts WHERE runtime_attempt_id = ?",
+            (held.review,)).fetchone()[0], "sealed")
+        self.assertEqual([one[:2] for one in self.deferrals(held.job)],
+                         [("conclude", "unavailable")])
+        self.recomposed(held)
+        self.resumed(held)
+        refused = [one for one in self.deferrals(held.job)
+                   if "has not been returned" in one[3]]
+        self.assertEqual(refused, [])
+        request, reply = self.messages()
+        self.assertEqual(reply["reply_to"], request["message_id"])
+        self.assertEqual(self.operations(held.job,
+                                         native_handoffs.CONTINUE_KIND), 1)
+
+    def restarted(self, held):
+        """A TRUE restart: the first process's operations and store handles
+        close, and NEW handles open the same stores. The clock does not
+        move, so the dead execution's token is outstanding and NOT overdue --
+        the expiry reclaim has nothing to do."""
+        from baton_v12.job_manager import JobStore
+        from baton_v12.worker_manager import ControlStore
+
+        from .test_single_worker import AUTHORITY_UUID
+
+        held.composed.close()
+        job = JobStore.open(self.job_path, authority_uuid=AUTHORITY_UUID,
+                            incarnation="restarted", clock=lambda: fixtures.NOW)
+        control = ControlStore.open(self.control_path,
+                                    incarnation="restarted",
+                                    clock=lambda: fixtures.NOW)
+        self.addCleanup(job.close)
+        self.addCleanup(control.close)
+        self.assertIsNot(control, held.control)
+        serving = stage_execution.operations_from(
+            self.composed_document(line_declared_base=self.base), job,
+            control, engine_run=self.engine,
+            credential_provider=lambda *_: self.secret,
+            clock=lambda: fixtures.NOW, checkout=self.checkout)
+        self.addCleanup(serving.close)
+        self._composed = serving
+        held.job, held.control, held.composed = job, control, serving
+        return held
+
+    def start_token(self, held):
+        from baton_v12.worker_manager import attempts, tokens
+
+        row = dict(attempts._attempt_row(held.control, held.review))
+        domain = tokens.domain_of("workspace", tokens.workspace_identity(row))
+        return domain, tokens.outstanding(held.control, domain)
+
+    def test_a_true_restart_concludes_the_deferred_reply(self):
+        held = self.restarted(self.deferred_reply())
+        _domain, outstanding = self.start_token(held)
+        self.assertEqual(len(outstanding), 1)
+        self.resumed(held)
+        refused = [one for one in self.deferrals(held.job)
+                   if "has not been returned" in one[3]]
+        self.assertEqual(refused, [])
+        _domain, outstanding = self.start_token(held)
+        self.assertEqual(outstanding, [])
+        request, reply = self.messages()
+        self.assertEqual(reply["reply_to"], request["message_id"])
+        self.assertEqual(self.operations(held.job,
+                                         native_handoffs.CONTINUE_KIND), 1)
+
+    def refusal_with(self, held, attempt=None, token=None):
+        """The adoption's own guard, asked over the real stuck stores with
+        ONE committed fact simulated differently."""
+        from baton_v12.worker_manager import attempts, tokens, workspaces
+
+        real_attempt, real_outstanding = (attempts._require_attempt,
+                                          tokens.outstanding)
+        with mock.patch.object(
+                attempts, "_require_attempt",
+                lambda store, one: dict(real_attempt(store, one),
+                                        **(attempt or {}))), \
+                mock.patch.object(
+                    tokens, "outstanding",
+                    lambda store, domain: [dict(one, **(token or {}))
+                                           for one in real_outstanding(
+                                               store, domain)]):
+            return workspaces._task_token_refusal(
+                held.control, held.review, "probe", quiesced=True)
+
+    def test_the_proof_admits_only_the_sealed_quiescent_own_generation(self):
+        held = self.restarted(self.deferred_reply())
+        self.assertIsNone(self.refusal_with(held))
+        # (b) A RUNTIME NOT POSITIVELY QUIESCENT still owns its roots.
+        for state in ("running", "uncertain"):
+            with self.subTest(execution_runtime=state):
+                refusal = self.refusal_with(
+                    held, attempt={"execution_runtime": state})
+                self.assertIn("has not been returned", str(refusal))
+        # (c) ANOTHER ATTEMPT'S GENERATION is never this attempt's to pass.
+        refusal = self.refusal_with(held, token={"attempt": "attempt-other"})
+        self.assertIn("has not been returned", str(refusal))
+        # AND THE OTHER FACTS THE PROOF NAMES.
+        for change in ({"output": "frozen"}, {"runtime_id": "runtime-other"}):
+            with self.subTest(change=change):
+                self.assertIn("has not been returned",
+                              str(self.refusal_with(held, attempt=change)))
+
