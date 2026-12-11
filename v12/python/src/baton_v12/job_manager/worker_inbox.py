@@ -1,4 +1,4 @@
-"""Job-scoped publication order, independent of main's display order.
+"""Job-scoped publication order for main and owner Work-thread guidance.
 
 Publication and its stable identity mapping share the Job journal transaction.
 Only the closed projection below crosses into the worker's read-only exchange.
@@ -47,8 +47,25 @@ def _entry(entry):
         body = {"text": body, "supersedes": entry["supersedes"]}
         if entry.get("withdrawal"):
             body["withdrawal"] = True
-    return {"message_id": entry["message_id"], "author": entry["author"],
-            "kind": kind, "body": body, "phase": None if entry.get("phase") is None else entry["phase"].rsplit("/", 1)[-1]}
+    result = {"message_id": entry["message_id"], "author": entry["author"],
+              "kind": kind, "body": body, "phase": None if entry.get("phase") is None else entry["phase"].rsplit("/", 1)[-1]}
+    if "origin" in entry:
+        result["origin"] = entry["origin"]
+    return result
+
+
+def _work_posts(store, authority, job_id):
+    # work_discussion is owner-authenticated at write time. Do not use
+    # work_messages here: those are worker-authored requests and replies,
+    # and must never be promoted to standing owner guidance.
+    works = dict.fromkeys(row["work_id"] for row in main_thread._job(store, job_id))
+    for work_id in works:
+        for post in authority.work_discussion(work_id)["posts"]:
+            entry = dict(message_id="work.post:" + digest({"work_id": work_id, "operation_id": post["operation_id"]})[7:],
+                         author=post["author"], kind=main_thread.RULING, body=post["body"], supersedes=[],
+                         origin={"kind": "work-thread", "work_id": work_id, "thread": post["thread"]})
+            check_ruling_size(entry)
+            yield entry
 
 
 def check_ruling_size(record):
@@ -61,7 +78,7 @@ def check_ruling_size(record):
 
 
 def read(store, authority, job_id, *, after=0, limit=MAX_ENTRIES):
-    """Publish newly visible main entries and fetch one bounded inbox page.
+    """Publish newly visible main/Work entries and fetch one bounded page.
 
     The manager/library is the publisher, even with every service stopped.
     The transaction sequence orders first inbox publication, not timestamps
@@ -72,7 +89,11 @@ def read(store, authority, job_id, *, after=0, limit=MAX_ENTRIES):
     if type(limit) is not int or not 1 <= limit <= MAX_ENTRIES:
         _refuse("an inbox page holds between 1 and 128 entries")
     main = main_thread.read(store, authority, job_id)
-    for entry in main["entries"]:
+    # Main retains its display order and identity. Newly observed Work posts
+    # follow it; later reads cannot insert either source below a seen cursor.
+    # Work posts have their own namespace, shared across attempts and Jobs of
+    # the Work, while the publication identity and sequence remain Job-local.
+    for entry in [*main["entries"], *_work_posts(store, authority, job_id)]:
         operands = {"job_id": job_id, "entry": _entry(entry)}
         operation = PUBLICATION + ":" + digest({"job_id": job_id, "message_id": entry["message_id"]})[7:]
 

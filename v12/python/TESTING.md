@@ -929,3 +929,18 @@ Set `BATON_WRITER_TRUST_SCOPE_SUMMARY` to an external JSON path to retain the
 accounting ledger and adjacent before/after source identity documents; retain
 stdout/stderr as the log. Prepared-interpreter checks use `just test-one` with
 the individual IDs from the touched module. No whole group is selected.
+### Work-thread owner delivery
+
+`sh v12/python/verify-work-thread-delivery.sh` selects exact individual test IDs
+for Work owner posts in the combined inbox, phase start and mid-run delivery,
+replay/restart, Job/Work isolation, bounds and existing main-thread behavior.
+Affected logical groups: `job_manager`, `tools-pure`; no whole group or slow
+class is selected. The portable gate uses worker `python3`, installed
+dependencies, one worker and `/scratch` when available, with a deterministic
+provider seam and no live engine. Set `BATON_WORK_THREAD_DELIVERY_SUMMARY` to
+retain its JSON ledger and before/after source identities, and keep its console
+log alongside them. `tests.tools.test_work_thread_delivery` is registered once
+in the parallel registry and belongs to `tools-pure`. Prepared verification uses
+`just test-one` with each individual ID from that module. Run the gate and these
+IDs on the final candidate only; retain the evidence for static review instead
+of routinely rerunning the gate. See [WORK-THREAD-DELIVERY.md](WORK-THREAD-DELIVERY.md).

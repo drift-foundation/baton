@@ -1415,7 +1415,14 @@ continuation can update that research submission. No shell capability is added.
 
 Both provider profiles deliver these same canonical instruction bytes. Rollout
 requires `upgrade-runtime --worker-images`; a host-only upgrade is insufficient.
-Work-thread and instance-wide ruling delivery (D-i) remain separately scoped.
+Owner amendment 2026-12-08 (D-i, Work 016): authenticated owner posts on the
+Work's threads, including standing owner guidance, reach every attempt of that
+Work's Jobs through the same read-only inbox and cursor at phase start and
+mid-run. Preserve authorship, label Work/thread origin, deduplicate replay and
+retain the existing size bounds. Non-owner Work messages are not rulings.
+Inbox sequence semantics remain first publication per Job; existing Job main
+behavior and scheduling boundaries remain unchanged. Instance-wide ruling
+delivery remains separately scoped.
 
 **REC-7. Manager-owned fresh-attempt admission (owner 2026-10-23).**
 Routine fresh-attempt retry MUST be a supported deterministic Job manager operation

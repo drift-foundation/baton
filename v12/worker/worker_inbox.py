@@ -12,7 +12,7 @@ EVENT_ROOT = '/run/baton/exchange/events'
 MAX_BYTES = 65536
 MAX_ENTRIES = 128
 INSTRUCTIONS = ('Use python3 /opt/baton/worker_inbox.py --after SEQUENCE to fetch newer '
-                'entries from your own Job main thread during this turn. Before handing off '
+                'entries from your own Job main thread and owner posts on its Work threads during this turn. Before handing off '
                 'a candidate or verdict, check for newer entries with this fetch. Continue '
                 'from last_sequence until no entries are returned. The recorded cursor is '
                 'delivery evidence only; it does not imply comprehension or action. Notes '
@@ -84,8 +84,15 @@ def _entries(command_root, binding, after):
         if set(item) != {'attempt_id', 'entry'} or item['attempt_id'] != binding['attempt_id']:
             raise ValueError('foreign inbox entry')
         entry = item['entry']
-        if type(entry) is not dict or set(entry) != {'message_id', 'sequence', 'author', 'kind', 'body', 'phase'} or entry['sequence'] != number:
+        members = {'message_id', 'sequence', 'author', 'kind', 'body', 'phase'}
+        if type(entry) is not dict or set(entry) not in (members, members | {'origin'}) or entry['sequence'] != number:
             raise ValueError('invalid inbox entry')
+        if 'origin' in entry:
+            origin = entry['origin']
+            if (type(origin) is not dict or set(origin) != {'kind', 'work_id', 'thread'}
+                    or origin['kind'] != 'work-thread' or entry['kind'] != 'main.ruling'
+                    or any(type(origin[key]) is not str or not origin[key] for key in ('work_id', 'thread'))):
+                raise ValueError('invalid inbox origin')
         yield entry
 
 
