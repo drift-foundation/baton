@@ -2462,7 +2462,7 @@ class DecisionStatus(Case):
         self.assertIn('manager start-phase --instance <instance> --job 00Z --phase implementation', actions[0]['command'])
         session = self.session(document(job))
         read(session)
-        self.assertTrue(self.selected_line(session, columns=160).endswith('M DECISION'))
+        self.assertTrue(self.selected_line(session, columns=160).endswith('M DECISION · Owner Start required'))
         session.key('open')
         self.assertIn('start-phase', self.text(session, columns=160))
         self.assertIn('DECISION', str(job_viewer.render_list(job_viewer.Snapshot(document(job), received_at=0), now=0, wall_now=0)))

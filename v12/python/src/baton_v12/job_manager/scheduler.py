@@ -456,7 +456,7 @@ def _exclusions(connection, stage, excluded):
     participants = set(excluded.get("participants", ()))
     principals = set(excluded.get("principals", ()))
     if stage["kind"] in ("design", "implementation"):
-        for row in connection.execute("SELECT worker_id, participant, canonical_principal FROM role_assignments WHERE job_id=? AND role='review'", (stage["job_id"],)):
+        for row in read_rows(connection, "role_assignments", equal=(("job_id", stage["job_id"]), ("role", "review"))):
             worker_ids.add(row['worker_id'])
             participants.add(row['participant'])
             principals.add(row['canonical_principal'])
@@ -475,13 +475,9 @@ def _exclusions(connection, stage, excluded):
         prior = _prior_producer_job(connection, stage["job_id"])
         if prior is not None:
             producing.append(prior)
-        names = ", ".join("?" * len(producing))
-        for row in connection.execute(
-                f"SELECT allocation.* FROM stage_allocations allocation "
-                f"JOIN stages producer ON producer.stage_id = allocation.stage_id "
-                f"WHERE producer.job_id IN ({names}) AND producer.kind IN "
-                f"('design', 'implementation', '{PUBLICATION_LANE}')",
-                tuple(producing)):
+        producers = {row["stage_id"] for row in read_rows(connection, "stages",
+            within=(("job_id", producing), ("kind", ("design", "implementation", PUBLICATION_LANE))))}
+        for row in read_rows(connection, "stage_allocations", within=(("stage_id", producers),)):
             worker_ids.add(row["worker_id"])
             participants.add(row["participant"])
             principals.add(row["canonical_principal"])
@@ -542,6 +538,50 @@ def _still_planned(connection, store, stage, assignment_id):
                    f"view that found it eligible")
 
 
+def _eligible_workers(store, stage, excluded=None):
+    """Shared reservation/status eligibility; this read never reserves a worker."""
+    connection = store._connection
+    assignment_id = stage.get("attempt_id")
+    active = active_generation(store)
+    if active is None:
+        raise ContractRefusal("refused", "precondition",
+                              "no worker pool generation is active")
+    generation = active["generation"]
+    pool = json.loads(active["document"])
+    change = pool.get("stage_image_upgrades", {}).get(stage["stage_id"], {})
+    required = effective_stage(stage, pool) if "worker_ids" in change else stage
+    lane = _lane(stage["kind"])
+    workers = [dict(row) for row in read_rows(connection, "pool_workers",
+        equal=(("generation", generation), ("lane", lane)), order=("worker_id",))
+        if stage["kind"] in json.loads(row["eligible_kinds"])
+        and upgrade_allows(change, row["worker_id"], row["profile_name"], row["profile_digest"])
+        and profile_choices.matches(required, row["profile_name"], row["profile_digest"])]
+    excluded_workers, excluded_participants, excluded_principals = \
+        _exclusions(connection, stage, excluded)
+    eligible = [worker for worker in workers
+                if worker["worker_id"] not in excluded_workers
+                and worker["participant"] not in excluded_participants
+                and worker["canonical_principal"] not in excluded_principals]
+    from . import owner_phase_start, manual_direction
+    chosen = owner_phase_start.for_attempt(store, stage['job_id'], assignment_id)
+    if chosen and chosen.get('provider') is not None:
+        nominated = {w['worker_id'] for w in manual_direction.provider_workers(store, stage, chosen['provider'])}
+        eligible = [w for w in eligible if w['worker_id'] in nominated]
+    ranks, hard_excluded = provider_ranking(store, stage, workers)
+    eligible = [worker for worker in eligible if worker["worker_id"] not in hard_excluded]
+    if not eligible and (role_assignment(store, stage["job_id"], stage["kind"]) or stage.get("provider_diversity") == "required" or hard_excluded):
+        raise ContractRefusal("refused", "precondition", "bound worker or required independent provider unavailable")
+    if not eligible:
+        raise ContractRefusal(
+            "policy", "profile-uncertified",
+            f"stage {name_value(stage['stage_id'])} has no eligible "
+            f"{lane} worker for profile "
+            f"{name_value(stage['profile_name'])}/"
+            f"{name_value(stage['profile_digest'])} after hard "
+            f"independence exclusions", durable=True)
+    return generation, lane, eligible, ranks
+
+
 def reserve(store, stage, *, excluded=None):
     """Reserve one eligible worker before the offer side effect."""
     assignment_id = boundaries.identity(stage["attempt_id"],
@@ -585,44 +625,7 @@ def reserve(store, stage, *, excluded=None):
                                   f"{name_value(stage['stage_id'])}",
                                   now=store._now(),
                                   stage_id=stage["stage_id"])
-        active = active_generation(store)
-        if active is None:
-            raise ContractRefusal("refused", "precondition",
-                                  "no worker pool generation is active")
-        generation = active["generation"]
-        pool = json.loads(active["document"])
-        change = pool.get("stage_image_upgrades", {}).get(stage["stage_id"], {})
-        required = effective_stage(stage, pool) if "worker_ids" in change else stage
-        lane = _lane(stage["kind"])
-        workers = [dict(row) for row in connection.execute(
-            "SELECT * FROM pool_workers WHERE generation = ? AND lane = ? ORDER BY worker_id",
-            (generation, lane))
-            if stage["kind"] in json.loads(row["eligible_kinds"])
-            and upgrade_allows(change, row["worker_id"], row["profile_name"], row["profile_digest"])
-            and profile_choices.matches(required, row["profile_name"], row["profile_digest"])]
-        excluded_workers, excluded_participants, excluded_principals = \
-            _exclusions(connection, stage, excluded)
-        eligible = [worker for worker in workers
-                    if worker["worker_id"] not in excluded_workers
-                    and worker["participant"] not in excluded_participants
-                    and worker["canonical_principal"] not in excluded_principals]
-        from . import owner_phase_start, manual_direction
-        chosen = owner_phase_start.for_attempt(store, stage['job_id'], assignment_id)
-        if chosen and chosen.get('provider') is not None:
-            nominated = {w['worker_id'] for w in manual_direction.provider_workers(store, stage, chosen['provider'])}
-            eligible = [w for w in eligible if w['worker_id'] in nominated]
-        ranks, hard_excluded = provider_ranking(store, stage, workers)
-        eligible = [worker for worker in eligible if worker["worker_id"] not in hard_excluded]
-        if not eligible and (role_assignment(store, stage["job_id"], stage["kind"]) or stage.get("provider_diversity") == "required" or hard_excluded):
-            raise ContractRefusal("refused", "precondition", "bound worker or required independent provider unavailable")
-        if not eligible:
-            raise ContractRefusal(
-                "policy", "profile-uncertified",
-                f"stage {name_value(stage['stage_id'])} has no eligible "
-                f"{lane} worker for profile "
-                f"{name_value(stage['profile_name'])}/"
-                f"{name_value(stage['profile_digest'])} after hard "
-                f"independence exclusions", durable=True)
+        generation, lane, eligible, ranks = _eligible_workers(store, stage, excluded)
         live = list(connection.execute(
             "SELECT worker_id, canonical_principal FROM stage_allocations "
             "WHERE allocation_state IN ('reserved', 'recovery-required')"))
@@ -1406,11 +1409,12 @@ class PooledManagerOperations:
 def role_assignment(store, job_id, role):
     from .stage_roles import assignment_role
     role = assignment_role(role)
-    row = store._connection.execute("SELECT * FROM role_assignments WHERE job_id=? AND role=?", (job_id, role)).fetchone()
+    row = read_rows(store._connection, "role_assignments", equal=(("job_id", job_id), ("role", role))).fetchone()
     if row is not None:
         return dict(row)
     # Preserve existing executions on upgrade rather than electing a successor.
-    row = store._connection.execute("SELECT a.worker_id, a.participant, a.canonical_principal FROM stage_allocations a JOIN stages s USING (stage_id) WHERE s.job_id=? AND s.kind=? ORDER BY a.rowid LIMIT 1", (job_id, role)).fetchone()
+    stages = {row["stage_id"] for row in read_rows(store._connection, "stages", equal=(("job_id", job_id), ("kind", role)))}
+    row = read_rows(store._connection, "stage_allocations", columns=("worker_id", "participant", "canonical_principal"), within=(("stage_id", stages),), order=("rowid",), limit=1).fetchone()
     return dict(row, job_id=job_id, role=role) if row else None
 
 
@@ -1486,9 +1490,47 @@ def provider_ranking(store, stage, workers):
     if prior:
         jobs.append(prior)
     for job in jobs:
-        for row in store._connection.execute("SELECT a.worker_id, g.document FROM stage_allocations a JOIN stages s USING(stage_id) JOIN pool_generations g USING(generation) WHERE s.job_id=? AND s.kind IN ('design', 'implementation') ORDER BY a.rowid DESC LIMIT 1", (job,)):
-            worker = next(w for w in json.loads(row["document"])["workers"] if w["worker_id"] == row["worker_id"])
+        stages = {row["stage_id"] for row in read_rows(store._connection, "stages",
+            equal=(("job_id", job),), within=(("kind", ("design", "implementation")),))}
+        for row in read_rows(store._connection, "stage_allocations", within=(("stage_id", stages),), order=("-rowid",), limit=1):
+            generation = read_rows(store._connection, "pool_generations", equal=(("generation", row["generation"]),)).fetchone()
+            worker = next(w for w in json.loads(generation["document"])["workers"] if w["worker_id"] == row["worker_id"])
             producers.add(worker.get("provider"))
     pool = {w["worker_id"]: w for w in active_pool_document(store).get("workers", [])}
     ranks = {w["worker_id"]: (0 if producers and None not in producers and pool[w["worker_id"]].get("provider") is not None and pool[w["worker_id"]]["provider"] not in producers else 1) for w in workers}
     return ranks, ({key for key, rank in ranks.items() if rank} if stage.get("provider_diversity") == "required" else set())
+
+
+def capacity_wait(store, stage):
+    """Display-only observation of ready work, using reservation eligibility.
+
+    Missing eligibility, admission fences and recovery-required capacity are
+    not ordinary capacity waits. The scheduler still owns queued/admit and
+    revalidates every fact under its reservation transaction.
+    """
+    from ..records import Records
+    from . import admission_drain
+    if admission_drain.execution_state(store)["open"] or admission_drain.drain_state(store)["open"]:
+        return None
+    try:
+        _, _, eligible, _ = _eligible_workers(store, stage)
+    except ContractRefusal:
+        return None
+    binding = role_assignment(store, stage["job_id"], stage["kind"])
+    if binding:
+        eligible = [worker for worker in eligible if all(worker[key] == binding[key]
+                    for key in ("worker_id", "participant", "canonical_principal"))]
+    else:
+        eligible = [worker for worker in eligible if admission_drain.allows_first_assignment(store, worker["worker_id"])]
+    if not eligible:
+        return None
+    connection = store._connection
+    live = (connection.tables["capacity_allocations"] if isinstance(connection, Records)
+            else read_rows(connection, "stage_allocations", within=(("allocation_state", ("reserved", "recovery-required")),)))
+    live = list(live)
+    occupied = lambda worker, row: worker["worker_id"] == row["worker_id"] or worker["canonical_principal"] == row["canonical_principal"]
+    if any(not any(occupied(worker, row) for row in live) for worker in eligible):
+        return None
+    if any(row["allocation_state"] == "recovery-required" and occupied(worker, row) for row in live for worker in eligible):
+        return None
+    return dict(state="WAITING", reason="Waiting for worker capacity", workers=[worker["worker_id"] for worker in eligible])

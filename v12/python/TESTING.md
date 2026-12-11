@@ -872,3 +872,17 @@ collected/executed counts and measured duration beside the console log. Prepared
 focused verification uses `just test-one tests.job_manager.test_status_snapshot
 tests.job_manager.test_status`. The selector-signature expectation adds the
 optional Job set; existing behavioral expectations are unchanged.
+
+### Wait states and visible deferrals
+
+`sh v12/python/verify-wait-states.sh` selects exact test IDs for capacity WAITING,
+owner Start after an answer, and live deferrals through status, publisher and TUI,
+plus focused scheduler and decision regressions. It uses worker Python with
+installed dependencies, one worker, disposable stores and simulated execution;
+no live engine/provider or whole group is selected. Set
+`BATON_WAIT_STATES_SUMMARY` to retain the JSON ledger with source identity,
+collected/executed counts and elapsed time beside the log. Prepared checks use
+`just test-one` with the same individual IDs from the touched modules
+`tests.tools.test_wait_states` and `tests.tools.test_job_tui`. The new module is
+registered once in `tools-pure`; `job_manager` is also affected. See
+[WAIT-STATES.md](WAIT-STATES.md) for the state and action inventory.

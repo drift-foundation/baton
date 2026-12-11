@@ -292,7 +292,8 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
         front = (displays[held] + " ") if displays.get(held) else ""
         lines.append("JOB " + front + observed["job_name"] + " | " + observed["project_name"] + " | " + observed["team_name"]
                      + "   submission " + str(job.get("submission_id")
-                                              or UNKNOWN) + "   " + observed["labelled_headline"])
+                                              or UNKNOWN) + "   " + observed["labelled_headline"]
+                     + (" · " + job_observation.index_reason(observed) if job_observation.index_reason(observed) else ""))
         if observed["headline_reason"]:
             lines.append("  " + observed["headline_reason"])
         lines.append("  Job age " + job_observation.job_age(job, observed_at))

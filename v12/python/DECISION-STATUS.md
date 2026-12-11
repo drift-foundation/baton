@@ -84,3 +84,14 @@ alignment. It needs no live instance, provider, engine or network. Set
 `BATON_DECISION_STATUS_SUMMARY` to retain the JSON ledger. Scratch goes to
 `/scratch` when available. Prepared group coverage is `job_manager` and
 `tools-pure`; existing test modules retain their registry memberships.
+
+## Capacity waits and answered MANUAL requests (2026-12-11)
+
+[WAIT-STATES.md](WAIT-STATES.md) documents WAITING, the capacity-only display
+state, without changing scheduler QUEUED semantics. A current MANUAL yielded
+request with a matching reviewer answer also publishes `owner_start_required`:
+the previous attempt's permission is not permission for another invocation.
+Pending Start and continued/escalated requests are excluded. The shared action
+classifier consumes this fact alongside the existing gates. Both index surfaces
+show Owner Start or a short outstanding deferral reason; detail retains the act,
+message and command. Diagnostic messages still never classify external actions.

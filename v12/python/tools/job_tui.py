@@ -372,7 +372,7 @@ def _row_prefix(job_id, display):
 def _list_columns(view, columns, prefix_width):
     """Size the name and attribution columns around the displayed IDs and statuses."""
     rows = [one[1] for one in view.jobs]
-    status = max((len(job_observation.index_status(record, seen)[0]) for _, seen, record in view.jobs), default=0)
+    status = max((len(job_observation.index_status(record, seen)[0]) + (3 + len(job_observation.index_reason(seen)) if job_observation.index_reason(seen) else 0) for _, seen, record in view.jobs), default=0)
     # Selection marker (2), gap after the IDs (1), and column separators (7).
     available = max(9, columns - prefix_width - 12 - status)
     portion = max(1, available // 4)
@@ -404,6 +404,9 @@ def _list_blocks(state, view, columns):
         headline, reason = job_observation.index_status(held[2], seen)
         if seen.get("kind") != "work":
             headline = job_observation.tui_job_headline(headline)
+            short_reason = job_observation.index_reason(seen)
+            if short_reason:
+                headline += " · " + short_reason
         name = seen.get("work_name") or held[2].get("display_name")
         if not isinstance(name, str) or not name.strip():
             name = seen["job_name"]

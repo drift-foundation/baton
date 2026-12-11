@@ -2178,6 +2178,15 @@ stale or contradictory. Human-owned WIP commits are useful after major accepted
 milestones and before context replacement; recommend them with a useful message.
 They are recovery aids, not acceptance evidence or mandatory continuation gates.
 
+Owner ruling 2026-12-11 (Work 021): a ready stage waiting only for reserved
+worker/principal capacity MUST display WAITING (one word), never BLOCKED.
+This supersedes the earlier QUEUED wording for that display case; scheduler
+QUEUED semantics remain unchanged. BLOCKED means an action is needed. Status
+text and the TUI MUST name a pending owner act and its command, including owner
+Start after an answered request on a MANUAL Job. Outstanding deferrals MUST
+show their act and message in Job detail and a short reason on the index line.
+These are read-only observations, not scheduling authority.
+
 Job headlines aggregate the published phase facts. Failure has first priority,
 then a pending owner decision (with its cause on the following line), a recorded
 cancellation request, active work, confirmed admission and ready work, in that
