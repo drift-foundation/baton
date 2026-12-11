@@ -1,4 +1,5 @@
 """Explicit execution-policy selection for future Jobs; historical operands stay frozen."""
+from tools import command_errors
 from copy import deepcopy
 from contextlib import contextmanager
 
@@ -167,5 +168,5 @@ def run(args, stream):
         return 0
     except (ContractRefusal, pool.PoolRefusal, instance.InstanceRefusal, runtime_upgrade.UpgradeRefusal,
             stack.StackRefusal, BindingRefusal, OSError, ValueError) as error:
-        print('refused: ' + str(error), file=stream)
+        command_errors.diagnostic('refused: ' + str(error), file=stream)
         return 2

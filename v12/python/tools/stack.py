@@ -47,6 +47,7 @@ again. One exclusive lock over the WHOLE transition, taken by `start` and by
 `stop`, is what makes "repeatable without duplicates" true under concurrency
 rather than only in sequence.
 """
+from tools import command_errors
 import argparse
 import contextlib
 import datetime
@@ -1415,7 +1416,7 @@ def repository(document, *, stream=sys.stdout):
     try:
         configured = json.loads(Path(document["deployment"]).read_bytes())
     except (OSError, ValueError) as failure:
-        print("refused: this instance's deployment document at "
+        command_errors.diagnostic("refused: this instance's deployment document at "
               + document["deployment"] + " could not be read ("
               + type(failure).__name__ + "), so nothing was derived from it",
               file=stream)
@@ -1513,7 +1514,7 @@ def _repository_place(named, places, *, owned=True):
 
 
 def main(argv=None, *, stream=sys.stdout, environ=None):
-    parser = argparse.ArgumentParser(
+    parser = command_errors.ArgumentParser(
         prog="stack", description="Lifecycle for the persistent v12 stack.")
     parser.add_argument("--instance", default=None,
                         help="the instance.json a bootstrap emitted; it names "
@@ -1579,7 +1580,7 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
         from tools.fresh_attempt_ports import BindingRefusal
 
         if not taken.instance:
-            print("refused: `upgrade-runtime` replaces an instance's runtime, "
+            command_errors.diagnostic("refused: `upgrade-runtime` replaces an instance's runtime, "
                   "so it needs --instance", file=stream)
             return 2
         try:
@@ -1587,13 +1588,13 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
                                            stream=stream, worker_images=taken.worker_images)
         except (ContractRefusal, BindingRefusal, pool.PoolRefusal, installed_worker.Unreadable, OSError, ValueError, runtime_upgrade.UpgradeRefusal, instances.InstanceRefusal,
                 StackRefusal) as refusal:
-            print("refused: " + str(refusal), file=stream)
+            command_errors.diagnostic("refused: " + str(refusal), file=stream)
             return 2
     if taken.command == "authority-store":
         from tools import authority_conversion, instance as instances
         import sqlite3
         if not taken.instance:
-            print("refused: authority-store requires --instance", file=stream)
+            command_errors.diagnostic("refused: authority-store requires --instance", file=stream)
             return 2
         try:
             if taken.step == "convert":
@@ -1601,7 +1602,7 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
             return getattr(authority_conversion, taken.step)(taken.instance, stream=stream)
         except (authority_conversion.ConversionRefusal, instances.InstanceRefusal,
                 StackRefusal, ValueError, OSError, sqlite3.Error) as refusal:
-            print("refused: " + str(refusal), file=stream)
+            command_errors.diagnostic("refused: " + str(refusal), file=stream)
             return 2
     if taken.command == "job-store":
         # BEFORE `instance_settings`, for `upgrade-runtime`'s reason: the
@@ -1610,7 +1611,7 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
         from tools import instance as instances, job_store_conversion as conversion
 
         if not taken.instance:
-            print("refused: `job-store` converts an instance's Job store, so it "
+            command_errors.diagnostic("refused: `job-store` converts an instance's Job store, so it "
                   "needs --instance", file=stream)
             return 2
         try:
@@ -1620,7 +1621,7 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
             return getattr(conversion, taken.step)(taken.instance, stream=stream)
         except (conversion.ConversionRefusal, instances.InstanceRefusal,
                 StackRefusal, ContractRefusal) as refusal:
-            print("refused: " + str(refusal), file=stream)
+            command_errors.diagnostic("refused: " + str(refusal), file=stream)
             return 2
     try:
         if taken.instance:
@@ -1637,7 +1638,7 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
 
         if not isinstance(refusal, instances.InstanceRefusal):
             raise
-        print("refused: " + str(refusal), file=stream)
+        command_errors.diagnostic("refused: " + str(refusal), file=stream)
         return 2
     try:
         if taken.command == "start":
@@ -1653,7 +1654,7 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
             return status(root, stream=stream, environ=environ, reader=reader, as_json=taken.json, project=taken.project, archive=taken.archive)
         if taken.command == "repository":
             if not taken.instance:
-                print("refused: `repository` reads an instance's own "
+                command_errors.diagnostic("refused: `repository` reads an instance's own "
                       "configuration, so it needs --instance", file=stream)
                 return 2
             return repository(document, stream=stream)
@@ -1667,7 +1668,7 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
             return tui(root, interval=taken.interval, environ=environ, **({"max_snapshot_bytes": taken.max_snapshot_bytes} if taken.max_snapshot_bytes != job_viewer.MAX_SNAPSHOT_BYTES else {}), **dict({"project": taken.project} if taken.project else {}, **({"archive": taken.archive} if taken.archive != "visible" else {})))
         return publish(root, environ=environ)
     except StackRefusal as refusal:
-        print("refused: " + str(refusal), file=stream)
+        command_errors.diagnostic("refused: " + str(refusal), file=stream)
         return 2
 
 

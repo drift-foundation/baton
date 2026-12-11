@@ -55,6 +55,7 @@ gate -- no Job, no binding, no reservation, no offer. The answer says so in
 `readiness`, because an answer carrying a Job id and saying nothing else would
 read as a recovery that happened.
 """
+from tools import command_errors
 import argparse
 import importlib
 import json
@@ -115,7 +116,7 @@ def _refused(message):
     -- the document goes to stdout and this line to stderr, so neither reader
     loses its half.
     """
-    print("refused: " + message, file=sys.stderr)
+    command_errors.diagnostic("refused: " + message, file=sys.stderr)
     return 1
 
 
@@ -529,7 +530,7 @@ VERBS = {"publication-inspect": _inspect, "publication-decide": _decide,
 def main(argv, *, clock=None, stream=None):
     from tools.job_manager import _utc_clock
 
-    parser = argparse.ArgumentParser(
+    parser = command_errors.ArgumentParser(
         prog="manager publication",
         description="Inspect one completed implementation whose OUTPUT "
                     "PUBLICATION failed, or decide it. An approval records "

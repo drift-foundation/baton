@@ -858,3 +858,18 @@ collected/executed counts and measured duration beside the console log. Prepared
 focused verification uses `just test-one tests.job_manager.test_status_snapshot
 tests.job_manager.test_status`. The selector-signature expectation adds the
 optional Job set; existing behavioral expectations are unchanged.
+
+### Installed command refusals
+
+`sh v12/python/verify-command-refusals.sh` selects individual test IDs from
+`tests.tools.test_command_refusals` in `tools-pure`. It covers the installed
+entry-point inventory, parser and contract refusals, bounded unexpected errors,
+explicit debug diagnostics, real isolated manager-lock contention and an
+unescalated thread answer. Engine/provider fixtures are deterministic; no live
+services or whole logical group are selected. The portable gate uses worker
+Python and `/scratch` where available. Set `BATON_COMMAND_REFUSALS_SUMMARY` to
+retain the collected/executed ledger, duration, interpreter and before/after
+source identity, and retain its console log beside it. Prepared-interpreter
+verification uses `just test-one` with the individual IDs in that module.
+See [COMMAND-REFUSALS.md](COMMAND-REFUSALS.md) for the command inventory and
+installed boundary contract.

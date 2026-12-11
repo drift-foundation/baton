@@ -1,11 +1,12 @@
 """Read delivered ordinary-review owner items; no runtime or credential access."""
+from tools import command_errors
 import argparse,json,sys
 from datetime import datetime,timezone
 from baton_v12.job_manager import JobStore
 from baton_v12.job_manager.review_uncertainty import items_of
 COMMANDS=("review-uncertainty-items",)
 def main(argv, *, clock=None, stream=None):
-    parser=argparse.ArgumentParser(description=__doc__)
+    parser=command_errors.ArgumentParser(description=__doc__)
     parser.add_argument('command',choices=COMMANDS)
     parser.add_argument('--jobs',required=True)
     parser.add_argument('--authority-uuid',required=True)

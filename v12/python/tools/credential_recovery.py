@@ -3,6 +3,7 @@
 Trusted host-owner command. Reads the selected attempt's metadata and delegates
 all D1 preconditions to provider_home; opens no credential source or engine.
 """
+from tools import command_errors
 import argparse,json,sys
 from datetime import datetime,timezone
 from baton_v12.contracts import ContractRefusal,digest
@@ -19,7 +20,7 @@ def withdraw(control, *, attempt_id, receipt_id, decision_id):
                 decision_id=decision_id,audit_digest=digest(audit),automatic_retry=False)
 
 def main(argv, *, clock=None, stream=None):
-    parser=argparse.ArgumentParser(description=__doc__)
+    parser=command_errors.ArgumentParser(description=__doc__)
     parser.add_argument('command',choices=COMMANDS)
     for name in ('control','attempt','receipt','decision'):parser.add_argument('--'+name,required=True)
     args=parser.parse_args(argv)
@@ -29,6 +30,9 @@ def main(argv, *, clock=None, stream=None):
             result=withdraw(control,attempt_id=args.attempt,receipt_id=args.receipt,decision_id=args.decision)
     except (provider_home.HomeRefusal,ContractRefusal,OSError,ValueError,KeyError):
         # Neither secret contents, rejected values nor host paths enter refusal output.
+        if command_errors.active():
+            command_errors.diagnostic('refused: credential-recovery-preconditions-unproved')
+            return 1
         print(json.dumps(dict(state='held',reason='credential-recovery-preconditions-unproved')),file=stream or sys.stdout)
         return 1
     print(json.dumps(result,sort_keys=True),file=stream or sys.stdout)

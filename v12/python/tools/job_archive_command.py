@@ -1,4 +1,5 @@
 """Owner archive/restore by UUID; no execution action or history removal."""
+from tools import command_errors
 import argparse
 import json
 import sys
@@ -12,7 +13,7 @@ from tools import instance
 def main(argv, *, clock=None, stream=None):
     from tools.job_manager import _utc_clock
     from tools.manual_job import _owner_actor
-    parser = argparse.ArgumentParser(prog="manager", description=__doc__)
+    parser = command_errors.ArgumentParser(prog="manager", description=__doc__)
     parser.add_argument("command", choices=("archive-job", "restore-job"))
     parser.add_argument("--instance", required=True)
     parser.add_argument("--job", required=True, help="exact Job UUID")

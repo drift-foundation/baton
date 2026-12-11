@@ -67,6 +67,7 @@ authority, and this command has no way to widen that. It infers no approval
 from a worker's verdict or a finished Job, and it cannot: approval is an act
 with its own identity, actor and policy generation.
 """
+from tools import command_errors
 import argparse
 import json
 import os
@@ -221,7 +222,7 @@ def _say(value):
 
 
 def _refused(message):
-    print("refused: " + message, file=sys.stderr)
+    command_errors.diagnostic("refused: " + message, file=sys.stderr)
     return 2
 
 
@@ -1238,7 +1239,7 @@ VERBS = {"pending": _pending,
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    parser = argparse.ArgumentParser(
+    parser = command_errors.ArgumentParser(
         prog="baton-v12-stack disposition",
         description="The owner's disposition: what is due, approve or deny the "
                     "exact reviewed candidate, record the human integration, "

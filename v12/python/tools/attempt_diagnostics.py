@@ -52,6 +52,7 @@ and says so here and in `report()`.
 
 import json
 import sys
+from tools import command_errors
 
 
 from tools import job_viewer
@@ -897,6 +898,8 @@ def main(argv=None, *, stream=sys.stdout):
     """
     operands = list(sys.argv[1:] if argv is None else argv)
     if len(operands) != 1:
+        if command_errors.active():
+            raise command_errors.CommandRefusal("expected attempt-diagnostics <status-document.json>")
         print("usage: attempt-diagnostics <status-document.json>; this report "
               "is a pure projection over one status document and takes no "
               "store, instance or engine operand", file=sys.stderr)
@@ -906,6 +909,8 @@ def main(argv=None, *, stream=sys.stdout):
             source = handle.read()
         result = report(source)
     except (OSError, ValueError, TypeError, KeyError, job_viewer.ViewerRefusal):
+        if command_errors.active():
+            raise command_errors.CommandRefusal("attempt diagnostics unavailable: input is unreadable or not a supported status document") from None
         print("attempt diagnostics unavailable: input is unreadable or not a supported status document", file=sys.stderr)
         return 2
     json.dump(result, stream, indent=2, sort_keys=True, default=list)

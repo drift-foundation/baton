@@ -25,6 +25,7 @@ operator act. Slawomir is the production backup/restore authority and the sole
 Git owner. `RECOVERY.md` in this Work's dossier is the procedure; this file is
 the part of it a program can check.
 """
+from tools import command_errors
 import argparse
 import hashlib
 import json
@@ -254,7 +255,7 @@ def _say(value):
 
 
 def _refused(message):
-    print("refused: " + message, file=sys.stderr)
+    command_errors.diagnostic("refused: " + message, file=sys.stderr)
     return 2
 
 
@@ -1089,7 +1090,7 @@ VERBS = {"bind": _bind, "read": _read, "cite": _cite, "verify": _verify,
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    parser = argparse.ArgumentParser(
+    parser = command_errors.ArgumentParser(
         prog="baton-v12-stack record",
         description="The canonical dossier binding and the retained-instance "
                     "recovery set. Reads are read-only; nothing here migrates, "

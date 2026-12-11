@@ -51,6 +51,7 @@ materialized or handed to review: the answer's `readiness` says which acts are
 still owed, because an answer carrying a Job id and saying nothing else would
 read as a recovery that happened.
 """
+from tools import command_errors
 import argparse
 import importlib
 import json
@@ -99,7 +100,7 @@ def _refused(message):
     decision committed and its admission did not -- the document goes to
     stdout and this line to stderr, so neither reader loses its half.
     """
-    print("refused: " + message, file=sys.stderr)
+    command_errors.diagnostic("refused: " + message, file=sys.stderr)
     return 1
 
 
@@ -376,7 +377,7 @@ VERBS = {"recovery-item": _item, "recovery-decide": _decide}
 def main(argv, *, clock=None, stream=None):
     from tools.job_manager import _utc_clock
 
-    parser = argparse.ArgumentParser(
+    parser = command_errors.ArgumentParser(
         prog="manager recovery",
         description="Read one retained verification failure's owner item, or "
                     "decide it. An approval asks the manager to admit the one "

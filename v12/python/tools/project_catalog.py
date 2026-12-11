@@ -10,6 +10,7 @@ Retain a client-generated UUIDv4 and operation ID before dispatch; retry with
 identical operands after a lost reply. Sources are exact absolute nominated_source
 paths in the owner-controlled installed deployment, never arbitrary caller paths.
 """
+from tools import command_errors
 import argparse
 import json
 import os
@@ -51,7 +52,7 @@ def _authenticate(selector, selector_path):
 
 
 def main(argv=None, *, stream=None):
-    parser = argparse.ArgumentParser(prog="catalog", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = command_errors.ArgumentParser(prog="catalog", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     for verb in READS + WRITES:
         sub = commands.add_parser(verb)
@@ -88,7 +89,7 @@ def main(argv=None, *, stream=None):
         print(json.dumps(result, sort_keys=True), file=stream or sys.stdout)
         return 0
     except (Refusal, ContractRefusal, instance.InstanceRefusal, OSError, ValueError) as exc:
-        print("refused: " + str(exc), file=stream or sys.stderr)
+        command_errors.diagnostic("refused: " + str(exc), file=stream or sys.stderr)
         return 2
 
 
