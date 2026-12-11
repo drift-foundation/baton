@@ -1,0 +1,146 @@
+"""Job Run history, separate from the immutable ordinary-start winner.
+
+S1 supplies storage and reads, not replacement authorization or dispatch. A
+selected reference is never evidence that a Run has permission to execute.
+Conversion uses original owner receipts, never names or timestamp sorting.
+"""
+import hashlib
+import json
+
+from .errors import Refusal
+from .identity import check_work_id
+
+
+def digest_bytes(value):
+    return 'sha256:' + hashlib.sha256(value.encode('utf-8')).hexdigest()
+
+
+def first_selection(connection, work_id):
+    """Return the original association and its exact serialized receipt."""
+    candidates = []
+    for table in ('work_job_selection', 'work_project'):
+        row = connection.execute('SELECT job_id,receipt FROM ' + table + ' WHERE work_id=?', (work_id,)).fetchone()
+        if row is not None:
+            candidates.append((row[0], row[1], table))
+    if len(candidates) > 1 and len({row[0] for row in candidates}) != 1:
+        raise Refusal('ambiguous original Run association for ' + work_id)
+    return candidates[0] if candidates else None
+
+
+def original_entry(connection, work_id):
+    first = first_selection(connection, work_id)
+    if first is None:
+        return None
+    job_id, raw, table = first
+    receipt = json.loads(raw)
+    operation = receipt.get('operation_id')
+    if not operation:
+        raise Refusal('original Run association lacks its operation')
+    row = connection.execute("SELECT signature,result,state FROM operation WHERE operation_id=?", (operation,)).fetchone()
+    if row is None or row[2] != 'committed':
+        raise Refusal('original Run association lacks its operation signature')
+    if receipt.get('job_id') != job_id or receipt.get('work_id') != work_id or json.loads(row[1]) != receipt:
+        raise Refusal('original Run association differs from its committed receipt')
+    disposition = 'bound'
+    if table == 'work_job_selection':
+        activation = connection.execute('SELECT activation FROM work_job_selection WHERE work_id=?', (work_id,)).fetchone()[0]
+        disposition = 'activated' if activation else 'reserved'
+    return dict(work_id=work_id, revision=1, job_id=job_id, predecessor=None,
+                operation_id=operation, operands_digest=digest_bytes(row[0]),
+                receipt_store='authority', receipt=raw, disposition=disposition)
+
+
+def insert_entry(connection, entry):
+    keys = ('work_id', 'revision', 'job_id', 'predecessor', 'operation_id',
+            'operands_digest', 'receipt_store', 'receipt', 'disposition')
+    connection.execute('INSERT INTO work_run_history VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', tuple(entry[key] for key in keys))
+
+
+def read(core, work_id):
+    check_work_id(work_id)
+    def snapshot():
+        core._work(work_id)
+        connection = core._store._db
+        history = [dict(row) for row in connection.execute('SELECT * FROM work_run_history WHERE work_id=? ORDER BY revision', (work_id,))]
+        state = connection.execute('SELECT * FROM work_run_state WHERE work_id=?', (work_id,)).fetchone()
+        first = first_selection(connection, work_id)
+        # Ordinary creation still writes its original association. Its receipt
+        # is durable; no read manufactures a selection or execution permission.
+        if not history and first is not None:
+            entry = original_entry(connection, work_id)
+            history = [entry]
+            state = dict(revision=1, selected_job_id=entry['job_id'], acting_job_id=entry['job_id'] if entry['disposition'] != 'reserved' else None,
+                         satisfying_job_id=None, done_receipt=None)
+        if history and state is None:
+            raise Refusal('Run history has no current selection state')
+        return dict(work_id=work_id, revision=state['revision'] if state else 0,
+                    selected_job_id=state['selected_job_id'] if state else None,
+                    acting_job_id=state['acting_job_id'] if state else None,
+                    satisfying_job_id=state['satisfying_job_id'] if state else None,
+                    done_receipt=json.loads(state['done_receipt']) if state and state['done_receipt'] else None,
+                    first_selection=json.loads(first[1]) if first else None,
+                    history=[dict(row, receipt=json.loads(row['receipt'])) for row in history])
+    return core._store.read_snapshot(snapshot)
+
+def import_history(connection, lineage, job_operations):
+    """Offline-only backfill into a separate conversion copy.
+
+    Inputs are captured from the stopped Run store before opening this write
+    transaction. Every new reference points to an unchanged original receipt.
+    No API for replacement or transfer of acting authority is exposed here.
+    """
+    by_work = {}
+    for row in lineage:
+        if row['work_id'] is not None:
+            by_work.setdefault(row['work_id'], {})[row['job_id']] = row
+    ops = {row['operation_id']: row for row in job_operations}
+    known_works = {row[0] for row in connection.execute('SELECT work_id FROM work')}
+    if set(by_work) - known_works:
+        raise Refusal('Run association names a missing Job')
+    for work_id in sorted(known_works):
+        entry = original_entry(connection, work_id)
+        linked = by_work.get(work_id, {})
+        if entry is None:
+            if linked:
+                raise Refusal('Run association has no proved first selection for ' + work_id)
+            continue
+        first_job = entry['job_id']
+        entries = [entry]
+        remaining = dict(linked)
+        remaining.pop(first_job, None)
+        current = first_job
+        while remaining:
+            successors = [row for row in remaining.values() if row['predecessor'] == current]
+            if len(successors) != 1:
+                raise Refusal('ambiguous Run order for ' + work_id)
+            row = successors[0]
+            op = ops.get(row['receipt_operation'])
+            if op is None or op['result'] != row['receipt']:
+                raise Refusal('recovery history lacks original receipt')
+            entries.append(dict(work_id=work_id, revision=len(entries) + 1, job_id=row['job_id'], predecessor=current,
+                                operation_id=op['operation_id'], operands_digest=digest_bytes(op['signature']),
+                                receipt_store='job', receipt=op['result'], disposition='recovery-admitted'))
+            current = row['job_id']
+            remaining.pop(current)
+        if len(entries) > 1:
+            work = connection.execute('SELECT live_generation FROM work WHERE work_id=?', (work_id,)).fetchone()
+            if work[0] is not None or entry['disposition'] == 'reserved':
+                raise Refusal('ambiguous acting ownership at the Authority for ' + work_id)
+        completions = [op for op in job_operations if op['state'] == 'committed'
+                       and op['kind'] in ('owner.mark-done', 'job.integration-recorded')
+                       and json.loads(op['result']).get('job_id') in {row['job_id'] for row in entries}
+                       and (op['kind'] != 'owner.mark-done' or json.loads(op['result']).get('outcome') == 'success')]
+        if len(completions) > 1:
+            raise Refusal('ambiguous satisfying Run receipts for ' + work_id)
+        done = completions[0]['result'] if completions else None
+        satisfying = json.loads(done)['job_id'] if done else None
+        if satisfying is not None and satisfying != current:
+            raise Refusal('completed predecessor conflicts with later Run selection')
+        for row in entries:
+            insert_entry(connection, row)
+        # Retain the historical acting reservation conservatively. It is a
+        # reference, not new execution permission, and a DONE does not prove
+        # resource cessation. S3 owns transfer/release and all dispatch checks.
+        acting = current if entries[-1]['disposition'] != 'reserved' else None
+        connection.execute('INSERT INTO work_run_state VALUES (?, ?, ?, ?, ?, ?)',
+                           (work_id, len(entries), current, acting, satisfying, done))

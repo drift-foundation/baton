@@ -120,7 +120,7 @@ STORE_KIND = "baton.v12.python.authority"
 # authority. The retention consequence applies unchanged: a retained store at
 # 6 becomes unreadable by this build, is refused read-only, and is not
 # migrated; an instance is reinstalled rather than reopened.
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 META_STORE_KIND = "store_kind"
 META_SCHEMA_VERSION = "schema_version"
@@ -827,3 +827,33 @@ CREATE TABLE IF NOT EXISTS work_short_id (
     display_id TEXT NOT NULL UNIQUE CHECK(length(display_id) = 3)
 );
 """
+
+# Job/Run history references original receipts; it never changes their wire nouns.
+RUN_HISTORY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS work_run_history (
+    work_id TEXT NOT NULL REFERENCES work(work_id),
+    revision INTEGER NOT NULL CHECK(revision > 0),
+    job_id TEXT NOT NULL UNIQUE,
+    predecessor TEXT,
+    operation_id TEXT NOT NULL,
+    operands_digest TEXT NOT NULL,
+    receipt_store TEXT NOT NULL CHECK(receipt_store IN ('authority', 'job')),
+    receipt TEXT NOT NULL,
+    disposition TEXT NOT NULL,
+    PRIMARY KEY(work_id, revision),
+    UNIQUE(work_id, job_id)
+);
+CREATE TABLE IF NOT EXISTS work_run_state (
+    work_id TEXT PRIMARY KEY REFERENCES work(work_id),
+    revision INTEGER NOT NULL CHECK(revision > 0),
+    selected_job_id TEXT NOT NULL,
+    acting_job_id TEXT,
+    satisfying_job_id TEXT,
+    done_receipt TEXT,
+    FOREIGN KEY(work_id, selected_job_id) REFERENCES work_run_history(work_id, job_id),
+    FOREIGN KEY(work_id, acting_job_id) REFERENCES work_run_history(work_id, job_id),
+    FOREIGN KEY(work_id, satisfying_job_id) REFERENCES work_run_history(work_id, job_id),
+    CHECK((satisfying_job_id IS NULL) = (done_receipt IS NULL))
+);
+"""
+SCHEMA += RUN_HISTORY_SCHEMA

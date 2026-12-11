@@ -790,10 +790,10 @@ def _check_compatibility(path, recorded, expected_authority_uuid):
             f"the authority at {name_of(path)} is schema {name_of(version)} "
             f"and this build speaks schema {SCHEMA_VERSION}; this authority "
             f"does not migrate, in either direction, and has not read, "
-            f"changed or removed one byte of that file. If it is a disposable "
-            f"proof store, remove it and initialize a fresh one; if its state "
-            f"must survive, a migration is separate product Work and this "
-            f"build is not it")
+            f"changed or removed one byte of that file. For schema 9, stop the "
+            f"instance and use authority-store convert, verify and cutover "
+            f"before Run-store conversion. Older formats require their "
+            f"explicit forward conversion first")
     uuid = recorded.get(META_AUTHORITY_UUID)
     if uuid is None:
         raise Refusal(
