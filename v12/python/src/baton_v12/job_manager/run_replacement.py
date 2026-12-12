@@ -37,6 +37,32 @@ def reservations(connection):
     return [json.loads(row[0]) for row in connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (RESERVE,))]
 
 
+def fence_in(connection, job_id):
+    """An inert reservation closes new predecessor effects, not settlement.
+
+    This reads the same journal as completion and integration commits. A
+    reservation is not dispatch permission, even if election never succeeds.
+    """
+    return next((one for one in reservations(connection) if one['predecessor'] == job_id), None)
+
+
+def require_unfenced(connection, job_id):
+    fence = fence_in(connection, job_id)
+    if fence is not None:
+        _refuse('Run is fenced by replacement reservation ' + fence['operation_id'])
+
+
+def final_disposition_in(connection, job_id):
+    kinds = ('owner.mark-done', 'job.integration-recorded', 'job.integration-declined', 'owner.close-job')
+    for row in connection.execute("SELECT kind,result FROM operations WHERE state='committed' ORDER BY rowid"):
+        if row['kind'] not in kinds:
+            continue
+        value = json.loads(row['result'])
+        if value.get('job_id') == job_id and (row['kind'] != 'owner.mark-done' or value.get('outcome') == 'success'):
+            return value
+    return None
+
+
 def _commit(value, label):
     if type(value) is not str or re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', value) is None:
         _refuse(label + ' requires an exact Git object ID')
@@ -133,6 +159,8 @@ def replace_run(store, authority, owner, *, operation_id, instance_id, work_id, 
         if retained is not None and source['revision'] != base:
             _refuse('retained input on a newer base requires the explicit carry operation')
         def reserve(connection):
+            if final_disposition_in(connection, expect_run) is not None:
+                _refuse('predecessor has a final owner disposition; replacement is refused')
             manual.refuse_reserved(connection, job_id, document['submission_id'])
             manual._require_available(connection, job_id, document['submission_id'])
             for row in connection.execute("SELECT result FROM operations WHERE kind='admission.document-reserved' AND state='committed'"):
@@ -148,6 +176,8 @@ def replace_run(store, authority, owner, *, operation_id, instance_id, work_id, 
     selection = run_selection.replace(core, owner, reserved)
     def bind(connection):
         current = receipt(store, operation_id, RESERVE)
+        if fence_in(connection, expect_run) is None:
+            _refuse('replacement reservation fence is missing')
         if current != reserved or selection['reservation_digest'] != digest(reserved):
             _refuse('replacement election differs from its reserved inputs')
         return dict(schema='baton.v12.run-replacement-binding/1', operation_id=operation_id,

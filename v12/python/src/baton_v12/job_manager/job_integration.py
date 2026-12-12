@@ -33,7 +33,8 @@ def _refuse(message):
 
 def accepted_candidate(store, job_id, operations, control):
     """This Job's phases and its retained, importable accepted candidate, or a refusal."""
-    from . import owner_phase_start
+    from . import owner_phase_start, run_replacement
+    run_replacement.require_unfenced(store._connection, job_id)
     if owner_phase_start.pending(store, job_id):
         _refuse('owner Start is pending; wait for its new outcome')
     from . import start_withdrawal
@@ -143,7 +144,8 @@ def _recheck_current(store, job_id, phase_identity):
     its admission changes the attempt IDs. Either change invalidates the
     observation made before this transaction.
     """
-    from . import owner_phase_start
+    from . import owner_phase_start, run_replacement
+    run_replacement.require_unfenced(store._connection, job_id)
     if owner_phase_start.pending(store, job_id):
         _refuse('owner Start is pending; wait for its new outcome')
     if _phase_identity(store, job_id) != phase_identity:
