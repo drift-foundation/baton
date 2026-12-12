@@ -1806,7 +1806,9 @@ class DedicatedClaudeWorkerCredential(_Seam):
         from types import SimpleNamespace
         from tools.single_worker import _SingleWorker
         provider_home = os.path.join(self.home, "provider-" + attempt)
-        os.makedirs(os.path.join(provider_home, ".claude"))
+        # Match the real provider home's private root and child directories.
+        os.mkdir(provider_home, 0o700)
+        os.mkdir(os.path.join(provider_home, ".claude"), 0o700)
         worker = SimpleNamespace(
             given={"credential_resolution": [{"slot": "claude", "provider": "claude-subscription",
                 "reference": "dedicated-worker"}], "provider_contract": {
