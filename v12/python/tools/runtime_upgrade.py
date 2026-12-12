@@ -49,7 +49,7 @@ HISTORY = "runtime-upgrades.jsonl"
 # These workflow states need no additional cessation proof. Other states may
 # also have ended execution, but require the correlated evidence below.
 SETTLED_STATES = ("blocked", "queued", "awaiting-answer", "answered",
-                  "changes-requested", "completed", "exceptional")
+                  "changes-requested", "completed", "exceptional", "cancelled")
 # And only when its recorded runtime, if one was ever attached, is gone. The
 # execution axis is the durable one (`integration.runtime`); `quiescent` still
 # names a container the serving runtime would have to manage, so it is not

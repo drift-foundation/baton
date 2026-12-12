@@ -245,3 +245,173 @@ class HeldUnableRetirement(unittest.TestCase):
                           [(one['stage_id'], one['episode']) for one in ending.pending_endings(c.job)])
             report = sweep(c.job, c.ops, now=fixtures.NOW)
             self.assertIn(old, [one.get('attempt_id') for one in report['spoken']])
+
+
+
+class CancelledHeldEnding(unittest.TestCase):
+    """02S (owner decision, split from 02K): a HELD stage ending of a cancelled
+    Job is not re-concluded forever. The committed cancellation orders the
+    attempt's cessation, the held ending still retires its runtime, cleanup,
+    custody, assignment and reservation, and only the held verdict or answer
+    delivery is not retried. The recorded held reason stays as history, and
+    the stage reads `cancelled` (owner rule: an owner act is never shown as
+    `exceptional`). Fake provider and engine boundaries only."""
+    held_review_fixture = HeldUnableRetirement.held_review_fixture
+
+    def cancelled_hold(self, shape):
+        import json
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import sweep
+        from tests.tools import test_native_handoffs as native
+        c = self.held_review_fixture()
+        if shape == 'unable-review':
+            original = c.provider
+            def failed_provider(**kwargs):
+                run = original(**kwargs)
+                def invoke(argv, **options):
+                    if argv[0] == 'claude' and '--version' not in argv and c.current_role == 'review':
+                        os.write(options['stderr'], b'HTTP 401 authentication failed (simulated)\n')
+                        return subprocess.CompletedProcess(argv, 1)
+                    return run(argv, **options)
+                return invoke
+            with mock.patch.object(c, 'provider', failed_provider):
+                old = c.stopped_field()
+            c.reconnect()
+            return c, old, 'job-a/review'
+        real_engine = type(c.engine).__call__
+        def filtered(engine, argv, **kwargs):
+            if argv[1] == 'ps' and any(str(word).startswith('name=') for word in argv):
+                return engine.answer(stdout='')
+            return real_engine(engine, argv, **kwargs)
+        c.enterContext(mock.patch.object(type(c.engine), '__call__', filtered))
+        held_attempts = []
+        if shape == 'implementation':
+            # A COMPLETED implementation whose model attribution holds (the
+            # 01K field shape), simulated at the attribution assessment the
+            # ending reads; outside `pending_unable_retirement` (not unable).
+            real_assess = model_attribution.assess
+            def assess(control, attempt_id, frozen):
+                account = real_assess(control, attempt_id, frozen)
+                if attempt_id in held_attempts and account is not None:
+                    return dict(account, outcome='held', cause='model-attribution-missing')
+                return account
+            c.enterContext(mock.patch.object(model_attribution, 'assess', assess))
+        else:
+            # A COMPLETED review whose verdict evidence cannot be settled
+            # (simulated refusal at the review-cycle owner): an answered hold
+            # neither `cancelled_ended_review` nor `pending_unable_retirement`
+            # covers. The refusal stands for the rest of the scenario.
+            c.enterContext(mock.patch.object(review_cycles, 'record_verdict', side_effect=ContractRefusal(
+                'integrity', 'schema', 'checkpoint evidence unreadable (simulated)')))
+        c.reconnect()
+        c.drive(c.job, c.ops, 'implementation', 'waiting')
+        producer = c.only_attempt(c.ops, 'implementation')
+        held_attempts.append(producer)
+        self.assertEqual(c.turn(c.control, 'implementation', producer, c.mounted(c.ops, 'implementation', producer),
+                                edits={'harness.py': "print('retained candidate')\n"}), 0)
+        if shape == 'implementation':
+            sweep(c.job, c.ops, now=fixtures.NOW)
+            self.assertEqual(frozen_output_of(c.control, producer)['disposition'], 'completed')
+            self.assertEqual(attempts.attempt_runtime_of(c.control, producer)['execution_runtime'], 'quiescent')
+            c.reconnect()
+            return c, producer, 'job-a/implementation'
+        c.drive(c.job, c.ops, 'review', 'waiting')
+        old = c.only_attempt(c.ops, 'review')
+        report = dict(native.composed.TheComposedJobTraversesReviewAndAcceptance.REPORT, verdict='accepted')
+        self.assertEqual(c.turn(c.control, 'review', old, c.mounted(c.ops, 'review', old),
+                                edits={'review-report.json': json.dumps(report)}), 0)
+        sweep(c.job, c.ops, now=fixtures.NOW)
+        self.assertEqual(frozen_output_of(c.control, old)['disposition'], 'completed')
+        self.assertEqual(attempts.attempt_runtime_of(c.control, old)['execution_runtime'], 'quiescent')
+        c.reconnect()
+        return c, old, 'job-a/review'
+
+    def run_to_shutdown(self, shape):
+        from baton_v12.job_manager import cancellation, ending, sweep
+        c, old, stage_id = self.cancelled_hold(shape)
+        for _ in range(2):
+            sweep(c.job, c.ops, now=fixtures.NOW)
+        def rows():
+            return [dict(one) for one in c.job._connection.execute(
+                "SELECT episode, act, attempt_id, category, code, message FROM deferrals "
+                "WHERE stage_id = ? AND category = 'held'", (stage_id,))]
+        [row] = rows()
+        self.assertEqual((row['act'], row['attempt_id']), ('conclude', old))
+        intent = ending.ending_of(c.job, stage_id, row['episode'])['intent']
+        cancellation.request(c.job, job_id=c.JOB_ID, reason='cancel a held ending')
+        def report():
+            return cancellation.report(c.job, c.JOB_ID, now=fixtures.NOW, observed_of=lambda entry:
+                cancellation.observed_from(c.control, entry['attempt']['attempt_id']))
+        for _ in range(4):
+            sweep(c.job, c.ops, now=fixtures.NOW)
+        def settled_shutdown():
+            shown = report()
+            self.assertEqual(shown['shutdown'], 'complete')
+            target = next(one for one in shown['targets'] if one['stage_id'] == stage_id)
+            self.assertEqual((target['attempt_id'], target['state'], target['runtime']), (old, 'ceased', 'destroyed'))
+            self.assertIn(target['cleanup'], ('retained', 'complete'))
+            self.assertEqual(target['cessation']['outcome'], 'ordered')
+            self.assertEqual(scheduler.allocation_of(c.job, old)['allocation_state'], 'released')
+            self.assertEqual(attempts.attempt_runtime_of(c.control, old)['execution_runtime'], 'destroyed')
+            self.assertNotIn((stage_id, row['episode']),
+                             [(one['stage_id'], one['episode']) for one in ending.pending_endings(c.job)])
+            recorded = ending.ending_of(c.job, stage_id, row['episode'])
+            self.assertEqual(recorded['intent'], intent)
+            if shape == 'unable-review':
+                # An unable review, once its runtime is destroyed, is the
+                # existing `cancelled_ended_review` retirement: custody is
+                # settled as `cancelled` (so its act's reason is cleared).
+                self.assertEqual(recorded['settlement']['evidence']['outcome'], 'cancelled')
+            else:
+                # History kept, not relabelled: the held reason and the
+                # unsettled intent.
+                self.assertEqual(rows(), [row])
+                self.assertIsNone(recorded['settlement'])
+            view = status(c.job, c.ops, observed_at=fixtures.NOW)['jobs'][0]
+            self.assertEqual(view['cancellation']['shutdown'], 'complete')
+            # Every stage of the cancelled Job is terminal or never started,
+            # and the cancelled held stage reads `cancelled`, not an error.
+            states = {one['stage_id']: one['state'] for one in view['stages']}
+            self.assertEqual(states[stage_id], 'cancelled')
+            self.assertNotIn('exceptional', states.values())
+            for other, state in states.items():
+                self.assertIn(state, ('completed', 'cancelled', 'blocked', 'queued'), other)
+            return shown
+        before = settled_shutdown()
+        # No further conclude of the held ending, and replay is a no-op.
+        for _ in range(2):
+            spoken = sweep(c.job, c.ops, now=fixtures.NOW)['spoken']
+            self.assertNotIn(old, [one.get('attempt_id') for one in spoken])
+        c.ops.close()
+        c.reconnect()
+        for _ in range(2):
+            spoken = sweep(c.job, c.ops, now=fixtures.NOW)['spoken']
+            self.assertNotIn(old, [one.get('attempt_id') for one in spoken])
+        self.assertEqual(settled_shutdown(), before)
+        return c, old, row, stage_id
+
+    def superseded(self, shape):
+        from baton_v12.job_manager import ending, projection
+        c, old, row, stage_id = self.run_to_shutdown(shape)
+        self.assertIsNone(ending.ending_of(c.job, stage_id, row['episode'])['settlement'])
+        self.assertEqual(ending.superseded_holds(c.job), {(stage_id, row['episode']): 'job.cancel:' + c.JOB_ID})
+        [shown] = [one for one in projection.deferral_of(c.job, stage_id, [(row['episode'], 'conclude')])
+                   if one['act'] == 'conclude']
+        self.assertIn('cancellation job.cancel:' + c.JOB_ID, shown['why_retained'])
+
+    def test_02s_cancelled_unable_review_hold_retires_its_runtime(self):
+        """The attribution hold of an UNABLE review on a still-quiescent
+        runtime: not covered by `cancelled_ended_review` (which needs the
+        runtime destroyed) nor `pending_unable_retirement` (implementation)."""
+        self.run_to_shutdown('unable-review')
+
+    def test_02s_cancelled_answered_review_hold_is_superseded_after_retirement(self):
+        """A completed review whose verdict evidence holds: the ending is NOT
+        settled; it is superseded by the cancellation once its effects are
+        retired, and status keeps its reason as retained history."""
+        self.superseded('answered-review')
+
+    def test_02s_cancelled_completed_implementation_attribution_hold_is_retired(self):
+        """A COMPLETED implementation held on model attribution (01K field
+        shape), outside `pending_unable_retirement`."""
+        self.superseded('implementation')

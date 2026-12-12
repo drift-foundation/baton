@@ -409,15 +409,35 @@ def effect_for(state, observed, targets=()):
         return None
     if _never_started(axes):
         return FENCE_UNSTARTED
-    if observed.get("output") is not None:
+    if observed.get("output") is not None and not observed.get("held_ending"):
         # The worker ANSWERED. Its ending and cleanup are the ending owners'
         # own path; ordering a cancellation over an answered attempt would
-        # be a second ending beside the ruled one.
+        # be a second ending beside the ruled one. 02S: unless that ending
+        # HELD -- it retires nothing -- and the Job is cancelled: then the
+        # stop is ordered here and only the held delivery is not retried.
         return None
     if _owner_ordered(observed, axes):
         return None
     del attempt_id
     return ORDER_CESSATION
+
+
+def held_ending(entry):
+    """02S: the LIVE attempt's registered ending is unsettled and HELD.
+
+    Held means the manager recorded the conclude's reason on the deferral
+    axis, category `held`, for this exact attempt and episode, and it is
+    still outstanding. Nothing is relabelled; this only reads.
+    """
+    live, registered = entry.get("episode"), entry.get("ending")
+    if live is None or not registered or registered.get("settlement") is not None:
+        return False
+    intent = registered.get("intent") or {}
+    if intent.get("attempt_id") != live["attempt_id"] or intent.get("episode") != live["episode"]:
+        return False
+    return any(one["act"] == "conclude" and one["category"] == "held" and one["outstanding"]
+               and one["attempt_id"] == live["attempt_id"] and one["episode"] == live["episode"]
+               for one in entry.get("deferral") or ())
 
 
 def selected_attempt(fence, stage_id, episode, attempt_id):

@@ -240,13 +240,15 @@ TERMINAL_POLICIES = ("report-and-hold",)
 # and calling it `running` would report a provider that has stopped.
 STAGE_STATES = ("blocked", "queued", "offered", "claimed", "starting",
                 "waiting", "running", "reviewing", "integrating", "answering",
-                "changes-requested", "completed", "exceptional")
+                "changes-requested", "completed", "exceptional", "cancelled")
 
 # Where a stage stops being something this control plane owes an act for.
 # `changes-requested` is terminal FOR THIS LEAF and not for the pipeline: the
 # same-line correction cycle is W71918's, and inventing a second offer here
 # would be this leaf building the state machine it was told not to build.
-TERMINAL_STAGE_STATES = ("changes-requested", "completed", "exceptional")
+# 02S: `cancelled` is a stage whose HELD ending the Job's committed
+# cancellation retired -- an owner act, never shown as `exceptional`.
+TERMINAL_STAGE_STATES = ("changes-requested", "completed", "exceptional", "cancelled")
 
 # Which canonical offer endings END THIS STAGE'S EXECUTION EPISODE.
 #

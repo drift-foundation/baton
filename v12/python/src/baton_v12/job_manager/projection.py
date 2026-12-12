@@ -181,6 +181,11 @@ def _observed_state(entry):
     # the manager's own cleanup axis, which `authorize_cleanup` is the last
     # step to move, so an answered exchange keeps owing `conclude` until that
     # axis is terminal however much of the middle already committed.
+    if entry.get("cancelled_hold"):
+        # 02S: the Job's cancellation retired this held ending's runtime,
+        # cleanup and reservation; nothing is owed and nothing completed.
+        # Owner rule: an owner act never reads as `exceptional`.
+        return "cancelled"
     if _ending_owed(entry):
         return "answering"
     # W385331: AND THEN WHETHER THIS EPISODE YIELDED, ASKED BEFORE THE FROZEN
@@ -212,6 +217,11 @@ def _observed_state(entry):
     settled = (entry.get("ending") or {}).get("settlement")
     if settled is not None and settled.get("evidence", {}).get("outcome") == "managed-verification-failed":
         return "exceptional"
+    if settled is not None and settled.get("evidence", {}).get("outcome") == "cancelled" \
+            and entry.get("cancellation") is not None:
+        # 02S owner rule: an ending the Job's cancellation retired is
+        # `cancelled`, never `exceptional`.
+        return "cancelled"
     frozen = observed.get("output")
     if type(frozen) is dict:
         disposition = frozen.get("disposition")
@@ -533,6 +543,9 @@ def materialized(store, stages=None, *, job_ids=None):
         owned = {}
         pool = scheduler.active_pool_document(store)
         settlements = owner_settlement.cessation_proofs(store)
+        # 02S: HELD endings a committed cancellation retired are not owed.
+        cancelled_holds = {key for key, act in ending.superseded_holds(store).items()
+                           if act.startswith("job.cancel:")}
         for stage in rows:
             stage_id = stage["stage_id"]
             # NOTHING CANONICAL IS READ FOR A STAGE THAT HAS NO LIVE EPISODE,
@@ -548,6 +561,7 @@ def materialized(store, stages=None, *, job_ids=None):
                 "manual_takeover": manual_takeover.receipt_of(store, stage["job_id"]),
                 "owner_start_pending": owner_phase_start.pending(store, stage["job_id"]),
                 "settlement": settlements.get(live["attempt_id"]) if live else None,
+                "cancelled_hold": bool(live) and (stage_id, live["episode"]) in cancelled_holds,
                 "owner_start_history": start_withdrawal.views(store, stage["job_id"]),
                 "owner_starts": owner_phase_start.selections(store, stage["job_id"]),
                 "stage": stage, "episode": live, "manual_phase": selections.get(stage["job_id"]),
@@ -806,6 +820,10 @@ def stage_states(store, operations, stages=None, snapshot=None):
                 publication_recovery.stage_job(store, owned["stage"], owned["job"]))
                 if live is not None else delegation.unobserved()))
         entry = held[stage_id]
+        if entry["cancellation"] is not None and entry["stage"]["kind"] in CANCEL_RETIRED_HOLDS \
+                and cancellation_held_ending(entry):
+            # 02S: a committed cancellation retires a HELD ending's effects.
+            entry["observed"] = dict(entry["observed"], held_ending=True)
         for reason in entry.get("deferral") or []:
             if reason["act"] != "dispatch" or reason["attempt_id"] not in owned["released_attempts"]:
                 continue
@@ -843,6 +861,20 @@ def stage_states(store, operations, stages=None, snapshot=None):
         entry["state"] = ("queued" if all(gate["open"] for gate in gates)
                           else "blocked")
     return held
+
+
+# 02S: the stage kinds whose composed ending IS a `review_driver` entry point
+# wrapped by `_cancel_retiring` (implementation/design -> `end_implementation`;
+# review/design-review -> `end_review_from_result`/`end_response_from_result`),
+# so every held return of that path retires the runtime once a committed
+# cancellation ordered the stop. Any other held ending (research, integration,
+# publication) keeps main's behaviour: no stop is ordered over it.
+CANCEL_RETIRED_HOLDS = ("implementation", "design", "review", "design-review")
+
+
+def cancellation_held_ending(entry):
+    from . import cancellation
+    return cancellation.held_ending(entry)
 
 
 def _design_gate(store, stage):
@@ -1144,6 +1176,9 @@ def deferral_of(store, stage_id, settled=()):
         if (one["episode"], one["act"]) not in stale:
             return None
         act = superseded.get((stage_id, one["episode"])) if one["act"] == "conclude" else None
+        if act is not None and act.startswith("job.cancel:"):
+            return ("this held ending was superseded by the Job's cancellation " + act
+                    + " after its runtime, cleanup and reservation were retired; its reason is retained as history")
         if act is not None:
             return ("this held ending was superseded by owner act " + act
                     + "; its reason is retained as history")

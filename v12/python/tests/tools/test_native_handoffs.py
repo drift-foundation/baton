@@ -2145,3 +2145,69 @@ class ARecomposedServingConcludesADeferredReply(HandoffJobCase):
                 self.assertIn("has not been returned",
                               str(self.refusal_with(held, attempt=change)))
 
+
+
+class ACancelledHeldAnswerEndingRetiresItsRuntime(AHeldAnswerEndingIsRecordedShownAndStaysDecision):
+    """02S round 3: the RESPONSE ending (`end_response_from_result`) of a
+    review that answered a question holds because the Authority refuses the
+    reply. After the owner's cancel-job the cancellation orders the stop, the
+    held response ending retires the runtime (`review_driver._cancel_retiring`),
+    the reservation is released, the hold is superseded rather than retried,
+    and its reason stays as history; the stage reads `cancelled`."""
+
+    test_the_hold_is_recorded_survives_restart_and_settlement_and_stays_decision = None
+
+    def test_cancel_job_retires_a_held_response_ending(self):
+        from baton_v12.job_manager import cancellation, ending, scheduler
+        from baton_v12.job_manager import sweep as tick
+        from baton_v12.worker_manager import attempts
+
+        self.enterContext(self.refused())
+        held = self.answered(self.yielded())
+        real_engine = type(self.engine).__call__
+
+        def filtered(engine, argv, **kwargs):
+            if argv[1] == "ps" and any(str(word).startswith("name=") for word in argv):
+                return engine.answer(stdout="")
+            return real_engine(engine, argv, **kwargs)
+        self.enterContext(mock.patch.object(type(self.engine), "__call__", filtered))
+        for _ in range(3):
+            tick(held.job, held.composed, now=fixtures.NOW)
+        [row] = self.held_rows(held.job)
+        self.assertEqual((row["attempt_id"], row["category"]), (held.review, "held"))
+        intent = ending.ending_of(held.job, "job-a/review", row["episode"])["intent"]
+        cancellation.request(held.job, job_id="job-a", reason="cancel a held answer")
+
+        def report():
+            return cancellation.report(held.job, "job-a", now=fixtures.NOW, observed_of=lambda entry:
+                cancellation.observed_from(held.control, entry["attempt"]["attempt_id"]))
+
+        def settled():
+            shown = report()
+            self.assertEqual(shown["shutdown"], "complete", shown)
+            target = next(one for one in shown["targets"] if one["stage_id"] == "job-a/review")
+            self.assertEqual((target["state"], target["runtime"]), ("ceased", "destroyed"))
+            self.assertIn(target["cleanup"], ("retained", "complete"))
+            self.assertEqual(scheduler.allocation_of(held.job, held.review)["allocation_state"], "released")
+            self.assertEqual(attempts.attempt_runtime_of(held.control, held.review)["execution_runtime"], "destroyed")
+            self.assertEqual(self.held_rows(held.job), [row])
+            recorded = ending.ending_of(held.job, "job-a/review", row["episode"])
+            self.assertEqual(recorded["intent"], intent)
+            self.assertIsNone(recorded["settlement"])
+            self.assertNotIn(("job-a/review", row["episode"]),
+                             [(one["stage_id"], one["episode"]) for one in ending.pending_endings(held.job)])
+            stage, _ = self.view(held)
+            self.assertEqual(stage["state"], "cancelled")
+            self.assertEqual(self.operations(held.job, native_handoffs.ANSWER_KIND), 0)
+            return shown
+        for _ in range(4):
+            tick(held.job, held.composed, now=fixtures.NOW)
+        before = settled()
+        for _ in range(2):
+            spoken = tick(held.job, held.composed, now=fixtures.NOW)["spoken"]
+            self.assertNotIn(held.review, [one.get("attempt_id") for one in spoken])
+        self.reconnected(held)
+        for _ in range(2):
+            spoken = tick(held.job, held.composed, now=fixtures.NOW)["spoken"]
+            self.assertNotIn(held.review, [one.get("attempt_id") for one in spoken])
+        self.assertEqual(settled(), before)

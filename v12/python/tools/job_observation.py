@@ -5,7 +5,7 @@ import math
 import shlex
 
 UNKNOWN = "unknown"
-TERMINAL_STATES = ("changes-requested", "completed", "exceptional")
+TERMINAL_STATES = ("changes-requested", "completed", "exceptional", "cancelled")
 OPERATOR_ACTION_STATES = ("changes-requested",)
 HELD_STATES = ("blocked", "queued")
 STALE_SECONDS = 15.0
@@ -25,7 +25,8 @@ def observation_age(observed_at, now):
 
 _STATUS_STAGE_STATES = ("blocked", "queued", "offered", "claimed", "starting",
                         "waiting", "running", "reviewing", "integrating", "answering",
-                        "changes-requested", "completed", "exceptional", "awaiting-answer", "answered")
+                        "changes-requested", "completed", "exceptional", "cancelled",
+                        "awaiting-answer", "answered")
 _STATUS_ADAPTER_CODES = ("declaration-set-invalid", "declaration-name-unsupported",
                          "role-output-missing", "other-role-output-required")
 _STATUS_FAULT_CODES = ("agent", "answer", "entitlement", "exchange", "input",
@@ -1603,7 +1604,8 @@ def _attempts(stage, job):
 _POSITIONS = {"offered": "admitted", "claimed": "admitted", "starting": "admitted", "waiting": "admitted",
               "running": "in progress", "reviewing": "in progress", "integrating": "in progress", "answering": "in progress",
               "awaiting-answer": "waiting for an answer", "answered": "answered — held",
-              "changes-requested": "changes requested", "completed": "done", "exceptional": "failed"}
+              "changes-requested": "changes requested", "completed": "done", "exceptional": "failed",
+              "cancelled": "cancelled"}
 
 
 def _position(stage, held):
