@@ -392,8 +392,13 @@ class ProviderChecks(unittest.TestCase):
         self.assertNotEqual(checks.classify('claude', 'live', sample([event()], code=1)), 'ok')
         failed = dict(terminal, subtype='error_during_execution', is_error=True, result='authentication failed')
         self.assertEqual(checks.classify('claude', 'live', sample([event()], end=failed)), 'authentication-error')
-        missing = {'type':'rate_limit_event','session_id':'one','rate_limit_info':{'unifiedWindows':{'five_hour':{'utilization':.1}}}}
-        self.assertIsNone(quota([missing])['session']['remaining'])
+        # Current CLIs report utilization per window under unifiedWindows (observed 2026-12-12).
+        unified = {'type':'rate_limit_event','session_id':'one','rate_limit_info':{'status':'allowed','rateLimitType':'five_hour','resetsAt':2000000000,
+                   'unifiedWindows':{'five_hour':{'utilization':.1,'resetsAt':2000000000},'seven_day':{'utilization':.4,'resetsAt':2000003600},'other':{'utilization':.9}}}}
+        windows = quota([unified])
+        self.assertEqual((windows['session']['remaining'], windows['weekly']['remaining']), (90.0, 60.0))
+        bad = {'type':'rate_limit_event','session_id':'one','rate_limit_info':{'unifiedWindows':{'seven_day':{'utilization':'bad'}}}}
+        self.assertIsNone(quota([bad])['weekly']['remaining'])
 
     def test_compact_partial_missing_and_stale_usage_rendering(self):
         result = {'rateLimits': {'secondary': {'usedPercent': 52, 'windowDurationMins': 10080, 'resetsAt': 2000000000}}}

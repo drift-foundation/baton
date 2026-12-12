@@ -280,18 +280,24 @@ def claude_allowance(result, observed):
         info = event.get('rate_limit_info')
         if not isinstance(info, dict):
             continue
-        kind = info.get('rateLimitType')
-        if kind not in ('five_hour', 'seven_day'):
-            continue
-        position = 'primary' if kind == 'five_hour' else 'secondary'
-        used = info.get('utilization')
-        valid = type(used) in (int, float) and 0 <= used <= 1
-        window = {'usedPercent': used * 100 if valid else None,
-                  'windowDurationMins': 300 if kind == 'five_hour' else 10080,
-                  'resetsAt': info.get('resetsAt')}
-        if position in bucket and bucket[position] != window:
-            conflicts.add(position)
-        bucket[position] = window
+        # Current CLIs report every window under unifiedWindows; older ones one window per event.
+        unified = info.get('unifiedWindows')
+        if isinstance(unified, dict):
+            entries = [(kind, value) for kind, value in unified.items() if isinstance(value, dict)]
+        else:
+            entries = [(info.get('rateLimitType'), info)]
+        for kind, entry in entries:
+            if kind not in ('five_hour', 'seven_day'):
+                continue
+            position = 'primary' if kind == 'five_hour' else 'secondary'
+            used = entry.get('utilization')
+            valid = type(used) in (int, float) and 0 <= used <= 1
+            window = {'usedPercent': used * 100 if valid else None,
+                      'windowDurationMins': 300 if kind == 'five_hour' else 10080,
+                      'resetsAt': entry.get('resetsAt')}
+            if position in bucket and bucket[position] != window:
+                conflicts.add(position)
+            bucket[position] = window
     for position in conflicts:
         bucket.pop(position, None)
     return allowance({'rateLimits': bucket}, observed)
