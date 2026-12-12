@@ -243,6 +243,45 @@ _HELD_REASONS = {"rejected": "a rejected checkpoint is a decision about the "
                              "Work and not a round to schedule"}
 
 
+def held_account(answered):
+    """02K: WHY A COMPOSED ENDING HELD, as category, code and detail, or `None`.
+
+    A held ending settles nothing and its obligation stays owed, so the reason
+    is the only account an operator has of why the stage has not ended. Every
+    held shape this module, the attribution owner and the stage composition
+    return is classified here in ONE place: an evidence refusal keeps its own
+    refusal category and code; the others are named by the member that says
+    why. An answer that delivered an owner item (review uncertainty) is an
+    escalation with its own durable record and is not reported as a hold.
+    """
+    if type(answered) is not dict:
+        return None
+    if answered.get("outcome") != "held" and answered.get("cleaned_up") is not False:
+        return None
+    if answered.get("owner_item") is not None:
+        return None
+    detail = answered.get("held_reason") or answered.get("reason") or "the ending did not finish"
+    refusal = answered.get("held_refusal")
+    if type(refusal) is dict and refusal.get("detail"):
+        # The refusal itself; the review report sentence travels separately.
+        detail = refusal["detail"]
+    if type(refusal) is dict:
+        category, code = refusal.get("category"), refusal.get("code")
+    elif type(answered.get("model_attribution")) is dict and answered.get("outcome") == "held":
+        category, code = "attribution", answered["model_attribution"].get("cause") or detail
+        detail = code
+    elif answered.get("uncertainty") is not None:
+        category, code = "uncertainty", "owner-routing"
+    elif answered.get("cleaned_up") is False and detail == "runtime cleanup has not positively settled":
+        category, code = "cleanup", "unsettled"
+    elif answered.get("verdict") in _HELD_REASONS:
+        category, code = "verdict", answered["verdict"]
+    else:
+        category, code = "held", str(answered.get("reason") or "ending-held")
+    return {"category": str(category), "code": str(code), "detail": str(detail),
+            "attempt_id": answered.get("attempt_id")}
+
+
 def _refuse(message, *, category="refused", code="precondition"):
     raise ContractRefusal(category, code, message)
 
@@ -1841,6 +1880,9 @@ def end_response_from_result(control, port, adapter, *, attachment_id,
                 "receipt_digest": receipt.get("receipt_digest"),
                 "artifacts": sorted(one["artifact_id"] for one in held),
                 "retention": decided["disposition"], "outcome": "held",
+                "held_refusal": {"category": refusal.category,
+                                 "code": refusal.code,
+                                 "detail": str(refusal)},
                 "held_reason": f"the handoff response evidence is not one this "
                                f"manager can settle: "
                                f"{refusal.category}/{refusal.code} -- "
@@ -1998,6 +2040,17 @@ def _ended_review(control, port, adapter, *, attachment_id, disposition,
     report_sentence = review_report_sentence(report_observation)
     verdict = None
     try:
+        # 02K: A RECORDED ATTRIBUTION HOLD IS ANSWERED FIRST on a historical
+        # re-entry, so the recorded reason does not change into a historical
+        # custody refusal once an owner settlement retired the runtime.
+        from ..worker_manager import model_attribution
+        attribution_hold = (model_attribution.held(model_attribution.assessment_of(control, attempt_id))
+                            if historical else None)
+        if attribution_hold is not None:
+            attribution_hold["review_report"] = report_observation
+            if report_sentence:
+                attribution_hold["held_reason"] = attribution_hold.get("held_reason", attribution_hold.get("cause", "attribution hold")) + "; " + report_sentence
+            return attribution_hold
         if historical:
             # The owner proves the ended verdict and positive cleanup below.
             # Read custody and compare replay operands before asking it; none
@@ -2055,6 +2108,9 @@ def _ended_review(control, port, adapter, *, attachment_id, disposition,
                 "artifacts": sorted(one["artifact_id"] for one in held),
                 "retention": decided["disposition"], "outcome": "held",
                 "review_report": report_observation,
+                "held_refusal": {"category": refusal.category,
+                                 "code": refusal.code,
+                                 "detail": str(refusal)},
                 "held_reason": (report_sentence + "; " if report_sentence else "") + f"the checkpoint's review evidence is not one "
                                f"this manager can settle: "
                                f"{refusal.category}/{refusal.code} -- "

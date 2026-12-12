@@ -2132,8 +2132,23 @@ class StageComposition:
         if answered.get("uncertainty") is not None:
             from baton_v12.job_manager import review_uncertainty
             routing = deployment.authority.native_routing()
-            if routing is None or routing["reviewer"] != assignment["participant"]:
-                return dict(answered, owner_item=None, held_reason="review uncertainty requires configured native decision routing for this reviewer")
+            # 02K: THE ITEM IS ADDRESSED TO THE DECISION RECIPIENT, NOT TO THE
+            # ROUTING REVIEWER. 02J's rule is that a message runs as, and goes
+            # to, the participant it is addressed to; an uncertainty item is
+            # addressed to `decision_recipient` and `review_uncertainty.deliver`
+            # uses no reviewer session at all. Requiring the final reviewer to
+            # be `routing["reviewer"]` held every uncertainty from a pooled
+            # reviewer that was not the one configured to answer questions.
+            # What still holds, and says so: no routing configured, or a
+            # recipient who is the reviewer itself (not an independent owner).
+            if routing is None:
+                return dict(answered, owner_item=None,
+                            held_refusal={"category": "policy", "code": "routing"},
+                            held_reason="review uncertainty requires configured native decision routing; none is configured")
+            if routing["decision_recipient"] == assignment["participant"]:
+                return dict(answered, owner_item=None,
+                            held_refusal={"category": "policy", "code": "routing"},
+                            held_reason=f"review uncertainty is delivered to the configured decision recipient {routing['decision_recipient']!r}, which is this reviewer itself; an owner decision needs a distinct recipient")
             item = review_uncertainty.deliver(deployment.jobs, deployment.control,
                 stage=stage, attachment_id=prepared["attachment_id"],
                 destination=routing["decision_recipient"],

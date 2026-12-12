@@ -12843,8 +12843,11 @@ class TheFAILEDReviewSettlesDurablyOverTheRuntimeWorld(
         }
 
     def deferrals(self, held):
+        # 02K: a HELD ending is now recorded on the deferral axis (category
+        # `held`); it is the hold's visible reason, not a refused act, so it
+        # is not what these assertions are about.
         return [tuple(one) for one in held.job._connection.execute(
-            "SELECT act, category, code, message FROM deferrals")]
+            "SELECT act, category, code, message FROM deferrals WHERE category != 'held'")]
 
     # -- the scenario --------------------------------------------------------
 
@@ -13816,11 +13819,178 @@ class APublicationWorkerIsAConfiguredRoleInItsOwnLane(StageCase):
         self.assertIn("launches the 'implementation' role", caught.message)
 
 
+class ACleanupOnlyHoldCompletesAfterOwnerSettlement(ComposedOneJobCase):
+    """02K item 1. A review whose verdict is recorded and whose ONLY blocker
+    is runtime cleanup is held (`cleanup/unsettled`), recorded and shown. The
+    owner's settle-attempt removes that blocker, and the next `conclude`
+    finishes the ending with the reviewer's verdict intact -- it is never
+    closed, failed or relabelled by the settlement."""
+    REPORT = TheComposedJobTraversesReviewAndAcceptance.REPORT
+    reviewed = TheComposedJobTraversesReviewAndAcceptance.reviewed
+    tick = TheComposedJobTraversesReviewAndAcceptance.tick
+
+    def held_on_cleanup(self, verdict):
+        from baton_v12.job_manager import review_driver
+        held = self.reviewed(verdict=verdict)
+        with mock.patch.object(review_driver, "authorize_cleanup",
+                               return_value={"state": "present", "cleanup": "pending"}):
+            for _ in range(3):
+                self.tick(held)
+        rows = [tuple(one) for one in held.job._connection.execute(
+            "SELECT attempt_id, category, code FROM deferrals WHERE act = 'conclude'")]
+        self.assertEqual(rows, [(held.review, "held", "cleanup/unsettled")])
+        self.assertNotIn(self.states(held.job, held.composed)["review"], ("completed", "exceptional"))
+        return held
+
+    def settle(self, held):
+        from baton_v12.job_manager import owner_settlement
+        real_engine = type(self.engine).__call__
+
+        def filtered(engine, argv, **kwargs):
+            if argv[1] == "ps" and any(str(word).startswith("name=") for word in argv):
+                return engine.answer(stdout="")
+            return real_engine(engine, argv, **kwargs)
+        with mock.patch.object(type(self.engine), "__call__", filtered):
+            operands = {"job_id": "job-a", "phase": "review", "attempt_id": held.review,
+                        "operation_id": "settle-cleanup-hold"}
+            return owner_settlement.settle(held.job, held.control, held.composed, operands,
+                                           {"participant": "baton.slaw"}, {"fixture": "02K"})
+
+    def finish(self, held):
+        from baton_v12.job_manager import ending
+        answered = self.settle(held)
+        if "outcome" in answered["ending"]:
+            self.assertEqual(answered["ending"]["outcome"], held.expected)
+            self.assertIsNotNone(answered["ending"]["verdict_id"])
+        else:
+            # The cleanup settled; the correction opens on the next ticks.
+            self.assertTrue(answered["ending"]["concluding"])
+        for _ in range(4):
+            self.tick(held)
+        [stage] = [one for one in held.job._connection.execute(
+            "SELECT episode FROM episodes WHERE stage_id = 'job-a/review' ORDER BY episode LIMIT 1")]
+        settled = ending.ending_of(held.job, "job-a/review", stage[0])["settlement"]
+        self.assertIsNotNone(settled)
+        self.assertEqual(list(held.job._connection.execute(
+            "SELECT * FROM deferrals WHERE act = 'conclude' AND category = 'held'")), [])
+        return settled
+
+    def test_an_accepted_review_held_only_on_cleanup_completes_accepted(self):
+        held = self.held_on_cleanup("accepted")
+        held.expected = "accepted"
+        settled = self.finish(held)
+        self.assertEqual(settled["evidence"]["outcome"], "accepted")
+        self.assertIsNotNone(settled["evidence"]["verdict_id"])
+        self.assertEqual(self.states(held.job, held.composed)["review"], "completed")
+
+    def test_a_changes_requested_review_held_only_on_cleanup_completes_as_a_correction(self):
+        held = self.held_on_cleanup("changes-requested")
+        held.expected = "correction"
+        settled = self.finish(held)
+        self.assertEqual(settled["evidence"]["outcome"], "correction")
+        self.assertIsNotNone(settled["evidence"]["verdict_id"])
+
+
+class ACleanupHoldWhoseConcludeRefusesIsSettledOrdinarily(ACleanupOnlyHoldCompletesAfterOwnerSettlement):
+    """02K review F1: the settlement re-runs `conclude`; the runtime is then
+    destroyed with retained cleanup, but `conclude` refuses for a reason that
+    is NOT the scheduler wait. No shortcut receipt: the ordinary retained-
+    custody settlement runs and releases custody and capacity."""
+    test_an_accepted_review_held_only_on_cleanup_completes_accepted = None
+    test_a_changes_requested_review_held_only_on_cleanup_completes_as_a_correction = None
+
+    def test_the_ordinary_settlement_releases_custody_and_allocation(self):
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import attempts
+        held = self.held_on_cleanup("accepted")
+        real = held.composed.conclude
+
+        def refusing(stage, job):
+            real(stage, job)
+            # A later step refused AFTER the allocation was released: no
+            # capacity wait, so the shortcut must not be taken.
+            scheduler.release(held.job, held.review, "cleanup-retained")
+            raise ContractRefusal("refused", "precondition", "simulated: a later step refused")
+        with mock.patch.object(held.composed, "conclude", side_effect=refusing):
+            answered = self.settle(held)
+        self.assertNotIn("ending", answered)
+        self.assertEqual(answered["allocation"]["allocation_state"], "released")
+        self.assertEqual(scheduler.allocation_of(held.job, held.review)["allocation_state"], "released")
+        runtime = attempts.attempt_runtime_of(held.control, held.review)
+        self.assertEqual((runtime["execution_runtime"], runtime["cleanup"]), ("destroyed", "retained"))
+        self.assertIn(held.review, __import__("baton_v12.job_manager.owner_settlement", fromlist=["x"]).cessation_proofs(held.job))
+
+
+class TheCapacityWaitIsDecidedOnStateNotWording(ACleanupOnlyHoldCompletesAfterOwnerSettlement):
+    """02K item 1 (owner-approved): the scheduler wait is recognised by state
+    -- runtime destroyed with positive cleanup, allocation still held, no
+    release blocker -- so a reworded refusal still takes the shortcut and the
+    correction opens on the next ticks."""
+    test_an_accepted_review_held_only_on_cleanup_completes_accepted = None
+    test_a_changes_requested_review_held_only_on_cleanup_completes_as_a_correction = None
+
+    def test_a_reworded_capacity_wait_still_completes_as_a_correction(self):
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import ending
+        held = self.held_on_cleanup("changes-requested")
+        real = held.composed.conclude
+
+        def reworded(stage, job):
+            try:
+                return real(stage, job)
+            except ContractRefusal as refusal:
+                raise ContractRefusal(refusal.category, refusal.code, "reworded: waiting for capacity")
+        with mock.patch.object(held.composed, "conclude", side_effect=reworded):
+            answered = self.settle(held)
+        self.assertEqual(set(answered["ending"]), {"concluding", "pending"})
+        self.assertIs(answered["ending"]["concluding"], True)
+        self.assertIn("reworded", answered["ending"]["pending"])
+        for _ in range(4):
+            self.tick(held)
+        settled = ending.ending_of(held.job, "job-a/review", 1)["settlement"]
+        self.assertEqual(settled["evidence"]["outcome"], "correction")
+        self.assertIsNotNone(settled["evidence"]["verdict_id"])
+
+
+class ARejectedVerdictHoldIsAnOwnerDecision(ACleanupOnlyHoldCompletesAfterOwnerSettlement):
+    """02K item 3: a `rejected` verdict holds; the verdict stays recorded and
+    visible in status, the Job is DECISION, and the owner's settlement neither
+    finishes, closes nor relabels the ending."""
+    test_an_accepted_review_held_only_on_cleanup_completes_accepted = None
+    test_a_changes_requested_review_held_only_on_cleanup_completes_as_a_correction = None
+
+    def test_the_rejected_verdict_stays_visible_and_the_job_is_decision(self):
+        from baton_v12.job_manager import ending, status
+        from tests.job_manager import fixtures
+        from tools import job_observation
+        held = self.reviewed(verdict="rejected")
+        for _ in range(3):
+            self.tick(held)
+        rows = [tuple(one) for one in held.job._connection.execute(
+            "SELECT attempt_id, category, code FROM deferrals WHERE act = 'conclude'")]
+        self.assertEqual(rows, [(held.review, "held", "verdict/rejected")])
+        document = status(held.job, held.composed, observed_at=fixtures.NOW)
+        [job] = document["jobs"]
+        view = job_observation.job_view({"observed_at": fixtures.NOW}, job)
+        self.assertEqual(view["headline"], "DECISION")
+        self.assertIn("reviewer verdict rejected is recorded; owner decides", view["headline_reason"])
+        stage = next(one for one in job["stages"] if one["stage_id"] == "job-a/review")
+        answered = self.settle(held)
+        self.assertNotIn("ending", answered)
+        for _ in range(3):
+            self.tick(held)
+        self.assertIsNone(ending.ending_of(held.job, "job-a/review", stage["episode"])["settlement"])
+        self.assertNotEqual(self.states(held.job, held.composed)["review"], "exceptional")
+        self.assertEqual([one[2] for one in held.job._connection.execute(
+            "SELECT attempt_id, category, code FROM deferrals WHERE act = 'conclude'")], ["verdict/rejected"])
+
+
 class OrdinaryReviewUncertainty(ComposedOneJobCase):
     """Real worker/manager/custody/Job owner queue; simulated provider/engine."""
     tick = TheComposedJobTraversesReviewAndAcceptance.tick
 
-    def uncertain(self, *, routed=True, mixed=False):
+    def uncertain(self, *, routed=True, mixed=False, reviewer="baton.reviewer"):
         from baton_v12.authority import Authority
         from baton_v12.authority.messages import ROUTING_SCHEMA
         held = self.implemented()
@@ -13828,7 +13998,7 @@ class OrdinaryReviewUncertainty(ComposedOneJobCase):
             authority = Authority.open(self.authority_path, expected_authority_uuid=self.config["authority_uuid"])
             try:
                 authority.set_policy("native_handoff_routing", {"schema": ROUTING_SCHEMA,
-                    "reviewer": "baton.reviewer", "decision_recipient": "baton.slaw"})
+                    "reviewer": reviewer, "decision_recipient": "baton.slaw"})
             finally:
                 authority.dispose()
         self.drive(held.job, held.composed, "review", "waiting")
@@ -13881,12 +14051,30 @@ class OrdinaryReviewUncertainty(ComposedOneJobCase):
             "--authority-uuid", self.config["authority_uuid"]], stream=stream), 0)
         self.assertEqual(json.loads(stream.getvalue())["items"], [item])
 
+    def test_a_pooled_reviewer_that_is_not_the_routing_reviewer_still_delivers(self):
+        """02K item 4: the item is addressed to the decision recipient, so a
+        final reviewer other than the routing (question-answering) reviewer
+        -- the normal case with pooled reviewers -- delivers it too."""
+        from baton_v12.job_manager import review_uncertainty
+        held = self.uncertain(reviewer="baton.another-reviewer")
+        for _ in range(3):
+            self.tick(held)
+        [item] = review_uncertainty.items_of(held.job)
+        self.assertEqual(item["destination"], "baton.slaw")
+        self.assertEqual(item["evidence"]["attempt_id"], held.review)
+        self.assertIsNone(item["verdict"])
+        self.assertNotEqual(self.states(held.job, held.composed)["review"], "completed")
+
     def test_unconfigured_owner_is_held_without_fabricated_delivery(self):
         from baton_v12.job_manager import review_uncertainty
         held = self.uncertain(routed=False)
         for _ in range(3):
             self.tick(held)
         self.assertEqual(review_uncertainty.items_of(held.job), [])
+        # 02K: the hold is recorded, with its reason, on the deferral axis.
+        rows = [tuple(one) for one in held.job._connection.execute(
+            "SELECT attempt_id, category, code FROM deferrals WHERE act = 'conclude'")]
+        self.assertEqual(rows, [(held.review, "held", "policy/routing")])
         self.assertNotEqual(self.states(held.job, held.composed)["review"], "completed")
 
     def test_malformed_mixed_report_neither_accepts_nor_invents_uncertainty(self):

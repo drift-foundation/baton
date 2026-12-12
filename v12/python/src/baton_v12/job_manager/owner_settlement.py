@@ -35,6 +35,10 @@ def cessation_proofs(store):
     proofs = {}
     for row in rows:
         result = json.loads(row['result'])
+        if 'cleanup' not in result:
+            # 02K: a settlement that finished a cleanup-only held ending
+            # through its own conclude retained no custody of its own.
+            continue
         cleanup = result['cleanup']
         allocation = result['allocation']
         token = cleanup['token']
@@ -100,8 +104,15 @@ def settle(store, control, operations, operands, actor, binding):
     signature = job_signature(KIND, given)
     found, result = replay(store, operands, actor, binding)
     if found:
+        _clear_settled_hold(store, result)
         return result
     stage, allocation = select(store, operands)
+    finished = _finish_cleanup_hold(store, control, operations, stage)
+    if finished is not None:
+        result = dict(given, operation_id=operation, job_id=stage['job_id'], work_id=stage['work_id'],
+                      stage_id=stage['stage_id'], episode=stage['episode'], attempt_id=stage['attempt_id'],
+                      ending=finished, recorded_at=store._now())
+        return store.transact(operation, KIND, signature, lambda _: result)
     intent = dict(given, stage=stage, allocation=allocation)
     store.transact(operation + ':intent', KIND + '.intent', job_signature(KIND + '.intent', given), lambda _: intent)
     scheduler.hold_settlement(store, stage['attempt_id'])
@@ -125,7 +136,85 @@ def settle(store, control, operations, operands, actor, binding):
     authority_ending = operations.release_settled_assignment(current['worker_id'], assignment, operation + ':authority-release')
     scheduler.confirm_settlement(store, stage['attempt_id'], assignment, authority_ending)
     scheduler.release_settled(store, stage['attempt_id'], 'cleanup-retained')
+    _clear_settled_hold(store, stage)
     result = dict(given, operation_id=operation, job_id=stage['job_id'], work_id=stage['work_id'],
                   stage_id=stage['stage_id'], episode=stage['episode'], attempt_id=stage['attempt_id'],
                   cleanup=cleanup, authority_ending=authority_ending, allocation=scheduler.allocation_of(store, stage['attempt_id']), recorded_at=store._now())
     return store.transact(operation, KIND, signature, lambda _: result)
+
+
+
+def _clear_settled_hold(store, stage):
+    """02K: no held reason survives an ending that has settled. Idempotent;
+    asked on the first settlement and on every replay, so a crash between the
+    ending's settlement and the reason's removal leaves nothing stale. A hold
+    that settlement does not remove (anything but runtime cleanup) stays
+    recorded and DECISION until the owner's explicit start-phase or
+    cancel-job; a cleanup-only hold is finished by the next `conclude`."""
+    from . import ending, manager
+    registered = ending.ending_of(store, stage['stage_id'], stage['episode'])
+    if registered is not None and registered['settlement'] is not None:
+        manager._resolve(store, {'stage_id': stage['stage_id'], 'episode': stage['episode'], 'act': 'conclude'})
+
+
+def _finish_cleanup_hold(store, control, operations, stage):
+    """02K item 1: a held ending whose ONLY blocker is runtime cleanup.
+
+    The verdict (or answer) is already recorded; what the owner's settlement
+    removes is the cleanup. So the settlement first asks the ending's own
+    `conclude` again -- the accepted cleanup, gate discharge and routing, with
+    the reviewer's verdict intact -- and records that it finished. If the
+    cleanup still cannot settle, nothing is answered here and the ordinary
+    retained-custody settlement below proceeds; the hold stays recorded and
+    DECISION. Any other hold is never finished, closed or relabelled here.
+    """
+    from . import ending, manager
+    from ..contracts import ContractRefusal
+    held = next((row for row in (held_rows(store, stage)) if row['code'].startswith('cleanup/')), None)
+    if held is None:
+        return None
+    try:
+        operations.conclude(stage, submission.job_of(store, stage['job_id']))
+    except ContractRefusal as refusal:
+        # The cleanup may have settled and a LATER step of the same ending be
+        # waiting on the scheduler (a correction round opens only after the
+        # reviewer's capacity is released); the manager's next ticks finish
+        # it, so the owner's retained-custody settlement must not run over a
+        # runtime the ending itself already cleaned up.
+        from ..worker_manager import attempts
+        runtime = attempts.attempt_runtime_of(control, stage['attempt_id'])
+        # ONLY the scheduler wait: the ending's own cleanup committed and the
+        # correction round waits for the reviewer's capacity, which the
+        # ending's own release returns on the next ticks. `retained` is the
+        # retention policy's positive cleanup (artifacts kept, runtime
+        # absent), the value the ending's own `authorize_cleanup` commits.
+        # Every other refusal falls through to the ordinary retained-custody
+        # settlement, which releases custody, the assignment and capacity.
+        if (runtime['execution_runtime'] == 'destroyed' and runtime['cleanup'] in ('retained', 'complete')
+                and _scheduler_wait(store, stage)):
+            return {'concluding': True, 'pending': str(refusal)[:2000]}
+        return None
+    registered = ending.ending_of(store, stage['stage_id'], stage['episode'])
+    if registered is None or registered['settlement'] is None:
+        return None
+    manager._resolve(store, {'stage_id': stage['stage_id'], 'episode': stage['episode'], 'act': 'conclude'})
+    return registered['settlement']['evidence']
+
+
+def held_rows(store, stage):
+    """02K: the recorded held-ending reasons of this exact attempt."""
+    from . import manager, projection
+    return [row for row in projection.deferral_of(store, stage['stage_id']) or []
+            if row.get('act') == 'conclude' and row.get('episode') == stage['episode']
+            and row.get('attempt_id') == stage['attempt_id'] and row.get('category') == manager.HELD_CATEGORY]
+
+
+def _scheduler_wait(store, stage):
+    """02K: the state of a correction round waiting for the reviewer's
+    capacity -- decided on state, never on refusal wording: this attempt's
+    allocation is still held and nothing blocks its automatic release, so the
+    manager's next ticks release it and the ending finishes."""
+    from . import episodes, integration_capacity
+    allocation = scheduler.allocation_of(store, stage['attempt_id'])
+    return (allocation is not None and allocation['allocation_state'] in episodes._HOLDING
+            and integration_capacity.release_blocker(store, stage['attempt_id']) is None)

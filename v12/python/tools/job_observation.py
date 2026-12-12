@@ -151,6 +151,11 @@ def decision_actions(job, phases):
         hold = _owner_hold(stage)
         if hold and phase["live_attempt"] and not _owner_decision(stage, job):
             add(identity, hold + "; " + _hold_action(stage), "manager settle-attempt" + common + " --phase " + kind + " --attempt " + shlex.quote(str(stage.get("attempt_id"))) + " --operation <stable-operation-id>")
+        elif phase["live_attempt"] and held_ending(stage):
+            # 02K: A HELD ENDING NAMES ITS REASON AND THE OWNER'S ACTION.
+            add(identity, held_ending(stage) + "; " + _held_ending_action(stage),
+                "manager settle-attempt" + common + " --phase " + kind + " --attempt " + shlex.quote(str(stage.get("attempt_id"))) + " --operation <stable-operation-id>"
+                + ("" if _held_code(stage).startswith("cleanup/") else "; manager start-phase" + common + " --phase " + kind + " --operation <stable-operation-id>"))
         closed = [gate for gate in _rows(stage.get("gates")) if gate.get("open") is False]
         manual = any(gate.get("state") == "manual-control" for gate in closed)
         unselected = (job.get("mode") == "MANUAL" and job.get("lifecycle") == "open"
@@ -646,9 +651,11 @@ def stage_timing(stage, job, observed_at):
                     # figure is frozen and the stage is still open. Said in
                     # words, because a non-terminal state beside a past-tense
                     # label is exactly the pair that invites "so which is it".
+                    blocker = outstanding_refusals(stage)
                     result["duration_note"] = ("provider invocation ended after "
-                                               + _duration(seconds)
-                                               + "; this stage has not ended")
+                                               + _duration(seconds) + "; "
+                                               + ("; ".join(blocker) if blocker
+                                                  else "this stage has not ended"))
             # Once this process ended, its deadline no longer limits the stage.
             provider = {"origin": invocation["started_at"], "deadline_at": invocation["deadline_at"]} if end is None else {}
         except (ValueError, TypeError, OverflowError):
@@ -1198,6 +1205,32 @@ def _recorded_runtime_word(stage):
     return _status_text(axis) if type(axis) is str and axis else "not observed"
 
 
+def _held_code(stage):
+    stage = _mapping(stage)
+    return next((str(row.get("code")) for row in _rows(stage.get("deferral"))
+                 if row.get("outstanding") is True and row.get("attempt_id") == stage.get("attempt_id")
+                 and row.get("act") == "conclude" and row.get("category") == "held"), "")
+
+
+def _held_ending_action(stage):
+    """02K (owner rule 012): a held ending is an owner DECISION. The ending is
+    retried on every tick; what the owner chooses is named, and nothing is
+    closed, failed or relabelled automatically."""
+    code = _held_code(stage)
+    if code.startswith("cleanup/"):
+        return "owner settle-attempt settles the runtime; the ending then completes with its verdict"
+    if code.startswith("verdict/"):
+        return ("reviewer verdict " + code.split("/", 1)[1] + " is recorded; owner decides: settle-attempt then start-phase "
+                "re-runs the phase, or cancel-job closes the Job")
+    return ("owner investigates; the ending is retried each tick; settle-attempt then start-phase re-runs the phase "
+            "(admission gates still apply), or cancel-job closes the Job")
+
+
+def held_ending(stage):
+    """02K: the one-line held-ending blocker of this stage's current attempt, or ""."""
+    return next((one for one in outstanding_refusals(stage) if one.startswith("ending held (")), "")
+
+
 def outstanding_refusals(stage):
     """The published outstanding reasons this stage's CURRENT attempt's owed
     acts did not happen (W197661's deferral axis), as bounded sentences.
@@ -1219,8 +1252,14 @@ def outstanding_refusals(stage):
         act, message = row.get("act"), row.get("message")
         if type(act) is not str or not act or type(message) is not str or not message:
             continue
-        sentences.append(_status_text(act) + " refused: "
-                         + "".join(ch if ch.isprintable() else " " for ch in message[:512]))
+        text = "".join(ch if ch.isprintable() else " " for ch in message[:512])
+        if row.get("category") == "held" and act == "conclude":
+            # 02K: A HELD ENDING IS THE STAGE'S BLOCKER, named as one: the
+            # attempt finished and its ending refused to settle, for this
+            # recorded category/code and detail.
+            sentences.append("ending held (" + _status_text(row.get("code")) + "): " + text)
+            continue
+        sentences.append(_status_text(act) + " refused: " + text)
     return sentences
 
 

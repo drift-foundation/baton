@@ -633,8 +633,45 @@ def pending_endings(store):
     return snapshot_memo(store, "pending_endings", _pending_endings)
 
 
+def superseded_holds(store):
+    """02K review F2: HELD endings an owner start-phase superseded.
+
+    `{(stage_id, episode): owner_operation_id}`. An owner start ends the
+    selected episode and opens its successor; when that episode's ending was
+    HELD (its recorded reason is on the deferral axis, category `held`, for the
+    same attempt), the committed owner start IS the recorded act that
+    supersedes it. Nothing is written or relabelled: the ending intent, the
+    held reason and any verdict stay exactly as they were, as history; the
+    obligation simply is no longer owed, so it is never concluded again and
+    cannot revive beside the new attempt.
+    """
+    import json
+    from . import owner_phase_start
+    from ..records import read_rows
+    try:
+        held = {(row["stage_id"], row["episode"], row["attempt_id"]) for row in read_rows(
+            store._connection, "deferrals", columns=("stage_id", "episode", "attempt_id"),
+            equal=(("act", "conclude"), ("category", "held")))}
+    except Exception:                                        # noqa: BLE001
+        # The deferral axis is evidence and must not take the ending register
+        # down (W197661); unreadable, nothing is treated as superseded.
+        return {}
+    if not held:
+        return {}
+    superseded = {}
+    for row in read_rows(store._connection, "operations", columns=("operation_id", "result"),
+                         equal=(("kind", owner_phase_start.KIND), ("state", "committed"))):
+        result = json.loads(row["result"])
+        for stage_id, prior in (result.get("prior") or {}).items():
+            if type(prior) is dict and (stage_id, prior.get("episode"), prior.get("attempt_id")) in held \
+                    and (result.get("opened") or {}).get(stage_id) is not None:
+                superseded[(stage_id, prior["episode"])] = row["operation_id"]
+    return superseded
+
+
 def _pending_endings(store):
     rows = {one["stage_id"]: one for one in submission.stage_rows(store)}
+    superseded = superseded_holds(store)
     pending = []
     for stage_id in rows:
         for episode in episodes.episodes_of(store, stage_id):
@@ -645,6 +682,8 @@ def _pending_endings(store):
             # enough to skip a stage forever.
             held = _ending_of(store, stage_id, episode["episode"], rows)
             if held is None or held["settlement"] is not None:
+                continue
+            if (stage_id, episode["episode"]) in superseded:
                 continue
             pending.append(held["intent"])
     return pending

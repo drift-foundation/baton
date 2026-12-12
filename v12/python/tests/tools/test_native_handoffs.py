@@ -1220,6 +1220,134 @@ if __name__ == "__main__":  # pragma: no cover
     unittest.main()
 
 
+class AHeldAnswerEndingIsRecordedShownAndStaysDecision(HandoffJobCase):
+    """02K (owner decision 2026-12-11), the answer half. The addressed
+    reviewer answers, and the Authority REFUSES the reply (simulated at the
+    handoff port, the field shape of 02B/00N): `end_response_from_result`
+    returns `held` with cleanup not authorized. Before 02K the reason was only
+    returned, never recorded; status said "this stage has not ended" and every
+    tick replayed the same hold, and the owner's settlement released the
+    runtime but left the ending owed forever.
+
+    Now the reason is durable on the deferral axis (category `held`, the
+    refusal's own category/code, its detail and the exact attempt), status
+    names it as the stage's blocker with the owner's actions, it survives a
+    manager restart, and an owner settlement (replay-safe) does not close,
+    fail or relabel it: the Job stays DECISION until the owner re-runs the
+    phase or closes the Job."""
+
+    REFUSAL = "simulated: the Authority refused this reply"
+
+    def refused(self):
+        from baton_v12.contracts import ContractRefusal
+
+        return mock.patch.object(
+            native_handoffs.HandoffPort, "answer",
+            side_effect=ContractRefusal("refused", "precondition",
+                                        self.REFUSAL))
+
+    def held_rows(self, job):
+        return [dict(one) for one in job._connection.execute(
+            "SELECT stage_id, episode, act, attempt_id, category, code, "
+            "message FROM deferrals WHERE stage_id = 'job-a/review'")]
+
+    def view(self, held):
+        from baton_v12.job_manager import status
+        from tools import job_observation
+
+        document = status(held.job, held.composed, observed_at=fixtures.NOW)
+        [job] = document["jobs"]
+        stage = next(one for one in job["stages"]
+                     if one["stage_id"] == "job-a/review")
+        return stage, job_observation.job_view(
+            {"observed_at": fixtures.NOW}, job)
+
+    def test_the_hold_is_recorded_survives_restart_and_settlement_and_stays_decision(self):
+        from baton_v12.job_manager import ending, owner_settlement
+        from baton_v12.job_manager import sweep as tick
+        from tools import job_observation
+
+        held = self.answered(self.yielded())
+        with self.refused():
+            for _ in range(4):
+                tick(held.job, held.composed, now=fixtures.NOW)
+        # (1) DURABLE: category, code, detail and the exact attempt.
+        [row] = self.held_rows(held.job)
+        self.assertEqual((row["act"], row["attempt_id"], row["category"],
+                          row["code"]),
+                         ("conclude", held.review, "held",
+                          "refused/precondition"))
+        self.assertIn(self.REFUSAL, row["message"])
+        self.assertEqual(len(self.messages()), 1)
+        # AND SHOWN as the stage's blocker, in one line, with the action.
+        stage, view = self.view(held)
+        self.assertTrue(job_observation.held_ending(stage).startswith(
+            "ending held (refused/precondition): "), stage.get("deferral"))
+        text = json.dumps(view)
+        self.assertIn("ending held (refused/precondition)", text)
+        self.assertNotIn("has not ended", text)
+        self.assertIn("settle-attempt", view["headline_reason"])
+        # A MANAGER RESTART: a fresh serving object over the same stores
+        # still holds, still records the same reason, and posts nothing.
+        self.reconnected(held)
+        with self.refused():
+            for _ in range(3):
+                tick(held.job, held.composed, now=fixtures.NOW)
+        self.assertEqual(self.held_rows(held.job), [row])
+        self.assertEqual(len(self.messages()), 1)
+        registered = ending.ending_of(held.job, "job-a/review",
+                                      row["episode"])
+        self.assertIsNone(registered["settlement"])
+        # (2) THE OWNER CLOSES IT, visibly and replay-safely. The fixture
+        # engine runs no custody-helper containers; honor Docker's name
+        # filter instead of listing the execution as a helper, exactly as
+        # `test_owner_phase_start.stopped_field` does.
+        real_engine = type(self.engine).__call__
+
+        def filtered(engine, argv, **kwargs):
+            if argv[1] == "ps" and any(str(word).startswith("name=")
+                                       for word in argv):
+                return engine.answer(stdout="")
+            return real_engine(engine, argv, **kwargs)
+        self.enterContext(mock.patch.object(type(self.engine), "__call__",
+                                            filtered))
+        operands = {"job_id": "job-a", "phase": "review",
+                    "attempt_id": held.review,
+                    "operation_id": "close-held-answer"}
+        actor = {"participant": OWNER}
+        binding = {"runtime_digest": "sha256:" + "0" * 64}
+        settled = owner_settlement.settle(held.job, held.control,
+                                          held.composed, operands, actor,
+                                          binding)
+        self.assertEqual(owner_settlement.settle(
+            held.job, held.control, held.composed, operands, actor, binding),
+            settled)
+        self.assertEqual(settled["allocation"]["allocation_state"],
+                         "released")
+        # (2) SETTLEMENT DOES NOT REMOVE THIS BLOCKER, so nothing is closed,
+        # failed or relabelled: the ending stays owed, the reason stays
+        # recorded and the Job stays DECISION for the owner's explicit choice.
+        with self.refused():
+            for _ in range(3):
+                tick(held.job, held.composed, now=fixtures.NOW)
+        self.assertIsNone(ending.ending_of(held.job, "job-a/review",
+                                           row["episode"])["settlement"])
+        self.assertEqual([(one["attempt_id"], one["code"])
+                          for one in self.held_rows(held.job)],
+                         [(held.review, "refused/precondition")])
+        self.assertEqual(len(self.messages()), 1)
+        self.assertEqual(self.operations(held.job,
+                                         native_handoffs.ANSWER_KIND), 0)
+        states = self.states(held.job, held.composed)
+        self.assertNotEqual(states["review"], "exceptional")
+        stage, view = self.view(held)
+        self.assertEqual(view["headline"], "DECISION")
+        self.assertIn("ending held (refused/precondition)",
+                      view["headline_reason"])
+        self.assertIn("start-phase", view["headline_reason"])
+        self.assertIn("cancel-job", view["headline_reason"])
+
+
 class ResponseCustody(unittest.TestCase):
     def test_attachment_bytes_are_checked_again_at_freeze(self):
         from pathlib import Path

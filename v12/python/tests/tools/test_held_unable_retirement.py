@@ -74,7 +74,7 @@ class HeldUnableRetirement(unittest.TestCase):
             retained.scenario(case, owner_settled=True)
         self.assertTrue(rolled)
 
-    def test_e20a2225_auth_failure_settlement_then_fresh_review(self):
+    def held_review_fixture(self):
         class Fixture(starts.OwnerPhaseStart, providers.SelectedBase):
             def turn(self, control, role, *args, **kwargs):
                 self.current_role = role
@@ -90,6 +90,10 @@ class HeldUnableRetirement(unittest.TestCase):
         c = Fixture('test_standalone_implementation_settlement')
         self.addCleanup(c.doCleanups)
         c.setUp()
+        return c
+
+    def test_e20a2225_auth_failure_settlement_then_fresh_review(self):
+        c = self.held_review_fixture()
         original = c.provider
         def failed_provider(**kwargs):
             run = original(**kwargs)
@@ -148,3 +152,96 @@ class HeldUnableRetirement(unittest.TestCase):
         self.assertEqual(model_attribution.assessment_of(c.control, fresh['attempt_id'])['outcome'], 'matched')
         completed = status(c.job, c.ops, observed_at=fixtures.NOW)['jobs'][0]
         self.assertNotEqual(job_observation.job_view({'observed_at': fixtures.NOW}, completed)['headline'], 'DECISION NEEDED')
+
+    def test_02k_held_final_review_ending_is_recorded_shown_and_stays_decision(self):
+        """02K (owner decision 2026-12-11), the final-review half: a review
+        whose frozen result carries no model attribution holds its ending
+        (`model-attribution-missing`). The reason is durable with its category,
+        code, detail and attempt; status names it; a manager restart keeps
+        it; the owner's settle-attempt (replay-safe) does not close or fail
+        it, the Job stays DECISION, and the owner's start-phase re-runs it."""
+        from baton_v12.job_manager import ending, sweep
+        c = self.held_review_fixture()
+        original = c.provider
+        def failed_provider(**kwargs):
+            run = original(**kwargs)
+            def invoke(argv, **options):
+                if argv[0] == 'claude' and '--version' not in argv and c.current_role == 'review':
+                    os.write(options['stderr'], b'HTTP 401 authentication failed (simulated)\n')
+                    return subprocess.CompletedProcess(argv, 1)
+                return run(argv, **options)
+            return invoke
+        with mock.patch.object(c, 'provider', failed_provider):
+            old = c.stopped_field()
+        self.assertEqual(model_attribution.assessment_of(c.control, old)['cause'], 'model-attribution-missing')
+        c.reconnect()
+        for _ in range(3):
+            sweep(c.job, c.ops, now=fixtures.NOW)
+        def rows():
+            return [dict(one) for one in c.job._connection.execute(
+                "SELECT episode, act, attempt_id, category, code, message FROM deferrals WHERE stage_id = 'job-a/review'")]
+        [row] = rows()
+        self.assertEqual((row['act'], row['attempt_id'], row['category'], row['code']),
+                         ('conclude', old, 'held', 'attribution/model-attribution-missing'))
+        self.assertIn('model-attribution-missing', row['message'])
+        view = status(c.job, c.ops, observed_at=fixtures.NOW)['jobs'][0]
+        stage = next(one for one in view['stages'] if one['stage_id'] == 'job-a/review')
+        self.assertTrue(job_observation.held_ending(stage).startswith('ending held (attribution/model-attribution-missing): '))
+        # A manager restart over the same stores keeps the same recorded reason.
+        c.ops.close()
+        c.reconnect()
+        for _ in range(3):
+            sweep(c.job, c.ops, now=fixtures.NOW)
+        self.assertEqual(rows(), [row])
+        self.assertIsNone(ending.ending_of(c.job, 'job-a/review', row['episode'])['settlement'])
+        c.ops.close()
+        settlement = c.settle_exact(old)
+        self.assertEqual(c.settle_exact(old), settlement)
+        self.assertEqual(settlement['allocation']['allocation_state'], 'released')
+        c.reconnect()
+        for _ in range(3):
+            sweep(c.job, c.ops, now=fixtures.NOW)
+        # Settlement does not remove an attribution hold: still recorded, not
+        # failed, and DECISION until the owner's explicit start-phase.
+        self.assertEqual(rows(), [row])
+        view = status(c.job, c.ops, observed_at=fixtures.NOW)['jobs'][0]
+        stage = next(one for one in view['stages'] if one['stage_id'] == 'job-a/review')
+        self.assertNotEqual(stage['state'], 'exceptional')
+        shown = job_observation.job_view({'observed_at': fixtures.NOW}, view)
+        self.assertEqual(shown['headline'], 'DECISION')
+        self.assertIn('start-phase', shown['headline_reason'])
+        # The held ending IS owed before the owner's start (the negative
+        # control for the supersession asserted below).
+        self.assertIn(('job-a/review', row['episode']),
+                      [(one['stage_id'], one['episode']) for one in ending.pending_endings(c.job)])
+        c.ops.close()
+        fresh = c.select('review', 'rerun-held-review')
+        self.assertNotEqual(fresh['attempt_id'], old)
+        self.assertIsNone(model_attribution._read(c.control, 'provider.attribution-ending', old))
+        self.assertEqual(c.select('review', 'rerun-held-review'), fresh)
+        # 02K review F2: the owner's start-phase SUPERSEDES the old held ending.
+        # It is no longer owed or concluded, its recorded reason stays as
+        # history, and the new attempt proceeds to completion.
+        self.assertNotIn(('job-a/review', row['episode']),
+                         [(one['stage_id'], one['episode']) for one in ending.pending_endings(c.job)])
+        self.assertIn(('job-a/review', row['episode']), ending.superseded_holds(c.job))
+        self.assertIsNone(ending.ending_of(c.job, 'job-a/review', row['episode'])['settlement'])
+        self.assertEqual(rows(), [row])
+        c.reconnect()
+        c.drive(c.job, c.ops, 'review', 'waiting')
+        for _ in range(3):
+            report = sweep(c.job, c.ops, now=fixtures.NOW)
+            self.assertNotIn(old, [one.get('attempt_id') for one in report['spoken']])
+        c.finish_review(fresh['attempt_id'], 'accepted')
+        self.assertEqual(rows(), [row])
+        view = status(c.job, c.ops, observed_at=fixtures.NOW)['jobs'][0]
+        stage = next(one for one in view['stages'] if one['stage_id'] == 'job-a/review')
+        self.assertEqual(stage['state'], 'completed')
+        self.assertNotEqual(job_observation.job_view({'observed_at': fixtures.NOW}, view)['headline'], 'DECISION')
+        # WITHOUT the supersession the old ending is owed again and is
+        # concluded on the very next tick -- the behaviour the fix removes.
+        with mock.patch.object(ending, 'superseded_holds', return_value={}):
+            self.assertIn(('job-a/review', row['episode']),
+                          [(one['stage_id'], one['episode']) for one in ending.pending_endings(c.job)])
+            report = sweep(c.job, c.ops, now=fixtures.NOW)
+            self.assertIn(old, [one.get('attempt_id') for one in report['spoken']])

@@ -544,12 +544,48 @@ def _converse(store, operations, held):
                 detail=dict(reason, **_noted(
                     _defer(store, _owed_of(attempt, act), reason)))))
             continue
+        if act == "conclude":
+            held = _held(store, _owed_of(attempt, act), performed)
+            if held is not None:
+                spoken.append(held)
+                continue
         spoken.append(documents.stage_exchange(
             stage_id=stage_id, episode=attempt["episode"],
             attempt_id=attempt["attempt_id"], act=act, outcome="performed",
             detail=_settled(performed,
                             _resolve(store, _owed_of(attempt, act)))))
     return spoken
+
+
+# 02K: THE CATEGORY A HELD ENDING IS RECORDED UNDER on the deferral axis. Its
+# own category and code travel together in `code`, so a reader tells a held
+# ending (a finished attempt whose ending refused to settle) from an act that
+# has not been performed yet.
+HELD_CATEGORY = "held"
+
+
+def _held(store, owed, performed):
+    """Record a HELD composed ending's reason durably, or answer `None`.
+
+    02K (owner decision 2026-12-11). A held ending returns normally -- it is
+    not a refusal -- so it used to be reported `performed`, its reason lived
+    only in the returned document, and status said "this stage has not ended"
+    while the next tick replayed the same hold. The reason is now written on
+    the same deferral axis an outstanding refusal uses, attributed to the exact
+    attempt, and stays until the act settles or the owner closes the ending
+    (`owner_settlement`).
+    """
+    from . import review_driver
+    account = review_driver.held_account(performed)
+    if account is None:
+        return None
+    reason = {"category": HELD_CATEGORY,
+              "code": account["category"] + "/" + account["code"],
+              "message": account["detail"]}
+    return documents.stage_exchange(
+        stage_id=owed["stage_id"], episode=owed["episode"],
+        attempt_id=owed["attempt_id"], act=owed["act"], outcome="deferred",
+        detail=dict(reason, **_noted(_defer(store, owed, reason))))
 
 
 def _as_condition(refusal):
@@ -671,6 +707,12 @@ def _recover_endings(store, operations, spoken):
                 attempt_id=intent["attempt_id"], act="conclude",
                 outcome="deferred",
                 detail=dict(reason, **_noted(_defer(store, owed, reason)))))
+            continue
+        held = _held(store, {"stage_id": intent["stage_id"],
+                             "episode": intent["episode"], "act": "conclude",
+                             "attempt_id": intent["attempt_id"]}, performed)
+        if held is not None:
+            resumed.append(held)
             continue
         resumed.append(documents.stage_exchange(
             stage_id=intent["stage_id"], episode=intent["episode"],

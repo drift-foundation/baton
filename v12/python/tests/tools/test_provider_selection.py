@@ -2277,7 +2277,11 @@ class NativeCodexReview(CodexToClaude):
             from tools.job_observation import job_view
             snapshot = status(held.job, held.composed, observed_at=fixtures.NOW)
             view = job_view(snapshot, next(one for one in snapshot['jobs'] if one['job_id'] == 'job-a'))
-            self.assertEqual(view['headline'], 'BLOCKED', repr(view))
+            # 02K: the held ending is an owner decision with its reason and
+            # the settle-attempt action, no longer a silent BLOCKED.
+            self.assertEqual(view['headline'], 'DECISION', repr(view))
+            self.assertIn('ending held (', view['headline_reason'])
+            self.assertIn('settle-attempt', view['headline_reason'])
             self.assertIn('invalid review body', json.dumps(view))
         self.assertEqual(len(calls), 2)
 

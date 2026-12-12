@@ -1134,6 +1134,22 @@ def deferral_of(store, stage_id, settled=()):
     # the ending register, so a stale row is identified by the act's own
     # settlement rather than by anything the deferral says about itself.
     stale = set(settled)
+    # 02K: a HELD ending an owner start-phase superseded
+    # is retained history, and says by which act.
+    try:
+        superseded = ending.superseded_holds(store)
+    except Exception:                                        # noqa: BLE001
+        superseded = {}
+    def retained(one):
+        if (one["episode"], one["act"]) not in stale:
+            return None
+        act = superseded.get((stage_id, one["episode"])) if one["act"] == "conclude" else None
+        if act is not None:
+            return ("this held ending was superseded by owner act " + act
+                    + "; its reason is retained as history")
+        return ("this act has since settled and its reason could not be "
+                "cleared; it is retained evidence rather than an outstanding "
+                "condition")
     return [{"act": one["act"], "episode": one["episode"],
              "outstanding": (one["episode"], one["act"]) not in stale,
              "attempt_id": one["attempt_id"],
@@ -1142,11 +1158,7 @@ def deferral_of(store, stage_id, settled=()):
              "message": one["message"],
              "since": one["first_seen_at"], "observed": one["last_seen_at"],
              "incarnation": one["incarnation"],
-             "why_retained": (None if (one["episode"], one["act"]) not in stale
-                              else "this act has since settled and its reason "
-                                   "could not be cleared; it is retained "
-                                   "evidence rather than an outstanding "
-                                   "condition")}
+             "why_retained": retained(one)}
             for one in sorted(held, key=lambda one: (one["episode"],
                                                        one["act"]))]
 
