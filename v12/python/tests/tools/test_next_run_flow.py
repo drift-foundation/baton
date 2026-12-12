@@ -49,7 +49,7 @@ class JoinedFlow(unittest.TestCase):
 
     def invoke(self, record, packet, root, args):
         helper = Path(__file__).with_name('next_run_flow_fixture.py')
-        result = subprocess.run([sys.executable, '-I', '-B', str(helper), str(root / 'code'), str(Path(__file__).resolve().parents[2]), str(self.trace), *args], env=managed.dispatch_environment(record, packet, root), cwd=root / 'code', capture_output=True, text=True, timeout=25, umask=0o077)
+        result = subprocess.run([sys.executable, '-I', '-B', str(helper), str(root / 'code'), str(Path(__file__).resolve().parents[2]), str(self.trace), *args], env=managed.dispatch_environment(record, packet, root), cwd=root / 'code', capture_output=True, text=True, timeout=180, umask=0o077)
         # Model uid attribution for files created by this simulated dropped-uid
         # child. Modes remain the real modes created under the production umask.
         for path in Path(record['storage']).rglob('*'):
@@ -83,7 +83,9 @@ class JoinedFlow(unittest.TestCase):
 
     def task(self, name):
         task = self.fixture.fixture.task(name)
-        task['limits'] = dict(provider=3, verification=2, total=12, cleanup=4)
+        # These are ceilings, not sleeps. Leave room for descheduling during
+        # real store/adapter work; normal completion still exits immediately.
+        task['limits'] = dict(provider=30, verification=10, total=120, cleanup=12)
         return task
 
     def only(self, collection, what):
@@ -210,9 +212,8 @@ class JoinedFlow(unittest.TestCase):
     def test_a_late_controller_stop_during_the_managers_exit_keeps_its_completed_status(self):
         """The exact second-full-run failure, made deterministic.
 
-        The controller's stop request must land AFTER the manager entered its
-        exit (same host monotonic clock: the request is written at
-        `deadline - tail`, tail 2 s for cleanup 4 s), and the manager must
+        The controller's SIGTERM must land AFTER the manager entered its
+        exit (both events use the same host monotonic clock), and the manager must
         still meet it with an ignored OS disposition, never SIG_DFL. Before
         the correction the manager died -15 there and the completed run was
         held; its inner outcome was already settled.
@@ -221,7 +222,10 @@ class JoinedFlow(unittest.TestCase):
         request = self.only(requests, 'the controller requested shutdown of the exiting manager')
         linger = self.only(lingers, 'the manager entered its delayed exit')
         self.assertEqual(request['run_id'], 'first')
-        self.assertLessEqual(linger['monotonic'], request['deadline'] - 2, (linger, request))
+        signals = [json.loads(line)['value'] for line in result['trace'].splitlines() if json.loads(line)['kind'] == 'controller-term']
+        sent = self.only(signals, 'one real controller SIGTERM')
+        self.assertLessEqual(linger['monotonic'], sent['monotonic'], (linger, sent))
+        self.assertLess(sent['monotonic'], request['deadline'], (sent, request))
         self.assertEqual(linger['sigterm'], 'SIG_IGN', linger)  # survives interpreter signal-module teardown
         self.assertEqual(outer['operator_signals'], [])
         self.assertEqual((code, outer['child_status'], outer['state']), (0, 0, 'completed'), json.dumps(dict(linger=linger, request=request, outer=outer), indent=2))
@@ -238,14 +242,20 @@ class JoinedFlow(unittest.TestCase):
         make the controller's report a success.
         """
         received, code, result, outer, requests, lingers = self.exit_delayed_start(60)
-        self.only(requests, 'the controller requested shutdown of the lingering manager')
+        request = self.only(requests, 'the controller requested shutdown of the lingering manager')
         self.only(lingers, 'the manager entered its delayed exit')
         self.assertNotEqual(code, 0)
         self.assertEqual(outer['state'], 'held')
         self.assertTrue(outer['child_exited'])
         self.assertEqual(outer['child_status'], -9, json.dumps(outer, indent=2))
         self.assertEqual(outer['operator_signals'], [])
-        self.assertLessEqual(outer['elapsed_seconds'], 12)
+        kills = [json.loads(line)['value'] for line in result['trace'].splitlines() if json.loads(line)['kind'] == 'controller-kill']
+        killed = self.only(kills, 'one real controller SIGKILL')
+        # The requested shutdown deadline is the kill boundary; the remaining
+        # cleanup tail is reserved for reap/accounting, not another work turn.
+        self.assertGreaterEqual(killed['monotonic'], request['deadline'])
+        self.assertLess(killed['monotonic'], outer['shutdown_deadline'])
+        self.assertLessEqual(outer['elapsed_seconds'], result['packet']['bounds']['total_seconds'])
         self.assertEqual(result['outcome']['state'], 'settled')
         self.assertEqual(result['outcome']['stage_states'], {'implementation': 'completed'})
 

@@ -131,6 +131,13 @@ def main():
                 handler = signal.getsignal(signal.SIGTERM)
                 named = 'SIG_DFL' if handler is signal.SIG_DFL else 'SIG_IGN' if handler is signal.SIG_IGN else repr(handler)
                 record('manager-exit-delay', dict(seconds=exit_delay, monotonic=time.monotonic(), sigterm=named))
+                # Rendezvous with the real controller signal, rather than hoping
+                # both processes are scheduled within a fixed 1.5-second race.
+                until = time.monotonic() + 30
+                while not Path(trace + '.term').exists():
+                    if time.monotonic() >= until:
+                        raise RuntimeError('controller never sent the selected late stop')
+                    time.sleep(0.01)
                 time.sleep(exit_delay)
             atexit.register(linger)
     worker_threads = []
@@ -241,6 +248,22 @@ def main():
             # child still sees the controller's operands in the same order.
             carried = (['--fixture-deny-line'] if deny_line else []) + ([f'--fixture-exit-delay={exit_delay}'] if exit_delay is not None else [])
             super().__init__([argv[0], '-I', '-B', __file__, code, tests_root, trace, *carried, *argv[3:]], **kwargs)
+        def terminate(self):
+            if exit_delay is not None:
+                # Select the post-finalization interleaving. Production still
+                # owns the shutdown deadline and sends the actual OS signal.
+                until = time.monotonic() + 10
+                while not any(json.loads(line)['kind'] == 'manager-exit-delay' for line in Path(trace).read_text().splitlines()):
+                    if time.monotonic() >= until:
+                        raise RuntimeError('manager never entered its delayed exit')
+                    time.sleep(0.01)
+            record('controller-term', dict(monotonic=time.monotonic()))
+            super().terminate()
+            Path(trace + '.term').touch()
+
+        def kill(self):
+            record('controller-kill', dict(monotonic=time.monotonic()))
+            super().kill()
     enforcement.Process = Process
     if args[0] == '--fixture-recover':
         from tools import next_run_recovery
