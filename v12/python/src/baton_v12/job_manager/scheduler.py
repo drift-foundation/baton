@@ -642,7 +642,6 @@ def reserve(store, stage, *, excluded=None):
         from .same_job_recovery import require_dispatch
         from .admission_drain import require_execution, require_first_dispatch
         require_execution(store)
-        from .run_replacement import require_unfenced
         require_run_dispatch(store, stage["job_id"])
         # The 00W drain gate: an open admission-drain epoch holds the first
         # reservation of a Job that has never reserved a worker, inside this
@@ -1654,8 +1653,11 @@ def replacement_barrier(store, authority, control, binding, *, integration_accou
             for allocation in allocation_rows(store, stage['stage_id']):
                 if allocation['allocation_state'] != 'released' or settlement_pending(store, allocation['assignment_id']):
                     hold('allocation requires settlement', allocation['assignment_id'])
-        if publication_recovery.prior_job_in(store._connection, job_id) is not None and publication_execution.settlement_of(store, job_id) is None:
-            hold('publication requires settlement', job_id)
+        if publication_recovery.prior_job_in(store._connection, job_id) is not None:
+            settled = publication_execution.settlement_of(store, job_id)
+            never_launched = publication_execution.launch_of(store, job_id) is None and publication_execution.owner_item_of(store, job_id) is not None
+            if settled is None and not never_launched:
+                hold('publication requires settlement', job_id)
     from ..worker_manager import attempts, offers
     runtimes = attempts.runtime_recovery_inventory(control)
     for record in runtimes:

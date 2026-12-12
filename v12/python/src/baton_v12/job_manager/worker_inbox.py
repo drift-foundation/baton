@@ -126,6 +126,56 @@ def read(store, authority, job_id, *, after=0, limit=MAX_ENTRIES):
     return result
 
 
+def inherit_reviews(store, control, job_id):
+    """Deliver sealed predecessor findings as attributed history, not verdicts."""
+    from .job_control import run_lineage_in
+    from ..worker_manager import review_cycles, intake, manifests, review_response
+    ancestors = run_lineage_in(store._connection, job_id)[1:]
+    if not ancestors:
+        return
+    attempts = {row[0] for prior in ancestors for row in store._connection.execute(
+        "SELECT e.attempt_id FROM episodes e JOIN stages s ON s.stage_id=e.stage_id WHERE s.job_id=?", (prior,))}
+    for row in control._connection.execute("SELECT verdict_id,json_extract(review_result, '$.attempt_id') FROM checkpoint_verdicts ORDER BY rowid"):
+        if row[1] not in attempts:
+            continue
+        verdict = review_cycles.verdict_of(control, row[0])
+        frozen = verdict['review_result']
+        receipt = intake.intake_receipt_of(control, frozen['attempt_id'])
+        manifest = manifests.load_manifest(control, frozen['manifest_digest'], 'resultManifest')
+        if receipt is None or manifest is None or receipt['manifest_digest'] != frozen['manifest_digest']:
+            _refuse('inherited review lacks its sealed report custody')
+        findings = next((one for one in manifest['outputs'] if one['name'] == 'findings'), None)
+        if findings is None or not findings.get('content_manifest'):
+            _refuse('inherited review lacks its frozen findings manifest')
+        artifact = next((one for one in receipt['artifacts'] if one['artifact_id'] == findings['artifact']['artifact_id']), None)
+        report = next((one for one in findings['content_manifest']['entries'] if one['path'] == 'report.json'), None)
+        if artifact is None or report is None or artifact['content_digest'] != findings['content_manifest']['tree_digest']:
+            _refuse('inherited review report and accepted custody disagree')
+        raw = review_response._read(dict(report, locator=artifact['custody_locator'].rstrip('/') + '/report.json'), 1048576)
+        try:
+            document = json.loads(raw)
+        except (ValueError, UnicodeError):
+            _refuse('inherited review report is not JSON')
+        if (type(document) is not dict or document.get('schema') != 'baton.review-report/1'
+                or document.get('verdict') != verdict['disposition'] or type(document.get('findings')) is not str):
+            _refuse('inherited report disagrees with its recorded verdict')
+        context = {key: verdict[key] for key in ('verdict_id', 'checkpoint_id', 'disposition', 'revision', 'base_object', 'head_object', 'tree_object')}
+        context['attempt_id'] = frozen['attempt_id']
+        # Chunking preserves every finding through the bounded paged inbox.
+        text = json.dumps(context, sort_keys=True) + '\n' + document['findings']
+        chunks = [text[index:index + 4000] for index in range(0, len(text), 4000)]
+        for index, chunk in enumerate(chunks):
+            message_id = 'inherited-review:' + verdict['verdict_id'] + ':' + str(index)
+            entry = dict(message_id=message_id, author=verdict['reviewer_participant'], kind='review-history',
+                         phase='review', body=f'Inherited review history ({index + 1}/{len(chunks)}):\n' + chunk)
+            operands = dict(job_id=job_id, entry=entry)
+            key = dict(job_id=job_id, message_id=message_id)
+            def publish(connection, operands=operands):
+                number = connection.execute('SELECT coalesce(max(rowid), 0) + 1 FROM operations').fetchone()[0]
+                return dict(operands, sequence=sequence(number))
+            store.transact(PUBLICATION + ':' + digest(key)[7:], PUBLICATION, job_signature(PUBLICATION, key), publish)
+
+
 def fetched_of(store, job_id, attempt_id):
     records = main_thread._records(store, FETCHED, job_id)
     numbers = [one["last_sequence"] for one in records if one["attempt_id"] == attempt_id]

@@ -2474,7 +2474,8 @@ def settle(store, seam, *, decision_id, now=None):
     delivered = owner_item_of(store, job_id)
     if delivered is not None:
         return delivered
-    if result_of(store, job_id) is not None:
+    closure = _closure_of(store, held, now if now is not None else store._now())
+    if result_of(store, job_id) is not None and (closure is None or closure['outcome'] != 'superseded'):
         _refuse(f"recovery {name_value(job_id)} published; there is no "
                 f"failed publication to settle")
     at = boundaries.instant(now if now is not None else store._now(),
@@ -2495,10 +2496,18 @@ def settle(store, seam, *, decision_id, now=None):
                     f"nothing is removed, its workspace token stays held and "
                     f"no outcome is delivered as settled",
                     category="runtime-observation", code="quiescence-unknown")
-        answered = taken["runtime"].settle(
-            attempt_id,
-            reason=f"publication recovery {decision_id} "
-                   f"{ended['outcome']}: {ended['cause']}"[:480])
+        state = _runtime_of(taken, attempt_id)
+        if result_of(store, job_id) is not None:
+            # Adoption already won. Its ordinary completed ending owns freeze,
+            # intake and cleanup; abandonment must never reinterpret that result.
+            answered = None
+            if state['execution_runtime'] != 'destroyed' or state['cleanup'] not in ('complete', 'retained'):
+                _refuse('published runtime requires its ordinary completion cleanup before replacement settlement', category='runtime-observation', code='quiescence-unknown')
+        else:
+            answered = taken["runtime"].settle(
+                attempt_id,
+                reason=f"publication recovery {decision_id} "
+                       f"{ended['outcome']}: {ended['cause']}"[:480])
         state = _runtime_of(taken, attempt_id)
         if not (state["execution_runtime"] == "destroyed"
                 and state["cleanup"] in ("complete", "retained")):
@@ -2565,6 +2574,8 @@ def _delivered(store, held, ended, settled, intent, at):
         "remaining": remaining,
         "automatic_retry": False,
         "delivered_at": at}
+    if result_of(store, job_id) is not None:
+        record['evidence']['publication_workspace'] = 'Retained published output; replacement grants no acceptance or integration'
     return store.transact(
         owner_item_operation_id(job_id), OWNER_ITEM_KIND,
         job_signature(OWNER_ITEM_KIND, {"decision_id": record["decision_id"],
@@ -2830,10 +2841,13 @@ def publication_readiness(store, decision_id, *, control=None):
     # A RECOVERY THAT DID NOT PUBLISH OWES ITS SETTLEMENT, and one whose own
     # control has closed before anything was recorded owes it too -- an
     # expired recovery nobody settled is an owner nobody told.
-    closed = adopted is None and item is None and ended is None \
-        and _closure_of(store, held, store._now()) is not None
+    closure = _closure_of(store, held, store._now())
+    superseded = closure is not None and closure['outcome'] == 'superseded'
+    closed = adopted is None and item is None and ended is None and closure is not None
     owed = None
-    if adopted is None and item is not None:
+    if superseded:
+        owed = None if item is not None else "settle"
+    elif adopted is None and item is not None:
         owed = None
     elif adopted is None and (uncertain is not None or ended is not None
                               or closed):
@@ -2848,7 +2862,7 @@ def publication_readiness(store, decision_id, *, control=None):
         owed = "hand-off"
     review = None
     review_item = None
-    if handoff is not None:
+    if handoff is not None and not superseded:
         # AFTER THE HAND-OFF THE REVIEW IS THE ORDINARY PIPELINE'S, with one
         # thing still owed here: a review that ENDED WITHOUT A VERDICT is
         # reported to the owner who decided this recovery, once.
@@ -2890,7 +2904,7 @@ def publication_readiness(store, decision_id, *, control=None):
                 "outcome": item["outcome"],
                 "delivered_at": item["delivered_at"],
                 "remaining": list(item["remaining"])},
-            "review": ("blocked" if handoff is None else
+            "review": ("blocked" if handoff is None or superseded else
                        "runnable" if review["state"] in ("not-started",
                                                          "in-progress")
                        and review["ended"] is None else
@@ -2908,7 +2922,7 @@ def publication_readiness(store, decision_id, *, control=None):
                        "gate is open; the independent reviewer's own required "
                        "verification is owed to the review contract and "
                        "nothing here has judged it"
-                       if handoff is not None else
+                       if handoff is not None and not superseded else
                        "nothing is runnable for review: the exact publication "
                        "custody and candidate handoff REC-9 requires are not "
                        "both present")}

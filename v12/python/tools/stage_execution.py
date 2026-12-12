@@ -1615,6 +1615,7 @@ class StageComposition:
             return None
         if self.role in ("implementation", "design", "review"):
             from baton_v12.job_manager import worker_inbox
+            worker_inbox.inherit_reviews(jobs, deployment.control, job_id)
             worker_inbox.phase_start(jobs, deployment.authority, job_id, stage["attempt_id"])
         if not native_handoffs.handoff_capable(jobs, job_id):
             return None

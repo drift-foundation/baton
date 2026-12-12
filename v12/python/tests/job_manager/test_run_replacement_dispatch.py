@@ -184,11 +184,29 @@ class RunLines(TestCase):
         case.setUp()
         self.addCleanup(case.tearDown)
         first = case.line()
+        from baton_v12.worker_manager import schema
+        connection = case.store._connection
+        original_operations = [tuple(row) for row in connection.execute('SELECT * FROM operations ORDER BY rowid')]
+        definition = schema.SCHEMA[schema.SCHEMA.index('CREATE TABLE review_lines ('):]
+        definition = definition[:definition.index(') STRICT;') + len(') STRICT;')]
+        definition = definition.replace('    run_id              TEXT,\n', '').replace('UNIQUE (authority_uuid, work_id, run_id)', 'UNIQUE (authority_uuid, work_id)')
+        columns = ','.join(row[1] for row in connection.execute('PRAGMA table_info(review_lines)') if row[1] != 'run_id')
+        connection.execute('PRAGMA foreign_keys=OFF')
+        connection.execute('BEGIN IMMEDIATE')
+        connection.execute(definition.replace('CREATE TABLE review_lines (', 'CREATE TABLE legacy_lines ('))
+        connection.execute('INSERT INTO legacy_lines (' + columns + ') SELECT ' + columns + ' FROM review_lines')
+        connection.execute('DROP TABLE review_lines')
+        connection.execute('ALTER TABLE legacy_lines RENAME TO review_lines')
+        connection.execute('COMMIT')
+        connection.execute('PRAGMA foreign_keys=ON')
+        self.assertEqual(review_cycles.line_of(case.store, first['line_id'])['line_id'], first['line_id'])
         second = review_cycles.create_line(case.store, source=source_boundary.nominate_source(case.source), declared_base=fixture.BASE,
             profile=case.profile, authority_uuid=fixture.AUTHORITY, work_id=fixture.WORK, run_id=str(uuid4()))
         self.assertNotEqual(first['line_id'], second['line_id'])
         self.assertNotEqual(review_cycles.line_of(case.store, first['line_id'])['line_path'], review_cycles.line_of(case.store, second['line_id'])['line_path'])
         self.assertEqual(case.line(), first)
+        self.assertEqual([tuple(row) for row in connection.execute('SELECT * FROM operations ORDER BY rowid')][:len(original_operations)], original_operations)
+        self.assertIsNone(connection.execute('PRAGMA foreign_key_check').fetchone())
         self.assertIsNone(owner_phase_start.inspect(case.store, authority_uuid=fixture.AUTHORITY, work_id=fixture.WORK,
             attempt_ids=[], line_id=review_cycles.line_identity(fixture.AUTHORITY, fixture.WORK, run_id=str(uuid4()))))
         self.assertEqual(owner_phase_start.inspect(case.store, authority_uuid=fixture.AUTHORITY, work_id=fixture.WORK,
@@ -197,6 +215,18 @@ class RunLines(TestCase):
 
 class JoinedDispatch(TestCase):
     def test_live_predecessor_settles_before_one_successor_and_fresh_review(self):
+        self.joined()
+
+    def test_retained_candidate_keeps_original_base_and_producer_in_separate_line(self):
+        self.joined(retained=True)
+
+    def test_prior_review_round_survives_replacement(self):
+        self.joined(correction=True)
+
+    def test_drain_accepts_replacement_but_resume_is_required_for_first_launch(self):
+        self.joined(draining=True)
+
+    def joined(self, retained=False, correction=False, draining=False):
         from tests.tools.test_parked_work_nomination import JoinedNomination
         from baton_v12.job_manager import creation, templates, scheduler
         from baton_v12.worker_manager import review_cycles
@@ -208,26 +238,67 @@ class JoinedDispatch(TestCase):
         first = case.start()
         case.adopted(held)
         old = case.driven(held, case.job)
+        from baton_v12.job_manager import job_control
+        carried = None
+        if retained:
+            # Deterministic checkpoint-profile boundary; all custody owners are real.
+            case.profile_seam.head_of = lambda path: case.profile_seam.held[case.profile_seam.current_revision]['head']
+            carried = dict(head=f'{1:040x}', tree=f'{101:040x}', producing_attempt=old['attempt_id'])
+        if correction:
+            self.assertEqual(case.turn(held, 'implementation', old['attempt_id'], case.job), 0)
+            prior_review = case.driven(held, case.job, kind='review')
+            reviewer = case.worker_of(held['composed'], 'review')
+            attachment = review_cycles.review_for_attempt(held['control'], attempt_id=prior_review['attempt_id'], generation=reviewer.stage.deployment.generation_of(prior_review['attempt_id']))
+            checkpoint = review_cycles.checkpoint_of(held['control'], attachment['checkpoint_id'])
+            case._judging = case.reviewing_agent(checkpoint['evidence'], verdict='changes-requested')
+            self.assertEqual(case.turn(held, 'review', prior_review['attempt_id'], case.job), 0)
+            case._judging = None
+            old = case.driven(held, case.job)
+            self.assertEqual(job_control.rounds_used_in(held['jobs']._connection, case.job), 1)
+        previous_starts = len(case.engine.starts)
         original = creation.resolution_of(held['jobs'], case.job)
         request = templates._request_of(original)
         successor = str(uuid4())
         request['task'] = dict(request['task'], job_id=successor, submission_id='replacement-' + successor)
         resolved = templates.resolve(request, configuration=templates._configuration_of(original))
+        drain = admission_drain.drain_admissions(held['jobs'], case.owner, operation_id='s3-drain', instance_id=case.owned['root'], reason='Hold first dispatch') if draining else None
         binding = run_replacement.replace_run(held['jobs'], held['composed'].authority, case.owner,
             operation_id=str(uuid4()), instance_id=case.owned['root'], work_id=first['work_id'], expect_run=case.job,
             expect_revision=1, reason='Fresh execution of unchanged objective', resolution=resolved,
-            source=creation.project_source_of(held['jobs'], case.job))
+            source=creation.project_source_of(held['jobs'], case.job), retained=carried)
         case.ticked(held, rounds=2)
-        self.assertEqual(len(case.engine.starts), 1)
+        self.assertEqual(len(case.engine.starts), previous_starts)
         self.assertEqual(held['composed'].authority.job_runs(first['work_id'])['acting_job_id'], case.job)
         self.assertEqual(case.turn(held, 'implementation', old['attempt_id'], case.job), 0)
+        if draining:
+            case.ticked(held, rounds=3)
+            self.assertEqual(len(case.engine.starts), previous_starts)
+            self.assertFalse(any(one['stage_id'].startswith(successor) for one in scheduler.allocation_rows(held['jobs'])))
+            admission_drain.resume_admissions(held['jobs'], case.owner, operation_id='s3-resume', instance_id=case.owned['root'], epoch=drain['epoch'])
         new = case.driven(held, successor)
-        self.assertEqual(len(case.engine.starts), 2)
+        self.assertEqual(len(case.engine.starts), previous_starts + 1)
         self.assertEqual(held['composed'].authority.job_runs(first['work_id'])['acting_job_id'], successor)
         old_line = held['composed'].deployment.line_for(case.job)
         new_line = held['composed'].deployment.line_for(successor)
         self.assertNotEqual(old_line['line_id'], new_line['line_id'])
         self.assertNotEqual(old_line['line_path'], new_line['line_path'])
+        if retained:
+            import json
+            record = held['control'].operation_record('review-line.run-input-measured:' + new_line['line_id'])
+            measured = json.loads(record['result'])
+            self.assertEqual(measured['retained'], carried)
+            self.assertEqual(measured['evidence']['base'], binding['original_review_base'])
+            self.assertEqual(measured['evidence']['head'], carried['head'])
+            self.assertEqual(new_line['revision'], 0)  # input is not an accepted checkpoint
+        self.assertEqual(job_control.rounds_used_in(held['jobs']._connection, successor), 1 if correction else 0)
+        if correction:
+            from baton_v12.job_manager import worker_inbox
+            history = worker_inbox.read(held['jobs'], held['composed'].authority, successor)['entries']
+            reviews = [entry for entry in history if entry['kind'] == 'review-history']
+            self.assertEqual(len(reviews), 1)
+            self.assertIn('changes-requested', reviews[0]['body'])
+            self.assertIn('the scripted reviewer read the frozen line', reviews[0]['body'])
+            self.assertIn(prior_review['attempt_id'], reviews[0]['body'])
         self.assertEqual(case.turn(held, 'implementation', new['attempt_id'], successor), 0)
         review = case.driven(held, successor, kind='review')
         reviewer = case.worker_of(held['composed'], 'review')
@@ -237,12 +308,46 @@ class JoinedDispatch(TestCase):
         case._judging = case.reviewing_agent(checkpoint['evidence'], verdict='accepted')
         self.assertEqual(case.turn(held, 'review', review['attempt_id'], successor), 0)
         case.driven(held, successor, kind='review', want='completed')
-        self.assertEqual(len(case.engine.starts), 3)
+        self.assertEqual(len(case.engine.starts), previous_starts + 2)
         allocations = scheduler.allocation_rows(held['jobs'])
         self.assertEqual(len([one for one in allocations if one['stage_id'].startswith(successor)]), 2)
         self.assertEqual(len({one['canonical_principal'] for one in allocations if one['stage_id'].startswith(successor)}), 2)
         self.assertIsNone(successful_done.receipt_of(held['jobs'], case.job))
         self.assertEqual(binding['predecessor'], case.job)
+        if not retained and not draining:
+            from baton_v12.job_manager import job_integration
+            from tests.job_manager import test_job_integration as proof_fixture
+            request = templates._request_of(creation.resolution_of(held['jobs'], successor))
+            request['task'] = dict(request['task'], job_id=str(uuid4()), submission_id='replacement-' + str(uuid4()))
+            resolved = templates.resolve(request, configuration=templates._configuration_of(original))
+            def replace_again():
+                return run_replacement.replace_run(held['jobs'], held['composed'].authority, case.owner,
+                    operation_id=str(uuid4()), instance_id=case.owned['root'], work_id=first['work_id'], expect_run=successor,
+                    expect_revision=2, reason='Another fresh execution', resolution=resolved,
+                    source=creation.project_source_of(held['jobs'], successor))
+            def integrate():
+                return job_integration.record(held['jobs'], successor, candidate=checkpoint['evidence']['head'],
+                    target=dict(commit='d' * 40, tree=checkpoint['evidence']['tree']),
+                    actor=dict(participant=case.owner.participant, principal=case.owner.principal),
+                    operations=held['composed'], control=held['control'], adapter=proof_fixture.ExactTreeTestAdapter())
+            if correction:
+                # Replacement wins after proof/observation but before the real
+                # integration owner commits. The provider/profile are simulated;
+                # accepted_candidate and the committing owners are not patched.
+                transact = held['jobs'].transact
+                def interpose(operation, kind, signature, action):
+                    if kind == job_integration.KIND:
+                        replace_again()
+                    return transact(operation, kind, signature, action)
+                with mock.patch.object(held['jobs'], 'transact', interpose):
+                    with self.assertRaisesRegex(ContractRefusal, 'fenced by replacement'):
+                        integrate()
+                self.assertIsNone(job_integration.receipt_of(held['jobs'], successor))
+            else:
+                integrated = integrate()
+                with self.assertRaisesRegex((ContractRefusal, Refusal), 'final owner disposition|completed Job'):
+                    replace_again()
+                self.assertEqual(integrate(), integrated)
 
 
 class SnapshotBoundary(TestCase):
@@ -279,3 +384,218 @@ class SnapshotBoundary(TestCase):
         self.assertIn('impl-a', live[0])
         self.assertIn('impl-b', live[0])
         self.assertEqual(detached, live, 'a scoped successor read must retain all carried-producer independence facts')
+
+
+class HistoryAndDependencies(TestCase):
+    setUp = Successor.setUp
+
+    def test_inherited_rulings_keep_identity_and_late_entries_remain_visible(self):
+        from baton_v12.job_manager import main_thread, worker_inbox, scheduler
+        actor = {key: getattr(self.case.owner, key) for key in ('authority_uuid', 'participant', 'principal', 'uid')}
+        ruling = main_thread.ruling(self.store, self.case.authority, self.case.prior, 'Keep the original acceptance', actor=actor, operation_id='original-ruling')
+        binding = self.case.accept(self.case.operands(retained=None))
+        scheduler.resume_replacements(self.store, self.case.authority, self.control)
+        page = worker_inbox.read(self.store, self.case.authority, binding['job_id'])
+        self.assertEqual([entry['message_id'] for entry in page['entries']], [ruling['message_id']])
+        self.assertEqual(page['entries'][0]['kind'], main_thread.RULING)
+        note = main_thread.note(self.store, self.case.authority, self.case.prior, 'Retained unresolved finding', actor=actor, operation_id='late-note')
+        later = worker_inbox.read(self.store, self.case.authority, binding['job_id'], after=page['last_sequence'])
+        self.assertEqual([entry['message_id'] for entry in later['entries']], [note['message_id']])
+        self.assertEqual(worker_inbox.read(self.store, self.case.authority, binding['job_id'], after=later['last_sequence'])['entries'], [])
+
+    def test_successor_done_satisfies_item_edge_once_and_stale_run_never_does(self):
+        from baton_v12.job_manager import scheduler, work_dependencies
+        fixture = self.case.fixture
+        edge = self.case.authority.add_prerequisite(self.case.owner, work_id=fixture.captures[0]['work_id'], requires=self.case.work, operation_id=str(uuid4()))
+        binding = self.case.accept(self.case.operands(retained=None))
+        scheduler.resume_replacements(self.store, self.case.authority, self.control)
+        self.assertFalse(work_dependencies.evaluate(self.store, self.case.authority, fixture.captures[0]['work_id'])['ready'])
+        actor = {key: getattr(self.case.owner, key) for key in ('authority_uuid', 'participant', 'principal', 'uid')}
+        with self.assertRaisesRegex(ContractRefusal, 'fenced by replacement'):
+            successful_done.mark(self.store, self.case.authority, self.control, self.case.prior, operation_id=str(uuid4()), reason='Late old completion', actor=actor)
+        operation = str(uuid4())
+        done = successful_done.mark(self.store, self.case.authority, self.control, binding['job_id'], operation_id=operation, reason='Owner confirms successor', actor=actor)
+        self.assertEqual(successful_done.mark(self.store, self.case.authority, self.control, binding['job_id'], operation_id=operation, reason='Owner confirms successor', actor=actor), done)
+        state = self.case.authority.job_runs(self.case.work)
+        self.assertEqual(state['satisfying_job_id'], binding['job_id'])
+        self.assertEqual(state['done_receipt'], done)
+        ready = work_dependencies.evaluate(self.store, self.case.authority, fixture.captures[0]['work_id'])
+        self.assertTrue(ready['ready'])
+        self.assertEqual(ready['prerequisites'][0]['edge_id'], edge['edge_id'])
+        self.assertEqual(ready['prerequisites'][0]['job_id'], binding['job_id'])
+        before = self.case.authority.operation_record('run-done:' + self.case.work)
+        work_dependencies.refresh(self.store, self.case.authority)
+        work_dependencies.refresh(self.store, self.case.authority)
+        self.assertEqual(self.case.authority.operation_record('run-done:' + self.case.work), before)
+
+
+class PublicationBarrier(TestCase):
+    """Real publication owners with the existing deterministic engine ports.
+
+    The fixture's catalog and execution Authority ports are separate simulated
+    deployment capabilities. Replacement uses the catalog's actual election;
+    no reservation, launch or settlement receipt is fabricated.
+    """
+    def setUp(self):
+        import os
+        import subprocess
+        from baton_v12.authority import Authority
+        from tests.job_manager import project_fixture, test_publication_recovery_execution as publication
+        from tests.job_manager import test_creation as creation_fixture
+        constructor = project_fixture.ProjectAdmission
+        create_binding = creation_fixture.FakeBinding.create_binding
+        selected = {}
+        def isolated(root, authority_uuid):
+            source = os.path.join(root, 'catalog-source')
+            os.mkdir(source)
+            for args in (['init'], ['config', 'user.name', 'Fixture'], ['config', 'user.email', 'fixture@example.invalid'], ['commit', '--allow-empty', '-m', 'base']):
+                subprocess.run(['git', '-C', source, *args], check=True, capture_output=True)
+            self.head = subprocess.run(['git', '-C', source, 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
+            selected.update(project_uuid=project_fixture.PROJECT, source=source, revision=self.head)
+            return constructor(source, authority_uuid)
+        def bind(port, job_id, *, project_source, project_pool=False, **kwargs):
+            bound = create_binding(port, job_id, **kwargs)
+            bound.update(project_source=project_source, project_pool=project_pool)
+            return bound
+        self.case = publication.PublicationExecutionCase('runTest')
+        self.addCleanup(self.case.doCleanups)
+        with mock.patch.object(project_fixture, 'ProjectAdmission', isolated), mock.patch.object(creation_fixture.FakeBinding, 'source_binding', lambda port, project, source: dict(selected), create=True), mock.patch.object(creation_fixture.FakeBinding, 'create_binding', bind):
+            self.case.setUp()
+        port = self.case.project_admission
+        self.authority = Authority.open(port.path)
+        self.addCleanup(self.authority.dispose)
+
+    def replace(self):
+        from baton_v12.job_manager import creation, templates
+        case = self.case
+        original = creation.resolution_of(case.jobs, case.job_id)
+        request = templates._request_of(original)
+        request['task'] = dict(request['task'], job_id=str(uuid4()), submission_id='replacement-' + str(uuid4()))
+        resolved = templates.resolve(request, configuration=templates._configuration_of(original))
+        source = dict(creation.project_source_of(case.jobs, case.job_id), revision=self.head)
+        return run_replacement.replace_run(case.jobs, self.authority, case.project_admission.owner,
+            operation_id=str(uuid4()), instance_id=case.project_admission.source, work_id=original['task']['work_id'],
+            expect_run=case.job_id, expect_revision=1, reason='New Run', resolution=resolved, source=source)
+
+    def test_old_publication_holds_successor_and_settles_without_operator_cancellation(self):
+        from baton_v12.job_manager import publication_execution as publication, cancellation, scheduler
+        case = self.case
+        case.ready()
+        case.launched()
+        binding = self.replace()
+        held = scheduler.replacement_barrier(case.jobs, self.authority, case.control, binding)
+        self.assertTrue(any(one['kind'] == 'publication requires settlement' for one in held['holds']))
+        self.assertIsNone(cancellation.fenced(case.jobs._connection, case.job_id))
+        with self.assertRaisesRegex(ContractRefusal, 'fenced by replacement'):
+            scheduler.require_run_dispatch(case.jobs, case.recovery_job_id)
+        self.assertEqual(publication.publication_readiness(case.jobs, 'D1')['owed'], 'settle')
+        seam = case.seam()
+        with mock.patch.object(seam.runtime, 'observation_of', return_value=dict(known=False, why='simulated unreachable engine')):
+            with self.assertRaises(ContractRefusal):
+                publication.settle(case.jobs, seam, decision_id='D1')
+        self.assertIsNone(publication.settlement_of(case.jobs, case.recovery_job_id))
+        item = publication.settle(case.jobs, seam, decision_id='D1')
+        self.assertEqual(item['outcome'], 'superseded')
+        self.assertEqual(publication.settle(case.jobs, case.seam(), decision_id='D1'), item)
+        self.assertIsNotNone(publication.settlement_of(case.jobs, case.recovery_job_id))
+        self.assertEqual(len(case.oci.starts), 1)
+        with self.assertRaisesRegex(ContractRefusal, 'fenced by replacement'):
+            publication.prepare_launch(case.jobs, case.seam(), decision_id='D1')
+
+    def test_adopted_output_before_replacement_is_retained_and_can_settle(self):
+        from baton_v12.job_manager import publication_execution as publication
+        case = self.case
+        case.ready()
+        adopted = case.published_once()
+        self.replace()
+        self.assertEqual(publication.record_adoption(case.jobs, case.seam(), decision_id='D1'), adopted)
+        self.assertEqual(publication.publication_readiness(case.jobs, 'D1')['owed'], 'settle')
+        item = publication.settle(case.jobs, case.seam(), decision_id='D1')
+        self.assertEqual(item['outcome'], 'superseded')
+        self.assertEqual(publication.result_of(case.jobs, case.recovery_job_id), adopted)
+        self.assertIsNone(publication.handoff_of(case.jobs, case.recovery_job_id))
+        self.assertEqual(publication.publication_readiness(case.jobs, 'D1')['owed'], None)
+
+    def test_replacement_wins_immediately_before_publication_launch_commit(self):
+        from baton_v12.job_manager import publication_execution as publication
+        case = self.case
+        case.ready()
+        case.staged()
+        transact = case.jobs.transact
+        def interpose(operation, kind, signature, action):
+            if kind == publication.LAUNCH_KIND:
+                self.replace()
+            return transact(operation, kind, signature, action)
+        with mock.patch.object(case.jobs, 'transact', interpose):
+            with self.assertRaisesRegex(ContractRefusal, 'fenced by replacement'):
+                publication.prepare_launch(case.jobs, case.seam(), decision_id='D1')
+        self.assertIsNone(publication.launch_of(case.jobs, case.recovery_job_id))
+        self.assertEqual(len(case.oci.starts), 0)
+        item = publication.settle(case.jobs, case.seam(), decision_id='D1')
+        self.assertEqual(item['outcome'], 'superseded')
+        self.assertEqual(publication.publication_readiness(case.jobs, 'D1')['owed'], None)
+
+
+class RecoveryCuts(TestCase):
+    setUp = Successor.setUp
+
+    def test_scoped_load_follows_only_bound_ancestors_and_keeps_requested_set(self):
+        from baton_v12.authority import run_selection
+        from baton_v12.job_manager import read_snapshot
+        operands = self.case.operands(retained=None)
+        successor = operands['resolution']['task']['job_id']
+        with mock.patch.object(run_selection, 'replace', side_effect=RuntimeError('election cut')):
+            with self.assertRaisesRegex(RuntimeError, 'election cut'):
+                self.case.accept(operands)
+        inert = read_snapshot.load(self.store, job_ids=[successor])
+        self.assertEqual(submission.job_rows(inert), [])
+        self.case.accept(operands)
+        related = read_snapshot.load(self.store, job_ids=[successor])
+        self.assertEqual({row['job_id'] for row in submission.job_rows(related)}, {self.case.prior})
+        self.assertEqual(related._status_selected_jobs, {successor})
+        original = read_snapshot.load(self.store, job_ids=[self.case.prior])
+        self.assertEqual(original._status_selected_jobs, {self.case.prior})
+
+    def test_lost_acting_transfer_reply_replays_exactly_once(self):
+        from baton_v12.authority import run_selection
+        from baton_v12.job_manager import scheduler
+        binding = self.case.accept(self.case.operands(retained=None))
+        transfer = run_selection.transfer_acting
+        def lost(*args, **kwargs):
+            transfer(*args, **kwargs)
+            raise RuntimeError('lost acting reply')
+        with mock.patch.object(run_selection, 'transfer_acting', lost):
+            with self.assertRaisesRegex(RuntimeError, 'lost acting reply'):
+                scheduler.resume_replacements(self.store, self.case.authority, self.control)
+        self.assertEqual(self.case.authority.job_runs(self.case.work)['acting_job_id'], binding['job_id'])
+        with self.assertRaisesRegex(ContractRefusal, 'acting-Run'):
+            scheduler.require_run_dispatch(self.store, binding['job_id'])
+        self.case.reopen()
+        self.store = self.case.store
+        scheduler.resume_replacements(self.store, self.case.authority, self.control)
+        scheduler.require_run_dispatch(self.store, binding['job_id'])
+        self.assertEqual(scheduler.resume_replacements(self.store, self.case.authority, self.control), [])
+        self.assertEqual(len(submission.stages_of(self.store, binding['job_id'])), 2)
+
+    def test_two_dispatchers_converge_on_one_acting_transfer(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from baton_v12.authority import Authority, run_selection
+        from baton_v12.job_manager import JobStore, scheduler
+        binding = self.case.accept(self.case.operands(retained=None))
+        meeting = threading.Barrier(2)
+        transfer = run_selection.transfer_acting
+        def together(*args, **kwargs):
+            meeting.wait(timeout=30)
+            return transfer(*args, **kwargs)
+        def caller(number):
+            with Authority.open(self.case.fixture.owned['authority_store']) as authority:
+                with JobStore.open(self.case.fixture.owned['job_store'], authority_uuid=self.store.authority_uuid, incarnation='dispatcher-' + str(number), clock=lambda: '2026-09-02T00:00:00.000Z') as store:
+                    with ControlStore.open_readonly(self.case.fixture.owned['control_store'], incarnation='dispatcher-' + str(number), clock=lambda: '2026-09-02T00:00:00.000Z') as control:
+                        return scheduler.resume_replacements(store, authority, control)
+        with mock.patch.object(run_selection, 'transfer_acting', together), ThreadPoolExecutor(max_workers=2) as pool:
+            answers = list(pool.map(caller, range(2)))
+        self.assertEqual([answer[0]['holds'] for answer in answers], [[], []])
+        self.assertEqual(self.case.authority.job_runs(self.case.work)['acting_job_id'], binding['job_id'])
+        self.assertEqual(self.store._connection.execute('SELECT count(*) FROM operations WHERE kind=?', (scheduler.REPLACEMENT_ACTIVE,)).fetchone()[0], 1)
+        scheduler.require_run_dispatch(self.store, binding['job_id'])

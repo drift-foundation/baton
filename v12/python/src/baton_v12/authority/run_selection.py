@@ -278,6 +278,11 @@ def transfer_acting(core, *, binding, barrier):
         connection = core._store._db
         route = current['first_selection'].get('route')
         if route is None:
+            created = core.work_creation(work_id)
+            record = None if created is None else core.operation_record(created['operation_id'])
+            if record is not None and record['state'] == 'committed':
+                route = (record.get('result') or {}).get('route')
+        if route is None:
             raise Refusal('replacement lacks its original admission route')
         connection.execute('UPDATE work SET route=? WHERE work_id=?', (route, work_id))
         connection.execute('UPDATE work_run_state SET acting_job_id=? WHERE work_id=?', (job_id, work_id))

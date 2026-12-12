@@ -44,7 +44,21 @@ def fence_in(connection, job_id):
     This reads the same journal as completion and integration commits. A
     reservation is not dispatch permission, even if election never succeeds.
     """
-    return next((one for one in reservations(connection) if one['predecessor'] == job_id), None)
+    from .publication_recovery import prior_job_in
+    fences = {one['predecessor']: one for one in reversed(reservations(connection))}
+    if not fences:
+        return None
+    seen = set()
+    while job_id is not None:
+        if job_id in seen:
+            _refuse('cyclic linked publication lineage')
+        seen.add(job_id)
+        if job_id in fences:
+            return fences[job_id]
+        # REC-9 is a linked Run: its new review/admission effects are fenced
+        # with the producer, while its already-admitted ending stays available.
+        job_id = prior_job_in(connection, job_id)
+    return None
 
 
 def require_unfenced(connection, job_id):
