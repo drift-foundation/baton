@@ -450,3 +450,25 @@ class TheORDINARYOpenerIsUNCHANGED(ReadOnlyCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AWriterFOLDSItsWalOnCloseEvenWithAReaderOpen(ReadOnlyCase):
+    """02L D-ai: a status or TUI reader still open when the writer closes
+    (`mode=ro` cannot checkpoint) must not strand committed frames in `-wal`;
+    an offline conversion would otherwise find a nonempty journal."""
+
+    def test_the_writers_close_leaves_no_wal_frame_and_the_row_is_in_the_file(self):
+        from baton_v12.job_manager import job_signature
+        store = self.store()
+        store.transact("op-wal", "sample", job_signature("sample", {}),
+                       lambda connection: {"kept": True})
+        reader = self.reading()
+        store.close()
+        wal = self.job_path + "-wal"
+        self.assertEqual(os.path.getsize(wal) if os.path.exists(wal) else 0, 0)
+        reader.close()
+        alone = sqlite3.connect("file:" + self.job_path + "?immutable=1", uri=True)
+        try:
+            self.assertEqual(alone.execute("SELECT count(*) FROM operations WHERE operation_id = 'op-wal'").fetchone()[0], 1)
+        finally:
+            alone.close()

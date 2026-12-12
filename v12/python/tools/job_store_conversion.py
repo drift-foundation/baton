@@ -61,6 +61,7 @@ STEP_INDEX = "operations_by_kind_job"
 ADMISSION_TABLE = "run_lineage"
 SHAPE_DIGESTS = {18: 'e86bb9ed3c6028b79048228f48e27dba18ce4fb898629a7af0bdf2b894549229', 19: 'fc92c8d2b056ef1a12d48aca4e681fa26b9b24b5b7f22d2bbb3fa2c205735a60'}
 HISTORY = "job-store-conversions.jsonl"
+WAL_CHECKPOINTS = ".wal-checkpoints.jsonl"
 SUFFIXES = ("-wal", "-shm", "-journal")
 # The POSIX access ACL, where the file system keeps one. A default ACL is a
 # directory's and a file has none; other attributes (an SELinux label, for
@@ -124,6 +125,154 @@ def _files(store):
             held[suffix] = {"bytes": os.path.getsize(store + suffix),
                             "sha256": _sha256(store + suffix)}
     return held
+
+
+def _holders(store):
+    """Processes with the store or a sidecar open, as far as /proc lets this user see.
+
+    Returns the visible holders as "pid N (comm)" and how many processes could
+    not be inspected; a refusal names both rather than guessing.
+    """
+    wanted = set()
+    for suffix in ("",) + SUFFIXES:
+        try:
+            wanted.add(os.stat(store + suffix)[:2])
+        except OSError:
+            pass
+    found, hidden = [], 0
+    try:
+        pids = [name for name in os.listdir("/proc") if name.isdigit()]
+    except OSError:
+        return found, None
+    for pid in pids:
+        try:
+            descriptors = os.listdir("/proc/" + pid + "/fd")
+        except PermissionError:
+            hidden += 1
+            continue
+        except OSError:
+            continue
+        for descriptor in descriptors:
+            try:
+                held = os.stat("/proc/" + pid + "/fd/" + descriptor)[:2]
+            except OSError:
+                continue
+            if held in wanted:
+                try:
+                    comm = Path("/proc/" + pid + "/comm").read_text().strip()
+                except OSError:
+                    comm = "?"
+                found.append("pid " + pid + " (" + comm + ")")
+                break
+    return found, hidden
+
+
+def _holding(store):
+    found, hidden = _holders(store)
+    if found:
+        return "open by " + ", ".join(found)
+    if hidden is None:
+        return "its holders cannot be listed (/proc unreadable)"
+    return ("no holder visible to this user" + (
+        " (" + str(hidden) + " processes could not be inspected; run as the "
+        "service identity or root to see them)" if hidden else ""))
+
+
+def fold_wal(store):
+    """02L D-ai: fold a stopped store's nonempty WAL into the store file, or refuse.
+
+    Called only under the stopped-instance admission lock, after the proof that
+    no supervisor is live. A WAL left by a reader that closed after the last
+    writer (or by a writer that was killed) holds COMMITTED frames; SQLite's
+    own TRUNCATE checkpoint copies every one into the store and empties the
+    WAL. It must be complete -- not busy, every frame checkpointed, the WAL
+    empty afterwards -- or nothing is claimed and the refusal names what holds
+    the store. A hot rollback `-journal` is not folded and stays a refusal.
+
+    The store's modification time is set to the newer of its own and the
+    WAL's from before the fold: the content is the same committed state the
+    settled status read, and the settled-status freshness check must keep
+    meaning "no write after the read". Returns None when there was nothing to
+    fold, otherwise the evidence the conversion record keeps.
+    """
+    wal = store + "-wal"
+    if os.path.islink(wal):
+        raise ConversionRefusal(wal + " is a symlink; refused. Nothing was changed.")
+    if not os.path.exists(wal) or not os.path.getsize(wal):
+        return None
+    if os.path.exists(store + "-journal") and os.path.getsize(store + "-journal"):
+        raise ConversionRefusal(
+            store + "-journal is a nonempty rollback journal beside a WAL; "
+            "refused for investigation. Nothing was changed.")
+    found, _hidden = _holders(store)
+    if found:
+        raise ConversionRefusal(
+            store + " has a nonempty WAL (" + str(os.path.getsize(wal)) + " bytes) "
+            "and is " + _holding(store) + "; close it (status, TUI, API writer) "
+            "and rerun. Nothing was changed.")
+    evidence = {"store": store, "wal_bytes_before": os.path.getsize(wal),
+                "wal_sha256_before": _sha256(wal), "main_sha256_before": _sha256(store)}
+    mtime = max(os.stat(store).st_mtime_ns, os.stat(wal).st_mtime_ns)
+    answer = None
+    try:
+        connection = sqlite3.connect("file:" + quote(os.path.abspath(store), safe="/")
+                                     + "?mode=rw", uri=True, isolation_level=None,
+                                     timeout=0)
+        try:
+            mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+            if mode == "wal":
+                answer = tuple(connection.execute(
+                    "PRAGMA wal_checkpoint(TRUNCATE)").fetchone())
+        finally:
+            connection.close()
+    except sqlite3.Error as failure:
+        raise ConversionRefusal(
+            store + ": the WAL could not be checkpointed (" + str(failure)
+            + "); the store is " + _holding(store) + ". Its committed data is "
+            "still in " + wal + "; nothing was lost. Close the holder and rerun.")
+    remaining = os.path.getsize(wal) if os.path.exists(wal) else 0
+    if answer is None or answer[0] != 0 or answer[1] != answer[2] or remaining:
+        raise ConversionRefusal(
+            store + ": the WAL checkpoint was incomplete (journal mode "
+            + repr(mode) + ", busy/log/checkpointed " + repr(answer) + ", "
+            + str(remaining) + " WAL bytes remain); the store is "
+            + _holding(store) + ". Its committed data is still in the store "
+            "and " + wal + "; nothing was lost. Close the holder and rerun.")
+    os.utime(store, ns=(os.stat(store).st_atime_ns, mtime))
+    _fsync(store)
+    _fsync_directory(store)
+    evidence.update(checkpoint={"busy": answer[0], "log": answer[1],
+                                "checkpointed": answer[2]},
+                    main_sha256_after=_sha256(store), performed_at=_now())
+    # DURABLE BEFORE ANY LATER STEP CAN BE INTERRUPTED: the conversion record
+    # also carries it, but a stop before that record is written must not
+    # erase the fact that the store file was rewritten by a checkpoint.
+    with open(store + WAL_CHECKPOINTS, "a") as log:
+        log.write(json.dumps(evidence, sort_keys=True) + "\n")
+        log.flush()
+        os.fsync(log.fileno())
+    return evidence
+
+
+def folded_into(store):
+    """The logged checkpoint that produced the store file as it is now, if any.
+
+    A rerun after an interrupted convert finds nothing left to fold; the
+    record it writes still says the source it copied was made by a fold.
+    """
+    try:
+        lines = Path(store + WAL_CHECKPOINTS).read_text().splitlines()
+    except FileNotFoundError:
+        return None
+    current = _sha256(store)
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if type(entry) is dict and entry.get("main_sha256_after") == current:
+            return entry
+    return None
 
 
 def _fsync_directory(place):
@@ -494,9 +643,9 @@ def _source_checks(places, authority_uuid, shapes):
         if os.path.exists(store + suffix) and os.path.getsize(store + suffix):
             raise ConversionRefusal(
                 store + suffix + " holds " + str(os.path.getsize(store + suffix))
-                + " bytes the store file does not: the instance did not stop "
-                "cleanly. Start and stop it once with its own build, which "
-                "folds them in, then rerun. Nothing was changed.")
+                + " bytes the store file does not, after convert folded the "
+                "WAL: something wrote to the stopped store; find it with "
+                "`fuser`, stop it, then rerun. Nothing was changed.")
     connection = _readonly(store)
     try:
         meta = {row["key"]: row["value"] for row in connection.execute(
@@ -574,6 +723,7 @@ def convert(place, settled_status, *, stream, now=_now):
                       "there is nothing to convert", file=stream)
                 return 0
         status, status_digest = _settled(document, settled_status, places)
+        folded = fold_wal(places["store"]) or folded_into(places["store"])
         before = _files(places["store"])
         access = _access(places["store"])
         _may_hand_over(access)
@@ -653,6 +803,8 @@ def convert(place, settled_status, *, stream, now=_now):
                                  access=access),
                   "converted": {"path": places["converted"], "sha256": converted},
                   "converted_at": now()}
+        if folded is not None:
+            record["wal_checkpoint"] = folded
         record["conversion_id"] = "job-store-conversion:" + hashlib.sha256(
             json.dumps([before, converted, record["converted_at"]],
                        sort_keys=True).encode("utf-8")).hexdigest()

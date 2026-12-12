@@ -28,16 +28,26 @@ def _files(path):
         _require(not Path(path + suffix).is_symlink(), "symlink sidecar refused")
     for suffix in ("-wal", "-journal"):
         _require(not os.path.exists(path + suffix) or os.path.getsize(path + suffix) == 0,
-                 "nonempty journal: stop cleanly with the original build first")
+                 path + ": nonempty journal; `authority-store convert` folds a WAL left by a "
+                 "clean stop, a rollback journal is refused for investigation")
     return preservation._files(path)
 
 
 @contextmanager
-def _selected(place):
+def _selected(place, settled_status=None):
     document = instance.read(place)
     paths = names(instance.layout(document["destination"])["authority_store"])
     with stack.admission(Path(document["state"])):
         preservation._stopped(Path(document["state"]))
+        settled = folded = None
+        if settled_status is not None:
+            # 02L D-ai: convert, and only convert, folds a WAL a clean stop
+            # left behind -- in the Authority store and in the Run store it
+            # reads -- under this lock and after the proof above. The settled
+            # read is checked first, so a stale one refuses untouched.
+            settled = preservation._settled(document, settled_status, paths)
+            folded = [one for one in (preservation.fold_wal(place) or preservation.folded_into(place)
+                                      for place in (paths["store"], document["job_store"])) if one]
         _files(paths["store"])
         # Serialize against API writers as well as the stack. No schema/open
         # migration is run, and no transaction is committed to the original.
@@ -46,7 +56,10 @@ def _selected(place):
             connection.execute("BEGIN IMMEDIATE")
             meta = dict(connection.execute("SELECT key,value FROM meta"))
             _require(meta.get("authority_uuid") == document["authority_uuid"], "Authority UUID differs from instance")
-            yield document, paths
+            if settled_status is None:
+                yield document, paths
+            else:
+                yield document, paths, settled, folded
         finally:
             connection.close()
 
@@ -115,8 +128,7 @@ def _verify(source, target, authority_uuid, *, job_store):
 
 
 def convert(place, settled_status, *, stream):
-    with _selected(place) as (document, paths):
-        status, status_digest = preservation._settled(document, settled_status, paths)
+    with _selected(place, settled_status) as (document, paths, (status, status_digest), folded):
         accepted_status = dict(path=str(settled_status), sha256=status_digest, observed_at=status["observed_at"])
         record = preservation._load(paths["record"])
         if record is not None:
@@ -135,6 +147,8 @@ def convert(place, settled_status, *, stream):
                           instance=_binding(document, paths), source_files=_files(paths["store"]),
                           access=preservation._access(paths["store"]), settled_status=accepted_status,
                           run_store=dict(path=document['job_store'], files=_files(document['job_store'])))
+            if folded:
+                record["wal_checkpoints"] = folded
             preservation._publish(paths["record"], record)
         # Only a recorded interrupted preparation owns these disposable files.
         for key in ("partial", "converted"):

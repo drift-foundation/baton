@@ -366,10 +366,110 @@ class ASourceItCannotCarryIsRefusedUntouched(Fixture):
             self.assertIn("converted only under a stopped stack", self.refused("convert"))
         self.assertSourceIntact()
 
-    def test_uncheckpointed_wal_frames_are_refused(self):
+    def test_wal_bytes_without_a_valid_frame_carry_no_row_and_are_recorded(self):
+        """SQLite's own recovery reads no committed frame from them; the fold records their digest."""
+        before = self.rows(self.store_path)
+        os.utime(self.store_path, (conversion._instant(SETTLED_AT) - 60,) * 2)
         Path(self.store_path + "-wal").write_bytes(b"frames")
         os.utime(self.store_path + "-wal", (0, 0))
-        self.assertIn("did not stop cleanly", self.refused("convert"))
+        code, said = self.run_step("convert")
+        self.assertEqual(code, 0, said)
+        folded = json.loads(Path(self.names["record"]).read_text())["wal_checkpoint"]
+        self.assertEqual((folded["wal_bytes_before"], folded["wal_sha256_before"]),
+                         (6, hashlib.sha256(b"frames").hexdigest()))
+        self.assertEqual(self.rows(self.store_path), before)
+
+
+def strand_in_wal(test, place, *statements, at):
+    """02L D-ai: what the rollout found. A writer commits in WAL mode and
+    closes while a reader is still open, so SQLite leaves every committed
+    frame in `-wal`; the reader's close cannot checkpoint. Simulated with
+    real SQLite connections, not crafted bytes."""
+    writer = sqlite3.connect(place, isolation_level=None)
+    writer.execute("PRAGMA journal_mode = WAL")
+    for statement in statements:
+        writer.execute(statement)
+    reader_ = sqlite3.connect("file:" + place + "?mode=ro", uri=True)
+    reader_.execute("SELECT count(*) FROM meta").fetchone()
+    writer.close()
+    reader_.close()
+    test.assertGreater(os.path.getsize(place + "-wal"), 0)
+    for one in (place, place + "-wal"):
+        os.utime(one, (at, at))
+
+
+def main_file_only(place, sql):
+    """Read the store FILE alone, ignoring any WAL."""
+    with closing(sqlite3.connect("file:" + place + "?immutable=1", uri=True)) as connection:
+        return connection.execute(sql).fetchall()
+
+
+class AWalLeftByACleanStopIsFolded(Fixture):
+    """02L D-ai: committed rows that exist only in the WAL are carried, never lost."""
+
+    def strand(self):
+        with closing(sqlite3.connect(self.store_path)) as connection:
+            columns = [row[1] for row in connection.execute("PRAGMA table_info(operations)")]
+        copied = ", ".join("'other-wal'" if name == "operation_id" else '"' + name + '"' for name in columns)
+        strand_in_wal(self, self.store_path,
+                      "INSERT INTO operations SELECT " + copied + " FROM operations WHERE operation_id = 'other-1'",
+                      at=conversion._instant(SETTLED_AT) - 30)
+        self.assertEqual(main_file_only(self.store_path, "SELECT 1 FROM operations WHERE operation_id = 'other-wal'"), [])
+        self.wal_bytes = os.path.getsize(self.store_path + "-wal")
+
+    def assertCarried(self):
+        with closing(sqlite3.connect(self.store_path)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT kind FROM operations WHERE operation_id = 'other-wal'").fetchall(), [("sample",)])
+            self.assertEqual(connection.execute(
+                "SELECT value FROM meta WHERE key = 'schema_version'").fetchall(), [("19",)])
+
+    def test_rows_only_in_the_wal_are_present_after_cutover_and_the_fold_is_recorded(self):
+        self.strand()
+        code, said = self.run_step("convert")
+        self.assertEqual(code, 0, said)
+        self.assertFalse(os.path.exists(self.store_path + "-wal") and os.path.getsize(self.store_path + "-wal"))
+        record = json.loads(Path(self.names["record"]).read_text())
+        self.assertEqual(record["wal_checkpoint"]["wal_bytes_before"], self.wal_bytes)
+        self.assertEqual(record["wal_checkpoint"]["checkpoint"]["busy"], 0)
+        self.assertEqual(record["wal_checkpoint"]["main_sha256_after"], record["source"]["files"]["main"])
+        for step in ("verify", "cutover"):
+            code, said = self.run_step(step)
+            self.assertEqual(code, 0, said)
+        self.assertCarried()
+
+    def test_a_store_held_open_is_refused_naming_the_holder_and_nothing_is_lost(self):
+        self.strand()
+        before = (self.bytes(self.store_path), self.bytes(self.store_path + "-wal"))
+        holder = sqlite3.connect("file:" + self.store_path + "?mode=ro", uri=True)
+        try:
+            holder.execute("SELECT count(*) FROM operations").fetchone()
+            said = self.refused("convert")
+        finally:
+            holder.close()
+        self.assertIn("nonempty WAL", said)
+        self.assertIn("pid " + str(os.getpid()), said)
+        self.assertIn("Nothing was changed", said)
+        self.assertEqual((self.bytes(self.store_path), self.bytes(self.store_path + "-wal")), before)
+        self.assertFalse(os.path.lexists(self.names["record"]))
+        for step in ("convert", "verify", "cutover"):
+            code, said = self.run_step(step)
+            self.assertEqual(code, 0, said)
+        self.assertCarried()
+
+    def test_a_rerun_after_an_interrupted_convert_is_safe_and_keeps_the_fold_evidence(self):
+        self.strand()
+        def stop(*_args, **_named):
+            raise KeyboardInterrupt("simulated stop after the fold")
+        with mock.patch.object(conversion, "_source_checks", stop), self.assertRaises(KeyboardInterrupt):
+            self.run_step("convert")
+        self.assertFalse(os.path.lexists(self.names["record"]))
+        for step in ("convert", "convert", "verify", "cutover"):
+            code, said = self.run_step(step)
+            self.assertEqual(code, 0, said)
+        self.assertCarried()
+        [history] = (Path(self.destination) / conversion.HISTORY).read_text().splitlines()
+        self.assertEqual(json.loads(history)["wal_checkpoint"]["wal_bytes_before"], self.wal_bytes)
 
 
 class AnInterruptionIsContinuedForward(Fixture):
@@ -899,6 +999,54 @@ class AuthorityCutover(Fixture):
         finally:
             connection.close()
         self.assertEqual(Path(self.authority_path).read_bytes(), self.original)
+
+    def strand_authority(self):
+        import time
+        strand_in_wal(self, self.authority_path,
+                      "UPDATE work SET rationale = 'only in the WAL' WHERE work_id = '0000000a-W99'",
+                      at=time.time() - 30)
+        self.assertNotEqual(main_file_only(self.authority_path, "SELECT rationale FROM work"), [("only in the WAL",)])
+        return os.path.getsize(self.authority_path + "-wal")
+
+    def test_authority_rows_only_in_the_wal_are_present_after_cutover(self):
+        wal_bytes = self.strand_authority()
+        result, output = self.command("convert")
+        self.assertEqual(result, 0, output)
+        record = json.loads(output)
+        [folded] = record["wal_checkpoints"]
+        self.assertEqual((folded["store"], folded["wal_bytes_before"]), (self.authority_path, wal_bytes))
+        for step in ("verify", "cutover"):
+            result, output = self.command(step)
+            self.assertEqual(result, 0, output)
+        with closing(sqlite3.connect(self.authority_path)) as connection:
+            self.assertEqual(connection.execute("SELECT rationale FROM work WHERE work_id = '0000000a-W99'").fetchall(),
+                             [("only in the WAL",)])
+            self.assertEqual(connection.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchall(), [("10",)])
+
+    def test_authority_held_open_with_a_wal_is_refused_naming_the_holder(self):
+        self.strand_authority()
+        before = Path(self.authority_path + "-wal").read_bytes()
+        holder = sqlite3.connect("file:" + self.authority_path + "?mode=ro", uri=True)
+        try:
+            holder.execute("SELECT count(*) FROM work").fetchone()
+            result, output = self.command("convert")
+        finally:
+            holder.close()
+        self.assertEqual(result, 2)
+        self.assertIn("pid " + str(os.getpid()), output)
+        self.assertEqual(Path(self.authority_path + "-wal").read_bytes(), before)
+        self.steps()
+
+    def test_authority_rerun_after_an_interrupted_convert_is_safe(self):
+        from tools import authority_conversion
+        wal_bytes = self.strand_authority()
+        with mock.patch.object(authority_conversion, "convert_copy", side_effect=OSError("interrupted copy")):
+            self.assertEqual(self.command("convert")[0], 2)
+        self.steps()
+        with closing(sqlite3.connect(self.authority_path)) as connection:
+            self.assertEqual(connection.execute("SELECT rationale FROM work").fetchall(), [("only in the WAL",)])
+        retired = json.loads(self.command("show")[1])
+        self.assertEqual(retired["wal_checkpoints"][0]["wal_bytes_before"], wal_bytes)
 
     def test_interrupted_preparation_replays(self):
         from tools import authority_conversion

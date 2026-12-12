@@ -32,7 +32,7 @@ ids = [
     'tests.tools.test_job_store_conversion.ASourceItCannotCarryIsRefusedUntouched.test_an_unsettled_or_stale_settled_read_is_refused',
     'tests.tools.test_job_store_conversion.ASourceItCannotCarryIsRefusedUntouched.test_a_filtered_status_view_is_refused',
     'tests.tools.test_job_store_conversion.ASourceItCannotCarryIsRefusedUntouched.test_a_running_stack_is_refused',
-    'tests.tools.test_job_store_conversion.ASourceItCannotCarryIsRefusedUntouched.test_uncheckpointed_wal_frames_are_refused',
+    'tests.tools.test_job_store_conversion.ASourceItCannotCarryIsRefusedUntouched.test_wal_bytes_without_a_valid_frame_carry_no_row_and_are_recorded',
     'tests.tools.test_job_store_conversion.AnInterruptionIsContinuedForward.test_a_stop_before_the_copy_is_recorded_leaves_only_an_ineligible_partial',
     'tests.tools.test_job_store_conversion.AnInterruptionIsContinuedForward.test_a_stop_before_verification_is_never_cut_over',
     'tests.tools.test_job_store_conversion.AnInterruptionIsContinuedForward.test_a_tampered_or_differing_conversion_is_not_verified',

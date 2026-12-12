@@ -862,3 +862,22 @@ class ReadOnlyOpening(StoreCase):
         # AND THE WRITER IS UNDISTURBED: it still commits afterwards.
         serving.create_work("0000000a-W3", "baton.impl", operation_id="op-3")
         self.assertIsNotNone(serving.project_work("0000000a-W3"))
+
+
+class AWriterFoldsItsWalOnClose(StoreCase):
+    """02L D-ai: the Authority writer's close checkpoints even while a reader is open."""
+
+    def test_a_reader_open_at_the_writers_close_strands_no_frame(self):
+        writer = Authority.create(self.path, authority_uuid=UUID)
+        writer.create_work("0000000a-W98", "impl", operation_id="wal-fold")
+        with Authority.open_readonly(self.path, expected_authority_uuid=UUID) as reader:
+            reader_store_open = True
+            writer.dispose()
+            wal = self.path + "-wal"
+            self.assertEqual(os.path.getsize(wal) if os.path.exists(wal) else 0, 0)
+        self.assertTrue(reader_store_open)
+        alone = sqlite3.connect("file:" + self.path + "?immutable=1", uri=True)
+        try:
+            self.assertEqual(alone.execute("SELECT count(*) FROM work WHERE work_id = '0000000a-W98'").fetchone()[0], 1)
+        finally:
+            alone.close()
