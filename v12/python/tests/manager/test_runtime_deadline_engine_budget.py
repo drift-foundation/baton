@@ -192,28 +192,19 @@ class EngineBudget(unittest.TestCase):
                 calls.run.assert_called_once_with(["docker", "container", "inspect", "selected-name"], 1050)
 
     def test_retained_owner_responses_replay_exact_cleanup_without_docker(self):
-        source = Path(gate.__file__).parent / "owner-execution-164414" / "run"
-        digests = (
-            "43463c6164b60e9d4b50ddd01bc3e9ecc4c94fca2a4c1133a707de64a00e8d78",
-            "0d9b74feb2c8b79af82ff162889aa1976ece3b2708b5fad523b9667dc84e7464",
-            "6d4eb8bf965b30636f230007a94dcc9478f613229900c8d0f02b6c547152c81d",
-            "ad4ea8d76420dddf9373014fdc25ed4c6358533c61d5a7f3e81062afa9437653",
-            "990f547a1bb032df2e4dd7a2711489630b086b429bbdf9ca19b45a1cd1fe4718",
-            "3c6060438c411dec564b50234e3b6e6e5c60da2bd9baae49b3b520cdaeb5e087",
-        )
-        missing = [f"parent-call-{index}.json" for index in range(1, 7)
-                   if not (source / f"parent-call-{index}.json").is_file()]
-        self.assertFalse(missing, "environment prerequisite: restore the six pinned owner-execution-164414/run replay inputs; missing " + ", ".join(missing))
-        records = []
-        for index, digest in enumerate(digests, 1):
-            raw = (source / f"parent-call-{index}.json").read_bytes()
-            self.assertEqual(hashlib.sha256(raw).hexdigest(), digest)
-            records.append(json.loads(raw))
+        # Preserve the six-call/four-resource replay independently of retired
+        # development dossiers. These are labelled simulated wire responses,
+        # not a claim to have recovered the missing historical owner bytes.
+        source = Path(__file__).parents[1] / "fixtures/runtime-deadline-cleanup-replay.json"
+        raw = source.read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), "8c7ef479121e99284cb16333f9f396b5fb5318e60e71f1583a53039088d50bd3")
+        fixture = json.loads(raw)
+        records = fixture["records"]
         names = {row["command"][-1] for row in records if row["command"][1:3] == ["container", "inspect"]}
         self.assertEqual(len(names), 4)
         self.root.mkdir()
         (self.root / "names").mkdir()
-        inventory = gate.Inventory(self.root / "names", "6eb2ab1bec5a4b92bb2d69fbe5db1a71")
+        inventory = gate.Inventory(self.root / "names", fixture["run_id"])
         for name in names:
             inventory.register(name)
         remaining = iter(records)

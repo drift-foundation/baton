@@ -1,0 +1,72 @@
+{
+  "provenance": "Synthetic maintained Docker wire responses: three absent resources and one owned resource removed by immutable ID. Not owner-execution-164414 evidence.",
+  "run_id": "fixture-cleanup-replay",
+  "records": [
+    {
+      "command": [
+        "docker",
+        "container",
+        "inspect",
+        "absent-sibling"
+      ],
+      "returncode": 1,
+      "stdout": "[]\n",
+      "stderr": "Error response from daemon: No such container: absent-sibling\n"
+    },
+    {
+      "command": [
+        "docker",
+        "container",
+        "inspect",
+        "absent-runtime"
+      ],
+      "returncode": 1,
+      "stdout": "[]\n",
+      "stderr": "Error response from daemon: No such container: absent-runtime\n"
+    },
+    {
+      "command": [
+        "docker",
+        "container",
+        "inspect",
+        "absent-custodian"
+      ],
+      "returncode": 1,
+      "stdout": "[]\n",
+      "stderr": "Error response from daemon: No such container: absent-custodian\n"
+    },
+    {
+      "command": [
+        "docker",
+        "container",
+        "inspect",
+        "owned-runtime"
+      ],
+      "returncode": 0,
+      "stdout": "[{\"Id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"Name\": \"/owned-runtime\", \"Config\": {\"Labels\": {\"org.baton.w32577.gate\": \"fixture-cleanup-replay\"}}}]",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "docker",
+        "rm",
+        "--force",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "returncode": 0,
+      "stdout": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "docker",
+        "container",
+        "inspect",
+        "owned-runtime"
+      ],
+      "returncode": 1,
+      "stdout": "[]\n",
+      "stderr": "Error response from daemon: No such container: owned-runtime\n"
+    }
+  ]
+}
