@@ -69,6 +69,7 @@ import argparse
 import json
 import os
 import stat
+import time
 
 __all__ = ["ENDING_MODES", "MAX_PATH", "MAX_REGISTRY_BYTES",
            "MAX_SOURCES", "OPERAND", "SCHEMA", "SourceRefusal",
@@ -109,6 +110,10 @@ MAX_PATH = 4096
 
 _REGISTRY_MEMBERS = ("schema", "sources")
 _SOURCE_MEMBERS = ("path", "provider", "reference")
+WORKER_OAUTH_FORMAT = "claude-worker-oauth"
+# A dedicated source must outlive the selected worker invocation. Operators
+# select a larger margin when their provider limit exceeds this minimum.
+MIN_WORKER_VALIDITY_SECONDS = 7200
 
 # NO GROUP AND NO OTHER PERMISSION. `credentials.VOLATILE_FILE` is 0640 because
 # the manager's slot is delivered to a runtime that already holds the
@@ -383,7 +388,10 @@ def held_registry(document):
     held = []
     seen = []
     for entry in sources:
-        _document(entry, "a user credential source", _SOURCE_MEMBERS)
+        members = (*_SOURCE_MEMBERS, "format") if type(entry) is dict and "format" in entry else _SOURCE_MEMBERS
+        _document(entry, "a user credential source", members)
+        if "format" in entry and entry["format"] != WORKER_OAUTH_FORMAT:
+            _refuse("unsupported credential source format")
         # BOTH HELD THE SAME WAY THE MANAGER HOLDS THEM, and neither
         # interpreted. `credentials.resolved_delivery` proves the provider and
         # the reference of one slot's mapping as exact non-empty encodable
@@ -406,6 +414,8 @@ def held_registry(document):
         seen.append(key)
         held.append({"provider": provider, "reference": reference,
                      "path": path})
+        if "format" in entry:
+            held[-1]["format"] = entry["format"]
     return tuple(held)
 
 
@@ -618,6 +628,8 @@ class UserCredentialSources:
         from baton_v12.provider_policy.home import MAX_SUBSCRIPTION_BYTES
         raw = _proved_read(chosen[0]["path"], limit=MAX_SUBSCRIPTION_BYTES if subscription_file else self.max_bearer,
                            what=f"the credential source for {named}")
+        if chosen[0].get("format") == WORKER_OAUTH_FORMAT:
+            return _worker_oauth(raw, subscription_file=subscription_file)
         if subscription_file:
             if not raw:
                 _refuse("subscription-login file is incomplete")
@@ -636,3 +648,42 @@ class UserCredentialSources:
                     f"file is not a credential, and delivering one would fail "
                     f"three layers away from its cause")
         return bearer
+
+
+def _worker_oauth(raw, *, subscription_file):
+    """Validate a dedicated, non-refreshable Claude login; deliver it unchanged.
+
+    This is the native Claude credential-file shape, prepared by the operator,
+    not an interactive login copied from a host session. No refresh is attempted.
+    Refusals deliberately contain neither source text nor decoder diagnostics.
+    """
+    try:
+        text = raw.decode("utf-8")
+        document = json.loads(text, object_pairs_hook=_unique_oauth_members)
+    except (UnicodeError, ValueError):
+        raise SourceRefusal("dedicated Claude credential is not unambiguous UTF-8 JSON") from None
+    if type(document) is not dict or set(document) != {"claudeAiOauth"}:
+        _refuse("dedicated Claude credential requires only claudeAiOauth")
+    oauth = document["claudeAiOauth"]
+    if type(oauth) is not dict or set(oauth) != {"accessToken", "expiresAt", "scopes"}:
+        _refuse("dedicated Claude credential requires accessToken, expiresAt and scopes, with no refresh token")
+    token = oauth["accessToken"]
+    if (type(token) is not str or not token.startswith("sk-ant-oat01-")
+            or len(token) <= len("sk-ant-oat01-") or not token.isascii()
+            or any(not (one.isalnum() or one in "-_") for one in token)):
+        _refuse("dedicated Claude credential requires a setup-token OAuth access token")
+    expiry = oauth["expiresAt"]
+    if type(expiry) is not int or expiry <= (time.time() + MIN_WORKER_VALIDITY_SECONDS) * 1000:
+        _refuse("dedicated Claude credential must remain valid for more than 7200 seconds; provision a new dedicated token")
+    if oauth["scopes"] != ["user:inference"]:
+        _refuse("dedicated Claude credential requires only the user:inference scope")
+    return raw if subscription_file else text
+
+
+def _unique_oauth_members(pairs):
+    document = {}
+    for key, value in pairs:
+        if key in document:
+            raise ValueError("duplicate credential member")
+        document[key] = value
+    return document

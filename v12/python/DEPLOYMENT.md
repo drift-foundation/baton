@@ -1203,6 +1203,90 @@ column to fix; two counts that both match mean the values differ somewhere
 inside, and `credential_profile` in the grants file is the authority for what
 they should be.
 
+### Dedicated Claude worker credential (01K)
+
+Do not point a long-running Claude worker at the interactive host's
+`~/.claude/.credentials.json`. Refreshing that login can revoke the access token
+already copied into a running attempt; an atomic copy does not prevent server-side
+revocation. Provision a **separate long-lived worker token**, never a copy of the
+interactive login. Baton performs no login, refresh, expiry extension or write-back.
+
+On a trusted operator terminal, run `claude setup-token`. The
+[Claude authentication guide](https://code.claude.com/docs/en/authentication#generate-a-long-lived-token)
+describes this headless token and its lifetime. Do not record that terminal or
+paste the result into commands, deployment JSON, source control, messages or logs.
+Use the actual issuance expiry, not a guessed future date. This Baton source uses
+the native Claude credential-file representation so the token stays in a
+read-only file, rather than a provider environment variable.
+
+Create the source once, owned by the manager user, with mode 0600. For example,
+the following reads the token without terminal echo and creates a new file
+without overwriting any existing credential. The expiry prompt is Unix milliseconds
+from the token's issuance record. The source must fit the existing 4096-byte token
+source bound.
+
+```sh
+umask 077
+mkdir -p ~/.baton
+python3 - <<'SETUP'
+import getpass, json, os
+from pathlib import Path
+path = Path.home() / ".baton" / "claude-worker.json"
+token = getpass.getpass("Dedicated setup-token (hidden): ")
+expiry = int(input("Token expiry (Unix milliseconds): "))
+payload = {"claudeAiOauth": {"accessToken": token, "expiresAt": expiry,
+                           "scopes": ["user:inference"]}}
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w") as output:
+    json.dump(payload, output)
+    output.write("\n")
+SETUP
+```
+
+Add an entry to the existing private `baton.user-credential-sources/1` registry:
+
+```json
+{
+  "provider": "claude-subscription",
+  "reference": "dedicated-worker",
+  "path": "/home/OPERATOR/.baton/claude-worker.json",
+  "format": "claude-worker-oauth"
+}
+```
+
+Use the exact provider/reference pair selected by the deployment's Claude
+`credential_profile`; change that mapping explicitly if adopting the example
+reference. The existing `claude` logical slot and `mounted-readonly` provider
+contract remain unchanged. Keep the registry private (0600) and never add token
+bytes to it. Entries without `format` retain their legacy behavior; they do not
+receive the dedicated-source validation or an isolation guarantee.
+
+Before container launch the source reader proves private file ownership and mode,
+exact registry selection, bounded unambiguous UTF-8 JSON, a setup-token shaped
+access token, inference-only scope, no refresh token and more than 7200 seconds
+remaining validity. Missing, malformed, expired, near-expiry, public or ambiguous
+sources refuse there with secret-free diagnostics. For provider invocations longer
+than two hours, provision enough additional validity for the entire selected limit.
+This local validation cannot detect server-side revocation or prove that an
+operator supplied truthful expiry metadata; those remain operator responsibilities.
+
+Each attempt receives the source as-is through Baton's existing private delivery
+and matching read-only Claude consumer mount. Host login rotation does not reread,
+replace or refresh that delivery. Existing context and adjacent session state are
+unchanged. Renew an expiring dedicated token deliberately, then replace the private
+source for future attempts; never rotate/revoke a dedicated token still needed by
+a running attempt. Do not register the interactive login as this format or add a
+`refreshToken` field to make it pass.
+
+`sh v12/python/verify-worker-credential.sh` uses deterministic fixture tokens and
+simulated provider revocation, plus the real source reader, launch credential
+preparation and mount-policy checks. It does not prove live CLI authentication or
+server revocation behavior. The owner performs the live check with the selected
+Claude image: authenticate using this dedicated source, refresh a separate host
+interactive login during the run, and confirm subsequent worker requests succeed.
+No worker-image or provider-policy change is needed for the source-reader change;
+install the reviewed host runtime before selecting the new registry format.
+
 ### Removing the shared `/run/baton/credentials` staging
 
 **A deployment no longer stages credential material into a shared host

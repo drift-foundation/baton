@@ -1781,3 +1781,118 @@ class SubscriptionFiles(_Fixture):
         source = self.private("whitespace", raw)
         config = self.registry("whitespace-registry", [{"provider": "synthetic", "reference": "synthetic", "path": source}])
         self.assertEqual(self.resolver(config).resolve_file("synthetic", "synthetic"), raw)
+
+
+class DedicatedClaudeWorkerCredential(_Seam):
+    """Simulated provider tokens; real source reader and launch delivery owner."""
+
+    def setUp(self):
+        super().setUp()
+        self.clock = mock.patch.object(user_credentials.time, "time", return_value=1800000000)
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
+        self.token = "sk-ant-oat01-dedicated-fixture-never-a-live-token"
+        self.document = {"claudeAiOauth": {"accessToken": self.token,
+            "expiresAt": 1831536000000, "scopes": ["user:inference"]}}
+        self.raw = " \n" + json.dumps(self.document, indent=2) + "\n"
+        self.source = self.private("worker.json", self.raw)
+        self.config = self.registry("worker-registry.json", [{"provider": "claude-subscription",
+            "reference": "dedicated-worker", "path": self.source,
+            "format": user_credentials.WORKER_OAUTH_FORMAT}])
+        self.reader = self.resolver(self.config)
+        self.manager = self.manager_home()
+
+    def launch_delivery(self, attempt):
+        from types import SimpleNamespace
+        from tools.single_worker import _SingleWorker
+        provider_home = os.path.join(self.home, "provider-" + attempt)
+        os.makedirs(os.path.join(provider_home, ".claude"))
+        worker = SimpleNamespace(
+            given={"credential_resolution": [{"slot": "claude", "provider": "claude-subscription",
+                "reference": "dedicated-worker"}], "provider_contract": {
+                "adapter": {"credential": {"mode": "mounted-readonly", "path": ".claude/.credentials.json"}}}},
+            credential_home=self.manager, credential_provider=self.reader, group=os.getgid(),
+            _provider_mount=lambda launched: SimpleNamespace(boundary=lambda: (provider_home, "/run/baton/provider-home", True)))
+        delivery, orphan = _SingleWorker._credential(worker, attempt, {"execution_runtime": "not-started"}, None)
+        self.assertIsNone(orphan)
+        return self.delivered(self.manager, delivery)
+
+    def test_host_rotation_does_not_revoke_dedicated_worker_delivery(self):
+        host = self.private("host-login.json", '{"accessToken":"host-before"}')
+        delivery = self.launch_delivery("running")
+        source, target = delivery.mounts()[0]
+        self.assertEqual(target, "/run/baton/credentials/claude")
+        with open(source, "rb") as stream:
+            self.assertEqual(stream.read(), self.raw.encode())
+        # Simulated provider revokes the old host token on rotation. The
+        # provider consumes the native credential file delivered by Baton.
+        valid_tokens = {"host-before", self.token}
+        def provider_request():
+            with open(source) as stream:
+                return json.load(stream)["claudeAiOauth"]["accessToken"] in valid_tokens
+        self.assertTrue(provider_request())
+        replacement = self.private("host-next.json", '{"accessToken":"host-after"}')
+        os.replace(replacement, host)
+        valid_tokens.remove("host-before")
+        valid_tokens.add("host-after")
+        # Remove the dedicated source too: an in-flight attempt never rereads
+        # either source. No per-attempt or mid-turn refresh exists.
+        os.unlink(self.source)
+        self.assertTrue(provider_request())
+        with open(source, "rb") as stream:
+            self.assertEqual(stream.read(), self.raw.encode())
+        record = json.dumps(delivery.record(runtime_id="fixture-runtime"))
+        self.assertNotIn(self.token, record)
+        self.assertNotIn(self.source, record)
+        with self.assertRaises(ContractRefusal):
+            check_no_durable_secret(self.raw, what="fixture output")
+
+    def test_new_attempts_copy_the_dedicated_source_without_refresh(self):
+        first = self.launch_delivery("first")
+        second = self.launch_delivery("second")
+        self.assertNotEqual(first.root, second.root)
+        for delivery in (first, second):
+            with open(delivery.mounts()[0][0], "rb") as stream:
+                self.assertEqual(stream.read(), self.raw.encode())
+        self.assertEqual(self.reader.resolve_file("claude-subscription", "dedicated-worker"), self.raw.encode())
+        with open(self.source, "rb") as stream:
+            self.assertEqual(stream.read(), self.raw.encode())
+
+    def test_bad_sources_refuse_at_launch_delivery_without_material(self):
+        import copy
+        variants = [b"", b"\xff", b"not-json", b'[]', b'{}',
+            b'{"claudeAiOauth":{},"claudeAiOauth":{}}']
+        for key, value in (("refreshToken", "fixture-refresh-secret"), ("accessToken", "bad secret"),
+                           ("accessToken", "sk-ant-oat01-"), ("expiresAt", True),
+                           ("expiresAt", 1800000000000), ("expiresAt", 1800007200000),
+                           ("expiresAt", "1831536000000"), ("scopes", ["user:profile", "user:inference"])):
+            changed = copy.deepcopy(self.document)
+            changed["claudeAiOauth"][key] = value
+            variants.append(json.dumps(changed).encode())
+        for index, raw in enumerate(variants):
+            with self.subTest(index=index):
+                with open(self.source, "wb") as stream:
+                    stream.write(raw)
+                with self.assertRaises(user_credentials.SourceRefusal) as caught:
+                    self.launch_delivery("bad-" + str(index))
+                self.assertNotIn(self.token, str(caught.exception))
+                self.assertNotIn("fixture-refresh-secret", str(caught.exception))
+                self.assertNamesNoPath(caught.exception)
+                self.assertFalse(os.path.exists(self.manager.volatile_root("bad-" + str(index))))
+
+    def test_missing_private_wrong_selection_and_unknown_format_refuse(self):
+        with self.assertRaises(user_credentials.SourceRefusal):
+            self.reader("claude-subscription", "host-interactive")
+        os.chmod(self.source, 0o644)
+        with self.assertRaises(user_credentials.SourceRefusal):
+            self.launch_delivery("public")
+        os.chmod(self.source, 0o600)
+        os.unlink(self.source)
+        with self.assertRaises(user_credentials.SourceRefusal):
+            self.launch_delivery("missing")
+        with open(self.config) as stream:
+            registry = json.load(stream)
+        registry["sources"][0]["format"] = "unknown-secret-canary"
+        with self.assertRaises(user_credentials.SourceRefusal) as caught:
+            user_credentials.held_registry(registry)
+        self.assertNotIn("unknown-secret-canary", str(caught.exception))
