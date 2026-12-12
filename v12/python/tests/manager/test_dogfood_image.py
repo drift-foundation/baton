@@ -25,11 +25,13 @@ be one.
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
 import unittest
 import uuid
+from unittest import mock
 
 WORKER = (pathlib.Path(__file__).resolve().parents[3] / "worker")
 MARK = "baton-w39357-dogfood"
@@ -64,17 +66,28 @@ class TheDogfoodImageIsBuiltAndProbed(unittest.TestCase):
                 f"W39357's acceptance requires a built dogfood image and "
                 f"{why}. That is a failed prerequisite for a required gate, "
                 f"not a reason to pass without running it.")
-        cls.image = f"{MARK}:{uuid.uuid4().hex[:12]}"
-        cls.addClassCleanup(
-            lambda: subprocess.run(
-                [ENGINE, "image", "rm", "--force", cls.image],
-                capture_output=True, timeout=300))
+        # Snapshot all IDs (including dangling/intermediate images) and tags
+        # before building. A cache hit is not an image this fixture owns.
+        found = subprocess.run(
+            [ENGINE, "image", "ls", "--all", "--no-trunc", "--format", "{{json .}}"],
+            capture_output=True, timeout=120, check=True)
+        cls.preexisting_images = {}
+        for line in found.stdout.decode("utf-8").splitlines():
+            row = json.loads(line)
+            image_id = row["ID"]
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+                raise AssertionError(f"invalid pre-build image ID: {image_id!r}")
+            cls.preexisting_images.setdefault(image_id, set()).add((row["Repository"], row["Tag"]))
+        directory = tempfile.TemporaryDirectory(prefix="dogfood-image-")
+        cls.addClassCleanup(directory.cleanup)
+        iidfile = pathlib.Path(directory.name) / "image.id"
+        cls.addClassCleanup(cls.remove_created_image, iidfile)
         built = subprocess.run(
             [ENGINE, "build", "-f", str(WORKER / "Dockerfile.claude"),
              # W71917: THE CONTEXT IS `v12`, because the recipe now
              # copies the distribution's profile package beside the
              # worker modules and a context cannot reach above itself.
-             "-t", cls.image, str(WORKER.parent)],
+             "--iidfile", str(iidfile), str(WORKER.parent)],
             capture_output=True, timeout=2400)
         # W71917: BOTH STREAMS, because the legacy builder writes its steps
         # AND its failures to STDOUT. Showing only stderr reported a build
@@ -85,6 +98,27 @@ class TheDogfoodImageIsBuiltAndProbed(unittest.TestCase):
             f"the dogfood image did not build (exit {built.returncode})\n"
             f"stdout: {built.stdout.decode('utf-8', 'replace')[-3000:]}\n"
             f"stderr: {built.stderr.decode('utf-8', 'replace')[-2000:]}")
+
+        cls.image = cls.read_image_id(iidfile)
+
+    @staticmethod
+    def read_image_id(iidfile):
+        image_id = iidfile.read_text("utf-8").strip()
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+            raise AssertionError(f"invalid build image ID: {image_id!r}")
+        return image_id
+
+    @classmethod
+    def remove_created_image(cls, iidfile):
+        if not iidfile.exists():
+            return  # Failed builds need not produce a final image.
+        image_id = cls.read_image_id(iidfile)
+        if image_id in cls.preexisting_images:
+            return
+        # Build without a tag so even a dangling cache hit stays untouched.
+        # Do not prune pre-existing parent layers or force an in-use image.
+        subprocess.run([ENGINE, "image", "rm", "--no-prune", image_id],
+                       capture_output=True, timeout=300, check=True)
 
     def ran(self, *argv, entrypoint="/bin/sh"):
         """One throwaway container, `--network none` and no credential root.
@@ -459,6 +493,116 @@ class TheDogfoodImageIsBuiltAndProbed(unittest.TestCase):
             "-c", "python3 -c \"import baton_v12\" 2>&1; true")
         self.assertEqual(status, 0)
         self.assertIn("ModuleNotFoundError", out)
+
+
+class DogfoodCleanupOwnership(unittest.TestCase):
+    """Deterministic Docker-boundary simulation; runs the real class fixture."""
+
+    OLD = "sha256:" + "a" * 64
+    NEW = "sha256:" + "b" * 64
+
+    def exercise(self, tags, *, cache_hit=True, build_failure=False,
+                 inventory_failure=False, missing_iid=False, invalid_iid=False,
+                 removal_failure=False):
+        images = {self.OLD: set(tags), "sha256:" + "c" * 64: set()}
+        before = {key: set(value) for key, value in images.items()}
+        calls = []
+        fixture = type("Fixture", (TheDogfoodImageIsBuiltAndProbed,), {})
+
+        def docker(argv, **kwargs):
+            calls.append(argv)
+            action = argv[1:3]
+            if action == ["image", "ls"]:
+                self.assertIn("--all", argv)
+                self.assertIn("--no-trunc", argv)
+                if inventory_failure:
+                    raise subprocess.CalledProcessError(1, argv)
+                rows = [dict(ID=key, Repository=repo, Tag=tag)
+                        for key, refs in images.items()
+                        for repo, tag in (refs or {("<none>", "<none>")})]
+                return subprocess.CompletedProcess(argv, 0, "\n".join(json.dumps(row) for row in rows).encode(), b"")
+            if argv[1] == "build":
+                self.assertEqual(calls[0][1:3], ["image", "ls"])
+                self.assertNotIn("-t", argv)
+                self.assertNotIn("--tag", argv)
+                image_id = self.OLD if cache_hit else self.NEW
+                if not missing_iid:
+                    images.setdefault(image_id, set())
+                    pathlib.Path(argv[argv.index("--iidfile") + 1]).write_text(
+                        "unsafe:tag" if invalid_iid else image_id + "\n")
+                return subprocess.CompletedProcess(argv, int(build_failure), b"build output", b"build error")
+            if action == ["image", "rm"]:
+                self.assertIn("--no-prune", argv)
+                self.assertNotIn("--force", argv)
+                self.assertNotIn("-f", argv)
+                self.assertTrue(kwargs["check"])
+                if removal_failure:
+                    raise subprocess.CalledProcessError(1, argv)
+                del images[argv[-1]]
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            self.fail(f"unexpected Docker operation: {argv}")
+
+        with mock.patch(__name__ + ".reachable", return_value=(True, "simulated")), \
+                mock.patch(__name__ + ".subprocess.run", side_effect=docker):
+            try:
+                if inventory_failure:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        fixture.setUpClass()
+                elif build_failure or invalid_iid:
+                    with self.assertRaises(AssertionError):
+                        fixture.setUpClass()
+                else:
+                    fixture.setUpClass()
+                    self.assertEqual(fixture.image, self.OLD if cache_hit else self.NEW)
+                    self.assertEqual(fixture.preexisting_images, {key: refs or {("<none>", "<none>")} for key, refs in before.items()})
+            finally:
+                fixture.doClassCleanups()
+        errors = fixture.tearDown_exceptions
+        self.assertEqual(len(errors), int(invalid_iid or removal_failure))
+        return before, images, calls
+
+    def test_full_cache_hit_preserves_all_existing_images_and_tags(self):
+        before, after, calls = self.exercise({("owner/worker", "latest"), ("owner/worker", "stable")})
+        self.assertEqual(after, before)
+        self.assertFalse(any(call[1:3] == ["image", "rm"] for call in calls))
+
+    def test_full_cache_hit_preserves_a_dangling_image(self):
+        before, after, calls = self.exercise(set())
+        self.assertEqual(after, before)
+        self.assertFalse(any(call[1:3] == ["image", "rm"] for call in calls))
+
+    def test_new_image_is_removed_without_touching_existing_tags(self):
+        before, after, calls = self.exercise({("owner/worker", "stable")}, cache_hit=False)
+        self.assertEqual(after, before)
+        self.assertEqual(calls[-1], [ENGINE, "image", "rm", "--no-prune", self.NEW])
+
+    def test_failed_build_with_cached_id_preserves_existing_image(self):
+        before, after, _ = self.exercise({("owner/worker", "stable")}, build_failure=True)
+        self.assertEqual(after, before)
+
+    def test_failed_build_with_new_id_cleans_only_that_image(self):
+        before, after, _ = self.exercise({("owner/worker", "stable")}, cache_hit=False, build_failure=True)
+        self.assertEqual(after, before)
+
+    def test_failed_build_without_id_removes_nothing(self):
+        before, after, calls = self.exercise(set(), build_failure=True, missing_iid=True)
+        self.assertEqual(after, before)
+        self.assertFalse(any(call[1:3] == ["image", "rm"] for call in calls))
+
+    def test_inventory_failure_prevents_build_and_cleanup(self):
+        before, after, calls = self.exercise(set(), inventory_failure=True)
+        self.assertEqual(after, before)
+        self.assertEqual(len(calls), 1)
+
+    def test_invalid_build_id_refuses_removal(self):
+        before, after, calls = self.exercise(set(), invalid_iid=True)
+        self.assertEqual(after, before)
+        self.assertFalse(any(call[1:3] == ["image", "rm"] for call in calls))
+
+    def test_removal_failure_is_reported_without_forcing(self):
+        before, after, calls = self.exercise(set(), cache_hit=False, removal_failure=True)
+        self.assertEqual(after, {**before, self.NEW: set()})
+        self.assertEqual(calls[-1], [ENGINE, "image", "rm", "--no-prune", self.NEW])
 
 
 if __name__ == "__main__":

@@ -1063,3 +1063,21 @@ The new `tests.tools.test_absolute_instance` is registered once in the parallel
 registry and in `tools-pure`. Run on the final candidate only. See
 [ABSOLUTE-INSTANCE.md](ABSOLUTE-INSTANCE.md) for the command inventory and the
 real versus simulated boundaries. Existing expectations are unchanged.
+
+### Dogfood image cleanup ownership
+
+`sh v12/python/verify-dogfood-cleanup.sh` uses plain `python3 -B` and the
+parallel runner's accounted shard machinery to select nine exact cleanup test
+IDs in the existing `tests.manager.test_dogfood_image` module (`manager-engine`).
+It runs the real class setup and cleanup against a deterministic Docker subprocess
+simulation: tagged and dangling full cache hits preserve every prior ID and tag;
+new final images alone are removed, without force or parent pruning. Inventory,
+build, malformed-ID and removal failures are covered. Existing image-content
+probe expectations are unchanged. No registry change is needed.
+
+Set `BATON_DOGFOOD_CLEANUP_SUMMARY` to retain the JSON ledger and adjacent
+before/after source identities; retain the console log with them. Run the final
+candidate only. The worker gate requires neither Docker nor a frozen distro and
+does not claim a live cache-hit build. The original image probes require a
+separately selected Docker/network image build; do not select the whole module
+or whole engine group in a worker without those prerequisites.
