@@ -609,8 +609,8 @@ class UserCredentialSources:
         raw = _proved_read(self.place, limit=MAX_REGISTRY_BYTES,
                            what="the credential source registry")
         try:
-            document = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as broken:
+            document = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_members)
+        except (UnicodeDecodeError, ValueError, RecursionError) as broken:
             raise SourceRefusal(
                 f"the credential source registry is one JSON document and "
                 f"this one is not ({type(broken).__name__})") from None
@@ -659,8 +659,8 @@ def _worker_oauth(raw, *, subscription_file):
     """
     try:
         text = raw.decode("utf-8")
-        document = json.loads(text, object_pairs_hook=_unique_oauth_members)
-    except (UnicodeError, ValueError):
+        document = json.loads(text, object_pairs_hook=_unique_members)
+    except (UnicodeError, ValueError, RecursionError):
         raise SourceRefusal("dedicated Claude credential is not unambiguous UTF-8 JSON") from None
     if type(document) is not dict or set(document) != {"claudeAiOauth"}:
         _refuse("dedicated Claude credential requires only claudeAiOauth")
@@ -680,7 +680,8 @@ def _worker_oauth(raw, *, subscription_file):
     return raw if subscription_file else text
 
 
-def _unique_oauth_members(pairs):
+def _unique_members(pairs):
+    """Reject ambiguous source selection and material without echoing members."""
     document = {}
     for key, value in pairs:
         if key in document:

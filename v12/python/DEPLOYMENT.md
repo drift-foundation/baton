@@ -1270,6 +1270,10 @@ than two hours, provision enough additional validity for the entire selected lim
 This local validation cannot detect server-side revocation or prove that an
 operator supplied truthful expiry metadata; those remain operator responsibilities.
 
+The registry also refuses duplicate JSON members, including repeated `path`,
+`format` or `sources` members. It never resolves ambiguity by taking the last
+value, and refuses malformed registry JSON before opening a credential source.
+
 Each attempt receives the source as-is through Baton's existing private delivery
 and matching read-only Claude consumer mount. Host login rotation does not reread,
 replace or refresh that delivery. Existing context and adjacent session state are

@@ -1082,6 +1082,10 @@ source compatibility. Mount facts and provider authentication are simulated; no
 live provider, engine, frozen distribution or prepared-interpreter resolver is
 used. The owner owns live authentication and revocation qualification.
 
+The source tests also cover ambiguous registry members before any source read,
+excessively nested JSON refusal, and deliberate operator replacement affecting
+only future attempts while an existing attempt retains its original delivery.
+
 Run on the final candidate only. `BATON_WORKER_CREDENTIAL_SUMMARY` retains the
 JSON ledger, collected/executed IDs, duration, environment and before/after source
 identities. Retain the console log beside them. The gate includes all touched

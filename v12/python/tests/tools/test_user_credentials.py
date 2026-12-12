@@ -1858,10 +1858,42 @@ class DedicatedClaudeWorkerCredential(_Seam):
         with open(self.source, "rb") as stream:
             self.assertEqual(stream.read(), self.raw.encode())
 
+    def test_operator_replacement_only_changes_future_attempts(self):
+        first = self.launch_delivery("before-replacement")
+        renewed = self.raw.replace(self.token, self.token + "-renewed")
+        replacement = self.private("renewed-worker.json", renewed)
+        os.replace(replacement, self.source)
+        second = self.launch_delivery("after-replacement")
+        for delivery, expected in ((first, self.raw), (second, renewed)):
+            with open(delivery.mounts()[0][0], "rb") as stream:
+                self.assertEqual(stream.read(), expected.encode())
+
+    def test_ambiguous_registry_refuses_before_opening_any_source(self):
+        with open(self.config) as stream:
+            registry = stream.read()
+        variants = [registry.replace('"sources":', '"sources": [], "sources":'),
+            registry.replace('"path":', '"path": "/private-canary", "path":'),
+            registry.replace('"format":', '"format": "private-canary", "format":'),
+            '[' * 1100 + '"private-canary"' + ']' * 1100]
+        original_read = user_credentials._proved_read
+        for index, raw in enumerate(variants):
+            with self.subTest(index=index):
+                with open(self.config, "w") as stream:
+                    stream.write(raw)
+                with mock.patch.object(user_credentials, "_proved_read", wraps=original_read) as reads:
+                    with self.assertRaises(user_credentials.SourceRefusal) as caught:
+                        self.launch_delivery("registry-bad-" + str(index))
+                self.assertEqual([call.args[0] for call in reads.call_args_list], [self.config])
+                self.assertNotIn("private-canary", str(caught.exception))
+                self.assertNamesNoPath(caught.exception)
+                self.assertFalse(os.path.exists(self.manager.volatile_root("registry-bad-" + str(index))))
+
     def test_bad_sources_refuse_at_launch_delivery_without_material(self):
         import copy
         variants = [b"", b"\xff", b"not-json", b'[]', b'{}',
-            b'{"claudeAiOauth":{},"claudeAiOauth":{}}']
+            b'{"claudeAiOauth":{},"claudeAiOauth":{}}',
+            b'[' * 1100 + b'"fixture-refresh-secret"' + b']' * 1100,
+            self.raw.replace('"accessToken":', '"accessToken": "fixture-refresh-secret", "accessToken":').encode()]
         for key, value in (("refreshToken", "fixture-refresh-secret"), ("accessToken", "bad secret"),
                            ("accessToken", "sk-ant-oat01-"), ("expiresAt", True),
                            ("expiresAt", 1800000000000), ("expiresAt", 1800007200000),
