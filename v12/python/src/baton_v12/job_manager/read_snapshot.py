@@ -26,6 +26,7 @@ def load(store, job_ids=None):
         else:
             # The related closure includes dependency states, MANUAL phases
             # and recovery ancestry. It never includes unrelated Jobs.
+            from .run_replacement import BIND
             rendered = set(job_ids)
             selected = {row[0] for row in connection.execute(
                 "WITH RECURSIVE related(job_id) AS ("
@@ -34,8 +35,9 @@ def load(store, job_ids=None):
                 "UNION SELECT phase.job_id FROM manual_phases phase JOIN related ON phase.execution_job_id = related.job_id "
                 "UNION SELECT json_extract(dependency.value, '$.job_id') FROM stages stage JOIN related ON stage.job_id = related.job_id, json_each(stage.depends_on) dependency "
                 "UNION SELECT fresh.prior_job_id FROM fresh_attempts fresh JOIN related ON fresh.job_id = related.job_id "
-                "UNION SELECT json_extract(op.result, '$.prior_job_id') FROM operations op JOIN related ON json_extract(op.result, '$.job_id') = related.job_id WHERE op.state = 'committed' AND json_extract(op.result, '$.prior_job_id') IS NOT NULL"
-                ") SELECT job_id FROM related", (json.dumps(sorted(rendered)),))}
+                "UNION SELECT json_extract(op.result, '$.prior_job_id') FROM operations op JOIN related ON json_extract(op.result, '$.job_id') = related.job_id WHERE op.state = 'committed' AND json_extract(op.result, '$.prior_job_id') IS NOT NULL "
+                "UNION SELECT json_extract(op.result, '$.predecessor') FROM operations op JOIN related ON json_extract(op.result, '$.job_id') = related.job_id WHERE op.state = 'committed' AND op.kind = ?"
+                ") SELECT job_id FROM related", (json.dumps(sorted(rendered)), BIND))}
             wanted = json.dumps(sorted(selected))
             for table in ('jobs', 'manual_jobs', 'manual_phases', 'stages', 'job_execution_limits', 'template_jobs', 'design_continuations', 'role_assignments'):
                 tables[table] = [dict(row) for row in connection.execute(

@@ -95,7 +95,7 @@ def evaluate(store, authority, work_id):
             continue
         runs = authority.job_runs(edge['requires'])
         job_id = runs['satisfying_job_id']
-        reason, done = 'has no satisfying Run', None
+        reason, done = 'has no nominated Job', None
         if job_id is not None:
             done = successful_done.receipt_of(store, job_id)
             if done is None or done['receipt'] != runs['done_receipt']:
@@ -103,14 +103,17 @@ def evaluate(store, authority, work_id):
                 reason = 'satisfying Run receipt unavailable'
             else:
                 reason = 'DONE'
-        elif runs['revision'] <= 1 and runs['selected_job_id'] is not None:
-            # Reconcile pre-01L committed successes through their real owner.
-            successful_done.record_satisfying(store, authority, runs['selected_job_id'])
-            again = authority.job_runs(edge['requires'])
-            if again['satisfying_job_id'] is not None:
-                job_id = again['satisfying_job_id']
+        elif runs['selected_job_id'] is not None:
+            job_id = runs['selected_job_id']
+            selected = authority.work_selection(edge['requires'])
+            bound = creation.project_binding_of(store, job_id)
+            if runs['revision'] <= 1 and selected and selected['activation'] and bound == selected['selection'] and submission.stages_of(store, job_id) and all(row['work_id'] == edge['requires'] for row in submission.stages_of(store, job_id)):
+                # Read legacy completion without mutating a read-only Authority.
+                # refresh imports the satisfying reference through its owner.
                 done = successful_done.receipt_of(store, job_id)
-                reason = 'DONE'
+                reason = 'DONE' if done else 'not DONE'
+            else:
+                reason = 'not DONE' if bound and 'replacement' in bound else 'Job association unavailable or admission incomplete'
         details.append(dict(edge_id=edge['edge_id'], work_id=edge['requires'], job_id=job_id, done=done, reason=reason))
     blocked = [one for one in details if one['done'] is None]
     return dict(graph=graph, prerequisites=details, ready=not blocked,
