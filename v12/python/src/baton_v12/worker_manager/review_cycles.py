@@ -1654,6 +1654,8 @@ def _review_result(value):
 
 
 def line_identity(authority_uuid, work_id, *, run_id=None):
+    boundaries.text(authority_uuid, "a line's authority UUID")
+    boundaries.identity(work_id, "a line's Work identity")
     operands = dict(authority_uuid=authority_uuid, work_id=work_id)
     if run_id is not None:
         operands['run_id'] = boundaries.identity(run_id, "a line's Run identity")
@@ -1711,6 +1713,12 @@ def create_line(store, *, source, declared_base, profile,
         "authority_uuid": authority_uuid, "work_id": work_id})
     if retained_input is not None and run_id is None:
         raise ContractRefusal('refused', 'precondition', 'retained input requires an explicit successor Run')
+    if run_id is not None:
+        boundaries.identity(run_id, "a line's Run identity")
+    if retained_input is not None:
+        boundaries.document(retained_input, "a line's retained Run input", required=("head", "tree"), optional=("producing_attempt",))
+        boundaries.text(retained_input["head"], "a line's retained Run head")
+        boundaries.text(retained_input["tree"], "a line's retained Run tree")
     if run_id is not None:
         manager_signature('review-line.run.prepare', dict(run_id=run_id))
     _upgrade_run_lines(store)

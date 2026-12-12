@@ -70,6 +70,7 @@ from .test_offers import (FakeSession, PRINCIPAL, PROFILE, ROUTE, SCOPE,
 
 NOW = "2026-08-24T00:00:00.000Z"
 SURROGATE = "\ud800"
+RUN_PROBE = "01234567-run-probe"
 # W19784: the contract record's own published vectors, so the input pair a
 # witness composes is the one the finding published rather than one written to
 # pass this file's own rules.
@@ -12148,7 +12149,7 @@ class EveryProbeProvesItArrived(BoundaryCase):
             self.store, "review-attempt")
         connection.execute(
             "INSERT INTO review_lines VALUES (?, ?, ?, 'probe', ?, ?, ?, ?, ?, "
-            "?, ?, 'accepted', 1, 'checkpoint-probe', ?)",
+            "?, ?, 'accepted', 1, 'checkpoint-probe', ?, NULL)",
             ("line-probe", UUID, WORK, "a" * 40, source,
              source_stat.st_dev, source_stat.st_ino, line_path,
              line_stat.st_dev, line_stat.st_ino, NOW))
@@ -12339,6 +12340,13 @@ class EveryProbeProvesItArrived(BoundaryCase):
                 authority_uuid=UUID, work_id=WORK)
             return created
         return run
+
+    def spoiling_line_run(self):
+        # `run_id` is outside REVIEW_LINE_COLUMNS (line_of adds it when the
+        # upgraded table has it), so the derived column loop cannot spoil it.
+        self.review_cycle_world()
+        self.corrupt("UPDATE review_lines SET run_id = ?", self.SPOILED["identity"])
+        review_cycles.line_of(self.store, "line-probe")
 
     def spoiling_consumption_writer(self):
         fixture, _, writer = _consumption_fixture(self)
@@ -12607,6 +12615,23 @@ class EveryProbeProvesItArrived(BoundaryCase):
                 creating(work_id=SURROGATE),
             (at("create_line", "declared_base"), "a line's declared base"):
                 creating(declared_base=SURROGATE),
+            # 01L S3: the successor-Run operands and the identity they derive.
+            (at("create_line", "run_id"), "a line's Run identity"):
+                creating(run_id=SURROGATE),
+            (at("create_line", "retained_input"), "a line's retained Run input"):
+                creating(run_id=RUN_PROBE, retained_input={"head": "a" * 40}),
+            (at("create_line", "retained_input.head"), "a line's retained Run head"):
+                creating(run_id=RUN_PROBE, retained_input={"head": "", "tree": "b" * 40}),
+            (at("create_line", "retained_input.tree"), "a line's retained Run tree"):
+                creating(run_id=RUN_PROBE, retained_input={"head": "a" * 40, "tree": ""}),
+            (at("line_identity", "authority_uuid"), "a line's authority UUID"):
+                lambda: review_cycles.line_identity(SURROGATE, WORK),
+            (at("line_identity", "work_id"), "a line's Work identity"):
+                lambda: review_cycles.line_identity(UUID, SURROGATE),
+            (at("line_identity", "run_id"), "a line's Run identity"):
+                lambda: review_cycles.line_identity(UUID, WORK, run_id=SURROGATE),
+            (("adopted", "review_cycles.py:line_of", "review_lines.run_id"), "a persisted development line"):
+                self.spoiling_line_run,
             (at("grant_writer", "line_id"), "a development line identity"):
                 lambda: review_cycles.grant_writer(
                     self.store, line_id=SURROGATE, attempt_id="attempt",

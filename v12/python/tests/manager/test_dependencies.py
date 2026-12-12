@@ -1084,6 +1084,7 @@ class NoPublicOperationTakesInternalState(unittest.TestCase):
         'response_room',
         'result_digest',
         'retained_head',
+        'retained_input',
         'retire_stopped',
         'route',
         'selected',
