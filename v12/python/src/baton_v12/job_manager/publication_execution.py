@@ -2758,10 +2758,13 @@ def deliver_review_item(store, seam, *, decision_id, now=None):
         if started and not gone:
             remaining.append(
                 f"the review attempt's runtime is stopped and retained. With "
-                f"the manager stopped, remove it with: manager "
+                f"the manager stopped, preview its removal with: manager "
+                f"settlement-preview --instance <instance.json> --job "
+                f"{job_id} --attempt {review['attempt_id']} (stage "
+                f"{review['stage_id']}), then remove it with: manager "
                 f"settlement-remove --instance <instance.json> --job "
-                f"{job_id} --stage {review['stage_id']} --episode "
-                f"{review['episode']} --reason <why>")
+                f"{job_id} --attempt {review['attempt_id']} --digest "
+                f"<digest> --reason <why>")
         if not started and state is not None \
                 and state.get("assignment") is not None:
             remaining.append(

@@ -791,6 +791,41 @@ def retire_held_unable(control, port, adapter, *, attempt_id, terminal, writer_i
 # -- the two endings ---------------------------------------------------------
 
 
+def _cancel_retiring(end):
+    """02S: EVERY held return of a wrapped ending entry point retires its
+    runtime once the Job's committed cancellation ordered the attempt's stop.
+
+    One choke point rather than a hook beside each `held` return, so a held
+    shape added later inside these endings is covered by construction (02S
+    review rounds 2 and 3 each found a return the per-return hooks missed).
+    The held document is returned unchanged except `cleaned_up`: its reason
+    and any verdict or response are not delivered and not relabelled. A
+    runtime whose cleanup already settled (a historical re-entry) is left
+    alone. `projection.CANCEL_RETIRED_HOLDS` names the stage kinds whose
+    composed ending is one of these entry points; nothing else has its stop
+    ordered over a hold.
+    """
+    import functools
+
+    @functools.wraps(end)
+    def ending(control, port, adapter, *args, **kwargs):
+        answered = end(control, port, adapter, *args, **kwargs)
+        if held_account(answered) is None:
+            return answered
+        attempt_id = kwargs.get("attempt_id") or answered.get("attempt_id")
+        if not attempt_id or not _cancellation_ordered(control, attempt_id):
+            return answered
+        from ..worker_manager import attempt_runtime_of
+        if (attempt_runtime_of(control, attempt_id) or {}).get("cleanup") in ("retained", "complete"):
+            return answered
+        return dict(answered, cleaned_up=_cancelled_cleanup(
+            control, port, adapter, attempt_id=attempt_id,
+            retention_policy_digest=kwargs["retention_policy_digest"], govern=kwargs.get("govern")))
+    ending.cancel_retiring = True
+    return ending
+
+
+@_cancel_retiring
 def end_implementation(control, port, adapter, publication, *, attempt_id,
                        disposition, terminal, writer_id, generation, profile,
                        retention_disposition, retention_policy_digest,
@@ -1675,6 +1710,7 @@ def _cleaning_implementation(control, port, adapter, publication, *,
             "released": released}
 
 
+@_cancel_retiring
 def end_review(control, port, adapter, *, attachment_id, disposition, verdict,
                profile, retention_disposition, retention_policy_digest,
                govern=None):
@@ -1717,6 +1753,7 @@ def end_review(control, port, adapter, *, attachment_id, disposition, verdict,
         resolve=lambda _frozen: verdict)
 
 
+@_cancel_retiring
 def end_review_from_result(control, port, adapter, *, attachment_id,
                            disposition, terminal, profile,
                            retention_disposition, retention_policy_digest,
@@ -1788,6 +1825,7 @@ def end_review_from_result(control, port, adapter, *, attachment_id,
             reviewer_verification=reviewer_verification, _allow_uncertain=True))
 
 
+@_cancel_retiring
 def end_response_from_result(control, port, adapter, *, attachment_id,
                              disposition, terminal, profile,
                              retention_disposition, retention_policy_digest,
@@ -2001,6 +2039,25 @@ def _historical_review_custody(control, *, attempt_id, disposition, terminal,
         retention_policy_digest=retention_policy_digest,
         what="historical review replay")
     return frozen, receipt, held
+
+
+def _cancellation_ordered(control, attempt_id):
+    """02S: the cancellation owner recorded that it ORDERED this attempt's
+    cessation (agent and runtime both accepted the stop)."""
+    from ..worker_manager.failure_cause import attempt_cessation_outcome_of
+    cessation = attempt_cessation_outcome_of(control, attempt_id, "cancellation")
+    return cessation is not None and cessation.get("outcome") == "ordered"
+
+
+def _cancelled_cleanup(control, port, adapter, *, attempt_id, retention_policy_digest, govern):
+    """02S: a HELD review ending of a cancelled attempt still retires its
+    runtime. The hold keeps the verdict undelivered and its recorded reason;
+    it no longer keeps the stopped runtime, its cleanup and its reservation
+    waiting for an answer the cancellation already ruled out."""
+    cleanup = authorize_cleanup(control, port, adapter, attempt_id=attempt_id,
+                                retention_policy_digest=retention_policy_digest, govern=govern)
+    return (type(cleanup) is dict and cleanup.get("state") == "absent"
+            and cleanup.get("cleanup") in ("retained", "complete"))
 
 
 def _ended_review(control, port, adapter, *, attachment_id, disposition,

@@ -57,7 +57,7 @@ __all__ = ["TRANSITIONS", "AXES", "CONTEXT_COLUMNS",
            "pin_boundary_identity", "boundary_identity_of",
            "recorded_input_of",
            "request_runtime_start",
-           "reconcile_runtime", "request_cancellation",
+           "reconcile_runtime", "request_cancellation", "confirm_owner_absence",
            "finalize_quiescent_assignment", "assignment_of",
            "unstarted_cancellation_of"]
 
@@ -74,7 +74,9 @@ def _frozen(moves):
 TRANSITIONS = _frozen({
     # `uncertain` is where the two runtime axes are deliberately asymmetric: it
     # may return to a positive observation, and it may NEVER become
-    # `destroyed`. Destruction is a fact about the world, and inferring it from
+    # `destroyed` through this table. Owner ruling 2026-12-12 (Work 02U):
+    # only the owner's explicit, digest-bound confirmation of a by-id absence
+    # (`confirm_owner_absence`) moves an uncertain runtime to `destroyed`. Destruction is a fact about the world, and inferring it from
     # a failure to look would report a cleaned-up runtime that is still
     # executing somebody's code.
     "consent_runtime": {
@@ -224,6 +226,14 @@ def attempt_runtime_of(store, attempt_id):
     return {"attempt_id": found["runtime_attempt_id"],
             **({"model_attribution": model_attribution.diagnostic_of(store, attempt_id)} if selected is not None else {}),
             **({"model_attribution_hold": account["cause"]} if account is not None and account["outcome"] == "held" else {}),
+            # Work 02P: the owner's acceptance choice and a provider's own
+            # failure are separate facts beside the frozen hold.
+            **({"model_attribution_acceptance": "available"} if account is not None and account["outcome"] == "held"
+               and model_attribution.acceptable_hold(store, attempt_id) is not None else
+               {"model_attribution_acceptance": "owner-accepted-unconfirmed"} if account is not None
+               and account["outcome"] == model_attribution.ACCEPTED_OUTCOME else {}),
+            **({"provider_failure": failure["kind"]} if selected is not None and account is not None and account["outcome"] == "held"
+               and (failure := model_attribution.provider_failure(store, attempt_id)) is not None else {}),
             "runtime_id": found["runtime_id"],
             "execution_runtime": found["execution_runtime"],
             "cleanup": found["cleanup"],
@@ -2952,6 +2962,17 @@ def _settled(store, attempt, runtime_id, value, why, *, within=None):
     # leave the other two disagreeing -- which is exactly what my first attempt
     # at this correction did, inside `_attach`, until the second record refused.
     standing = _require_attempt(store, attempt_id)["execution_runtime"]
+    if standing == "uncertain" and value == "destroyed":
+        # OWNER RULING 2026-12-12 (Work 02U): AN UNCERTAIN RUNTIME IS NEVER
+        # DISCHARGED BY RECONCILIATION. An engine that answers "no such
+        # container" may be a reset engine or the wrong engine context; the
+        # record stays UNCERTAIN until the owner checks the host and confirms
+        # through `settlement-remove` (`confirm_owner_absence`).
+        why = (f"the engine reports runtime {runtime_id!r} absent by id; the record "
+               f"stays uncertain until the owner checks the host and confirms the "
+               f"absence (with the manager stopped -- baton-v12-stack stop -- run manager "
+               f"settlement-preview, then settlement-remove)")
+        value, inconclusive = "uncertain", True
     if value not in TRANSITIONS["execution_runtime"][standing] \
             and standing == "cancel-requested" and value == "running":
         why = (f"observed {value} for an attempt already cancelled; the exact "
@@ -4134,3 +4155,63 @@ def _quiescent(store, attempt_id, document):
             f"{name_value(attempt['runtime_id'])}; the record and the state "
             f"it was decided on must describe one runtime")
     return document
+
+
+OWNER_ABSENCE_CONFIRMATION = "baton.v12.owner-absence-confirmation/1"
+
+
+def confirm_owner_absence(store, adapter, *, attempt_id, confirmation):
+    """OWNER RULING 2026-12-12 (Work 02U, REC-2): THE ONLY WAY AN UNCERTAIN
+    RUNTIME BECOMES `destroyed`.
+
+    `confirmation` is the owner's explicit typed act, bound to the exact
+    runtime id and to the settlement preview digest the owner approved. The
+    adapter is asked again, BY THAT ID, and only its positive absence answer
+    is recorded -- as an observation, never inferred. Anything else refuses
+    and records nothing. A runtime already recorded `destroyed` for this id
+    answers unchanged, so a resumed confirmation is safe.
+    """
+    boundaries.capability(getattr(adapter, "observe", None),
+                          "the runtime adapter's observe")
+    taken = boundaries.document(confirmation, "an owner absence confirmation",
+                                required=("schema", "runtime_id", "preview_digest"))
+    if taken["schema"] != OWNER_ABSENCE_CONFIRMATION:
+        raise ContractRefusal("integrity", "schema",
+                              "an owner absence confirmation names its own schema")
+    boundaries.identity(taken["runtime_id"], "a confirmed runtime id")
+    boundaries.text(taken["preview_digest"], "a confirmed preview digest")
+    attempt = _require_attempt(store, attempt_id)
+    if attempt["runtime_id"] != taken["runtime_id"]:
+        raise ContractRefusal(
+            "refused", "precondition",
+            f"the owner confirmed runtime {name_value(taken['runtime_id'])} absent; "
+            f"attempt {name_value(attempt_id)} names {name_value(attempt['runtime_id'])}")
+    if attempt["execution_runtime"] == "destroyed":
+        return documents.observation(attempt_id=attempt_id, axis="execution_runtime",
+                                     value="destroyed", changed=False)
+    if attempt["execution_runtime"] != "uncertain":
+        raise ContractRefusal(
+            "refused", "precondition",
+            f"an owner absence confirmation is for an uncertain runtime; attempt "
+            f"{name_value(attempt_id)} is recorded {name_value(attempt['execution_runtime'])}")
+    state, _, why = _observed(adapter, taken["runtime_id"])
+    if state != "absent":
+        raise ContractRefusal(
+            "runtime-observation", "quiescence-unknown",
+            f"Runtime state is UNCERTAIN: the owner confirmed runtime "
+            f"{name_value(taken['runtime_id'])} absent and the engine now answers "
+            f"{state} ({why}); nothing was recorded")
+    moves = dict(TRANSITIONS["execution_runtime"])
+    moves["uncertain"] = tuple(moves["uncertain"]) + ("destroyed",)
+    connection = store._connection
+    connection.execute("SAVEPOINT owner_absence")
+    try:
+        incarnation, source_seq = _source_identity(store, None)
+        answer = _decide(store, attempt_id, "execution_runtime", "destroyed",
+                         moves, incarnation, source_seq, None)
+    except BaseException:
+        connection.execute("ROLLBACK TO owner_absence")
+        connection.execute("RELEASE owner_absence")
+        raise
+    connection.execute("RELEASE owner_absence")
+    return answer

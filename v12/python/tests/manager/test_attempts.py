@@ -4248,3 +4248,47 @@ class TheFailedStartEndingSurvivesInterruption(TheFailedStartReachesTheRuledEndi
 
         self.assertTrue(os.path.isdir(os.path.join(home, "workspace")),
                         "a recordless ending removed the material it retained")
+
+
+class OnlyTheOwnerConfirmsAnUncertainRuntimeAbsent(AttemptCase):
+    """02U (owner ruling 2026-12-12): `uncertain` -> `destroyed` only through
+    the owner's typed, digest-bound confirmation of a by-id absence."""
+
+    attached = CancellationFencesBeforeItStops.attached
+
+    def uncertain(self):
+        from baton_v12.worker_manager import attempts
+        self.attached()
+        observe(self.store, attempt_id=ATTEMPT, axis="execution_runtime", value="uncertain")
+        self.confirmation = {"schema": attempts.OWNER_ABSENCE_CONFIRMATION,
+                             "runtime_id": attempts.attempt_runtime_of(self.store, ATTEMPT)["runtime_id"],
+                             "preview_digest": "sha256:" + "0" * 64}
+        return attempts
+
+    def test_reconciliation_leaves_a_by_id_absence_uncertain(self):
+        attempts = self.uncertain()
+        self.adapter.observation = {"state": "absent", "why": "no such container", "mounts": None}
+        attempts.reconcile_runtime(self.store, self.adapter, attempt_id=ATTEMPT)
+        self.assertEqual(attempts.attempt_runtime_of(self.store, ATTEMPT)["execution_runtime"], "uncertain")
+
+    def test_a_mismatched_runtime_or_wrong_schema_refuses_and_records_nothing(self):
+        attempts = self.uncertain()
+        self.adapter.observation = {"state": "absent", "why": "no such container", "mounts": None}
+        for changed in ({"runtime_id": "another-runtime"}, {"schema": "baton.v12.another/1"}):
+            with self.subTest(changed=changed):
+                with self.assertRaises(ContractRefusal):
+                    attempts.confirm_owner_absence(self.store, self.adapter, attempt_id=ATTEMPT,
+                                                   confirmation=dict(self.confirmation, **changed))
+                self.assertEqual(attempts.attempt_runtime_of(self.store, ATTEMPT)["execution_runtime"], "uncertain")
+        answer = attempts.confirm_owner_absence(self.store, self.adapter, attempt_id=ATTEMPT,
+                                                confirmation=self.confirmation)
+        self.assertTrue(answer["changed"])
+        self.assertEqual(attempts.attempt_runtime_of(self.store, ATTEMPT)["execution_runtime"], "destroyed")
+
+    def test_an_engine_that_does_not_answer_absent_refuses(self):
+        attempts = self.uncertain()
+        self.adapter.observation = {"state": "uncertain", "why": "engine down", "mounts": None}
+        with self.assertRaisesRegex(ContractRefusal, "UNCERTAIN"):
+            attempts.confirm_owner_absence(self.store, self.adapter, attempt_id=ATTEMPT,
+                                           confirmation=self.confirmation)
+        self.assertEqual(attempts.attempt_runtime_of(self.store, ATTEMPT)["execution_runtime"], "uncertain")

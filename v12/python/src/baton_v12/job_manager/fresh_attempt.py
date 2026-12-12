@@ -108,7 +108,7 @@ _TERMINAL = frozenset(documents.TERMINAL_STAGE_STATES)
 # because the only gate it names can no longer open. So a blocked stage is
 # settled WHEN EVERY GATE IT NAMES IS ITSELF PAST OPENING, and a blocked
 # stage waiting on something still running is not.
-_NEVER_OPENS = frozenset(("exceptional", "changes-requested"))
+_NEVER_OPENS = frozenset(("exceptional", "changes-requested", "cancelled"))
 # AND WHICH SETTLED STATE MAKES A RETRY MEANINGFUL. `completed` is a Job that
 # worked and `changes-requested` is the same-line correction cycle, which has
 # its own operation and its own line; neither is a failure to re-attempt.

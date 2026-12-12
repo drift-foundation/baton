@@ -291,6 +291,7 @@ def _with_continuation(read, control, taken):
     adds the instruction and changes no hold and no eligibility.
     """
     from baton_v12.worker_manager import attempt_runtime_of
+    from tools.stopped_settlement import removal_commands as _removal_commands
 
     attempt_id = (read.get("selector") or {}).get("attempt_id")
     if read.get("eligible") or attempt_id is None:
@@ -303,10 +304,7 @@ def _with_continuation(read, control, taken):
         "state": "the original attempt's runtime is stopped and still "
                  "present; its output is not read and no recovery can be "
                  "approved until it is positively absent",
-        "command": ["manager", "settlement-remove", "--instance",
-                    "<instance.json>", "--job", taken.job, "--stage",
-                    taken.stage, "--episode", str(taken.episode),
-                    "--reason", "<why>"],
+        **_removal_commands(taken.job, attempt_id),
         "requires": "the manager stopped; then repeat publication-inspect"})
 
 

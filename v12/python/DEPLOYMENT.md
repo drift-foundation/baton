@@ -1406,37 +1406,73 @@ writer. `publication-inspect` therefore reports such an original as NOT
 eligible, before any approval, and its answer carries a `continuation` naming
 the next command. With the manager stopped:
 
+    manager settlement-preview --instance <instance.json> \
+      --job JOB --attempt ATTEMPT [--phase PHASE]
     manager settlement-remove --instance <instance.json> \
-      --job JOB --stage STAGE --episode N --reason "why"
+      --job JOB --attempt ATTEMPT --digest DIGEST --reason "why"
 
-This runs the serving composition's own abandonment ending for that exact
-attempt: the runtime is removed and proved absent, the workspace is retained
-and the token returned. A first removal refuses an attempt whose runtime is
-not recorded `quiescent`, and the command exits non-zero unless the runtime
-is then recorded destroyed with settled cleanup. Repeat `publication-inspect`;
-an eligible answer no longer carries a `continuation`. A producer that
-faulted and was never settled is ended the same way.
+The preview is read-only. It derives the stage, episode, worker, runtime and
+allocation from the attempt's recorded state (asking the engine only to
+describe the exact recorded container when the record is `uncertain`) and
+prints the plan -- what would be removed, the recorded and observed runtime
+state and the action -- with its `digest` and the exact removal command.
+`settlement-remove` requires that digest: it recomputes the plan under the
+instance guard and refuses `stale settlement preview` when the recorded or
+observed state no longer produces it, so nothing is removed blind. It then
+runs the serving composition's own abandonment ending for that exact attempt:
+the runtime is removed and proved absent, the workspace is retained and the
+token returned. A refusal names the reason (running, unobservable, never
+started, no allocation). The command exits non-zero unless the runtime is then
+recorded destroyed with settled cleanup. Repeat `publication-inspect`; an
+eligible answer no longer carries a `continuation`. A producer that faulted
+and was never settled is ended the same way.
 
-The command is safe to repeat. Its ending is declared in the control store
-before anything is removed, so the same command given again -- because the
-reply was lost, or because it was interrupted after the removal and before
-the ending settled -- finds that declaration, answers `"replayed": true`, and
-either returns the committed result or finishes the ending it started. It
+**Engine/runtime loss (02U).** When the engine could not describe an
+attempt's container, its runtime is recorded `uncertain`, its allocation
+`recovery-required`, and `settle-attempt` and `start-phase` refuse. With the
+manager stopped and the engine answering again, `settlement-preview --job
+--attempt` asks the engine about the exact recorded container. If it is
+stopped (exited), the plan action is `record-stopped-then-remove`:
+`settlement-remove` records that positive observation through the ordinary
+reconciliation owner, removes the runtime, and -- once cleanup is settled --
+releases the `recovery-required` allocation exactly as the scheduler's own
+reconciliation would. `settle-attempt` and then `start-phase` (or `cancel-job`)
+proceed as for any ended attempt. A container still running, one the engine
+cannot describe, or one reported absent while the record is `uncertain`
+refuses by name and keeps the allocation.
+
+The engine can also report the exact container absent by id, while the record
+says `uncertain`. In that case the preview says the state is UNCERTAIN and plans
+`confirm-absent-then-discharge`. The removal asks the engine again, by id, under
+the instance guard. It then records that observation (`uncertain` -> `destroyed`,
+the one move owner ruling 2026-12-12 admits), settles cleanup and releases the
+allocation. An empty listing never counts as absence. An engine that cannot
+describe the exact container refuses, says UNCERTAIN, asks you to check the host
+and names the exact preview command to run again.
+
+Stopping the manager for these commands does not need `lossless-stop`, which
+refuses while any runtime is uncertain. Use supervisor control:
+`baton-v12-stack stop` (or the host's service stop) sends SIGTERM, the tick in
+flight finishes, and serving exits.
+
+The command is safe to repeat. The identical command (same Job, attempt and
+digest) after success answers the committed result with no new effect,
+whatever `--reason` it carries; one interrupted after its intent finishes the
+act. The ending is also declared in the control store before anything is
+removed, so a fresh preview after a lost reply plans
+`finish-declared-removal`, and the removal answers `"replayed": true`: it
 uses the declaration's own reason (reported as `reason`), declares nothing a
-second time and removes nothing twice. An attempt that is not `quiescent` and
-carries no such declaration -- running, uncertain, never started, another
-episode, or ended some other way -- is still refused. A serving manager, in
-this or any other process, excludes the command: it takes the instance's
-manager guard exactly as serving does and is refused before it declares or
-removes anything.
+second time and removes nothing twice. A serving manager, in this or any other
+process, excludes the command: it takes the instance's manager guard exactly
+as serving does and is refused before it declares or removes anything.
 
 **When the review does not conclude.** A recovery cancelled or expired during
 review stops the reviewer through the ordinary cancellation pass. Once the
 reviewer is positively stopped the owner who decided is delivered one
 `publication.review-item`: the published custody and frozen candidate are
 retained, no verdict exists and nothing is retried. Its `remaining` member
-spells the `settlement-remove` invocation for the stopped review attempt,
-which is the same command as above. A review-only continuation from a
+spells the `settlement-preview` and `settlement-remove` invocations for the
+stopped review attempt, which are the same commands as above. A review-only continuation from a
 completed publication is not a command of this build; it needs a new owner
 decision.
 
@@ -2203,7 +2239,8 @@ that operation retains its own admission, custody and authority checks. For a
 superseded phase (for example an interrupted design the owner will not retry),
 use `take-manual-control` and `close-job` with an explicit comment; the released
 worker is ordinary capacity the next eligible Job claims. The older
-`settle-stopped` and `settlement-remove` commands retain their existing contracts.
+`settle-stopped` command retains its existing contract; `settlement-remove` takes
+the Job, attempt and preview digest (02U, above).
 
 ### Job role assignment (SCH-3a)
 

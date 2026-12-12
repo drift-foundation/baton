@@ -245,7 +245,9 @@ with ControlStore.open_readonly(sys.argv[1], incarnation="guard-proof", clock=la
         before = self.logical()
         with mock.patch.object(command, '_composed', side_effect=AssertionError('serving composition')):
             with self.assertRaisesRegex(ContractRefusal, 'positively stopped'):
-                command.remove(self.places['instance'], job_id='job-a', stage_id=self.stage['stage_id'], episode=1, reason='ineligible', clock=lambda: fixtures.NOW)
+                command.preview_removal(self.places['instance'], job_id='job-a', attempt_id=self.ATTEMPT, clock=lambda: fixtures.NOW)
+            with self.assertRaisesRegex(ContractRefusal, 'stale settlement preview.*positively stopped'):
+                command.remove(self.places['instance'], job_id='job-a', attempt_id=self.ATTEMPT, digest_given='sha256:' + '0' * 64, reason='ineligible', clock=lambda: fixtures.NOW)
         self.assertEqual(self.logical(), before)
 
     def test_removal_revalidates_under_exclusion_before_composition(self):
@@ -266,9 +268,10 @@ with ControlStore.open_readonly(sys.argv[1], incarnation="guard-proof", clock=la
             return dict(real_runtime(control, attempt), execution_runtime='running' if under_guard else 'quiescent')
         before = self.logical()
         with mock.patch.object(InstanceOwnership, 'held', held), mock.patch.object(attempts, 'attempt_runtime_of', side_effect=runtime), mock.patch.object(command, '_composed', side_effect=AssertionError('serving composition')):
-            with self.assertRaisesRegex(ContractRefusal, 'positively stopped'):
-                command.remove(self.places['instance'], job_id='job-a', stage_id=self.stage['stage_id'], episode=1, reason='changed selection', clock=lambda: fixtures.NOW)
-        self.assertEqual(observations, [False, True])
+            previewed = command.preview_removal(self.places['instance'], job_id='job-a', attempt_id=self.ATTEMPT, clock=lambda: fixtures.NOW)
+            with self.assertRaisesRegex(ContractRefusal, 'stale settlement preview.*positively stopped'):
+                command.remove(self.places['instance'], job_id='job-a', attempt_id=self.ATTEMPT, digest_given=previewed['digest'], reason='changed selection', clock=lambda: fixtures.NOW)
+        self.assertEqual(observations, [False, False, True])
         self.assertEqual(self.logical(), before)
 
     def test_unknown_and_foreign_engine_answers_hold_exact_generation(self):
@@ -504,8 +507,12 @@ class BacklogRecovery(TestCase):
                 answer = real_abandon(*args, **kwargs)
                 answers.append(answer)
                 return answer
-            with mock.patch.object(stage_execution, '_checkout', return_value=case.checkout), mock.patch.object(single_worker, 'effective_engine_run', return_value=engine), mock.patch.object(stack_command, 'frozen', return_value=True), mock.patch.object(stack_command, 'executable', return_value=places['command']), mock.patch.object(job_manager, '_utc_clock', return_value=lambda: later), mock.patch.object(intake, 'abandon_attempt', side_effect=recording), mock.patch('sys.stdout', output):
-                self.assertEqual(stack_command.main(['manager', 'settlement-remove', '--instance', places['instance'], '--job', 'job-a', '--stage', stage['stage_id'], '--episode', '1', '--reason', reason]), 0)
+            previewed = io.StringIO()
+            with mock.patch.object(stage_execution, '_checkout', return_value=case.checkout), mock.patch.object(single_worker, 'effective_engine_run', return_value=engine), mock.patch.object(stack_command, 'frozen', return_value=True), mock.patch.object(stack_command, 'executable', return_value=places['command']), mock.patch.object(job_manager, '_utc_clock', return_value=lambda: later), mock.patch.object(intake, 'abandon_attempt', side_effect=recording):
+                with mock.patch('sys.stdout', previewed):
+                    self.assertEqual(stack_command.main(['manager', 'settlement-preview', '--instance', places['instance'], '--job', 'job-a', '--attempt', attempt]), 0)
+                with mock.patch('sys.stdout', output):
+                    self.assertEqual(stack_command.main(['manager', 'settlement-remove', '--instance', places['instance'], '--job', 'job-a', '--attempt', attempt, '--digest', json.loads(previewed.getvalue())['digest'], '--reason', reason]), 0)
             report = json.loads(output.getvalue())
             self.assertTrue(report['removed'])
             self.assertEqual(report['attempt_id'], attempt)

@@ -5,7 +5,7 @@ import math
 import shlex
 
 UNKNOWN = "unknown"
-TERMINAL_STATES = ("changes-requested", "completed", "exceptional")
+TERMINAL_STATES = ("changes-requested", "completed", "exceptional", "cancelled")
 OPERATOR_ACTION_STATES = ("changes-requested",)
 HELD_STATES = ("blocked", "queued")
 STALE_SECONDS = 15.0
@@ -25,7 +25,8 @@ def observation_age(observed_at, now):
 
 _STATUS_STAGE_STATES = ("blocked", "queued", "offered", "claimed", "starting",
                         "waiting", "running", "reviewing", "integrating", "answering",
-                        "changes-requested", "completed", "exceptional", "awaiting-answer", "answered")
+                        "changes-requested", "completed", "exceptional", "cancelled",
+                        "awaiting-answer", "answered")
 _STATUS_ADAPTER_CODES = ("declaration-set-invalid", "declaration-name-unsupported",
                          "role-output-missing", "other-role-output-required")
 _STATUS_FAULT_CODES = ("agent", "answer", "entitlement", "exchange", "input",
@@ -150,7 +151,8 @@ def decision_actions(job, phases):
             continue
         hold = _owner_hold(stage)
         if hold and phase["live_attempt"] and not _owner_decision(stage, job):
-            add(identity, hold + "; " + _hold_action(stage), "manager settle-attempt" + common + " --phase " + kind + " --attempt " + shlex.quote(str(stage.get("attempt_id"))) + " --operation <stable-operation-id>")
+            add(identity, hold + "; " + _hold_action(stage, job), "manager settle-attempt" + common + " --phase " + kind + " --attempt " + shlex.quote(str(stage.get("attempt_id"))) + " --operation <stable-operation-id>"
+                + (" --accept-unconfirmed-attribution" if _acceptable_hold(stage, job) else ""))
         elif phase["live_attempt"] and held_ending(stage):
             # 02K: A HELD ENDING NAMES ITS REASON AND THE OWNER'S ACTION.
             add(identity, held_ending(stage) + "; " + _held_ending_action(stage),
@@ -1024,8 +1026,19 @@ def _owner_hold(stage):
                 "model-attribution-faulted", "model-attribution-incomplete", "model-attribution-rerouted",
                 "model-attribution-unqualified-build", "context-label-missing", "context-label-mismatch",
                 "launched-image-refused", "launched-image-missing", "launched-image-invalid", "launched-image-mismatch"):
-        return hold
+        failure = _mapping(stage.get("runtime")).get("provider_failure")
+        # Work 02P: a provider that failed its own invocation is shown as that
+        # failure, never as an attribution question.
+        return ("provider failure: " + _status_text(failure)) if failure else hold
     return None
+
+
+def _acceptable_hold(stage, job=None):
+    # A cancelled Job is never offered acceptance: its endings are fenced.
+    if job is not None and job.get("cancellation"):
+        return False
+    return (_mapping(stage.get("runtime")).get("model_attribution_acceptance") == "available"
+            and not _mapping(stage.get("runtime")).get("provider_failure"))
 
 
 
@@ -1043,8 +1056,14 @@ def _retired_cancelled_hold(stage, job):
             and _declared_fact(declaration, "disposition") == "unable")
 
 
-def _hold_action(stage):
+def _hold_action(stage, job=None):
     """Name supported owner operations without treating settlement as acceptance."""
+    if _acceptable_hold(stage, job):
+        # 02P: name only the action this state accepts; nothing it would refuse.
+        return ("owner settle-attempt --accept-unconfirmed-attribution accepts this result with the requested model "
+                "recorded and the actual model unconfirmed")
+    if _mapping(stage.get("runtime")).get("provider_failure"):
+        return "not acceptable work; owner settle-attempt then start-phase retries the phase"
     declaration = _mapping(_diagnostic(stage, stage.get("attempt_id")).get("worker_declaration"))
     if _declared_fact(declaration, "disposition") != "unable":
         return "owner action needed"
@@ -1603,7 +1622,8 @@ def _attempts(stage, job):
 _POSITIONS = {"offered": "admitted", "claimed": "admitted", "starting": "admitted", "waiting": "admitted",
               "running": "in progress", "reviewing": "in progress", "integrating": "in progress", "answering": "in progress",
               "awaiting-answer": "waiting for an answer", "answered": "answered — held",
-              "changes-requested": "changes requested", "completed": "done", "exceptional": "failed"}
+              "changes-requested": "changes requested", "completed": "done", "exceptional": "failed",
+              "cancelled": "cancelled"}
 
 
 def _position(stage, held):

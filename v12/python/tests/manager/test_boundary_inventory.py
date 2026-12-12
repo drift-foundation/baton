@@ -2238,6 +2238,7 @@ HANDOFF_OPERANDS = {
     "intake.py:authorize_cleanup": ("adapter attempt_id govern retention_policy_digest", "intake.py:_authorize_cleanup"),
     "intake.py:finish_removed_cleanup": ("adapter attempt_id govern retention_policy_digest", "intake.py:finish_removed_cleanup"),
     "intake.py:owner_start_cleanup_of": ("attempt_id retention_policy_digest", "intake.py:owner_start_cleanup_of"),
+    "intake.py:owner_start_confirms_removal": ("attempt_id", "intake.py:owner_start_cleanup_of"),
     "intake.py:retain_removal_terminal": ("observation", "intake.py:retain_removal_terminal"),
     "intake.py:settle_ended_attempt": ("adapter attempt_id retire_stopped", "intake.py:settle_ended_attempt"),
     "intake.py:settlement_intent_of": ("attempt_id", "intake.py:settlement_intent_of"),
@@ -4411,6 +4412,10 @@ DELEGATED = {
     ("caller", "attempts.py:reconcile_runtime", "minted_labels"):
         ("attempts.py:_identify", "caller:minted_labels"),
     ("caller", "attempts.py:request_cancellation", "attempt_id"):
+        ("attempts.py:_attempt_row", "caller:attempt_id"),
+    # 02U (owner ruling 2026-12-12): the owner's absence confirmation reads
+    # the attempt through the same row owner every other operation here does.
+    ("caller", "attempts.py:confirm_owner_absence", "attempt_id"):
         ("attempts.py:_attempt_row", "caller:attempt_id"),
     ("caller", "handshake.py:negotiate_acp", "profile_digest"):
         ("handshake.py:certified_agent_session_profile",
@@ -8343,6 +8348,9 @@ class BoundaryCase(unittest.TestCase):
         one-label-two-entries problem again.
         """
         store, port = self.store, self.port
+        from baton_v12.worker_manager import attempts as attempts_module
+        OWNER_ABSENCE = {"schema": attempts_module.OWNER_ABSENCE_CONFIRMATION,
+                         "runtime_id": "runtime-1", "preview_digest": "sha256:" + "0" * 64}
         offers = "offers.py"
         S = "store.py:ControlStore"
         A = "authority_port.py:AuthorityPort"
@@ -9127,6 +9135,38 @@ class BoundaryCase(unittest.TestCase):
                 lambda: worker_manager.request_cancellation(
                     store, port, object(), FakeAdapter(self),
                     attempt_id="attempt-1")),
+            # 02U: the owner's absence confirmation asks the adapter to
+            # observe the exact runtime, and reads the attempt's own row.
+            (at("attempts.py:confirm_owner_absence", "adapter"),
+             "the runtime adapter's observe"): ("the runtime adapter's observe",
+                lambda: attempts_module.confirm_owner_absence(
+                    store, object(), attempt_id="attempt-1",
+                    confirmation=OWNER_ABSENCE)),
+            (at("attempts.py:confirm_owner_absence", "attempt_id"),
+             "a runtime attempt id"): ("a runtime attempt id",
+                lambda: attempts_module.confirm_owner_absence(
+                    store, FakeAdapter(self), attempt_id=SURROGATE,
+                    confirmation=OWNER_ABSENCE)),
+            (at("attempts.py:confirm_owner_absence", "confirmation.schema"),
+             "an owner absence confirmation"): ("an owner absence confirmation names its own schema",
+                lambda: attempts_module.confirm_owner_absence(
+                    store, FakeAdapter(self), attempt_id="attempt-1",
+                    confirmation=dict(OWNER_ABSENCE, schema="another/1"))),
+            (at("attempts.py:confirm_owner_absence", "confirmation.runtime_id"),
+             "a confirmed runtime id"): ("a confirmed runtime id",
+                lambda: attempts_module.confirm_owner_absence(
+                    store, FakeAdapter(self), attempt_id="attempt-1",
+                    confirmation=dict(OWNER_ABSENCE, runtime_id=7))),
+            (at("attempts.py:confirm_owner_absence", "confirmation.preview_digest"),
+             "a confirmed preview digest"): ("a confirmed preview digest",
+                lambda: attempts_module.confirm_owner_absence(
+                    store, FakeAdapter(self), attempt_id="attempt-1",
+                    confirmation=dict(OWNER_ABSENCE, preview_digest=7))),
+            (at("attempts.py:confirm_owner_absence", "confirmation"),
+             "an owner absence confirmation"): ("an owner absence confirmation",
+                lambda: attempts_module.confirm_owner_absence(
+                    store, FakeAdapter(self), attempt_id="attempt-1",
+                    confirmation=7)),
             (at("attempts.py:request_cancellation", "adapter"),
              "the runtime adapter's stop"): ("the runtime adapter's stop",
                 lambda: worker_manager.request_cancellation(

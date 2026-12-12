@@ -6251,6 +6251,30 @@ def settle_revoked_resource(store, adapter, *, attempt_id, govern,
     return answer
 
 
+CONFIRMS_COMMITTED_REMOVAL = "committed-removal"
+_CONFIRMING_WHY = "owner settlement of an already removed execution"
+
+
+def _confirming(settled):
+    return dict(settled, confirms=CONFIRMS_COMMITTED_REMOVAL)
+
+
+def owner_start_confirms_removal(store, *, attempt_id):
+    """Whether this attempt's owner-start settlement only CONFIRMS an already
+    committed removal, read through its owning validator `owner_start_cleanup_of`.
+
+    02R: new records carry `confirms`; a record written before the marker is
+    recognised by the exact shape only the already-removed branch writes."""
+    record = owner_start_cleanup_of(store, attempt_id=attempt_id)
+    if record is None:
+        return False
+    if record.get("confirms") is not None:
+        return record["confirms"] == CONFIRMS_COMMITTED_REMOVAL
+    return (record.get("why") == _CONFIRMING_WHY and record.get("state") == "absent"
+            and record.get("kept") == [] and record.get("directory_custody") is None
+            and record.get("cleanup") == "retained")
+
+
 def settle_ended_attempt(store, adapter, *, attempt_id, retire_stopped=False):
     """Retain exact ended execution, optionally retiring an owner-selected stopped runtime."""
     from . import tokens
@@ -6325,6 +6349,9 @@ def settle_ended_attempt(store, adapter, *, attempt_id, retire_stopped=False):
                 attempt_id=attempt_id, cleanup="retained", state="absent",
                 why="owner settlement of an already removed execution",
                 kept=[], operation=dict(operation), directory_custody=None)
+            # 02R: THIS RECORD CONFIRMS a removal another family committed; it
+            # is not a second removal. Recovery collapses it onto that one.
+            settled = _confirming(settled)
         else:
             settled = _settle_recordless_cleanup(store, connection, attempt_id, observed, operation,
                 why="owner retained ended execution", custody=adapter)

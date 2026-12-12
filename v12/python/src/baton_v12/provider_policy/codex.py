@@ -19,6 +19,30 @@ def _members(pairs):
     return value
 
 
+class _Object(dict):
+    """A decoded member set that remembers which names were repeated."""
+    repeated = frozenset()
+
+
+def _recorded(pairs):
+    value = _Object()
+    repeated = set()
+    for key, member in pairs:
+        if key in value:
+            repeated.add(key)
+        value[key] = member
+    value.repeated = frozenset(repeated)
+    return value
+
+
+# Work 02P: Codex 0.174.0 emits `web_search` items whose payload repeats the
+# `id` member (`{"id":"item_14","type":"web_search","id":"exec-..."}`). The
+# item payload is opaque activity, so a repeated member there is tolerated.
+# The frame envelope and the members this classifier judges (`type`,
+# `message`) stay unique: a repeat there could hide a fault or reroute.
+_JUDGED_ITEM_MEMBERS = frozenset(("type", "message"))
+
+
 def stream_outcome(raw, *, partial=False):
     """Recognize a bounded framed invocation, never substantive task success.
 
@@ -50,7 +74,7 @@ def _activity(event):
         return "unclassified"
     if kind.startswith("item."):
         item = event.get("item")
-        if (type(item) is not dict or type(item.get("id")) is not str
+        if (not isinstance(item, dict) or type(item.get("id")) is not str
                 or not item["id"] or type(item.get("type")) is not str
                 or not item["type"]):
             return "unclassified"
@@ -88,9 +112,12 @@ class TurnObservation:
         if self.phase == "invalid":
             return
         try:
-            event = json.loads(self.pending.decode("utf-8"), object_pairs_hook=_members,
+            event = json.loads(self.pending.decode("utf-8"), object_pairs_hook=_recorded,
                                parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
-            if not isinstance(event, dict):
+            if not isinstance(event, dict) or event.repeated:
+                raise ValueError()
+            item = event.get("item")
+            if isinstance(item, _Object) and item.repeated & _JUDGED_ITEM_MEMBERS:
                 raise ValueError()
             if self.phase == "thread":
                 if set(event) != {"type", "thread_id"} or event["type"] != "thread.started" or not isinstance(event["thread_id"], str) or not event["thread_id"]:

@@ -666,7 +666,34 @@ def superseded_holds(store):
             if type(prior) is dict and (stage_id, prior.get("episode"), prior.get("attempt_id")) in held \
                     and (result.get("opened") or {}).get(stage_id) is not None:
                 superseded[(stage_id, prior["episode"])] = row["operation_id"]
+    superseded.update(_cancelled_holds(store, held))
     return superseded
+
+
+def _cancelled_holds(store, held):
+    """02S: HELD endings a committed Job cancellation retired.
+
+    The cancellation ordered the attempt's cessation (its own order record),
+    the held ending then retired the runtime and custody, and the scheduler
+    released the attempt's reservation -- which it does only after cleanup
+    settled. From then on the held delivery is not retried. Nothing is
+    written: the intent, the held reason and any verdict stay as history.
+    """
+    from . import cancellation, scheduler
+    jobs = {row["stage_id"]: row["job_id"] for row in submission.stage_rows(store)}
+    fences, targets = cancellation.fences_of(store), cancellation.targets_of(store)
+    found = {}
+    for stage_id, episode, attempt_id in held:
+        fence = fences.get(jobs.get(stage_id))
+        if fence is None or (stage_id, episode) in found:
+            continue
+        ordered = any(one["attempt_id"] == attempt_id and one["effect"] == cancellation.ORDER_CESSATION
+                      for one in targets.get(jobs[stage_id], ()))
+        allocation = scheduler.allocation_of(store, attempt_id) if ordered else None
+        if allocation is not None and allocation["allocation_state"] == "released" \
+                and allocation["stage_id"] == stage_id and allocation["episode"] == episode:
+            found[(stage_id, episode)] = fence.get("operation_id") or "job.cancel:" + jobs[stage_id]
+    return found
 
 
 def _pending_endings(store):

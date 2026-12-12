@@ -204,8 +204,10 @@ class JoinedSettlement(settlement_command.InstalledSettlement):
             jobs, control, operations, close = self.composed('w386766-quiesce')
             self.assertEqual(operations.refresh_runtime(self.stage)['execution_runtime'], 'quiescent')
             close()
-            remove = lambda: command.remove(self.places['instance'], job_id='job-a', stage_id=self.stage['stage_id'],
-                                            episode=1, reason='settlement: M386700 shape', clock=lambda: fixtures.NOW,
+            remove = lambda: command.remove(self.places['instance'], job_id='job-a', attempt_id=self.ATTEMPT,
+                                            digest_given=command.preview_removal(self.places['instance'], job_id='job-a', attempt_id=self.ATTEMPT,
+                                                                                 clock=lambda: fixtures.NOW)['digest'],
+                                            reason='settlement: M386700 shape', clock=lambda: fixtures.NOW,
                                             compose=lambda configuration, j, c: type(self).operations(self, j, c, self.engine))
             # Review 2026-11-28T06-17-31Z R2: THE DECLARATION COMMITS BEFORE THE FENCE AND DESTROY. Cut there, the
             # removal is declared and NOT done: status must show the recorded runtime and the live fault, never

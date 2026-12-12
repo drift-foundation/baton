@@ -2508,6 +2508,13 @@ def _recovery_exclusion(store, attempt_id, retention_policy_digest, what):
                 f"({refusal.code})") from refusal
         if proof is not None:
             proofs.append((family, proof))
+    # 02R: an owner-start settlement of an ALREADY REMOVED attempt confirms the
+    # one committed removal of another family and is not a second one; it
+    # collapses onto that removal, so the answer is the same before and after
+    # the settlement. Alone it remains the single proof.
+    if len(proofs) == 2 and any(family == "owner-start" for family, _ in proofs) \
+            and intake.owner_start_confirms_removal(store, attempt_id=attempt_id):
+        proofs = [one for one in proofs if one[0] != "owner-start"]
     if len(proofs) != 1:
         raise ContractRefusal(
             "runtime-observation", "quiescence-unknown",

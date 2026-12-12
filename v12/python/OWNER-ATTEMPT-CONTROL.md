@@ -101,6 +101,21 @@ cleanup is terminal `retained`) proceeds straight to the same `settle-attempt`,
 which binds the committed ending instead of refusing that an ending "is not
 revisited".
 
+**Engine lost the runtime (`uncertain`, allocation `recovery-required`).**
+Settlement and Start refuse; settlement names the recovery. With the manager
+stopped and the engine answering again:
+
+```sh
+baton-v12-stack manager settlement-preview --instance I --job JOB --attempt ATTEMPT
+baton-v12-stack manager settlement-remove --instance I --job JOB --attempt ATTEMPT \
+    --digest DIGEST --reason "engine lost the runtime"
+```
+
+The preview shows exactly what would be removed and why, and its digest; the
+removal requires that digest and refuses a stale one. Then `settle-attempt` and
+`start-phase` (or `cancel-job`) as for any ended attempt. A still-running or
+unobservable container refuses by name.
+
 **After settlement.** The owner can retry the Job with a deliberate
 `manager start-phase` where that Start contract serves the phase
 (implementation, review, design-review, design), or dismiss it: `take-manual-control`
