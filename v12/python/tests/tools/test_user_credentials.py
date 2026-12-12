@@ -1805,7 +1805,8 @@ class DedicatedClaudeWorkerCredential(_Seam):
     def launch_delivery(self, attempt):
         from types import SimpleNamespace
         from tools.single_worker import _SingleWorker
-        provider_home = os.path.join(self.home, "provider-" + attempt)
+        # realpath: the home walk refuses symlinks, and a verification view's TMPDIR is /proc/self/fd/N.
+        provider_home = os.path.join(os.path.realpath(self.home), "provider-" + attempt)
         # Match the real provider home's private root and child directories.
         os.mkdir(provider_home, 0o700)
         os.mkdir(os.path.join(provider_home, ".claude"), 0o700)
