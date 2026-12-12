@@ -1492,6 +1492,86 @@ def admissible_bases(places, document, *, opener=None):
                 "coordinator carries it to the Job's agents verbatim")
 
 
+def pool_change_faults(document, uuid=None):
+    """W02W: what this configuration would collide with or strand, READ-ONLY.
+
+    Run while the stack may still be serving and before anything changes, so
+    adding or removing a worker is refused here rather than by the manager at
+    its next start. Two questions, each answered by its owning store's API
+    through a read-only opener; an absent store has recorded nothing:
+
+    1. CERTIFICATION COLLISIONS. The manager certifies each worker's runtime
+       profile under `profile.certify:runtime:<name>` bound to one digest, and
+       refuses to start when a configured name is already certified under a
+       different digest. Also refused: two configured workers naming one
+       profile name with two digests.
+    2. REMOVED WORKERS STILL PINNED. A worker present in the current
+       configuration and absent from this one must hold no outstanding Job
+       role binding and no unreleased stage allocation.
+
+    Answers a list of fault sentences, each naming the worker.
+    """
+    places = layout(document["state_root"])
+    faults, named = [], {}
+    for worker in workers_of(document):
+        deployment = worker.get("deployment") or {}
+        name, digest = deployment.get("profile_name"), deployment.get("profile_digest")
+        if type(name) is not str or type(digest) is not str:
+            continue
+        first = named.setdefault(name, (worker["worker_id"], digest))
+        if first[1] != digest:
+            faults.append("worker " + repr(worker["worker_id"]) + " names runtime profile " + repr(name)
+                          + " with digest " + digest + " but worker " + repr(first[0]) + " names it with "
+                          + first[1] + "; recompose one of them with this build's `pool compose-worker`")
+    if named and os.path.isfile(places["control_store"]):
+        from baton_v12.worker_manager.offers import certified_profile
+        from baton_v12.worker_manager.store import ControlStore
+        from tools import stage_execution
+        control = ControlStore.open_readonly(places["control_store"], incarnation="bootstrap-preflight",
+                                             clock=stage_execution._now)
+        try:
+            for name, (worker_id, digest) in named.items():
+                recorded = certified_profile(control, "runtime", name)
+                if recorded is not None and recorded != digest:
+                    faults.append("worker " + repr(worker_id) + " names runtime profile " + repr(name)
+                                  + " with digest " + digest + ", but this instance already certified that name as "
+                                  + recorded + "; the manager would refuse to start. Recompose the worker with "
+                                  "this build's `pool compose-worker`, which names profiles by content")
+        finally:
+            control.close()
+    try:
+        previous = json.loads(Path(places["configuration"]).read_bytes())
+    except FileNotFoundError:
+        previous = {}
+    removed = sorted({one["worker_id"] for one in workers_of(previous)}
+                     - {one["worker_id"] for one in workers_of(document)})
+    if removed and os.path.isfile(places["job_store"]):
+        from baton_v12.job_manager import JobStore, admission_drain, scheduler
+        from tools import stage_execution
+        if uuid is None:
+            uuid = identity(places)[0]
+        jobs = JobStore.open_readonly(places["job_store"], authority_uuid=uuid,
+                                      incarnation="bootstrap-preflight", clock=stage_execution._now)
+        try:
+            allocations = [row for row in scheduler.allocation_rows(jobs) if row["allocation_state"] != "released"]
+            for worker_id in removed:
+                pins = sorted({row["job_id"] + "/" + row["role"] for row in admission_drain.outstanding_bindings(jobs, worker_id)}
+                              | {"stage " + row["stage_id"] for row in allocations if row["worker_id"] == worker_id})
+                if pins:
+                    faults.append("worker " + repr(worker_id) + " cannot be removed: it is pinned by "
+                                  + ", ".join(pins) + "; wait for those Jobs to settle, or close it with "
+                                  "`manager close-worker` until they do")
+        finally:
+            jobs.close()
+    return faults
+
+
+def pool_change_preflight(document, uuid=None):
+    faults = pool_change_faults(document, uuid)
+    if faults:
+        raise BootstrapRefusal("this pool change is refused and nothing was changed: " + "; ".join(faults))
+
+
 def prepare(document, *, stream=sys.stdout, opener=None, installing=False):
     """Prove everything, then compose. In that order, and the order is the point.
 
@@ -1565,6 +1645,9 @@ def prepare(document, *, stream=sys.stdout, opener=None, installing=False):
             + places["configuration"] + " into your input document, or install "
               "a new destination if you mean a different deployment. Nothing "
               "was changed.")
+
+    # W02W: NO CERTIFICATION COLLISION AND NO PINNED WORKER REMOVED.
+    pool_change_preflight(document, uuid)
 
     # -- and only now -----------------------------------------------------
     Path(places["state_root"]).mkdir(parents=True, exist_ok=True)
@@ -3863,6 +3946,14 @@ def main(argv=None, *, stream=sys.stdout, runner=None):
             # destination form's reason (R4a).
             _routing_preflight(document)
             places = instance.layout(document["state_root"])
+            # W02W: and before a root is made or a source cloned. A document
+            # `held` refuses is refused by `prepare` in its own words.
+            try:
+                checked = held(without_installer_members(document))
+            except BootstrapRefusal:
+                checked = None
+            if checked is not None:
+                pool_change_preflight(checked)
             # AND THE ROOTS THOSE WORKERS START IN (review 2026-11-19T05-23-
             # 45Z). `prepare_prerequisites` ran only in the destination
             # install, which an instance-only installation reaches with no

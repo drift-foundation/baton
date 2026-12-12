@@ -49,7 +49,7 @@ def replacement(worker, image, build):
     adapter = provider_policy.adapter(selection, network=deployment["network"], design=worker["role"] == "design")
     profile = dict(binding["runtime_profile"], image_reference=image, image_digest=image, cli_build=build)
     # Certification keys include the name. A new digest must never reuse the old certification key.
-    profile["name"] = selection["provider"] + "-" + digest({k: v for k, v in profile.items() if k != "name"})[7:]
+    profile = next_run_bindings.content_named(profile, selection["provider"])
     manifest = dict(deployment["input_manifest"], worker_image_digest=image, runtime_profile_digest=digest(profile),
                     toolchain_digest=next_run_bindings.toolchain_digest(image, image, build))
     del manifest["manifest_digest"]

@@ -341,6 +341,22 @@ def _plain(value):
     return value
 
 
+def content_named(profile, prefix):
+    """W02W: a composed runtime profile is NAMED BY ITS CONTENT.
+
+    A certification is keyed by kind and name (`offers.certify_profile` records
+    `profile.certify:{kind}:{name}`) and binds the name to ONE digest, so a fixed
+    name such as `claude-fresh-implementation` composed twice with different
+    bounds, image or credentials collides with the first certification and the
+    manager refuses to start. The derivation is the one `pool upgrade-image`
+    already gives every upgraded profile (and impl-claude carries): the prefix,
+    a dash, and the hex of the digest of every member but the name.
+    """
+    from baton_v12.contracts import digest
+    return dict(profile, name=prefix + "-" + digest(
+        {key: value for key, value in profile.items() if key != "name"})[7:])
+
+
 def execution_policy(turn_seconds, verification_seconds, implementer_invocations):
     """The policy document shared by composition and explicit pool transitions."""
     return {
@@ -405,6 +421,7 @@ def deployment_identities(*, image_reference, image_digest, cli_build,
         if "service_tier" in selected:
             runtime_profile["service_tier"] = selected["service_tier"]
         adapter = provider_policy.adapter(selected, network=provider_network, research=research, design=design)
+    runtime_profile = content_named(runtime_profile, runtime_profile.get("provider") or "claude")
     profile_digest = digest(runtime_profile)
     policy_digest = digest(policy)
     adapter_digest = digest(adapter)

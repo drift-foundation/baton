@@ -837,8 +837,8 @@ class TheReusableInstanceServesDefinedJobs(ConnectedCreationCase):
         after = self.configuration()
         self.assertEqual([one["worker_id"] for one in after["workers"]],
                          ["impl-a", "review-a"])
-        self.assertEqual(after["workers"][0]["deployment"]["profile_name"],
-                         "claude-fresh-implementation")
+        self.assertRegex(after["workers"][0]["deployment"]["profile_name"],
+                         "^claude-[0-9a-f]{64}$")  # W02W: named by content
         # AND THE ROOTS A MANAGER STARTS IN EXIST (review 2026-11-19T05-23-45Z):
         # the manager's own workspace check accepts the configured store.
         from baton_v12.worker_manager import workspaces

@@ -1082,6 +1082,22 @@ does not claim a live cache-hit build. The original image probes require a
 separately selected Docker/network image build; do not select the whole module
 or whole engine group in a worker without those prerequisites.
 
+### Content-named runtime profiles and pool changes (02W)
+
+New class `tests.tools.test_creation_while_serving.AddingOrRemovingASubscription`
+(existing module, `tools-pure`; no registry change): a second Claude implementer
+with another credential and bounds is configured and certified under its own
+content name; a configuration naming an already certified profile name with
+another digest is refused by `pool check` and the repeat `bootstrap` before
+anything changes; an unpinned worker is removed and a worker bound by a live
+Job is refused. Real installer, stores and composition; deterministic engine
+and `git`. Changed expectations (fixed profile names become content names):
+`tests.tools.test_pool`, `tests.tools.test_connected_creation`,
+`tests.tools.test_creation_while_serving.InstalledCodexReviewer`, and the
+`pool check` row of `tests/fixtures/command-entry-points.json`. Verify with
+`just test-one` on those modules plus `tests.tools.test_command_refusals`,
+`tests.tools.test_codex_selection` and `tests.tools.test_bootstrap`.
+
 ### Dedicated Claude worker credential
 
 `sh v12/python/verify-worker-credential.sh` uses plain worker `python3 -B` and

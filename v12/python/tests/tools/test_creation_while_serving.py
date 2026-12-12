@@ -802,10 +802,201 @@ class InstalledCodexReviewer(ServingCase):
         workers = {one["worker_id"]: one["deployment"] for one in configured["workers"]}
         producer, reviewer = workers["impl-a"], workers["review-a"]
         self.assertEqual(reviewer["launch_role"], "review")
-        self.assertEqual(reviewer["profile_name"], "codex-fresh-review")
+        self.assertRegex(reviewer["profile_name"], "^codex-[0-9a-f]{64}$")  # W02W: named by content
+        self.assertNotEqual(producer["profile_name"], reviewer["profile_name"])
         self.assertNotEqual(producer["profile_digest"], reviewer["profile_digest"])
         self.assertNotEqual(producer["participant"], reviewer["participant"])
         self.assertNotEqual(producer["credential_profile"], reviewer["credential_profile"])
         self.assertEqual(reviewer["provider_contract"]["selection"]["provider"], "codex")
         self.assertEqual(reviewer["provider_contract"]["adapter"]["entrypoint"], ["python3", "/opt/baton/codex_entry.py"])
         self.assertEqual(self.engine.starts, [])  # Configuration selects no live Job.
+
+
+class AddingOrRemovingASubscription(ServingCase):
+    """W02W: adding or removing a worker (a subscription) is trivial and safe.
+
+    Field incident: two Claude workers composed by `pool compose-worker` for a
+    second account were named `claude-fresh-implementation`, a name this
+    instance had already certified under another digest, and the manager
+    refused at start. Composition now names every runtime profile by content,
+    and `pool check` / `bootstrap` refuse a colliding or stranding pool change
+    before anything changes. Real installer, stores and composition; the engine
+    and `git` are deterministic stand-ins and no provider is reached.
+    """
+
+    CLAUDE = dict(provider="claude", requested_model="claude-fable-5", reported_identity="claude-fable-5", cli_build="2.1.247")
+
+    def instance(self):
+        from tests.job_manager.test_review_driver import Profile
+
+        self.profile = Profile()
+        self.common = dict(jobs=[], line_declared_base=self.BASE, canonical_target_id=self.BASE, checkpoint_profile=self.profile.name)
+        self.bootstrapped(self.document(workers=[], **self.common), "--destination", self.state, "--distro", self.stand_in_runtime())
+        self.owned = instance_identity(self.state)
+        with ControlStore.open(self.owned["control_store"], incarnation="manager-0", clock=lambda: "2026-09-02T00:00:00.000Z"):
+            pass
+        self.before = self.configuration()
+        self.task = os.path.join(self.state, "state", "task", "installed-task.json")
+        os.makedirs(os.path.dirname(self.task), exist_ok=True)
+        held = json.loads(Path(self.config["task_document"]).read_bytes())
+        held["task_id"] = "installed-task"
+        Path(self.task).write_bytes(json.dumps(held, sort_keys=True).encode())
+        self.record_path = "work/records/2026/08/finding-v12-work-tags/findings/finding-v12-work-label-protocol-cli"
+        record = Path(self.checkout, self.record_path)
+        record.mkdir(parents=True, exist_ok=True)
+        (record / "FINDING.md").write_text("# Finding\n")
+        (record / "PLAN.md").write_text("# Plan\n")
+
+    def subscribed(self, worker_id, role, participant, reference="w202663-development", **bounds):
+        from baton_v12.worker_manager import source_boundary
+        from tools import pool
+
+        return pool.composed(self.before, worker_id=worker_id, role=role, participant=participant,
+            image_reference="baton-v12-worker:test", image_digest=self.config["image_digest"], cli_build="2.1.247",
+            network=self.config["network"], credential_sources=os.path.join(self.root, "credential-sources.json"),
+            credentials=["claude=operator-file:" + reference], workspace_group=self.config["workspace_group"],
+            task_document=self.task, record_path=self.record_path, checkout=self.checkout,
+            verifier_layout=source_boundary.image_layout_marker(), provider_selection=dict(self.CLAUDE),
+            **({"resource_bounds": bounds} if bounds else {}))["worker"]
+
+    def configured(self, workers):
+        carried = {name: self.before[name] for name in ("integration_target", "integration_workspace") if self.before.get(name)}
+        self.bootstrapped(self.document(workers=workers, **self.common, **carried))
+
+    def inputs(self, document):
+        place = os.path.join(self.root, f"change-{len(os.listdir(self.root))}.json")
+        Path(place).write_text(json.dumps(document))
+        return place
+
+    def attempt(self, place):
+        """`pool check` and the repeat `bootstrap` over one input document."""
+        from tools import pool
+
+        checked, out = io.StringIO(), io.StringIO()
+        try:
+            check = pool.main(["check", "--inputs", place], stream=checked)
+        except SystemExit as unparsed:  # a build without the verb
+            check = unparsed.code
+        with mock.patch.object(bootstrap, "_identity_of", lambda *a, **k: {}):
+            code = bootstrap.main(["--inputs", place, "--repository-source", self.SOURCE], stream=out, runner=self.git)
+        return SimpleNamespace(check=check, checked=checked.getvalue(), code=code, said=out.getvalue())
+
+    def started(self):
+        """The real manager composition over the configuration as it is now."""
+        from baton_v12.job_manager import JobStore
+        from tests.tools.test_single_worker import Engine
+
+        jobs = JobStore.open(self.owned["job_store"], authority_uuid=self.owned["authority_uuid"], incarnation="manager-1",
+                             clock=job_manager._utc_clock())
+        self.addCleanup(jobs.close)
+        control = ControlStore.open(self.owned["control_store"], incarnation="manager-1", clock=job_manager._utc_clock())
+        self.addCleanup(control.close)
+        composed = stage_execution.operations_from(self.configuration(), jobs, control, engine_run=Engine(),
+            credential_provider=lambda provider, reference: "a-secret", clock=job_manager._utc_clock(),
+            checkout=self.checkout, checkpoint_profile=self.profile)
+        composed.close()
+        return jobs, control
+
+    def certified(self, name):
+        from baton_v12.worker_manager.offers import certified_profile
+
+        control = ControlStore.open_readonly(self.owned["control_store"], incarnation="reader", clock=job_manager._utc_clock())
+        try:
+            return certified_profile(control, "runtime", name)
+        finally:
+            control.close()
+
+    def test_a_second_claude_implementer_is_certified_under_its_own_name(self):
+        from baton_v12.contracts import digest
+
+        self.instance()
+        first = self.subscribed("impl-a", "implementation", "baton.impl-a")
+        reviewer = self.subscribed("review-a", "review", "baton.reviewer")
+        second = self.subscribed("impl-b", "implementation", "baton.impl-b", reference="claude-aggati",
+                             cpu_millis=1000, memory_bytes=2 * 1024**3)
+        names = [one["deployment"]["profile_name"] for one in (first, second)]
+        self.assertNotEqual(names[0], names[1])
+        for one in (first, reviewer, second):
+            profile = one["deployment"]["provider_contract"]["runtime_profile"]
+            self.assertEqual(one["deployment"]["profile_name"],
+                             "claude-" + digest({k: v for k, v in profile.items() if k != "name"})[7:])
+            self.assertEqual(one["deployment"]["profile_digest"], digest(profile))
+        self.configured([first, reviewer])
+        self.started()
+        # THE SUBSCRIPTION IS ADDED to an instance whose manager already
+        # certified the first worker's profile.
+        place = self.inputs(dict(self.install_document(), workers=[first, reviewer, second]))
+        answer = self.attempt(place)
+        self.assertEqual(answer.check, 0, answer.checked)
+        self.assertEqual(answer.code, 0, answer.said)
+        self.started()
+        for one in (first, second):
+            self.assertEqual(self.certified(one["deployment"]["profile_name"]), one["deployment"]["profile_digest"])
+
+    def test_a_colliding_configuration_is_refused_before_anything_changes(self):
+        from baton_v12.contracts import digest
+        from baton_v12.worker_manager import certify_profile
+
+        self.instance()
+        self.configured([self.subscribed("impl-a", "implementation", "baton.impl-a"), self.subscribed("review-a", "review", "baton.reviewer")])
+        # WHAT THE FIELD INSTANCE HELD: the fixed name certified earlier
+        # under another digest, through the manager's own certification.
+        control = ControlStore.open(self.owned["control_store"], incarnation="manager-1", clock=job_manager._utc_clock())
+        certify_profile(control, "runtime", "claude-fresh-implementation", digest({"an": "earlier profile"}))
+        control.close()
+        # AND A WORKER COMPOSED BY THE EARLIER BUILD under that fixed name.
+        added = self.subscribed("impl-b", "implementation", "baton.impl-b", reference="claude-aggati", cpu_millis=1000, memory_bytes=2 * 1024**3)
+        deployment = added["deployment"]
+        profile = dict(deployment["provider_contract"]["runtime_profile"], name="claude-fresh-implementation")
+        manifest = dict(deployment["input_manifest"], runtime_profile_digest=digest(profile))
+        del manifest["manifest_digest"]
+        manifest["manifest_digest"] = digest(manifest)
+        deployment.update(profile_name=profile["name"], profile_digest=digest(profile), input_manifest=manifest,
+                          provider_contract=dict(deployment["provider_contract"], runtime_profile=profile))
+        document = self.install_document()
+        place = self.inputs(dict(document, workers=document["workers"] + [added]))
+        configuration = Path(self.state, "deployment.json").read_bytes()
+        kept = Path(self.state, "install-inputs.json").read_bytes()
+        answer = self.attempt(place)
+        self.assertEqual(answer.code, 2, answer.said)
+        self.assertEqual(answer.check, 2, answer.checked)
+        for said in (answer.said, answer.checked):
+            self.assertIn("'impl-b'", said)
+            self.assertIn("'claude-fresh-implementation'", said)
+        self.assertEqual(Path(self.state, "deployment.json").read_bytes(), configuration)
+        self.assertEqual(Path(self.state, "install-inputs.json").read_bytes(), kept)
+        self.assertFalse(os.path.exists(deployment["nominated_source"]))
+
+    def test_an_unpinned_worker_is_removed_and_a_pinned_one_is_refused(self):
+        from baton_v12.job_manager import scheduler, submission
+        from baton_v12.job_manager.store import job_signature
+
+        self.instance()
+        workers = [self.subscribed("impl-a", "implementation", "baton.impl-a"), self.subscribed("review-a", "review", "baton.reviewer"),
+                   self.subscribed("review-b", "review", "baton.reviewer-b", reference="claude-aggati")]
+        self.configured(workers)
+        self.register_creation_project()
+        code, said = self.created(task="pinned", statement="A Job whose review is bound.")
+        self.assertEqual(code, 0, said)
+        jobs, _ = self.started()  # a bound Job: the manager activates the pool
+        job_id = json.loads(said)["job_id"]
+        # THE LIVE JOB'S REVIEW ROLE IS BOUND TO review-b, by the scheduler's
+        # own binding act (what its first review reservation records).
+        stage = next(one for one in submission.stages_of(jobs, job_id) if one["kind"] == "review")
+        pinned = next(one for one in scheduler.pool_workers(jobs) if one["worker_id"] == "review-b")
+        jobs.transact("fixture.bind:" + job_id, "fixture.bind", job_signature("fixture.bind", {"job_id": job_id}),
+                      lambda connection: scheduler.bind_role(connection, stage, pinned, jobs._now()) or {})
+        document = dict(self.install_document(), pool_generation=2)
+        configuration = Path(self.state, "deployment.json").read_bytes()
+        refused = self.attempt(self.inputs(dict(document, workers=[w for w in document["workers"] if w["worker_id"] != "review-b"])))
+        self.assertEqual(refused.code, 2, refused.said)
+        self.assertEqual(refused.check, 2, refused.checked)
+        for text in (refused.said, refused.checked):
+            self.assertIn("'review-b' cannot be removed", text)
+            self.assertIn(job_id + "/review", text)
+        self.assertEqual(Path(self.state, "deployment.json").read_bytes(), configuration)
+        removed = self.attempt(self.inputs(dict(document, workers=[w for w in document["workers"] if w["worker_id"] != "review-a"])))
+        self.assertEqual(removed.check, 0, removed.checked)
+        self.assertEqual(removed.code, 0, removed.said)
+        self.assertEqual([one["worker_id"] for one in self.configuration()["workers"]], ["impl-a", "review-b"])
+        self.started()  # and the manager starts over the smaller pool

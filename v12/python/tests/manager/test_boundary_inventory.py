@@ -58,6 +58,7 @@ from baton_v12.contracts import ContractRefusal
 from baton_v12.contracts import digest as _contracts_digest
 from baton_v12.worker_manager import (AuthorityPort, ControlStore, boundaries,
                                       certify_profile, documents, schema)
+from baton_v12.worker_manager.offers import certified_profile
 
 from baton_v12.worker_manager import (attempts, lanes, review_cycles,
                                       source_boundary, workspaces)
@@ -8598,6 +8599,12 @@ class BoundaryCase(unittest.TestCase):
              "a certified profile digest"): ("a certified profile digest",
                 lambda: certify_profile(store, "runtime", "reference",
                                         SURROGATE)),
+            (at(f"{offers}:certified_profile", "kind"),
+             "a certified profile kind"): ("a certified profile kind",
+                lambda: certified_profile(store, SURROGATE, "reference")),
+            (at(f"{offers}:certified_profile", "name"),
+             "a certified profile name"): ("a certified profile name",
+                lambda: certified_profile(store, "runtime", SURROGATE)),
             (at(f"{offers}:expire_overdue", "now"), "the current instant"):
                 ("the current instant",
                  lambda: worker_manager.expire_overdue(store,

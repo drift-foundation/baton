@@ -1470,6 +1470,58 @@ stale verifier layouts and records one receipt in `runtime-upgrades.jsonl`. Star
 the command completes. For a runtime change with the same adapter policy, the existing
 runtime-only command still applies.
 
+### Add or remove a subscription (worker)
+
+W02W. A subscription is one provider credential serving one or more workers.
+Adding or removing one changes `install-inputs.json` and is applied by the
+one-operand `bootstrap` repeat; the manager reads it at its next start.
+
+**Add.** Register the credential in the instance's credential registry, compose
+each new worker with this build, and append the written documents to a copy of
+`$INSTANCE/install-inputs.json` with `pool_generation` raised by one:
+
+```sh
+"$INSTANCE/distro/baton-v12-stack" pool compose-worker --deployment "$INSTANCE/deployment.json" \
+  --worker-id claude-implementer-2 --role implementation --participant field.claude-implementer-2 \
+  --credential claude=operator-file:<reference> … --into /abs/claude-implementer-2.json
+```
+
+`compose-worker` names every runtime profile by its content, as
+`<provider>-<sha256 hex of the profile without its name>` (the derivation
+`pool upgrade-image` uses), for every provider, role and bound. Two workers
+whose profiles differ therefore never share a name, and two identical ones
+share one name and one digest.
+
+**Remove.** Drop the worker from the copy of `install-inputs.json` and raise
+`pool_generation`. To stop new Jobs reaching it first, `manager close-worker
+<worker-id> --instance … --operation-id … --reason …`. An implementation worker
+that a Job binding names as its producer (`source_worker_id`) stays configured.
+
+**Check, while the stack is still serving, then apply:**
+
+```sh
+"$INSTANCE/distro/baton-v12-stack" pool check --inputs /abs/updated-inputs.json
+just stop                                     # from the destination
+"$INSTANCE/distro/baton-v12-stack" bootstrap --inputs /abs/updated-inputs.json   # one-operand repeat
+just start                                    # from the destination
+```
+
+`pool check` is read-only and opens the control and Job stores with read-only
+handles. It refuses, naming the worker, when:
+
+- a worker's runtime profile name is already certified in this instance under
+  a different digest (the manager would refuse to start with
+  `profile.certify:runtime:<name> is already recorded with a different kind or
+  signature`). Recompose that worker with this build's `pool compose-worker`;
+- two configured workers name one profile name with two digests;
+- a removed worker is still pinned: it holds a Job role binding of a Job that is
+  not done, closed or declined, or an unreleased stage allocation. The refusal
+  lists `<job-id>/<role>` and `stage <id>`. Wait for those Jobs to settle, or
+  reassign the role, and check again.
+
+The repeat `bootstrap` runs the same check before it creates a root, clones a
+source or writes a configuration, so a refused change changes nothing.
+
 ### Recover an answered implementation whose runtime is gone
 
 With the instance stopped, run the corrected host command:

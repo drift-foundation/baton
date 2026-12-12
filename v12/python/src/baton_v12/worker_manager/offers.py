@@ -269,6 +269,20 @@ def certify_profile(store, kind, name, profile_digest):
                           signature, act)
 
 
+def certified_profile(store, kind, name):
+    """The digest certified under one kind and name, or None; READ-ONLY.
+
+    W02W: the supported read for a preflight that must refuse, before anything
+    changes, a configuration whose profile name is already certified under a
+    different digest -- `certify_profile` would refuse it at manager start.
+    Usable on a store opened with `ControlStore.open_readonly`.
+    """
+    boundaries.text(kind, "a certified profile kind")
+    boundaries.text(name, "a certified profile name")
+    with store.snapshot():
+        return _certified(store, kind, name)
+
+
 def _certified(store, kind, name):
     """The certification this store recorded, ADOPTED as it is read back.
 

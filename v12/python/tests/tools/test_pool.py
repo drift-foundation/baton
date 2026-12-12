@@ -619,7 +619,9 @@ class ComposingAWorkerForThisInstance(ComposingCase):
         self.assertEqual(deployment["profile_digest"], expected["profile_digest"])
         self.assertEqual(deployment["policy_digest"], expected["policy_digest"])
         self.assertEqual(deployment["adapter_digest"], expected["adapter_digest"])
-        self.assertEqual(deployment["profile_name"], "claude-fresh-implementation")
+        # W02W: named by content, the derivation `upgrade-image` uses.
+        self.assertEqual(deployment["profile_name"], expected["runtime_profile"]["name"])
+        self.assertEqual(deployment["profile_name"], next_run_bindings.content_named(expected["runtime_profile"], "claude")["name"])
         self.assertEqual(deployment["adapter_name"], "docker-single-worker")
         self.assertEqual(manifest["runtime_profile_digest"],
                          expected["profile_digest"])
@@ -874,8 +876,7 @@ class ComposingAWorkerForThisInstance(ComposingCase):
         self.assertEqual(pool.main(argv, stream=said), 0, said.getvalue())
         written = json.loads(Path(into).read_text())
         self.assertEqual(written["worker_id"], "impl-c")
-        self.assertEqual(written["deployment"]["profile_name"],
-                         "claude-fresh-implementation")
+        self.assertRegex(written["deployment"]["profile_name"], "^claude-[0-9a-f]{64}$")  # W02W: named by content
         self.assertIn("the instance's configuration was not changed",
                       said.getvalue())
         self.unchanged()
@@ -1528,7 +1529,10 @@ class ExplicitProviderPolicy(ComposingCase):
                 adapter = deployment['provider_contract']['adapter']
                 self.assertEqual(adapter['context_label']['roles'], ['design'])
                 self.assertIn(b'Assigned role: design', provider_policy.context_label(adapter, 'design'))
-                self.assertEqual(deployment['provider_contract']['runtime_profile']['name'], provider + '-fresh-design')
+                profile = deployment['provider_contract']['runtime_profile']
+                from tools import next_run_bindings
+                self.assertEqual(profile['name'], next_run_bindings.content_named(profile, provider)['name'])
+                self.assertEqual(deployment['profile_name'], profile['name'])
         with self.assertRaises(pool.PoolRefusal):
             self.composing(role='design')
 

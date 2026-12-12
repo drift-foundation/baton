@@ -40,6 +40,7 @@
   {"module": "prerequisite_command", "argv": ["work", "dependents"]},
   {"module": "prerequisite_command", "argv": ["manager", "mark-done"]},
   {"module": "pool", "argv": ["pool", "add-worker"]},
+  {"module": "pool", "argv": ["pool", "check"]},
   {"module": "pool", "argv": ["pool", "transition-policy"]},
   {"module": "pool", "argv": ["pool", "policy-identity"]},
   {"module": "pool", "argv": ["pool", "upgrade-image"]},

@@ -811,20 +811,27 @@ def composed(held, *, worker_id, role, participant, image_reference,
             implementer_invocations=1, contextual=False,
             provider_selection=provider_selection, research=role == "research", design=role == "design")
         identities["runtime_profile"]["resource_bounds"] = resource_bounds
-        from baton_v12.contracts import digest
-        identities["profile_digest"] = digest(identities["runtime_profile"])
         if provider_selection is not None:
             from baton_v12 import provider_policy
             provider_policy.validate_execution(identities["adapter"], role)
             provider_policy.validate_credential_slots(identities["adapter"], sorted(profile), profile)
+            # A design profile, and a Codex review profile, are SEPARATELY
+            # SELECTED runtime profiles, never an implicit alternative to an
+            # admitted implementation profile. That used to live in a fixed
+            # name; it is now content (the note), so the content name differs.
             if role == "design":
-                identities["runtime_profile"] = dict(identities["runtime_profile"], name=provider_selection["provider"] + "-fresh-design")
-                identities["profile_digest"] = provider_policy.digest(identities["runtime_profile"])
+                identities["runtime_profile"]["note"] = provider_selection["provider"] + " design runtime profile, selected separately from implementation"
             if provider_selection["provider"] == "codex" and role == "review":
-                # Review is a separately selected runtime profile, never an
-                # implicit alternative to an admitted implementation profile.
-                identities["runtime_profile"] = dict(identities["runtime_profile"], name="codex-fresh-review")
-                identities["profile_digest"] = provider_policy.digest(identities["runtime_profile"])
+                identities["runtime_profile"]["note"] = "codex review runtime profile, selected separately from implementation"
+        # W02W: NAMED BY CONTENT, after every member is final -- the bounds
+        # above change it -- for every provider and role alike. A fixed name
+        # (`claude-fresh-implementation`, `codex-fresh-review`, `-fresh-design`)
+        # composed twice with different contents collides with the first
+        # certification under that name and the manager refuses to start.
+        identities["runtime_profile"] = next_run_bindings.content_named(
+            identities["runtime_profile"], identities["runtime_profile"].get("provider") or "claude")
+        from baton_v12.contracts import digest
+        identities["profile_digest"] = digest(identities["runtime_profile"])
         from datetime import datetime, timezone
 
         bounds = next_run_bindings.deployment_bounds(
@@ -1030,6 +1037,8 @@ def _composed_publication(held, *, worker_id, participant, image_reference,
         "provider": None,
         "note": "one deterministic adoption of an approved retained output; "
                 "W385695"}
+    # W02W: named by content, like every composed profile.
+    runtime_profile = next_run_bindings.content_named(runtime_profile, "publication")
     adapter = {
         "schema": "baton.publication-adapter/1",
         "adapter_name": PUBLICATION_ADAPTER_NAME,
@@ -1109,7 +1118,7 @@ def _composed_publication(held, *, worker_id, participant, image_reference,
                           + ". Nothing was changed.")
     deployment = {
         "schema": single_worker.CONFIG_SCHEMA,
-        "profile_name": PUBLICATION_PROFILE_NAME,
+        "profile_name": runtime_profile["name"],
         "resource_bounds": resource_bounds,
         "profile_digest": digest(runtime_profile),
         "policy_digest": policy_digest,
@@ -1224,6 +1233,21 @@ def compose(place, *, into, stream=sys.stdout, admit_into_pool=False,
     return dict(answer, written=written)
 
 
+def check(place, *, stream=sys.stdout):
+    """W02W: `bootstrap`'s pool-change preflight, alone and read-only."""
+    try:
+        document = bootstrap.held(bootstrap.without_installer_members(
+            _read(place, stage_execution.MAX_CONFIG_BYTES, "the install-inputs document")))
+        faults = bootstrap.pool_change_faults(document)
+    except bootstrap.BootstrapRefusal as refusal:
+        raise PoolRefusal(str(refusal))
+    if faults:
+        raise PoolRefusal("this pool change would be refused: " + "; ".join(faults) + ". Nothing was changed.")
+    print("pool check: %d workers; no certification collision and no pinned worker removed; nothing was changed"
+          % len(bootstrap.workers_of(document)), file=stream)
+    return 0
+
+
 def main(argv=None, *, stream=sys.stdout):
     parser = command_errors.ArgumentParser(
         prog="pool",
@@ -1239,6 +1263,11 @@ def main(argv=None, *, stream=sys.stdout):
     adding.add_argument("--worker", required=True,
                         help="the one worker document to admit, naming "
                              + ", ".join(bootstrap._WORKER))
+    checking = verbs.add_parser(
+        "check", help="read-only preflight of an install-inputs document before `bootstrap`: refuses runtime "
+                      "profile names already certified under another digest and removed workers still pinned "
+                      "by a Job; safe while the stack is serving (W02W)")
+    checking.add_argument("--inputs", required=True, help="the install-inputs document `bootstrap --inputs` would consume")
     from tools import worker_image_upgrade, pool_policy
     pool_policy.arguments(verbs)
     worker_image_upgrade.arguments(verbs)
@@ -1342,6 +1371,8 @@ def main(argv=None, *, stream=sys.stdout):
         if taken.verb == "policy-identity":
             print(worker_image_upgrade.file_identity(read_configuration(taken.deployment)), file=stream)
             return 0
+        if taken.verb == "check":
+            return check(taken.inputs, stream=stream)
         if taken.verb == "transition-policy":
             return pool_policy.run(taken, stream)
         if taken.verb == "upgrade-image":
