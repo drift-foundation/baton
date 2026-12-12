@@ -45,7 +45,129 @@ def selection_of(control, attempt):
 
 
 def assessment_of(control, attempt):
-    return _read(control, "provider.attribution", attempt)
+    return _accepted(control, _read(control, "provider.attribution", attempt))
+
+
+# Work 02P (owner ruling 2026-12-12). Only these holds say "the provider ran
+# and its result is frozen, but its model use is not confirmed". The owner
+# may accept such a result explicitly; nothing accepts it automatically.
+ACCEPTABLE_CAUSES = ("model-attribution-incomplete", "model-attribution-missing")
+ACCEPTED_OUTCOME = "owner-accepted-unconfirmed"
+_AUTHENTICATION = ("authenticate", "authentication", "oauth", "unauthorized", "401", "invalid api key", "token revoked")
+
+
+def provider_failure(control, attempt):
+    """The provider invocation's own failure, read from its retained terminal.
+
+    A turn whose terminal says `is_error: true` did not do the work; holding
+    it as an attribution question hides the real cause. Read-only and derived:
+    the frozen assessment is never rewritten.
+    """
+    selected = selection_of(control, attempt)
+    if selected is None or selected["delivery"]["contract"]["selection"]["provider"] == "codex":
+        return None
+    raw = attempt_logs.complete_record(attempt_logs.AttemptLogs(root=selected["logs_root"], attempt_id=attempt),
+                                       "provider.stdout", limit=attribution.MAX_OUTPUT)
+    if type(raw) is not bytes:
+        return None
+    import json
+    for line in raw.splitlines():
+        try:
+            value = json.loads(line)
+        except (ValueError, UnicodeError, RecursionError):
+            continue
+        if type(value) is dict and value.get("type") == "result" and value.get("is_error") is True:
+            text = str(value.get("result") or value.get("subtype") or "")
+            kind = "authentication" if any(word in text.lower() for word in _AUTHENTICATION) else "error"
+            return {"kind": kind, "detail": text[:200]}
+    return None
+
+
+def acceptance_of(control, attempt):
+    return _read(control, "provider.attribution-acceptance", attempt)
+
+
+def hold_refusal(control, attempt):
+    """Why this attempt's frozen hold is not acceptable, or None when it is.
+
+    The control-store half of `owner_settlement.acceptance_admissible`.
+    """
+    failure = provider_failure(control, attempt)
+    if failure is not None:
+        return "provider failure: " + failure["kind"] + " is not acceptable work; retry the phase"
+    account = _read(control, "provider.attribution", attempt)
+    if (account is None or account["outcome"] != "held" or account["cause"] not in ACCEPTABLE_CAUSES
+            or selection_of(control, attempt) is None):
+        return "no held unconfirmed model attribution to accept for this attempt"
+    from . import frozen_output_of
+    frozen = frozen_output_of(control, attempt)
+    # An `unable` result is not work to review; accepting its attribution
+    # would not move it anywhere, so the action is neither offered nor taken.
+    if frozen is None or frozen.get("disposition") == "unable":
+        return "no held unconfirmed model attribution to accept for this attempt (the result is unable)"
+    return None
+
+
+def acceptable_hold(control, attempt):
+    """The hold an owner may accept, or None. A provider failure never is."""
+    return _read(control, "provider.attribution", attempt) if hold_refusal(control, attempt) is None else None
+
+
+def accept_unconfirmed(control, attempt, *, operation_id, actor):
+    """Owner acceptance of a held result whose model use is unconfirmed.
+
+    Replay-safe: the same operation answers its original record. The provider
+    and participant stay those proven by the admitted configuration; only the
+    actual model is recorded as unconfirmed.
+    """
+    previous = acceptance_of(control, attempt)
+    if previous is not None:
+        if previous["operation_id"] != operation_id:
+            raise ContractRefusal("refused", "precondition", "attribution already owner-accepted by operation " + previous["operation_id"])
+        return previous
+    failure = provider_failure(control, attempt)
+    if failure is not None:
+        raise ContractRefusal("refused", "precondition", "provider failure: " + failure["kind"]
+                              + " is not acceptable work; retry the phase")
+    account = acceptable_hold(control, attempt)
+    if account is None:
+        raise ContractRefusal("refused", "precondition", "no held unconfirmed model attribution to accept for this attempt")
+    selected = selection_of(control, attempt)["delivery"]
+    chosen = selected["contract"]["selection"]
+    value = {"schema": "baton.attribution-acceptance/1", "attempt_id": attempt, "job_id": account["job_id"],
+             "result_id": account["result_id"], "manifest_digest": account["manifest_digest"],
+             "assessment_digest": digest(account), "held_cause": account["cause"],
+             "provider": chosen["provider"], "participant": selected["home_identity"]["worker_id"],
+             "requested_model": chosen["requested_model"], "basis": "configured-model",
+             "actual_model": "unconfirmed", "decision": "owner-accepted",
+             "operation_id": operation_id, "actor": actor}
+    return _write(control, "provider.attribution-acceptance", attempt, value)
+
+
+def accepted_producer(control, attempt, account):
+    """Matched, or owner-accepted unconfirmed (Work 02P) with the provider and
+    participant still those proven by the admitted configuration."""
+    if account is None:
+        return False
+    if account["outcome"] == "matched":
+        return True
+    if account["outcome"] != ACCEPTED_OUTCOME:
+        return False
+    selected = selection_of(control, attempt)
+    accepted = account["owner_acceptance"]
+    return (selected is not None and accepted["attempt_id"] == attempt
+            and accepted["provider"] == selected["delivery"]["contract"]["selection"]["provider"]
+            and accepted["participant"] == selected["delivery"]["home_identity"]["worker_id"]
+            and accepted["requested_model"] == selected["delivery"]["contract"]["selection"]["requested_model"])
+
+
+def _accepted(control, account):
+    if account is None or account["outcome"] != "held":
+        return account
+    accepted = acceptance_of(control, account["attempt_id"])
+    if accepted is None or accepted["assessment_digest"] != digest(account):
+        return account
+    return dict(account, outcome=ACCEPTED_OUTCOME, owner_acceptance=accepted)
 
 
 def assess(control, attempt, frozen=None):
@@ -94,15 +216,15 @@ def assess(control, attempt, frozen=None):
     if image_receipts.required(selected):
         account["launched_image"] = image_receipt
         account["launched_image_receipt"] = image_receipts.reference(attempt, image_receipt)
-    previous = assessment_of(control, attempt)
+    previous = _read(control, "provider.attribution", attempt)
     if previous is not None and previous != account:
         # The frozen decision is not silently upgraded after a log is replaced.
         raise ContractRefusal("integrity", "digest", "retained model attribution evidence changed")
-    return previous or _write(control, "provider.attribution", attempt, account)
+    return _accepted(control, previous or _write(control, "provider.attribution", attempt, account))
 
 
 def held(account):
-    if account is None or account["outcome"] == "matched":
+    if account is None or account["outcome"] in ("matched", ACCEPTED_OUTCOME):
         return None
     return {"attempt_id": account["attempt_id"], "outcome": "held",
             "reason": account["cause"], "held_reason": account["cause"],
@@ -115,7 +237,7 @@ def bind_ending(control, attempt, answer):
     account = assessment_of(control, attempt)
     if selection_of(control, attempt) is None:
         return answer
-    if account is None or account["outcome"] != "matched":
+    if account is None or account["outcome"] not in ("matched", ACCEPTED_OUTCOME):
         raise ContractRefusal("integrity", "schema", "ending lacks matched attribution")
     selected = selection_of(control, attempt)
     if image_receipts.required(selected):
@@ -123,7 +245,8 @@ def bind_ending(control, attempt, answer):
         if cause is not None or receipt != account.get("launched_image"):
             raise ContractRefusal("integrity", "digest", "launched-image binding changed before ending")
     binding = {"attempt_id": attempt, "result_id": account["result_id"],
-               "manifest_digest": account["manifest_digest"], "assessment_digest": digest(account),
+               "manifest_digest": account["manifest_digest"], "assessment_digest": digest(_read(control, "provider.attribution", attempt)),
+               **({"owner_acceptance": account["owner_acceptance"]["operation_id"]} if "owner_acceptance" in account else {}),
                "checkpoint_id": answer.get("checkpoint_id"), "verdict_id": answer.get("verdict_id")}
     _write(control, "provider.attribution-ending", attempt, binding)
     return dict(answer, model_attribution={**account, **binding})
@@ -199,7 +322,9 @@ def diagnostic_of(control, attempt):
         requested = selected["delivery"]["contract"]["selection"]["requested_model"]
         selection_text = f"Requested: {requested}; basis: configured-model; actual participation unknown"
         hold = (account or {}).get("cause") or cause
-        if account is None and cause not in ("launched-image-refused", "launched-image-invalid"):
+        if account is not None and account["outcome"] == ACCEPTED_OUTCOME:
+            diagnostic = _accepted_text(account)
+        elif account is None and cause not in ("launched-image-refused", "launched-image-invalid"):
             diagnostic = "Model attribution pending. " + selection_text
         elif hold:
             diagnostic = f"Model attribution held: {hold}. " + selection_text + "; host acceptance: held"
@@ -214,7 +339,20 @@ def diagnostic_of(control, attempt):
         if value is None:
             value = attribution.record(selected["delivery"], phase=selected["phase"], evidenced_build=None, raw=None)
         diagnostic = attribution.diagnostic(value)
+        if account is not None and account["outcome"] == ACCEPTED_OUTCOME:
+            diagnostic = _accepted_text(account) + "; " + diagnostic
+    failure = provider_failure(control, attempt)
+    if failure is not None:
+        diagnostic = "Provider failure: " + failure["kind"] + " (" + failure["detail"] + "); " + diagnostic
     return diagnostic + image_text + context + "; Provider home: " + state["state"] + "; worker: " + state["worker_id"] + "; holder: " + (state["holder"] or "unknown")
+
+
+def _accepted_text(account):
+    accepted = account["owner_acceptance"]
+    return ("Model attribution owner-accepted unconfirmed (operation " + accepted["operation_id"] + "; held: "
+            + accepted["held_cause"] + "). Requested: " + accepted["requested_model"]
+            + "; basis: configured-model; actual model: unconfirmed; provider: " + accepted["provider"]
+            + "; participant: " + accepted["participant"])
 
 
 def observed_exchange(control, attempt, document):

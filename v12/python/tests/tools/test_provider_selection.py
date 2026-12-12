@@ -93,7 +93,7 @@ class SelectedBase(existing.ComposedOneJobCase):
             Path(options["env"]["HOME"], "session-marker").write_bytes(self.keep_marker)
             answer = original(argv, **options)
             if self.reported is not None:
-                os.write(options["stdout"], fake.terminal(*self.reported))
+                os.write(options["stdout"], fake.terminal(*self.reported, **getattr(self, "terminal_changes", {})))
             return answer
         return run
 
@@ -609,6 +609,155 @@ class SelectedCase(SelectedBase):
         stage = next(one for one in status(job, composed, observed_at=fixtures.NOW)["jobs"][0]["stages"] if one["kind"] == "implementation")
         self.assertEqual(job_observation._reason(stage, stage.get("state")), "held: " + cause + "; owner action needed")
         self.assertIn("label reported: no", model_attribution.diagnostic_of(control, attempt))
+
+    def held_missing(self):
+        self.reported = []
+        job, control, composed, attempt = self.started()
+        self.turn(control, "implementation", attempt, self.mounted(composed, "implementation", attempt), edits={"harness.py": "print('changed')\n"})
+        for _ in range(4):
+            sweep(job, composed, now=fixtures.NOW)
+        self.assertEqual(model_attribution.assessment_of(control, attempt)["cause"], "model-attribution-missing")
+        return job, control, composed, attempt
+
+    def assert_no_accept_offer(self, job, composed):
+        from baton_v12.job_manager import status
+        from tools import job_observation
+        stage = next(one for one in status(job, composed, observed_at=fixtures.NOW)["jobs"][0]["stages"] if one["kind"] == "implementation")
+        self.assertNotIn("accept-unconfirmed", job_observation._reason(stage, stage.get("state")))
+        self.assertNotIn("accept-unconfirmed", CodexToClaude.decisions(self, job, composed))
+
+    def test_02p_plain_settlement_then_accept_is_refused(self):
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import owner_settlement
+        job, control, composed, attempt = self.held_missing()
+        real_engine = type(self.engine).__call__
+        def filtered(engine, argv, **kwargs):
+            if argv[1] == "ps" and any(str(word).startswith("name=") for word in argv):
+                return engine.answer(stdout="")
+            return real_engine(engine, argv, **kwargs)
+        operands = {"job_id": self.submission["jobs"][0]["job_id"], "phase": "implementation", "attempt_id": attempt}
+        binding = {"runtime_digest": "sha256:" + "0" * 64}
+        with mock.patch.object(type(self.engine), "__call__", filtered):
+            settled = owner_settlement.settle(job, control, composed, dict(operands, operation_id="plain-settle"), {"participant": "baton.slaw"}, binding)
+        self.assertEqual(settled["allocation"]["allocation_state"], "released")
+        with self.assertRaisesRegex(ContractRefusal, "attribution acceptance"):
+            owner_settlement.settle(job, control, composed, dict(operands, operation_id="late-accept", accept_attribution="unconfirmed"),
+                                    {"participant": "baton.slaw"}, binding)
+        self.assertIsNone(model_attribution.acceptance_of(control, attempt))
+        self.assertEqual(model_attribution.assessment_of(control, attempt)["outcome"], "held")
+        self.assert_no_accept_offer(job, composed)
+
+    def test_02p_replaced_attempt_then_accept_is_refused(self):
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import episodes, owner_settlement
+        job, control, composed, attempt = self.held_missing()
+        actual = episodes.episodes_of
+        def replaced(store, stage_id):
+            # SIMULATED replacement: a newer episode with another attempt is the stage's current one.
+            rows = actual(store, stage_id)
+            if rows and rows[-1]["attempt_id"] == attempt:
+                rows = rows + [dict(rows[-1], episode=rows[-1]["episode"] + 1, attempt_id="attempt-" + "f" * 64)]
+            return rows
+        operands = {"job_id": self.submission["jobs"][0]["job_id"], "phase": "implementation", "attempt_id": attempt,
+                    "operation_id": "accept-replaced", "accept_attribution": "unconfirmed"}
+        with mock.patch.object(episodes, "episodes_of", side_effect=replaced):
+            with self.assertRaisesRegex(ContractRefusal, "current live attempt"):
+                owner_settlement.settle(job, control, composed, operands, {"participant": "baton.slaw"}, {"runtime_digest": "sha256:" + "0" * 64})
+            self.assert_no_accept_offer(job, composed)
+        self.assertIsNone(model_attribution.acceptance_of(control, attempt))
+
+    def test_02p_cancelled_job_then_accept_is_refused_and_not_offered(self):
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import cancellation, owner_settlement
+        job, control, composed, attempt = self.held_missing()
+        job_id = self.submission["jobs"][0]["job_id"]
+        self.assertIn("--accept-unconfirmed-attribution", CodexToClaude.decisions(self, job, composed))
+        cancellation.request(job, job_id=job_id, reason="owner cancels before accepting")
+        self.assertNotIn("--accept-unconfirmed-attribution", CodexToClaude.decisions(self, job, composed))
+        from baton_v12.job_manager import status
+        from tools import job_observation
+        stage = next(one for one in status(job, composed, observed_at=fixtures.NOW)["jobs"][0]["stages"] if one["kind"] == "implementation")
+        self.assertNotIn("model_attribution_acceptance", stage["runtime"])
+        reason = job_observation._reason(stage, stage.get("state"))
+        for refused in ("accept-unconfirmed", "accepts this result", "cancel-job"):
+            self.assertNotIn(refused, reason)
+        operands = {"job_id": job_id, "phase": "implementation", "attempt_id": attempt,
+                    "operation_id": "accept-cancelled", "accept_attribution": "unconfirmed"}
+        with self.assertRaisesRegex(ContractRefusal, "the Job is cancelled"):
+            owner_settlement.settle(job, control, composed, operands, {"participant": "baton.slaw"}, {"runtime_digest": "sha256:" + "0" * 64})
+        self.assertIsNone(model_attribution.acceptance_of(control, attempt))
+
+    def test_02p_provider_authentication_failure_is_shown_and_not_acceptable(self):
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import owner_settlement, status
+        from tools import job_observation
+        self.reported = []
+        self.terminal_changes = {"is_error": True, "result": "Failed to authenticate: OAuth token revoked"}
+        job, control, composed, attempt = self.started()
+        self.turn(control, "implementation", attempt, self.mounted(composed, "implementation", attempt), edits={"harness.py": "print('changed')\n"})
+        for _ in range(4):
+            sweep(job, composed, now=fixtures.NOW)
+        account = model_attribution.assessment_of(control, attempt)
+        self.assertEqual(account["outcome"], "held")
+        stage = next(one for one in status(job, composed, observed_at=fixtures.NOW)["jobs"][0]["stages"] if one["kind"] == "implementation")
+        reason = job_observation._reason(stage, stage.get("state"))
+        self.assertTrue(reason.startswith("held: provider failure: authentication"), reason)
+        self.assertEqual(model_attribution.provider_failure(control, attempt)["kind"], "authentication")
+        self.assertNotIn("model-attribution", reason)
+        self.assertNotIn("accept-unconfirmed", reason)
+        self.assertTrue(model_attribution.diagnostic_of(control, attempt).startswith("Provider failure: authentication"))
+        operands = {"job_id": self.submission["jobs"][0]["job_id"], "phase": "implementation", "attempt_id": attempt,
+                    "operation_id": "accept-auth-failure", "accept_attribution": "unconfirmed"}
+        with self.assertRaisesRegex(ContractRefusal, "provider failure: authentication"):
+            owner_settlement.settle(job, control, composed, operands, {"participant": "baton.slaw"}, {"runtime_digest": "sha256:" + "0" * 64})
+        self.assertIsNone(model_attribution.acceptance_of(control, attempt))
+        self.assertIsNone(model_attribution._read(control, "provider.attribution-ending", attempt))
+
+    def test_02p_missing_attribution_offers_owner_acceptance_then_proceeds_to_review(self):
+        from baton_v12.contracts import ContractRefusal
+        self.reported = []  # the provider ran and succeeded but reported no model use
+        job, control, composed, attempt = self.started()
+        self.assertEqual(self.turn(control, "implementation", attempt, self.mounted(composed, "implementation", attempt), edits={"harness.py": "print('changed')\n"}), 0)
+        for _ in range(4):
+            sweep(job, composed, now=fixtures.NOW)
+        self.assertEqual(model_attribution.assessment_of(control, attempt)["cause"], "model-attribution-missing")
+        decisions = CodexToClaude.decisions(self, job, composed)
+        self.assertIn("model-attribution-missing; owner settle-attempt --accept-unconfirmed-attribution", decisions)
+        from baton_v12.worker_manager import frozen_output_of, private_verifier
+        frozen = frozen_output_of(control, attempt)
+        def managed_failure():
+            # Only the settled-command check is simulated; the attribution gate is real.
+            with mock.patch.object(private_verifier, "completed_failure", return_value=True), \
+                 mock.patch.object(private_verifier, "result", side_effect=lambda value: value):
+                return private_verifier.bind_failure(control, attempt, {"frozen": {"result_id": frozen["result_id"],
+                    "manifest_digest": frozen["manifest_digest"], "disposition": "completed"}, "pending": {}},
+                    {"request": "simulated"}, {"result": "simulated"})
+        with self.assertRaisesRegex(ContractRefusal, "requires original producer attribution"):
+            managed_failure()
+        self.assertNotEqual(self.states(job, composed)["review"], "waiting")
+        receipt = CodexToClaude.accept(self, job, control, composed, attempt)
+        self.assertEqual(CodexToClaude.accept(self, job, control, composed, attempt), receipt)
+        accepted = receipt["attribution_acceptance"]
+        selected = model_attribution.selection_of(control, attempt)["delivery"]
+        self.assertEqual({key: accepted[key] for key in ("requested_model", "basis", "actual_model", "decision", "provider", "participant", "held_cause", "operation_id")},
+                         {"requested_model": selected["contract"]["selection"]["requested_model"], "basis": "configured-model",
+                          "actual_model": "unconfirmed", "decision": "owner-accepted", "provider": "claude",
+                          "participant": selected["home_identity"]["worker_id"],
+                          "held_cause": "model-attribution-missing", "operation_id": receipt["operation_id"]})
+        bound = managed_failure()
+        self.assertEqual(bound["attribution"]["owner_acceptance"]["operation_id"], receipt["operation_id"])
+        foreign = dict(model_attribution.assessment_of(control, attempt))
+        foreign["owner_acceptance"] = dict(foreign["owner_acceptance"], participant="another-worker")
+        self.assertFalse(model_attribution.accepted_producer(control, attempt, foreign))
+        self.drive(job, composed, "review", "waiting")
+        self.assertEqual(model_attribution._read(control, "provider.attribution-ending", attempt)["owner_acceptance"], receipt["operation_id"])
+        self.assertEqual(model_attribution.assessment_of(control, attempt)["outcome"], "owner-accepted-unconfirmed")
+        self.assertIn("owner-accepted unconfirmed", model_attribution.diagnostic_of(control, attempt))
+        self.assertIn("actual model: unconfirmed", CodexToClaude.decisions(self, job, composed) + json.dumps(
+            model_attribution.diagnostic_of(control, attempt)))
+        self.assertNotIn("--accept-unconfirmed-attribution", CodexToClaude.decisions(self, job, composed))
+        with self.assertRaises(ContractRefusal):
+            model_attribution.accept_unconfirmed(control, attempt, operation_id="another", actor={"participant": "baton.slaw"})
 
     def test_d5_result_without_label_record_is_held_as_missing(self):
         self.held_label(lambda metadata: metadata.pop(policy.LABEL_SCHEMA, None), "context-label-missing")
@@ -1153,7 +1302,8 @@ class SelectedCase(SelectedBase):
             snapshot = status(job, composed, observed_at=fixtures.NOW)
             stage = next(one for one in snapshot["jobs"][0]["stages"] if one["kind"] == "implementation")
             self.assertEqual(stage["runtime"]["model_attribution_hold"], "model-attribution-missing")
-            self.assertEqual(job_observation.stage_view(stage, fixtures.NOW)["reason"], "held: model-attribution-missing; owner action needed")
+            # 02P: a frozen, non-failed result held as missing names the owner's explicit acceptance.
+            self.assertEqual(job_observation.stage_view(stage, fixtures.NOW)["reason"], "held: model-attribution-missing; owner settle-attempt --accept-unconfirmed-attribution accepts this result with the requested model recorded and the actual model unconfirmed")
             self.assertEqual(len(self.invocations), 2)
             self.assertNotEqual(self.states(job, composed)["review"], "waiting")
         check()
@@ -1382,7 +1532,7 @@ class CodexToClaude(SelectedBase):
                 self.assertTrue(Path(options["env"]["CODEX_HOME"], "auth.json").read_bytes() == self.expected_subscription_value, "provider received the wrong fixture credential (masked)")
                 self.write_provider_response(options["cwd"], operands.get("edits"))
                 raw = (Path(__file__).parents[1]/"manager/fixtures/codex-0.169.0/turn-success.sanitized.jsonl").read_bytes()
-                os.write(options["stdout"], raw)
+                os.write(options["stdout"], getattr(self, "codex_stdout", lambda raw: raw)(raw))
             return subprocess.CompletedProcess(argv, 0)
         return run
 
@@ -2160,6 +2310,56 @@ class CodexToClaude(SelectedBase):
         self.assertIn("host acceptance: held", model_attribution.diagnostic_of(held.control, held.attempt_id))
         with self.assertRaises(ContractRefusal): model_attribution.assess(held.control, held.attempt_id)
         with self.assertRaises(ContractRefusal): model_attribution.bind_ending(held.control, held.attempt_id, {})
+
+
+    def held_codex_attribution(self):
+        """02P: the provider ran and committed, but its stream never closed its turn."""
+        self.codex_stdout = lambda raw: b"\n".join(line for line in raw.split(b"\n") if b'"turn.completed"' not in line)
+        job, control, composed, attempt = self.started()
+        self.assertEqual(self.turn(control, "implementation", attempt,
+            self.mounted(composed, "implementation", attempt), edits={"harness.py": "print('changed')\n"}), 0)
+        for _ in range(4): sweep(job, composed, now=fixtures.NOW)
+        account = model_attribution.assessment_of(control, attempt)
+        self.assertEqual((account["outcome"], account["cause"]), ("held", "model-attribution-incomplete"))
+        return job, control, composed, attempt
+
+    def decisions(self, job, composed):
+        from baton_v12.job_manager import status
+        from tools import job_observation
+        snapshot = status(job, composed, observed_at=fixtures.NOW)
+        view = job_observation.job_view(snapshot, snapshot["jobs"][0])
+        return json.dumps(job_observation.decision_actions(snapshot["jobs"][0], view["phases"]))
+
+    def accept(self, job, control, composed, attempt, operation="accept-unconfirmed"):
+        from baton_v12.job_manager import owner_settlement
+        operands = {"job_id": self.submission["jobs"][0]["job_id"], "phase": "implementation", "attempt_id": attempt,
+                    "operation_id": operation, "accept_attribution": "unconfirmed"}
+        return owner_settlement.settle(job, control, composed, operands, {"participant": "baton.slaw"},
+                                       {"runtime_digest": "sha256:" + "0" * 64})
+
+    def test_02p_incomplete_codex_observation_frozen_unable_is_not_offered_acceptance(self):
+        # The adapter itself declares an incomplete observation `unable`: no review would follow.
+        from baton_v12.contracts import ContractRefusal
+        job, control, composed, attempt = self.held_codex_attribution()
+        self.assertNotIn("--accept-unconfirmed-attribution", self.decisions(job, composed))
+        with self.assertRaisesRegex(ContractRefusal, "no held unconfirmed model attribution"):
+            self.accept(job, control, composed, attempt)
+        self.assertIsNone(model_attribution.acceptance_of(control, attempt))
+
+    def test_02p_complete_codex_usage_with_repeated_item_member_is_not_held(self):
+        # Codex 0.174.0 shape seen in the field: a web_search item repeating `id`.
+        frame = b'{"type":"item.completed","item":{"id":"item_14","type":"web_search","id":"exec-1","query":"q","action":{"type":"search","query":"q"}}}'
+        self.codex_stdout = lambda raw: raw.replace(b'{"type":"turn.completed"', frame + b'\n{"type":"turn.completed"')
+        held = self.implemented()
+        account = self.assert_recorded(held.control, held.attempt_id, "implementation")
+        self.assertEqual(account["attribution"]["outcome"], "configured-model-accepted")
+
+    def test_02p_repeated_judged_item_member_stays_unclassified(self):
+        from baton_v12.provider_policy import codex
+        raw = (Path(__file__).parents[1]/"manager/fixtures/codex-0.169.0/turn-success.sanitized.jsonl").read_bytes()
+        hidden = b'{"type":"item.completed","item":{"id":"x","type":"error","type":"agent_message","message":"m"}}'
+        self.assertEqual(codex.stream_outcome(raw), "complete")
+        self.assertEqual(codex.stream_outcome(raw.replace(b'{"type":"turn.completed"', hidden + b'\n{"type":"turn.completed"')), "unclassified")
 
 
 class NativeCodexReview(CodexToClaude):

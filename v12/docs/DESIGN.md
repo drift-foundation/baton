@@ -352,6 +352,23 @@ record and candidate binding, without promoting its evidence strength. All other
 acceptance, independent review and runtime qualification requirements remain.
 See the [owner ruling and amendment plan](../../work/records/2026/11/finding-v12-native-provider-selection/evidence/attribution-amendment-386131/AMENDMENT.md).
 
+Owner ruling 2026-12-12 (Work 02P) — owner acceptance of unconfirmed
+attribution: a result held only as `model-attribution-incomplete` or
+`model-attribution-missing`, whose provider invocation ran, MUST NOT remain
+held without remedy. The owner MAY accept it by an explicit action
+(`settle-attempt --accept-unconfirmed-attribution`); acceptance is never
+automatic. The acceptance record MUST state the requested model, basis
+configured-model, actual model unconfirmed, owner-accepted and its operation
+id, and is replay-safe; the frozen assessment is not rewritten. Provider and
+participant (reviewer independence) remain those proven by configuration. Status
+MUST show the accepted-unconfirmed attribution, and the held DECISION MUST name
+this action. It MUST NOT apply when the provider invocation itself failed
+(`is_error`, authentication failure): that is shown as a provider failure (for
+example "provider failure: authentication") to retry, never acceptable work.
+Adapters MUST record actual model participation where the provider reports it;
+an observation classifier MUST NOT turn an opaque activity payload it can frame
+into an incomplete observation.
+
 Native worker instruction delivery MUST explicitly identify the execution as a
 Baton native worker and name its assigned role, with that context bound to the
 execution contract and visible in the instructions delivered to the agent.

@@ -116,6 +116,8 @@ def settle(store, control, operations, operands, actor, binding):
         _clear_settled_hold(store, result)
         return result
     stage, allocation = select(store, operands)
+    if operands.get('accept_attribution') is not None:
+        return _accept_unconfirmed(store, control, operations, stage, given, operation, signature)
     finished = _finish_cleanup_hold(store, control, operations, stage)
     if finished is not None:
         result = dict(given, operation_id=operation, job_id=stage['job_id'], work_id=stage['work_id'],
@@ -151,6 +153,63 @@ def settle(store, control, operations, operands, actor, binding):
                   cleanup=cleanup, authority_ending=authority_ending, allocation=scheduler.allocation_of(store, stage['attempt_id']), recorded_at=store._now())
     return store.transact(operation, KIND, signature, lambda _: result)
 
+
+
+def _accept_unconfirmed(store, control, operations, stage, given, operation, signature):
+    """Work 02P: the owner accepts a held result whose model use is unconfirmed.
+
+    Never automatic and never for a provider failure. The acceptance is
+    recorded beside the frozen assessment (which is unchanged); the ending's
+    own `conclude` then proceeds exactly as for a matched result. If it cannot
+    finish now, the manager's next tick retries it; no custody is settled here.
+    """
+    from ..contracts import ContractRefusal
+    from ..worker_manager import model_attribution
+    if given['operands']['accept_attribution'] != 'unconfirmed':
+        refuse('attribution acceptance names an unknown choice')
+    admitted, reason = acceptance_admissible(store, stage, hold_refusal=model_attribution.hold_refusal(control, stage['attempt_id']))
+    if not admitted:
+        refuse(reason)
+    accepted = model_attribution.accept_unconfirmed(control, stage['attempt_id'], operation_id=operation, actor=given['actor'])
+    try:
+        answer = operations.conclude(stage, submission.job_of(store, stage['job_id']))
+        concluded = {'outcome': answer.get('outcome')} if isinstance(answer, dict) else {'concluding': True}
+    except ContractRefusal as refusal:
+        concluded = {'concluding': True, 'pending': str(refusal)[:2000]}
+    result = dict(given, operation_id=operation, job_id=stage['job_id'], work_id=stage['work_id'],
+                  stage_id=stage['stage_id'], episode=stage['episode'], attempt_id=stage['attempt_id'],
+                  attribution_acceptance=accepted, ending=concluded, recorded_at=store._now())
+    return store.transact(operation, KIND, signature, lambda _: result)
+
+
+def acceptance_admissible(store, stage, *, hold_refusal):
+    """02P: THE ONE RULE for owner acceptance of unconfirmed attribution.
+
+    Both the status offer (`model_attribution_acceptance: available`) and the
+    `settle-attempt --accept-unconfirmed-attribution` refusal ask this, so the
+    offer and the refusal cannot disagree. `hold_refusal` is the control-store
+    half (`model_attribution.hold_refusal`): None when the frozen hold itself
+    is acceptable. Answers (True, None) or (False, reason).
+    """
+    from . import cancellation, ending
+    attempt = stage['attempt_id']
+    if cancellation.fence_of(store, stage['job_id']) is not None:
+        # The manager gates endings of a cancelled Job; this verb must not
+        # bypass that by concluding directly.
+        return False, 'attribution acceptance refused: the Job is cancelled'
+    latest = (episodes.episodes_of(store, stage['stage_id']) or [None])[-1]
+    if (latest is None or latest['attempt_id'] != attempt or latest['episode'] != stage['episode']
+            or latest['ended_state'] is not None):
+        return False, 'attribution acceptance requires the phase\'s current live attempt; this attempt was replaced'
+    allocation = scheduler.allocation_of(store, attempt)
+    if allocation is None or allocation['allocation_state'] != 'reserved':
+        return False, 'attribution acceptance requires an unsettled allocation; this attempt is already released or settled'
+    if (store.operation_record('allocation.settlement-hold:' + attempt) is not None
+            or ending.settlement_of(store, stage['stage_id'], stage['episode']) is not None):
+        return False, 'attribution acceptance refused: this attempt has a settlement intent or a settled ending'
+    if hold_refusal is not None:
+        return False, hold_refusal
+    return True, None
 
 
 def _clear_settled_hold(store, stage):

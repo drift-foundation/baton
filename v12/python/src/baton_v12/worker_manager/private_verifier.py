@@ -196,7 +196,7 @@ def bind_failure(control, attempt_id, held, wanted, seen):
     if not completed_failure(result(seen)):
         refuse("manager failure requires a settled nonzero completed command")
     attribution = model_attribution.assessment_of(control, attempt_id)
-    if model_attribution.selection_of(control, attempt_id) is not None and (attribution is None or attribution["outcome"] != "matched"):
+    if model_attribution.selection_of(control, attempt_id) is not None and not model_attribution.accepted_producer(control, attempt_id, attribution):
         refuse("managed failure requires original producer attribution")
     value = {"schema": FAILURE_SCHEMA, "attempt_id": attempt_id,
              "producer": {"result_id": held["frozen"]["result_id"],

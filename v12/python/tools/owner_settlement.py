@@ -51,9 +51,10 @@ def _perform(selector_path, operands, *, clock, expected_actor=None):
 
 
 
-def settle(selector_path, *, job_id, phase, attempt_id, operation_id, clock):
+def settle(selector_path, *, job_id, phase, attempt_id, operation_id, clock, accept_attribution=None):
     from baton_v12.worker_manager import boundaries
-    operands = dict(job_id=job_id, phase=phase, attempt_id=attempt_id, operation_id=operation_id)
+    operands = dict(job_id=job_id, phase=phase, attempt_id=attempt_id, operation_id=operation_id,
+                    **({'accept_attribution': accept_attribution} if accept_attribution else {}))
     for key, value in operands.items():
         boundaries.identity(value, 'settlement ' + key)
     try:
@@ -105,9 +106,13 @@ def main(argv, *, clock=None, stream=None):
     parser = command_errors.ArgumentParser(description=__doc__)
     for name in ('instance', 'job', 'phase', 'attempt', 'operation'):
         parser.add_argument('--' + name, required=True)
+    # Work 02P: explicit owner acceptance of a held result whose model use is
+    # unconfirmed (attribution incomplete/missing). Never for a provider failure.
+    parser.add_argument('--accept-unconfirmed-attribution', action='store_true')
     args = parser.parse_args(argv)
     args.instance = instance.selector_path(args.instance)
     result = settle(args.instance, job_id=args.job, phase=args.phase, attempt_id=args.attempt,
-                    operation_id=args.operation, clock=clock or _utc_clock())
+                    operation_id=args.operation, clock=clock or _utc_clock(),
+                    accept_attribution='unconfirmed' if args.accept_unconfirmed_attribution else None)
     print(json.dumps(result, sort_keys=True), file=stream or sys.stdout)
     return 0

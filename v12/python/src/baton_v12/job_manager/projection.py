@@ -820,6 +820,7 @@ def stage_states(store, operations, stages=None, snapshot=None):
                 publication_recovery.stage_job(store, owned["stage"], owned["job"]))
                 if live is not None else delegation.unobserved()))
         entry = held[stage_id]
+        _admit_acceptance(store, entry, live)
         if entry["cancellation"] is not None and entry["stage"]["kind"] in CANCEL_RETIRED_HOLDS \
                 and cancellation_held_ending(entry):
             # 02S: a committed cancellation retires a HELD ending's effects.
@@ -1441,6 +1442,27 @@ def _owner_start_after_answer(entry, held):
                for other in held.values())
 
 
+def _admit_acceptance(store, entry, live):
+    """02P: the offer is decided by the SAME predicate as the refusal.
+
+    The control store says whether the frozen hold is acceptable ("available");
+    this keeps that word only when `owner_settlement.acceptance_admissible`
+    also admits the Job-store half (live, unsettled, not cancelled).
+    """
+    from . import owner_settlement
+    observed = entry.get("observed")
+    runtime = observed.get("runtime") if type(observed) is dict else None
+    if type(runtime) is not dict or runtime.get("model_attribution_acceptance") != "available":
+        return
+    attempt = entry.get("attempt") or {}
+    admitted = live is not None and owner_settlement.acceptance_admissible(
+        store, {"job_id": entry["stage"]["job_id"], "stage_id": entry["stage"]["stage_id"],
+                "attempt_id": live["attempt_id"], "episode": live["episode"]}, hold_refusal=None)[0]
+    if not admitted or attempt.get("attempt_id", live["attempt_id"]) != live["attempt_id"]:
+        runtime = {key: value for key, value in runtime.items() if key != "model_attribution_acceptance"}
+        entry["observed"] = dict(observed, runtime=runtime)
+
+
 def _stage_status(entry, held):
     """One stage's reported document, composed from already-read rows.
 
@@ -1512,6 +1534,7 @@ def _stage_status(entry, held):
         runtime={"runtime_id": runtime.get("runtime_id"),
                  **({"model_attribution": runtime["model_attribution"]} if "model_attribution" in runtime else {}),
                  **({"model_attribution_hold": runtime["model_attribution_hold"]} if "model_attribution_hold" in runtime else {}),
+                 **{key: runtime[key] for key in ("model_attribution_acceptance", "provider_failure") if key in runtime},
                  "execution_runtime": runtime.get("execution_runtime"),
                  "assignment": runtime.get("assignment"),
                  # SAFE LOCATORS AND NOTHING ELSE. The activity projection is
