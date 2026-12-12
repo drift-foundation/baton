@@ -79,6 +79,7 @@ __all__ = ["ANSWER_DISPOSITION", "ESCALATE_DISPOSITION", "HandoffPort",
            "ANSWERED_OUTCOME", "ESCALATED_OUTCOME", "YIELD_OUTCOME",
            "HANDOFF_OUTPUT", "RESPONSE_OUTPUT", "YIELD_MEMBERS",
            "classified_handoff", "classified_response", "continuation_of",
+           "pending_answer_destination",
            "continuation_operation_id", "handoff_capable", "hold_of",
            "hold_operation_id", "record_hold",
            "record_yield", "response_satisfies_dependency",
@@ -220,6 +221,41 @@ def handoff_capable(store, job_id):
     if created is None:
         return False
     return role_contract.is_handoff_capable(created["template_version"])
+
+
+def pending_answer_destination(store, stage):
+    """The participant a REVIEW stage's next attempt must run as, or `None`.
+
+    02J (D-ah). A review attempt over a yielded checkpoint is delivered the
+    pending request (`delivered_context`) and can only answer it through the
+    session of the participant the request was ADDRESSED to -- the configured
+    routing reviewer, the one holding `answer-handoff`. `commit_answer` refuses
+    any other participant, and that refusal is an evidence hold, so an answer
+    review dispatched to another pooled reviewer spent its turn and then sat
+    unconcluded forever. The scheduler asks this before it reserves a worker,
+    with exactly the facts `delivered_context` composes the request from: this
+    Job's live implementation episode carries a yield and no continuation.
+
+    `None` for every other stage, every legacy Job and every review that is
+    judging a submitted candidate, which therefore select exactly as before.
+    """
+    if type(stage) is not dict or stage.get("kind") not in ("review", "design-review"):
+        return None
+    job_id = stage.get("job_id")
+    if type(job_id) is not str or not handoff_capable(store, job_id):
+        return None
+    try:
+        implementation = episodes._stored_pair(store, job_id)["implementation"]
+    except ContractRefusal:
+        return None
+    live = episodes.live_of(store, implementation["stage_id"])
+    if live is None:
+        return None
+    yielded = yield_of(store, implementation["stage_id"], live["episode"])
+    if yielded is None or continuation_of(
+            store, implementation["stage_id"], live["episode"]) is not None:
+        return None
+    return yielded["destination"]
 
 
 def template_of(store, job_id):

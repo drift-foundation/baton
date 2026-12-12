@@ -921,6 +921,301 @@ class ARestartBetweenTheCutsDuplicatesNothing(HandoffJobCase):
         self.assertEqual(active, 1)
 
 
+class TwoReviewersCase(HandoffJobCase):
+    """02J (D-ah), the field shape: a POOL of review workers, and the native
+    handoff routing names ONE of them. Live, the answer review was reserved
+    on whichever pooled reviewer ranked first, was delivered the question,
+    answered it -- and `commit_answer` then refused the reply because the
+    request is addressed to the routing reviewer. That refusal is an
+    evidence hold, so cleanup was never authorized, the review phase never
+    ended and the implementation waited for an answer forever.
+
+    `review-worker` ranks first on ties; the routing reviewer is
+    `review-worker-b`, so the old selection picks the wrong participant.
+    """
+
+    SECOND = "baton.reviewer-2"
+    ROUTING = {"reviewer": "baton.reviewer-2", "decision_recipient": OWNER}
+
+    def setUp(self):
+        Authority_ = Authority
+        # The second reviewer's principal and route are the Authority's own
+        # mapping, exactly as `test_sticky_worker_assignment.Correction`.
+        self._second = None
+        super().setUp()
+        held = Authority_.open(self.authority_path,
+                               expected_authority_uuid=self.config["authority_uuid"])
+        try:
+            held.add_route_handler("rview", self.SECOND)
+        finally:
+            held.dispose()
+
+    def bootstrap_document(self):
+        given = super().bootstrap_document()
+        given["workers"].append(
+            {"worker_id": "review-b", "role": "review",
+             "participant": self.SECOND,
+             "deployment": {"adapter_name": "fixture"}})
+        return given
+
+    def composed_document(self, **members):
+        given = super().composed_document(**members)
+        if self._second is None:
+            held = Authority.open(self.authority_path,
+                                  expected_authority_uuid=self.config["authority_uuid"])
+            try:
+                self._second = held.principal_of(self.SECOND)
+            finally:
+                held.dispose()
+        given["schema"] = stage_execution.MULTI_CONFIG_SCHEMA
+        given["job_bindings"] = [dict(
+            job_id=self.JOB_ID, job_work_id=self.work,
+            review_work_id=self.work,
+            line_declared_base=given["line_declared_base"],
+            canonical_target_id=given["canonical_target_id"],
+            source_worker_id="implementation-worker")]
+        second = self.worker("review", participant=self.SECOND,
+                             principal=self._second,
+                             review_route=self.INTEGRATION_ROUTE)
+        second["worker_id"] = "review-worker-b"
+        given["workers"].append(second)
+        return given
+
+    def turn(self, control, role, attempt_id, roots, **operands):
+        # `mounted_view` asks `worker_of(role)`; name the attempt it means.
+        self._turning = attempt_id
+        try:
+            return super().turn(control, role, attempt_id, roots, **operands)
+        finally:
+            self._turning = None
+
+    def worker_of(self, composed, role, attempt_id=None):
+        """The worker holding this attempt, or the role's default worker."""
+        workers = [one["operations"]._worker for one in composed.workers
+                   if one["role"] == role]
+        attempt_id = attempt_id or getattr(self, "_turning", None)
+        if attempt_id is not None:
+            for one in workers:
+                if attempt_id in one.stage._prepared:
+                    return one
+        return workers[0]
+
+    def mounted(self, composed, role, attempt_id):
+        held = self.worker_of(composed, role, attempt_id).stage._prepared[attempt_id]
+        return held["boundary"]["roots"]
+
+    def attempts_of(self, held, role):
+        return sorted(one for worker in held.composed.workers
+                      if worker["role"] == role
+                      for one in worker["operations"]._worker.stage._prepared)
+
+    def only_attempt_of(self, held_composed, role, *, exclude):
+        found = sorted(one for worker in held_composed.workers
+                       if worker["role"] == role
+                       for one in worker["operations"]._worker.stage._prepared
+                       if one != exclude)
+        self.assertEqual(len(found), 1, found)
+        return found[0]
+
+    def deployment_of(self, held):
+        return held.composed.workers[0]["operations"]._worker.stage.deployment
+
+    def allocation(self, held, attempt_id):
+        from baton_v12.job_manager import scheduler
+
+        return scheduler.allocation_of(held.job, attempt_id)
+
+
+class AnAnswerRunsAsTheAddressedReviewer(TwoReviewersCase):
+
+    def test_the_answer_reaches_the_thread_and_the_task_resumes_to_review(self):
+        held = self.answered(self.yielded())
+        # THE ANSWER REVIEW IS RESERVED ON THE ADDRESSED PARTICIPANT, and it
+        # neither follows nor sets the Job's technical review binding.
+        from baton_v12.job_manager import scheduler
+
+        self.assertEqual(self.allocation(held, held.review)["participant"],
+                         self.SECOND)
+        self.assertEqual(self.allocation(held, held.review)["worker_id"],
+                         "review-worker-b")
+        self.assertEqual(self.allocation(held, held.review)["selection_outcome"],
+                         "initial")
+        self.assertIsNone(scheduler.role_assignment(held.job, "job-a",
+                                                    "review"))
+        self.resumed(held)
+        request, reply = self.messages()
+        self.assertEqual(request["destination"], self.SECOND)
+        self.assertEqual(reply["reply_to"], request["message_id"])
+        self.assertEqual(reply["author"], self.SECOND)
+        self.assertEqual(self.operations(held.job,
+                                         native_handoffs.CONTINUE_KIND), 1)
+        self.assertEqual(self.authority().pending_handoff_requests(self.work),
+                         [])
+        # THE ANSWER PHASE ENDED: its allocation was released after cleanup.
+        self.assertEqual(self.allocation(held, held.review)["allocation_state"],
+                         "released")
+        # AND THE RESUMED SUBMISSION GOES THROUGH THE ORDINARY FINAL REVIEW.
+        self.submitted(held)
+        states = self.drive(held.job, held.composed, "integration", "claimed",
+                            ticks=12)
+        self.assertEqual(states["review"], "completed")
+        self.assertEqual(len(self.messages()), 2)
+        self.assertEqual(len(self.attempts_of(held, "review")), 2)
+        # THE ANSWER IS NOT THE JOB'S REVIEW BINDING. The final review is an
+        # ordinary first selection: the default-ranked reviewer (not the
+        # answer's), outcome `initial`, bound through `bind_role`.
+        final = self.allocation(held, held.final_review)
+        self.assertEqual(final["selection_outcome"], "initial")
+        self.assertIsNone(final["preferred_worker_id"])
+        self.assertEqual(final["worker_id"], "review-worker")
+        self.assertTrue(scheduler.answer_allocation(held.job, held.review))
+        self.assertFalse(scheduler.answer_allocation(held.job,
+                                                     held.final_review))
+        rows = [dict(one) for one in held.job._connection.execute(
+            "SELECT worker_id, participant FROM role_assignments "
+            "WHERE job_id = 'job-a' AND role = 'review'")]
+        self.assertEqual(rows, [{"worker_id": "review-worker",
+                                 "participant": REVIEWER}])
+        self.assertEqual(scheduler.role_assignment(held.job, "job-a",
+                                                   "review")["worker_id"],
+                         "review-worker")
+
+    def test_a_restart_between_the_answer_and_its_conclusion_duplicates_nothing(self):
+        held = self.answered(self.yielded())
+        self.reconnected(held)
+        self.resumed(held)
+        self.assertEqual(len(self.messages()), 2)
+        self.assertEqual(self.operations(held.job,
+                                         native_handoffs.CONTINUE_KIND), 1)
+        from baton_v12.job_manager import sweep as tick
+
+        for _ in range(3):
+            tick(held.job, held.composed, now=fixtures.NOW)
+        self.assertEqual(len(self.messages()), 2)
+        self.assertEqual(self.operations(held.job,
+                                         native_handoffs.CONTINUE_KIND), 1)
+        self.assertEqual(self.operations(held.job,
+                                         native_handoffs.ANSWER_KIND), 1)
+
+    def test_a_reply_deferred_at_the_authority_concludes_once_on_retry(self):
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import sweep as tick
+
+        held = self.answered(self.yielded())
+        with mock.patch.object(
+                native_handoffs.HandoffPort, "answer",
+                side_effect=ContractRefusal(
+                    "unavailable", "transport",
+                    "simulated: the Authority did not answer")):
+            tick(held.job, held.composed, now=fixtures.NOW)
+        self.assertEqual(len(self.messages()), 1)
+        self.resumed(held)
+        self.assertEqual(len(self.messages()), 2)
+        self.assertEqual(self.operations(held.job,
+                                         native_handoffs.CONTINUE_KIND), 1)
+
+
+class AnAnswerUnderManualControl(TwoReviewersCase):
+    """The field workaround's shape: the owner takes MANUAL control while the
+    answer review is in flight. The in-flight answer still concludes and is
+    posted exactly once; nothing new is scheduled without an owner start."""
+
+    def take_manual_control(self, held):
+        from baton_v12.job_manager import manual_takeover
+
+        authority = self.authority()
+        scope = authority.project_work(self.work)["scope"]
+        authority.grant_capability(OWNER, "start-phase", scope=scope)
+        actor = {"authority_uuid": self.config["authority_uuid"],
+                 "participant": OWNER,
+                 "principal": authority.principal_of(OWNER), "uid": 1000}
+        return manual_takeover.take(held.job, authority, self.JOB_ID,
+                                    operation_id="take-02j", actor=actor)
+
+    def test_the_in_flight_answer_is_posted_once_and_nothing_else_starts(self):
+        from baton_v12.job_manager import sweep as tick
+
+        held = self.answered(self.yielded())
+        receipt = self.take_manual_control(held)
+        self.assertIn(held.review,
+                      [one["attempt_id"] for one in receipt["in_flight"]])
+        for _ in range(6):
+            tick(held.job, held.composed, now=fixtures.NOW)
+        request, reply = self.messages()
+        self.assertEqual(reply["reply_to"], request["message_id"])
+        self.assertEqual(reply["author"], self.SECOND)
+        self.assertEqual(self.allocation(held, held.review)["allocation_state"],
+                         "released")
+        self.assertEqual(self.operations(held.job,
+                                         native_handoffs.ANSWER_KIND), 1)
+        # MANUAL control: the continuation waits for an explicit owner start
+        # and no second answer is ever made.
+        for _ in range(3):
+            tick(held.job, held.composed, now=fixtures.NOW)
+        self.assertEqual(len(self.messages()), 2)
+        self.assertEqual(self.operations(held.job,
+                                         native_handoffs.ANSWER_KIND), 1)
+
+
+class AnExcludedAnswerReviewerIsNamedAsExcluded(TwoReviewersCase):
+    """02J review item 2: the addressed reviewer IS in the pool but an
+    exclusion removed it; the refusal says so instead of asking for it to be
+    configured."""
+
+    def test_the_refusal_names_the_exclusion_not_the_configuration(self):
+        from baton_v12.job_manager import scheduler, episodes as eps
+
+        held = self.yielded()
+        stage = dict(next(one for one in __import__(
+            "baton_v12.job_manager.submission", fromlist=["stages_of"]
+        ).stages_of(held.job, "job-a") if one["kind"] == "review"))
+        live = eps.live_of(held.job, stage["stage_id"])
+        stage = eps.attempting(stage, live)
+        with self.assertRaises(Exception) as caught:
+            scheduler._eligible_workers(
+                held.job, stage, excluded={"participants": [self.SECOND]})
+        self.assertIn("excluded by the independence rules", str(caught.exception))
+        self.assertNotIn("configure", str(caught.exception))
+
+
+class AnUnroutableAnswerIsRefusedBeforeATurn(HandoffJobCase):
+    """02J negative: the routing reviewer is configured, but no worker in
+    this deployment's review pool serves that participant -- the field
+    instance's configuration. Before the fix the only review worker was
+    dispatched, answered, and the ending was held forever with nothing
+    posted. Now no reviewer is reserved, no provider turn is spent, and the
+    refusal names the addressed participant."""
+
+    ROUTING = {"reviewer": "baton.reviewer-2", "decision_recipient": OWNER}
+
+    def bootstrap_document(self):
+        given = super().bootstrap_document()
+        given["workers"].append(
+            {"worker_id": "review-b", "role": "review",
+             "participant": "baton.reviewer-2",
+             "deployment": {"adapter_name": "fixture"}})
+        return given
+
+    def test_no_reviewer_is_dispatched_and_the_refusal_is_visible(self):
+        from baton_v12.job_manager import scheduler, sweep as tick
+
+        held = self.yielded()
+        for _ in range(4):
+            tick(held.job, held.composed, now=fixtures.NOW)
+        self.assertEqual(self.attempts_of(held, "review"), [])
+        self.assertEqual(
+            [one for one in scheduler.allocation_rows(held.job)
+             if one["stage_id"] == "job-a/review"], [])
+        self.assertEqual(len(self.messages()), 1)
+        self.assertEqual(self.states(held.job, held.composed)["implementation"],
+                         native_handoffs.AWAITING_STATE)
+        refused = [row[0] for row in held.job._connection.execute(
+            "SELECT message FROM deferrals")]
+        self.assertTrue(any("baton.reviewer-2" in one
+                            and "no review worker in the active pool" in one
+                            for one in refused), refused)
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
 

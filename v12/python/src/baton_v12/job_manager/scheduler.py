@@ -569,6 +569,45 @@ def _eligible_workers(store, stage, excluded=None):
         eligible = [w for w in eligible if w['worker_id'] in nominated]
     ranks, hard_excluded = provider_ranking(store, stage, workers)
     eligible = [worker for worker in eligible if worker["worker_id"] not in hard_excluded]
+    # 02J (D-ah): AN ANSWER REVIEW RUNS AS THE PARTICIPANT THE REQUEST WAS
+    # ADDRESSED TO. Any other reviewer would be delivered the question, spend
+    # its turn and then be refused at `native_handoffs.commit_answer`, which
+    # holds the ending with nothing concluded and nothing posted.
+    from .native_handoffs import pending_answer_destination
+    destination = pending_answer_destination(store, stage)
+    if destination is not None:
+        eligible = [worker for worker in eligible if worker["participant"] == destination]
+        if not eligible:
+            # SAY WHICH FACT REMOVED IT, in the order the filters ran above.
+            addressed = lambda rows: [w for w in rows if w["participant"] == destination]
+            pooled = addressed(dict(row) for row in read_rows(connection, "pool_workers",
+                equal=(("generation", generation), ("lane", lane))))
+            if not pooled:
+                why = (f"no {lane} worker in the active pool serves that "
+                       f"participant; configure the native handoff routing "
+                       f"reviewer as a {lane} worker")
+            elif not addressed(workers):
+                why = (f"its {lane} worker is not eligible for this stage's "
+                       f"kind, image upgrade or profile "
+                       f"{name_value(stage['profile_name'])}")
+            elif not [w for w in addressed(workers)
+                      if w["worker_id"] not in excluded_workers
+                      and w["participant"] not in excluded_participants
+                      and w["canonical_principal"] not in excluded_principals]:
+                why = ("it is excluded by the independence rules for this "
+                       "Job's producers or by an explicit exclusion")
+            elif chosen and chosen.get("provider") is not None and not [
+                    w for w in addressed(workers) if w["worker_id"] in nominated]:
+                why = (f"the owner's start nominated provider "
+                       f"{name_value(chosen['provider'])}, which that "
+                       f"participant's worker does not run")
+            else:
+                why = ("it is excluded by the required provider-diversity "
+                       "ranking")
+            raise ContractRefusal(
+                "refused", "precondition",
+                f"stage {name_value(stage['stage_id'])} answers a request "
+                f"addressed to {name_value(destination)}, and {why}")
     if not eligible and (role_assignment(store, stage["job_id"], stage["kind"]) or stage.get("provider_diversity") == "required" or hard_excluded):
         raise ContractRefusal("refused", "precondition", "bound worker or required independent provider unavailable")
     if not eligible:
@@ -640,9 +679,16 @@ def reserve(store, stage, *, excluded=None):
                 f"stage {name_value(stage['stage_id'])} has eligible {lane} "
                 f"workers but every effective worker/principal capacity is "
                 f"reserved or recovery-required")
-        binding = role_assignment(store, stage["job_id"], stage["kind"])
+        from .native_handoffs import pending_answer_destination
+        answering = pending_answer_destination(store, stage) is not None
+        # An answer review is not the Job's technical reviewer: it neither
+        # follows nor moves the review role binding (`_eligible_workers`
+        # already selected the addressed participant).
+        binding = None if answering else role_assignment(store, stage["job_id"], stage["kind"])
         preferred = binding["worker_id"] if binding else None
-        if binding:
+        if answering:
+            pass
+        elif binding:
             available = [worker for worker in available if all(worker[key] == binding[key]
                          for key in ("worker_id", "participant", "canonical_principal"))]
             if not available:
@@ -673,8 +719,14 @@ def reserve(store, stage, *, excluded=None):
             (assignment_id, stage["stage_id"], stage["episode"], generation,
              selected["worker_id"], lane, selected["participant"],
              selected["canonical_principal"], preferred, outcome, reserved_at))
-        if binding is None:
+        if binding is None and not answering:
             bind_role(connection, stage, selected, reserved_at)
+        if answering:
+            # 02J: JOURNALLED AS AN ANSWER ALLOCATION, so nothing that reads
+            # a Job's first review allocation as its reviewer binding
+            # (`role_assignment`'s upgrade fallback) mistakes it for one.
+            return dict(allocation_of(store, assignment_id),
+                        answer_destination=selected["participant"])
         return allocation_of(store, assignment_id)
 
     return store.transact(operation_id, "allocation.reserve", signature,
@@ -1414,8 +1466,23 @@ def role_assignment(store, job_id, role):
         return dict(row)
     # Preserve existing executions on upgrade rather than electing a successor.
     stages = {row["stage_id"] for row in read_rows(store._connection, "stages", equal=(("job_id", job_id), ("kind", role)))}
-    row = read_rows(store._connection, "stage_allocations", columns=("worker_id", "participant", "canonical_principal"), within=(("stage_id", stages),), order=("rowid",), limit=1).fetchone()
-    return dict(row, job_id=job_id, role=role) if row else None
+    for row in read_rows(store._connection, "stage_allocations", columns=("assignment_id", "worker_id", "participant", "canonical_principal"), within=(("stage_id", stages),), order=("rowid",)):
+        if answer_allocation(store, row["assignment_id"]):
+            continue
+        row = dict(row)
+        row.pop("assignment_id")
+        return dict(row, job_id=job_id, role=role)
+    return None
+
+
+def answer_allocation(store, assignment_id):
+    """Whether this allocation was reserved to ANSWER a native handoff request
+    (02J) rather than to perform the Job's review role."""
+    record = store.operation_record("allocation.reserve:" + assignment_id)
+    if record is None or record["state"] != "committed" or record["result"] is None:
+        return False
+    result = json.loads(record["result"])
+    return type(result) is dict and result.get("answer_destination") is not None
 
 
 def bind_role(connection, stage, worker, now):
@@ -1516,7 +1583,9 @@ def capacity_wait(store, stage):
         _, _, eligible, _ = _eligible_workers(store, stage)
     except ContractRefusal:
         return None
-    binding = role_assignment(store, stage["job_id"], stage["kind"])
+    from .native_handoffs import pending_answer_destination
+    binding = (None if pending_answer_destination(store, stage) is not None
+               else role_assignment(store, stage["job_id"], stage["kind"]))
     if binding:
         eligible = [worker for worker in eligible if all(worker[key] == binding[key]
                     for key in ("worker_id", "participant", "canonical_principal"))]
