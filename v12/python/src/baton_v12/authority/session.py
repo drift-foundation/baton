@@ -172,6 +172,7 @@ _READS = {
     "work_message_transition": ("message_id",),
     "work_messages": ("work_id",),
     "project_work": ("work_id",),
+    "job_runs": ("work_id",),
     "proposal": ("proposal_id",),
     "receipt": ("proposal_id", "kind"),
     "receipts": ("proposal_id",),
@@ -365,6 +366,9 @@ def _install():
             if len(arguments) != len(parameters):
                 raise Refusal(
                     f"{name} takes {', '.join(parameters) or 'no operands'}")
+            if name == "job_runs":
+                from . import run_selection
+                return run_selection.read(self._core, *arguments)
             return getattr(self._core, name)(*arguments)
 
         call.__name__ = name

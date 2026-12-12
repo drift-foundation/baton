@@ -804,18 +804,33 @@ class RestartRetention(DocumentAcceptance):
 
     def test_authority_conversion_preserves_historical_work_and_receipts(self):
         import sqlite3
-        from tools import admission_conversion
+        from tools import admission_conversion, authority_conversion
         source = self.root / "old-authority.sqlite3"
         destination = self.root / "converted-authority.sqlite3"
         with Authority.create(str(source), authority_uuid=UUID) as authority:
             receipt = authority.create_work("0000000a-W99", "impl", operation_id="original")
         with sqlite3.connect(source) as connection:
             connection.execute("DROP TABLE admission_permits")
+            connection.execute("DROP TABLE work_run_state")
+            connection.execute("DROP TABLE work_run_history")
             connection.execute("UPDATE meta SET value='7' WHERE key='schema_version'")
         before = source.read_bytes()
-        admission_conversion.convert(source, destination, kind="authority")
+        result = admission_conversion.convert(source, destination, kind="authority")
+        self.assertEqual(result["to_version"], 9)
+        # Explicit 7 -> 9 -> 10 chain: history conversion requires the retained
+        # schema-18 Run store, even when this historical Work has no Run.
+        runs = self.root / "historical-runs.sqlite3"
+        with JobStore.open(str(runs), authority_uuid=UUID, incarnation="conversion", clock=lambda: NOW):
+            pass
+        with sqlite3.connect(runs) as connection:
+            connection.execute("DROP TABLE run_lineage")
+            connection.execute("UPDATE meta SET value='18' WHERE key='schema_version'")
+        current = self.root / "current-authority.sqlite3"
+        intermediate = destination.read_bytes()
+        authority_conversion.convert_copy(destination, current, job_store=str(runs))
+        self.assertEqual(destination.read_bytes(), intermediate)
         self.assertEqual(source.read_bytes(), before)
-        with Authority.open(str(destination)) as authority:
+        with Authority.open(str(current)) as authority:
             self.assertEqual(authority.create_work("0000000a-W99", "impl", operation_id="original"), receipt)
             self.assertIsNone(authority.work_project("0000000a-W99"))
             self.assertEqual(authority.admission_permits(self.instance_id), [])

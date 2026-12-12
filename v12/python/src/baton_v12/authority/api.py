@@ -181,6 +181,11 @@ class Authority:
         from . import prerequisites
         return prerequisites.graph(self._core, work_id)
 
+    def job_runs(self, work_id):
+        """Ordered Run selections and distinct selected/acting references."""
+        from . import run_selection
+        return run_selection.read(self._core, work_id)
+
     def work_selection(self, work_id):
         from . import nomination
         return nomination.work_selection(self._core, work_id)

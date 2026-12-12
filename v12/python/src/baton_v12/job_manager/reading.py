@@ -230,3 +230,99 @@ def _refuses(*ignored):
         "never mints, delivers or spends one")
 
 
+
+def legacy_run_lineage(connection):
+    """Read proved associations from original records, never stage/name guesses.
+
+    Used by the offline converter and for Runs created since conversion. A
+    missing binding is explicitly unbound. Incomplete recovery admissions hold
+    conversion rather than being confused with completed recovery selections.
+    """
+    import json
+    from . import creation, fresh_attempt, publication_recovery
+    operations = [dict(row) for row in connection.execute("SELECT rowid,* FROM operations WHERE state='committed' ORDER BY rowid")]
+    identities = {row[0] for row in connection.execute('SELECT job_id FROM jobs')} | {row[0] for row in connection.execute('SELECT job_id FROM manual_jobs')}
+    rows = {job: dict(job_id=job, work_id=None, predecessor=None, receipt_operation=None, receipt=None) for job in sorted(identities)}
+    def refuse(message):
+        raise ContractRefusal('integrity', 'schema', message)
+    for op in operations:
+        if op['kind'] != creation.PROJECT_BIND_KIND:
+            continue
+        value = json.loads(op['result'])
+        job = value['job_id']
+        if job not in rows:
+            refuse('incomplete project binding for Run ' + job)
+        if rows[job]['work_id'] not in (None, value['work_id']):
+            refuse('ambiguous Run association for ' + job)
+        rows[job].update(work_id=value['work_id'], receipt_operation=op['operation_id'], receipt=op['result'])
+    completed = {}
+    for op in operations:
+        if op['kind'] not in (fresh_attempt.ADMIT_KIND, publication_recovery.ADMITTED_KIND):
+            continue
+        value = json.loads(op['result'])
+        job, prior = value['job_id'], value['prior_job_id']
+        if job not in rows or prior not in rows or job in completed:
+            refuse('ambiguous recovery identity or completion for ' + job)
+        work = value.get('work_id') or value.get('work', {}).get('work_id')
+        if not work or rows[job]['work_id'] not in (None, work):
+            refuse('recovery Work association differs for ' + job)
+        # The completion receipt is the owning admission's proof of its
+        # barrier. Require its positive evidence as well as its kind.
+        evidence = value.get('exclusion')
+        if not isinstance(evidence, dict) or not evidence:
+            refuse('recovery acting ownership has no exclusion evidence for ' + job)
+        for proof in evidence.values():
+            if not isinstance(proof, dict):
+                refuse('malformed recovery exclusion for ' + job)
+            if op['kind'] == publication_recovery.ADMITTED_KIND:
+                if proof.get('ceased') is not True:
+                    refuse('recovery acting ownership is ambiguous for ' + job)
+            elif not ((proof.get('runtime') in fresh_attempt.CEASED_RUNTIME
+                       and proof.get('cleanup') in fresh_attempt.SETTLED_CLEANUP
+                       and proof.get('resource') in ('returned', 'never acquired: this attempt was never launched'))
+                      or (proof.get('runtime') is None and str(proof.get('basis', '')).startswith('no attempt was ever recorded'))):
+                refuse('recovery acting ownership is ambiguous for ' + job)
+        rows[job].update(work_id=work, predecessor=prior, receipt_operation=op['operation_id'], receipt=op['result'])
+        completed[job] = op['rowid']
+    for op in operations:
+        if op['kind'] in (fresh_attempt.INTENT_KIND, publication_recovery.INTENT_KIND):
+            value = json.loads(op['result'])
+            if value['job_id'] not in completed:
+                refuse('pending recovery admission holds conversion: ' + op['operation_id'])
+    for job, row in rows.items():
+        works = {one[0] for one in connection.execute('SELECT DISTINCT work_id FROM stages WHERE job_id=?', (job,))}
+        if row['work_id'] is not None and works and works != {row['work_id']}:
+            refuse('Run binding differs from its admitted Work stages: ' + job)
+    successors = {}
+    for job, row in rows.items():
+        prior = row['predecessor']
+        if prior is None:
+            continue
+        if rows[prior]['work_id'] != row['work_id']:
+            # A historical fresh attempt can explicitly target a different
+            # Work. Preserve the lineage; never merge those item identities.
+            continue
+        if prior in successors:
+            refuse('ambiguous recovery order after ' + prior)
+        successors[prior] = job
+        if prior in completed and completed[prior] >= completed[job]:
+            refuse('recovery receipts contradict predecessor order')
+    for job in rows:
+        seen = set()
+        current = job
+        while current is not None:
+            if current in seen:
+                refuse('cyclic recovery order')
+            seen.add(current)
+            current = rows[current]['predecessor']
+    return list(rows.values())
+
+
+def read_run_history(job_store, *, authority_uuid, incarnation, clock, authority_store, work_id):
+    """Owner read composition; no runtime calls and no cross-store transaction."""
+    from ..authority import Authority
+    with Authority.open_readonly(authority_store, expected_authority_uuid=authority_uuid) as authority:
+        history = authority.job_runs(work_id)
+    with JobStore.open_readonly(job_store, authority_uuid=authority_uuid, incarnation=incarnation, clock=clock) as jobs:
+        lineage = {row['job_id']: row for row in jobs.run_lineage()}
+    return dict(history, runs=[dict(selection=entry, lineage=lineage.get(entry['job_id'])) for entry in history['history']])

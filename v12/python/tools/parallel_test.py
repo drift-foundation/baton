@@ -91,6 +91,8 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     # runtime of ordinary files and real SQLite stores; no
                     # Docker, engine, network or serial resource.
                     "tests.tools.test_job_store_conversion",
+                    "tests.tools.test_authority_conversion",
+                    "tests.authority.test_run_selection",
                     # W386447. The installed worker code of configured images,
                     # read through a SCRIPTED engine executable; no real
                     # Docker, network or serial resource.

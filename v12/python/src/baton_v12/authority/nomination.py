@@ -75,6 +75,11 @@ def reserve_work_job(core, owner, *, capture, source, job_id, request_digest, ro
         from .prerequisites import graph
         receipt['prerequisites'] = dict(schema='baton.v12.work-ordering/1', revision=graph(core, work_id)['revision'])
         core._store.run('INSERT INTO work_job_selection VALUES (?, ?, ?, NULL)', work_id, job_id, json.dumps(receipt, sort_keys=True))
+        from . import run_selection
+        run_selection.insert_entry(core._store._db, dict(work_id=work_id, revision=1, job_id=job_id,
+            predecessor=None, operation_id=operation, operands_digest=run_selection.digest_bytes(signature_of('work-job-select', operands)),
+            receipt_store='authority', receipt=json.dumps(receipt, sort_keys=True), disposition='reserved'))
+        core._store.run('INSERT INTO work_run_state VALUES (?, 1, ?, NULL, NULL, NULL)', work_id, job_id)
         return receipt
     return core._store.replay(operation, signature_of('work-job-select', operands), act, at=at)
 
@@ -101,6 +106,8 @@ def activate_work_job(core, owner, selection):
                        request_digest=selection['request_digest'], actor=actor, at=at)
         core._store.run("UPDATE work SET phase='queued', route=? WHERE work_id=?", selection['route'], selection['work_id'])
         core._store.run('UPDATE work_job_selection SET activation=? WHERE work_id=?', json.dumps(receipt, sort_keys=True), selection['work_id'])
+        core._store.run('UPDATE work_run_state SET acting_job_id=? WHERE work_id=? AND revision=1 AND selected_job_id=?',
+                        selection['job_id'], selection['work_id'], selection['job_id'])
         return receipt
     return core._store.replay(operation, signature_of('work-job-activate', dict(selection=selection, actor=actor)), act, at=at)
 

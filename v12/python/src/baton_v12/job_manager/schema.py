@@ -102,14 +102,14 @@ def check_authority(value, *, what):
 # constraint was the only thing that moved.
 # Seventeen indexes committed operations by kind and Job. It is the first
 # format reached by an explicit converter rather than by migrating on open.
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 # W197661 review 2026-09-18T02-59-56Z [R2]: `deferrals` was in `SCHEMA` and in
 # the migration and NOT here, and `JobStore`'s required-table validation reads
 # exactly this tuple -- so a schema-7 store missing the new relation would have
 # opened as valid and then faulted at the first deferral. A relation the build
 # creates is a relation the build requires.
-TABLES = ("admission_legacy_roots", "meta", "operations", "submissions", "jobs",
+TABLES = ("run_lineage", "admission_legacy_roots", "meta", "operations", "submissions", "jobs",
           "job_execution_limits", "stages", "episodes",
           "receipts", "deferrals", "fresh_attempts", "template_jobs",
           "pool_generations",
@@ -967,3 +967,16 @@ CREATE TABLE admission_legacy_roots (
 );
 """
 SCHEMA += ADMISSION_SCHEMA
+
+# Compatibility references, not mutable execution state or a second Job index.
+RUN_LINEAGE_SCHEMA = """
+CREATE TABLE run_lineage (
+  job_id TEXT PRIMARY KEY,
+  work_id TEXT,
+  predecessor TEXT,
+  receipt_operation TEXT,
+  receipt TEXT,
+  CHECK((receipt_operation IS NULL) = (receipt IS NULL))
+);
+"""
+SCHEMA += RUN_LINEAGE_SCHEMA

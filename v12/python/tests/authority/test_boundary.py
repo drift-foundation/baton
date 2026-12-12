@@ -289,7 +289,7 @@ class ExportedSurface(unittest.TestCase):
                     # deployment-wide snapshot the starter decides from. Owner
                     # acts and inventory reads; no worker session acts.
                     "reserve_work_job", "activate_work_job",
-                    "work_selection", "work_snapshot",
+                    "work_selection", "work_snapshot", "job_runs",
                     # The stable compact operator-facing Work ID. `resolve_work`
                     # translates an operator's spelling -- compact or full --
                     # into the canonical identity every other operation takes,
@@ -504,6 +504,8 @@ class Isolation(unittest.TestCase):
             # both: owner decisions about Work identity and ordering, journalled
             # here; neither is an offer, a runtime attempt or an observation.
             "work_prerequisite", "work_job_selection",
+            # Ordered owner selections and selected/acting references; no runtime facts.
+            "work_run_history", "work_run_state",
             # The stable compact operator-facing Work ID, assigned in the same
             # transaction as the Work row and never renamed, and the operator
             # annotations a Work carries from capture: named threads, their

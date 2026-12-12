@@ -300,7 +300,11 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
         from unittest import mock
         from baton_v12.authority import store as authority_store, display
         from tests.tools import test_parked_work_nomination as nomination
-        old_schema = authority_store.SCHEMA.split('CREATE TABLE IF NOT EXISTS work_display')[0]
+        from baton_v12.authority.schema import RUN_HISTORY_SCHEMA
+        # Remove only the display-era extensions; S1 history is still required
+        # by this build's nomination writer. This fixture models missing IDs,
+        # not a historical Authority-format conversion.
+        old_schema = authority_store.SCHEMA.split('CREATE TABLE IF NOT EXISTS work_display')[0] + RUN_HISTORY_SCHEMA
         fixed = iter(uuid.UUID(value) for value in (
             '10000000-0000-4000-8000-000000000001',
             '10000000-0000-4000-8000-000000000002',
@@ -316,7 +320,7 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
         # A prior compact-ID producer added its table and issued these aliases.
         # Include a previously issued three-character ID and overlapping longer
         # aliases. No historical receipt is rewritten during the upgrade.
-        old_compact_schema = authority_store.SCHEMA.split('CREATE TABLE IF NOT EXISTS work_short_id')[0]
+        old_compact_schema = authority_store.SCHEMA.split('CREATE TABLE IF NOT EXISTS work_short_id')[0] + RUN_HISTORY_SCHEMA
         aliases = iter(('000', 'W12', 'W1234', 'W12345'))
         def legacy_assign(core, work_id, at):
             alias = next(aliases)

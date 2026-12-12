@@ -1,4 +1,4 @@
-"""Installed, stopped-instance Authority 7 -> 9 conversion and retained cutover."""
+"""Installed, stopped-instance Authority 9 -> 10 conversion and retained cutover."""
 import json
 import os
 import sqlite3
@@ -7,14 +7,14 @@ from pathlib import Path
 
 from baton_v12.authority import Authority
 from baton_v12.job_manager import JobStore
-from tools import admission_conversion, instance, job_store_conversion as preservation, stack
+from tools import instance, job_store_conversion as preservation, stack
 
 ConversionRefusal = preservation.ConversionRefusal
 
 
 def names(source):
-    return dict(store=source, partial=source + ".to-9.partial", converted=source + ".to-9",
-                record=source + ".to-9.json", retired=source + ".schema-7")
+    return dict(store=source, partial=source + ".to-10.partial", converted=source + ".to-10",
+                record=source + ".to-10.json", retired=source + ".schema-9")
 
 
 def _require(condition, message):
@@ -66,6 +66,8 @@ def _record(document, paths):
 
 
 def _unchanged(paths, record):
+    if 'run_store' in record:
+        _require(_files(record['run_store']['path']) == record['run_store']['files'], 'Run store changed since Authority conversion')
     _require(_files(paths["store"]) == record["source_files"], "source changed since conversion")
     _require(preservation._access(paths["store"]) == record["access"], "source access changed")
 
@@ -75,26 +77,36 @@ def _target(path, record):
     _require(preservation._access(path) == record["access"], "converted access changed")
 
 
-def _verify(source, target, authority_uuid):
-    from baton_v12.authority import schema
+def _verify(source, target, authority_uuid, *, job_store):
+    from baton_v12.authority import schema, run_selection
+    from baton_v12.job_manager.reading import legacy_run_lineage
+    with closing(preservation._readonly(job_store)) as jobs:
+        lineage = legacy_run_lineage(jobs)
+        operations = [dict(row) for row in jobs.execute('SELECT * FROM operations')]
     with closing(preservation._readonly(source)) as old, closing(preservation._readonly(target)) as new:
         old_rows, old_meta = preservation._contents(old)
         new_rows, new_meta = preservation._contents(new)
-        _require(old_meta["schema_version"] == "7" and new_meta["schema_version"] == "9",
-                 "expected Authority schema 7 to 9")
+        _require(old_meta["schema_version"] == "9" and new_meta["schema_version"] == "10",
+                 "expected Authority schema 9 to 10")
         _require(old_meta["store_kind"] == new_meta["store_kind"] == schema.STORE_KIND,
                  "wrong store kind")
         _require(old_meta["authority_uuid"] == new_meta["authority_uuid"] == authority_uuid,
                  "wrong Authority identity")
-        _require({k: v for k, v in new_rows.items() if k != "admission_permits"} == old_rows,
+        _require({k: v for k, v in new_rows.items() if k not in ("work_run_history", "work_run_state")} == old_rows,
                  "historical rows or rowids changed")
-        _require(new.execute("SELECT count(*) FROM admission_permits").fetchone()[0] == 0,
-                 "converted permits must start empty")
         model = sqlite3.connect(":memory:")
         model.row_factory = sqlite3.Row
         try:
             model.executescript(schema.SCHEMA)
             _require(JobStore._schema_shape(new) == JobStore._schema_shape(model), "wrong target shape")
+            old.backup(model)
+            model.executescript(schema.RUN_HISTORY_SCHEMA)
+            run_selection.import_history(model, lineage, operations)
+            for table in ('work_run_history', 'work_run_state'):
+                _require([tuple(row) for row in model.execute('SELECT * FROM ' + table + ' ORDER BY rowid')] ==
+                         [tuple(row) for row in new.execute('SELECT * FROM ' + table + ' ORDER BY rowid')],
+                         'Run history differs from original owner receipts')
+            _require(new.execute('PRAGMA foreign_key_check').fetchall() == [], 'foreign key failure')
         finally:
             model.close()
         _require(new.execute("PRAGMA integrity_check").fetchall()[0][0] == "ok", "integrity failure")
@@ -121,7 +133,8 @@ def convert(place, settled_status, *, stream):
                      "unrecorded conversion files exist; preserve and investigate")
             record = dict(schema="baton.v12.authority-conversion/1", state="preparing",
                           instance=_binding(document, paths), source_files=_files(paths["store"]),
-                          access=preservation._access(paths["store"]), settled_status=accepted_status)
+                          access=preservation._access(paths["store"]), settled_status=accepted_status,
+                          run_store=dict(path=document['job_store'], files=_files(document['job_store'])))
             preservation._publish(paths["record"], record)
         # Only a recorded interrupted preparation owns these disposable files.
         for key in ("partial", "converted"):
@@ -130,7 +143,7 @@ def convert(place, settled_status, *, stream):
                 if os.path.lexists(path):
                     _require(not Path(path).is_symlink(), "symlink conversion file refused")
                     os.unlink(path)
-        result = admission_conversion.convert(paths["store"], paths["partial"], kind="authority")
+        result = convert_copy(paths["store"], paths["partial"], job_store=document["job_store"])
         _unchanged(paths, record)
         os.replace(paths["partial"], paths["converted"])
         preservation._fsync_directory(paths["store"])
@@ -147,7 +160,7 @@ def verify(place, *, stream):
         _require(record["state"] in ("converted", "verified"), "convert before verify")
         _unchanged(paths, record)
         _target(paths["converted"], record)
-        _verify(paths["store"], paths["converted"], document["authority_uuid"])
+        _verify(paths["store"], paths["converted"], document["authority_uuid"], job_store=record["run_store"]["path"])
         record["state"] = "verified"
         preservation._publish(paths["record"], record)
         print(json.dumps(record, sort_keys=True), file=stream)
@@ -162,7 +175,7 @@ def cutover(place, *, stream):
             _require(record["state"] == "verified", "cut-over store changed")
             _unchanged(paths, record)
             _target(paths["converted"], record)
-            _verify(paths["store"], paths["converted"], document["authority_uuid"])
+            _verify(paths["store"], paths["converted"], document["authority_uuid"], job_store=record["run_store"]["path"])
             if os.path.lexists(paths["retired"]):
                 _require(not Path(paths["retired"]).is_symlink() and
                          os.path.samefile(paths["store"], paths["retired"]), "retained source differs")
@@ -187,3 +200,51 @@ def show(place, *, stream):
     paths = names(instance.layout(document["destination"])["authority_store"])
     print(json.dumps(_record(document, paths), sort_keys=True), file=stream)
     return 0
+
+
+def convert_copy(source, destination, *, job_store):
+    """Explicit offline copy; the installed caller supplies stopped ownership."""
+    from baton_v12.authority import schema, run_selection
+    from baton_v12.job_manager import reading, schema as job_schema
+    source, destination = str(Path(source).absolute()), str(Path(destination).absolute())
+    before, access = _files(source), preservation._access(source)
+    _require(not os.path.lexists(destination), 'conversion destination already exists')
+    with closing(preservation._readonly(job_store)) as jobs:
+        meta = dict(jobs.execute('SELECT key,value FROM meta'))
+        _require(meta.get('store_kind') == job_schema.STORE_KIND and meta.get('schema_version') == '18',
+                 'Authority history conversion requires the retained schema-18 Run store; convert Authority first')
+        _require(JobStore._schema_shape(jobs) == preservation._shapes()[18], 'unsupported Run source shape')
+        lineage = reading.legacy_run_lineage(jobs)
+        operations = [dict(row) for row in jobs.execute('SELECT * FROM operations')]
+        run_authority = meta['authority_uuid']
+    with closing(preservation._readonly(source)) as old, closing(sqlite3.connect(':memory:')) as model:
+        model.row_factory = sqlite3.Row
+        model.executescript(schema.SCHEMA)
+        shape = JobStore._schema_shape(model)
+        meta = dict(old.execute('SELECT key,value FROM meta'))
+        _require(meta.get('schema_version') == '9' and meta.get('store_kind') == schema.STORE_KIND,
+                 'conversion requires Authority schema 9')
+        _require(meta.get('authority_uuid') == run_authority, 'Run store belongs to another Authority')
+        _require(JobStore._schema_shape(old) == {key: value for key, value in shape.items() if key not in ('work_run_history', 'work_run_state')},
+                 'unsupported Authority source shape')
+        preservation._restricted(destination, access)
+        with closing(sqlite3.connect(destination, isolation_level=None)) as new:
+            new.row_factory = sqlite3.Row
+            old.backup(new)
+            new.execute('BEGIN IMMEDIATE')
+            try:
+                for statement in schema.RUN_HISTORY_SCHEMA.split(';'):
+                    if statement.strip():
+                        new.execute(statement)
+                run_selection.import_history(new, lineage, operations)
+                new.execute("UPDATE meta SET value='10' WHERE key='schema_version'")
+                new.execute('COMMIT')
+            except BaseException:
+                new.execute('ROLLBACK')
+                raise
+    _verify(source, destination, run_authority, job_store=job_store)
+    _require(_files(source) == before and preservation._access(source) == access, 'Authority source changed during conversion')
+    _require(preservation._access(destination) == access, 'converted access differs')
+    preservation._fsync(destination)
+    preservation._fsync_directory(destination)
+    return dict(kind='authority', from_version=9, to_version=10, destination_sha256=preservation._sha256(destination))

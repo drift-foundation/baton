@@ -127,16 +127,21 @@ class Ownership(JobManagerCase):
             self.assertEqual(latest(indexed, "a"), expected[0])
 
     def test_an_older_format_is_refused_by_both_openers_unchanged(self):
-        """Owner policy 2026-12-03: no opener migrates. Schema 17 names this build's converter; an older
-        store is told that converter requires 17, since its last-serving build may predate 17."""
+        """Owner policy 2026-12-03: no opener migrates. Schema 18 names this build's converter; an older
+        store is told that converter requires 18, since its last-serving build may predate 18."""
         store = self.store()
         store.transact("sample-1", "sample", job_signature("sample", {}), lambda conn: {"job_id": "a"})
         connection = store._connection
-        # Schema 17 is exactly this store without the lineage table; 16 also lacks the per-Job index.
-        connection.execute("DROP TABLE admission_legacy_roots")
-        connection.execute("UPDATE meta SET value='17' WHERE key='schema_version'")
+        # Schema 18 lacks Run lineage; 17 also lacks admission roots; 16 lacks the per-Job index.
+        connection.execute("DROP TABLE run_lineage")
+        connection.execute("UPDATE meta SET value='18' WHERE key='schema_version'")
         store.close()
-        for version in ("17", "16"):
+        for version in ("18", "17", "16"):
+            if version == "17":
+                beside = sqlite3.connect(self.job_path, isolation_level=None)
+                beside.execute("DROP TABLE admission_legacy_roots")
+                beside.execute("UPDATE meta SET value='17' WHERE key='schema_version'")
+                beside.close()
             if version == "16":
                 beside = sqlite3.connect(self.job_path, isolation_level=None)
                 beside.execute("DROP INDEX operations_by_kind_job")
@@ -153,10 +158,10 @@ class Ownership(JobManagerCase):
                     said = str(raised.exception)
                     self.assertIn(f"is schema '{version}', an older format", said)
                     self.assertIn(f"serves schema {SCHEMA_VERSION} only", said)
-                    if version == "17":
+                    if version == "18":
                         self.assertIn("job-store --instance <instance.json> convert", said)
                     else:
-                        self.assertIn("Its converter requires schema 17. Use the documented forward "
+                        self.assertIn("Its converter requires schema 18. Use the documented forward "
                                       "conversion for your source version.", said)
                         self.assertNotIn("job-store --instance", said)
                     self.assertIn("Nothing was changed", said)
@@ -652,7 +657,7 @@ class AStoreFromBeforeEpisodesIsNotMigratedOnOpen(JobManagerCase):
                     opener(self.job_path, authority_uuid=UUID, incarnation="jobs-1", clock=self.clock)
                 self.assertEqual((raised.exception.category, raised.exception.code), ("refused", "precondition"))
                 self.assertIn("is schema '1', an older format", str(raised.exception))
-                self.assertIn("Its converter requires schema 17. Use the documented forward conversion "
+                self.assertIn("Its converter requires schema 18. Use the documented forward conversion "
                               "for your source version.", str(raised.exception))
                 with open(self.job_path, "rb") as handle:
                     self.assertEqual(handle.read(), before)
