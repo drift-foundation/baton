@@ -856,6 +856,8 @@ class TheBearerIsHeldForTheActsThatSpendIt(SecretCase):
 # journal, each naming it. An entry here is a decision somebody made, and it is
 # checked to name a writer that exists.
 COVERED_ELSEWHERE = {
+    ("review_cycles.py", "_upgrade_run_lines", "review_lines_runs"):
+        "copies existing retained line rows verbatim; no new caller values",
     ("owner_phase_start.py", "_upgrade_verdicts", "checkpoint_verdicts_v20"):
         "copies already retained verdict rows verbatim; no new caller values",
     ("owner_phase_start.py", "_upgrade_verdicts", "meta"):
@@ -966,7 +968,8 @@ COVERED_ELSEWHERE = {
         "identities, the derived line path) crossed the "
         "`review-line.create.prepare` signature's walk in `create_line` before "
         "this row is reserved; the profile name is a closed vocabulary and the "
-        "instant is this manager's clock",
+        "instant is this manager's clock; successor run_id crosses the "
+        "review-line.run.prepare signature before reservation",
     ("review_cycles.py", "_completed_line", "review_lines"):
         "two whole numbers this manager measured on the materialized line "
         "(device, inode) and the constant state `idle`, written inside the "
@@ -2534,12 +2537,12 @@ class TheReviewLineWritersRefuseALiveBearerBeforeTheyWrite(SecretCase):
              generation, generation, f"principal-{generation}"))
         return attempt_id
 
-    def line(self, declared_base="a" * 40):
+    def line(self, declared_base="a" * 40, run_id=None):
         from baton_v12.worker_manager.review_cycles import create_line
         from baton_v12.worker_manager.source_boundary import nominate_source
         return create_line(self.store, source=nominate_source(self.source),
                            declared_base=declared_base, profile=self.profile,
-                           authority_uuid=UUID, work_id=WORK)
+                           authority_uuid=UUID, work_id=WORK, run_id=run_id)
 
     def one(self, sql, *operands):
         return self.store._connection.execute(sql, operands).fetchone()
@@ -2553,6 +2556,14 @@ class TheReviewLineWritersRefuseALiveBearerBeforeTheyWrite(SecretCase):
                 self.line(declared_base=BEARER)
         self.assertEqual(caught.exception.code, "secret-leak", caught.exception.message)
         self.assertNotIn(BEARER, caught.exception.message)
+        self.assertEqual(self.one("SELECT count(*) FROM review_lines")[0], 0)
+        self.assertEqual(self.profile.materialize_calls, 0)
+
+    def test_a_successor_run_identity_is_guarded_before_line_reservation(self):
+        with held_secret(BEARER):
+            with self.assertRaises(ContractRefusal) as caught:
+                self.line(run_id=BEARER)
+        self.assertEqual(caught.exception.code, "secret-leak")
         self.assertEqual(self.one("SELECT count(*) FROM review_lines")[0], 0)
         self.assertEqual(self.profile.materialize_calls, 0)
 

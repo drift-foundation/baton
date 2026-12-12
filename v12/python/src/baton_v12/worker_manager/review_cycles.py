@@ -1711,6 +1711,8 @@ def create_line(store, *, source, declared_base, profile,
         "authority_uuid": authority_uuid, "work_id": work_id})
     if retained_input is not None and run_id is None:
         raise ContractRefusal('refused', 'precondition', 'retained input requires an explicit successor Run')
+    if run_id is not None:
+        manager_signature('review-line.run.prepare', dict(run_id=run_id))
     _upgrade_run_lines(store)
     line_id = line_identity(authority_uuid, work_id, run_id=run_id)
     path = _line_place(storage, line_id, source.place)
