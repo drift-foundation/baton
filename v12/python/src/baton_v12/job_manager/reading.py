@@ -326,3 +326,50 @@ def read_run_history(job_store, *, authority_uuid, incarnation, clock, authority
     with JobStore.open_readonly(job_store, authority_uuid=authority_uuid, incarnation=incarnation, clock=clock) as jobs:
         lineage = {row['job_id']: row for row in jobs.run_lineage()}
     return dict(history, runs=[dict(selection=entry, lineage=lineage.get(entry['job_id'])) for entry in history['history']])
+
+
+def replacement_run_lineage(connection, legacy):
+    """Compose new inert reservations without reinterpreting legacy receipts."""
+    import json
+    from ..contracts import digest
+    from . import run_replacement
+    from .store import job_signature
+    rows = {row['job_id']: row for row in legacy}
+    reservations = {}
+    def refuse(message):
+        raise ContractRefusal('integrity', 'schema', message)
+    for op in connection.execute("SELECT * FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (run_replacement.RESERVE,)):
+        value = json.loads(op['result'])
+        job = value['job_id']
+        if job in rows or job in reservations or op['operation_id'] != run_replacement.RESERVE + ':' + value['operation_id']:
+            refuse('replacement identity collides with existing Run')
+        operands = {key: item for key, item in value.items() if key not in ('original_review_base', 'request_digest', 'at')}
+        if op['signature'] != job_signature(run_replacement.RESERVE, operands) or value['request_digest'] != digest(operands):
+            refuse('replacement reservation differs from its original operands')
+        reservations[job] = value
+        rows[job] = dict(job_id=job, work_id=None, predecessor=None, receipt_operation=op['operation_id'], receipt=op['result'])
+    for op in connection.execute("SELECT * FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (run_replacement.BIND,)):
+        value = json.loads(op['result'])
+        job = value['job_id']
+        reserved = reservations.get(job)
+        if reserved is None:
+            refuse('replacement binding has no reservation')
+        selection = value['selection']
+        if op['signature'] != job_signature(run_replacement.BIND, dict(reservation=reserved, selection=selection)):
+            refuse('replacement binding differs from its original operands')
+        if (value['reservation_digest'] != digest(reserved) or selection['reservation_digest'] != digest(reserved)
+                or op['operation_id'] != run_replacement.BIND + ':' + reserved['operation_id']
+                or selection['reservation_operation'] != reserved['operation_id']
+                or selection['authority_uuid'] != reserved['authority_uuid']
+                or selection['revision'] != reserved['expect_revision'] + 1
+                or value['original_review_base'] != reserved['original_review_base'] or value['retained'] != reserved['retained']
+                or any(value[key] != reserved[key] or selection[key] != reserved[key] for key in ('job_id', 'work_id', 'predecessor'))):
+            refuse('replacement binding differs from its reserved contract')
+        prior = rows.get(value['predecessor'])
+        if prior is None or prior['work_id'] != value['work_id']:
+            refuse('replacement predecessor belongs to another Job')
+        if any(row['predecessor'] == value['predecessor'] and row['work_id'] == value['work_id'] for row in rows.values()):
+            refuse('replacement predecessor already has a successor')
+        rows[job] = dict(job_id=job, work_id=value['work_id'], predecessor=value['predecessor'],
+                         receipt_operation=op['operation_id'], receipt=op['result'])
+    return list(rows.values())

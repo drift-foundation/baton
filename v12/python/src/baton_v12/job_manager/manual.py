@@ -93,6 +93,10 @@ def _phase_rows(connection, job_id):
 
 def refuse_reserved(connection, job_id, submission_id):
     """Ordinary creation, fresh attempts and submission share the same names."""
+    from .run_replacement import reservations
+    for held in reservations(connection):
+        if job_id == held['job_id'] or submission_id is not None and submission_id == held['submission_id']:
+            raise ContractRefusal("refused", "precondition", "identity is reserved by an explicit Run replacement")
     if connection.execute("SELECT 1 FROM operations WHERE kind='admission.manual-reserved' AND state='committed' AND json_extract(result,'$.job_id')=?", (job_id,)).fetchone():
         raise ContractRefusal("refused", "precondition", "identity is reserved by a MANUAL acceptance request")
     if connection.execute(
@@ -103,6 +107,10 @@ def refuse_reserved(connection, job_id, submission_id):
 
 
 def _require_available(connection, job_id, submission_id=None):
+    from .run_replacement import reservations
+    for held in reservations(connection):
+        if job_id == held['job_id'] or submission_id is not None and submission_id == held['submission_id']:
+            raise ContractRefusal("refused", "precondition", "identity is reserved by an explicit Run replacement")
     for row in connection.execute("SELECT result FROM operations WHERE kind='admission.document-reserved' AND state='committed'"):
         if job_id in json.loads(row[0])["job_ids"]:
             raise ContractRefusal("refused", "precondition", "identity is reserved by a document acceptance request")

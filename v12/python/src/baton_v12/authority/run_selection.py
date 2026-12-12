@@ -144,3 +144,86 @@ def import_history(connection, lineage, job_operations):
         acting = current if entries[-1]['disposition'] != 'reserved' else None
         connection.execute('INSERT INTO work_run_state VALUES (?, ?, ?, ?, ?, ?)',
                            (work_id, len(entries), current, acting, satisfying, done))
+
+
+def validate(core, owner, reservation):
+    """Current-state checks; called again under the election transaction."""
+    from .catalog import _owner, select_project
+    _owner(core, owner)
+    work_id = reservation['work_id']
+    check_work_id(work_id)
+    work = core._work(work_id)
+    if work['status'] != 'open':
+        raise Refusal('replacement requires an open Job')
+    current = read(core, work_id)
+    if (current['selected_job_id'] != reservation['predecessor']
+            or current['revision'] != reservation['expect_revision']):
+        raise Refusal('replacement expected Run or selection revision is stale or foreign')
+    if current['satisfying_job_id'] is not None:
+        raise Refusal('completed Job cannot select a replacement')
+    if current['history'][-1]['disposition'] == 'replacement-pending':
+        raise Refusal('a replacement is already pending')
+    prior_permit = core._store._db.execute('SELECT instance_id FROM admission_permits WHERE job_id=?', (reservation['predecessor'],)).fetchone()
+    if prior_permit is not None and prior_permit[0] != reservation['instance_id']:
+        raise Refusal('replacement belongs to another instance')
+    first = current['first_selection']
+    source = reservation['source']
+    if first is None or first['project_uuid'] != source['project_uuid']:
+        raise Refusal('replacement belongs to another project')
+    select_project(core, owner, source['project_uuid'], source['source'])
+    from .capture import work_capture
+    capture = work_capture(core, work_id)
+    if capture is not None and capture['objective'] != reservation['resolution']['task']['statement']:
+        raise Refusal('changed objective requires a successor Job')
+    if core._store._db.execute('SELECT 1 FROM work_run_history WHERE job_id=? UNION ALL '
+                              'SELECT 1 FROM work_project WHERE job_id=? UNION ALL '
+                              'SELECT 1 FROM work_job_selection WHERE job_id=? LIMIT 1',
+                              (reservation['job_id'],) * 3).fetchone():
+        raise Refusal('replacement Run identity already has a selection')
+    return current
+
+
+def replace(core, owner, reservation):
+    """Elect one reserved successor; leave acting ownership entirely alone.
+
+    Trusted Run-manager composition supplies the inert reservation. This owner
+    records its complete digest and frozen operands, never claims its dispatch.
+    """
+    from .catalog import _owner
+    from .identity import signature_of
+    from ..contracts import digest
+    actor = _owner(core, owner)
+    if reservation['authority_uuid'] != core.authority_uuid or reservation['actor'] != actor:
+        raise Refusal('replacement reservation belongs to another Authority or owner')
+    operation = 'run-replacement:' + reservation['operation_id']
+    operands = dict(reservation=reservation, actor=actor)
+    signature = signature_of('run-replacement', operands)
+    at = core._now()
+    def act():
+        current = validate(core, owner, reservation)
+        connection = core._store._db
+        work_id = reservation['work_id']
+        # Old dynamically-read first selections are materialized without
+        # altering the original receipt or the original selection epoch.
+        if connection.execute('SELECT 1 FROM work_run_state WHERE work_id=?', (work_id,)).fetchone() is None:
+            insert_entry(connection, original_entry(connection, work_id))
+            connection.execute('INSERT INTO work_run_state VALUES (?,?,?,?,?,?)',
+                               (work_id, current['revision'], current['selected_job_id'], current['acting_job_id'], None, None))
+        revision = current['revision'] + 1
+        # Admission permits are accepted-input lineage, never dispatch grants.
+        # Their global Run key also prevents a later direct first creation in
+        # another instance from reusing this elected replacement identity.
+        from .drain import permit
+        admission = permit(core, instance_id=reservation['instance_id'], job_id=reservation['job_id'],
+                           request_digest=digest(reservation), operation_id=operation, work_id=work_id)
+        receipt = dict(schema='baton.v12.run-replacement-selection/1', authority_uuid=core.authority_uuid,
+                       work_id=work_id, job_id=reservation['job_id'], predecessor=reservation['predecessor'],
+                       revision=revision, operation_id=operation, reservation_operation=reservation['operation_id'],
+                       reservation_digest=digest(reservation), admission=admission, actor=actor, at=at)
+        insert_entry(connection, dict(work_id=work_id, revision=revision, job_id=reservation['job_id'],
+            predecessor=reservation['predecessor'], operation_id=operation, operands_digest=digest_bytes(signature),
+            receipt_store='authority', receipt=json.dumps(receipt, sort_keys=True), disposition='replacement-pending'))
+        connection.execute('UPDATE work_run_state SET revision=?,selected_job_id=? WHERE work_id=?',
+                           (revision, reservation['job_id'], work_id))
+        return receipt
+    return core._store.replay(operation, signature, act, at=at)

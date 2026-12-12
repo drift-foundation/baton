@@ -956,9 +956,9 @@ class JobStore:
 
     def run_lineage(self):
         """Read retained conversion references and current original receipts."""
-        from .reading import legacy_run_lineage
+        from .reading import legacy_run_lineage, replacement_run_lineage
         with self.read_snapshot():
-            current = {row['job_id']: row for row in legacy_run_lineage(self._connection)}
+            current = {row['job_id']: row for row in replacement_run_lineage(self._connection, legacy_run_lineage(self._connection))}
             for held in self._connection.execute('SELECT * FROM run_lineage'):
                 if current.get(held['job_id']) != dict(held):
                     raise ContractRefusal('integrity', 'schema', 'retained Run lineage differs from its original receipts')
