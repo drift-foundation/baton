@@ -7,6 +7,7 @@ Conversion uses original owner receipts, never names or timestamp sorting.
 import hashlib
 import json
 
+from ..records import read_rows
 from .errors import Refusal
 from .identity import check_work_id
 
@@ -19,7 +20,7 @@ def first_selection(connection, work_id):
     """Return the original association and its exact serialized receipt."""
     candidates = []
     for table in ('work_job_selection', 'work_project'):
-        row = connection.execute('SELECT job_id,receipt FROM ' + table + ' WHERE work_id=?', (work_id,)).fetchone()
+        row = read_rows(connection, table, columns=('job_id', 'receipt'), equal=(('work_id', work_id),)).fetchone()
         if row is not None:
             candidates.append((row[0], row[1], table))
     if len(candidates) > 1 and len({row[0] for row in candidates}) != 1:
@@ -36,14 +37,14 @@ def original_entry(connection, work_id):
     operation = receipt.get('operation_id')
     if not operation:
         raise Refusal('original Run association lacks its operation')
-    row = connection.execute("SELECT signature,result,state FROM operation WHERE operation_id=?", (operation,)).fetchone()
+    row = read_rows(connection, 'operation', columns=('signature', 'result', 'state'), equal=(('operation_id', operation),)).fetchone()
     if row is None or row[2] != 'committed':
         raise Refusal('original Run association lacks its operation signature')
     if receipt.get('job_id') != job_id or receipt.get('work_id') != work_id or json.loads(row[1]) != receipt:
         raise Refusal('original Run association differs from its committed receipt')
     disposition = 'bound'
     if table == 'work_job_selection':
-        activation = connection.execute('SELECT activation FROM work_job_selection WHERE work_id=?', (work_id,)).fetchone()[0]
+        activation = read_rows(connection, 'work_job_selection', columns=('activation',), equal=(('work_id', work_id),)).fetchone()[0]
         disposition = 'activated' if activation else 'reserved'
     return dict(work_id=work_id, revision=1, job_id=job_id, predecessor=None,
                 operation_id=operation, operands_digest=digest_bytes(row[0]),
@@ -61,8 +62,8 @@ def read(core, work_id):
     def snapshot():
         core._work(work_id)
         connection = core._store._db
-        history = [dict(row) for row in connection.execute('SELECT * FROM work_run_history WHERE work_id=? ORDER BY revision', (work_id,))]
-        state = connection.execute('SELECT * FROM work_run_state WHERE work_id=?', (work_id,)).fetchone()
+        history = [dict(row) for row in read_rows(connection, 'work_run_history', equal=(('work_id', work_id),), order=('revision',))]
+        state = read_rows(connection, 'work_run_state', equal=(('work_id', work_id),)).fetchone()
         first = first_selection(connection, work_id)
         # Ordinary creation still writes its original association. Its receipt
         # is durable; no read manufactures a selection or execution permission.

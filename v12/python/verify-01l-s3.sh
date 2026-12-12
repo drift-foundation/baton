@@ -34,6 +34,8 @@ names = [
     "tests.job_manager.test_run_replacement_dispatch.JoinedDispatch.test_prior_review_round_survives_replacement",
     "tests.job_manager.test_run_replacement_dispatch.JoinedDispatch.test_drain_accepts_replacement_but_resume_is_required_for_first_launch",
     "tests.job_manager.test_run_replacement_dispatch.SnapshotBoundary.test_scoped_snapshot_preserves_predecessor_producer_exclusions",
+    "tests.job_manager.test_run_replacement_dispatch.HistoryAndDependencies.test_original_and_pending_selection_match_detached_authority",
+    "tests.tools.test_parked_work_dependencies.Dependencies.test_shared_status_reads_are_inert_and_show_parked_and_nominated_reasons",
     "tests.job_manager.test_run_replacement_dispatch.HistoryAndDependencies.test_inherited_rulings_keep_identity_and_late_entries_remain_visible",
     "tests.job_manager.test_run_replacement_dispatch.HistoryAndDependencies.test_successor_done_satisfies_item_edge_once_and_stale_run_never_does",
     "tests.job_manager.test_run_replacement_dispatch.PublicationBarrier.test_old_publication_holds_successor_and_settles_without_operator_cancellation",

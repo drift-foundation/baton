@@ -389,6 +389,30 @@ class SnapshotBoundary(TestCase):
 class HistoryAndDependencies(TestCase):
     setUp = Successor.setUp
 
+    def assert_authority_snapshot(self):
+        from baton_v12.authority.read_snapshot import load
+        from baton_v12.authority import run_selection
+        authority = self.case.authority
+        detached = load(authority)
+        self.assertEqual(detached.job_runs(self.case.work), authority.job_runs(self.case.work))
+        for reader in (run_selection.first_selection, run_selection.original_entry):
+            self.assertEqual(reader(detached._core._store._db, self.case.work), reader(authority._core._store._db, self.case.work))
+        return detached
+
+    def test_original_and_pending_selection_match_detached_authority(self):
+        from baton_v12.job_manager import scheduler
+        original = self.assert_authority_snapshot().job_runs(self.case.work)
+        self.assertEqual(original['selected_job_id'], self.case.prior)
+        binding = self.case.accept(self.case.operands(retained=None))
+        pending = self.assert_authority_snapshot().job_runs(self.case.work)
+        self.assertEqual(pending['selected_job_id'], binding['job_id'])
+        self.assertEqual(pending['acting_job_id'], self.case.prior)
+        self.assertIsNone(pending['satisfying_job_id'])
+        scheduler.resume_replacements(self.store, self.case.authority, self.control)
+        acting = self.assert_authority_snapshot().job_runs(self.case.work)
+        self.assertEqual(acting['acting_job_id'], binding['job_id'])
+        self.assertEqual(original['first_selection'], acting['first_selection'])
+
     def test_inherited_rulings_keep_identity_and_late_entries_remain_visible(self):
         from baton_v12.job_manager import main_thread, worker_inbox, scheduler
         actor = {key: getattr(self.case.owner, key) for key in ('authority_uuid', 'participant', 'principal', 'uid')}
@@ -419,8 +443,10 @@ class HistoryAndDependencies(TestCase):
         state = self.case.authority.job_runs(self.case.work)
         self.assertEqual(state['satisfying_job_id'], binding['job_id'])
         self.assertEqual(state['done_receipt'], done)
+        detached = self.assert_authority_snapshot()
         ready = work_dependencies.evaluate(self.store, self.case.authority, fixture.captures[0]['work_id'])
         self.assertTrue(ready['ready'])
+        self.assertEqual(work_dependencies.evaluate(self.store, detached, fixture.captures[0]['work_id']), ready)
         self.assertEqual(ready['prerequisites'][0]['edge_id'], edge['edge_id'])
         self.assertEqual(ready['prerequisites'][0]['job_id'], binding['job_id'])
         before = self.case.authority.operation_record('run-done:' + self.case.work)
