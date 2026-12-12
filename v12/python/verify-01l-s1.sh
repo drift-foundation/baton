@@ -17,6 +17,18 @@ from tools import parallel_test, source_identity
 
 # Exact ids: no whole logical group or slow end-to-end class selection.
 ids = [
+    'tests.authority.test_boundary.ExportedSurface.test_the_bootstrap_face_configures_and_reads_and_never_acts',
+    'tests.authority.test_boundary.Isolation.test_the_authority_schema_carries_no_manager_or_control_facts',
+    'tests.authority.test_catalog.TheMigrationChecklistIsRead.test_the_suite_is_one_gate_and_not_a_pile_of_files',
+    'tests.authority.test_claim_result.SchemaFourIsACleanInitializationBoundary.test_the_older_store_is_refused_and_the_operator_is_told_what_to_do',
+    'tests.authority.test_principal_scope.SchemaTwoIsACleanInitializationBoundary.test_the_older_store_is_refused_and_the_operator_is_told_what_to_do',
+    'tests.authority.test_session.Minting.test_the_surface_is_enumerated_rather_than_derived',
+    'tests.authority.test_session.Minting.test_the_two_faces_are_disjoint_by_construction',
+    'tests.authority.test_session.TheWholeSurfaceWorksThroughTheSession.test_every_read_answers_through_the_session',
+    'tests.job_manager.test_admission_drain.RestartRetention.test_authority_conversion_preserves_historical_work_and_receipts',
+    'tests.job_manager.test_store_readonly.ItMIGRATESNothing.test_the_ORDINARY_opener_refuses_it_unchanged_too',
+    'tests.tools.test_stable_work_id.ThreeCharacterLegacyIndex.test_upgrade_replay_restart_nomination_archive_and_subsequent_capture',
+    'tests.tools.test_authority_conversion.HistoryConversion.test_admission_conversion_chain_preserves_bound_history_and_receipts',
     'tests.authority.test_dossier.TheSchemaBoundaryIsClosedAndExplicit.test_this_build_speaks_the_version_that_carries_the_binding',
     'tests.authority.test_work_messages.TheSchemaBoundaryIsExplicit.test_this_build_speaks_the_version_that_carries_the_message',
     'tests.authority.test_run_selection.RunSelection.test_original_start_replays_after_later_selection_without_reinterpretation',

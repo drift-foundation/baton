@@ -160,7 +160,7 @@ class Minting(SessionCase):
             "assignment_of", "canonical_target", "contract_events",
             "fenced_generations", "gate_evidence", "integration_attempts",
             "operation_record", "operation_result", "project_work", "proposal",
-            "receipt", "receipts", "slot_holder",
+            "receipt", "receipts", "slot_holder", "job_runs",
             # W29400: one Work's live set and its mutation history.
             "labels_of", "work_label_events",
             # W385331: this Work's messages, one message, the reply to one
@@ -184,7 +184,8 @@ class Minting(SessionCase):
         core_public = {name for name in dir(Core) if not name.startswith("_")}
         session_public = {name for name in dir(self.claude)
                           if not name.startswith("_")} - {"participant"}
-        self.assertEqual(session_public - core_public, set())
+        # S1 delegates this read directly to its owning module, not Core.
+        self.assertEqual(session_public - core_public, {"job_runs"})
         configuration = core_public - session_public
         self.assertEqual(configuration, {
             "add_route_handler", "authority_uuid", "capabilities_of",
@@ -668,6 +669,7 @@ class TheWholeSurfaceWorksThroughTheSession(SessionCase):
                              "proposal_id": "proposal-1", **DIGESTS})
         answers = {
             "activities": self.claude.activities(WORK),
+            "job_runs": self.claude.job_runs(WORK),
             "assert_invariants": self.claude.assert_invariants(WORK),
             "assignment_events": self.claude.assignment_events(WORK),
             "assignment_of": self.claude.assignment_of(WORK),
@@ -699,6 +701,7 @@ class TheWholeSurfaceWorksThroughTheSession(SessionCase):
             "work_messages": self.claude.work_messages(WORK),
         }
         self.assertEqual(sorted(answers), list(SESSION_READS))
+        self.assertEqual(answers["job_runs"], self.authority.job_runs(WORK))
         self.assertEqual(answers["slot_holder"], WORK)
         self.assertEqual(answers["assignment_of"], mine)
         self.assertIsNone(answers["receipt"])

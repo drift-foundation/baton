@@ -28,12 +28,15 @@ def convert(source, destination, *, kind):
     model.row_factory = sqlite3.Row
     try:
         model.executescript(schema.SCHEMA)
-        target_shape = JobStore._schema_shape(model)
+        # Keep the historical 7 -> 9 step usable on the S1 build. Run history
+        # needs the separate 9 -> 10 converter and its retained Run-store proof.
+        target_shape = {key: value for key, value in JobStore._schema_shape(model).items()
+                        if key not in ("work_run_history", "work_run_state")}
         added = {"admission_permits"}
         source_shape = {key: value for key, value in target_shape.items() if key not in added}
         meta = dict(reading.execute("SELECT key,value FROM meta"))
-        if schema.SCHEMA_VERSION != 9 or meta.get("store_kind") != schema.STORE_KIND or meta.get("schema_version") != "7":
-            raise ValueError("conversion requires Authority format 7 and a format-9 build")
+        if schema.SCHEMA_VERSION not in (9, 10) or meta.get("store_kind") != schema.STORE_KIND or meta.get("schema_version") != "7":
+            raise ValueError("conversion requires Authority format 7 and a format-9 or format-10 build")
         if JobStore._schema_shape(reading) != source_shape or reading.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise ValueError("source Authority has an unsupported shape or failed integrity")
         original, _ = preservation._contents(reading)
@@ -68,7 +71,7 @@ def convert(source, destination, *, kind):
         model.close()
     return dict(kind=kind, from_version=7, to_version=9, source=str(source), destination=str(destination),
                 source_files=source_files, destination_sha256=preservation._sha256(destination), access=access,
-                verification="every historical row and rowid retained; current shape and integrity verified")
+                verification="every historical row and rowid retained; format-9 shape and integrity verified")
 
 
 def main(argv=None):

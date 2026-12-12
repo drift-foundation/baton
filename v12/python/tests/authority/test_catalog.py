@@ -154,7 +154,7 @@ class TheMigrationChecklistIsRead(unittest.TestCase):
                                  # counterpart because the frozen host has no
                                  # principal to port -- which is the finding.
                                  "test_principal_scope.py",
-                                 "test_project_catalog.py",
+                                 "test_project_catalog.py", "test_run_selection.py",
                                  "test_session.py", "test_store.py",
                                  # The stable compact operator-facing Work ID
                                  # and the thread/discussion/tag annotations a

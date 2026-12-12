@@ -69,6 +69,35 @@ class HistoryConversion(unittest.TestCase):
     def convert(self):
         return conversion.convert_copy(self.source, self.target, job_store=str(self.jobs))
 
+    def test_admission_conversion_chain_preserves_bound_history_and_receipts(self):
+        from tools import admission_conversion
+        self.prepare()
+        with closing(sqlite3.connect(self.source)) as db:
+            db.execute('DROP TABLE admission_permits')
+            db.execute("UPDATE meta SET value='7' WHERE key='schema_version'")
+            db.commit()
+        original = self.source.read_bytes()
+        intermediate = self.root / 'authority-9.db'
+        result = admission_conversion.convert(self.source, intermediate, kind='authority')
+        self.assertEqual((result['from_version'], result['to_version']), (7, 9))
+        self.assertEqual(self.source.read_bytes(), original)
+        before = intermediate.read_bytes()
+        conversion.convert_copy(intermediate, self.target, job_store=str(self.jobs))
+        self.assertEqual(intermediate.read_bytes(), before)
+        self.assertEqual(self.jobs.read_bytes(), self.original_jobs)
+        with closing(preservation._readonly(self.source)) as old, closing(preservation._readonly(self.target)) as new:
+            old_rows, _ = preservation._contents(old)
+            new_rows, _ = preservation._contents(new)
+            self.assertEqual(old_rows, {key: value for key, value in new_rows.items()
+                                      if key not in ('admission_permits', 'work_run_history', 'work_run_state')})
+        with Authority.open(str(self.target)) as authority:
+            self.assertEqual(authority.reserve_work_job(self.owner, **self.operands), self.receipt)
+            runs = authority.job_runs(self.work)
+            self.assertEqual(runs['first_selection'], self.receipt)
+            self.assertEqual(runs['selected_job_id'], self.job)
+            self.assertEqual(runs['acting_job_id'], self.job)
+            self.assertEqual(authority.job_runs(self.parked['work_id'])['history'], [])
+
     def test_parked_one_run_identity_receipt_signature_and_replay_survive(self):
         self.prepare()
         self.convert()

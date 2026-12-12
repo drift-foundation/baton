@@ -215,7 +215,7 @@ class ItMIGRATESNothing(ReadOnlyCase):
         before = self.bytes_of()
         with self.assertRaises(ContractRefusal) as raised:
             self.store()
-        self.assertIn("Its converter requires schema 17. Use the documented forward "
+        self.assertIn("Its converter requires schema 18. Use the documented forward "
                       "conversion for your source version.", str(raised.exception))
         self.assertEqual(self.bytes_of(), before)
 
