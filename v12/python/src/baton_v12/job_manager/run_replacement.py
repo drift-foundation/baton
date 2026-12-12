@@ -10,6 +10,7 @@ import re
 import subprocess
 
 from ..contracts import ContractRefusal, digest
+from ..records import read_rows
 from ..worker_manager import boundaries
 from ..authority import run_selection
 from ..authority.catalog import _owner, _uuid
@@ -34,7 +35,7 @@ def receipt(store, operation_id, kind):
 
 
 def reservations(connection):
-    return [json.loads(row[0]) for row in connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (RESERVE,))]
+    return [json.loads(row[0]) for row in read_rows(connection, "operations", columns=("result",), equal=(("kind", RESERVE), ("state", "committed")), order=("rowid",))]
 
 
 def fence_in(connection, job_id):

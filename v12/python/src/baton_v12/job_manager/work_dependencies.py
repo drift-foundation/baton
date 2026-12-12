@@ -73,10 +73,12 @@ def require_ready(store, job_id):
     continuation = same_job_recovery.review_nomination(store, job_id)
     if continuation is not None:
         require_ready(store, continuation['job_id'])
+    from .job_control import run_lineage_in
+    lineage = run_lineage_in(store._connection, job_id)
     works = {row['work_id'] for row in submission.stages_of(store, job_id)}
     for row in store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed'", (creation.PROJECT_BIND_KIND,)):
         bound = json.loads(row[0])
-        if 'prerequisites' in bound and bound['work_id'] in works and bound['job_id'] != job_id and bound != continuation:
+        if 'prerequisites' in bound and bound['work_id'] in works and bound['job_id'] not in lineage and bound != continuation:
             raise ContractRefusal('refused', 'precondition', 'captured Work belongs to another nominated Job')
     held = gate(store, job_id)
     if held is not None and not held['open']:
@@ -91,16 +93,24 @@ def evaluate(store, authority, work_id):
     for edge in graph['edges']:
         if edge['removal']:
             continue
-        selected = authority.work_selection(edge['requires'])
-        job_id = selected['selection']['job_id'] if selected else None
-        reason, done = 'has no nominated Job', None
-        if selected:
-            bound = creation.project_binding_of(store, job_id)
-            if not selected['activation'] or bound != selected['selection'] or not submission.stages_of(store, job_id) or any(row['work_id'] != edge['requires'] for row in submission.stages_of(store, job_id)):
-                reason = 'Job association unavailable or admission incomplete'
+        runs = authority.job_runs(edge['requires'])
+        job_id = runs['satisfying_job_id']
+        reason, done = 'has no satisfying Run', None
+        if job_id is not None:
+            done = successful_done.receipt_of(store, job_id)
+            if done is None or done['receipt'] != runs['done_receipt']:
+                done = None
+                reason = 'satisfying Run receipt unavailable'
             else:
+                reason = 'DONE'
+        elif runs['revision'] <= 1 and runs['selected_job_id'] is not None:
+            # Reconcile pre-01L committed successes through their real owner.
+            successful_done.record_satisfying(store, authority, runs['selected_job_id'])
+            again = authority.job_runs(edge['requires'])
+            if again['satisfying_job_id'] is not None:
+                job_id = again['satisfying_job_id']
                 done = successful_done.receipt_of(store, job_id)
-                reason = 'DONE' if done else 'not DONE'
+                reason = 'DONE'
         details.append(dict(edge_id=edge['edge_id'], work_id=edge['requires'], job_id=job_id, done=done, reason=reason))
     blocked = [one for one in details if one['done'] is None]
     return dict(graph=graph, prerequisites=details, ready=not blocked,
@@ -113,6 +123,7 @@ def refresh(store, authority):
     # Resume only requests already authenticated and reserved by the owner.
     from ..authority.catalog import _Owner
     for job in submission.job_rows(store):
+        successful_done.record_satisfying(store, authority, job['job_id'])
         for intent in pending(store, job['job_id']):
             try:
                 remove(store, authority, _Owner(**intent['owner']), edge_id=intent['edge_id'], operation_id=intent['request_id'])
@@ -136,7 +147,11 @@ def refresh(store, authority):
                 value = dict(ready=not captured, reason='captured Work requires its elected nomination and dependency coverage' if captured else 'no captured Work prerequisites')
             else:
                 selection = authority.work_selection(binding['work_id'])
-                if not selection or selection['selection'] != binding or not selection['activation']:
+                if 'replacement' in binding:
+                    runs = authority.job_runs(binding['work_id'])
+                    if runs['selected_job_id'] != job_id or runs['acting_job_id'] != job_id:
+                        raise ValueError('replacement is not the selected acting Run')
+                elif not selection or selection['selection'] != binding or not selection['activation']:
                     raise ValueError('dependent nomination unavailable')
                 value = evaluate(store, authority, binding['work_id'])
         except (OSError, ValueError, ContractRefusal, Refusal, sqlite3.Error) as exc:

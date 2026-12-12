@@ -2661,7 +2661,8 @@ class _SingleWorker:
             paths.append(str(provider_home.location(self.given["provider_home_root"], selected["home_identity"]) / "home"))
         from baton_v12.worker_manager import review_cycles
         binding = self.stage.deployment.binding_for(stage["job_id"])
-        line_id = review_cycles._id("line", dict(authority_uuid=self.given["authority_uuid"], work_id=binding["job_work_id"]))
+        from baton_v12.job_manager.creation import run_scope_of
+        line_id = review_cycles.line_identity(self.given["authority_uuid"], binding["job_work_id"], run_id=run_scope_of(jobs, stage["job_id"]))
         paths.append(os.path.join(review_cycles._storage(self.control), review_cycles.LINE_HOME, line_id, "checkout"))
         if self.stage.role == "review":
             recovered_line = self.stage._published_checkpoint_line(stage)

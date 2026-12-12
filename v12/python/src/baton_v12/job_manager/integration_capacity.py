@@ -533,6 +533,8 @@ def record_preparation_intent(store, *, orchestration_id, root_assignment_id,
         # between the composition above and this transaction, and an intent
         # about capacity that is gone is a decision nobody can act on.
         again = _parent_facts(connection, store, root_assignment_id)
+        from .run_replacement import require_unfenced
+        require_unfenced(connection, again["job_id"])
         if again != operands["parent"]:
             _refuse(f"the reservation behind {name_value(orchestration_id)} "
                     f"changed while this intent was being composed")
@@ -697,6 +699,8 @@ def register_integration_capacity(store, *, orchestration_id,
                     f"{name_value(stage['kind'])} stage; this root accounts "
                     f"integration capacity")
         job_id, work_id = stage["job_id"], stage["work_id"]
+        from .run_replacement import require_unfenced
+        require_unfenced(connection, job_id)
         # THE CONFIGURED ACTOR IS THE ALLOCATION'S. Every phase executes under
         # the participant the scheduler reserved, and a plan naming another one
         # would be a second actor's capacity wearing this reservation's name.
@@ -1040,6 +1044,8 @@ def admit_integration_execution(store, control, *, orchestration_id, phase,
         if root is None:
             _refuse(f"no integration capacity root "
                     f"{name_value(orchestration_id)} is registered")
+        from .run_replacement import require_unfenced
+        require_unfenced(connection, root["job_id"])
         if root["lifecycle"] != "open":
             _refuse(f"integration capacity {name_value(orchestration_id)} is "
                     f"{name_value(root['lifecycle'])}; admission is closed")

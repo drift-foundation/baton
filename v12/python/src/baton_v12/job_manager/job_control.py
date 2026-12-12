@@ -804,6 +804,19 @@ def refuse_uncertain(connection, job_id, what, *, now):
 
 # -- the correction allowance ------------------------------------------------
 
+def run_lineage_in(connection, job_id):
+    """The bound replacement ancestry; reservations alone confer no lineage."""
+    from .run_replacement import BIND
+    parents = {value['job_id']: value['predecessor'] for row in read_rows(connection, "operations", columns=("result",), equal=(("kind", BIND), ("state", "committed"))) for value in [json.loads(row[0])]}
+    lineage = []
+    while job_id is not None:
+        if job_id in lineage:
+            raise ContractRefusal('integrity', 'schema', 'cyclic replacement lineage')
+        lineage.append(job_id)
+        job_id = parents.get(job_id)
+    return lineage
+
+
 def rounds_used_in(connection, job_id):
     """Rounds this Job already spent: committed correction OPERATIONS, one
     per round -- never the two episode-ending rows one round writes."""
@@ -811,7 +824,7 @@ def rounds_used_in(connection, job_id):
 
     used = 0
     for row in read_rows(connection, 'operations', columns=('result',), equal=(('kind', CORRECT_KIND), ('state', 'committed'),), nonnull=('result',)):
-        if json.loads(row["result"]).get("job_id") == job_id:
+        if json.loads(row["result"]).get("job_id") in run_lineage_in(connection, job_id):
             used += 1
     return used
 
@@ -841,7 +854,7 @@ def continuations_used_in(connection, job_id):
 
     used = 0
     for row in read_rows(connection, 'operations', columns=('result',), equal=(('kind', CONTINUE_KIND), ('state', 'committed'),), nonnull=('result',)):
-        if json.loads(row["result"]).get("job_id") == job_id:
+        if json.loads(row["result"]).get("job_id") in run_lineage_in(connection, job_id):
             used += 1
     return used
 

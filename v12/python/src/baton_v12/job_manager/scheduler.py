@@ -14,7 +14,7 @@ from ..contracts import ContractRefusal, canonical_text, digest
 from ..contracts.errors import name_value
 from ..worker_manager import boundaries
 from .store import job_signature
-from . import cancellation, documents, job_control, profile_choices
+from . import cancellation, documents, job_control, profile_choices, submission
 
 __all__ = ["ALLOCATION_STATES", "INTEGRATION_COMPLETED", "LANES", "POOL_SCHEMA",
            "ORDINARY_POOL_SCHEMA", "POOL_SCHEMAS", "ORDINARY_LANES",
@@ -471,7 +471,7 @@ def _exclusions(connection, stage, excluded):
         # ran under the FAILED Job, which is not this stage's Job at all, so
         # an exclusion scoped to `stage["job_id"]` alone would hand a recovery
         # review to the very worker whose output it is judging.
-        producing = [stage["job_id"]]
+        producing = job_control.run_lineage_in(connection, stage["job_id"])
         prior = _prior_producer_job(connection, stage["job_id"])
         if prior is not None:
             producing.append(prior)
@@ -642,6 +642,8 @@ def reserve(store, stage, *, excluded=None):
         from .same_job_recovery import require_dispatch
         from .admission_drain import require_execution, require_first_dispatch
         require_execution(store)
+        from .run_replacement import require_unfenced
+        require_run_dispatch(store, stage["job_id"])
         # The 00W drain gate: an open admission-drain epoch holds the first
         # reservation of a Job that has never reserved a worker, inside this
         # committing transaction, so a stale pre-drain read cannot dispatch.
@@ -1603,3 +1605,112 @@ def capacity_wait(store, stage):
     if any(row["allocation_state"] == "recovery-required" and occupied(worker, row) for row in live for worker in eligible):
         return None
     return dict(state="WAITING", reason="Waiting for worker capacity", workers=[worker["worker_id"] for worker in eligible])
+
+
+REPLACEMENT_BARRIER = 'run-replacement.barrier'
+REPLACEMENT_ACTIVE = 'run-replacement.active'
+
+
+def require_run_dispatch(store, job_id):
+    from . import run_replacement
+    run_replacement.require_unfenced(store._connection, job_id)
+    for reserved in run_replacement.reservations(store._connection):
+        if reserved['job_id'] == job_id:
+            if any(run_replacement.final_disposition_in(store._connection, prior) is not None for prior in job_control.run_lineage_in(store._connection, job_id)[1:]):
+                _refuse('predecessor final disposition prevents successor launch')
+            row = store.operation_record(REPLACEMENT_ACTIVE + ':' + reserved['operation_id'])
+            if row is None or row['state'] != 'committed':
+                _refuse('replacement awaits its exact acting-Run transfer')
+
+
+def replacement_barrier(store, authority, control, binding, *, integration_account=None):
+    """Read exact outstanding owners; absence or a stop request is not cessation."""
+    from . import admission_drain, run_replacement, publication_recovery, publication_execution
+    from ..worker_manager import owner_phase_start as custody
+    work_id, prior = binding['work_id'], binding['predecessor']
+    jobs = set(job_control.run_lineage_in(store._connection, prior))
+    jobs.update(job['job_id'] for job in submission.job_rows(store) if publication_recovery.prior_job_in(store._connection, job['job_id']) in jobs)
+    holds = []
+    def hold(kind, identity):
+        holds.append(dict(kind=kind, identity=identity))
+    for intent in admission_drain.pending_effects(store):
+        if intent['job_id'] in jobs:
+            hold('dispatch intent requires reconciliation', intent['operation_id'])
+    for job_id in sorted(jobs):
+        if run_replacement.final_disposition_in(store._connection, job_id) is not None:
+            hold('final disposition prevents successor launch', job_id)
+        for stage in submission.stages_of(store, job_id):
+            if stage['kind'] == 'integration':
+                from . import episodes
+                for episode in episodes.episodes_of(store, stage['stage_id']):
+                    if allocation_of(store, episode['attempt_id']) is None:
+                        continue
+                    if integration_account is None:
+                        hold('integration disposition unavailable', episode['attempt_id'])
+                        continue
+                    account = integration_account(episodes.attempting(stage, episode))
+                    if account is not None:
+                        hold('committed integration prevents successor launch' if account['committed'] else 'integration requires reconciliation', episode['attempt_id'])
+            for allocation in allocation_rows(store, stage['stage_id']):
+                if allocation['allocation_state'] != 'released' or settlement_pending(store, allocation['assignment_id']):
+                    hold('allocation requires settlement', allocation['assignment_id'])
+        if publication_recovery.prior_job_in(store._connection, job_id) is not None and publication_execution.settlement_of(store, job_id) is None:
+            hold('publication requires settlement', job_id)
+    from ..worker_manager import attempts, offers
+    runtimes = attempts.runtime_recovery_inventory(control)
+    for record in runtimes:
+        fixed = record['runtime']['assignment']
+        if fixed['work_ref'] != dict(authority_uuid=store.authority_uuid, work_id=work_id):
+            continue
+        if not (admission_drain._settled_runtime(record) or custody._ceased(control, record)):
+            hold('runtime custody requires positive cessation and returned resources', record['attempt_id'])
+    for offer in admission_drain._unsettled_offers(control, runtimes):
+        if offer['work_id'] == work_id and offer['authority_uuid'] == store.authority_uuid:
+            hold('offer requires settlement', offer['offer_id'])
+    for line in control._connection.execute('SELECT line_id FROM review_lines WHERE authority_uuid=? AND work_id=?', (store.authority_uuid, work_id)):
+        for table, key in (('line_writers', 'writer_id'), ('review_attachments', 'attachment_id')):
+            for active in control._connection.execute('SELECT ' + key + ' FROM ' + table + " WHERE line_id=? AND state='active'", (line['line_id'],)):
+                hold('custody resource requires release', active[0])
+    work = authority.project_work(work_id)
+    if work['status'] != 'open' or work['phase'] != 'queued' or work['gate'] is not None or authority.assignment_of(work_id) is not None:
+        hold('Authority assignment or closed Job', work_id)
+    runs = authority.job_runs(work_id)
+    if runs['selected_job_id'] != binding['job_id'] or runs['satisfying_job_id'] is not None:
+        hold('selection moved or Job satisfied', work_id)
+    return dict(binding=binding, holds=holds)
+
+
+def resume_replacements(store, authority, control, *, integration_account=None):
+    """Resume the journaled composition; never invent a successor or stop act."""
+    from . import run_replacement, creation
+    from ..authority import run_selection, Refusal
+    answers = []
+    for row in store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (run_replacement.BIND,)).fetchall():
+        binding = json.loads(row[0])
+        operation = binding['operation_id']
+        if store.operation_record(REPLACEMENT_ACTIVE + ':' + operation) is not None:
+            continue
+        barrier = replacement_barrier(store, authority, control, binding, integration_account=integration_account)
+        answers.append(barrier)
+        if barrier['holds']:
+            continue
+        # Inputs are recorded before acting authority transfers. Admission
+        # allocates no worker and its stages remain fenced until ACTIVE.
+        creation.admit_replacement(store, binding)
+        def ready(connection):
+            # Local effects cannot be newly admitted after the reservation;
+            # reread finality at this last local cut before crossing owners.
+            if run_replacement.final_disposition_in(connection, binding['predecessor']) is not None:
+                _refuse('predecessor final disposition prevents acting transfer')
+            return barrier
+        durable = store.transact(REPLACEMENT_BARRIER + ':' + operation, REPLACEMENT_BARRIER,
+            job_signature(REPLACEMENT_BARRIER, binding), ready)
+        try:
+            transferred = run_selection.transfer_acting(authority._core, binding=binding, barrier=durable)
+        except Refusal:
+            # Closure can win at the other store. Retain the admitted but
+            # unlaunched selection; never infer transfer from a lost reply.
+            continue
+        store.transact(REPLACEMENT_ACTIVE + ':' + operation, REPLACEMENT_ACTIVE,
+            job_signature(REPLACEMENT_ACTIVE, binding), lambda connection: transferred)
+    return answers

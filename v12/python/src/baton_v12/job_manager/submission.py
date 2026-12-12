@@ -59,7 +59,7 @@ def submit(store, document, *, request_id=None, project_uuid=None, source_commit
     return _submit_owned(store, owned)
 
 
-def _submit_owned(store, owned, *, manual_execution=None):
+def _submit_owned(store, owned, *, manual_execution=None, replacement=None):
     # Internal normalized submission; recovery validates its exact reserved
     # document before reaching this shared atomic writer.
     submission_id = owned["submission_id"]
@@ -71,7 +71,7 @@ def _submit_owned(store, owned, *, manual_execution=None):
 
     def act(connection):
         from . import manual
-        validate_available(store, connection, owned, signature, manual_execution=manual_execution)
+        validate_available(store, connection, owned, signature, manual_execution=manual_execution, replacement=replacement)
         _require_admission(store, owned, signature, manual_execution)
         recorded_at = store._now()
         connection.execute(
@@ -94,7 +94,7 @@ def _submit_owned(store, owned, *, manual_execution=None):
     return store.transact(operation_id(submission_id), _KIND, signature, act)
 
 
-def validate_available(store, connection, owned, signature, *, manual_execution=None):
+def validate_available(store, connection, owned, signature, *, manual_execution=None, replacement=None):
     """Validate every store-dependent submission guard before spending a permit."""
     submission_id = owned["submission_id"]
     from . import manual
@@ -104,7 +104,10 @@ def validate_available(store, connection, owned, signature, *, manual_execution=
         require_dispatch(store, job_id)
         from .creation import require_nomination_admission
         require_nomination_admission(connection, job_id)
-        if manual_execution is None:
+        if replacement is not None:
+            from .creation import require_replacement_consumption
+            require_replacement_consumption(store, connection, owned, replacement)
+        elif manual_execution is None:
             manual.refuse_reserved(connection, job_id, submission_id)
         else:
             gate = manual.execution_gate(connection, job_id, store._now())

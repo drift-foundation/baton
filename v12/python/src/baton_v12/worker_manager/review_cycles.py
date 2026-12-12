@@ -542,8 +542,13 @@ def line_of(store, line_id):
     if row is None:
         raise ContractRefusal("refused", "precondition",
                               f"no development line {name_value(line_id)}")
-    return boundaries.row(row, "a persisted development line",
-                          schema.REVIEW_LINE_COLUMNS)
+    columns = dict(schema.REVIEW_LINE_COLUMNS)
+    if "run_id" in row.keys():
+        columns["run_id"] = boundaries.Column("identity", nullable=True)
+    result = boundaries.row(row, "a persisted development line", columns)
+    if result.get("run_id") is None:
+        result.pop("run_id", None)
+    return result
 
 
 def writer_of(store, writer_id):
@@ -1648,9 +1653,49 @@ def _review_result(value):
     return taken
 
 
+def line_identity(authority_uuid, work_id, *, run_id=None):
+    operands = dict(authority_uuid=authority_uuid, work_id=work_id)
+    if run_id is not None:
+        operands['run_id'] = boundaries.identity(run_id, "a line's Run identity")
+    return _id('line', operands)
+
+
+def _upgrade_run_lines(store):
+    """Extend line uniqueness, preserving old rows and every receipt byte.
+
+    Lazy transactional DDL permits old read-only stores to remain readable.
+    The nullable operand is used only for explicitly selected successor Runs.
+    """
+    connection = store._connection
+    if 'run_id' in {row[1] for row in connection.execute('PRAGMA table_info(review_lines)')}:
+        return
+    from .schema import SCHEMA
+    connection.execute('PRAGMA foreign_keys=OFF')
+    try:
+        connection.execute('BEGIN IMMEDIATE')
+        if 'run_id' not in {row[1] for row in connection.execute('PRAGMA table_info(review_lines)')}:
+            definition = SCHEMA[SCHEMA.index('CREATE TABLE review_lines ('):]
+            definition = definition[:definition.index(') STRICT;') + len(') STRICT;')]
+            columns = ','.join(row[1] for row in connection.execute('PRAGMA table_info(review_lines)'))
+            connection.execute(definition.replace('CREATE TABLE review_lines (', 'CREATE TABLE review_lines_runs (', 1))
+            connection.execute('INSERT INTO review_lines_runs (' + columns + ') SELECT ' + columns + ' FROM review_lines ORDER BY rowid')
+            connection.execute('DROP TABLE review_lines')
+            connection.execute('ALTER TABLE review_lines_runs RENAME TO review_lines')
+            connection.execute("CREATE UNIQUE INDEX review_line_run ON review_lines(authority_uuid,work_id,coalesce(run_id,''))")
+            if connection.execute('PRAGMA foreign_key_check').fetchone() is not None:
+                raise ContractRefusal('integrity', 'schema', 'Run line upgrade found inconsistent custody references')
+        connection.execute('COMMIT')
+    except BaseException:
+        if connection.in_transaction:
+            connection.execute('ROLLBACK')
+        raise
+    finally:
+        connection.execute('PRAGMA foreign_keys=ON')
+
+
 def create_line(store, *, source, declared_base, profile,
-                authority_uuid, work_id):
-    """Create or recover the one persistent line for Authority and Work."""
+                authority_uuid, work_id, run_id=None, retained_input=None):
+    """Create/recover a line; original Runs retain the legacy identity."""
     boundaries.text(authority_uuid, "a line's authority UUID")
     boundaries.identity(work_id, "a line's Work identity")
     boundaries.text(declared_base, "a line's declared base")
@@ -1664,8 +1709,10 @@ def create_line(store, *, source, declared_base, profile,
         "source_device": source.device, "source_inode": source.inode,
         "declared_base": declared_base, "profile_name": profile_name,
         "authority_uuid": authority_uuid, "work_id": work_id})
-    line_id = _id("line", {"authority_uuid": authority_uuid,
-                           "work_id": work_id})
+    if retained_input is not None and run_id is None:
+        raise ContractRefusal('refused', 'precondition', 'retained input requires an explicit successor Run')
+    _upgrade_run_lines(store)
+    line_id = line_identity(authority_uuid, work_id, run_id=run_id)
     path = _line_place(storage, line_id, source.place)
     expected = (profile_name, declared_base, source.place, source.device,
                 source.inode, path)
@@ -1681,15 +1728,19 @@ def create_line(store, *, source, declared_base, profile,
         return _reserved_line(store, line_id=line_id, path=path, expected=expected,
                               authority_uuid=authority_uuid, work_id=work_id,
                               profile_name=profile_name, declared_base=declared_base,
-                              source=source, profile=profile)
+                              source=source, profile=profile, run_id=run_id, retained_input=retained_input)
     finally:
         _release_preparation(holding)
 
 
 def _reserved_line(store, *, line_id, path, expected, authority_uuid, work_id,
-                   profile_name, declared_base, source, profile):
+                   profile_name, declared_base, source, profile, run_id=None, retained_input=None):
     """Reserve, materialize and complete one line under a held preparation. W301404."""
     connection = store._connection
+    if retained_input is not None:
+        kind = 'review-line.run-input'
+        operands = dict(line_id=line_id, run_id=run_id, retained=retained_input, declared_base=declared_base)
+        store.transact(kind + ':' + line_id, kind, manager_signature(kind, operands), lambda _: operands)
     connection.execute("BEGIN IMMEDIATE")
     try:
         existing = connection.execute(
@@ -1699,10 +1750,10 @@ def _reserved_line(store, *, line_id, path, expected, authority_uuid, work_id,
                 "INSERT INTO review_lines (line_id, authority_uuid, work_id, "
                 "profile_name, declared_base, source_path, source_device, "
                 "source_inode, line_path, line_device, line_inode, state, "
-                "revision, current_checkpoint_id, created_at) VALUES (?, ?, ?, "
-                "?, ?, ?, ?, ?, ?, NULL, NULL, 'materializing', 0, NULL, ?)",
+                "revision, current_checkpoint_id, created_at, run_id) VALUES (?, ?, ?, "
+                "?, ?, ?, ?, ?, ?, NULL, NULL, 'materializing', 0, NULL, ?, ?)",
                 (line_id, authority_uuid, work_id, profile_name, declared_base,
-                 source.place, source.device, source.inode, path, store._now()))
+                 source.place, source.device, source.inode, path, store._now(), run_id))
         connection.execute("COMMIT")
     except BaseException:
         try:
@@ -1731,10 +1782,18 @@ def _reserved_line(store, *, line_id, path, expected, authority_uuid, work_id,
             return result
         raise ContractRefusal("integrity", "schema",
                               "a materialized line has no committed creation operation")
-    materialized = profile.materialize(source.place, path, declared_base)
+    initial = declared_base if retained_input is None else retained_input['head']
+    materialized = profile.materialize(source.place, path, initial)
+    if retained_input is not None:
+        evidence = profile.freeze(path, line_id='input-' + line_id, revision=1, declared_base=declared_base)
+        if evidence['head'] != retained_input['head'] or evidence['tree'] != retained_input['tree']:
+            raise ContractRefusal('integrity', 'schema', 'retained Run input differs from selected head/tree')
+        kind = 'review-line.run-input-measured'
+        store.transact(kind + ':' + line_id, kind, manager_signature(kind, dict(line_id=line_id, retained=retained_input)),
+                       lambda _: dict(line_id=line_id, retained=retained_input, evidence=evidence))
     if type(materialized) is not dict or set(materialized) != {
             "profile", "base", "head"} or materialized["profile"] != profile_name \
-            or materialized["base"] != declared_base:
+            or materialized["base"] != initial:
         raise ContractRefusal("integrity", "schema",
                               "line materialization returned malformed evidence")
     boundaries.text(materialized["head"], "a materialized line head")
@@ -2007,6 +2066,9 @@ def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
     if recovered is not None:
         profile.validate_recovery_input(line['line_path'], recovered['evidence'], residue=recovered['protocol_residue'])
     if line["state"] == "idle":
+        recorded_input = store.operation_record('review-line.run-input-measured:' + line_id)
+        if recorded_input is not None:
+            profile.validate(line['line_path'], json.loads(recorded_input['result'])['evidence'], current=True)
         if based_checkpoint_id is not None:
             raise ContractRefusal("refused", "precondition",
                                   "the first writer is not based on a checkpoint")

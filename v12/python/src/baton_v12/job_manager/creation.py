@@ -1972,3 +1972,70 @@ def require_nomination_admission(connection, job_id):
     bound, activated = json.loads(binding[0]), json.loads(activation[0])
     if any(bound[k] != activated[k] for k in ("authority_uuid", "job_id", "work_id", "request_digest")) or bound['operation_id'] != activated['selection_operation']:
         _refuse("nominated Work activation disagrees with selection")
+
+
+def run_scope_of(store, job_id):
+    """Original lines stay Work-addressed; elected successors have Run scope."""
+    from .run_replacement import BIND
+    return job_id if any(json.loads(row[0])['job_id'] == job_id for row in read_rows(store._connection, "operations", columns=("result",), equal=(("kind", BIND), ("state", "committed")))) else None
+
+
+def admit_replacement(store, binding):
+    """Consume an elected frozen contract; never resolve current deployment.
+
+    Admission journals inputs only. The acting transfer is a separate barrier
+    and both allocation and external effect entry require its local receipt.
+    """
+    from . import run_replacement
+    operation = 'run-replacement.admitted:' + binding['operation_id']
+    reserved = run_replacement.receipt(store, binding['operation_id'], run_replacement.RESERVE)
+    if reserved is None or run_replacement.receipt(store, binding['operation_id'], run_replacement.BIND) != binding:
+        _refuse('replacement admission requires the exact committed binding')
+    resolution = reserved['resolution']
+    document = templates.submission_for_admission(resolution)
+    prior = _creation_behind(store, reserved['predecessor'])
+    if prior is None:
+        _refuse('replacement predecessor has no frozen creation inputs')
+    snapshots = [store.operation_record(f'{kind}:{prior["job_id"]}') for kind in (SOURCE_SNAPSHOT, START_SNAPSHOT)]
+    snapshots = [row for row in snapshots if row is not None]
+    if len(snapshots) != 1:
+        _refuse('replacement predecessor has no exact input snapshot')
+    derived = json.loads(json.loads(snapshots[0]['result'])['derived'])
+    _task_agrees(resolution, derived)
+    derived = dict(derived, project_source=reserved['source'])
+    prior_binding = project_binding_of(store, prior['job_id'])
+    project = dict(prior_binding, job_id=reserved['job_id'], request_digest=reserved['request_digest'],
+                   operation_id=binding['selection']['operation_id'], **reserved['source'])
+    # This is a new admission snapshot, not a rewrite of the first selection.
+    project['replacement'] = binding
+    signature = job_signature('run-replacement.admitted', binding)
+    def perform(connection):
+        if run_replacement.receipt(store, binding['operation_id'], run_replacement.BIND) != binding:
+            _refuse('replacement binding changed before admission')
+        if any(reserved[key] != binding[key] for key in ('job_id', 'work_id', 'predecessor')):
+            _refuse('replacement reservation and binding disagree')
+        operands = _intent_of(reserved)
+        at = store._now()
+        connection.execute('INSERT INTO template_jobs (job_id,work_id,submission_id,template_version,state,request,request_digest,resolution_digest,resolution,task_document,submission_signature,intended_at,created_at,incarnation) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (reserved['job_id'],reserved['work_id'],reserved['submission_id'],resolution['template']['version'],'created',
+             json.dumps(operands, sort_keys=True), reserved['request_digest'], templates.resolution_digest(resolution),
+             json.dumps(resolution, sort_keys=True), prior['task_document'], job_signature('submission.record', document), at, at, store.incarnation))
+        store.journal_within(connection, f'{SOURCE_SNAPSHOT}:{reserved["job_id"]}', SOURCE_SNAPSHOT,
+            job_signature(SOURCE_SNAPSHOT, operands), dict(derived=json.dumps(derived), resolution=json.dumps(resolution)))
+        store.journal_within(connection, f'{PROJECT_BIND_KIND}:{reserved["job_id"]}', PROJECT_BIND_KIND,
+            job_signature(PROJECT_BIND_KIND, operands), project)
+        return binding
+    result = store.transact(operation, 'run-replacement.admitted', signature, perform)
+    submission._submit_owned(store, document, replacement=result)
+    return result
+
+
+def require_replacement_consumption(store, connection, owned, binding):
+    from . import run_replacement
+    if type(binding) is not dict or run_replacement.receipt(store, binding.get('operation_id'), run_replacement.BIND) != binding:
+        _refuse('replacement consumption lacks its exact binding')
+    reserved = run_replacement.receipt(store, binding['operation_id'], run_replacement.RESERVE)
+    admitted = store.operation_record('run-replacement.admitted:' + binding['operation_id'])
+    if (admitted is None or admitted['state'] != 'committed' or json.loads(admitted['result']) != binding
+            or reserved['resolution']['submission'] != owned):
+        _refuse('replacement consumption differs from its frozen admitted contract')

@@ -363,7 +363,7 @@ UNKNOWN_KIND = "publication.runtime-unknown"
 KNOWN_KIND = "publication.runtime-known"
 SETTLED_KIND = "publication.settled"
 OWNER_ITEM_KIND = "publication.owner-item"
-ENDED_OUTCOMES = ("failed", "expired", "cancelled")
+ENDED_OUTCOMES = ("failed", "expired", "cancelled", "superseded")
 
 STAGING_MEMBERS = ("decision_id", "job_id", "prior_job_id", "attempt_id",
                    "original", "staged", "provenance", "input_digest",
@@ -590,6 +590,12 @@ def _admitted(store, decision_id):
     return held
 
 
+def _new_effect(store, held, record):
+    # Called by transact after replay, under the Run-store write lock.
+    _unfenced(store, held, "committing a publication effect")
+    return record
+
+
 def _unfenced(store, held, what):
     """Cancellation, expiry and uncertain timing stop NEW effects.
 
@@ -613,6 +619,9 @@ def _unfenced(store, held, what):
     staged input, the adoption, the custody and the evidence stay exactly as
     they are, and the refusal names which fence it met.
     """
+    from .run_replacement import require_unfenced
+    require_unfenced(store._connection, held["job_id"])
+    require_unfenced(store._connection, held["prior_job_id"])
     fence = cancellation.fenced(store._connection, held["prior_job_id"])
     if fence is not None and fence.get("trigger", "operator") == "operator":
         _refuse(f"the original Job {name_value(held['prior_job_id'])} was "
@@ -1200,7 +1209,7 @@ def _stage_input(store, seam, *, decision_id, now=None):
                 if name != "staged_at"}
     return store.transact(staging_operation_id(job_id), STAGING_KIND,
                           job_signature(STAGING_KIND, operands),
-                          lambda connection: record)
+                          lambda connection: _new_effect(store, held, record))
 
 
 # -- 7. act two: THE DETERMINISTIC ADOPTION ----------------------------------
@@ -1348,7 +1357,7 @@ def prepare_launch(store, seam, *, decision_id, now=None):
                     if name != "intended_at"}
         intent = store.transact(launch_operation_id(job_id), LAUNCH_KIND,
                                 job_signature(LAUNCH_KIND, operands),
-                                lambda connection: intent)
+                                lambda connection: _new_effect(store, held, intent))
         return {"staging": staging, "intent": intent,
                 "assignment": assignment}
 
@@ -1645,6 +1654,11 @@ def _closure_of(store, held, at):
     `_unfenced` and `_within_deadline` refuse on these; this names which, so
     an ending is recorded as what it was rather than as "refused".
     """
+    from .run_replacement import fence_in
+    for job_id in (held["job_id"], held["prior_job_id"]):
+        replaced = fence_in(store._connection, job_id)
+        if replaced is not None:
+            return {"outcome": "superseded", "cause": "Run fenced by replacement reservation " + replaced['operation_id']}
     fence = cancellation.fenced(store._connection, held["prior_job_id"])
     if fence is not None and fence.get("trigger", "operator") == "operator":
         return {"outcome": "cancelled",
@@ -2043,7 +2057,7 @@ def take_custody(store, seam, *, decision_id, now=None):
                 if name != "settled_at"}
     return store.transact(custody_operation_id(job_id), CUSTODY_KIND,
                           job_signature(CUSTODY_KIND, operands),
-                          lambda connection: record)
+                          lambda connection: _new_effect(store, held, record))
 
 
 def _custody_artifacts(frozen, receipt, result, held, *, attempt_id):
@@ -2266,7 +2280,7 @@ def hand_off(store, seam, *, decision_id, now=None):
                 if name != "handed_at"}
     return store.transact(handoff_operation_id(job_id), HANDOFF_KIND,
                           job_signature(HANDOFF_KIND, operands),
-                          lambda connection: document)
+                          lambda connection: _new_effect(store, held, document))
 
 
 # -- 10. the review gate -----------------------------------------------------

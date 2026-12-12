@@ -139,6 +139,9 @@ def sweep(store, operations, *, now, recovered=None, attach=False):
     manual_execution.prepare(store, operations, now)
     observed = _observe(store, operations, attach=True, admitted_only=not attach)
     scheduler.reconcile_allocations(store)
+    resume_replacements = getattr(operations, "resume_replacements", None)
+    if resume_replacements is not None:
+        resume_replacements()
     replaced = _replace(store, operations)
     # W85500: AND THE ENGINE IS ASKED BEFORE ANYTHING IS PROJECTED.
     #
@@ -991,6 +994,9 @@ def _replace(store, operations):
     held = projection.stage_states(store, operations)
     for stage_id in sorted(held):
         entry = held[stage_id]
+        from .run_replacement import fence_in
+        if fence_in(store._connection, entry["stage"]["job_id"]) is not None:
+            continue
         if entry.get("manual_takeover") or not projection.replaceable(entry):
             continue
         # W383215: A CANCELLED JOB'S STAGE IS NOT REPLACED. `open_next`

@@ -16,7 +16,7 @@ def _ceased(store, record):
             and token is not None and token['returned'])
 
 
-def inspect(store, *, authority_uuid, work_id, attempt_ids, failed_review=None):
+def inspect(store, *, authority_uuid, work_id, attempt_ids, failed_review=None, line_id=None):
     """Refuse uncertainty before changing any line or admitting an episode."""
     wanted = set(attempt_ids)
     for record in attempts.runtime_recovery_inventory(store):
@@ -32,6 +32,8 @@ def inspect(store, *, authority_uuid, work_id, attempt_ids, failed_review=None):
         if attempts.attempt_runtime_of(store, attempt) is not None:
             refuse('Start could not account for the selected attempt')
     rows = store._connection.execute('SELECT line_id FROM review_lines WHERE authority_uuid=? AND work_id=?', (authority_uuid, work_id)).fetchall()
+    if line_id is not None:
+        rows = [row for row in rows if row['line_id'] == line_id]
     if len(rows) > 1:
         refuse('Start found ambiguous development lines')
     line = None if not rows else review_cycles.line_of(store, rows[0]['line_id'])
@@ -79,7 +81,7 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
     if found:
         return result
     failed_review = selection['prior'][selection['stage_id']]['attempt_id'] if selection['stage_kind'] == 'design-review' else None
-    line = inspect(store, failed_review=failed_review, authority_uuid=selection['actor']['authority_uuid'], work_id=selection['work_id'],
+    line = inspect(store, line_id=selection.get('line_id'), failed_review=failed_review, authority_uuid=selection['actor']['authority_uuid'], work_id=selection['work_id'],
                    attempt_ids=[one['attempt_id'] for one in selection['prior'].values()])
     phase = selection['stage_kind']
     candidate = selection['candidate']
@@ -237,10 +239,10 @@ def withdrawal_inventory(store, *, selection, attempt_ids):
     its preparing checkpoint and revoked writer remain a hold.
     """
     import json
-    line = inspect(store, authority_uuid=selection['actor']['authority_uuid'], work_id=selection['work_id'], attempt_ids=attempt_ids)
+    line = inspect(store, line_id=selection.get('line_id'), authority_uuid=selection['actor']['authority_uuid'], work_id=selection['work_id'], attempt_ids=attempt_ids)
     runtimes = [one for one in attempts.runtime_recovery_inventory(store)
                 if one['runtime']['assignment']['work_ref'] == dict(authority_uuid=selection['actor']['authority_uuid'], work_id=selection['work_id'])]
-    if any(one['attempt_id'] not in attempt_ids for one in runtimes):
+    if any(one['attempt_id'] not in attempt_ids and not (selection.get('line_id') and _ceased(store, one)) for one in runtimes):
         refuse('withdrawal held: runtime outside the original Job history requires settlement')
     prepared = store.operation_record('review-line.owner-start:' + selection['operation_id'])
     prepared = None if prepared is None else json.loads(prepared['result'])

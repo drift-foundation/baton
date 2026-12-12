@@ -934,13 +934,16 @@ CREATE TABLE review_lines (
     revision            INTEGER NOT NULL CHECK (revision >= 0),
     current_checkpoint_id TEXT,
     created_at          TEXT NOT NULL,
-    UNIQUE (authority_uuid, work_id),
+    run_id              TEXT,
+    UNIQUE (authority_uuid, work_id, run_id),
     CHECK ((revision = 0 AND current_checkpoint_id IS NULL)
         OR (revision > 0 AND current_checkpoint_id IS NOT NULL)),
     CHECK ((state = 'materializing' AND line_device IS NULL AND line_inode IS NULL)
         OR (state != 'materializing' AND line_device IS NOT NULL
             AND line_inode IS NOT NULL))
 ) STRICT;
+CREATE UNIQUE INDEX review_line_run ON review_lines(authority_uuid,work_id,coalesce(run_id,''));
+
 
 -- Append-only writer grants. Revocation ends a grant but never deletes it;
 -- the partial index is the durable sole-writer mutex across processes.

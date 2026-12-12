@@ -88,12 +88,15 @@ def read(store, authority, job_id, *, after=0, limit=MAX_ENTRIES):
     sequence(after)
     if type(limit) is not int or not 1 <= limit <= MAX_ENTRIES:
         _refuse("an inbox page holds between 1 and 128 entries")
+    from .job_control import run_lineage_in
+    inherited = [entry for prior in reversed(run_lineage_in(store._connection, job_id)[1:])
+                 for entry in main_thread.read(store, authority, prior)["entries"]]
     main = main_thread.read(store, authority, job_id)
     # Main retains its display order and identity. Newly observed Work posts
     # follow it; later reads cannot insert either source below a seen cursor.
     # Work posts have their own namespace, shared across attempts and Jobs of
     # the Work, while the publication identity and sequence remain Job-local.
-    for entry in [*main["entries"], *_work_posts(store, authority, job_id)]:
+    for entry in [*inherited, *main["entries"], *_work_posts(store, authority, job_id)]:
         operands = {"job_id": job_id, "entry": _entry(entry)}
         operation = PUBLICATION + ":" + digest({"job_id": job_id, "message_id": entry["message_id"]})[7:]
 

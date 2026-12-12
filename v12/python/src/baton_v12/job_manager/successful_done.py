@@ -138,6 +138,7 @@ def mark(store, authority, control, job_id, *, operation_id, reason, actor):
     signature = job_signature(KIND, operands)
     found, value = store.replay(operation_id, signature, kind=KIND)
     if found:
+        record_satisfying(store, authority, job_id)
         return value
     identity = {execution: job_integration._phase_identity(store, execution) for execution in executions}
     for row in rows:
@@ -165,4 +166,18 @@ def mark(store, authority, control, job_id, *, operation_id, reason, actor):
         if any(a['allocation_state'] != 'released' for row in rows for a in scheduler.allocation_rows(store, row['stage_id'])):
             main_thread._refuse('mark-done requires settled allocations')
         return dict(operands, work_ids=sorted(works), recorded_at=store._now())
-    return store.transact(operation_id, KIND, signature, perform)
+    result = store.transact(operation_id, KIND, signature, perform)
+    record_satisfying(store, authority, job_id)
+    return result
+
+
+def record_satisfying(store, authority, job_id):
+    from ..authority import run_selection
+    done = receipt_of(store, job_id)
+    binding = creation.project_binding_of(store, job_id)
+    if done is None or binding is None:
+        return None
+    runs = authority.job_runs(binding['work_id'])
+    if runs['selected_job_id'] != job_id:
+        return None  # Historical completion never satisfies a newer selection.
+    return run_selection.record_done(authority._core, work_id=binding['work_id'], job_id=job_id, receipt=done['receipt'])

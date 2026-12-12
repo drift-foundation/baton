@@ -227,3 +227,61 @@ def replace(core, owner, reservation):
                            (revision, reservation['job_id'], work_id))
         return receipt
     return core._store.replay(operation, signature, act, at=at)
+
+
+def record_done(core, *, work_id, job_id, receipt):
+    """Import the Run owner's immutable successful disposition, replayably.
+
+    Trusted manager composition calls this after the Run-store commit. The
+    receipt is evidence, never an inferred success from Work status.
+    """
+    from .identity import signature_of
+    if receipt.get('job_id') != job_id:
+        raise Refusal('DONE receipt names another Run')
+    operation = 'run-done:' + work_id
+    operands = dict(work_id=work_id, job_id=job_id, receipt=receipt)
+    def act():
+        current = read(core, work_id)
+        if current['selected_job_id'] != job_id or current['acting_job_id'] != job_id:
+            raise Refusal('stale Run cannot satisfy the Job')
+        connection = core._store._db
+        if connection.execute('SELECT 1 FROM work_run_state WHERE work_id=?', (work_id,)).fetchone() is None:
+            insert_entry(connection, original_entry(connection, work_id))
+            connection.execute('INSERT INTO work_run_state VALUES (?,?,?,?,?,?)',
+                (work_id, current['revision'], job_id, job_id, None, None))
+        connection.execute('UPDATE work_run_state SET satisfying_job_id=?,done_receipt=? WHERE work_id=?',
+            (job_id, json.dumps(receipt, sort_keys=True), work_id))
+        return operands
+    return core._store.replay(operation, signature_of('run-done', operands), act, at=core._now())
+
+
+def transfer_acting(core, *, binding, barrier):
+    """CAS one acting reference only after the manager's durable barrier.
+
+    This capability is private manager composition, not an owner command.
+    No cross-store transaction or resource observation happens here.
+    """
+    from .identity import signature_of
+    work_id, job_id = binding['work_id'], binding['job_id']
+    operation = 'run-acting:' + binding['operation_id']
+    operands = dict(binding=binding, barrier=barrier)
+    def act():
+        current = read(core, work_id)
+        selected = binding['selection']
+        work = core._work(work_id)
+        if (work['status'] != 'open' or work['phase'] != 'queued' or work['gate'] is not None or current['satisfying_job_id'] is not None
+                or current['revision'] != selected['revision'] or current['selected_job_id'] != job_id
+                or current['acting_job_id'] not in (None, binding['predecessor'])):
+            raise Refusal('replacement no longer names an open selected Job and its acting predecessor')
+        if current['history'][-1]['receipt'] != selected or barrier.get('binding') != binding or barrier.get('holds') != []:
+            raise Refusal('acting transfer lacks the exact election and settled barrier')
+        connection = core._store._db
+        route = current['first_selection'].get('route')
+        if route is None:
+            raise Refusal('replacement lacks its original admission route')
+        connection.execute('UPDATE work SET route=? WHERE work_id=?', (route, work_id))
+        connection.execute('UPDATE work_run_state SET acting_job_id=? WHERE work_id=?', (job_id, work_id))
+        connection.execute("UPDATE work_run_history SET disposition='replacement-active' WHERE work_id=? AND revision=?",
+                           (work_id, current['revision']))
+        return dict(work_id=work_id, job_id=job_id, predecessor=binding['predecessor'], revision=current['revision'])
+    return core._store.replay(operation, signature_of('run-acting', operands), act, at=core._now())

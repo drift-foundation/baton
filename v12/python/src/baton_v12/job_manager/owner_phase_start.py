@@ -56,6 +56,13 @@ def phase_matches(store, job_id, phase):
     return [row for row in rows if phase in (row['stage_id'], row['kind'], names.get(row['kind']))]
 
 
+def selected_line(store, job_id, work_id):
+    from .creation import run_scope_of
+    from ..worker_manager.review_cycles import line_identity
+    # Supplying the legacy identity is also important once a successor exists.
+    return line_identity(store.authority_uuid, work_id, run_id=run_scope_of(store, job_id))
+
+
 def request(store, authority, job_id, phase, *, operation_id, actor, body=None, candidate=None, evidence=(), provider=None, design_input=None):
     """Reserve a deliberate selection once; replay precedes admission guards."""
     actor = main_thread._actor(store, authority, actor)
@@ -79,6 +86,8 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
     count = len(main_thread._messages(store, authority, job_id))
 
     def reserve(connection):
+        from .run_replacement import require_unfenced
+        require_unfenced(connection, job_id)
         rows = submission.stages_of(store, job_id)
         selected = phase_matches(store, job_id, phase)
         if len(selected) != 1:
@@ -150,6 +159,9 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
                     author=actor['participant'], after_messages=count,
                     sequence=connection.execute('SELECT coalesce(max(rowid),0)+1 FROM operations').fetchone()[0],
                     recorded_at=now)
+        from .creation import run_scope_of
+        if run_scope_of(store, job_id) is not None:
+            record['line_id'] = selected_line(store, job_id, stage['work_id'])
         if stage['kind'] == 'design-review':
             record['design_input'] = design_input
         if candidate is not None and candidate.get('correction', False) is None:

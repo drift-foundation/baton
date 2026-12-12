@@ -120,7 +120,7 @@ def _design_input(jobs, control, rows, stage, line=None):
     if not failed_id or not _reviewer_ceased(control, failed_id):
         owner.refuse('design-review retry requires the selected reviewer ended before launch or settled after interruption')
     if line is None:
-        line = custody.inspect(control, failed_review=failed_id, authority_uuid=jobs.authority_uuid,
+        line = custody.inspect(control, line_id=owner.selected_line(jobs, stage['job_id'], stage['work_id']), failed_review=failed_id, authority_uuid=jobs.authority_uuid,
                                work_id=stage['work_id'], attempt_ids=[producer['attempt_id']])
     custody.reviewable(control, line)
     checkpoint = review_cycles.checkpoint_of(control, line['current_checkpoint_id'])
@@ -180,7 +180,7 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
             custody.prove_assignment(control, authority.assignment_of(stage['work_id']))
             live = [owner.current_episode(jobs, row['stage_id']) for row in rows]
             failed = owner.current_episode(jobs, stage['stage_id']) if stage['kind'] == 'design-review' else None
-            line = custody.inspect(control, failed_review=failed['attempt_id'] if failed else None, authority_uuid=selected['authority_uuid'], work_id=stage['work_id'],
+            line = custody.inspect(control, line_id=owner.selected_line(jobs, stage['job_id'], stage['work_id']), failed_review=failed['attempt_id'] if failed else None, authority_uuid=selected['authority_uuid'], work_id=stage['work_id'],
                                    attempt_ids=[one['attempt_id'] for one in live if one])
             from baton_v12.worker_manager import implementation_recovery, frozen_output_of
             recovered = implementation_recovery.current(control, line) if line is not None else None
@@ -229,7 +229,7 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
             from baton_v12.job_manager.store import job_signature
             if jobs.operation_record(operation + ':observation') is None:
                 observed = authority.project_work(stage['work_id'])
-                observed_line = custody.inspect(control, failed_review=selection['prior'][stage['stage_id']]['attempt_id'] if stage['kind'] == 'design-review' else None, authority_uuid=selected['authority_uuid'], work_id=stage['work_id'],
+                observed_line = custody.inspect(control, line_id=owner.selected_line(jobs, stage['job_id'], stage['work_id']), failed_review=selection['prior'][stage['stage_id']]['attempt_id'] if stage['kind'] == 'design-review' else None, authority_uuid=selected['authority_uuid'], work_id=stage['work_id'],
                                                 attempt_ids=[one['attempt_id'] for one in selection['prior'].values() if one])
                 jobs.transact(operation + ':observation', 'owner.start-observation',
                               job_signature('owner.start-observation', {'operation': operation}),

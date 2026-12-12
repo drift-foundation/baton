@@ -4573,6 +4573,19 @@ class StageDeployment:
         for one in held:
             if one["job_id"] == job_id:
                 return one
+        from baton_v12.job_manager import creation, run_replacement
+        for reserved in run_replacement.reservations(self.jobs._connection):
+            if reserved['job_id'] != job_id:
+                continue
+            if run_replacement.receipt(self.jobs, reserved['operation_id'], run_replacement.BIND) is None:
+                _refuse('replacement has no elected binding')
+            project = creation.project_binding_of(self.jobs, job_id)
+            if project is None:
+                _refuse('replacement admission is incomplete')
+            prior = self.binding_for(reserved['predecessor'])
+            return dict(prior, job_id=job_id, work_selection=project,
+                        project_source=reserved['source'], project_pool=creation.project_pool_of(self.jobs, job_id),
+                        line_declared_base=reserved['source']['revision'])
         _refuse(f"this deployment binds no Job {job_id!r}; a source, a base, a "
                 f"Work and a target are facts about a Job, and one it cannot "
                 f"bind is one it cannot serve", category="refused",
@@ -4620,11 +4633,40 @@ class StageDeployment:
         one for the same Job with no manual choice anywhere.
         """
         binding = self.binding_for(job_id)
+        from baton_v12.job_manager import creation, run_replacement
+        scope = creation.run_scope_of(self.jobs, job_id)
+        retained = None
+        source = self.source_for(job_id)
+        base = binding["line_declared_base"]
+        if scope is not None:
+            reserved = next(one for one in run_replacement.reservations(self.jobs._connection) if one['job_id'] == job_id)
+            retained = reserved['retained']
+            if retained is not None:
+                from baton_v12.job_manager import job_control, episodes, submission
+                ancestors = job_control.run_lineage_in(self.jobs._connection, job_id)[1:]
+                producers = {episode['attempt_id'] for prior in ancestors for stage in submission.stages_of(self.jobs, prior)
+                             if stage['kind'] in ('implementation', 'design') for episode in episodes.episodes_of(self.jobs, stage['stage_id'])}
+                if retained['producing_attempt'] not in producers:
+                    _refuse('retained input producer is outside the replacement lineage')
+                from baton_v12.worker_manager import attempts
+                original = attempts.assignment_of(self.control, retained['producing_attempt'])
+                writer = review_cycles.writer_for_attempt(self.control, attempt_id=retained['producing_attempt'], generation=original['generation'])
+                if writer is None or writer['state'] != 'revoked':
+                    _refuse('retained replacement input requires its exact released producer')
+                prior_line = review_cycles.line_of(self.control, writer['line_id'])
+                if prior_line['work_id'] != binding['job_work_id'] or prior_line['authority_uuid'] != self.given['authority_uuid']:
+                    _refuse('retained replacement input belongs to another Job')
+                if prior_line['declared_base'] != reserved['original_review_base']:
+                    _refuse('retained input changed its original review base')
+                review_cycles._validate_line_object(prior_line)
+                if self.profile.head_of(prior_line['line_path']) != retained['head']:
+                    _refuse('retained replacement input head changed')
+                source = source_boundary.nominate_source(prior_line['line_path'])
+                base = reserved['original_review_base']
         created = review_cycles.create_line(
-            self.control, source=self.source_for(job_id),
-            declared_base=binding["line_declared_base"],
+            self.control, source=source, declared_base=base,
             profile=self.profile, authority_uuid=self.given["authority_uuid"],
-            work_id=binding["job_work_id"])
+            work_id=binding["job_work_id"], run_id=scope, retained_input=retained)
         return review_cycles.line_of(self.control, created["line_id"])
 
     def worker_for(self, stage):
@@ -5684,6 +5726,10 @@ class StageExecution:
             from baton_v12.job_manager import design_approval
             design_approval.reconcile(self.deployment.jobs, self.deployment.control)
         return result
+
+    def resume_replacements(self):
+        return scheduler.resume_replacements(self.pooled.store, self.authority, self.deployment.control,
+                                             integration_account=self.integrator.account if self.integrator else None)
 
     def _inbox_tick(self):
         if self.deployment is None:
@@ -7059,7 +7105,12 @@ def _job_eligibility(composed):
             admitted_work = creation.job_work_of(composed.pooled.store, stage["job_id"])
             if continuation is not None and selected is not None and continuation == selected["selection"]:
                 admitted_work = continuation["work_id"]
-            if (selected is None or selected["activation"] is None
+            replacement = creation.run_scope_of(composed.pooled.store, stage['job_id'])
+            if replacement is not None:
+                runs = composed.authority.job_runs(_binding['job_work_id'])
+                if runs['selected_job_id'] != stage['job_id'] or runs['acting_job_id'] != stage['job_id']:
+                    _refuse('replacement is not the selected acting Run', category='refused', code='precondition')
+            elif (selected is None or selected["activation"] is None
                     or admitted_work != _binding["job_work_id"]
                     or ("work_selection" in _binding and selected["selection"] != _binding["work_selection"])):
                 _refuse("nominated Work admission incomplete or unrelated Job", category="refused", code="precondition")

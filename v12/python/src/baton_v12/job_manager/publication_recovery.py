@@ -2465,6 +2465,8 @@ def _reserved(jobs, operands, record, *, document, prior_job_id):
     intended = job_signature("submission.record", document)
 
     def act(connection):
+        from .run_replacement import require_unfenced
+        require_unfenced(connection, prior_job_id)
         from . import owner_phase_start
         if owner_phase_start.pending(jobs, prior_job_id) or owner_phase_start.selections(jobs, prior_job_id):
             _refuse("an owner Start fences the historical publication approval; no successor is admitted")
