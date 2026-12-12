@@ -1084,6 +1084,42 @@ class WhatItRefusesBeforeAnyEffect(CreationCase):
         self.assertEqual(self.binding.created, [])
 
 
+class AResourceRequestMustFitOneWorkersOwnBounds(CreationCase):
+    """02O: a lane's ceiling is the per-member MAXIMUM across its workers, so
+    a request can pass it while fitting none of them (a split maximum). The
+    creation refuses that before any effect, naming the phase."""
+
+    A = {"cpu_millis": 4000, "memory_bytes": 4 * 1024**3}
+    B = {"cpu_millis": 2000, "memory_bytes": 8 * 1024**3}
+    SPLIT = {"cpu_millis": 4000, "memory_bytes": 8 * 1024**3}
+
+    def setUp(self):
+        super().setUp()
+        profiles = json.loads(json.dumps(self.derivation.answer["profiles"]))
+        profiles["review"]["resource_bounds"] = self.SPLIT
+        self.derivation.answer["profiles"] = profiles
+        self.derivation.answer["worker_bounds"] = {
+            "implementation": [{"cpu_millis": 2000, "memory_bytes": 4 * 1024**3}],
+            "review": [self.A, self.B]}
+
+    def asking(self, review):
+        return request(overrides={"execution_limits": {
+            "worker_resources": {"review": review}}})
+
+    def test_a_split_maximum_request_is_refused_before_any_effect(self):
+        caught = self.refused(request=self.asking(self.SPLIT))
+        self.assertIn("no configured review worker's own resource bounds",
+                      str(caught))
+        self.assertEqual(self.binding.created, [])
+        self.assertEqual(self.rows(), [])
+
+    def test_a_request_one_worker_holds_is_created(self):
+        self.created(request=self.asking(self.A))
+        self.assertEqual(
+            execution_limits_of(self.jobs, JOB)["requested"]["worker_resources"]["review"],
+            self.A)
+
+
 class TheGenerationAgreement(CreationCase):
     """R1 of the resolver, preserved THROUGH the operation.
 

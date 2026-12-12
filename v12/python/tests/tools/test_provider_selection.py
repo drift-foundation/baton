@@ -972,9 +972,14 @@ class SelectedCase(SelectedBase):
         self.assertIsNotNone(model_attribution._read(control, "provider.attribution-ending", attempt)["checkpoint_id"])
         self.assertEqual(len(self.invocations), 2)
 
-    def test_30_legacy_and_selected_lanes_refuse_one_job_before_effects(self):
+    def test_30_a_legacy_reviewer_with_another_tool_policy_serves_the_selected_job(self):
+        """02O (owner ruling 2026-12-12): tool policy is WORKER-LOCAL. A
+        legacy-layout reviewer whose tool policy differs from the selected
+        implementer's is held to the SAME Job input identity and is admitted
+        by the worker's own Job check on the Job's real, well-formed review
+        stage row; before 02O this refused as "another bootstrap input"."""
         from baton_v12.worker_manager import provider_context as context
-        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager.submission import job_of, stages_of
         from tools import stage_execution
         document = self.composed_document(line_declared_base=self.base)
         legacy = document["workers"][1]["deployment"]
@@ -984,14 +989,15 @@ class SelectedCase(SelectedBase):
         manifest["tool_policy_digest"] = digest({"schema": "baton.worker-tool-policy/1",
             "argv_policy": dict(context.ARGV_POLICY), "environment_policy": dict(context.ENVIRONMENT_POLICY)})
         manifest.pop("manifest_digest"); manifest["manifest_digest"] = digest(manifest)
+        selected = document["workers"][0]["deployment"]["input_manifest"]
+        self.assertNotEqual(selected["tool_policy_digest"], manifest["tool_policy_digest"])
         job, control, composed = self.serving(workers=document["workers"])
+        submit(job, self.submission)
+        job_id = self.submission["jobs"][0]["job_id"]
+        stage = next(one for one in stages_of(job, job_id) if one["kind"] == "review")
+        self.assertEqual(stage["job_id"], job_id)
         worker = self.worker_of(composed, "review")
-        stage = dict(kind="review", work_id=legacy["input_manifest"]["work_ref"]["work_id"],
-            profile_name=legacy["profile_name"], profile_digest=legacy["profile_digest"])
-        perform = mock.Mock()
-        with self.assertRaisesRegex(ContractRefusal, "input"):
-            worker.admit(perform, stage, self.submission["jobs"][0])
-        perform.assert_not_called()
+        worker._matches(stage, job_of(job, job_id))
         self.assertEqual(self.invocations, [])
 
     def test_31_override_home_location_refuses_before_runtime(self):

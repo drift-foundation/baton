@@ -165,6 +165,11 @@ class DeploymentDerivation:
                                                 "the submitted policy"),
                   "profiles": {kind: self._profile_choices(kind, found, choices, diversity)
                                for kind, found in lanes.items()},
+                  # 02O: each eligible worker's OWN bounds, so creation can
+                  # refuse a request that fits only a split maximum.
+                  "worker_bounds": {
+                      kind: [self._own_bounds(one) for one in found]
+                      for kind, found in lanes.items()},
                   # W385331 C1: WHAT EACH LANE ACTUALLY DECLARES, the
                   # installed manifest's own outputs per worker, so the Job
                   # manager can hold them to the selected template's result
@@ -320,9 +325,21 @@ class DeploymentDerivation:
         if kind == "review" and diversity is not None:
             answer["provider_diversity"] = diversity
         from baton_v12.job_manager import worker_resources
+        # 02O: THE LANE'S CEILING IS THE MOST ANY ELIGIBLE WORKER ADMITS, not
+        # the least. It bounds what a Job may REQUEST; it is never applied to
+        # a worker. Each worker still runs under its OWN `resource_bounds`
+        # (`single_worker` resolves the Job's request against them at admit
+        # and launch), and `stage_execution.servable_workers` selects only
+        # workers whose own bounds hold the Job's request.
         bounds = [worker_resources.caps(one["deployment"].get("resource_bounds", worker_resources.DEFAULT)) for one in found]
-        answer["resource_bounds"] = {key: min(bound[key] for bound in bounds) for key in worker_resources.MEMBERS}
+        answer["resource_bounds"] = {key: max(bound[key] for bound in bounds) for key in worker_resources.MEMBERS}
         return answer
+
+    @staticmethod
+    def _own_bounds(worker):
+        from baton_v12.job_manager import worker_resources
+        return worker_resources.caps(worker["deployment"].get(
+            "resource_bounds", worker_resources.DEFAULT))
 
     def _profile(self, kind, found):
         named = {(one["deployment"]["profile_name"],

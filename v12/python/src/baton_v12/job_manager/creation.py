@@ -130,6 +130,10 @@ TASK_MEMBERS = ("task_document", "input_manifest")
 # predates this member still answers for the baseline workflow; a template that
 # binds a result contract REQUIRES it, below.
 DECLARATION_MEMBERS = ("declarations", "verification_profiles")
+# 02O: each lane's eligible workers' OWN resource bounds, `{kind: [caps...]}`.
+# A stage's `resource_bounds` is the per-member maximum across a lane and so
+# is only an upper bound; a request must also fit ONE real worker.
+WORKER_BOUNDS_MEMBER = "worker_bounds"
 PROFILE_MEMBERS = ("profile_name", "profile_digest")
 
 # The one source a creation may select: the one this instance installed. An
@@ -837,7 +841,37 @@ def _resolved(asked, derivation, held=None, *, project_source=None):
         configuration['verification_profiles'] = derived['verification_profiles']
         if 'project_uuid' in asked['request'] and configuration['verification_profiles']['project'] != asked['request']['project_uuid']:
             _refuse('Verifier setup error: profile-unavailable; configure the selected project verifier registry')
-    return derived, templates.resolve(request, configuration=configuration)
+    resolution = templates.resolve(request, configuration=configuration)
+    _fits_one_worker(derived, resolution)
+    return derived, resolution
+
+
+def _fits_one_worker(derived, resolution):
+    """02O: refuse, before any effect, a per-phase resource request that no
+    single eligible worker's OWN bounds hold (a split maximum such as
+    {cpu of A, memory of B} passes the lane ceiling and fits nobody)."""
+    lanes = derived.get(WORKER_BOUNDS_MEMBER)
+    if lanes is None:
+        return
+    from . import worker_resources
+    requested = ((resolution["submission"]["jobs"][0].get(documents.JOB_LIMIT_MEMBER) or {})
+                 .get("worker_resources") or {})
+    for kind, request in requested.items():
+        lane = lanes.get("review" if kind == "design-review" else kind)
+        if lane is None:
+            continue
+        fitting = []
+        for bound in lane:
+            try:
+                worker_resources.resolve(request, worker_resources.caps(bound))
+                fitting.append(bound)
+            except ContractRefusal:
+                continue
+        if not fitting:
+            _refuse(f"no configured {kind} worker's own resource bounds hold "
+                    f"this Job's request {name_value(request)}; a Job is "
+                    f"created only when one worker can run each phase",
+                    category="refused", code="precondition")
 
 
 def _derived(derivation, selection=None):
@@ -851,7 +885,8 @@ def _derived(derivation, selection=None):
     taken = boundaries.document(answered,
                                 "this deployment's derived Job facts",
                                 required=DERIVATION_MEMBERS,
-                                optional=TASK_MEMBERS + DECLARATION_MEMBERS)
+                                optional=TASK_MEMBERS + DECLARATION_MEMBERS
+                                + (WORKER_BOUNDS_MEMBER,))
     if "verification_profiles" in taken:
         from . import verification_profiles
         verification_profiles.registry(taken["verification_profiles"])

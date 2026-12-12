@@ -2864,7 +2864,8 @@ def managed_apply_failure_evidence(store, control, managed_result_id, reported):
     mounted = load_manifest(control, retained["input_manifest_digest"], "inputManifest")
     if mounted is None:
         _refuse("the failed apply names an input manifest this manager does not retain")
-    if job_input_identity(mounted) != task["input_digest"]:
+    from ..contracts.manifest import names_job_input
+    if not names_job_input(mounted, task["input_digest"]):
         _refuse("the failed apply collection names another Job input than the task it was "
                 "planned under")
     outputs = [one for one in retained["outputs"] if one["artifact"] is not None and any(entry["path"] == "managed-apply.json" for entry in one["content_manifest"]["entries"])]

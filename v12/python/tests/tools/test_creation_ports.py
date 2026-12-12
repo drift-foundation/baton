@@ -787,3 +787,205 @@ class TwoDistinctTasksOnOnePool(DerivationCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkerLocalResourcePolicyIsNotAJobFact(DerivationCase):
+    """02O (owner ruling 2026-12-12): workers selected for one Job agree on
+    Job facts only. A worker's resource policy is composed from its OWN
+    runtime profile, so an older-composition implementer (no CPU/memory caps)
+    pairs with a pooled reviewer composed later with caps, and each stage is
+    still served under that worker's own manifest and resource bounds."""
+
+    OTHER_RESOURCE_POLICY = "sha256:" + "3" * 64
+
+    def resealed(self, deployment, **moved):
+        from baton_v12.contracts import digest
+
+        manifest = dict(deployment["input_manifest"], **moved)
+        manifest.pop("manifest_digest")
+        manifest["manifest_digest"] = digest(manifest)
+        return dict(deployment, input_manifest=manifest)
+
+    def mixed(self, *, review_participant="baton.reviewer", **review_moved):
+        document = self.document()
+        for worker in document["workers"]:
+            if worker["role"] == "implementation":
+                # THE OLDER COMPOSITION: no worker resource caps.
+                worker["deployment"].pop("resource_bounds", None)
+            if worker["role"] == "review":
+                worker["deployment"] = self.resealed(
+                    worker["deployment"],
+                    resource_policy_digest=self.OTHER_RESOURCE_POLICY,
+                    **review_moved)
+                worker["deployment"]["participant"] = review_participant
+                worker["deployment"]["resource_bounds"] = {
+                    "cpu_millis": 2000, "memory_bytes": 4 * 1024**3}
+        return document
+
+    def selection(self):
+        return {"job_id": "job-02o", "statement": "One mixed pool Job.",
+                "acceptance": ["job-02o is accepted"],
+                "scope": {"work": list(TASK_WORK_SCOPE), "tests": []},
+                "template_version":
+                    "baton.v12.job-template.implementation-review/1"}
+
+    def test_an_older_implementer_and_a_capped_reviewer_create_one_job(self):
+        document = self.mixed()
+        held = self.derivation(document).derived(selection=self.selection())
+        given = stage_execution.held_configuration(document,
+                                                   checkout=self.checkout)
+        workers = {one["role"]: one for one in given["workers"]}
+        implementer = workers["implementation"]["deployment"]
+        reviewer = workers["review"]["deployment"]
+        self.assertNotEqual(
+            implementer["input_manifest"]["resource_policy_digest"],
+            reviewer["input_manifest"]["resource_policy_digest"])
+        resolution = templates.resolve(
+            {"schema": templates.REQUEST_SCHEMA,
+             "task": {"job_id": "job-02o", "work_id": held["work_id"],
+                      "statement": "One mixed pool Job."},
+             "source": {"input_digest": held["input_digest"],
+                        "policy_digest": held["policy_digest"]},
+             "scope": {"work": list(TASK_WORK_SCOPE), "tests": []},
+             "acceptance": ["job-02o is accepted"]},
+            configuration={"schema": templates.CONFIGURATION_SCHEMA,
+                           "profiles": held["profiles"]})
+        entry = resolution["submission"]["jobs"][0]
+        binding = {"job_id": "job-02o", "job_work_id": held["work_id"],
+                   "review_work_id": held["work_id"],
+                   "line_declared_base": document["line_declared_base"],
+                   "canonical_target_id": document["canonical_target_id"],
+                   "source_worker_id": workers["implementation"]["worker_id"]}
+        for stage in entry["stages"]:
+            with self.subTest(kind=stage["kind"]):
+                compatible = stage_execution.servable_workers(
+                    given, binding, dict(stage, job_id="job-02o"), entry,
+                    held["task_document"])
+                self.assertEqual([one["role"] for one in compatible],
+                                 [stage["kind"]])
+                own = workers[stage["kind"]]
+                served = stage_execution._served_deployment(
+                    given, own, binding, held["task_document"])
+                # EACH WORKER RUNS UNDER ITS OWN RESOURCE POLICY AND BOUNDS.
+                self.assertEqual(
+                    served["input_manifest"]["resource_policy_digest"],
+                    own["deployment"]["input_manifest"]
+                    ["resource_policy_digest"])
+                self.assertEqual(served.get("resource_bounds"),
+                                 own["deployment"].get("resource_bounds"))
+        self.assertNotIn("resource_bounds", implementer)
+        self.assertEqual(reviewer["resource_bounds"]["cpu_millis"], 2000)
+
+    def test_a_mismatch_in_a_real_job_fact_still_refuses(self):
+        from baton_v12.contracts import ContractRefusal
+
+        document = self.mixed()
+        review = next(one for one in document["workers"]
+                      if one["role"] == "review")
+        record = dict(review["deployment"]["input_manifest"]["record_binding"],
+                      plan_digest="sha256:" + "1" * 64)
+        review["deployment"] = self.resealed(review["deployment"],
+                                             record_binding=record)
+        with self.assertRaises((BindingRefusal, ContractRefusal)) as caught:
+            self.derivation(document).derived(selection=self.selection())
+        self.assertIn("the submitted input", str(caught.exception))
+
+    def test_a_reviewer_sharing_the_implementers_participant_still_refuses(
+            self):
+        from baton_v12.contracts import ContractRefusal
+
+        document = self.mixed(review_participant=self.config["participant"])
+        with self.assertRaises((BindingRefusal, ContractRefusal)) as caught:
+            self.derivation(document).derived(selection=self.selection())
+        self.assertIn("participant", str(caught.exception))
+
+    def lane(self, given, bounds_by_reviewer):
+        """A pool's review lane: workers that differ ONLY in their bounds.
+
+        The one-worker-per-role launch document refuses two reviewers, so the
+        lane is composed on the HELD form a pool deployment answers."""
+        review = next(one for one in given["workers"]
+                      if one["role"] == "review")
+        workers = [one for one in given["workers"] if one["role"] != "review"]
+        for index, bounds in enumerate(bounds_by_reviewer):
+            worker = dict(review, worker_id=f"review-worker-{index + 1}",
+                          deployment=dict(review["deployment"],
+                                          resource_bounds=bounds))
+            workers.append(worker)
+        return dict(given, workers=workers)
+
+    def test_each_worker_in_one_lane_runs_under_its_own_bounds(self):
+        small = {"cpu_millis": 2000, "memory_bytes": 4 * 1024**3}
+        large = {"cpu_millis": 4000, "memory_bytes": 8 * 1024**3}
+        document = self.document()
+        given = self.lane(stage_execution.held_configuration(
+            document, checkout=self.checkout), [small, large])
+
+        class _Pool(_Derivation):
+            def held(inner):
+                return given
+
+        held = _Pool(document, checkout=self.checkout).derived(
+            selection=self.selection())
+        # THE LANE CEILING IS NOT ONE WORKER'S BOUNDS CLAMPED ONTO ANOTHER.
+        self.assertEqual(held["profiles"]["review"]["resource_bounds"], large)
+        stage = {"kind": "review", "job_id": "job-02o",
+                 "work_id": held["work_id"],
+                 "profile_name": held["profiles"]["review"]["profile_name"],
+                 "profile_digest": held["profiles"]["review"]["profile_digest"]}
+        job = {"input_digest": held["input_digest"],
+               "policy_digest": held["policy_digest"]}
+        binding = {"job_id": "job-02o", "job_work_id": held["work_id"],
+                   "review_work_id": held["work_id"],
+                   "line_declared_base": document["line_declared_base"],
+                   "canonical_target_id": document["canonical_target_id"],
+                   "source_worker_id": "implementation-worker"}
+        both = stage_execution.servable_workers(
+            given, binding, stage, job, held["task_document"],
+            worker_request=small)
+        self.assertEqual(sorted(one["worker_id"] for one in both),
+                         ["review-worker-1", "review-worker-2"])
+        only = stage_execution.servable_workers(
+            given, binding, stage, job, held["task_document"],
+            worker_request=large)
+        self.assertEqual([one["worker_id"] for one in only], ["review-worker-2"])
+        for one in both:
+            self.assertEqual(one["deployment"]["resource_bounds"],
+                             small if one["worker_id"] == "review-worker-1"
+                             else large)
+
+    def test_a_codex_implementer_pairs_with_a_claude_reviewer(self):
+        """SIMULATED providers: the two workers differ in image, toolchain,
+        credential policy and TOOL POLICY (each validated against its own
+        provider adapter), as a Codex implementer and a Claude reviewer do."""
+        document = self.mixed(
+            tool_policy_digest="sha256:" + "4" * 64,
+            worker_image_digest="sha256:" + "5" * 64,
+            toolchain_digest="sha256:" + "6" * 64,
+            credential_policy_digest="sha256:" + "7" * 64)
+        held = self.derivation(document).derived(selection=self.selection())
+        given = stage_execution.held_configuration(document,
+                                                   checkout=self.checkout)
+        workers = {one["role"]: one["deployment"]["input_manifest"]
+                   for one in given["workers"]}
+        self.assertNotEqual(workers["implementation"]["tool_policy_digest"],
+                            workers["review"]["tool_policy_digest"])
+        self.assertEqual(held["input_digest"], job_input_identity(
+            held["input_manifest"], what="a created Job's own input"))
+
+    def test_a_job_recorded_under_the_old_projection_is_still_recognized(self):
+        from baton_v12.contracts import digest
+        from baton_v12.contracts.manifest import names_job_input
+        from baton_v12.contracts.manifest import JOB_INPUT_EXCLUDED
+
+        manifest = self.document()["workers"][0]["deployment"]["input_manifest"]
+        legacy = digest({name: value for name, value in manifest.items()
+                         if name not in JOB_INPUT_EXCLUDED
+                         or name in ("resource_policy_digest",
+                                     "tool_policy_digest")})
+        self.assertNotEqual(legacy, job_input_identity(manifest))
+        self.assertTrue(names_job_input(manifest, legacy))
+        self.assertTrue(names_job_input(manifest, job_input_identity(manifest)))
+        moved = self.resealed({"input_manifest": manifest},
+                              resource_policy_digest=self.OTHER_RESOURCE_POLICY)
+        self.assertFalse(names_job_input(moved["input_manifest"], legacy))

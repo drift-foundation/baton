@@ -131,6 +131,15 @@ def claimed_offers_for(store, attempt_id):
     return _offers(store, equal=(('runtime_attempt_id', attempt_id), ('state', 'claimed')))
 
 
+def offer_input_digest(store, offer_id):
+    """The Job input identity an issued offer recorded, or `None` (02O).
+
+    A re-entered execution that issued its offer before the Job input
+    projection changed keeps naming the identity it was issued under."""
+    found = _offer_row(store, offer_id)
+    return None if found is None else found["input_digest"]
+
+
 def preclaim_expiry_of(store, offer_id):
     """An issued offer's durable expiry, never an inferred absent claim."""
     offer = _offer_row(store, offer_id)

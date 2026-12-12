@@ -2250,6 +2250,7 @@ HANDOFF_OPERANDS = {
     "oci.py:OciAdapter.prove_no_writable_mount": ("root", "writer_trust.py:Proof.observe"),
     "oci.py:OciAdapter.remove_stopped_writer": ("runtime_id", "oci.py:OciAdapter.remove_stopped_writer"),
     "oci.py:run_vector": ("labels provider_home_delivered provider_selection resource_caps", "oci.py:run_vector"),
+    "offers.py:offer_input_digest": ("offer_id", "offers.py:_offer_row"),
     "offers.py:preclaim_expiry_of": ("offer_id", "offers.py:preclaim_expiry_of"),
     "offers.py:settlement_expiry_of": ("offer_id", "offers.py:settlement_expiry_of"),
     "provider_context.py:contexts": ("control", "provider_context.py:contexts"),

@@ -850,7 +850,8 @@ def retained_apply_report(manager, request):
     mounted = load_manifest(manager, manifest["input_manifest_digest"], "inputManifest")
     if mounted is None:
         _gap("the managed apply names an input manifest this manager does not retain")
-    if job_input_identity(mounted) != request["task"]["input_digest"]:
+    from baton_v12.contracts.manifest import names_job_input
+    if not names_job_input(mounted, request["task"]["input_digest"]):
         _drifted("the managed apply collection names another Job input than the task it "
                  "was planned under")
     outputs = [one for one in manifest["outputs"] if one["name"] == request["output_name"] and one["artifact"] is not None]

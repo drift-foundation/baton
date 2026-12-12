@@ -34,7 +34,8 @@ from .validate import validate_fragment, verify_manifest_digest
 __all__ = ["check_manifest_structure", "check_input_pair",
            "check_work_ref", "check_uri",
            "check_relative_path", "check_content_manifest",
-           "job_input_identity", "JOB_INPUT_EXCLUDED",
+           "job_input_identity", "JOB_INPUT_EXCLUDED", "names_job_input",
+           "legacy_job_input_identity",
            "ARTIFACT_REF_MEMBERS", "CONTENT_MANIFEST_MEMBERS"]
 
 # EVERY EXPORTED RULE OWNS ITS OWN OPERAND.
@@ -656,10 +657,11 @@ def _check_input_manifest(owned, what):
 # it is being distinguished from.
 #
 # EVERYTHING ELSE STAYS SHARED AND THEREFORE STAYS COMPARED. `work_ref`,
-# `human_contract`, `sources`, `outputs`, `record_binding`,
-# `role_instructions_digest`, `policy_digest` and the resource, network, mount,
-# tool and retention policy digests are the Job's input, and a worker that moved
-# one of them is still refused. This widens WHICH DOCUMENTS AGREE, not WHETHER
+# `human_contract`, `sources`, `outputs`, `record_binding`, `policy_digest` and
+# the network, mount and retention policy digests are the Job's input, and a
+# worker that moved one of them is still refused (02O, below, made the resource
+# and tool policy digests worker-local; `role_instructions_digest` was already
+# projected out by review 206898 [R2]). This widens WHICH DOCUMENTS AGREE, not WHETHER
 # they have to.
 # EVERY MEMBER IS CLASSIFIED, and the classification is the contract. Review
 # 206898 [R2] measured that the first version of this tuple was not enough:
@@ -676,9 +678,10 @@ def _check_input_manifest(owned, what):
 #     human_contract                       -- which task, by content digest;
 #     sources, outputs                     -- what goes in and what may come out;
 #     record_binding                       -- which durable record it is bound to;
-#     policy_digest, resource_policy_digest, network_policy_digest,
-#     mount_policy_digest, tool_policy_digest, retention_policy_digest
-#                                          -- the Job-wide bounds;
+#     policy_digest, network_policy_digest, mount_policy_digest,
+#     retention_policy_digest              -- the Job-wide bounds (owner,
+#                                             2026-12-12: network and mount
+#                                             stay Job-wide safety bounds);
 #     extensions                           -- declared input, not delivery.
 #
 #   WORKER RUNTIME OR PER-MANIFEST DELIVERY METADATA, and therefore projected
@@ -696,18 +699,41 @@ def _check_input_manifest(owned, what):
 #                              clock; two manifests composed a second apart are
 #                              not two Jobs;
 #     manifest_digest          the runtime identity itself, which cannot be
-#                              part of what it is being distinguished from.
+#                              part of what it is being distinguished from;
+#     resource_policy_digest   02O: this worker's own runtime resource bounds;
+#     tool_policy_digest       02O: this worker's own provider adapter tools.
 #
 # THE SHARED POLICY DIGESTS ARE DELIBERATELY NOT DROPPED. Review 206898 [R2]
 # warned against mechanically projecting out every policy member, and it is
-# right: `policy_digest` and the resource, network, mount, tool and retention
-# bounds are what the JOB was admitted under, and a worker that moved one is
-# still refused. Only the credential profile leaves, because the ruling names
-# it separate.
+# right: `policy_digest` and the network, mount and retention bounds are what
+# the JOB was admitted under, and a worker that moved one is still refused. The
+# credential profile leaves because the ruling names it separate; resource and
+# tool policy leave under 02O below.
+#
+# 02O (owner ruling 2026-12-12, "I never asked for digest-level checking of
+# fields we don't care about"): `resource_policy_digest` IS WORKER-LOCAL. It is
+# composed from the worker's own runtime profile (`resource_bounds`, scratch,
+# workspace minimum -- `pool.compose`, `next_run_bindings`), which is already
+# projected out, and DESIGN HOST-1 validates and reserves it per worker. Pool
+# workers composed with CPU/memory caps and older workers without them are one
+# Job's lanes; each still runs under its OWN held manifest and runtime profile.
+# `tool_policy_digest` IS WORKER-LOCAL for the same reason: it is validated per
+# worker against that worker's own provider adapter (`single_worker`'s
+# provider-contract check), so requiring it Job-wide would forbid pairing a
+# Codex implementer with a Claude reviewer -- the diversity the owner wants.
 JOB_INPUT_EXCLUDED = ("worker_image_digest", "toolchain_digest",
                       "runtime_profile_digest", "credential_policy_digest",
                       "role_instructions_digest", "manifest_id", "created_at",
-                      "manifest_digest")
+                      "manifest_digest", "resource_policy_digest",
+                      "tool_policy_digest")
+
+# THE PRE-02O PROJECTION, kept only so a Job RECORDED under it (in flight at
+# upgrade) is still recognized against the same worker manifest it was
+# admitted with. It never names a new Job; it accepts nothing the old rule
+# refused.
+_LEGACY_JOB_INPUT_EXCLUDED = tuple(
+    name for name in JOB_INPUT_EXCLUDED
+    if name not in ("resource_policy_digest", "tool_policy_digest"))
 
 
 def job_input_identity(input_manifest, *, what="an input manifest"):
@@ -732,6 +758,36 @@ def job_input_identity(input_manifest, *, what="an input manifest"):
                                      what=what)
     return digest({name: value for name, value in owned.items()
                    if name not in JOB_INPUT_EXCLUDED})
+
+
+def names_job_input(input_manifest, input_digest, *, what="an input manifest"):
+    """PUBLIC: whether a RECORDED Job input identity names this manifest.
+
+    True for the current projection, and for the pre-02O projection (which
+    also compared `resource_policy_digest`) so a Job recorded before the
+    correction still matches the worker it was admitted against.
+    """
+    what = label_of(what)
+    owned = check_manifest_structure(input_manifest, "inputManifest",
+                                     what=what)
+    if input_digest == digest({name: value for name, value in owned.items()
+                               if name not in JOB_INPUT_EXCLUDED}):
+        return True
+    return input_digest == _legacy_identity(owned)
+
+
+def _legacy_identity(owned):
+    return digest({name: value for name, value in owned.items()
+                   if name not in _LEGACY_JOB_INPUT_EXCLUDED})
+
+
+def legacy_job_input_identity(input_manifest, *, what="an input manifest"):
+    """PUBLIC: the pre-02O Job input identity of this manifest, for replaying
+    an operation whose recorded identity was signed under it. Never names a
+    new Job."""
+    what = label_of(what)
+    return _legacy_identity(check_manifest_structure(
+        input_manifest, "inputManifest", what=what))
 
 
 def check_manifest_structure(document, definition, *, what="a manifest"):

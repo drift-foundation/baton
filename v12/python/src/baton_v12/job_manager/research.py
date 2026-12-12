@@ -55,7 +55,8 @@ def compatible(given, phase):
             or given["profile_digest"] != phase["profile_digest"] or given["policy_digest"] != phase["policy_digest"]):
         return False
     material = delivery(given, phase)
-    return job_input_identity(material["input_manifest"]) == phase["input_digest"]
+    from ..contracts.manifest import names_job_input
+    return names_job_input(material["input_manifest"], phase["input_digest"])
 
 
 def prepare_submission(execution_job_id, descriptor):

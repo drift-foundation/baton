@@ -3298,3 +3298,41 @@ class ThePreparationIsAdmittedBeforeTheParentOffer(CapacityCase):
         self.assertIn("stays on its recorded legacy path",
                       str(caught.exception))
         self.assertEqual(self.ordinary.calls, [])
+
+
+class AJobRecordedBeforeTheProjectionChangedIsStillAdmitted(CapacityCase):
+    """02O: a Job (and its integration plan and offer) recorded under the
+    pre-02O Job input projection -- which still compared the resource and
+    tool policy digests -- is admitted against the SAME configured manifest
+    after the projection moved those members to the worker."""
+
+    def owners(self):
+        control = super().owners()
+        from baton_v12.contracts.manifest import legacy_job_input_identity
+        self.input_digest = legacy_job_input_identity(self.configured_manifest())
+        return control
+
+    def test_an_old_identity_job_is_admitted_through_integration_capacity(self):
+        from baton_v12.contracts import job_input_identity
+        store, stage, _allocation, _answer = self.registered()
+        self.assertNotEqual(self.input_digest,
+                            job_input_identity(self.configured_manifest()))
+        self.prepared(store)
+        answer = self.applying(store, stage)
+        held = {one["phase"]: one for one in answer["members"]}
+        self.assertEqual(held["prepare"]["outcome"], "succeeded")
+        self.assertEqual(held["apply"]["state"], "admitted")
+        self.assertEqual(held["apply"]["input_digest"], self.input_digest)
+
+    def test_an_identity_naming_another_manifest_is_still_refused(self):
+        store, _stage, _allocation, _answer = self.registered()
+        moved = dict(self.configured_manifest(), tool_policy_digest="sha256:" + "6" * 64)
+        moved.pop("manifest_digest")
+        moved["manifest_digest"] = digest(moved)
+        with self.assertRaises(ContractRefusal):
+            control = self.claimed("prepare-attempt-1", "prepare-offer-1")
+            capacity.admit_integration_execution(
+                store, control, orchestration_id=self.ORCHESTRATION,
+                phase="prepare", execution_attempt_id="prepare-attempt-1",
+                assignment=self.claim_of("prepare-attempt-1"),
+                input_manifest=moved)

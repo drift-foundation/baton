@@ -782,6 +782,23 @@ def _assignment_manifest(given, row, attempt_id, offer_id):
         what="the bootstrap assignment manifest")
 
 
+
+def offered_job_input(control, offer_id, manifest, what):
+    """02O: the Job input identity this execution's already-issued offer
+    recorded when it names this manifest (an execution in flight across the
+    projection change), else the current projection."""
+    from baton_v12.worker_manager.offers import offer_input_digest
+    return recorded_job_input(manifest, offer_input_digest(control, offer_id), what)
+
+
+def recorded_job_input(manifest, input_digest, what="this single worker's configured input"):
+    """02O: an offer recorded under the pre-02O Job input projection of this
+    same manifest still matches; otherwise the current projection is expected."""
+    from baton_v12.contracts.manifest import names_job_input
+    if input_digest is not None and names_job_input(manifest, input_digest, what=what):
+        return input_digest
+    return job_input_identity(manifest, what=what)
+
 class _AuthoritySession:
     """The exact Authority surface this implementation deployment carries.
 
@@ -1602,7 +1619,8 @@ class _SingleWorker:
         # "any worker may run any image".
         identity = job_input_identity(
             manifest, what="this single worker's configured input")
-        if job.get("input_digest") != identity:
+        from baton_v12.contracts.manifest import names_job_input
+        if not names_job_input(manifest, job.get("input_digest")):
             # W202663 REVIEW 206898 [R3]: A LEGACY JOB IS SAID OUT LOUD.
             #
             # This IS a semantic change and not a widening: the projection
@@ -1661,9 +1679,9 @@ class _SingleWorker:
                     # input identity, and comparing against the INSTALLED
                     # manifest would refuse a stage whose own task is
                     # delivered -- the stage refusing its own claim.
-                    "input_digest": job_input_identity(
+                    "input_digest": recorded_job_input(
                         self._given_for(stage)["input_manifest"],
-                        what="this single worker's configured input"),
+                        row.get("input_digest")),
                     "policy_digest": self._given_for(stage)["policy_digest"]}
         if self._rolled_forward(stage["attempt_id"]):
             # D-ag: the offer an ENDED pre-rollout attempt was claimed under
@@ -4743,9 +4761,10 @@ class JudgmentExecution:
         # the offer this judgment mints for itself, and what the LAUNCH states
         # as the runtime input is composed separately, from
         # `given["input_manifest"]["manifest_digest"]`, where it always was.
-        self.input = {"input_digest": job_input_identity(
+        self.input = {"input_digest": offered_job_input(
+                          control, self.intent["offer_id"],
                           given["input_manifest"],
-                          what="this derived judgment's configured input"),
+                          "this derived judgment's configured input"),
                       "policy_digest": given["policy_digest"]}
         self.operations = worker_operations(
             self.given, control, authority, provider, engine_run=engine_run,

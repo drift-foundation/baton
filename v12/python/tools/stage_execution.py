@@ -52,6 +52,7 @@ from baton_v12.worker_manager import source_boundary
 from baton_v12 import checkpoint_profiles
 from baton_v12.authority import MAX_SAFE_INTEGER, Authority, Refusal
 from baton_v12.contracts import ContractRefusal, digest, job_input_identity
+from baton_v12.contracts.manifest import names_job_input
 from baton_v12.integration import (IntegrationStore, admit_accepted,
                                    continue_accepted, entries_of, lease_of, integration_profile,
                                    publication_for_attempt, publish_candidate,
@@ -3396,12 +3397,17 @@ class Integration:
         # different question -- whether this Job and this producer are about one
         # input -- and must not be answered with a digest that now legitimately
         # differs per worker.
+        # 02O: a Job recorded under the pre-02O projection of THIS producer
+        # manifest is named by its recorded identity, so the requirement
+        # itself says which identity this producer answers for this Job.
+        identity = single_worker.recorded_job_input(
+            manifest, _recorded_input(self.deployment, job_id),
+            "the configured producer's input")
         return {"task_id": task["task_id"],
                 "task_digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
                 "argv": list(argv),
                 "input_manifest_digest": manifest["manifest_digest"],
-                "job_input_identity": job_input_identity(
-                    manifest, what="the configured producer's input")}
+                "job_input_identity": identity}
 
     def _correspondent(self, job, requirement):
         """The Job, the producer and the input this requirement names AGREE.
@@ -6769,7 +6775,8 @@ def _declared_contract_disagreement(manifest, template_version):
     return None
 
 
-def _disagreements(given, stage, job, binding, template_version=None):
+def _disagreements(given, stage, job, binding, template_version=None,
+                   worker_request=None):
     """Every operand of this deployment that disagrees with this Job and stage.
 
     THESE ARE `single_worker._matches`'S OWN OPERANDS, in its own order, read
@@ -6798,13 +6805,24 @@ def _disagreements(given, stage, job, binding, template_version=None):
              # worker on its own image disagreed about "the submitted input"
              # and was filtered out before anything could refuse it out loud.
              # Everything else in this table still compares whole.
-             "the submitted input": (job_input_identity(
+             "the submitted input": (job["input_digest"] if names_job_input(
+                 manifest, job["input_digest"], what="a configured worker's input")
+                                     else job_input_identity(
                  manifest, what="a configured worker's input"),
                                      job["input_digest"]),
              "the submitted policy": (given["policy_digest"],
                                       job["policy_digest"])}
     if declared is not None:
         named["the declared result contract"] = declared
+    if worker_request is not None:
+        # 02O: THIS WORKER'S OWN BOUNDS must hold the Job's admitted request
+        # for this phase; another worker's larger bounds never apply to it.
+        from baton_v12.job_manager import worker_resources
+        own = given.get("resource_bounds", worker_resources.DEFAULT)
+        try:
+            worker_resources.resolve(worker_request, own)
+        except ContractRefusal:
+            named["the worker resource bounds"] = (own, worker_request)
     return {what: pair for what, pair in named.items() if pair[0] != pair[1]}
 
 
@@ -6893,11 +6911,37 @@ def _job_workers(deployment, stage, job=None):
         # record; `None` for a legacy or hand-submitted Job (W385331 C1).
         template_version=native_handoffs.template_of(deployment.jobs,
                                                      stage["job_id"]),
-        execution_worker=assigned["worker_id"] if assigned and binding.get("project_source") else None)
+        execution_worker=assigned["worker_id"] if assigned and binding.get("project_source") else None,
+        worker_request=_worker_request(deployment.jobs, stage))
+
+
+def _recorded_input(deployment, job_id):
+    """The Job's recorded input identity, or `None` when this deployment's
+    Job store holds no such Job (a derivation asked without one)."""
+    jobs = getattr(deployment, "jobs", None)
+    if job_id is None or jobs is None:
+        return None
+    try:
+        return job_of(jobs, job_id)["input_digest"]
+    except ContractRefusal as refused:
+        if refused.code != "precondition":
+            raise
+        return None
+
+
+def _worker_request(jobs, stage):
+    """The Job's admitted worker-resource request for this phase, or `None`
+    for a Job admitted before per-phase resources were recorded (02O)."""
+    from baton_v12.job_manager.submission import execution_limits_of
+    requested = execution_limits_of(jobs, stage["job_id"])["requested"] or {}
+    kind = "review" if stage.get("kind") == "design-review" else stage.get("kind")
+    return (requested.get("worker_resources") or {}).get(stage.get("kind"),
+            (requested.get("worker_resources") or {}).get(kind))
 
 
 def servable_workers(given, binding, stage, job, job_task=None,
-                     template_version=None, execution_worker=None):
+                     template_version=None, execution_worker=None,
+                     worker_request=None):
     """The same rule, from DOCUMENTS alone. W358969.
 
     SPLIT OUT RATHER THAN COPIED, and the split is the point. A caller that
@@ -6936,7 +6980,8 @@ def servable_workers(given, binding, stage, job, job_task=None,
               for one in lane}
     compatible = [one for one in lane
                   if not _disagreements(served[one["worker_id"]], stage, job,
-                                        binding, template_version)]
+                                        binding, template_version,
+                                        worker_request)]
     # New project-pool Jobs separate input from first execution selection.
     # Explicit pins and ambiguous historical bindings keep their restriction.
     # A settled owner reassignment is authoritative for subsequent execution.
@@ -6959,7 +7004,8 @@ def servable_workers(given, binding, stage, job, job_task=None,
     if not compatible:
         disagreeing = {one["worker_id"]:
                        sorted(_disagreements(served[one["worker_id"]], stage,
-                                             job, binding, template_version))
+                                             job, binding, template_version,
+                                             worker_request))
                        for one in lane}
         _refuse(f"no worker this deployment configures for the "
                 f"{stage.get('kind')!r} stage can serve Job "
@@ -7544,18 +7590,21 @@ class PreparationRuntime:
         # the runtime identity rather than replacing it. Nothing is rewritten: the retained
         # submission, the publication and the attempt identity keep the values they had.
         return dict(held, input_digest=manifest["manifest_digest"],
-                    job_input_digest=job_input_identity(
-                        manifest,
-                        what="this preparation worker's configured input"),
+                    job_input_digest=single_worker.offered_job_input(
+                        self.deployment.control, held["execution_offer_id"],
+                        manifest, "this preparation worker's configured input"),
                     # W285465 per tuner 295684 and review 2026-09-28T13-51-13Z: THE APPLY PHASE
                     # IS JOB-FACING TOO. This named the ordinary worker manifest's whole digest,
                     # which the apply plan member then carried -- the same conflation the
                     # preparation phase had. The apply member names that manifest's Job-scoped
                     # projection, and the runtime digest stays beside it for the record.
-                    apply_input_digest=job_input_identity(
+                    # 02O: the Job's RECORDED identity when it names this
+                    # manifest (a Job created before the projection changed).
+                    apply_input_digest=single_worker.recorded_job_input(
                         self.deployment.integration_served(
                             held["request"]["job_id"])["input_manifest"],
-                        what="this Job's ordinary worker input"),
+                        job_of(self.deployment.jobs, held["request"]["job_id"])["input_digest"],
+                        "this Job's ordinary worker input"),
                     apply_runtime_input_digest=self.deployment.integration_served(held["request"]["job_id"])["input_manifest"]["manifest_digest"],
                     retention_policy_digest=given["retention_policy_digest"],
                     identity=dict(held["identity"], input_digest=manifest["manifest_digest"]),
@@ -8564,9 +8613,10 @@ class AnalysisExecution:
         # W202663's rule, unchanged: what `_matches` reads as a Job is the
         # Job-scoped input identity, and what the LAUNCH states as the runtime
         # half is composed separately from the configured manifest digest.
-        self.input = {"input_digest": job_input_identity(
+        self.input = {"input_digest": single_worker.offered_job_input(
+                          control, self.intent["offer_id"],
                           given["input_manifest"],
-                          what="this analysis execution's configured input"),
+                          "this analysis execution's configured input"),
                       "policy_digest": given["policy_digest"]}
         self.operations = single_worker.worker_operations(
             given, control, authority, provider, engine_run=engine_run,

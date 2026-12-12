@@ -989,38 +989,49 @@ def admit_integration_execution(store, control, *, orchestration_id, phase,
         what=f"execution {name_value(execution_attempt_id)}'s configured input")
     exact = held_manifest["manifest_digest"]
     operation_id = "integration-capacity.admit:" + execution_attempt_id
-    signature = job_signature(
-        "integration-capacity.admit",
-        {"orchestration_id": orchestration_id, "phase": phase,
-         "execution_attempt_id": execution_attempt_id,
-         "assignment": dict(held),
-         # AND THE CONFIGURED INPUT THIS ADMISSION WAS ASKED WITH, both facts of it. An
-         # operation identity that ignored them would replay one manifest's admission for
-         # another's retry, which is the defect the review caught in the validation's placement.
-         "job_input_digest": projection,
-         "runtime_input_digest": exact,
-         # THE GRANT *AND* THE AUTHORIZED CANDIDATE RIDE THE SIGNATURE.
-         # Review 2026-09-14T00:55:37Z: I claimed both and signed only the
-         # grant, so an exact retry naming another approved candidate replayed
-         # the first answer WITHOUT ASKING THE OWNER at all -- and the journal
-         # held no record of which candidate had been approved. An operation
-         # identity that ignores an operand is not an identity, and this is
-         # the second time in this Work that the operand it ignored was the
-         # one a reviewer had just asked for.
-         "grant": held_grant,
-         # AND THE CONTENT THE CANDIDATE WAS APPROVED OVER. Review
-         # 2026-09-14T01:03:32Z [P2]: the identity carried the candidate and
-         # not the content, so a retry after the preparation's collected
-         # digest changed asked the owner about the NEW content and then
-         # replayed the ORIGINAL admission -- `transact` answers a committed
-         # identity without running the action, so the in-transaction
-         # comparison never ran. What an authorization is ABOUT is part of
-         # what makes this act this act.
-         "authorized": None if approved is None
-         else {"derived_proposal_id": approved["derived_proposal_id"],
-               "derived_result_id": approved["derived_result_id"],
-               "derived_result_digest": approved["derived_result_digest"],
-               "content_digest": preparing["collected_digest"]}})
+    def signed(projection):
+        return job_signature(
+            "integration-capacity.admit",
+            {"orchestration_id": orchestration_id, "phase": phase,
+             "execution_attempt_id": execution_attempt_id,
+             "assignment": dict(held),
+             # AND THE CONFIGURED INPUT THIS ADMISSION WAS ASKED WITH, both facts of it. An
+             # operation identity that ignored them would replay one manifest's admission for
+             # another's retry, which is the defect the review caught in the validation's placement.
+             "job_input_digest": projection,
+             "runtime_input_digest": exact,
+             # THE GRANT *AND* THE AUTHORIZED CANDIDATE RIDE THE SIGNATURE.
+             # Review 2026-09-14T00:55:37Z: I claimed both and signed only the
+             # grant, so an exact retry naming another approved candidate replayed
+             # the first answer WITHOUT ASKING THE OWNER at all -- and the journal
+             # held no record of which candidate had been approved. An operation
+             # identity that ignores an operand is not an identity, and this is
+             # the second time in this Work that the operand it ignored was the
+             # one a reviewer had just asked for.
+             "grant": held_grant,
+             # AND THE CONTENT THE CANDIDATE WAS APPROVED OVER. Review
+             # 2026-09-14T01:03:32Z [P2]: the identity carried the candidate and
+             # not the content, so a retry after the preparation's collected
+             # digest changed asked the owner about the NEW content and then
+             # replayed the ORIGINAL admission -- `transact` answers a committed
+             # identity without running the action, so the in-transaction
+             # comparison never ran. What an authorization is ABOUT is part of
+             # what makes this act this act.
+             "authorized": None if approved is None
+             else {"derived_proposal_id": approved["derived_proposal_id"],
+                   "derived_result_id": approved["derived_result_id"],
+                   "derived_result_digest": approved["derived_result_digest"],
+                   "content_digest": preparing["collected_digest"]}})
+    signature = signed(projection)
+    # 02O: an admission COMMITTED before the Job input projection changed was
+    # signed with the pre-02O identity of this same manifest; its exact retry
+    # replays rather than colliding.
+    committed = store.operation_record(operation_id)
+    if committed is not None and committed["signature"] != signature:
+        from ..contracts.manifest import legacy_job_input_identity
+        legacy = signed(legacy_job_input_identity(held_manifest))
+        if committed["signature"] == legacy:
+            signature = legacy
 
     def perform(connection):
         root = _row(connection,
@@ -1139,8 +1150,14 @@ def admit_integration_execution(store, control, *, orchestration_id, phase,
         # manifest was never validated at all. `projection` and `exact` are derived before the
         # transact and RIDE THE SIGNATURE, so a retry with a different configured input collides
         # instead of replaying somebody else's answer.
-        if member["input_digest"] != projection \
-                or offer["input_digest"] != projection:
+        # 02O: an execution planned before the Job input projection changed
+        # keeps the identity it was planned and offered under, provided that
+        # identity still names THIS configured manifest.
+        from ..contracts.manifest import names_job_input
+        carried = (member["input_digest"] == offer["input_digest"]
+                   and names_job_input(held_manifest, member["input_digest"]))
+        if not carried and (member["input_digest"] != projection
+                            or offer["input_digest"] != projection):
             _refuse(f"execution {name_value(execution_attempt_id)} is planned with "
                     f"input_digest {name_value(member['input_digest'])} and claimed an offer "
                     f"carrying {name_value(offer['input_digest'])}; the configured manifest's "

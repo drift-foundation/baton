@@ -286,8 +286,16 @@ def _proved(manager, jobs, authority, *, line_id, proposal_id, freshness):
                 f"{name_value(proposal['input_digest'])} and this manager "
                 f"retains no such document, so which Job it belongs to cannot "
                 f"be established")
-    _same("the input digest", job_input_identity(producing),
-          job["input_digest"])
+    named = job_input_identity(producing)
+    if named != job["input_digest"]:
+        # 02O: a Job recorded under the pre-02O projection of this manifest.
+        from ..contracts.manifest import names_job_input
+        try:
+            if names_job_input(producing, job["input_digest"]):
+                named = job["input_digest"]
+        except ContractRefusal:
+            pass        # `_same` below names the disagreement
+    _same("the input digest", named, job["input_digest"])
     _same("the policy digest", proposal["policy_digest"],
           job["policy_digest"])
     return {"accepted": accepted, "assignment": assignment,
