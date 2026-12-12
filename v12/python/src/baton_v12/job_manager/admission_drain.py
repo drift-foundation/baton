@@ -479,6 +479,7 @@ def reconcile_effects(store, control):
 
 
 def begin_effect(store, stage, action):
+    from . import run_replacement
     operands = dict(attempt_id=stage["attempt_id"], job_id=stage["job_id"], action=action)
     suffix = action + ":" + stage["attempt_id"]
     operation = EFFECT_KIND + ":" + suffix
@@ -492,9 +493,11 @@ def begin_effect(store, stage, action):
         operation = EFFECT_KIND + ":" + suffix
     def perform(connection):
         require_execution(store)
+        run_replacement.require_unfenced(connection, stage["job_id"])
         return dict(operands, operation_id=operation, at=store._now())
     # A replay is evidence of an old effect, not permission to start one while stopped.
     require_execution(store)
+    run_replacement.require_unfenced(store._connection, stage["job_id"])
     return store.transact(operation, EFFECT_KIND, job_signature(EFFECT_KIND, operands), perform)
 
 

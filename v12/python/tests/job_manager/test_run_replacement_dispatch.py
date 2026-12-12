@@ -7,7 +7,7 @@ from unittest import TestCase, mock
 from uuid import uuid4
 
 from baton_v12.contracts import ContractRefusal
-from baton_v12.job_manager import run_replacement, successful_done
+from baton_v12.job_manager import admission_drain, episodes, run_replacement, submission, successful_done
 from baton_v12.worker_manager import ControlStore
 from tests.job_manager import test_run_replacement
 
@@ -66,3 +66,68 @@ class Finality(TestCase):
                 self.case.accept(self.case.operands())
         self.assertEqual(run_replacement.reservations(self.store._connection), [])
         self.assertIsNotNone(successful_done.receipt_of(self.store, self.case.prior))
+
+
+class DispatchIntents(TestCase):
+    def setUp(self):
+        self.case = test_run_replacement.Replacement('runTest')
+        self.addCleanup(self.case.doCleanups)
+        self.case.setUp()
+        self.store = self.case.store
+        stage = submission.stages_of(self.store, self.case.prior)[0]
+        self.stage = episodes.attempting(stage, episodes.live_of(self.store, stage['stage_id']))
+
+    def test_replacement_refuses_new_intent_without_journalling_refusal(self):
+        self.case.accept(self.case.operands())
+        before = self.store._connection.execute('SELECT COUNT(*) FROM operations').fetchone()[0]
+        with self.assertRaisesRegex(ContractRefusal, 'fenced by replacement') as raised:
+            admission_drain.begin_effect(self.store, self.stage, 'launch')
+        self.assertFalse(raised.exception.durable)
+        self.assertEqual(self.store._connection.execute('SELECT COUNT(*) FROM operations').fetchone()[0], before)
+        self.assertEqual(admission_drain.pending_effects(self.store), [])
+
+    def test_replacement_wins_immediately_before_intent_commit(self):
+        transact = self.store.transact
+        def interpose(operation, kind, signature, action):
+            if kind == admission_drain.EFFECT_KIND:
+                self.case.accept(self.case.operands())
+            return transact(operation, kind, signature, action)
+        with mock.patch.object(self.store, 'transact', interpose):
+            with self.assertRaisesRegex(ContractRefusal, 'fenced by replacement'):
+                admission_drain.begin_effect(self.store, self.stage, 'dispatch')
+        self.assertEqual(admission_drain.pending_effects(self.store), [])
+
+    def test_unresolved_intent_is_retained_but_replay_cannot_call_again(self):
+        intent = admission_drain.begin_effect(self.store, self.stage, 'launch')
+        before = dict(self.store.operation_record(intent['operation_id']))
+        self.case.accept(self.case.operands())
+        with self.assertRaisesRegex(ContractRefusal, 'fenced by replacement'):
+            admission_drain.begin_effect(self.store, self.stage, 'launch')
+        self.assertEqual(dict(self.store.operation_record(intent['operation_id'])), before)
+        self.assertEqual(admission_drain.pending_effects(self.store), [intent])
+        self.assertEqual(admission_drain.end_effect(self.store, intent), intent)
+        self.assertEqual(admission_drain.end_effect(self.store, intent), intent)
+        self.assertEqual(admission_drain.pending_effects(self.store), [])
+
+    def test_nested_admitted_call_and_settlement_survive_racing_replacement(self):
+        with admission_drain.effect(self.store, self.stage, 'launch'):
+            self.case.accept(self.case.operands())
+            with admission_drain.effect(self.store, self.stage, 'launch'):
+                self.assertEqual(len(admission_drain.pending_effects(self.store)), 1)
+        self.assertEqual(admission_drain.pending_effects(self.store), [])
+        with self.assertRaisesRegex(ContractRefusal, 'fenced by replacement'):
+            admission_drain.begin_effect(self.store, self.stage, 'launch')
+
+    def test_failed_admitted_call_stays_pending_and_other_run_progresses(self):
+        with self.assertRaisesRegex(RuntimeError, 'uncertain'):
+            with admission_drain.effect(self.store, self.stage, 'launch'):
+                self.case.accept(self.case.operands())
+                raise RuntimeError('uncertain external call')
+        pending = admission_drain.pending_effects(self.store)
+        self.assertEqual(len(pending), 1)
+        # This owner takes a stage identity, not a runtime fixture. A separate
+        # Run's journal remains available; no instance-wide stop is synthesized.
+        other = dict(self.stage, job_id=str(uuid4()), attempt_id='other-attempt')
+        with admission_drain.effect(self.store, other, 'launch'):
+            self.assertEqual(len(admission_drain.pending_effects(self.store)), 2)
+        self.assertEqual(admission_drain.pending_effects(self.store), pending)
