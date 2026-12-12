@@ -2014,6 +2014,15 @@ file identity. Incompatible old manager/image pairs MUST refuse explicitly, neve
 fall back to a writable credential. This supersedes Claude's legacy symlink
 realization; Codex's selected seeded-retained behavior below is unchanged.
 
+Owner amendment 2026-12-09 (01K, dedicated Claude worker credential):
+Claude workers MUST support a dedicated long-lived credential source independent
+of interactive host login refreshes. Deliver that source as-is per attempt,
+read-only and never logged. Do not add per-attempt Claude credential refresh
+machinery. Misconfigured dedicated sources MUST refuse before launch. Deterministic
+fixtures prove independence from host credential rotation; live authentication and
+provider-side independence are the owner's check. This narrows "currently selected
+source" above, without changing Claude's mount or retained-context protections.
+
 For a selected seeded-retained provider credential, configure the source once.
 The host manager MUST automatically initialize each Run/worker home once, retain
 provider-refreshed credentials across restart without reading the original

@@ -1081,3 +1081,30 @@ candidate only. The worker gate requires neither Docker nor a frozen distro and
 does not claim a live cache-hit build. The original image probes require a
 separately selected Docker/network image build; do not select the whole module
 or whole engine group in a worker without those prerequisites.
+
+### Dedicated Claude worker credential
+
+`sh v12/python/verify-worker-credential.sh` uses plain worker `python3 -B` and
+up to 16 parallel runner workers. It selects the individual IDs collected from
+the touched `tests.tools.test_user_credentials` module (`tools-pure`) and five
+Claude mount regression IDs (`manager-pure`). No whole group or slow end-to-end
+class is selected. The existing registry is unchanged. This follows the later
+focused-selection instruction in the 01K execution contract; per-group accounting
+lines describe only those selected IDs, not full-group coverage.
+
+The fixture models server revocation while rotating an independent host login,
+using the real source resolver, launch credential preparation and delivery owner.
+It checks unchanged dedicated bytes, separate attempt deliveries, malformed and
+near-expiry refusal before delivery, source privacy, exact selection and legacy
+source compatibility. Mount facts and provider authentication are simulated; no
+live provider, engine, frozen distribution or prepared-interpreter resolver is
+used. The owner owns live authentication and revocation qualification.
+
+The source tests also cover ambiguous registry members before any source read,
+excessively nested JSON refusal, and deliberate operator replacement affecting
+only future attempts while an existing attempt retains its original delivery.
+
+Run on the final candidate only. `BATON_WORKER_CREDENTIAL_SUMMARY` retains the
+JSON ledger, collected/executed IDs, duration, environment and before/after source
+identities. Retain the console log beside them. The gate includes all touched
+module tests, so those need no duplicate run on the same bytes.
