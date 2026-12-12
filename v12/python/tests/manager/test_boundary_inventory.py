@@ -2238,6 +2238,7 @@ HANDOFF_OPERANDS = {
     "intake.py:authorize_cleanup": ("adapter attempt_id govern retention_policy_digest", "intake.py:_authorize_cleanup"),
     "intake.py:finish_removed_cleanup": ("adapter attempt_id govern retention_policy_digest", "intake.py:finish_removed_cleanup"),
     "intake.py:owner_start_cleanup_of": ("attempt_id retention_policy_digest", "intake.py:owner_start_cleanup_of"),
+    "intake.py:owner_start_confirms_removal": ("attempt_id", "intake.py:owner_start_cleanup_of"),
     "intake.py:retain_removal_terminal": ("observation", "intake.py:retain_removal_terminal"),
     "intake.py:settle_ended_attempt": ("adapter attempt_id retire_stopped", "intake.py:settle_ended_attempt"),
     "intake.py:settlement_intent_of": ("attempt_id", "intake.py:settlement_intent_of"),

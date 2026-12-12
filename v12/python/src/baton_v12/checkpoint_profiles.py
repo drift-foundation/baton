@@ -472,6 +472,37 @@ class GitCheckpointProfile:
             self._clean(repository)
         return self._head(repository)
 
+    def retain_unverified_head(self, repository, *, identity, head, checkpoint):
+        """02R: keep a released producer's unverified committed head, then restore the checkpoint.
+
+        The line must be clean and at exactly `head` (or, on a replay after the
+        restoration, at the checkpoint with the retention already present).
+        The head is retained under a reserved reference that is never a
+        published checkpoint; no commit is deleted, but restoring the
+        checkpoint runs `clean -fdx`, so ignored files on the line are
+        removed. Answers the reference, or
+        None when the line is neither shape, leaving it untouched.
+        """
+        repository = _path(repository, "a private line repository")
+        head = check_declared_base(head)
+        reference = checkpoint_ref(identity, 1)
+        self.validate(repository, checkpoint)
+        existing = self._run(["git", "-C", repository, "for-each-ref", "--format=%(objectname)", reference],
+                             "unverified prior retention read").strip()
+        if existing and existing != head:
+            raise ProfileRefusal("unverified prior retention already names another head")
+        # head_of refuses a dirty line: cleanliness is enforced here.
+        current = self.head_of(repository)
+        if current == checkpoint["head"]:
+            return reference if existing else None
+        if current != head:
+            return None
+        self._run(["git", "-C", repository, "merge-base", "--is-ancestor", checkpoint["head"], head],
+                  "unverified prior ancestry")
+        self._run(update_ref_vector(repository, reference, head), "unverified prior retention")
+        self._restored_checkpoint(repository, checkpoint)
+        return reference
+
     def verify_retained_proposal(self, repository, transport, *, base, entry, head):
         """Read a failed turn's transport correspondence, without importing or accepting it."""
         repository = _path(repository, "a private line repository")

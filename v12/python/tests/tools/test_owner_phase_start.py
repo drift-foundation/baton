@@ -1419,6 +1419,127 @@ class OwnerPhaseStart(native.HandoffJobCase):
         receipt = self.select(operation='revoked-after-route')
         self.assertEqual(self.select(operation='revoked-after-route'), receipt)
 
+    def _admitted(self, operation):
+        """02R: an owner Start that must be admitted; a refusal is the defect."""
+        from baton_v12.checkpoint_profiles import ProfileRefusal
+        try:
+            return self.select(operation=operation)
+        except (ContractRefusal, ProfileRefusal) as refusal:
+            self.fail('implementation start-phase refused: ' + str(refusal))
+
+    def _settled_verification_failure_restarts(self, legacy):
+        from baton_v12.worker_manager import intake, review_cycles
+        old, producer, line = self.failed_after_checkpoint()
+        policy = self.composed_document(line_declared_base=self.base)['retention_policy_digest']
+        before = review_cycles._recovery_exclusion(self.control, producer, policy, 'probe')
+        from contextlib import nullcontext
+        with mock.patch.object(intake, '_confirming', side_effect=lambda settled: settled, create=True) if legacy \
+                else nullcontext():
+            self.settle_exact(producer, phase='implementation', operation='settle-failed')
+        proof = intake.owner_start_cleanup_of(self.control, attempt_id=producer)
+        self.assertIsNotNone(proof)
+        self.assertEqual(proof.get('confirms'), None if legacy else 'committed-removal')
+        selected = self._admitted('recover-after-settle')
+        self.assertEqual(selected['recovery_input']['failure']['attempt_id'], producer)
+        # The collapsed answer is the same removal the ordinary release committed.
+        self.assertEqual(selected['recovery_input']['settlement'], before)
+        self.assertEqual(self.select(operation='recover-after-settle'), selected)
+
+    def test_settled_verification_failure_admits_implementation_start(self):
+        self._settled_verification_failure_restarts(legacy=False)
+
+    def test_legacy_settlement_without_marker_admits_implementation_start(self):
+        self._settled_verification_failure_restarts(legacy=True)
+
+    def unable_after_commits(self):
+        """02R live 028: the producer committed work, then declared unable."""
+        import subprocess
+        import claude_agent
+        from baton_v12.job_manager import sweep, scheduler
+        from baton_v12.worker_manager import attempts, review_cycles, frozen_output_of
+        old = self.completed_review('accepted')
+        selected = self.select(operation='second-producer')
+        self.engine.stopped = False
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        attempt = selected['attempt_id']
+        write = self.write_provider_response
+        def unable(cwd, edits):
+            write(cwd, edits)
+            for message in ('first unverified step', 'second unverified step'):
+                with open(os.path.join(cwd, 'notes.txt'), 'a') as notes:
+                    notes.write(message + '\n')
+                for argv in (['add', '--all'], ['-c', 'user.name=fixture', '-c', 'user.email=fixture@invalid',
+                                                 '-c', 'commit.gpgsign=false', 'commit', '--quiet', '--no-verify', '-m', message]):
+                    done = subprocess.run(['git', '-C', cwd, *argv], capture_output=True, timeout=30)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+            channel = claude_agent.worker_response
+            path = Path(channel.ROOT, channel.NAME)
+            response = json.loads(path.read_text())
+            response.update(outcome='unable', body={'category': 'other', 'reason': 'cannot finish', 'step': 'fixture', 'test_ids': []}, attachments=[])
+            path.write_text(json.dumps(response))
+        with mock.patch.object(self, 'write_provider_response', side_effect=unable):
+            self.turn(self.control, 'implementation', attempt, self.mounted(self.ops, 'implementation', attempt),
+                      edits={'harness.py': "print('unverified work')\n"})
+        for _ in range(12):
+            sweep(self.job, self.ops, now=fixtures.NOW)
+        self.assertEqual(frozen_output_of(self.control, attempt)['disposition'], 'unable')
+        self.assertEqual(attempts.attempt_runtime_of(self.control, attempt)['execution_runtime'], 'destroyed')
+        writer = review_cycles.writer_for_attempt(self.control, attempt_id=attempt,
+            generation=attempts.assignment_of(self.control, attempt)['generation'])
+        line = review_cycles.line_of(self.control, writer['line_id'])
+        checkpoint = review_cycles.checkpoint_of(self.control, line['current_checkpoint_id'])
+        self.ops.close()
+        if scheduler.allocation_of(self.job, attempt)['allocation_state'] != 'released':
+            self.settle_exact(attempt, phase='implementation', operation='settle-unable')
+        profile = stage_execution._profile_of(self.composed_document(line_declared_base=self.base), None)
+        head = profile.head_of(line['line_path'])
+        self.assertNotEqual(head, checkpoint['evidence']['head'])
+        return attempt, line, checkpoint, profile, head
+
+    def test_unable_after_commits_restarts_implementation_at_checkpoint(self):
+        import subprocess
+        attempt, line, checkpoint, profile, head = self.unable_after_commits()
+        selected = self._admitted('restart-after-unable')
+        self.assertNotIn('recovery_input', selected)
+        self.assertEqual(profile.head_of(line['line_path']), checkpoint['evidence']['head'])
+        profile.validate(line['line_path'], checkpoint['evidence'], current=True)
+        reference = 'refs/baton/checkpoints/prior-' + attempt + '/1'
+        held = subprocess.run(['git', '-C', line['line_path'], 'rev-parse', '--verify', reference + '^{commit}'],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(held.stdout.strip(), head)
+        self.assertEqual(self.select(operation='restart-after-unable'), selected)
+
+    def test_unable_after_commits_mismatched_or_dirty_line_still_refuses(self):
+        import subprocess
+        from baton_v12.checkpoint_profiles import ProfileRefusal
+        attempt, line, checkpoint, profile, head = self.unable_after_commits()
+        reference = 'refs/baton/checkpoints/prior-' + attempt + '/1'
+        def git(*argv):
+            done = subprocess.run(['git', '-C', line['line_path'], *argv], capture_output=True, text=True, timeout=30)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return done.stdout.strip()
+        dirty = Path(line['line_path'], 'scratch.txt')
+        dirty.write_text('uncommitted')
+        with self.assertRaises((ContractRefusal, ProfileRefusal)):
+            self.select(operation='unable-negatives')
+        dirty.unlink()
+        self.assertEqual(profile.head_of(line['line_path']), head)
+        git('reset', '--quiet', '--soft', 'HEAD~1')
+        git('-c', 'user.name=fixture', '-c', 'user.email=fixture@invalid', '-c', 'commit.gpgsign=false',
+            'commit', '--quiet', '--no-verify', '--allow-empty', '-m', 'foreign head')
+        moved = profile.head_of(line['line_path'])
+        self.assertNotEqual(moved, head)
+        with self.assertRaises((ContractRefusal, ProfileRefusal)):
+            self.select(operation='unable-negatives')
+        self.assertEqual(profile.head_of(line['line_path']), moved)
+        self.assertEqual(git('for-each-ref', reference), '')
+        # The exact sealed head is still admitted once restored.
+        git('reset', '--quiet', '--hard', head)
+        self._admitted('unable-negatives')
+        self.assertEqual(profile.head_of(line['line_path']), checkpoint['evidence']['head'])
+        self.assertEqual(git('rev-parse', reference), head)
+
     def test_failed_input_restart_cuts_converge_on_one_successor(self):
         from baton_v12.job_manager import owner_phase_start
         from baton_v12.worker_manager import implementation_recovery
@@ -3170,3 +3291,38 @@ class PrelaunchDone(design_fixture.DedicatedDesignCase):
         with mock.patch.object(attempts, 'attempt_runtime_of', side_effect=lambda store, identity: None if identity == held.attempt_id else runtime_read(store, identity)):
             with self.assertRaises(ContractRefusal):
                 self.mark_done(str(uuid4()))
+
+
+class RecoveryExclusionFamilies(unittest.TestCase):
+    """02R: an owner-start settlement that confirms an existing removal is not a second one."""
+
+    def exclusion(self, **families):
+        from baton_v12.worker_manager import attempts, deadlines, intake, review_cycles
+        readers = dict(abandoned='abandonment_cleanup_of', ordinary='cleanup_of', **{'owner-start': 'owner_start_cleanup_of'})
+        with mock.patch.object(attempts, 'attempt_runtime_of', return_value={'execution_runtime': 'destroyed', 'cleanup': 'retained'}), \
+                mock.patch.object(deadlines, 'deadline_cleanup_of', return_value=families.get('deadline')):
+            with mock.patch.multiple(intake, **{name: mock.Mock(return_value=families.get(family)) for family, name in readers.items()}):
+                return review_cycles._recovery_exclusion(object(), 'attempt-a', 'sha256:' + '0' * 64, 'probe')
+
+    def test_confirming_owner_start_collapses_onto_the_one_removal(self):
+        from baton_v12.contracts import digest
+        ordinary = {'operation': 'runtime.destroy:attempt-a'}
+        confirming = {'cleanup': 'retained', 'state': 'absent', 'kept': [], 'directory_custody': None,
+                      'why': 'owner settlement of an already removed execution'}
+        alone = digest({'family': 'ordinary', 'proof': ordinary})
+        self.assertEqual(self.exclusion(ordinary=ordinary), alone)
+        for name, record in (('marked', dict(confirming, confirms='committed-removal')), ('legacy', confirming)):
+            with self.subTest(name):
+                try:
+                    self.assertEqual(self.exclusion(ordinary=ordinary, **{'owner-start': record}), alone)
+                except ContractRefusal as refusal:
+                    self.fail('confirming owner-start was counted as a second removal: ' + str(refusal))
+        # An owner-start record alone remains the single proof.
+        self.assertEqual(self.exclusion(**{'owner-start': confirming}), digest({'family': 'owner-start', 'proof': confirming}))
+        # Two genuinely independent removals still refuse.
+        independent = dict(confirming, why='owner retained ended execution')
+        for others in ({'ordinary': ordinary, 'abandoned': {'operation': 'abandon'}},
+                       {'ordinary': ordinary, 'owner-start': independent},
+                       {'ordinary': ordinary, 'abandoned': {'operation': 'abandon'}, 'owner-start': confirming}):
+            with self.subTest(sorted(others)), self.assertRaisesRegex(ContractRefusal, 'exactly one is required'):
+                self.exclusion(**others)

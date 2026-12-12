@@ -70,6 +70,55 @@ def reviewable(store, line):
         refuse('review cannot reuse a historical checkpoint after an unpublished writer')
 
 
+def _retain_unverified_prior(store, line, checkpoint, selection, profile, retention_policy_digest):
+    """02R: retain a released producer's committed but unverified head, then
+    return the line to its checkpoint.
+
+    A producer that committed and then declared itself unable leaves the line
+    at its own sealed proposal head. That head is not a checkpoint and is not
+    verified, so it is never frozen as one; it is kept reachable under a
+    durable reserved reference and offered as non-verified prior work while
+    the line goes back to the checkpoint the next writer is granted on. Any
+    other mismatch (another head, a dirty tree, a live or unsettled writer)
+    answers None and the checkpoint validation refuses exactly as before.
+    """
+    from ..integration import driver
+    from . import frozen_output_of, load_manifest
+    latest = store._connection.execute('SELECT writer_id FROM line_writers WHERE line_id=? ORDER BY rowid DESC LIMIT 1', (line['line_id'],)).fetchone()
+    if latest is None or latest['writer_id'] == checkpoint['writer_id']:
+        return None
+    writer = review_cycles.writer_of(store, latest['writer_id'])
+    original = writer['runtime_attempt_id']
+    if (writer['state'] != 'revoked' or writer['based_checkpoint_id'] != line['current_checkpoint_id']
+            or original not in [one['attempt_id'] for one in selection['prior'].values()]):
+        return None
+    from . import failure_cause
+    # A declared verification failure is recovered as implementation input
+    # (`implementation_recovery`), never rewound here.
+    declaration = failure_cause.declaration_of(failure_cause.attempt_failure_cause_of(store, original))
+    if declaration is not None and failure_cause.decode(declaration['declared_ending']) == (True, 'verification-failed'):
+        return None
+    frozen = frozen_output_of(store, original)
+    receipt = intake.intake_receipt_of(store, original)
+    if frozen is None or receipt is None or receipt['custody'] != 'accepted':
+        return None
+    manifest = load_manifest(store, frozen['manifest_digest'], 'resultManifest')
+    claims = [one for one in manifest['outputs'] if driver.CLAIM_NAMESPACE in one.get('result_metadata', {})]
+    if len(claims) != 1:
+        return None
+    claim = driver._claim_of(claims[0])
+    if claim['base'] != line['declared_base']:
+        return None
+    # Positive runtime absence of the producer before any write to its line.
+    review_cycles._recovery_exclusion(store, original, retention_policy_digest, 'unverified prior work')
+    retained = profile.retain_unverified_head(line['line_path'], identity='prior-' + original, head=claim['head'],
+                                              checkpoint=checkpoint['evidence'])
+    if retained is None:
+        return None
+    return dict(attempt_id=original, head=claim['head'], base=claim['base'], reference=retained, restored='checkpoint restored with clean -fdx; ignored files removed',
+                verified=False, eligibility='non-verified-prior-work')
+
+
 def prepare(store, *, selection, profile, retention_policy_digest, recovery=None):
     _upgrade_verdicts(store)
     kind = 'review-line.owner-start'
@@ -133,11 +182,14 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
         refuse('review requires a verified published checkpoint')
     if not (failed_review and line['state'] == 'reviewing') and line['state'] not in ('idle', 'correction-ready', 'review-ready', 'rejected', 'held', 'accepted'):
         refuse('the retained line is not available for the selected phase')
+    prior_work = None
     if recovery is not None:
         if recovery['line_id'] != line['line_id'] or recovery['attempt_id'] != selection['attempt_id']:
             refuse('recovered input belongs to another line or successor')
         profile.validate_recovery_input(line['line_path'], recovery['evidence'], residue=recovery['protocol_residue'])
     elif checkpoint is not None:
+        if phase == 'implementation':
+            prior_work = _retain_unverified_prior(store, line, checkpoint, selection, profile, retention_policy_digest)
         profile.validate(line['line_path'], checkpoint['evidence'], current=True)
     before = line['state']
     target = ('review-ready' if phase in ('review', 'design-review') else 'correction-ready' if checkpoint else 'idle')
@@ -155,7 +207,10 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
                 refuse('the failed design reviewer no longer owns this attachment')
         connection.execute('DELETE FROM integration_eligibility WHERE line_id=?', (line['line_id'],))
         connection.execute('UPDATE review_lines SET state=? WHERE line_id=?', (target, line['line_id']))
-        return {'line_id': line['line_id'], 'checkpoint_id': line['current_checkpoint_id'], 'state': target, 'attempt_id': selection['attempt_id'], 'phase': phase}
+        answer = {'line_id': line['line_id'], 'checkpoint_id': line['current_checkpoint_id'], 'state': target, 'attempt_id': selection['attempt_id'], 'phase': phase}
+        if prior_work is not None:
+            answer['prior_work'] = prior_work
+        return answer
     return store.transact(operation, kind, signature, act)
 
 
