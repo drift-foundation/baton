@@ -349,6 +349,16 @@ class Store:
     # -- connection ----------------------------------------------------------
 
     def close(self):
+        # 02L D-ai: a writer folds its WAL before it leaves, so a reader that
+        # closes last cannot strand committed frames in `-wal` (see the Job
+        # store's `close`). Best effort; it never replaces the close.
+        if not self._readonly:
+            try:
+                if not self._db.in_transaction:
+                    self._db.execute("PRAGMA busy_timeout = 1000")
+                    self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            except sqlite3.Error:
+                pass
         self._db.close()
 
     @property

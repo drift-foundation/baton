@@ -46,6 +46,18 @@ from .schema import SCHEMA, SCHEMA_VERSION, STORE_KIND, check_authority
 __all__ = ["JobStore", "job_signature"]
 
 _BUSY_TIMEOUT_MS = 5000
+
+
+def fold_wal(connection, *, wait_ms=1000):
+    """Checkpoint and truncate a writable connection's WAL; never raises."""
+    try:
+        if connection.in_transaction:
+            return None
+        connection.execute(f"PRAGMA busy_timeout = {int(wait_ms)}")
+        return tuple(connection.execute(
+            "PRAGMA wal_checkpoint(TRUNCATE)").fetchone())
+    except sqlite3.Error:
+        return None
 _SQLITE_BUSY = 5
 _SQLITE_LOCKED = 6
 _META_STORE_KIND = "store_kind"
@@ -237,6 +249,7 @@ class JobStore:
             cls._request_wal(connection)
             store = cls(connection, authority_uuid=authority_uuid,
                         incarnation=incarnation, clock=clock)
+            store._writable = True
             # Proved after the store exists and INSIDE this handler, so a
             # clock that cannot stamp a row is found at open rather than at
             # the first journalled act -- and the connection is still closed.
@@ -588,6 +601,14 @@ class JobStore:
             f"versions. Nothing was changed")
 
     def close(self):
+        # 02L D-ai: A WRITER FOLDS ITS WAL BEFORE IT LEAVES. SQLite removes the
+        # `-wal` only when the LAST connection to close is a writer; a status
+        # or TUI reader still open at that moment (`mode=ro` cannot checkpoint)
+        # leaves every frame behind, and an offline conversion then finds a
+        # nonempty journal. Best effort: a busy reader or a failure here never
+        # replaces the close, and nothing committed is lost either way.
+        if getattr(self, "_writable", False):
+            fold_wal(self._connection)
         self._connection.close()
 
     def __enter__(self):

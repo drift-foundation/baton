@@ -101,9 +101,10 @@ submission but cannot create a new unassociated Job.
 
 ## Forward-only format conversion
 
-The current formats are Authority 9 and Job store 18. Existing-format conversion
-is explicit and stopped; ordinary store opening never migrates data. Preserve the
-old engine's settled status, stores, sidecars and conversion evidence.
+The current formats are Authority 10 and Job store 19 (01L S1 Run history and
+admission lineage). Existing-format conversion is explicit and stopped;
+ordinary store opening never migrates data. Preserve the old engine's settled
+status, stores, sidecars and conversion evidence.
 
 Run this sequence as the instance service owner. Stop the old stack and all
 external API writers, then obtain the old build's complete settled status.
@@ -122,28 +123,43 @@ Use the new build for conversion, in Authority-then-Job-store order:
 /instance/distro/baton-v12-stack start --instance /instance/instance.json
 ```
 
-Proceed only when each command succeeds. The 17-to-18 converter copies and
-verifies historical rows and rowids, derives historical MANUAL lineage only
-from committed create receipts, preserves access metadata and uses verified
-atomic cutover. It retains the source as schema 17. The prior 16-to-17 converter
-is retained in `python/release-records/job-store-conversion-16-17.py`; it is not
-a runtime fallback.
+Proceed only when each command succeeds. Authority 9-to-10 conversion must run
+first: it derives Run history from the retained schema-18 Job store's owner
+receipts and refuses a Job store that is already schema 19. Job store 18-to-19
+then adds reconciled admission lineage. Both copy and verify every historical
+row and rowid, preserve access metadata and use verified atomic cutover; the
+sources are retained as `authority.sqlite3.schema-9` and
+`jobs.sqlite3.schema-18`. Older converters (Authority 7-to-9, Job store
+16-to-17 in `python/release-records/job-store-conversion-16-17.py`) are
+historical steps, not runtime fallbacks.
 
-Authority conversion carries production schema 7 to 9. Stop the old stack and
-all external API writers first; retain its complete settled status for the Job
-conversion. The commands hold the stack admission lock and a SQLite writer
-reservation, refuse live/unknown supervisor ownership and nonempty journals,
-and bind the explicit selector and Authority UUID. The old build’s complete
-settled status must postdate the last Authority write and show no unresolved
-runtime or preparation; its exact bytes remain bound through cutover. Conversion records and the
-original `authority.sqlite3.schema-7` remain beside the store. Each step can be
-repeated after interruption; changed source, access or converted bytes refuse.
-Verify checks every historical row and rowid, current schema, integrity and the
-new Authority reader. Cutover atomically replaces the store only after verification.
-The retained original is evidence, not a downgrade path. No execution-account
-privilege is added. After Authority cutover, run Job-store 17-to-18 convert,
-verify and cutover with the retained old-build status, then upgrade-runtime and
-start. Never start between the two conversions.
+When the worker images are unchanged, run `upgrade-runtime` WITHOUT
+`--worker-images` after conversion: the old build cannot read the converted
+stores, so nothing that needs the old runtime may run once cutover is done.
+Never start between the two conversions.
+
+A clean `stop` can still leave a nonempty `-wal` beside a store (a status or
+TUI reader that closed after the manager, or a manager killed after the stop
+grace). `authority-store convert` (for the Authority and the Run store it
+reads) and `job-store convert` fold such a WAL themselves, under the stack
+admission lock and only after proving no supervisor is live: a SQLite TRUNCATE
+checkpoint that must complete fully and leave the WAL empty. No committed
+frame is lost; the WAL size and digests before and the checkpoint result are
+kept in the conversion record and in `<store>.wal-checkpoints.jsonl`. If a
+process still has the store open, convert refuses and names it (`pid N (comm)`,
+as far as `/proc` shows this user); close it and rerun. A nonempty rollback
+`-journal` is still refused for investigation.
+
+The commands hold the stack admission lock and a SQLite writer reservation,
+refuse live/unknown supervisor ownership, symlinks and Authority UUID mismatch,
+and bind the explicit selector. The old build's complete settled status must
+postdate the last store write and show no unresolved runtime or preparation;
+its exact bytes remain bound through cutover. Each step can be repeated after
+interruption, including after a convert that already folded a WAL; changed
+source, access or converted bytes refuse. Verify checks every historical row
+and rowid, current schema, integrity and the new reader. Cutover atomically
+replaces the store only after verification. The retained original is evidence,
+not a downgrade path. No execution-account privilege is added.
 
 The packet composer accepts these same fields as `compose.admission` in its
 owner selections (including installed `next_run` slot selections). It copies
