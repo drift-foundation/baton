@@ -401,6 +401,10 @@ class NoPublicOperationTakesInternalState(unittest.TestCase):
     # deriving "is this an operand" from a name is the guessing this case exists
     # to stop -- and an entry here is a claim somebody has to make deliberately.
     OPERANDS = {
+        # 02U (owner ruling 2026-12-12): the owner's typed absence
+        # confirmation, bound to the exact runtime id and the preview digest
+        # the owner approved; it is the operator's act, not internal state.
+        "confirmation",
         # The status materializer selects the complete instance or the Job's
         # related attempt set; this is read scope, not traversal bookkeeping.
         "all_records",

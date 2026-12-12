@@ -93,8 +93,17 @@ def select(store, operands):
     if allocation is None or any(allocation[key] != stage[key] for key in ('stage_id', 'episode')):
         refuse('settlement has no exact allocation')
     if allocation['allocation_state'] == 'recovery-required':
-        refuse('settlement cannot discharge a recovery-required allocation')
+        refuse(_recovery_required(operands))
     return stage, allocation
+
+
+def _recovery_required(operands):
+    # 02U: name the supported owner recovery, derived from the same operands.
+    return (f"settlement cannot discharge a recovery-required allocation (runtime state is "
+            f"UNCERTAIN: check the host); with the manager "
+            f"stopped, run manager settlement-preview --job {operands['job_id']} --attempt "
+            f"{operands['attempt_id']}, then manager settlement-remove with the previewed "
+            f"--digest and a --reason, then retry this settlement")
 
 
 def settle(store, control, operations, operands, actor, binding):
@@ -125,7 +134,7 @@ def settle(store, control, operations, operands, actor, binding):
         refuse('settlement requires committed custody and exact returned token before capacity release')
     current = scheduler.allocation_of(store, stage['attempt_id'])
     if current['allocation_state'] == 'recovery-required':
-        refuse('settlement cannot discharge a recovery-required allocation')
+        refuse(_recovery_required(operands))
     review_cycles.end_retained_review(control, attempt_id=stage['attempt_id'])
     assignment = runtime['assignment']
     expected = attempts.assignment_of(control, stage['attempt_id'])

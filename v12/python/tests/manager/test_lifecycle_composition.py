@@ -1284,11 +1284,11 @@ class Composition(Lifecycle):
         # AND THE IDENTITY IS NOT ERASED. Whatever the runtime turned out to
         # be, which runtime this attempt HAD is a fact the row keeps.
         self.assertEqual(row["runtime_id"], runtime_id)
-        # THE TRANSITION MAP'S OWN RULE IS UNCHANGED and still says why the
-        # two answers are not interchangeable: `uncertain` may never become
-        # `destroyed`, because destruction is a fact about the world and a
-        # failure to look is not one. What changed is that this case is no
-        # longer a failure to look.
+        # THE TRANSITION MAP'S OWN RULE IS UNCHANGED: `uncertain` never
+        # becomes `destroyed` through the table, because a failure to look is
+        # not a fact about the world. Owner ruling 2026-12-12 (Work 02U): only
+        # the owner's explicit, digest-bound confirmation of a by-id absence
+        # (`attempts.confirm_owner_absence`) records that move.
         self.assertNotIn("destroyed",
                          TRANSITIONS["execution_runtime"]["uncertain"])
 

@@ -1228,8 +1228,12 @@ class OwnerPhaseStart(native.HandoffJobCase):
                 credential_provider=lambda *_: self.secret, clock=lambda: fixtures.NOW, checkout=self.checkout)
         with mock.patch.object(stopped_settlement, '_composed', side_effect=compose):
             out = io.StringIO()
+            self.assertEqual(job_manager.main(['settlement-preview', '--instance', self.places['instance'], '--job', 'job-a',
+                '--attempt', original], clock=lambda: fixtures.NOW, stream=out), 0, out.getvalue())
+            previewed = json.loads(out.getvalue())
+            out = io.StringIO()
             self.assertEqual(job_manager.main(['settlement-remove', '--instance', self.places['instance'], '--job', 'job-a',
-                '--stage', 'job-a/implementation', '--episode', '1', '--reason', 'settled publication output fault'],
+                '--attempt', original, '--digest', previewed['digest'], '--reason', 'settled publication output fault'],
                 clock=lambda: fixtures.NOW, stream=out), 0, out.getvalue())
         self.reconnect()
         for _ in range(3):

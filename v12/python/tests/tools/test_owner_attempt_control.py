@@ -417,9 +417,12 @@ class DesignSettlement(OwnerAttemptControlCase):
         self.engine.stopped = True
         self.worker_of(held.composed, 'design').refresh_runtime(stage)
         held.composed.close()
+        preview = self.owner_cli(['settlement-preview', '--instance', self.places['instance'],
+                                  '--job', self.job_id, '--attempt', attempt, '--phase', 'design'])
+        self.assertEqual(preview['plan']['action'], 'remove-stopped-runtime')
         removal = self.owner_cli(['settlement-remove', '--instance', self.places['instance'],
-                                  '--job', self.job_id, '--stage', self.job_id + '/design',
-                                  '--episode', '1', '--reason', 'owner kill mid-write'])
+                                  '--job', self.job_id, '--attempt', attempt, '--digest', preview['digest'],
+                                  '--reason', 'owner kill mid-write'])
         self.assertTrue(removal['removed'])
         self.assertEqual(removal['attempt_id'], attempt)
         self.assertEqual(removal['after']['execution_runtime'], 'destroyed')
@@ -444,3 +447,259 @@ class DesignSettlement(OwnerAttemptControlCase):
         self.assertEqual(scheduler.allocation_of(held.job, held.attempt_id), producer)
         self.assertEqual(self.settle(held.review, phase='design-review', operation='settle-dr'),
                          receipt)
+
+
+class EngineRuntimeLoss(OwnerAttemptControlCase):
+    """02U (recovery audit G3): the engine loses the runtime.
+
+    Reconciliation could not describe the exact container, so its record is
+    `uncertain` and the allocation `recovery-required`; `settle-attempt` and
+    `start-phase` correctly refuse. The owner recovers with supported commands
+    that take the Job and attempt directly: `settlement-preview` derives the
+    removal from recorded state and returns a digest, `settlement-remove`
+    requires that digest. Engine and provider are deterministic simulations at
+    their normal boundaries; stores, Authority and CLI are real.
+    """
+
+    def outage(self):
+        original = type(self.engine).__call__
+        def failing(engine, argv, **kwargs):
+            if argv[1] == 'inspect':
+                return engine.answer(status=1, stderr='simulated engine outage')
+            return original(engine, argv, **kwargs)
+        return mock.patch.object(type(self.engine), '__call__', failing)
+
+    def lost(self):
+        from baton_v12.worker_manager import attempts
+        from tools import single_worker
+        held = self.ready(self.started_design())
+        self.enterContext(mock.patch.object(single_worker, 'effective_engine_run', return_value=self.engine))
+        held.stage = dict(episodes.live_of(held.job, self.job_id + '/design'),
+                          job_id=self.job_id, stage_id=self.job_id + '/design', kind='design')
+        with self.outage():
+            try:
+                self.worker_of(held.composed, 'design').refresh_runtime(held.stage)
+            except ContractRefusal:
+                pass
+            for _ in range(3):
+                sweep(held.job, held.composed, now=fixtures.NOW)
+        held.composed.close()
+        self.assertEqual(attempts.attempt_runtime_of(held.control, held.attempt_id)['execution_runtime'],
+                         'uncertain')
+        self.assertEqual(scheduler.allocation_of(held.job, held.attempt_id)['allocation_state'],
+                         'recovery-required')
+        held.runtime_id = attempts.attempt_runtime_of(held.control, held.attempt_id)['runtime_id']
+        return held
+
+    def cli(self, argv):
+        """Exit code and answer; a usage refusal is a code, not an error."""
+        try:
+            return 0, self.owner_cli(argv)
+        except SystemExit as exited:
+            return exited.code, None
+
+    def refused(self, argv, pattern):
+        try:
+            self.owner_cli(argv)
+        except ContractRefusal as refusal:
+            self.assertRegex(str(refusal), pattern)
+            return str(refusal)
+        except SystemExit as exited:
+            self.fail(f'{argv[0]} refused its usage (exit {exited.code}), not the state')
+        self.fail(f'{argv[0]} was not refused')
+
+    def preview_argv(self, held):
+        return ['settlement-preview', '--instance', self.places['instance'], '--job', self.job_id,
+                '--attempt', held.attempt_id, '--phase', 'design']
+
+    def remove_argv(self, held, digest, reason='engine lost the runtime'):
+        return ['settlement-remove', '--instance', self.places['instance'], '--job', self.job_id,
+                '--attempt', held.attempt_id, '--digest', digest, '--reason', reason]
+
+    def effects(self, held):
+        return [vector for vector in self.engine.vectors
+                if vector[1] in ('stop', 'kill', 'rm') and held.runtime_id in vector]
+
+    def test_lost_runtime_recovers_through_preview_digest_removal_settlement_and_start(self):
+        from baton_v12.worker_manager import attempts
+        held = self.lost()
+        attempt = held.attempt_id
+        # Settlement and Start refuse, and settlement names the supported recovery.
+        self.refused(['settle-attempt', '--instance', self.places['instance'], '--job', self.job_id,
+                      '--phase', 'design', '--attempt', attempt, '--operation', 'settle-lost'],
+                     'recovery-required.*settlement-preview --job ' + self.job_id + ' --attempt ' + attempt)
+        # The engine answers again: the exact container is exited.
+        self.engine.stopped = True
+        before = (scheduler.allocation_rows(held.job), attempts.attempt_runtime_of(held.control, attempt))
+        code, preview = self.cli(self.preview_argv(held))
+        self.assertEqual(code, 0)
+        plan = preview['plan']
+        self.assertEqual((plan['job_id'], plan['attempt_id'], plan['stage_id'], plan['episode'], plan['phase']),
+                         (self.job_id, attempt, self.job_id + '/design', 1, 'design'))
+        self.assertEqual((plan['runtime_id'], plan['recorded']['execution_runtime'], plan['observed'],
+                          plan['allocation_state'], plan['action']),
+                         (held.runtime_id, 'uncertain', 'quiescent', 'recovery-required',
+                          'record-stopped-then-remove'))
+        self.assertIsNone(plan['refusal'])
+        self.assertTrue(preview['digest'].startswith('sha256:'))
+        self.assertEqual(preview['command'][:2], ['manager', 'settlement-remove'])
+        self.assertIn(preview['digest'], preview['command'])
+        # The preview is read-only and deterministic.
+        self.assertEqual((scheduler.allocation_rows(held.job), attempts.attempt_runtime_of(held.control, attempt)),
+                         before)
+        self.assertEqual(self.effects(held), [])
+        self.assertEqual(self.cli(self.preview_argv(held)), (0, preview))
+        code, removal = self.cli(self.remove_argv(held, preview['digest']))
+        self.assertEqual(code, 0)
+        self.assertTrue(removal['removed'], removal)
+        self.assertEqual(removal['before'], {'execution_runtime': 'uncertain', 'cleanup': 'pending'})
+        self.assertEqual(removal['after'], {'execution_runtime': 'destroyed', 'cleanup': 'retained'})
+        self.assertEqual(removal['allocation_state'], 'released')
+        self.assertEqual(scheduler.allocation_of(held.job, attempt)['allocation_state'], 'released')
+        # Replay: the identical command answers the committed removal, no new effect.
+        effects = list(self.engine.vectors)
+        self.assertEqual(self.cli(self.remove_argv(held, preview['digest'])), (0, removal))
+        self.assertEqual(self.engine.vectors, effects)
+        # Then the ordinary owner flow, as for any ended attempt.
+        receipt = self.settle(attempt, operation='settle-after-loss')
+        self.assertEqual(receipt['attempt_id'], attempt)
+        selected = self.owner_cli(['start-phase', '--instance', self.places['instance'],
+                                   '--job', self.job_id, '--phase', 'design', '--operation', 'retry-after-loss'])
+        self.assertEqual(episodes.live_of(held.job, self.job_id + '/design')['episode'], 2)
+        self.assertNotEqual(selected['opened'][self.job_id + '/design']['attempt_id'], attempt)
+
+    def test_a_stale_or_foreign_digest_removes_nothing(self):
+        from baton_v12.worker_manager import attempts
+        held = self.lost()
+        self.engine.stopped = True
+        code, preview = self.cli(self.preview_argv(held))
+        self.assertEqual(code, 0)
+        rows = scheduler.allocation_rows(held.job)
+        recorded = attempts.attempt_runtime_of(held.control, held.attempt_id)
+        self.refused(self.remove_argv(held, 'sha256:' + '0' * 64), 'stale settlement preview')
+        # The engine's answer changes after the preview: the digest is stale.
+        self.engine.__dict__.setdefault('gone', set()).add(held.runtime_id)
+        self.refused(self.remove_argv(held, preview['digest']), 'stale settlement preview.*confirm-absent-then-discharge')
+        self.assertEqual(self.effects(held), [])
+        self.assertEqual(scheduler.allocation_rows(held.job), rows)
+        self.assertEqual(attempts.attempt_runtime_of(held.control, held.attempt_id), recorded)
+
+    def test_a_live_or_unobservable_runtime_refuses_by_name(self):
+        from baton_v12.worker_manager import attempts
+        held = self.lost()
+        rows = scheduler.allocation_rows(held.job)
+        recorded = attempts.attempt_runtime_of(held.control, held.attempt_id)
+        # The engine answers again and the exact container is still running.
+        self.refused(self.preview_argv(held), 'is running: removal is not a way to stop work')
+        self.refused(self.remove_argv(held, 'sha256:' + '1' * 64), 'stale settlement preview.*is running')
+        with self.outage():
+            self.refused(self.preview_argv(held), 'UNCERTAIN.*sudo docker inspect ' + held.runtime_id
+                         + '.*settlement-preview --instance .* --job ' + self.job_id + ' --attempt ' + held.attempt_id)
+        self.assertEqual(self.effects(held), [])
+        self.assertEqual(scheduler.allocation_rows(held.job), rows)
+        self.assertEqual(attempts.attempt_runtime_of(held.control, held.attempt_id), recorded)
+
+    def gone(self, held):
+        self.engine.__dict__.setdefault('gone', set()).add(held.runtime_id)
+
+    def test_a_container_the_engine_lost_entirely_is_confirmed_absent_and_discharged(self):
+        from baton_v12.worker_manager import attempts
+        held = self.lost()
+        attempt = held.attempt_id
+        # Owner ruling 2026-12-12: the engine answers, by this exact id, that
+        # the container does not exist. Not a dead end -- but ordinary manager
+        # reconciliation never discharges it: only the owner's command does.
+        self.gone(held)
+        self.reconnected(held)
+        self.worker_of(held.composed, 'design').refresh_runtime(held.stage)
+        for _ in range(3):
+            sweep(held.job, held.composed, now=fixtures.NOW)
+        held.composed.close()
+        self.assertEqual(attempts.attempt_runtime_of(held.control, attempt)['execution_runtime'], 'uncertain')
+        self.assertEqual(scheduler.allocation_of(held.job, attempt)['allocation_state'], 'recovery-required')
+        self.assertEqual(self.effects(held), [])
+        code, preview = self.cli(self.preview_argv(held))
+        self.assertEqual(code, 0)
+        plan = preview['plan']
+        self.assertEqual((plan['recorded']['execution_runtime'], plan['observed'], plan['state'], plan['action']),
+                         ('uncertain', 'absent', 'UNCERTAIN', 'confirm-absent-then-discharge'))
+        self.assertIn(preview['digest'], preview['command'])
+        code, removal = self.cli(self.remove_argv(held, preview['digest']))
+        self.assertEqual(code, 0)
+        self.assertTrue(removal['removed'], removal)
+        self.assertEqual(removal['after'], {'execution_runtime': 'destroyed', 'cleanup': 'retained'})
+        self.assertEqual(scheduler.allocation_of(held.job, attempt)['allocation_state'], 'released')
+        self.assertEqual(attempts.attempt_runtime_of(held.control, attempt)['runtime_id'], held.runtime_id)
+        # Replay with a different reason answers the committed removal.
+        effects = list(self.engine.vectors)
+        self.assertEqual(self.cli(self.remove_argv(held, preview['digest'], reason='another reason')), (0, removal))
+        self.assertEqual(self.engine.vectors, effects)
+        self.assertEqual(self.settle(attempt, operation='settle-after-absent')['attempt_id'], attempt)
+        self.owner_cli(['start-phase', '--instance', self.places['instance'],
+                        '--job', self.job_id, '--phase', 'design', '--operation', 'retry-after-absent'])
+        self.assertEqual(episodes.live_of(held.job, self.job_id + '/design')['episode'], 2)
+
+    def test_an_empty_listing_without_a_by_id_answer_is_not_absence(self):
+        from baton_v12.worker_manager import attempts
+        held = self.lost()
+        rows = scheduler.allocation_rows(held.job)
+        recorded = attempts.attempt_runtime_of(held.control, held.attempt_id)
+        original = type(self.engine).__call__
+        def listing_only(engine, argv, **kwargs):
+            if argv[1] == 'ps':
+                return engine.answer(stdout='')
+            if argv[1] == 'inspect':
+                return engine.answer(status=1, stderr='Error: unexpected engine answer')
+            return original(engine, argv, **kwargs)
+        with mock.patch.object(type(self.engine), '__call__', listing_only):
+            self.refused(self.preview_argv(held), 'UNCERTAIN.*cannot describe')
+            self.refused(self.remove_argv(held, 'sha256:' + '2' * 64), 'stale settlement preview.*UNCERTAIN')
+        self.assertEqual(self.effects(held), [])
+        self.assertEqual(scheduler.allocation_rows(held.job), rows)
+        self.assertEqual(attempts.attempt_runtime_of(held.control, held.attempt_id), recorded)
+
+    def test_absence_is_asked_again_under_the_guard(self):
+        from baton_v12.worker_manager import attempts
+        held = self.lost()
+        self.gone(held)
+        code, preview = self.cli(self.preview_argv(held))
+        self.assertEqual(code, 0)
+        recorded = attempts.attempt_runtime_of(held.control, held.attempt_id)
+        from tools import stopped_settlement
+        real = attempts._observed
+        calls = []
+        def second_differs(adapter, runtime_id, **kw):
+            calls.append(runtime_id)
+            if len(calls) >= 3:     # preview inside remove twice, then under the guard
+                return 'uncertain', 'uncertain', 'simulated unanswered engine'
+            return real(adapter, runtime_id, **kw)
+        with mock.patch.object(attempts, '_observed', side_effect=second_differs):
+            self.refused(self.remove_argv(held, preview['digest']), 'UNCERTAIN.*now answers uncertain')
+        self.assertEqual(attempts.attempt_runtime_of(held.control, held.attempt_id), recorded)
+        self.assertEqual(scheduler.allocation_of(held.job, held.attempt_id)['allocation_state'], 'recovery-required')
+
+    def test_a_removal_cut_after_its_intent_finishes_on_the_identical_command(self):
+        from baton_v12.worker_manager import intake
+        held = self.lost()
+        self.engine.stopped = True
+        code, preview = self.cli(self.preview_argv(held))
+        self.assertEqual(code, 0)
+        with mock.patch.object(intake, 'abandon_attempt', side_effect=RuntimeError('cut after intent')):
+            with self.assertRaisesRegex(RuntimeError, 'cut after intent'):
+                self.owner_cli(self.remove_argv(held, preview['digest']))
+        code, removal = self.cli(self.remove_argv(held, preview['digest']))
+        self.assertEqual(code, 0)
+        self.assertTrue(removal['removed'], removal)
+        self.assertEqual(scheduler.allocation_of(held.job, held.attempt_id)['allocation_state'], 'released')
+
+    def test_an_attempt_of_another_job_is_refused(self):
+        held = self.lost()
+        self.engine.stopped = True
+        other = self.second_design_job(held)
+        held.composed.close()
+        self.refused(['settlement-preview', '--instance', self.places['instance'], '--job', other,
+                      '--attempt', held.attempt_id], 'does not belong to Job')
+        self.refused(['settlement-remove', '--instance', self.places['instance'], '--job', other,
+                      '--attempt', held.attempt_id, '--digest', 'sha256:' + '3' * 64, '--reason', 'x'],
+                     'does not belong to Job')
+        self.assertEqual(scheduler.allocation_of(held.job, held.attempt_id)['allocation_state'], 'recovery-required')

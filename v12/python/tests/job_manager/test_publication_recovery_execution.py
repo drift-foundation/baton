@@ -6774,9 +6774,12 @@ class TheConnectedRecoveryFromARealPooledProducer(
 
         with mock.patch.object(single_worker, "effective_engine_run",
                                return_value=self.engine):
+            previewed = stopped_settlement.preview_removal(
+                selector, job_id=job_id, attempt_id=stage["attempt_id"],
+                clock=lambda: self.now)
             answer = stopped_settlement.remove(
-                selector, job_id=job_id, stage_id=stage["stage_id"],
-                episode=stage["episode"], reason=reason,
+                selector, job_id=job_id, attempt_id=stage["attempt_id"],
+                digest_given=previewed["digest"], reason=reason,
                 clock=lambda: self.now, compose=compose)
         self.jobs, self.control, self.operations = None, None, None
         held, fresh = self.engine, self.quiescing
@@ -7021,8 +7024,12 @@ class TheConnectedRecoveryFromARealPooledProducer(
         self.assertTrue(all(one["code"] == "quiescence-unknown"
                             for one in held["holds"]), held["holds"])
         self.assertEqual(held["continuation"]["command"][:2],
-                         ["manager", "settlement-remove"])
+                         ["manager", "settlement-preview"])
         self.assertIn(job_id, held["continuation"]["command"])
+        self.assertIn(stage["attempt_id"], held["continuation"]["command"])
+        self.assertEqual(held["continuation"]["then"][:2],
+                         ["manager", "settlement-remove"])
+        self.assertIn("--digest", held["continuation"]["then"])
         self.unrecovered()
         # A DECISION ON A HELD ORIGINAL ADMITS NOTHING.
         self.assertEqual(publication_recovery.admissions_of(self.jobs), [])
@@ -7076,9 +7083,14 @@ class TheConnectedRecoveryFromARealPooledProducer(
         selector = self.instance_selector()
         composed = []
         with self.assertRaises((ContractRefusal, SystemExit, Exception)) as caught:
+            stopped_settlement.preview_removal(
+                selector, job_id=job_id, attempt_id=stage["attempt_id"],
+                clock=lambda: self.now)
+        self.assertIn("positively stopped", str(caught.exception))
+        with self.assertRaises((ContractRefusal, SystemExit, Exception)) as caught:
             stopped_settlement.remove(
-                selector, job_id=job_id, stage_id=stage["stage_id"],
-                episode=1, reason="not stopped",
+                selector, job_id=job_id, attempt_id=stage["attempt_id"],
+                digest_given="sha256:" + "0" * 64, reason="not stopped",
                 clock=lambda: self.now,
                 compose=lambda *a: composed.append(a))
         self.assertIn("positively stopped", str(caught.exception))

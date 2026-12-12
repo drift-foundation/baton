@@ -126,118 +126,307 @@ def _composed(configuration, jobs, control):
         lifetime_policy=stage_execution.native_lifetime_policy(configuration))
 
 
-def _removal_selection(configuration, jobs, control, held):
-    stage, allocation = _stage(jobs, held)
-    before = attempts.attempt_runtime_of(control, stage["attempt_id"])
-    declared = None
-    if before is not None and before["runtime_id"] is not None:
-        declared = intake.abandonment_declared(control, attempt_id=stage["attempt_id"])
-    expired_removal = declared is None and before is not None and before["execution_runtime"] == "destroyed" and before["cleanup"] == "pending"
-    if expired_removal:
-        deployment = _worker(configuration, allocation)
-        delivery = single_worker.settlement_delivery(deployment, jobs, control, stage, worker_id=allocation["worker_id"])
-        if delivery is None:
-            _refuse("removal has no validated retained faulted exchange")
-        selection = dict(held, operation_id="expired-removal")
-        owner.require_expired_removal(control, _core_request(control, stage, selection, delivery))
-    if declared is None and not expired_removal and (before is None or before["runtime_id"] is None
-                             or before["execution_runtime"] != "quiescent"):
-        _refuse(f"removal is for a positively stopped attempt: this one's runtime is recorded "
-                f"{None if before is None else before['execution_runtime']!r} and no removal of it was "
-                f"declared. A running attempt is stopped by "
-                f"cancellation or its deadline first; an attempt with no runtime has nothing to remove")
-    return stage, before, declared
+REMOVAL_PREVIEW_SCHEMA = "baton.v12.installed-settlement-removal-preview/1"
+REMOVAL_KIND = "owner.settlement-remove"
 
 
-def remove(selector_path, *, job_id, stage_id, episode, reason, clock=None,
-           compose=None):
-    """REMOVE ONE POSITIVELY STOPPED ATTEMPT'S RUNTIME, through the
-    composition's own supported abandonment ending.
+def _removal_stage(jobs, job_id, attempt_id, phase):
+    """The exact stage episode of ONE attempt of ONE Job, from recorded state.
 
-    W385695 (review 2026-11-24T00-28-00Z C4). `settle-stopped` is retain-only
-    by design: it returns the token and leaves the stopped container, the
-    pending cleanup and -- for a producer -- the line's active writer exactly
-    where they were. Publication inspection then HOLDS such an original, and
-    a recovered checkpoint can never be frozen for it, because both require
-    the runtime positively absent. The removal that establishes that already
-    exists: the serving composition's `abandon_attempt`, which removes the
-    exact runtime, proves it absent, retains the workspace and returns the
-    exact token. Nothing installed reached it. This does, and adds no rule.
-
-    A first removal also admits a faulted exchange with an exact destroyed,
-    cleanup-pending runtime and its expired, revoked, returned token. This
-    only routes to abandonment; its fresh writer exclusion remains required.
-
-    Otherwise a FIRST removal requires the attempt's runtime recorded `quiescent` -- observed stopped, by a cancellation, an
-    expiry or a failure's own ending. A running, unknown or never-started
-    attempt is refused: this is not a way to stop work, and the abandonment
-    owner's own preconditions still decide everything else.
-
-    AND THE SAME REMOVAL, REPEATED, ANSWERS OR FINISHES (review
-    2026-11-24T01-52-00Z C4). The abandonment owner commits its declaration
-    before any external call, so once this command has begun, the journal
-    says so for this exact attempt whatever the runtime axis reads since.
-    A caller that lost the reply, or a command cut after the removal and
-    before the ending settled, repeats it: the gate is then the committed
-    declaration rather than `quiescent`, the declaration's OWN reason is the
-    one replayed -- a repeat chooses nothing -- and the owner either answers
-    its committed result or finishes the ending it started. Nothing is
-    declared a second time and no destructive effect is repeated. An attempt
-    that is not quiescent and carries no declaration -- running, uncertain,
-    unstarted, or ended some other way -- is refused exactly as before.
-
-    THE MANAGER MUST BE STOPPED. The composition takes the instance's
-    workspace guard exactly as serving does, so a serving manager refuses
-    this command rather than racing it.
-
-    The same command settles a recovery's REVIEW attempt that a cancellation
-    or expiry left stopped, which is what a `publication.review-item` asks of
-    the operator.
+    02U: the owner names the Job and the attempt (and optionally the phase);
+    the stage and episode are derived from the attempt's own allocation and
+    never supplied by hand. A foreign attempt refuses before anything else.
     """
-    from tools.job_manager import _utc_clock
-    clock = clock or _utc_clock()
+    from baton_v12.job_manager.owner_phase_start import phase_matches
+    with jobs.read_snapshot():
+        if submission.job_of(jobs, job_id) is None:
+            _refuse("removal Job does not exist in this instance")
+        allocation = scheduler.allocation_of(jobs, attempt_id)
+        if allocation is None:
+            _refuse(f"attempt {attempt_id!r} has no recorded worker allocation in this instance")
+        rows = [row for row in submission.stages_of(jobs, job_id) if row["stage_id"] == allocation["stage_id"]]
+        if len(rows) != 1:
+            _refuse(f"attempt {attempt_id!r} does not belong to Job {job_id!r}")
+        if phase is not None and rows[0]["stage_id"] not in {row["stage_id"] for row in phase_matches(jobs, job_id, phase)}:
+            _refuse(f"attempt {attempt_id!r} does not belong to phase {phase!r} of Job {job_id!r}")
+        episode = episodes.episode_of(jobs, allocation["stage_id"], allocation["episode"])
+        if episode is None or episode["attempt_id"] != attempt_id:
+            _refuse(f"attempt {attempt_id!r} is not the recorded attempt of its stage episode")
+        stage = episodes.attempting(rows[0], episode)
+    return stage, allocation
+
+
+def _removal_plan(configuration, jobs, control, binding, *, job_id, attempt_id, phase, selector="<instance.json>"):
+    """WHAT A REMOVAL WOULD DO, AND WHY, derived only from recorded state and
+    (for an uncertain runtime) one read-only engine observation of the exact
+    recorded runtime. Answers `(plan, refusal, observation)`; eligibility
+    never raises here, so a stale preview can be told from a refused one.
+    """
+    stage, allocation = _removal_stage(jobs, job_id, attempt_id, phase)
+    before = attempts.attempt_runtime_of(control, attempt_id)
+    runtime_id = None if before is None else before["runtime_id"]
+    declared = None if runtime_id is None else intake.abandonment_declared(control, attempt_id=attempt_id)
+    plan = {"schema": REMOVAL_PREVIEW_SCHEMA, "binding": binding, "job_id": job_id,
+            "phase": stage["kind"], "stage_id": stage["stage_id"], "episode": stage["episode"],
+            "attempt_id": attempt_id, "worker_id": allocation["worker_id"],
+            "allocation_state": allocation["allocation_state"], "runtime_id": runtime_id,
+            "recorded": None if before is None else {"execution_runtime": before["execution_runtime"], "cleanup": before["cleanup"]},
+            "observed": None, "declared": declared is not None, "action": None}
+    refusal, observation = None, None
+    recorded = None if before is None else before["execution_runtime"]
+    if declared is not None:
+        # A DECLARED REMOVAL IS FINISHED OR ANSWERED, never declared twice,
+        # whatever the allocation reads since.
+        plan["action"] = "finish-declared-removal"
+    elif allocation["allocation_state"] not in scheduler.LIVE_STATES:
+        refusal = (f"attempt {attempt_id!r} holds no worker allocation (it is "
+                   f"{allocation['allocation_state']}); there is nothing to recover")
+    elif before is not None and recorded == "destroyed" and before["cleanup"] == "pending":
+        try:
+            deployment = _worker(configuration, allocation)
+            delivery = single_worker.settlement_delivery(deployment, jobs, control, stage, worker_id=allocation["worker_id"])
+            if delivery is None:
+                _refuse("removal has no validated retained faulted exchange")
+            selection = {"binding": binding, "job_id": job_id, "stage_id": stage["stage_id"],
+                         "episode": stage["episode"], "operation_id": "expired-removal"}
+            owner.require_expired_removal(control, _core_request(control, stage, selection, delivery))
+            plan["action"] = "settle-expired-removal"
+        except ContractRefusal as refused:
+            refusal = refused.message
+    elif runtime_id is not None and recorded == "quiescent":
+        plan["action"] = "remove-stopped-runtime"
+    elif runtime_id is not None and recorded == "uncertain":
+        # THE ENGINE IS ASKED, READ-ONLY, about the exact recorded container,
+        # BY ID. A listing is never asked: an empty one proves nothing.
+        state, _, observation = attempts._observed(_runtime(_worker(configuration, allocation)), runtime_id)
+        plan["observed"] = state
+        plan["state"] = "UNCERTAIN"
+        check = (f"Runtime state is UNCERTAIN: Baton cannot establish where runtime {runtime_id!r} is. "
+                 f"Check the host (for example `sudo docker inspect {runtime_id}`), then run "
+                 f"`manager settlement-preview --instance {selector} --job {job_id} --attempt {attempt_id}`")
+        if state == "quiescent":
+            plan["action"] = "record-stopped-then-remove"
+        elif state == "absent":
+            # 02U owner ruling: the engine answered, by this exact id, that the
+            # container does not exist. Recorded as that observation, then the
+            # cleanup is settled and the allocation discharged.
+            plan["action"] = "confirm-absent-then-discharge"
+        elif state == "running":
+            refusal = (f"runtime {runtime_id!r} is running: removal is not a way to stop work. "
+                       f"Use cancel-job, or take-manual-control and stop the exact container "
+                       f"through the engine, then preview again")
+        else:
+            refusal = (f"{check}. The engine cannot describe it ({observation}); "
+                       f"the allocation is kept")
+    else:
+        refusal = (f"removal is for a positively stopped attempt: this one's runtime is recorded "
+                   f"{recorded!r} and no removal of it was declared. A running attempt is "
+                   f"stopped by cancellation or its deadline first; an attempt with no runtime "
+                   f"has nothing to remove")
+    plan["refusal"] = refusal
+    return plan, stage, observation
+
+
+def removal_commands(job_id, attempt_id, selector="<instance.json>"):
+    """The owner's two supported commands for one attempt's removal (02U)."""
+    return {"command": ["manager", "settlement-preview", "--instance", selector, "--job", job_id,
+                        "--attempt", attempt_id],
+            "then": ["manager", "settlement-remove", "--instance", selector, "--job", job_id,
+                     "--attempt", attempt_id, "--digest", "<digest from settlement-preview>",
+                     "--reason", "<why>"]}
+
+
+def _removal_identity(attempt_id, given):
+    return REMOVAL_KIND + ":" + attempt_id + ":" + given[7:]
+
+
+def _open_selection(selector_path):
     selector = instance.read(selector_path)
     instance.verify(selector)
     configuration = _document(selector["deployment"])
     places = instance.layout(selector["destination"])
     if configuration.get("authority_uuid") != selector["authority_uuid"] or Path(configuration.get("authority_store", "")).resolve() != Path(places["authority_store"]).resolve():
         _refuse("removal deployment and instance Authority do not agree")
-    held = {"schema": REMOVAL_SCHEMA, "binding": _binding(selector, configuration),
-            "job_id": job_id, "stage_id": stage_id, "episode": episode}
-    for key in ("job_id", "stage_id"):
-        boundaries.identity(held[key], "an installed removal identity")
+    return selector, configuration
+
+
+def _removal_operands(job_id, attempt_id, phase):
+    boundaries.identity(job_id, "an installed removal Job")
+    boundaries.identity(attempt_id, "an installed removal attempt")
+    if phase is not None:
+        boundaries.identity(phase, "an installed removal phase")
+
+
+def preview_removal(selector_path, *, job_id, attempt_id, phase=None, clock=None):
+    """02U: SHOW EXACTLY WHAT `settlement-remove` WOULD REMOVE, AND WHY.
+
+    Read-only: both stores are opened read-only and the engine is only asked
+    to describe the exact recorded runtime. The answer carries a digest of
+    the plan; `settlement-remove` requires that digest and refuses when the
+    recorded or observed state no longer produces it.
+    """
+    from tools.job_manager import _utc_clock
+    clock = clock or _utc_clock()
+    _removal_operands(job_id, attempt_id, phase)
+    selector, configuration = _open_selection(selector_path)
+    binding = _binding(selector, configuration)
+    with ExitStack() as opened:
+        jobs = opened.enter_context(JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"], incarnation="settlement-reader", clock=clock))
+        control = opened.enter_context(ControlStore.open_readonly(selector["control_store"], incarnation="settlement-reader", clock=clock))
+        plan, _, observation = _removal_plan(configuration, jobs, control, binding, job_id=job_id, attempt_id=attempt_id, phase=phase, selector=selector_path)
+    if plan["refusal"] is not None:
+        _refuse(plan["refusal"])
+    given = digest(plan)
+    return {"schema": REMOVAL_PREVIEW_SCHEMA, "plan": plan, "digest": given, "observation": observation,
+            "command": ["manager", "settlement-remove", "--instance", str(selector_path), "--job", job_id,
+                        "--attempt", attempt_id, "--digest", given, "--reason", "<why>"],
+            "requires": "the manager stopped"}
+
+
+def remove(selector_path, *, job_id, attempt_id, digest_given, reason, phase=None,
+           clock=None, compose=None):
+    """REMOVE ONE POSITIVELY STOPPED ATTEMPT'S RUNTIME, through the
+    composition's own supported abandonment ending, EXACTLY AS PREVIEWED.
+
+    02U (recovery audit G3): the owner names the Job and the attempt; the
+    stage, episode, runtime and allocation are derived from recorded state
+    by `preview_removal`, whose digest this requires. A changed state is a
+    stale digest and refuses; nothing is removed blind.
+
+    W385695 (review 2026-11-24T00-28-00Z C4). `settle-stopped` is retain-only
+    by design; the removal that establishes positive absence is the serving
+    composition's `abandon_attempt`, which removes the exact runtime, proves
+    it absent, retains the workspace and returns the exact token.
+
+    WHAT IT ACCEPTS: a runtime recorded `quiescent`; a faulted exchange whose
+    exact runtime is destroyed with cleanup pending and its token expired; a
+    removal already declared (finished, never declared twice); and -- 02U --
+    a runtime recorded `uncertain` (engine/runtime loss, allocation
+    `recovery-required`) whose exact container the engine NOW positively
+    reports stopped. That observation is recorded through the ordinary
+    reconciliation owner first (`uncertain` -> `quiescent` is a positive
+    observation, never an inference), then removed. Once cleanup is settled
+    a `recovery-required` allocation is released exactly as the scheduler's
+    own reconciliation releases it, so `settle-attempt` and `start-phase`
+    (or `cancel-job`) then proceed as for any ended attempt. A running,
+    unobservable, absent-while-uncertain or never-started runtime refuses,
+    naming why.
+
+    REPLAY: the completed act is journalled under the attempt and digest; the
+    identical command answers that record with no new effect. An act cut
+    after its intent finishes on the identical command.
+
+    THE MANAGER MUST BE STOPPED. The composition takes the instance's
+    workspace guard exactly as serving does.
+    """
+    from tools.job_manager import _utc_clock
+    from baton_v12.job_manager.store import job_signature
+    clock = clock or _utc_clock()
+    _removal_operands(job_id, attempt_id, phase)
+    boundaries.text(digest_given, "a settlement removal preview digest")
+    if not digest_given.startswith("sha256:") or len(digest_given) != 71:
+        _refuse("settlement-remove needs the digest printed by settlement-preview")
     boundaries.text(reason, "an installed removal reason")
-    if type(episode) is not int or type(episode) is bool or episode < 1:
-        _refuse("removal episode counts from one")
+    if not reason.strip():
+        _refuse("settlement-remove needs the operator's own reason")
+    selector, configuration = _open_selection(selector_path)
+    binding = _binding(selector, configuration)
+    operation = _removal_identity(attempt_id, digest_given)
+    # THE REASON IS NOT AN OPERAND OF THE REPLAY: a repeat chooses nothing,
+    # and the first committed declaration's reason is the one answered.
+    operands = {"job_id": job_id, "attempt_id": attempt_id, "phase": phase, "digest": digest_given}
     with ExitStack() as opened:
         jobs = opened.enter_context(JobStore.open(selector["job_store"], authority_uuid=selector["authority_uuid"], incarnation="settlement-remove", clock=clock))
         control = opened.enter_context(ControlStore.open(selector["control_store"], incarnation="settlement-remove", clock=clock))
+        found, answered = jobs.replay(operation, job_signature(REMOVAL_KIND, operands), kind=REMOVAL_KIND)
+        if found:
+            return answered
+        intent = jobs.operation_record(operation + ":intent")
+
+        def selected():
+            plan, stage, _ = _removal_plan(configuration, jobs, control, binding, job_id=job_id, attempt_id=attempt_id, phase=phase, selector=selector_path)
+            if intent is not None:
+                # THE SAME ACT, CUT AFTER ITS INTENT: finish it. Its recorded
+                # plan is the one previewed; the state has moved by this act.
+                recorded = jobs.replay(operation + ":intent", job_signature(REMOVAL_KIND + ".intent", operands), kind=REMOVAL_KIND + ".intent")[1]
+                return recorded["plan"], stage
+            if digest(plan) != digest_given:
+                now = plan["refusal"] or ("current action " + str(plan["action"]))
+                _refuse(f"stale settlement preview: {digest_given} no longer describes attempt "
+                        f"{attempt_id!r} ({now}); run settlement-preview again")
+            if plan["refusal"] is not None:
+                _refuse(plan["refusal"])
+            return plan, stage
+
         # Reject obvious ineligibility before serving composition can configure
         # stores or credentials. Repeat the complete selection under exclusion.
-        _removal_selection(configuration, jobs, control, held)
+        selected()
         ownership = InstanceOwnership.of(control, configuration)
         opened.enter_context(ownership.held())
         opened.enter_context(ownership.invocation("settlement-remove:" + job_id))
-        if _binding(instance.read(selector_path), _document(selector["deployment"])) != held["binding"]:
+        if _binding(instance.read(selector_path), _document(selector["deployment"])) != binding:
             _refuse("removal instance or deployment changed before exclusion was acquired")
-        stage, before, declared = _removal_selection(configuration, jobs, control, held)
+        plan, stage = selected()
+        before = attempts.attempt_runtime_of(control, attempt_id)
+        if intent is None:
+            record = {"operands": operands, "plan": plan}
+            jobs.transact(operation + ":intent", REMOVAL_KIND + ".intent", job_signature(REMOVAL_KIND + ".intent", operands), lambda _: record)
         operations = (compose or _composed)(configuration, jobs, control)
         opened.callback(getattr(operations, "close", lambda: None))
-        if declared is not None:
-            # THE DECLARATION DECIDES, NOT THIS CALL. See the docstring.
-            reason = declared["reason"]
-        answered = operations.abandon_attempt(
-            attempt_id=stage["attempt_id"], stage=stage, reason=reason)
-        after = attempts.attempt_runtime_of(control, stage["attempt_id"])
-        return {"schema": REMOVAL_SCHEMA, "selection": held,
-                "attempt_id": stage["attempt_id"],
-                # WHETHER THIS CALL FOUND THE REMOVAL ALREADY DECLARED, and the
-                # reason that declaration carries -- the one that was used.
-                "replayed": declared is not None, "reason": reason,
-                "before": {"execution_runtime": before["execution_runtime"], "cleanup": before["cleanup"]},
-                "after": {"execution_runtime": after["execution_runtime"], "cleanup": after["cleanup"]},
-                "removed": after["execution_runtime"] == "destroyed" and after["cleanup"] in ("complete", "retained"),
-                "abandonment": {name: (answered or {}).get(name) for name in ("outcome", "cleanup", "disposition")} if type(answered) is dict else None}
+        expected = {"record-stopped-then-remove": ("quiescent", "quiescent"),
+                    "confirm-absent-then-discharge": ("absent", "destroyed")}.get(plan["action"])
+        if expected is not None and attempts.attempt_runtime_of(control, attempt_id)["execution_runtime"] == "uncertain":
+            # ASKED AGAIN, BY ID, UNDER THE INSTANCE GUARD -- also on a resumed
+            # intent -- before anything is recorded or removed.
+            state, _, why = attempts._observed(_runtime(_worker(configuration, scheduler.allocation_of(jobs, attempt_id))), plan["runtime_id"])
+            if state != expected[0]:
+                _refuse(f"Runtime state is UNCERTAIN: runtime {plan['runtime_id']!r} was previewed "
+                        f"{expected[0]} and the engine now answers {state} ({why}); nothing was "
+                        f"recorded or removed. Check the host, then run `manager settlement-preview "
+                        f"--instance {selector_path} --job {job_id} --attempt {attempt_id}`")
+            workers = getattr(operations, "workers", None)
+            worker = operations if workers is None else next((one["operations"] for one in workers if one["worker_id"] == plan["worker_id"]), None)
+            if worker is None:
+                _refuse(f"removal worker {plan['worker_id']!r} is not composed by this deployment")
+            if plan["action"] == "confirm-absent-then-discharge":
+                # THE OWNER'S EXPLICIT CONFIRMATION, bound to the previewed
+                # digest and the exact runtime id: the only way out of
+                # `uncertain` to `destroyed` (owner ruling 2026-12-12).
+                attempts.confirm_owner_absence(control, _runtime(_worker(configuration, scheduler.allocation_of(jobs, attempt_id))), attempt_id=attempt_id,
+                    confirmation={"schema": attempts.OWNER_ABSENCE_CONFIRMATION, "runtime_id": plan["runtime_id"], "preview_digest": digest_given})
+            else:
+                # RECORDED THROUGH THE ORDINARY RECONCILIATION OWNER.
+                worker.refresh_runtime(stage)
+            observed = attempts.attempt_runtime_of(control, attempt_id)["execution_runtime"]
+            if observed != expected[1]:
+                _refuse(f"Runtime state is UNCERTAIN: runtime {plan['runtime_id']!r} is now recorded "
+                        f"{observed!r}, not {expected[1]!r}; nothing was removed. Check the host, then "
+                        f"run `manager settlement-preview --instance {selector_path} --job {job_id} "
+                        f"--attempt {attempt_id}`")
+        declared = intake.abandonment_declared(control, attempt_id=attempt_id)
+        # THE DECLARATION DECIDES, NOT THIS CALL: a removal already declared
+        # replays its own reason.
+        used = reason if declared is None else declared["reason"]
+        abandoned = operations.abandon_attempt(attempt_id=attempt_id, stage=stage, reason=used)
+        after = attempts.attempt_runtime_of(control, attempt_id)
+        removed = after["execution_runtime"] == "destroyed" and after["cleanup"] in ("complete", "retained")
+        allocation = scheduler.allocation_of(jobs, attempt_id)
+        if removed and allocation["allocation_state"] == "recovery-required":
+            # THE SCHEDULER'S OWN RELEASE, under its own reason and operation
+            # identity: positive settled cleanup ends the quarantine.
+            allocation = scheduler.release(jobs, attempt_id, "cleanup-" + after["cleanup"])
+        result = {"schema": REMOVAL_SCHEMA, "selection": {key: plan[key] for key in ("job_id", "phase", "stage_id", "episode", "attempt_id")},
+                  "attempt_id": attempt_id, "digest": digest_given, "action": plan["action"],
+                  # WHETHER THIS CALL FOUND THE REMOVAL ALREADY DECLARED, and the
+                  # reason that declaration carries -- the one that was used.
+                  "replayed": declared is not None, "reason": used,
+                  "before": plan["recorded"],
+                  "after": {"execution_runtime": after["execution_runtime"], "cleanup": after["cleanup"]},
+                  "removed": removed, "allocation_state": allocation["allocation_state"],
+                  "abandonment": {name: (abandoned or {}).get(name) for name in ("outcome", "cleanup", "disposition")} if type(abandoned) is dict else None}
+        if not removed:
+            return result
+        return jobs.transact(operation, REMOVAL_KIND, job_signature(REMOVAL_KIND, operands), lambda _: result)
 
 
 def execute(command, selector_path, *, document=None, job_id=None, stage_id=None,
@@ -303,22 +492,36 @@ def main(argv, *, clock=None, stream=None):
     parser.add_argument("--instance", required=True, help="installed instance.json selector")
     parser.add_argument("--document", help="exact request emitted by preview")
     parser.add_argument("--job")
+    parser.add_argument("--attempt", help="settlement-preview/settlement-remove: the exact attempt whose runtime is removed")
+    parser.add_argument("--phase", help="settlement-preview/settlement-remove: optional declared phase the attempt must belong to")
+    parser.add_argument("--digest", help="settlement-remove: the digest printed by settlement-preview --attempt")
     parser.add_argument("--stage")
     parser.add_argument("--episode", type=int)
     parser.add_argument("--operation-id")
     parser.add_argument("--reason", help="settlement-remove: the operator's own reason")
     args = parser.parse_args(argv)
+    removal = (args.attempt, args.phase, args.digest)
     if args.command == "settlement-remove":
-        if args.document is not None or args.operation_id is not None or any(value is None for value in (args.job, args.stage, args.episode, args.reason)):
-            parser.error("settlement-remove needs --job, --stage, --episode and --reason, without --document or --operation-id")
-        answer = remove(args.instance, job_id=args.job, stage_id=args.stage, episode=args.episode, reason=args.reason, clock=clock)
+        if any(value is not None for value in (args.document, args.operation_id, args.stage, args.episode)) \
+                or any(value is None for value in (args.job, args.attempt, args.digest, args.reason)):
+            parser.error("settlement-remove needs --job, --attempt, --digest (from settlement-preview --attempt) and --reason, optionally --phase")
+        answer = remove(args.instance, job_id=args.job, attempt_id=args.attempt, phase=args.phase,
+                        digest_given=args.digest, reason=args.reason, clock=clock)
         print(json.dumps(answer, sort_keys=True), file=stream or sys.stdout)
         return 0 if answer["removed"] else 1
-    if args.reason is not None:
-        parser.error("--reason belongs to settlement-remove")
+    if args.reason is not None or args.digest is not None:
+        parser.error("--reason and --digest belong to settlement-remove")
+    if args.command == "settlement-preview" and args.attempt is not None:
+        if any(value is not None for value in (args.document, args.operation_id, args.stage, args.episode)) or args.job is None:
+            parser.error("a removal preview needs --job and --attempt, optionally --phase")
+        answer = preview_removal(args.instance, job_id=args.job, attempt_id=args.attempt, phase=args.phase, clock=clock)
+        print(json.dumps(answer, sort_keys=True), file=stream or sys.stdout)
+        return 0
+    if any(value is not None for value in removal):
+        parser.error("--attempt and --phase select a removal preview or settlement-remove")
     if args.command == "settlement-preview":
         if args.document is not None or any(value is None for value in (args.job, args.stage, args.episode, args.operation_id)):
-            parser.error("preview needs --job, --stage, --episode and --operation-id, without --document")
+            parser.error("preview needs --job, --stage, --episode and --operation-id, without --document (or --job and --attempt for a removal preview)")
     elif args.document is None or any(value is not None for value in (args.job, args.stage, args.episode, args.operation_id)):
         parser.error("settlement and status need --document, without selection overrides")
     answer = execute(args.command, args.instance, document=_document(args.document) if args.document else None,
