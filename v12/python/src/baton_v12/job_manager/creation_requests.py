@@ -114,6 +114,9 @@ def record(store, request, place, *, source=None):
     document = canonical_text({"request": intent["request"], "place": place, **({"source": source} if source is not None else {})})
 
     def perform(connection):
+        from .run_replacement import reservations
+        if any(held['job_id'] == intent['job_id'] or held['submission_id'] == intent['submission_id'] for held in reservations(connection)):
+            _refuse("identity is reserved by an explicit Run replacement")
         now = store._now()
         row = _row(connection, intent["job_id"])
         if row is not None and json.loads(row["document"])["place"] != place:
