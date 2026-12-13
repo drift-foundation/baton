@@ -3,6 +3,7 @@
 The installed fixture simulates deployment/provider boundaries. No provider or
 engine is invoked. Interpositions order real owner commits, not forged receipts.
 """
+import io
 from unittest import TestCase, mock
 from uuid import uuid4
 
@@ -1325,7 +1326,7 @@ class SupersededPredecessor(TestCase):
         wording = 'replaced by ' + owner + '; superseded recorded by manager ' + (store or self.store).incarnation + ' at ' + record['recorded_at']
         self.assertEqual(record['summary'], wording)
         self.assertEqual(shown['replacement']['state'], 'superseded')
-        # 03H: a superseded Run is history under its Job, never archived on its own.
+        # 03H: a superseded Run is never archived on its own (03L collapses it out of list rows).
         self.assertFalse(shown['archived'])
         document = dict(jobs=[shown])
         self.assertEqual(job_archive.select(document, 'visible')['jobs'], [shown])
@@ -1335,6 +1336,70 @@ class SupersededPredecessor(TestCase):
         self.assertEqual(job_observation.index_status(shown, dict(headline=headline, headline_reason=reason))[0], 'SUPERSEDED')
         self.assertIn(successor, reason)
         self.assertIn(wording, reason)
+
+    def real_document(self):
+        """The status read the TUI and `status` consume: the Run store projection joined with the real Work read."""
+        from baton_v12.job_manager import projection, project_views
+        from baton_v12.job_manager.reading import _ReadOnly
+        document = projection.status(self.store, _ReadOnly(self.control), observed_at=self.store._now())
+        owned = self.case.fixture.owned
+        return project_views.catalog(document, owned['authority_store'], self.store.authority_uuid, self.store)
+
+    def test_two_runs_of_one_job_list_as_one_row_with_the_current_run(self):
+        """03L (owner 2026-12-13): the list is Job -> current Run; older Runs only in detail."""
+        from baton_v12.job_manager import job_archive
+        from tools import job_tui, job_viewer, stack
+        from tests.tools.test_job_tui import Fed, read
+        binding = self.accept()
+        self.tick()
+        current, prior = binding['job_id'], self.case.prior
+        document = self.real_document()
+        work = next(one for one in document['works'] if one['work_id'] == self.case.work)
+        # The nomination still names the FIRST Run; the Authority's current selection names the replacement.
+        self.assertEqual(work['job_id'], prior)
+        self.assertEqual(work['run_selection']['acting_job_id'], current)
+        mine = lambda ids: [one for one in ids if one in (prior, current)]
+        for mode in ('visible', 'all'):
+            self.assertEqual(mine(job_tui.view_of(job_viewer.Snapshot(document, received_at=0, connected=True), archive=mode).ids()), [current])
+        listed = '\n'.join(job_viewer.render_list(job_viewer.read_snapshot(dict(document, archive_filter='all'), received_at=0), now=0, wall_now=0))
+        self.assertIn('Earlier Runs: ' + prior + ' SUPERSEDED', listed)
+        self.assertNotIn('Earlier Runs: ' + current, listed)
+        out = io.StringIO()
+        stack._print_job_outcomes(dict(state='fresh', canonical=True, document=document), out)
+        self.assertIn('Earlier Runs: ' + prior + ' SUPERSEDED', out.getvalue())
+        # The older Run stays reachable in detail by its full UUID, and in the Job's detail facts.
+        self.assertIn(prior, '\n'.join(job_viewer.render_detail(job_viewer.read_snapshot(document, received_at=0), prior, now=0, wall_now=0)))
+        rows = {key: seen for key, seen, _ in job_tui.view_of(job_viewer.Snapshot(document, received_at=0, connected=True)).jobs}
+        self.assertEqual(rows[current]['earlier_runs'], [prior])
+        self.assertNotIn(prior, rows)
+        # TUI search and next/back land on the Job's current Run.
+        session = job_tui.Session(Fed(document))
+        self.addCleanup(session.close)
+        read(session)
+        for text in (work['display_id'], self.case.work):
+            session.key('search')
+            session.key('text:' + text)
+            session.key('open')
+            session.key('next')
+            self.assertEqual(session.state.job_id, current, text)
+            self.assertIn(current, job_tui.search_hits(session.view, text))
+            self.assertNotIn(prior, job_tui.search_hits(session.view, text))
+            session.key('back')
+        # An archived Job hides every one of its Runs, the current one included.
+        _, visibility = job_archive.decide([one for one in document['jobs'] if one['job_id'] in (prior, current)], {self.case.work: dict(work_id=self.case.work, archived=True)}, {})
+        archived = dict(document, jobs=[dict(one, archived=visibility[one['job_id']][0]) if one['job_id'] in visibility else one for one in document['jobs']])
+        self.assertEqual(mine(job_tui.view_of(job_viewer.Snapshot(archived, received_at=0, connected=True)).ids()), [])
+        self.assertEqual(mine(job_tui.view_of(job_viewer.Snapshot(archived, received_at=0, connected=True), archive='archived').ids()), [current])
+
+    def test_a_pending_replacement_leaves_the_live_predecessor_current(self):
+        """The Authority may select a reserved, unadmitted replacement with no row: fall back to the latest not superseded."""
+        from tools import job_tui, job_viewer
+        binding = self.accept()
+        document = self.real_document()
+        work = next(one for one in document['works'] if one['work_id'] == self.case.work)
+        self.assertEqual(work['run_selection']['selected_job_id'], binding['job_id'])
+        self.assertNotIn(binding['job_id'], {one['job_id'] for one in document['jobs']})
+        self.assertIn(self.case.prior, job_tui.view_of(job_viewer.Snapshot(document, received_at=0, connected=True)).ids())
 
     def test_admitted_replacement_supersedes_its_predecessor_without_archiving_it(self):
         binding = self.accept()

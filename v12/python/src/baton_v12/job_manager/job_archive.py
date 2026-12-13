@@ -230,7 +230,7 @@ def change(store, work, *, display, archived, operation_id, actor, operations, s
 
 
 def select(document, mode="visible"):
-    """Filter Jobs and, with them, their Runs; the Run never decides alone."""
+    """Filter Jobs and, with them, their Runs; list views then collapse them (`current_runs`)."""
     if mode not in MODES:
         raise ValueError("unknown archive filter: " + str(mode))
     keep = lambda row: mode == "all" or bool(row.get("archived", False)) == (mode == "archived")
@@ -239,6 +239,40 @@ def select(document, mode="visible"):
     if "works" in document:
         result["works"] = [work for work in document["works"] if keep(work)]
     return result
+
+
+def current_runs(document):
+    """`(rows, earlier)`: ONE list row per Job, its current Run; older Runs only in detail.
+
+    Owner ruling 2026-12-13 (03L): the list is Job -> current Run. The current
+    Run is the one the Authority currently selects for the Job (the Work row's
+    `run_selection`: acting, else selected; never the nomination's first Run)
+    when it has a row, otherwise the latest not superseded, otherwise the latest.
+    `earlier[current_job_id]` lists that Job's other Runs, newest first. A Run
+    with no Job keeps its own row. Rows keep document order; nothing is removed
+    from the document, so every Run stays reachable by its full UUID.
+    """
+    jobs = [job for job in document.get("jobs", []) if isinstance(job, dict)]
+    selected = {work.get("work_id"): (work.get("run_selection") or {}).get("acting_job_id") or (work.get("run_selection") or {}).get("selected_job_id")
+                for work in document.get("works", []) if isinstance(work, dict)}
+    groups = {}
+    for job in jobs:
+        work = run_work(job)
+        if work is not None:
+            groups.setdefault(work, []).append(job)
+    current, earlier = {}, {}
+    for work, members in groups.items():
+        latest = sorted(members, key=lambda job: str(job.get("created_at") or ""))
+        chosen = (next((job for job in members if job.get("job_id") == selected.get(work)), None)
+                  or next((job for job in reversed(latest) if not job.get("superseded")), None) or latest[-1])
+        current[work] = chosen["job_id"]
+        earlier[chosen["job_id"]] = [job for job in reversed(latest) if job is not chosen]
+    rows = [job for job in jobs if run_work(job) is None or current[run_work(job)] == job["job_id"]]
+    return rows, earlier
+
+
+def earlier_line(runs):
+    return "Earlier Runs: " + "; ".join(str(job.get("job_id")) + (" SUPERSEDED" if job.get("superseded") else "") for job in runs)
 
 
 def arguments(parser):

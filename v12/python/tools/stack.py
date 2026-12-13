@@ -1164,7 +1164,9 @@ def _print_job_outcomes(published, stream):
     from baton_v12.fault_detail import sentence as fault_sentence
     from baton_v12.job_manager import project_views
     print("Job visibility: " + published["document"].get("archive_filter", "visible"), file=stream)
-    jobs = published["document"].get("jobs") or []
+    # 03L: one entry per Job, its current Run; earlier Runs are named under it.
+    from baton_v12.job_manager import job_archive
+    jobs, earlier = job_archive.current_runs(published["document"])
     if published["document"].get("project_filter"):
         print(project_views.filter_label(published["document"], published["document"]["project_filter"]), file=stream)
     if not jobs:
@@ -1174,6 +1176,8 @@ def _print_job_outcomes(published, stream):
         print("Job " + observed["job_name"] + " | " + observed["project_name"] + " | " + observed["team_name"] + ": " + observed["labelled_headline"], file=stream)
         if observed["headline_reason"]:
             print("  " + observed["headline_reason"], file=stream)
+        if earlier.get(job.get("job_id")):
+            print("  " + job_archive.earlier_line(earlier[job["job_id"]]), file=stream)
         print("  Job age " + job_observation.job_age(job, published["document"].get("observed_at")), file=stream)
         print("  " + observed["summary"], file=stream)
         for one in observed["phases"]:

@@ -197,9 +197,15 @@ class Authority:
         def read():
             return dict(authority_uuid=self.authority_uuid, observed_at=self._core._now(), works=[
                 dict(self.project_work(work_id), capture=self.work_capture(work_id),
-                     nomination=self.work_selection(work_id), prerequisites=self.prerequisites(work_id))
+                     nomination=self.work_selection(work_id), prerequisites=self.prerequisites(work_id),
+                     run_selection=self._current_runs(work_id))
                 for work_id in self.works_with_labels()])
         return self._core._store.read_snapshot(read)
+
+    def _current_runs(self, work_id):
+        """03L: the Authority's CURRENT Run selection; the nomination keeps the first Run."""
+        runs = self.job_runs(work_id)
+        return dict(selected_job_id=runs['selected_job_id'], acting_job_id=runs['acting_job_id'])
 
     def work_capture(self, work_id):
         from . import capture

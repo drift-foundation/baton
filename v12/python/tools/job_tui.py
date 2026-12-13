@@ -136,9 +136,9 @@ def view_of(snapshot, project=None, archive="visible"):
     works = {work.get("work_id"): work for work in document.get("works", [])}
     displays = {work.get("work_id"): work.get("display_id")
                 for work in document.get("works", []) if isinstance(work, dict)}
-    for job in document.get("jobs", []):
-        if not isinstance(job, dict):
-            continue
+    # 03L: one row per Job, its current Run; earlier Runs go into its detail.
+    rows, earlier = job_archive.current_runs(document)
+    for job in rows:
         seen = job_observation.job_view(document, job, fault_sentence=fault_sentence, labels=project_views.labels(document, job))
         held = next((stage.get("work_id") for stage in (job.get("stages") or ())
                      if isinstance(stage, dict)), None)
@@ -150,6 +150,12 @@ def view_of(snapshot, project=None, archive="visible"):
                 if seen["headline_reason"]:
                     facts.append("Reason: " + seen["headline_reason"])
                 seen["phases"] = [dict(first, facts=facts + first["facts"]), *rest]
+        if earlier.get(job.get("job_id")):
+            history = job_archive.earlier_line(earlier[job["job_id"]])
+            seen = dict(seen, earlier_runs=[one.get("job_id") for one in earlier[job["job_id"]]])
+            if seen["phases"]:
+                first, *rest = seen["phases"]
+                seen["phases"] = [dict(first, facts=[history] + first["facts"]), *rest]
         jobs.append((job.get("job_id"), seen, job))
     for work in work_views.backlog(document):
         jobs.append((work_views.identity(work), work_views.view(document, work), work))

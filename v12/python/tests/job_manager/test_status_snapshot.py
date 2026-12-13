@@ -314,7 +314,7 @@ class Snapshot(fixtures.JobManagerCase):
                 authority._core._store._db.set_trace_callback(None)
             counts.append(len(calls))
             self.assertEqual(len(document['works']), size)
-            expected = [dict(authority.project_work(work), capture=authority.work_capture(work), nomination=authority.work_selection(work), prerequisites=authority.prerequisites(work)) for work in authority.works_with_labels()]
+            expected = [dict(authority.project_work(work), capture=authority.work_capture(work), nomination=authority.work_selection(work), prerequisites=authority.prerequisites(work), run_selection={key: authority.job_runs(work)[key] for key in ('selected_job_id', 'acting_job_id')}) for work in authority.works_with_labels()]
             self.assertEqual(document['works'], expected)
         self.assertEqual(counts, [counts[0]] * 3)
         authority.create_work('0000000a-W22', 'impl', contract=V12, operation_id='late')

@@ -1347,7 +1347,7 @@ def status(store, operations, *, observed_at, job_ids=None):
         jobs = manual_status.combine(jobs, snapshot["manual_jobs"])
         version = documents.MANUAL_STATUS_SCHEMA
     # 03H: visibility belongs to the Job (Work); its Runs follow it, and a
-    # superseded Run is history under its Job, never archived on its own.
+    # superseded Run is never archived on its own (it leaves the default view, 03L).
     from . import job_archive
     work_archives, visibility = job_archive.decide(jobs, snapshot["archives"], snapshot["legacy_archives"], complete=getattr(store, "_status_selected_jobs", None) is None)
     for job in jobs:

@@ -259,7 +259,8 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
                      stale_seconds=stale_seconds)]
     from baton_v12.job_manager.admission_drain import summary
     lines.extend(summary(snapshot.document or {}))
-    jobs = job_archive.select(snapshot.document or {}, (snapshot.document or {}).get("archive_filter", "visible"))["jobs"]
+    # 03L: one row per Job, its current Run; earlier Runs are named under it.
+    jobs, earlier = job_archive.current_runs(job_archive.select(snapshot.document or {}, (snapshot.document or {}).get("archive_filter", "visible")))
     if (snapshot.document or {}).get("project_filter"):
         lines.append(project_views.filter_label(snapshot.document, snapshot.document["project_filter"]))
     if todo:
@@ -297,6 +298,8 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
                      + (" · " + job_observation.index_reason(observed) if job_observation.index_reason(observed) else ""))
         if observed["headline_reason"]:
             lines.append("  " + observed["headline_reason"])
+        if earlier.get(job.get("job_id")):
+            lines.append("  " + job_archive.earlier_line(earlier[job["job_id"]]) + " (detail: view --job RUN_UUID)")
         lines.append("  Job age " + job_observation.job_age(job, observed_at))
         lines.append("  " + observed["summary"])
         if job.get("control_mode"):

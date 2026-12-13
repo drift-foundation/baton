@@ -2455,8 +2455,8 @@ once it has a terminal outcome (closed, satisfied elsewhere, integrated or
 owner-marked DONE) and every one of its Runs has ended (completed, cancelled
 and settled, failed or superseded); a refusal names the failing condition and
 the command that resolves it (`manager mark-done`, `disposition close`,
-`manager cancel-job` or `manager withdraw-replacement`). A superseded Run stays
-as history under its Job. The retired Run-level `archive-job`/`restore-job`
+`manager cancel-job` or `manager withdraw-replacement`). A Run superseded by
+`replace-run` leaves the default view at once (`--archive all` shows it). The retired Run-level `archive-job`/`restore-job`
 refuse and name these verbs; their earlier receipts are honoured read-only (a
 Job all of whose Runs were archived that way stays archived until restored).
 Restore makes the Job visible again; it does not reopen execution. Existing
