@@ -79,6 +79,9 @@ class Profile:
     def __init__(self):
         self.held = {}
         self.current_revision = None
+        # 03I: checkpoints are also kept by reference, as distinct Git refs
+        # are: another line's revision 1 never erases this line's.
+        self.by_reference = {}
 
     def materialize(self, source, repository, declared_base):
         if not os.path.exists(repository):
@@ -94,12 +97,13 @@ class Profile:
                     "path_set_digest": digest(paths),
                     "reference": f"checkpoint/{line_id}/{revision}"}
         self.held[revision] = evidence
+        self.by_reference[evidence["reference"]] = evidence
         self.current_revision = revision
         return dict(evidence)
 
     def validate(self, repository, evidence, *, current=False):
         revision = int(evidence["head"], 16)
-        if self.held.get(revision) != evidence:
+        if self.held.get(revision) != evidence and self.by_reference.get(evidence["reference"]) != evidence:
             raise ContractRefusal("policy", "profile-uncertified",
                                   "checkpoint evidence is not retained")
         if current and self.current_revision != revision:

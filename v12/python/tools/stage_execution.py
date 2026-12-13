@@ -4694,8 +4694,31 @@ class StageDeployment:
                 if prior_line['declared_base'] != reserved['original_review_base']:
                     _refuse('retained input changed its original review base')
                 review_cycles._validate_line_object(prior_line)
-                if self.profile.head_of(prior_line['line_path']) != retained['head']:
-                    _refuse('retained replacement input head changed')
+                # 03I: the retained input is the predecessor line's frozen
+                # checkpoint, not its mutable HEAD. A released producer may
+                # leave unverified commits past that checkpoint (an `unable`
+                # ending); they stay on the predecessor line, and the new line
+                # materializes the exact checkpoint commit. What must hold is
+                # that the checkpoint replace-run recorded is still current and
+                # its reference still names the same head and tree.
+                current = prior_line['current_checkpoint_id']
+                checkpoint = None if current is None else review_cycles.checkpoint_of(self.control, current)
+                evidence = None if checkpoint is None else checkpoint['evidence']
+                if checkpoint is None or checkpoint['state'] != 'frozen' or evidence is None \
+                        or (evidence['head'], evidence['tree']) != (retained['head'], retained['tree']):
+                    _refuse(f"retained replacement input is no longer the predecessor line's current frozen checkpoint, "
+                            f"so a retry of Run {job_id} cannot help; cancel it with `manager cancel-job --instance "
+                            f"<instance.json> --job {job_id} --reason <reason>`, then run `manager replace-run --instance "
+                            f"<instance.json> --job {binding['job_work_id']} --expect-run {job_id} --request-id <new-uuid> "
+                            f"--reason <reason>`, which carries the line's current checkpoint forward",
+                            category="refused", code="precondition")
+                try:
+                    self.profile.validate(prior_line['line_path'], evidence)
+                except checkpoint_profiles.ProfileRefusal as refused:
+                    phase = next(one['kind'] for one in submission.stages_of(self.jobs, job_id) if one['kind'] in ('implementation', 'design'))
+                    _refuse(f"retained replacement input checkpoint no longer verifies ({refused}); once its reference "
+                            f"is restored, retry with `manager start-phase --instance <instance.json> --job {job_id} "
+                            f"--phase {phase} --operation <new-uuid> --body <answer>`")
                 source = source_boundary.nominate_source(prior_line['line_path'])
                 base = reserved['original_review_base']
         created = review_cycles.create_line(

@@ -220,13 +220,19 @@ class JoinedDispatch(TestCase):
     def test_retained_candidate_keeps_original_base_and_producer_in_separate_line(self):
         self.joined(retained=True)
 
+    def test_retained_candidate_launches_when_predecessor_line_head_moved_past_checkpoint(self):
+        # 03I: a released producer's unverified commit past the frozen
+        # checkpoint leaves the predecessor's HEAD elsewhere; the successor
+        # still materializes the exact retained checkpoint.
+        self.joined(retained=True, moved=True)
+
     def test_prior_review_round_survives_replacement(self):
         self.joined(correction=True)
 
     def test_drain_accepts_replacement_but_resume_is_required_for_first_launch(self):
         self.joined(draining=True)
 
-    def joined(self, retained=False, correction=False, draining=False):
+    def joined(self, retained=False, correction=False, draining=False, moved=False):
         from tests.tools.test_parked_work_nomination import JoinedNomination
         from baton_v12.job_manager import creation, templates, scheduler
         from baton_v12.worker_manager import review_cycles
@@ -242,7 +248,7 @@ class JoinedDispatch(TestCase):
         carried = None
         if retained:
             # Deterministic checkpoint-profile boundary; all custody owners are real.
-            case.profile_seam.head_of = lambda path: case.profile_seam.held[case.profile_seam.current_revision]['head']
+            case.profile_seam.head_of = lambda path: f'{0xbad:040x}' if moved else case.profile_seam.held[case.profile_seam.current_revision]['head']
             carried = dict(head=f'{1:040x}', tree=f'{101:040x}', producing_attempt=old['attempt_id'])
         if correction:
             self.assertEqual(case.turn(held, 'implementation', old['attempt_id'], case.job), 0)
@@ -816,6 +822,68 @@ class ReplaceRunCommand(TestCase):
         self.assertEqual(answer['retained'], dict(head=evidence['head'], tree=evidence['tree'], producing_attempt=self.producer))
         self.assertEqual(answer['original_review_base'], evidence['base'])
         self.launched(case, held, first, answer, failed)
+
+    def replaced_with_retained_input(self):
+        case, held, first, failed = self.failed_run(reviewed=True)
+        # The live shape: the predecessor line's HEAD is an unverified commit past its checkpoint.
+        case.profile_seam.head_of = lambda path: 'b' * 40
+        answer = self.command(case)
+        self.assertIsNotNone(answer['retained'])
+        return case, held, first, answer
+
+    def test_03I_stale_retained_checkpoint_refuses_naming_cancel_and_replace(self):
+        from baton_v12.worker_manager import review_cycles
+        case, held, first, answer = self.replaced_with_retained_input()
+        actual = review_cycles.checkpoint_of
+        def advanced(store, checkpoint_id):
+            held_checkpoint = actual(store, checkpoint_id)
+            return dict(held_checkpoint, evidence=dict(held_checkpoint['evidence'], head='e' * 40))
+        with mock.patch.object(review_cycles, 'checkpoint_of', side_effect=advanced):
+            case.ticked(held, rounds=3)  # admission; its preparation is refused the same way
+            self.assertEqual(case.states(held, answer['run_id'])['implementation'], 'exceptional')
+            with self.assertRaises(ContractRefusal) as raised:
+                held['composed'].deployment.line_for(answer['run_id'])
+        message = raised.exception.message
+        self.assertIn('no longer the predecessor line', message)
+        self.assertIn('manager cancel-job --instance <instance.json> --job ' + answer['run_id'] + ' --reason <reason>', message)
+        self.assertIn('manager replace-run --instance <instance.json> --job ' + first['work_id'] + ' --expect-run ' + answer['run_id']
+                      + ' --request-id <new-uuid> --reason <reason>', message)
+
+    def test_03I_unverifiable_retained_checkpoint_refuses_naming_start_phase(self):
+        from baton_v12.checkpoint_profiles import ProfileRefusal
+        case, held, first, answer = self.replaced_with_retained_input()
+        def unverifiable(repository, evidence, *, current=False):
+            raise ProfileRefusal('the retained checkpoint reference moved')
+        case.profile_seam.validate = unverifiable
+        case.ticked(held, rounds=3)  # admission; its preparation is refused the same way
+        self.assertEqual(case.states(held, answer['run_id'])['implementation'], 'exceptional')
+        with self.assertRaises(ContractRefusal) as raised:
+            held['composed'].deployment.line_for(answer['run_id'])
+        message = raised.exception.message
+        self.assertIn('no longer verifies (the retained checkpoint reference moved)', message)
+        self.assertIn('manager start-phase --instance <instance.json> --job ' + answer['run_id']
+                      + ' --phase implementation --operation <new-uuid> --body <answer>', message)
+
+    def test_03I_replacing_a_run_refused_before_its_line_carries_the_retained_input(self):
+        """The live shape of 1b8146b1/1d4ed2ce: a replacement refused while
+        proving its retained input never creates a line; cancelling and
+        replacing it again keeps the candidate instead of the original base."""
+        from baton_v12.checkpoint_profiles import ProfileRefusal
+        from baton_v12.job_manager import cancellation
+        case, held, first, answer = self.replaced_with_retained_input()
+        validate = case.profile_seam.validate
+        def unverifiable(repository, evidence, *, current=False):
+            raise ProfileRefusal('fixture: transient reference failure')
+        case.profile_seam.validate = unverifiable
+        case.ticked(held, rounds=3)
+        case.profile_seam.validate = validate
+        self.assertEqual(case.states(held, answer['run_id'])['implementation'], 'exceptional')
+        cancellation.request(held['jobs'], job_id=answer['run_id'], reason='Owner cancels the refused replacement')
+        case.ticked(held, rounds=3)
+        again = self.command(case, expect_run=answer['run_id'])
+        self.assertEqual(again['retained'], answer['retained'])
+        self.assertEqual(again['original_review_base'], answer['original_review_base'])
+        case.driven(held, again['run_id'])
 
     def test_stale_expected_run_refuses_without_effects(self):
         case, held, first, failed = self.cancelled_run()

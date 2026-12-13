@@ -84,6 +84,20 @@ def retained_input(jobs, control, *, work_id, run, base):
     line = control._connection.execute(
         "SELECT line_id,declared_base,current_checkpoint_id FROM review_lines WHERE authority_uuid=? AND work_id=? AND coalesce(run_id,'')=?",
         (jobs.authority_uuid, work_id, scope or "")).fetchone()
+    if line is None and scope is not None:
+        # 03I: a replacement Run refused before it created its own line still
+        # holds its predecessor's retained input. Carry it forward from the
+        # line that input came from, at that line's CURRENT checkpoint, so a
+        # second replacement neither drops the candidate nor repeats a stale one.
+        carried = next((one['retained'] for one in run_replacement.reservations(jobs._connection) if one['job_id'] == run), None)
+        if carried is None:
+            return None
+        line = control._connection.execute(
+            "SELECT l.line_id,l.declared_base,l.current_checkpoint_id FROM review_lines l JOIN line_writers w ON w.line_id=l.line_id WHERE w.runtime_attempt_id=? AND l.authority_uuid=? AND l.work_id=?",
+            (carried['producing_attempt'], jobs.authority_uuid, work_id)).fetchone()
+        if line is None:
+            _refuse("the retained input of Run " + run + " names a producer whose line is gone; replace Run " + run
+                    + " is not possible with its candidate -- close the Job with manager close-job or submit a successor Job")
     if line is None or line["current_checkpoint_id"] is None:
         return None
     if line["declared_base"] != base:
