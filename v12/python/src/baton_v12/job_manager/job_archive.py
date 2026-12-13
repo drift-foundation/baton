@@ -41,7 +41,7 @@ def change(store, job_id, *, archived, operation_id, actor, operations):
     # terminal as a closed, integrated, declined or retired one.
     terminal = (job.get("lifecycle") == "closed" or job.get("integration") is not None
                 or job.get("integration_declined") is not None or job.get("successful_done") is not None
-                or (job.get("cancellation") or {}).get("shutdown") == "complete")
+                or (job.get("cancellation") or {}).get("shutdown") == "complete" or job.get("superseded") is not None)
 
     def apply(connection):
         job_integration._recheck_current(store, job_id, identity)

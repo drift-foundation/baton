@@ -1037,7 +1037,8 @@ class ContainedReplacementAdmission(TestCase):
         self.addCleanup(fixed.close)
         self.assertIsNone(self.tick(fixed))
         self.assertEqual(self.case.authority.job_runs(self.case.work)['acting_job_id'], refusing['job_id'])
-        self.assertEqual(self.status_of(fixed, self.case.prior)['replacement']['state'], 'active')
+        # 03F2: once admitted, the predecessor is superseded (was 'active').
+        self.assertEqual(self.status_of(fixed, self.case.prior)['replacement']['state'], 'superseded')
 
 
 class PreO2OManifestReplacement(TestCase):
@@ -1211,3 +1212,107 @@ class RefusedWithdrawalHealing(TestCase):
         self.assertEqual(shown['state'], 'withdrawing')
         self.assertIn('fixture refusal of the Authority half', shown['refusal']['message'])
         self.assertIn('withdraw-replacement', shown['next_action'])
+
+
+class SupersededPredecessor(TestCase):
+    """03F2: an admitted replacement supersedes and archives its predecessor.
+
+    Real Authority, Run store, scheduler, closure and projection owners. The
+    pre-fix shape (admitted, no disposition) is produced by the real
+    single-binding admission step `scheduler._resume_one`.
+    """
+    setUp = ContainedReplacementAdmission.setUp
+    operands_for = ContainedReplacementAdmission.operands_for
+    status_of = ContainedReplacementAdmission.status_of
+    tick = ContainedReplacementAdmission.tick
+
+    def close(self, job_id, operation='close-superseded'):
+        from baton_v12.job_manager import owner_closure
+        participant = run_replacement.receipt(self.store, self.reserved['operation_id'], run_replacement.RESERVE)['actor']['participant']
+        actor = dict(authority_uuid=self.store.authority_uuid, participant=participant,
+                     principal=self.case.authority.principal_of(participant), uid=0)
+        return owner_closure.close(self.store, self.case.authority, self.control, job_id, operation_id=operation, comment='replaced', actor=actor)
+
+    def accept(self, operands=None):
+        binding = self.case.accept(operands or self.case.operands(retained=None))
+        self.reserved = binding
+        return binding
+
+    def admit_pre_fix(self, binding):
+        from baton_v12.job_manager import scheduler
+        scheduler._resume_one(self.store, self.case.authority, self.control, binding)
+        self.assertEqual(self.case.authority.job_runs(binding['work_id'])['acting_job_id'], binding['job_id'])
+
+    def assert_superseded(self, prior, successor, store=None):
+        from baton_v12.job_manager import job_archive
+        from tools import job_observation
+        shown = self.status_of(store or self.store, prior)
+        self.assertEqual((shown.get('superseded') or {}).get('superseded_by'), successor, 'the replaced Run has no superseded disposition')
+        record = shown['superseded']
+        owner = record['requested_by']['participant']
+        self.assertTrue(owner)
+        self.assertEqual(record['requested_by']['request_id'], record['operation_id'])
+        # The tick records it: the manager incarnation, never the owner.
+        self.assertEqual(record['recorded_by'], dict(manager_incarnation=(store or self.store).incarnation))
+        wording = 'replaced by ' + owner + '; superseded recorded by manager ' + (store or self.store).incarnation + ' at ' + record['recorded_at']
+        self.assertEqual(record['summary'], wording)
+        self.assertEqual(shown['replacement']['state'], 'superseded')
+        self.assertTrue(shown['archived'])
+        document = dict(jobs=[shown])
+        self.assertEqual(job_archive.select(document, 'visible')['jobs'], [])
+        self.assertEqual(job_archive.select(document, 'archived')['jobs'], [shown])
+        headline, reason = job_observation._job_headline(shown, [])
+        self.assertEqual(headline, 'SUPERSEDED')
+        self.assertEqual(job_observation.index_status(shown, dict(headline=headline, headline_reason=reason))[0], 'SUPERSEDED ARCHIVED')
+        self.assertIn(successor, reason)
+        self.assertIn(wording, reason)
+
+    def test_admitted_replacement_supersedes_and_archives_its_predecessor(self):
+        binding = self.accept()
+        self.assertIsNone(self.tick())
+        self.assert_superseded(self.case.prior, binding['job_id'])
+
+    def test_close_of_a_superseded_run_returns_its_receipt_idempotently(self):
+        binding = self.accept()
+        self.tick()
+        try:
+            first = self.close(self.case.prior)
+            again = self.close(self.case.prior, operation='close-superseded-again')
+        except ContractRefusal as refusal:
+            self.fail('close-job refused a superseded Run: ' + refusal.message)
+        self.assertEqual(first, again)
+        self.assertEqual((first['job_id'], first['superseded_by']), (self.case.prior, binding['job_id']))
+        self.assertEqual(first['recorded_by'], dict(manager_incarnation=self.store.incarnation))
+        self.assertTrue(first['summary'].startswith('replaced by ' + first['requested_by']['participant'] + '; superseded recorded by manager '))
+
+    def test_unadmitted_fence_refusal_names_withdraw_replacement(self):
+        binding = self.accept()
+        with self.assertRaisesRegex(ContractRefusal, 'fenced by replacement reservation.*manager withdraw-replacement --instance INSTANCE --job '
+                                    + self.case.work + ' --expect-run ' + binding['job_id']):
+            self.close(self.case.prior)
+
+    def test_already_admitted_replacements_heal_on_the_next_tick(self):
+        binding = self.accept()
+        self.admit_pre_fix(binding)
+        self.assertNotIn('superseded', self.status_of(self.store, self.case.prior))
+        self.assertIsNone(self.tick())
+        self.assert_superseded(self.case.prior, binding['job_id'])
+
+    def test_healing_is_contained_per_item(self):
+        refusing = self.accept()
+        other = self.case.accept(self.operands_for(self.other['job_id'], self.other['work_id']))
+        self.admit_pre_fix(refusing)
+        self.admit_pre_fix(other)
+        real = self.store.transact
+        calls = []
+        def transact(operation, kind, signature, action):
+            if kind == 'run-replacement.superseded' and refusing['operation_id'] in operation:
+                calls.append(operation)
+                raise ContractRefusal('refused', 'precondition', 'fixture refusal of this one disposition')
+            return real(operation, kind, signature, action)
+        with mock.patch.object(self.store, 'transact', transact):
+            self.assertIsNone(self.tick(), 'one refused disposition stopped the serving tick')
+            self.assertIsNone(self.tick())
+        self.assert_superseded(self.other['job_id'], other['job_id'])
+        self.assertNotIn('superseded', self.status_of(self.store, self.case.prior))
+        self.assertEqual(len(calls), 1, 'a refused disposition is retried every tick')

@@ -26,6 +26,9 @@ REFUSED = 'run-replacement.admission-refused'
 WITHDRAWN_COMPLETE = 'run-replacement.withdrawal-completed'
 HEAL_REFUSED = 'run-replacement.withdrawal-refused'
 ADMITTED = 'run-replacement.admitted'
+# 03F2: the predecessor's final disposition once its replacement is admitted.
+SUPERSEDED = 'run-replacement.superseded'
+SUPERSEDE_REFUSED = 'run-replacement.supersede-refused'
 
 
 def _refuse(message):
@@ -76,10 +79,79 @@ def fence_in(connection, job_id):
     return None
 
 
+def admitted_in(connection, operation_id):
+    row = read_rows(connection, "operations", columns=("state",), equal=(("operation_id", ADMITTED + ':' + operation_id),)).fetchone()
+    return row is not None and row[0] == 'committed'
+
+
 def require_unfenced(connection, job_id):
     fence = fence_in(connection, job_id)
     if fence is not None:
-        _refuse('Run is fenced by replacement reservation ' + fence['operation_id'])
+        if admitted_in(connection, fence['operation_id']):
+            # 03F2: the serving manager records the predecessor superseded on
+            # its next pass; close-job then returns that receipt.
+            _refuse('Run is fenced by replacement reservation ' + fence['operation_id'] + ': replacement Run ' + fence['job_id']
+                    + ' is admitted and the serving manager (`manager serve`) records Run ' + fence['predecessor']
+                    + ' as superseded on its next pass; follow Run ' + fence['job_id'] + ' with `manager status`')
+        _refuse('Run is fenced by replacement reservation ' + fence['operation_id'] + ' (replacement Run ' + fence['job_id']
+                + ', not yet admitted); to abandon that replacement run `' + _command(fence['work_id'], fence['job_id']) + '`')
+
+
+def superseded_in(connection, job_id):
+    """03F2: the committed superseded disposition of Run `job_id`, or None."""
+    for row in read_rows(connection, "operations", columns=("result",), equal=(("kind", SUPERSEDED), ("state", "committed")), order=("rowid",)):
+        value = json.loads(row[0])
+        if value['job_id'] == job_id:
+            return value
+    return None
+
+
+def superseded_summary(requested, incarnation, at):
+    return ('replaced by ' + str(requested.get('participant')) + '; superseded recorded by manager '
+            + str(incarnation) + ' at ' + str(at))
+
+
+def supersede(store, reserved):
+    """03F2: record the predecessor of an ADMITTED replacement as superseded.
+
+    The final disposition of the replaced Run: it names its successor and the
+    owner who replaced it, leaves the live status and is archived. Replay-safe;
+    refused (and nothing written) unless the replacement is admitted.
+    """
+    operation = reserved['operation_id']
+    operands = dict(operation_id=operation, job_id=reserved['predecessor'], superseded_by=reserved['job_id'], work_id=reserved['work_id'])
+    def act(connection):
+        if not admitted_in(connection, operation):
+            _refuse('replacement Run ' + reserved['job_id'] + ' is not admitted; its predecessor is not superseded')
+        # Attribution: the owner REQUESTED the replacement; the serving
+        # manager, not the owner, records this disposition.
+        at = store._now()
+        requested = dict(reserved['actor'], request_id=operation)
+        return dict(operands, schema='baton.v12.run-superseded/1', requested_by=requested,
+                    recorded_by=dict(manager_incarnation=store.incarnation), recorded_at=at,
+                    summary=superseded_summary(requested, store.incarnation, at))
+    return store.transact(SUPERSEDED + ':' + operation, SUPERSEDED, job_signature(SUPERSEDED, operands), act)
+
+
+def supersede_admitted(store):
+    """03F2: every admitted, not yet superseded replacement supersedes its predecessor.
+
+    Called by every serving tick, so instances whose replacements were
+    admitted before this existed heal with no owner action. CONTAINED per
+    item: a refusal is recorded once per incarnation and the rest proceed.
+    """
+    from ..authority import Refusal
+    done = []
+    for reserved in reservations(store._connection):
+        operation = reserved['operation_id']
+        if (store.operation_record(SUPERSEDED + ':' + operation) is not None or not admitted_in(store._connection, operation)
+                or refused_this_incarnation(store, operation, SUPERSEDE_REFUSED)):
+            continue
+        try:
+            done.append(supersede(store, reserved))
+        except (ContractRefusal, Refusal) as refusal:
+            record_refusal(store, reserved, refusal, SUPERSEDE_REFUSED)
+    return done
 
 
 def final_disposition_in(connection, job_id):
@@ -273,6 +345,10 @@ def reported(store, job_id):
         return dict(found, state='withdrawn', reason=withdrawn['reason'], withdrawn_at=withdrawn['at'],
                     next_action=('Run ' + job_id + ' is ended and unfenced: close it with `manager close-job` or replace it again with `manager replace-run --job '
                                  + reserved['work_id'] + ' --expect-run ' + job_id + '`'))
+    superseded = superseded_in(store._connection, job_id)
+    if superseded is not None and superseded['operation_id'] == operation:
+        return dict(found, state='superseded', superseded_at=superseded['recorded_at'],
+                    next_action='Run ' + job_id + ' is superseded and archived; follow Run ' + reserved['job_id'])
     if store.operation_record(scheduler.REPLACEMENT_ACTIVE + ':' + operation) is not None:
         return dict(found, state='active', next_action='follow Run ' + reserved['job_id'])
     admitted = store.operation_record(ADMITTED + ':' + operation)

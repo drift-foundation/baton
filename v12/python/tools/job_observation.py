@@ -63,7 +63,7 @@ def decision_actions(job, phases):
     are canonical read fields; diagnostic prose never determines membership.
     Terminal headlines and concurrent progress take precedence in _job_headline.
     """
-    if job.get("successful_done") or job.get("owner_closure") or job.get("lifecycle") == "closed" or integration_receipt(job) or integration_declined(job):
+    if job.get("successful_done") or job.get("owner_closure") or job.get("superseded") or job.get("lifecycle") == "closed" or integration_receipt(job) or integration_declined(job):
         return []
     actions = []
     job_id = shlex.quote(str(job.get("job_id", "unknown")))
@@ -187,6 +187,12 @@ def decision_actions(job, phases):
 def _job_headline(job, phases):
     if job.get("successful_done"):
         return "DONE", "owner marked successful"
+    superseded = _mapping(job.get("superseded"))
+    if superseded:
+        # 03F2: the replaced Run's final disposition names its successor.
+        return "SUPERSEDED", ("superseded by Run " + _status_text(superseded.get("superseded_by")) + "; replaced by "
+                              + _status_text(_mapping(superseded.get("requested_by")).get("participant")) + "; superseded recorded by manager "
+                              + _status_text(_mapping(superseded.get("recorded_by")).get("manager_incarnation")) + " at " + _status_text(superseded.get("recorded_at")))
     stages = _rows(job.get("stages"))
     states = [phase["state"] for phase in phases]
     manual_open = job.get("mode") == "MANUAL" and job.get("lifecycle") == "open"

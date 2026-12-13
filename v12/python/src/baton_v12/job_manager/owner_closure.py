@@ -35,8 +35,17 @@ def close(store, authority, control, job_id, *, operation_id, comment, actor):
     found, receipt = store.replay(operation, signature, kind=KIND)
     if found:
         return receipt
+    from . import run_replacement
+    superseded = run_replacement.superseded_in(store._connection, job_id)
+    if superseded is not None:
+        # 03F2: a superseded Run already has its final disposition; closing it
+        # returns that receipt, every time.
+        return superseded
+    # The replacement fence is the real blocker; its refusal names its exit.
+    run_replacement.require_unfenced(store._connection, job_id)
     if manual_takeover.receipt_of(store, job_id) is None:
-        refuse('ordinary Job closure requires explicit take-manual-control first')
+        refuse('ordinary Job closure requires explicit take-manual-control first: run `manager take-manual-control --instance INSTANCE --job '
+               + job_id + ' --operation NEW-UUID`, then rerun `manager close-job`')
     identity = job_integration._phase_identity(store, job_id)
     # Observe other owners only outside our transaction. All attempts, including
     # replaced ones, must have settled their runtime obligations. Admission is

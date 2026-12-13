@@ -1721,6 +1721,9 @@ def resume_replacements(store, authority, control, *, integration_account=None):
             continue
         if answer is not None:
             answers.append(answer)
+    # 03F2: an admitted replacement supersedes its predecessor (contained per
+    # item); this also heals replacements admitted before the disposition existed.
+    run_replacement.supersede_admitted(store)
     return answers
 
 

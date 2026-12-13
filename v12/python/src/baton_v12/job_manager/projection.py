@@ -1320,6 +1320,9 @@ def status(store, operations, *, observed_at, job_ids=None):
         replacement = run_replacement.reported(store, job["job_id"])
         if replacement is not None:
             job["replacement"] = replacement
+            superseded = run_replacement.superseded_in(store._connection, job["job_id"])
+            if superseded is not None:
+                job["superseded"] = superseded
         closure = snapshot["closures"].get(job["job_id"])
         if closure:
             job.update(lifecycle="closed", closed_at=closure["recorded_at"], owner_closure=closure)
@@ -1345,7 +1348,8 @@ def status(store, operations, *, observed_at, job_ids=None):
         version = documents.MANUAL_STATUS_SCHEMA
     for job in jobs:
         receipt = snapshot["archives"].get(job["job_id"])
-        job["archived"] = bool(receipt and receipt["archived"])
+        # 03F2: a superseded Run is archived unless the owner restored it.
+        job["archived"] = bool(receipt["archived"]) if receipt else "superseded" in job
         if receipt:
             job["archive_receipt"] = receipt
     selected = getattr(store, '_status_selected_jobs', None)
