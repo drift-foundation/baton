@@ -158,7 +158,14 @@ def decision_actions(job, phases):
         if phase["state"] in TERMINAL_STATES:
             continue
         hold = _owner_hold(stage)
-        if hold and phase["live_attempt"] and not _owner_decision(stage, job):
+        failed_provider = hold and _mapping(stage.get("runtime")).get("provider_failure")
+        if failed_provider and phase["live_attempt"] and not _owner_decision(stage, job):
+            # Work 033: a provider failure is no work; Start settles a stopped
+            # runtime as non-work and retries, so it is the one command named.
+            # A runtime not yet stopped offers nothing Start would refuse.
+            if _mapping(stage.get("runtime")).get("execution_runtime") in ("quiescent", "destroyed"):
+                add(identity, hold + "; " + _hold_action(stage, job), "manager start-phase" + common + " --phase " + kind + " --operation <stable-operation-id>")
+        elif hold and phase["live_attempt"] and not _owner_decision(stage, job):
             add(identity, hold + "; " + _hold_action(stage, job), "manager settle-attempt" + common + " --phase " + kind + " --attempt " + shlex.quote(str(stage.get("attempt_id"))) + " --operation <stable-operation-id>"
                 + (" --accept-unconfirmed-attribution" if _acceptable_hold(stage, job) else ""))
         elif phase["live_attempt"] and held_ending(stage):
@@ -1071,7 +1078,9 @@ def _hold_action(stage, job=None):
         return ("owner settle-attempt --accept-unconfirmed-attribution accepts this result with the requested model "
                 "recorded and the actual model unconfirmed")
     if _mapping(stage.get("runtime")).get("provider_failure"):
-        return "not acceptable work; owner settle-attempt then start-phase retries the phase"
+        return ("not acceptable work; owner start-phase settles the stopped runtime as non-work and retries the phase"
+                if _mapping(stage.get("runtime")).get("execution_runtime") in ("quiescent", "destroyed")
+                else "not acceptable work; the runtime has not stopped, so it is not settled yet")
     declaration = _mapping(_diagnostic(stage, stage.get("attempt_id")).get("worker_declaration"))
     if _declared_fact(declaration, "disposition") != "unable":
         return "owner action needed"

@@ -418,7 +418,7 @@ def main(argv, *, clock=None, stream=None):
 def _settle_prior(configuration, jobs, control, rows, selected):
     """Settle only this Job's ended reservations through their original owners."""
     from baton_v12.job_manager import scheduler, job_control, job_integration
-    from baton_v12.worker_manager import attempts, review_cycles
+    from baton_v12.worker_manager import attempts, model_attribution, review_cycles
     job_id = selected['job_id']
     job_control.refuse_closed(jobs._connection, job_id, 'owner Start', now=jobs._now(), stage_id=selected['stage_id'])
     if job_integration.receipt_of(jobs, job_id) or job_integration.declined_of(jobs, job_id):
@@ -435,12 +435,19 @@ def _settle_prior(configuration, jobs, control, rows, selected):
         if allocation['allocation_state'] == 'recovery-required':
             owner.refuse('Start cannot release a recovery-required provider allocation; '
                          'attempt ' + episode['attempt_id'] + ' holds that outstanding recovery')
-        if runtime is None or runtime['execution_runtime'] != 'destroyed':
+        # Work 033: a provider failure produced no acceptable work. Its runtime
+        # was POSITIVELY observed stopped (`quiescent`); Start settles it as
+        # non-work through the ordinary settlement owner below. Anything that
+        # might still execute (running, uncertain, start-requested) refuses.
+        non_work = (runtime is not None and runtime['execution_runtime'] == 'quiescent'
+                    and model_attribution.provider_failure(control, episode['attempt_id']) is not None
+                    and model_attribution.acceptance_of(control, episode['attempt_id']) is None)
+        if not non_work and (runtime is None or runtime['execution_runtime'] != 'destroyed'):
             owner.refuse('Start requires exact prior runtime cessation; attempt '
                          + episode['attempt_id'] + "'s runtime is "
                          + ('not recorded' if runtime is None else repr(runtime['execution_runtime']))
                          + ' and settling that execution is the outstanding obligation')
-        wanted.append(dict(row, **episode))
+        wanted.append(dict(row, **episode, non_work=non_work))
     if not wanted:
         return
     operations = stopped_settlement._composed(configuration, jobs, control)
@@ -450,7 +457,12 @@ def _settle_prior(configuration, jobs, control, rows, selected):
             runtime = attempts.attempt_runtime_of(control, attempt)
             scheduler.hold_settlement(jobs, attempt)
             if runtime['cleanup'] not in ('complete', 'retained'):
-                operations.settle_ended_attempt(stage=stage)
+                if stage['non_work']:
+                    operations.settle_ended_attempt(stage={key: value for key, value in stage.items() if key != 'non_work'}, retire_stopped=True)
+                    if attempts.attempt_runtime_of(control, attempt)['execution_runtime'] != 'destroyed':
+                        owner.refuse('Start settlement of a provider failure requires the exact runtime destroyed')
+                else:
+                    operations.settle_ended_attempt(stage={key: value for key, value in stage.items() if key != 'non_work'})
             review_cycles.end_retained_review(control, attempt_id=attempt)
             from baton_v12.worker_manager import tokens
             inventory = next(one for one in attempts.runtime_recovery_inventory(control) if one['attempt_id'] == attempt)

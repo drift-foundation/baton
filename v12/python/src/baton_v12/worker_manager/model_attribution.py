@@ -53,6 +53,8 @@ def assessment_of(control, attempt):
 # may accept such a result explicitly; nothing accepts it automatically.
 ACCEPTABLE_CAUSES = ("model-attribution-incomplete", "model-attribution-missing")
 ACCEPTED_OUTCOME = "owner-accepted-unconfirmed"
+# Work 033: a provider that refused for its usage or rate limit did no work either.
+_LIMIT = ("usage limit", "rate limit", "rate_limit", "limit reached", "429", "quota")
 _AUTHENTICATION = ("authenticate", "authentication", "oauth", "unauthorized", "401", "invalid api key", "token revoked")
 
 
@@ -78,7 +80,8 @@ def provider_failure(control, attempt):
             continue
         if type(value) is dict and value.get("type") == "result" and value.get("is_error") is True:
             text = str(value.get("result") or value.get("subtype") or "")
-            kind = "authentication" if any(word in text.lower() for word in _AUTHENTICATION) else "error"
+            kind = ("authentication" if any(word in text.lower() for word in _AUTHENTICATION)
+                    else "limit" if any(word in text.lower() for word in _LIMIT) else "error")
             return {"kind": kind, "detail": text[:200]}
     return None
 

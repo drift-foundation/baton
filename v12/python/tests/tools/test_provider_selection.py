@@ -2786,3 +2786,103 @@ class SelectedInboxCatchup(unittest.TestCase):
 
     def test_selected_codex_catchup_survives_real_intake_and_attribution(self):
         self.exercise(CodexToClaude)
+
+
+class ProviderFailureRetry(unittest.TestCase):
+    """Work 033: after a provider failure that produced no acceptable work,
+    ONE online owner command (`manager start-phase`) retries the phase. Real
+    owners; the provider and engine are this module's simulations."""
+
+    def held_failure(self, result):
+        from tests.tools import test_owner_phase_start as owner_tests
+        from baton_v12.worker_manager import attempts
+        class Fixture(owner_tests.OwnerPhaseStart, SelectedBase):
+            turn = SelectedBase.turn
+            provider = SelectedBase.provider
+            worker = SelectedBase.worker
+
+            def bootstrap_document(self):
+                for stage in self.submission['jobs'][0]['stages']:
+                    stage['profile_digest'] = self.config['profile_digest']
+                return super().bootstrap_document()
+
+        case = Fixture('test_standalone_implementation_settlement')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        case.reported = []
+        case.terminal_changes = {"is_error": True, "result": result}
+        real_engine = type(case.engine).__call__
+        def filtered(engine, argv, **kwargs):
+            # The fixture runs no custody-helper containers; honor Docker's name filter.
+            if argv[1] == 'ps' and any(str(word).startswith('name=') for word in argv):
+                return engine.answer(stdout='')
+            return real_engine(engine, argv, **kwargs)
+        case.enterContext(mock.patch.object(type(case.engine), '__call__', filtered))
+        case.reconnect()
+        case.drive(case.job, case.ops, 'implementation', 'waiting')
+        attempt = case.only_attempt(case.ops, 'implementation')
+        self.assertEqual(case.turn(case.control, 'implementation', attempt, case.mounted(case.ops, 'implementation', attempt),
+                                   edits={'harness.py': "print('not work')\n"}), 0)
+        for _ in range(4):
+            sweep(case.job, case.ops, now=fixtures.NOW)
+        self.assertEqual(model_attribution.assessment_of(case.control, attempt)['outcome'], 'held')
+        self.assertIsNotNone(model_attribution.provider_failure(case.control, attempt))
+        case.engine.stopped = True
+        case.worker_of(case.ops, 'implementation').refresh_runtime(dict(episodes_live(case.job), job_id='job-a', stage_id='job-a/implementation', kind='implementation'))
+        self.assertEqual(attempts.attempt_runtime_of(case.control, attempt)['execution_runtime'], 'quiescent')
+        case.ops.close()
+        return case, attempt
+
+    def decided(self, case):
+        from baton_v12.job_manager import status
+        from tools import job_observation
+        case.reconnect()
+        document = status(case.job, case.ops, observed_at=fixtures.NOW)
+        job = document['jobs'][0]
+        view = job_observation.job_view(document, job)
+        actions = [one for one in job_observation.decision_actions(job, view['phases']) if one['phase'] == 'job-a/implementation']
+        case.ops.close()
+        return actions
+
+    def retried(self, result, kind):
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import episodes, scheduler
+        from baton_v12.worker_manager import attempts
+        case, attempt = self.held_failure(result)
+        self.assertEqual(model_attribution.provider_failure(case.control, attempt)['kind'], kind)
+        actions = self.decided(case)
+        self.assertEqual([one['command'] for one in actions],
+                         ['manager start-phase --instance <instance> --job job-a --phase implementation --operation <stable-operation-id>'])
+        self.assertIn('provider failure: ' + kind, actions[0]['reason'])
+        launches = len(case.engine.starts)
+        # Online: no stack stop, no settlement-remove; the one named command.
+        try:
+            selected = case.select('implementation', 'retry-after-provider-failure')
+        except ContractRefusal as refused:
+            self.fail('start-phase after a provider failure was refused: ' + refused.message)
+        self.assertNotEqual(selected['attempt_id'], attempt)
+        # No stack stop: no stop epoch was ever opened and execution stays admitted.
+        from baton_v12.job_manager import admission_drain
+        self.assertEqual(admission_drain.execution_state(case.job)['history'], [])
+        runtime = attempts.attempt_runtime_of(case.control, attempt)
+        self.assertEqual(runtime['execution_runtime'], 'destroyed')
+        self.assertEqual(scheduler.allocation_of(case.job, attempt)['allocation_state'], 'released')
+        self.assertIsNone(model_attribution.acceptance_of(case.control, attempt))
+        # Idempotent replay: the same request answers the same receipt.
+        self.assertEqual(case.select('implementation', 'retry-after-provider-failure'), selected)
+        case.reconnect()
+        case.drive(case.job, case.ops, 'implementation', 'waiting')
+        self.assertEqual(episodes.live_of(case.job, 'job-a/implementation')['attempt_id'], selected['attempt_id'])
+        self.assertEqual(len(case.engine.starts), launches + 1)
+        self.assertEqual(self.decided(case), [])
+
+    def test_authentication_failure_retries_with_start_phase(self):
+        self.retried("Failed to authenticate: OAuth token revoked", 'authentication')
+
+    def test_limit_failure_retries_with_start_phase(self):
+        self.retried("Claude usage limit reached; your limit will reset at 5pm", 'limit')
+
+
+def episodes_live(job):
+    from baton_v12.job_manager import episodes
+    return episodes.live_of(job, 'job-a/implementation')
