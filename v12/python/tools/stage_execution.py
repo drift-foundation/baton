@@ -7038,8 +7038,11 @@ def _job_workers(deployment, stage, job=None):
     # deployment already holds. The document a worker would serve this Job
     # under names this Job's task, so the compatibility derived here is the
     # compatibility of the real delivery rather than of the installed one.
+    # 03K: a replacement successor's stage reads its predecessor's upgrade.
+    from baton_v12.job_manager.run_replacement import inherited_stage_upgrades
+    given = inherited_stage_upgrades(deployment.jobs._connection, deployment.given) if getattr(deployment, "jobs", None) is not None else deployment.given
     return binding, servable_workers(
-        deployment.given, binding, stage, job,
+        given, binding, stage, job,
         single_worker.job_task_reader(deployment.jobs)(
             job_id=stage["job_id"]),
         # THE CREATED TEMPLATE, read from the Job store's own creation

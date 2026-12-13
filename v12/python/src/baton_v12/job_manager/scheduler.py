@@ -204,7 +204,13 @@ def active_generation(store):
 
 def active_pool_document(store):
     active = active_generation(store)
-    return json.loads(active["document"]) if active else {}
+    return _inherited(store, json.loads(active["document"])) if active else {}
+
+
+def _inherited(store, pool):
+    """03K: replacement successors read their predecessor's stage image upgrades."""
+    from .run_replacement import inherited_stage_upgrades
+    return inherited_stage_upgrades(store._connection, pool)
 
 
 def upgrade_allows(change, worker_id, name, digest):
@@ -547,7 +553,7 @@ def _eligible_workers(store, stage, excluded=None):
         raise ContractRefusal("refused", "precondition",
                               "no worker pool generation is active")
     generation = active["generation"]
-    pool = json.loads(active["document"])
+    pool = _inherited(store, json.loads(active["document"]))
     change = pool.get("stage_image_upgrades", {}).get(stage["stage_id"], {})
     required = effective_stage(stage, pool) if "worker_ids" in change else stage
     lane = _lane(stage["kind"])

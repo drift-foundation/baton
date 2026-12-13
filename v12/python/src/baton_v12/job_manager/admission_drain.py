@@ -387,6 +387,11 @@ def _profile_strands(pool, old, new, stages, allocation):
             and (not stages or not all(_covered(pool, stage, new, allocation=allocation) for stage in stages)))
 
 
+def scheduler_inherited(store, pool):
+    from .scheduler import _inherited
+    return _inherited(store, pool)
+
+
 def recomposed_pins(store, pool):
     """W02X: pins a re-composed worker's new runtime profile would strand, READ-ONLY.
 
@@ -396,6 +401,7 @@ def recomposed_pins(store, pool):
     its stages cannot run; the same rule `validate_pool` refuses at activation.
     """
     proposed = {w["worker_id"]: w for w in pool["workers"]}
+    pool = scheduler_inherited(store, pool)
     return sorted({(old["worker_id"], blocker) for old, blocker, stages, allocation in _pins(store)
                    if old["worker_id"] in proposed and _profile_strands(pool, old, proposed[old["worker_id"]], stages, allocation)})
 
@@ -403,6 +409,7 @@ def recomposed_pins(store, pool):
 def validate_pool(store, pool, principals):
     """Pure own-store checks, called inside the activation transaction."""
     proposed = {w["worker_id"]: dict(w, canonical_principal=principals[w["participant"]]) for w in pool["workers"]}
+    pool = scheduler_inherited(store, pool)
     for worker_id in proposed:
         if worker_state(store, worker_id)["retired"]:
             _refuse("proposed pool contains retired worker " + worker_id)

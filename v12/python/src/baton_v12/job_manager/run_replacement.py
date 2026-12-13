@@ -432,3 +432,30 @@ def withdraw(store, authority, owner, *, work_id, run, reason):
     withdrawn = store.transact(WITHDRAWN + ':' + operation, WITHDRAWN, job_signature(WITHDRAWN, operands), act)
     selection = complete_withdrawal(store, authority, withdrawn, reserved)
     return dict(withdrawn, selection=selection)
+
+
+def inherited_stage_upgrades(connection, pool):
+    """03K: an admitted successor's stage inherits its predecessor stage's image upgrade.
+
+    `stage_image_upgrades` is keyed by stage id, and the owner recorded it for
+    the predecessor Run's stages. A successor carries the predecessor's frozen
+    workload profile verbatim (admission never re-resolves the deployment), so
+    without this the successor names a profile no configured worker offers any
+    more and every worker disagrees on "the workload profile". EXACT RULE: only
+    a committed admission's successor inherits, only the same stage kind, only
+    when the successor's stage has no upgrade of its own; chains follow
+    admission order. Returns `pool` unchanged when nothing is inherited.
+    """
+    upgrades = pool.get('stage_image_upgrades') if type(pool) is dict else None
+    if not upgrades:
+        return pool
+    inherited = dict(upgrades)
+    for row in read_rows(connection, 'operations', columns=('result',), equal=(('kind', ADMITTED), ('state', 'committed')), order=('rowid',)):
+        admitted = json.loads(row[0])
+        prefix = admitted['predecessor'] + '/'
+        for stage_id, change in list(inherited.items()):
+            if stage_id.startswith(prefix):
+                kind = stage_id[len(prefix):]
+                if change.get('kind') == kind:
+                    inherited.setdefault(admitted['job_id'] + '/' + kind, change)
+    return pool if inherited == upgrades else dict(pool, stage_image_upgrades=inherited)

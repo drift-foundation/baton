@@ -10,6 +10,7 @@ from baton_v12.job_manager import (POOL_SCHEMA, JobStore, PooledManagerOperation
                                    allocation_rows, check_binding, job_of,
                                    pool_workers, reserve, status, submit, sweep)
 from baton_v12.job_manager import episodes, scheduler
+from baton_v12.job_manager.store import job_signature
 from baton_v12.worker_manager import AuthorityPort, accept_offer
 
 from .fixtures import (NOW, PROFILE, UUID, FakeSession, JobManagerCase,
@@ -118,6 +119,37 @@ class PoolDocuments(PoolCase):
         self.activate(document)
         self.assertEqual(reserve(self.jobs, attempt), reservation)
         self.assertEqual(scheduler.effective_stage(attempt, document, reservation)["profile_digest"], upgraded)
+
+    def _successor_of_upgraded_predecessor(self, *, admitted=True):
+        # 03K: the predecessor Run's stage was upgraded to the workers' new image;
+        # its replacement carries the predecessor's frozen (original) profile.
+        attempt, = self.attempts([job("succ", stages=[stage("implementation", "work:succ")])])
+        document = pool()
+        upgraded = "sha256:" + "6" * 64
+        for one in document["workers"]:
+            one["profile_digest"] = upgraded
+        document["stage_image_upgrades"] = {"pred/implementation": dict(kind="implementation",
+            original_name="reference", original_digest=PROFILE, worker_ids=["impl-a", "impl-b"])}
+        self.activate(document)
+        if admitted:
+            binding = {"operation_id": "op-03k", "job_id": "succ", "predecessor": "pred", "work_id": "work:succ"}
+            self.jobs.transact("run-replacement.admitted:op-03k", "run-replacement.admitted", job_signature("run-replacement.admitted", binding), lambda connection: binding)
+        return attempt, document, upgraded
+
+    def test_replacement_successor_inherits_its_predecessors_stage_image_upgrade(self):
+        attempt, document, upgraded = self._successor_of_upgraded_predecessor()
+        reservation = reserve(self.jobs, attempt)
+        self.assertIn(reservation["worker_id"], ("impl-a", "impl-b"))
+        self.assertEqual(reservation["worker_profile_digest"], upgraded)
+        inherited = scheduler.active_pool_document(self.jobs)["stage_image_upgrades"]
+        self.assertEqual(inherited["succ/implementation"], inherited["pred/implementation"])
+        self.assertEqual(scheduler.effective_stage(attempt, scheduler.active_pool_document(self.jobs), reservation)["profile_digest"], upgraded)
+
+    def test_an_unrelated_job_does_not_inherit_another_runs_stage_image_upgrade(self):
+        attempt, document, upgraded = self._successor_of_upgraded_predecessor(admitted=False)
+        self.assertNotIn("succ/implementation", scheduler.active_pool_document(self.jobs)["stage_image_upgrades"])
+        with self.assertRaises(ContractRefusal):
+            reserve(self.jobs, attempt)
 
     def test_upgraded_design_phase_preserves_attempts_and_limits_reassignment(self):
         from .fixtures import successor
