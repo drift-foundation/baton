@@ -1912,6 +1912,10 @@ CLOSED_WORK_WORDS = {"satisfying": "DONE", "satisfied-elsewhere": "SATISFIED",
 
 def index_status(record, observed):
     """Index words only; preserve full observations and explanations for detail."""
+    if observed.get("kind") == "work" and record.get("archived"):
+        # 03H: an archived Job says so, like its Runs.
+        words, reason = index_status(dict(record, archived=False), observed)
+        return words + " ARCHIVED", reason
     if observed.get("kind") == "work" and record.get("phase") == "parked":
         return "PARKED", ""
     if observed.get("kind") == "work" and record.get("status") == "closed":

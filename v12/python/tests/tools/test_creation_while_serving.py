@@ -1066,9 +1066,7 @@ class AddingOrRemovingASubscription(ServingCase):
         out = io.StringIO()
         job_viewer.main(["--job", job_id], source=lambda: document, stream=out)
         self.assertIn("CLOSED", out.getvalue())
-        self.owner("archive-job", "--job", job_id, "--operation", "archive-" + job_id)
-        self.assertTrue(next(one for one in self.observed_status()["jobs"] if one["job_id"] == job_id)["archived"])
-        self.owner("restore-job", "--job", job_id, "--operation", "restore-" + job_id)
+        # 03H: archiving is Job-level (tests.tools.test_terminal_job_archive); the closed Run stays visible history.
         self.assertFalse(next(one for one in self.observed_status()["jobs"] if one["job_id"] == job_id)["archived"])
 
     def observed_status(self):

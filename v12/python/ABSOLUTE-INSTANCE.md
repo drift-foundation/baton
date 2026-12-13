@@ -16,7 +16,7 @@ exact absolute-request replay and collision checks.
 | `take-manual-control` | `manual_takeover.enqueue` |
 | `withdraw-start` | `start_withdrawal.enqueue` |
 | `mark-done` | `successful_done.mark`; authenticated actor, no raw selector stored |
-| `archive-job`, `restore-job` | `job_archive.change`; authenticated actor, no raw selector stored |
+| `archive-work`, `restore-work` | `job_archive.change`; authenticated actor, no raw selector stored |
 | `cancel-job`, `cancel-status` | cancellation request/report; binding derives from validated destination, no raw selector stored |
 | `prerequisite add/remove`, `prerequisites`, `dependents` | share mark-done's parser; Authority edges/read views, no raw selector stored |
 

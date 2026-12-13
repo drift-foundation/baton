@@ -122,8 +122,12 @@ class AbsoluteInstance(unittest.TestCase):
 
     def test_archive_and_restore_relative_selector(self):
         from baton_v12.job_manager import job_archive
-        for command in ('archive-job', 'restore-job'):
+        from tools import job_archive_command
+        authority = mock.MagicMock()
+        authority.__enter__.return_value.job_runs.return_value = {}
+        for command in ('archive-work', 'restore-work'):
             with self.subTest(command=command), mock.patch.object(job_archive, 'change', return_value={'recorded': True}) as record, \
+                    mock.patch.object(job_archive_command.Authority, 'open_readonly', return_value=authority), \
                     mock.patch.object(manual_job, '_owner_actor', wraps=manual_job._owner_actor) as actor:
                 self.assertEqual(self.invoke(command, ['--operation', command]), {'recorded': True})
                 record.assert_called_once()

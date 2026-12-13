@@ -1283,7 +1283,7 @@ class RefusedWithdrawalHealing(TestCase):
 
 
 class SupersededPredecessor(TestCase):
-    """03F2: an admitted replacement supersedes and archives its predecessor.
+    """03F2: an admitted replacement supersedes its predecessor (03H: kept as history, not archived).
 
     Real Authority, Run store, scheduler, closure and projection owners. The
     pre-fix shape (admitted, no disposition) is produced by the real
@@ -1325,17 +1325,18 @@ class SupersededPredecessor(TestCase):
         wording = 'replaced by ' + owner + '; superseded recorded by manager ' + (store or self.store).incarnation + ' at ' + record['recorded_at']
         self.assertEqual(record['summary'], wording)
         self.assertEqual(shown['replacement']['state'], 'superseded')
-        self.assertTrue(shown['archived'])
+        # 03H: a superseded Run is history under its Job, never archived on its own.
+        self.assertFalse(shown['archived'])
         document = dict(jobs=[shown])
-        self.assertEqual(job_archive.select(document, 'visible')['jobs'], [])
-        self.assertEqual(job_archive.select(document, 'archived')['jobs'], [shown])
+        self.assertEqual(job_archive.select(document, 'visible')['jobs'], [shown])
+        self.assertEqual(job_archive.select(document, 'archived')['jobs'], [])
         headline, reason = job_observation._job_headline(shown, [])
         self.assertEqual(headline, 'SUPERSEDED')
-        self.assertEqual(job_observation.index_status(shown, dict(headline=headline, headline_reason=reason))[0], 'SUPERSEDED ARCHIVED')
+        self.assertEqual(job_observation.index_status(shown, dict(headline=headline, headline_reason=reason))[0], 'SUPERSEDED')
         self.assertIn(successor, reason)
         self.assertIn(wording, reason)
 
-    def test_admitted_replacement_supersedes_and_archives_its_predecessor(self):
+    def test_admitted_replacement_supersedes_its_predecessor_without_archiving_it(self):
         binding = self.accept()
         self.assertIsNone(self.tick())
         self.assert_superseded(self.case.prior, binding['job_id'])

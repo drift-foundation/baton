@@ -1614,7 +1614,8 @@ def main(argv, *, clock=None, stream=None):
     if argv and argv[0] in admission_control.COMMANDS:
         return admission_control.main(argv, clock=clock, stream=stream)
     import argparse
-    if argv and argv[0] in ("archive-job", "restore-job"):
+    # 03H: Job-level archive; the retired Run-level verbs refuse and name it.
+    if argv and argv[0] in ("archive-work", "restore-work", "archive-job", "restore-job"):
         from tools import job_archive_command
         return job_archive_command.main(argv, clock=clock, stream=stream)
     if argv and argv[0] == "start-work":
@@ -1690,7 +1691,7 @@ def main(argv, *, clock=None, stream=None):
         description="Submit Jobs to the v12 Job manager, read its status, or "
                     "run its control loop. Instance-addressed commands: "
                     "reassign-worker, replace-run, withdraw-replacement, settle-attempt, settlement-preview, settle-stopped, settlement-status, settlement-remove, "
-                    "create --mode manual, add-phase, start-phase, withdraw-start, finish-phase, close-job, archive-job, restore-job, "
+                    "create --mode manual, add-phase, start-phase, withdraw-start, finish-phase, close-job, archive-work, restore-work, "
                     "design-proposal, approve-design, "
                     "cancel-job, cancel-status, recovery-item, "
                     "recovery-decide, publication-inspect, "

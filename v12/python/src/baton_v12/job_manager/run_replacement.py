@@ -115,7 +115,7 @@ def supersede(store, reserved):
     """03F2: record the predecessor of an ADMITTED replacement as superseded.
 
     The final disposition of the replaced Run: it names its successor and the
-    owner who replaced it, leaves the live status and is archived. Replay-safe;
+    owner who replaced it and stays as history under its Job (03H: never archived on its own). Replay-safe;
     refused (and nothing written) unless the replacement is admitted.
     """
     operation = reserved['operation_id']
@@ -348,7 +348,7 @@ def reported(store, job_id):
     superseded = superseded_in(store._connection, job_id)
     if superseded is not None and superseded['operation_id'] == operation:
         return dict(found, state='superseded', superseded_at=superseded['recorded_at'],
-                    next_action='Run ' + job_id + ' is superseded and archived; follow Run ' + reserved['job_id'])
+                    next_action='Run ' + job_id + ' is superseded (history under its Job; archive the Job, never the Run); follow Run ' + reserved['job_id'])
     if store.operation_record(scheduler.REPLACEMENT_ACTIVE + ':' + operation) is not None:
         return dict(found, state='active', next_action='follow Run ' + reserved['job_id'])
     admitted = store.operation_record(ADMITTED + ':' + operation)

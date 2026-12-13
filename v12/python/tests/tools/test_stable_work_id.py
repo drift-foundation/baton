@@ -243,8 +243,11 @@ class TheCompactIdLeadsEveryPresentation(StableWorkIdCase):
 
         # Archive is a snapshot fixture here; real archive persistence and
         # upgrade/restart are covered by ThreeCharacterLegacyIndex below.
+        # 03H: a Job (Work) and its Runs are archived together.
         archived = dict(fed.next, jobs=[dict(job, archived=True)
-                                       for job in fed.next["jobs"]])
+                                       for job in fed.next["jobs"]],
+                        works=[dict(work, archived=work["work_id"] == self.captures[1]["work_id"])
+                               for work in fed.next["works"]])
         from tools import job_viewer
         for mode in ("archived", "all"):
             selected = __import__("baton_v12.job_manager.job_archive", fromlist=["select"]).select(archived, mode)
@@ -315,7 +318,11 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
             self.start()
             self.owner_command('take-manual-control', operation='legacy-manual')
             self.owner_command('close-job', operation='legacy-close', comment='Historical reason retained')
-            self.owner_command('archive-job', operation='legacy-archive')
+            # 03H: the retired Run-level verb's receipt, honoured read-only by migration.
+            from tests.tools.test_terminal_job_archive import legacy_archive
+            store, _ = self.rows()
+            legacy_archive(store, self.job, 'legacy-archive')
+            store.close()
         self.archived_job = self.job
         # A prior compact-ID producer added its table and issued these aliases.
         # Include a previously issued three-character ID and overlapping longer

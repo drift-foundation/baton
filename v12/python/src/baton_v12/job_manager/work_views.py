@@ -11,6 +11,8 @@ def identity(work):
 def join(document, snapshot, projects, teams):
     indexed = {row['project_uuid']: row for row in projects}
     jobs = {row['job_id'] for row in document.get('jobs', [])}
+    # 03H: the Job's own visibility decision (Runs follow it in the projection).
+    archives = document.get('work_archives') or {}
     works = []
     for raw in snapshot['works']:
         capture = raw.get('capture') or {}
@@ -27,7 +29,9 @@ def join(document, snapshot, projects, teams):
         works.append(dict(raw, authority_uuid=snapshot['authority_uuid'], display_name=capture.get('display_name'),
                           objective=capture.get('objective'), objective_revision=capture.get('objective_revision'),
                           project_binding=binding, job_id=link,
-                          admission='linked' if link in jobs else 'admission incomplete / join pending' if link else 'not nominated'))
+                          admission='linked' if link in jobs else 'admission incomplete / join pending' if link else 'not nominated',
+                          archived=bool((archives.get(raw['work_id']) or {}).get('archived')),
+                          **({'archive_receipt': archives[raw['work_id']]} if raw['work_id'] in archives else {})))
     return dict(works=works, work_read=dict(schema=SCHEMA, state='available', observed_at=snapshot['observed_at'],
                                           jobs_observed_at=document.get('observed_at')))
 
@@ -56,6 +60,8 @@ def view(document, work):
         state += ' — ' + (('prerequisites complete; not nominated' if not work.get('job_id') else 'prerequisites complete') if dependencies['ready'] else dependencies['reason'])
     elif not elsewhere and work.get('prerequisites', {}).get('edges'):
         state += ' — prerequisite observation unavailable'
+    if work.get('archived'):
+        state += ' · ARCHIVED'
     # The compact operator-facing Work ID leads the detail, before every other
     # fact; the full canonical identity stays beside it on its own line.
     display = work.get('display_id')

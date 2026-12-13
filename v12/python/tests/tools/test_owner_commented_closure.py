@@ -101,9 +101,11 @@ class OwnerCommentedClosure(unittest.TestCase):
         for text in ('CLOSED', 'FAILED', '46689432', 'baton.slaw'):
             self.assertIn(text, out.getvalue())
         self.assertFalse(job['archived'])
-        self.command('archive-job', '--operation', 'archive')
-        self.assertTrue(self.status()['jobs'][0]['archived'])
-        self.command('restore-job', '--operation', 'restore')
+        # 03H: a closed Run is not archivable on its own; its Job has no terminal outcome yet.
+        with self.assertRaisesRegex(ContractRefusal, 'Runs are never archived.*archive-work'):
+            self.command('archive-job', '--operation', 'archive')
+        with self.assertRaisesRegex(ContractRefusal, 'no terminal outcome.*disposition close'):
+            job_manager.main(['archive-work', '--instance', self.c.places['instance'], '--job', c.work, '--operation', 'archive'], clock=lambda: fixtures.NOW, stream=io.StringIO())
         self.assertFalse(self.status()['jobs'][0]['archived'])
         self.assertEqual(self.close(), receipt)
         self.assertEqual(self.status()['jobs'][0]['stages'], job['stages'])

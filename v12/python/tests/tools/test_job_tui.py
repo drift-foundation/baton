@@ -1908,7 +1908,12 @@ class WorkSearch(unittest.TestCase):
         self.assertEqual(s.state.job_id, chosen)
         s.key('next')
         self.assertNotEqual(s.state.job_id, excluded)
+        # 03H: the archive filter applies to Jobs (Works) too; none here is archived.
         s.key('archive-filter')
+        self.assertEqual(s.state.archive, 'archived')
+        self.assertEqual(job_tui.search_hits(s.view, s.state.query), [])
+        s.key('archive-filter')
+        self.assertEqual(s.state.archive, 'all')
         self.assertEqual(len(job_tui.search_hits(s.view, s.state.query)), 3)
         s.key('back')
         s.key('labels')

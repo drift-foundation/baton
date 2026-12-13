@@ -64,7 +64,7 @@ class Snapshot(fixtures.JobManagerCase):
         identity = self.populate(3, 4)
         for kind, result in [('owner.take-manual-control', dict(job_id=identity, in_flight=[], sequence=1)),
                              ('owner.close-job', dict(job_id=identity, recorded_at=fixtures.NOW, recorded_by=dict(participant='owner'), comment='retained')),
-                             (job_archive.KIND, dict(job_id=identity, archived=True))]:
+                             (job_archive.LEGACY_KIND, dict(job_id=identity, archived=True))]:
             self.jobs.transact(kind, kind, job_signature(kind, result), lambda connection, result=result: result)
         expected = self.reference()
         actual, counts = self.counted(self.status)
@@ -202,21 +202,43 @@ class Snapshot(fixtures.JobManagerCase):
         with self.assertRaises(ContractRefusal):
             self.status()
 
-    def test_archive_revalidates_changed_phase_inside_write_transaction(self):
+    def raced_change(self, race, archived=False, prepare=None):
+        """03H: the Job-level archive journal re-derives the Job's Run set inside its write."""
         identity = self.populate(2)
-        # Restore is allowed without terminal state, but cannot adopt a raced
-        # phase identity. The real journal transaction keeps the guard.
+        if prepare is not None:
+            prepare(identity)
+        work = dict(work_id='0000000a-W1', status='closed', outcome='cancelled')
         original = projection.status
         def raced(*args, **kwargs):
             document = original(*args, **kwargs)
+            race(identity)
+            return document
+        actor = dict(authority_uuid=fixtures.UUID, principal='owner', participant='owner')
+        with mock.patch.object(projection, 'status', side_effect=raced), self.assertRaisesRegex(ContractRefusal, 'changed while it was being archived.*rerun `manager (archive|restore)-work'):
+            job_archive.change(self.jobs, work, display='0W1', archived=archived, operation_id='race', actor=actor, operations=self.reads)
+        self.assertIsNone(self.jobs.operation_record('race'))
+
+    def test_archive_refuses_when_a_run_phase_changes_before_commit(self):
+        def phase(identity):
             stage = identity + '/implementation'
             ended = episodes.end_episode(self.jobs, episodes.live_of(self.jobs, stage), 'abandoned-after-restart', 1)
             episodes.open_next(self.jobs, stage, ended)
-            return document
-        actor = dict(authority_uuid=fixtures.UUID, principal='owner', participant='owner')
-        with mock.patch.object(projection, 'status', side_effect=raced), self.assertRaises(ContractRefusal):
-            job_archive.change(self.jobs, identity, archived=False, operation_id='restore', actor=actor, operations=self.reads)
-        self.assertIsNone(self.jobs.operation_record('restore'))
+        self.raced_change(phase)
+
+    def replacement(self, identity, admit):
+        from baton_v12.job_manager import run_replacement
+        def journal(kind, operation, result):
+            self.jobs.transact(operation, kind, job_signature(kind, result), lambda connection: result)
+        if not admit:
+            journal(run_replacement.RESERVE, 'reserve-1', dict(operation_id='reserve-1', work_id='0000000a-W1', job_id=str(Uuid(int=99)), predecessor=identity))
+        else:
+            journal(run_replacement.ADMITTED, run_replacement.ADMITTED + ':reserve-1', dict(operation_id='reserve-1', job_id=str(Uuid(int=99))))
+
+    def test_archive_refuses_when_a_replacement_is_reserved_before_commit(self):
+        self.raced_change(lambda identity: self.replacement(identity, admit=False))
+
+    def test_archive_refuses_when_a_replacement_is_admitted_before_commit(self):
+        self.raced_change(lambda identity: self.replacement(identity, admit=True), prepare=lambda identity: self.replacement(identity, admit=False))
 
     def test_capacity_documents_are_plain_json_on_live_and_snapshot_reads(self):
         from baton_v12.contracts.pod import own

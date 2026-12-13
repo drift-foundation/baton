@@ -931,8 +931,10 @@ CONTRACTS = {
     # One target the sweep's cancellation pass asked an owner about this tick.
     "stage.cancellation": (("stage_id", "episode", "attempt_id", "effect",
                             "outcome"), ("detail",)),
+    # 03H added the OPTIONAL `work_archives` member: each Job's (Work's)
+    # current owner visibility receipt, present only when one exists.
     "status": (("schema", "observed_at", "incarnation", "canonical",
-                "jobs"), ()),
+                "jobs"), ("work_archives",)),
     "reconciliation": (("stage_id", "episode", "act", "outcome",
                         "operation_id"), ("detail",)),
     # W76207: ONE claimed stage's attempt at becoming a live worker. It is a

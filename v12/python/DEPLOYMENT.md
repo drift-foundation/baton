@@ -2441,14 +2441,25 @@ changed operands or a second closure request refuse. Future dispatch and phase
 starts remain fenced after restart. Job details show closure alongside the
 original execution outcome (including FAILED), rather than reporting success.
 
-Archive and restore remain separate visibility actions:
+Archive and restore remain separate visibility actions, and they apply to
+Jobs (Works), never to Runs: an archived Job and all of its Runs leave the
+default view together and appear with `--archive archived` or `--archive all`.
 
 ```sh
-baton-v12-stack manager archive-job --instance /path/to/instance.json --job JOB_UUID --operation ARCHIVE_ID
-baton-v12-stack manager restore-job --instance /path/to/instance.json --job JOB_UUID --operation RESTORE_ID
+baton-v12-stack manager archive-work --instance /path/to/instance.json --job JOB --operation ARCHIVE_ID
+baton-v12-stack manager restore-work --instance /path/to/instance.json --job JOB --operation RESTORE_ID
 ```
 
-Restore makes the closed Job visible again; it does not reopen execution. Existing
+`JOB` is the display id (e.g. `037`) or the full Work id. A Job is archivable
+once it has a terminal outcome (closed, satisfied elsewhere, integrated or
+owner-marked DONE) and every one of its Runs has ended (completed, cancelled
+and settled, failed or superseded); a refusal names the failing condition and
+the command that resolves it (`manager mark-done`, `disposition close`,
+`manager cancel-job` or `manager withdraw-replacement`). A superseded Run stays
+as history under its Job. The retired Run-level `archive-job`/`restore-job`
+refuse and name these verbs; their earlier receipts are honoured read-only (a
+Job all of whose Runs were archived that way stays archived until restored).
+Restore makes the Job visible again; it does not reopen execution. Existing
 research-only MANUAL containers keep their `close-job --instance ... --job ...`
 command without the ordinary closure operands.
 
@@ -2659,7 +2670,7 @@ actor conflicts. Admitted Starts must use their ordinary ending paths.
 
 Withdrawal preserves candidate, verdict, refusal and routing history and creates
 no attempt. Once its receipt is complete and other guards are settled, use the
-existing `close-job --operation ... --comment '...'`, then `archive-job` if desired.
+existing `close-job --operation ... --comment '...'`, then `archive-work` on its Job once the Job has a terminal outcome.
 Closure remains a separate delivery statement and does not assert execution
 success. Status and monitor detail expose pending/withdrawn selections and reasons
 without retrying them. This procedure does not authorize operations on a field Job.

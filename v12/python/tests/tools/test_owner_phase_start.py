@@ -2531,12 +2531,9 @@ class StartWithdrawal(unittest.TestCase):
         self.assertTrue(start_withdrawal.views(c.job, c.JOB_ID)[0]['refusals'])
         comment = "Diagnosis no longer needed; unadmitted review withdrawn. Original refusal and execution history retained."
         closed = case.close(comment=comment)
-        case.command('archive-job', '--operation', 'archive')
-        self.assertTrue(case.status()['jobs'][0]['archived'])
         self.assertEqual(case.command('withdraw-start', '--start-operation', 'diagnosis', '--operation', 'withdraw', '--reason', 'fix reported landed at 24d36314; obsolete diagnosis'), done)
         self.assertEqual(case.close(comment=comment), closed)
-        case.command('restore-job', '--operation', 'restore')
-        self.assertFalse(case.status()['jobs'][0]['archived'])
+        self.assertFalse(case.status()['jobs'][0]['archived'])  # 03H: a closed Run is never archived on its own
         self.assertEqual(review_cycles.checkpoint_of(c.control, checkpoint['checkpoint_id']), checkpoint)
         if historical_inputs:
             self.assertEqual(owner_phase_start.request_answer(c.job, queued), refusal)
@@ -3242,8 +3239,8 @@ class PrelaunchDone(design_fixture.DedicatedDesignCase):
         from contextlib import redirect_stdout
         out = io.StringIO()
         with redirect_stdout(out):
-            self.assertEqual(stack_command.main(['manager', 'archive-job', '--instance', self.places['instance'],
-                '--job', self.job_id, '--operation', request]), 0)
+            self.assertEqual(stack_command.main(['manager', 'archive-work', '--instance', self.places['instance'],
+                '--job', self.work, '--operation', request]), 0)
         return json.loads(out.getvalue())
 
     def test_settlement_expiry_episodes_two_and_three_done_replay_and_archive(self):

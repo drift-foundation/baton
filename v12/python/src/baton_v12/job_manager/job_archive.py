@@ -1,68 +1,249 @@
-"""Durable owner visibility decisions, independent of execution disposition."""
+"""Durable owner visibility of Jobs (code: Work), independent of execution disposition.
+
+03H (owner ruling 2026-12-13): archiving applies to Jobs only, never Runs
+(code: Job). A Job is archivable once it has a terminal outcome AND every one
+of its Runs has ended. An archived Job and all of its Runs leave the default
+view together; `--archive archived|all` shows them and restore brings them
+back. Nothing is deleted. A superseded, cancelled or failed Run is history
+under its Job and is never archived on its own.
+
+MIGRATION. Receipts written by the retired Run-level `archive-job` verb
+(`LEGACY_KIND`) are honoured READ-ONLY and never written again: a Run with no
+Job keeps its last legacy decision, and a Job none of whose own decisions
+exists is archived when every Run it has was legacy-archived, so nothing that
+was hidden before reappears. A Job-level receipt always wins.
+"""
 
 from ..records import read_rows
 import json
 
 from ..contracts import ContractRefusal
 from ..worker_manager import boundaries
-from . import creation, job_integration
 from .store import job_signature
 
-KIND = "job.archive-visibility"
+KIND = "work.archive-visibility"
+LEGACY_KIND = "job.archive-visibility"
 MODES = ("visible", "archived", "all")
+# Status reads scoped to some Runs still need every visibility decision and
+# every Run-to-Job binding (`read_snapshot.load`).
+ALWAYS_LOADED = (KIND, LEGACY_KIND)
+ENDED_STAGE_STATES = ("changes-requested", "completed", "exceptional", "cancelled")
+FAILED_STAGE_STATES = ("exceptional", "changes-requested")
+WAITING_BEHIND_FAILURE = ("blocked", "planned")
+COMMAND = "manager archive-work --instance INSTANCE --job {job} --operation NEW_UUID"
+RESTORE = "manager restore-work --instance INSTANCE --job {job} --operation NEW_UUID"
+
+
+def _refuse(message):
+    raise ContractRefusal("refused", "precondition", message)
+
+
+def _latest(store, kind, key):
+    result = {}
+    for row in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', kind), ('state', 'committed'),), order=('rowid',)):
+        receipt = json.loads(row[0])
+        result[receipt[key]] = receipt
+    return result
 
 
 def states(store):
     """Journal order, not wall time, decides the latest visibility of each Job."""
-    result = {}
-    for row in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', KIND), ('state', 'committed'),), order=('rowid',)):
-        receipt = json.loads(row[0])
-        result[receipt["job_id"]] = receipt
-    return result
+    return _latest(store, KIND, "work_id")
 
 
-def change(store, job_id, *, archived, operation_id, actor, operations):
-    creation.ordinary_uuid(job_id)
+def legacy_states(store):
+    """Read-only: the latest retired Run-level decision of each Run."""
+    return _latest(store, LEGACY_KIND, "job_id")
+
+
+def run_work(job):
+    """The Job (Work id) a projected Run belongs to, or None for a Run with no Job."""
+    receipt = (job.get("project_binding") or {}).get("receipt") or {}
+    if receipt.get("work_id"):
+        return receipt["work_id"]
+    if (job.get("superseded") or {}).get("work_id"):
+        return job["superseded"]["work_id"]
+    for stage in job.get("stages") or []:
+        if stage.get("work_id"):
+            return stage["work_id"]
+    return None
+
+
+def decide(jobs, decisions, legacy, complete=True):
+    """`{work_id: receipt}` of Job decisions, and the visibility of each Run.
+
+    The migration rule needs every Run of a Job; a status read scoped to some
+    Runs (`complete=False`) falls back to each Run's own legacy decision.
+    """
+    runs = {}
+    for job in jobs:
+        runs.setdefault(run_work(job), []).append(job["job_id"])
+    works = {work: receipt for work, receipt in decisions.items()}
+    for work, members in runs.items():
+        if work is None or work in works:
+            continue
+        old = [legacy.get(job_id) for job_id in members]
+        if complete and members and all(receipt and receipt["archived"] for receipt in old):
+            works[work] = dict(work_id=work, archived=True, migrated_from=old)
+    archived = {work: receipt for work, receipt in works.items() if receipt["archived"]}
+    visibility = {}
+    for work, members in runs.items():
+        for job_id in members:
+            if work is None or (not complete and work not in works):
+                receipt = legacy.get(job_id)
+                visibility[job_id] = (bool(receipt and receipt["archived"]), receipt)
+            else:
+                visibility[job_id] = (work in archived, works.get(work))
+    return works, visibility
+
+
+def run_ended(job):
+    """Every way a Run ends: completed, cancelled-and-settled, failed or superseded."""
+    if job.get("superseded") is not None or job.get("owner_closure") or job.get("lifecycle") == "closed":
+        return True
+    if job.get("integration") is not None or job.get("integration_declined") is not None or job.get("successful_done") is not None:
+        return True
+    if (job.get("cancellation") or {}).get("shutdown") == "complete":
+        return True
+    stages = job.get("stages") or []
+    if not stages:
+        return False
+    states_ = [stage.get("state") for stage in stages]
+    if all(state in ENDED_STAGE_STATES for state in states_):
+        return True
+    # A failed Run is ended when its failure is terminal and what remains is
+    # only blocked or planned behind it: nothing running, admitted or queued.
+    # (A pending owner Start is refused separately, by `change`.)
+    return any(state in FAILED_STAGE_STATES for state in states_) and all(state in ENDED_STAGE_STATES or state in WAITING_BEHIND_FAILURE for state in states_)
+
+
+def terminal_outcome(work, runs, selection):
+    """The Job's terminal outcome, or None. A Run's integration or owner-marked DONE is one."""
+    if work.get("status") == "closed":
+        return "closed: " + str(work.get("outcome") or "closed")
+    if selection and (selection.get("done_receipt") or selection.get("satisfying_job_id")):
+        return "done"
+    for job in runs:
+        if job.get("integration") is not None:
+            return "integrated (Run " + job["job_id"] + ")"
+        if job.get("successful_done") is not None:
+            return "owner-marked DONE (Run " + job["job_id"] + ")"
+    return None
+
+
+def check(work, display, runs, selection, unknown=()):
+    """Raise the refusal naming the failing condition and its resolving command."""
+    job = display or work["work_id"]
+    if terminal_outcome(work, runs, selection) is None:
+        current = (selection or {}).get("acting_job_id") or (selection or {}).get("selected_job_id")
+        how = ("record its outcome first: `manager mark-done --instance INSTANCE --job " + current + " --request NEW_UUID --reason REASON` "
+               "when its Run delivered, or ") if current else "record its outcome first: "
+        _refuse("Job " + job + " cannot be archived: it has no terminal outcome (status " + str(work.get("status")) + ", phase "
+                + str(work.get("phase")) + "); " + how + "close it with `baton-v12-stack disposition close --participant OWNER --work "
+                + job + " --operation-id NEW_UUID --outcome OUTCOME --rationale TEXT` or `baton-v12-stack disposition satisfied-elsewhere ...`, "
+                "then rerun `" + COMMAND.format(job=job) + "`")
+    for run in unknown:
+        _refuse("Job " + job + " cannot be archived: Run " + run + " is reserved but was never admitted; withdraw it with "
+                "`manager withdraw-replacement --instance INSTANCE --job " + job + " --expect-run " + run + " --reason REASON`, "
+                "then rerun `" + COMMAND.format(job=job) + "`")
+    for one in runs:
+        if not run_ended(one):
+            states_ = sorted({str(stage.get("state")) for stage in one.get("stages") or []}) or ["not started"]
+            _refuse("Job " + job + " cannot be archived: Run " + one["job_id"] + " has not ended (" + ", ".join(states_) + "); stop it with "
+                    "`manager cancel-job --instance INSTANCE --job " + one["job_id"] + " --reason REASON`, wait until `baton-v12-stack status` "
+                    "shows it CANCELLED, then rerun `" + COMMAND.format(job=job) + "`")
+
+
+def run_set(store, work_id):
+    """Every Run the Run store binds, reserves or admits for Job `work_id`, with its disposition.
+
+    Read from the journals themselves (not a projection), so it can be
+    re-derived inside the archive transaction and compared.
+    """
+    from . import creation, run_replacement
+    connection = store._connection
+    found = set()
+    for row in read_rows(connection, 'operations', columns=('result',), equal=(('kind', creation.PROJECT_BIND_KIND), ('state', 'committed')), order=('rowid',)):
+        value = json.loads(row[0])
+        if isinstance(value, dict) and value.get('work_id') == work_id:
+            found.add((value['job_id'], 'bound'))
+    for row in read_rows(connection, 'stages', columns=('job_id',), equal=(('work_id', work_id),)):
+        found.add((row[0], 'bound'))
+    for reserved in run_replacement.reservations(connection):
+        if reserved.get('work_id') != work_id:
+            continue
+        operation = reserved['operation_id']
+        state = ('withdrawn' if run_replacement.withdrawn_in(connection, operation) is not None
+                 else 'admitted' if run_replacement.admitted_in(connection, operation) else 'reserved')
+        found.add((reserved['job_id'], state))
+    return found
+
+
+def _identity(store, work_id):
+    from . import job_integration, owner_phase_start
+    runs = run_set(store, work_id)
+    members = sorted({job_id for job_id, _ in runs})
+    phases = {job_id: job_integration._phase_identity(store, job_id) for job_id in members}
+    pending = sorted(job_id for job_id in members if owner_phase_start.pending(store, job_id))
+    return runs, phases, pending
+
+
+def change(store, work, *, display, archived, operation_id, actor, operations, selection=None, run_ids=()):
+    """Archive or restore Job `work` (the Authority's projected Work row).
+
+    `run_ids` are the Runs the Authority currently selects for this Job; one
+    this store never admitted is unfinished. Compare-and-commit: the Job's
+    whole Run set, each Run's phase identity and pending Starts are read
+    before the decision and re-derived inside the write transaction.
+    """
     boundaries.identity(operation_id, "archive operation identity")
     if type(archived) is not bool or not isinstance(actor, dict) or actor.get("authority_uuid") != store.authority_uuid or not actor.get("principal") or not actor.get("participant"):
-        raise ContractRefusal("refused", "precondition", "archive requires the authenticated owner binding")
-    signature = job_signature(KIND, dict(job_id=job_id, archived=archived, actor=actor))
+        _refuse("archive requires the authenticated owner binding; run it as the instance owner")
+    work_id = work["work_id"]
+    job = display or work_id
+    signature = job_signature(KIND, dict(work_id=work_id, archived=archived, actor=actor))
     found, receipt = store.replay(operation_id, signature, kind=KIND)
     if found:
         return receipt
     from . import projection
-    identity = job_integration._phase_identity(store, job_id)
-    document = projection.status(store, operations, observed_at=store._now(), job_ids=[job_id])
-    job = next((job for job in document["jobs"] if job["job_id"] == job_id), None)
-    if job is None:
-        raise ContractRefusal("refused", "precondition", "unknown Job UUID: " + job_id)
-    # `successful_done` is the committed successful owner.mark-done receipt,
-    # the Job's authoritative completion fact; an owner-marked DONE Job is as
-    # terminal as a closed, integrated, declined or retired one.
-    terminal = (job.get("lifecycle") == "closed" or job.get("integration") is not None
-                or job.get("integration_declined") is not None or job.get("successful_done") is not None
-                or (job.get("cancellation") or {}).get("shutdown") == "complete" or job.get("superseded") is not None)
+    before = _identity(store, work_id)
+    document = projection.status(store, operations, observed_at=store._now())
+    runs = [one for one in document["jobs"] if run_work(one) == work_id]
+    known = {one["job_id"] for one in runs}
+    unknown = [run for run in run_ids if run not in known]
+    unknown += sorted(run for run, state in before[0] if state == "reserved" and run not in known and run not in unknown)
+    if archived:
+        check(work, display, runs, selection, unknown)
+        for run in before[2]:
+            _refuse("Job " + job + " cannot be archived: Run " + run + " has an owner Start pending; withdraw it with "
+                    "`manager withdraw-start --instance INSTANCE --job " + run + " --start-operation START --operation NEW_UUID --reason REASON`, "
+                    "then rerun `" + COMMAND.format(job=job) + "`")
 
     def apply(connection):
-        job_integration._recheck_current(store, job_id, identity)
-        if archived and not terminal:
-            raise ContractRefusal("refused", "precondition", "only a closed, owner-marked DONE, integrated or retired Job may be archived")
-        return dict(job_id=job_id, archived=archived, operation_id=operation_id,
-                    recorded_at=store._now(), recorded_by=actor)
+        if _identity(store, work_id) != before:
+            _refuse("Job " + job + " changed while it was being archived (a Run was bound, reserved, admitted or changed phase); "
+                    "check it with `baton-v12-stack status`, then rerun `" + (COMMAND if archived else RESTORE).format(job=job) + "` with a new operation")
+        return dict(work_id=work_id, display_id=display, archived=archived, operation_id=operation_id,
+                    runs=sorted(known | {run for run, _ in before[0]}), recorded_at=store._now(), recorded_by=actor)
 
     return store.transact(operation_id, KIND, signature, apply)
 
 
 def select(document, mode="visible"):
+    """Filter Jobs and, with them, their Runs; the Run never decides alone."""
     if mode not in MODES:
         raise ValueError("unknown archive filter: " + str(mode))
-    return dict(document, archive_filter=mode, known_job_ids=document.get("known_job_ids", [job["job_id"] for job in document.get("jobs", [])]), jobs=[job for job in document.get("jobs", [])
-        if mode == "all" or bool(job.get("archived", False)) == (mode == "archived")])
+    keep = lambda row: mode == "all" or bool(row.get("archived", False)) == (mode == "archived")
+    result = dict(document, archive_filter=mode, known_job_ids=document.get("known_job_ids", [job["job_id"] for job in document.get("jobs", [])]),
+                  jobs=[job for job in document.get("jobs", []) if keep(job)])
+    if "works" in document:
+        result["works"] = [work for work in document["works"] if keep(work)]
+    return result
 
 
 def arguments(parser):
     parser.add_argument("--archive", choices=MODES, default="visible",
-                        help="Job visibility: visible (default), archived, or all; Works are unchanged")
+                        help="Job visibility: visible (default), archived, or all; an archived Job's Runs go with it")
 
 
 def argv(mode):

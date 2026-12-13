@@ -669,7 +669,7 @@ def materialized(store, stages=None, *, job_ids=None):
             grouped.setdefault(stage["job_id"], []).append(stage)
         return {"store": store, "closures": {job["job_id"]: owner_closure.receipt_in(store._connection, job["job_id"]) for job in jobs},
                 "takeovers": {job["job_id"]: manual_takeover.receipt_of(store, job["job_id"]) for job in jobs},
-                "archives": job_archive.states(store), "jobs": jobs, "stages": rows, "owned": owned, "manual_jobs": manual_jobs,
+                "archives": job_archive.states(store), "legacy_archives": job_archive.legacy_states(store), "jobs": jobs, "stages": rows, "owned": owned, "manual_jobs": manual_jobs,
                 "project_bindings": {job["job_id"]: project_views.binding(store, job["job_id"]) for job in jobs},
                 "verification_profiles": {job["job_id"]: verification_profiles.for_job(store, job["job_id"]) or {"state": "legacy-unselected"} for job in jobs},
                 "display_names": {job["job_id"]: creation.display_name_of(store, job["job_id"]) for job in jobs},
@@ -1346,10 +1346,12 @@ def status(store, operations, *, observed_at, job_ids=None):
         from . import manual_status
         jobs = manual_status.combine(jobs, snapshot["manual_jobs"])
         version = documents.MANUAL_STATUS_SCHEMA
+    # 03H: visibility belongs to the Job (Work); its Runs follow it, and a
+    # superseded Run is history under its Job, never archived on its own.
+    from . import job_archive
+    work_archives, visibility = job_archive.decide(jobs, snapshot["archives"], snapshot["legacy_archives"], complete=getattr(store, "_status_selected_jobs", None) is None)
     for job in jobs:
-        receipt = snapshot["archives"].get(job["job_id"])
-        # 03F2: a superseded Run is archived unless the owner restored it.
-        job["archived"] = bool(receipt["archived"]) if receipt else "superseded" in job
+        job["archived"], receipt = visibility[job["job_id"]]
         if receipt:
             job["archive_receipt"] = receipt
     selected = getattr(store, '_status_selected_jobs', None)
@@ -1362,7 +1364,7 @@ def status(store, operations, *, observed_at, job_ids=None):
         # without the manager can still report what was submitted and what
         # this store received receipts for, and saying so is the difference
         # between "nothing is running" and "nobody looked".
-        canonical=operations.canonical, jobs=jobs)
+        canonical=operations.canonical, jobs=jobs, **({"work_archives": work_archives} if work_archives else {}))
 
 
 def _decision_records(store, job_id):
