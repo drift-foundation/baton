@@ -78,7 +78,7 @@ import os
 import re
 import stat
 
-from ..contracts import ContractRefusal
+from ..contracts import ContractRefusal, check_no_durable_secret
 from ..contracts.errors import label_of, name_value
 from . import boundaries, workspaces
 
@@ -1292,7 +1292,7 @@ class LayoutDelivery:
         return (self.place, LAYOUT_TARGET)
 
 
-def materialize_verifier_layout(storage, *, document, coexisting=None):
+def materialize_verifier_layout(storage, *, document, coexisting=None, idle_proof=None):
     """Put one composed layout selection on disk as this manager's own.
 
     `storage` is the manager's own layout storage and NOT an assignment root,
@@ -1339,7 +1339,22 @@ def materialize_verifier_layout(storage, *, document, coexisting=None):
         if found is None:
             _write_layout(LAYOUT_NAME, payload, primary)
         elif found != payload:
-            _coexisting_policy(found, held, coexisting, place)
+            # Work 03E, PROVE OR PROCEED. A selection that changed is refused
+            # only while something may have been started against the old one.
+            # `idle_proof` (the serving preflight's, under the manager instance
+            # lock) answers a dict when no attempt of this worker is live,
+            # uncertain or able to start, or the reason it cannot prove that.
+            # Proven idle, every delivered document is retired under its
+            # content digest, the replacement is recorded, and the new
+            # selection is delivered. An authorized policy-only sibling still
+            # coexists rather than replacing anything.
+            if not _authorized_sibling(found, held, coexisting):
+                proof = idle_proof() if idle_proof is not None else None
+                if type(proof) is not dict:
+                    _coexisting_policy(found, held, coexisting, place, why=proof)
+                _retire_delivered(root, primary, found, payload, proof)
+                _write_layout(LAYOUT_NAME, payload, primary)
+                return LayoutDelivery(root=root, place=place, document=held)
             name = policy_layout_name(held["policy_digest"])
             place = os.path.join(root, POLICY_LAYOUTS, name)
             with layout_directory(POLICY_LAYOUTS, parent=primary, create=True) as directory:
@@ -1418,25 +1433,88 @@ def _delivered_layout(place, directory):
         os.close(handle)
 
 
-def _coexisting_policy(found, held, coexisting, place):
-    """Refuse unless `held` is an authorized policy-only sibling of `found`."""
+def _authorized_sibling(found, held, coexisting):
+    """Whether `held` is an authorized policy-only sibling of `found`."""
     try:
         delivered = json.loads(found.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         delivered = None
-    authorized = (
+    return bool(
         type(coexisting) in (list, tuple) and type(delivered) is dict
         and "policy_digest" in delivered
         and delivered["policy_digest"] in coexisting and held["policy_digest"] in coexisting
         and type(held["policy_digest"]) is str and _POLICY_DIGEST.fullmatch(held["policy_digest"])
         and layout_bytes(dict(held, policy_digest=delivered["policy_digest"])) == found)
-    if not authorized:
+
+
+def _coexisting_policy(found, held, coexisting, place, why=None):
+    """Refuse unless `held` is an authorized policy-only sibling of `found`."""
+    if not _authorized_sibling(found, held, coexisting):
         _denied(f"a different verifier-layout selection is already "
                 f"delivered at {place}; this deployment's selection "
                 f"changed while runtimes may have been started "
                 f"against the one on disk, and replacing those bytes "
                 f"would leave a live worker proving its roots against "
-                f"a selection nothing recorded")
+                f"a selection nothing recorded"
+                + (f" ({why})" if type(why) is str and why else ""))
+
+
+LAYOUT_RETIRED = "verifier-layout.retired"
+RETIREMENT_JOURNAL = "retirements.jsonl"
+RETIREMENT_SCHEMA = "baton.v12.verifier-layout-retirement/1"
+
+
+def _retire_delivered(root, primary, found, payload, proof):
+    """Work 03E: move every delivered document aside, then record it.
+
+    The primary document and each authorized other-policy sibling go to
+    `<launch_home>/verifier-layout.retired/<sha256>.json` -- the place and
+    name `tools.worker_image_upgrade.retire_stale_layout` uses -- and one
+    journal line records the old and new digests, the actor, the time and the
+    proof. Nothing is deleted except a document already retained there with
+    the same bytes.
+    """
+    moves = [(LAYOUT_NAME, primary, found)]
+    with layout_directory(root + ".retired", create=True) as destination, \
+            layout_directory(POLICY_LAYOUTS, parent=primary, optional=True) as alternates:
+        if alternates is not None:
+            for name in sorted(os.listdir(alternates)):
+                raw = _delivered_layout(name, alternates)
+                if raw is not None:
+                    moves.append((name, alternates, raw))
+        replaced = []
+        for name, directory, raw in moves:
+            target = hashlib.sha256(raw).hexdigest() + ".json"
+            prior = _delivered_layout(target, destination)
+            if prior is not None and prior != raw:
+                _denied(f"{target} is already retired with other bytes; nothing was replaced")
+            replaced.append((name, directory, target, prior is not None))
+        # The record is durable BEFORE anything moves: a crash leaves an intended
+        # retirement on record, and a replay finds the same bytes retained (unlinked) or still in place (moved).
+        record = {"schema": RETIREMENT_SCHEMA,
+                  "at": proof.get("at"), "actor": proof.get("actor"),
+                  "basis": proof.get("basis"), "state": "intended",
+                  "replaced": [{"name": name if directory == primary else POLICY_LAYOUTS + "/" + name,
+                                "sha256": "sha256:" + target[:-5]}
+                               for name, directory, target, _ in replaced],
+                  "delivered": "sha256:" + hashlib.sha256(payload).hexdigest()}
+        check_no_durable_secret(record, "a verifier-layout retirement record")
+        line = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+        handle = os.open(RETIREMENT_JOURNAL, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=destination)
+        try:
+            os.write(handle, line)
+            os.fsync(handle)
+        finally:
+            os.close(handle)
+        for name, directory, target, retained in replaced:
+            if retained:
+                os.unlink(name, dir_fd=directory)
+            else:
+                os.rename(name, target, src_dir_fd=directory, dst_dir_fd=destination)
+            os.fsync(directory)
+        os.fsync(destination)
+    return record
 
 
 def _write_layout(place, payload, directory):

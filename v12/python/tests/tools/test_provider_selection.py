@@ -2095,8 +2095,8 @@ class CodexToClaude(SelectedBase):
                 argvs[provider] = (argv, scripted)
         receipts = {path.name: path.read_bytes() for path in Path(self.root).glob("worker-image-*.json")}
         self.assertEqual(len(receipts), 2)
-        with self.assertRaisesRegex(ContractRefusal, "a different verifier-layout selection is already delivered"):
-            self.serve(held, places)
+        # Work 03E: serving this field state no longer refuses when its attempts are proven inert (asserted in
+        # test_serving_retires_stale_layouts_when_proven_idle); the supported command recovery is exercised here.
         import io
         from tools import pool
         def recover(provider, expected, **patches):
@@ -2117,6 +2117,25 @@ class CodexToClaude(SelectedBase):
         self.assertEqual({path.name: path.read_bytes() for path in Path(self.root).glob("worker-image-*.json")}, receipts)
         self.assertFalse((Path(self.root) / worker_image_upgrade.INTENT).exists())
         self.assert_new_layouts_and_prior_evidence(held, places, layouts, prior, allocation)
+
+    def test_serving_retires_stale_layouts_when_proven_idle(self):
+        """Work 03E: the M386505 field state, served while every attempt is proven inert, proceeds: the
+        preflight retires each stale layout (recorded) and delivers the configured one."""
+        from baton_v12.worker_manager import source_boundary
+        from tools import worker_image_upgrade
+        places, document, held, layouts, prior, allocation = self.delivered_layout_instance()
+        with mock.patch.object(worker_image_upgrade, "retire_stale_layout", return_value=None):
+            for provider in ("claude", "codex"):
+                code, output, *_ = self.switch(places, provider)
+                self.assertEqual(code, 0, output)
+        stale = {worker_id: layouts[worker_id].read_bytes() for worker_id in ("review-worker",)}
+        self.assert_new_layouts_and_prior_evidence(held, places, layouts, prior, allocation)
+        for worker_id, raw in stale.items():
+            retired = layouts[worker_id].parent.parent / source_boundary.LAYOUT_RETIRED
+            self.assertEqual((retired / (hashlib.sha256(raw).hexdigest() + ".json")).read_bytes(), raw)
+            record = json.loads((retired / source_boundary.RETIREMENT_JOURNAL).read_text().splitlines()[-1])
+            self.assertIn("sha256:" + hashlib.sha256(raw).hexdigest(), [one["sha256"] for one in record["replaced"]])
+            self.assertEqual(record["state"], "intended")
 
     def test_wrong_cli_version_refuses_before_publication_for_each_provider(self):
         import io

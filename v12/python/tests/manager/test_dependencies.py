@@ -807,6 +807,11 @@ class NoPublicOperationTakesInternalState(unittest.TestCase):
         #                applied.
         "slots", "resolution", "credential_provider", "delivery",
         "live", "credentials_delivered",
+        # Job 03E: `idle_proof` is the caller-supplied proof (from
+        # `attempts.execution_blockers`, taken under the manager instance lock)
+        # that nothing can be executing against a delivered verifier layout, so
+        # a changed selection may retire it. Absent, delivery refuses as before.
+        "idle_proof",
         # W19784: the two manager-authored `/input/` documents, and the root
         # they are composed into.
         #

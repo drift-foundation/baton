@@ -1260,5 +1260,86 @@ class TwoAuthorizedPolicyLayoutsCoexistForOneWorker(unittest.TestCase):
         self.assertEqual(on_new_image(self.two_hour).place, new.place)
 
 
+class AChangedSelectionIsReplacedOnlyWhenProvenIdle(TwoAuthorizedPolicyLayoutsCoexistForOneWorker):
+    """Work 03E, prove or proceed: a worker recomposed (credential account,
+    profile) while nothing runs gets its new layout delivered, the old one
+    retired and recorded; with a live or uncertain attempt it still refuses.
+    Real control store, real attempt owner, real preflight proof."""
+
+    def setUp(self):
+        super().setUp()
+        self.control = ControlStore.open(
+            os.path.join(tempfile.mkdtemp(dir=self.home), "proof.sqlite3"),
+            incarnation="w-03e", clock=lambda: "2026-12-13T00:00:00.000Z")
+        self.addCleanup(self.control.close)
+        self.recomposed = dict(self.installed, profile_digest="sha256:" + "a" * 64)
+
+    def proved(self, given):
+        prove = getattr(single_worker, "layout_idle_proof", None)
+        self.assertIsNotNone(prove, "the serving preflight has no idle proof")
+        return single_worker.layout_delivery(given, self.group, idle_proof=lambda: prove(given, self.control))
+
+    def attempt(self, runtime):
+        from baton_v12.worker_manager import attempts
+        attempts.record_attempt(self.control, attempt_id="attempt-03e", adapter_name="acp",
+                                adapter_digest=IDENTITY["adapter_digest"],
+                                profile_digest=IDENTITY["profile_digest"], policy_digest=self.one_hour)
+        attempts.observe(self.control, attempt_id="attempt-03e", axis="execution_runtime", value=runtime)
+
+    def test_proven_idle_retires_records_and_delivers(self):
+        import hashlib
+        old = self.deliver(self.installed)
+        sibling = self.deliver(self.served(self.two_hour))
+        old_bytes, sibling_bytes = self.evidence(old.place)[0], self.evidence(sibling.place)[0]
+        try:
+            new = self.proved(self.recomposed)
+        except (ContractRefusal, TypeError) as refusal:
+            self.fail("a proven-idle worker was refused: " + str(refusal))
+        self.assertEqual(new.place, self.primary)
+        self.assertEqual(new.document["profile_digest"], "sha256:" + "a" * 64)
+        retired = os.path.join(os.path.realpath(self.launch), source_boundary.LAYOUT_RETIRED)
+        for raw in (old_bytes, sibling_bytes):
+            self.assertEqual(self.evidence(os.path.join(retired, hashlib.sha256(raw).hexdigest() + ".json"))[0], raw)
+        self.assertEqual(os.listdir(self.alternates), [])
+        with open(os.path.join(retired, source_boundary.RETIREMENT_JOURNAL), encoding="utf-8") as journal:
+            record, = [json.loads(line) for line in journal]
+        self.assertEqual(sorted(one["sha256"] for one in record["replaced"]),
+                         sorted("sha256:" + hashlib.sha256(raw).hexdigest() for raw in (old_bytes, sibling_bytes)))
+        self.assertEqual(record["delivered"], "sha256:" + hashlib.sha256(self.evidence(self.primary)[0]).hexdigest())
+        self.assertTrue(record["actor"] and record["at"] and record["basis"])
+        # Replay of the new selection adopts it byte for byte; nothing more is retired.
+        self.assertEqual(self.proved(self.recomposed).place, self.primary)
+        self.assertEqual(len(os.listdir(retired)), 3)
+
+    def test_a_live_or_uncertain_attempt_still_refuses_and_nothing_moves(self):
+        for runtime in ("running", "uncertain"):
+            with self.subTest(runtime=runtime):
+                self.tearDown_store()
+                old = self.deliver(self.installed)
+                before = self.evidence(old.place)
+                self.attempt(runtime)
+                with self.assertRaisesRegex(ContractRefusal, "attempt-03e .%s." % runtime):
+                    self.proved(self.recomposed)
+                self.assertEqual(self.evidence(self.primary), before)
+                self.assertFalse(os.path.exists(os.path.join(os.path.realpath(self.launch), "verifier-layout.retired")))
+
+    def tearDown_store(self):
+        self.control.close()
+        self.control = ControlStore.open(
+            os.path.join(tempfile.mkdtemp(dir=self.home), "proof.sqlite3"),
+            incarnation="w-03e", clock=lambda: "2026-12-13T00:00:00.000Z")
+        self.addCleanup(self.control.close)
+
+    def test_without_a_proof_the_refusal_is_unchanged(self):
+        self.deliver(self.installed)
+        with self.assertRaisesRegex(ContractRefusal, "different verifier-layout selection"):
+            self.deliver(self.recomposed)
+
+
+# The fixture is shared; the base class's own cases are not run twice.
+for _name in [n for n in vars(TwoAuthorizedPolicyLayoutsCoexistForOneWorker) if n.startswith("test")]:
+    setattr(AChangedSelectionIsReplacedOnlyWhenProvenIdle, _name, None)
+
+
 if __name__ == "__main__":
     unittest.main()

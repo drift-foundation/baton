@@ -1684,6 +1684,21 @@ def prepare(document, *, stream=sys.stdout, opener=None, installing=False):
 
     principals = principals_for(places, document, opener=opener)
     configured = validated(configuration(document, principals))
+    # Work 03E: THE POOL GENERATION IS DERIVED, NOT HAND-EDITED. Once this
+    # root's Job store exists, the generation is the scheduler's own answer
+    # for this pool (`pool.minted_generation`, the rule start enforces): a
+    # changed pool moves on by one from the ACTIVE generation, and an
+    # unchanged one -- including a pool an image upgrade already advanced and
+    # recorded -- keeps it, so nothing is bumped twice. A fresh root keeps
+    # what the document names.
+    if os.path.isfile(places["job_store"]):
+        from tools import pool
+        minted = pool.minted_generation(configured, configured)
+        if minted != document["pool_generation"]:
+            print("pool      generation %d (the document named %d; derived from this instance's active pool)"
+                  % (minted, document["pool_generation"]), file=stream)
+            document = dict(document, pool_generation=minted)
+            configured = validated(configuration(document, principals))
 
     # AND WHAT THIS ROOT IS ALREADY CONFIGURED WITH IS NOT SILENTLY LOST.
     # [P2]: the installation DERIVES the repository and storage paths under the
@@ -1740,7 +1755,8 @@ def prepare(document, *, stream=sys.stdout, opener=None, installing=False):
     return {"places": places, "configuration": configured,
             "principals": principals, "created_works": created,
             "record": record, "capacity": capacity(document),
-            "authority_uuid": uuid, "authority_generated": generated}
+            "authority_uuid": uuid, "authority_generated": generated,
+            "pool_generation": document["pool_generation"]}
 
 
 # THE REPOSITORY git, named once. It is the host's -- this distribution
@@ -4067,6 +4083,7 @@ def main(argv=None, *, stream=sys.stdout, runner=None):
             # longer existed ("names 0 implementation workers"). Published
             # atomically, after everything was proved and composed.
             kept = Path(prepared["places"]["install_inputs"])
+            document = dict(document, pool_generation=prepared["pool_generation"])
             _publish(kept, document)
             print("install       " + str(kept) + " (kept in step with the "
                   "configuration)", file=stream)

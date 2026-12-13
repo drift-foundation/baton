@@ -253,7 +253,7 @@ def _read(path):
                 f"document ({type(failure).__name__})")
 
 
-def layout_delivery(given, group):
+def layout_delivery(given, group, *, idle_proof=None):
     """The trusted verifier-layout selection this deployment delivers, or None.
 
     W325695. `None` IS THE EXPLICITLY LEGACY ANSWER and is what a `/4` or `/5`
@@ -284,7 +284,7 @@ def layout_delivery(given, group):
         from tools import pool_policy
         coexisting = list(pool_policy.selection(given)["supported"])
     return source_boundary.materialize_verifier_layout(
-        given["launch_home"], coexisting=coexisting,
+        given["launch_home"], coexisting=coexisting, idle_proof=idle_proof,
         document=source_boundary.compose_verifier_layout(
             marker=marker, identity=workspaces.identity_for(group),
             image_digest=given["image_digest"],
@@ -4608,9 +4608,36 @@ def worker_preflight(given, control_store, *, credential_provider=None,
         # structural half, so a `/6` configuration whose marker names another
         # topology -- or whose resolved identity disagrees with the document
         # -- is refused BEFORE admission rather than at the first start.
-        layout_delivery=layout_delivery(given, group),
+        layout_delivery=layout_delivery(given, group, idle_proof=lambda: layout_idle_proof(given, control_store)),
         network=given["network"], interactive=True)
     return provider
+
+
+def layout_idle_proof(given, control_store):
+    """Work 03E: proof that no runtime may hold this worker's delivered layout.
+
+    Asked only by the serving preflight, AFTER `hold_manager_instance`: no
+    other manager serves this instance, so an attempt `attempts.execution_inert`
+    settles cannot start or resume. A provider worker has its own launch home,
+    so its own attempts (and any not yet bound to a participant) are asked; a
+    shared launch home asks every attempt. Answers the proof as a dict, or the
+    evidence that blocks it as a sentence.
+    """
+    from baton_v12.worker_manager import attempts
+    from datetime import datetime, timezone
+    scope = given.get("participant") if given.get("schema") == PROVIDER_CONFIG_SCHEMA else None
+    try:
+        blockers = attempts.execution_blockers(control_store, participant=scope)
+    except Exception as failure:                             # noqa: BLE001
+        return f"the attempts could not be read ({type(failure).__name__}), so nothing is proven idle"
+    if blockers:
+        shown = ", ".join(f"{one['attempt_id']} ({one['execution_runtime']})" for one in blockers[:5])
+        return (f"{len(blockers)} attempt(s) are not proven inert: {shown}"
+                + (" and more" if len(blockers) > 5 else ""))
+    return {"actor": "worker-manager preflight for " + str(given.get("participant")),
+            "basis": "no attempt " + ("of " + str(scope) + " " if scope else "")
+                     + "is live, uncertain or able to start, under the manager instance lock",
+            "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")}
 
 
 def worker_operations(given, control_store, authority, provider, *,

@@ -1490,6 +1490,69 @@ def _work_or_none(authority, work_id):
         return None
 
 
+class ARepeatedBootstrapDerivesThePoolGeneration(ThePoolGenerationIsTheSchedulersOwnAnswer):
+    """Work 03E: a pool change through the supported bootstrap path needs no
+    hand edit of `pool_generation`, and one already advanced (by an image
+    upgrade) is not advanced twice."""
+
+    def repeated(self, **members):
+        document = self.document()
+        document.pop("jobs", None)
+        document["workers"] = document["workers"] + [self.candidate()]
+        document.update(members)
+        with open(os.devnull, "w") as quiet:
+            return bootstrap.prepare(document, stream=quiet)
+
+    def test_a_changed_pool_is_written_with_the_generation_start_will_answer(self):
+        store = self.activated()
+        prepared = self.repeated(pool_generation=1)
+        configured = json.loads(Path(self.place).read_bytes())
+        self.assertEqual(configured["pool_generation"], 2)
+        self.assertEqual(prepared.get("pool_generation"), 2)
+        stage_execution._pool_generation(store, stage_execution.held_configuration(configured), None)
+        # Repeated over the same pool -- naming the derived generation (as an
+        # image upgrade that already advanced it does) or the stale one -- the
+        # generation is not advanced twice.
+        for named in (2, 1):
+            with self.subTest(named=named):
+                self.repeated(pool_generation=named)
+                self.assertEqual(json.loads(Path(self.place).read_bytes())["pool_generation"], 2)
+
+for _name in [n for n in vars(ThePoolGenerationIsTheSchedulersOwnAnswer) if n.startswith("test")]:
+    setattr(ARepeatedBootstrapDerivesThePoolGeneration, _name, None)
+
+
+class ARecomposedWorkerKeepsItsPolicySelection(ComposingCase):
+    """Work 03E: recomposing a configured worker (say, onto another credential
+    account) carries its execution-policy selection and policy over."""
+
+    def test_the_selection_and_policy_carry_over_unless_dropped(self):
+        from baton_v12.contracts import digest
+        from tools import pool_policy
+        supported = [digest(pool_policy.policy(seconds)) for seconds in (3600, 7200)]
+        fresh = self.composing(worker_id="impl-a")["worker"]["deployment"]
+        self.assertIn(fresh["policy_digest"], supported)
+        kept = [one for one in supported if one != fresh["policy_digest"]][0]
+        held = json.loads(json.dumps(self.held))
+        for one in held["workers"]:
+            if one["worker_id"] == "impl-a":
+                one["deployment"] = pool_policy.for_policy(
+                    dict(fresh, **{pool_policy.MEMBER: {"admission": supported[1], "supported": supported}}), kept)
+        answer = pool.composed(held, **self.selection(worker_id="impl-a"))
+        deployment = answer["worker"]["deployment"]
+        self.assertEqual(deployment.get(pool_policy.MEMBER), {"admission": supported[1], "supported": supported})
+        self.assertEqual(deployment["policy_digest"], kept)
+        self.assertEqual(deployment["input_manifest"]["policy_digest"], kept)
+        self.assertEqual(answer["identities"]["policy_digest"], kept)
+        self.assertEqual(pool_policy.selection(deployment)["supported"], supported)
+        dropped = pool.composed(held, inherit_policy_selection=False,
+                                **self.selection(worker_id="impl-a"))["worker"]["deployment"]
+        self.assertNotIn(pool_policy.MEMBER, dropped)
+        self.assertEqual(dropped["policy_digest"], fresh["policy_digest"])
+        # A worker the configuration does not name is composed exactly as before.
+        self.assertNotIn(pool_policy.MEMBER, pool.composed(held, **self.selection())["worker"]["deployment"])
+
+
 if __name__ == "__main__":                                  # pragma: no cover
     unittest.main()
 

@@ -696,7 +696,8 @@ def composed(held, *, worker_id, role, participant, image_reference,
              credentials, workspace_group, task_document, record_path,
              checkout=None, work_id=None, runtime_uid=None, now=None,
              verifier_layout=None, legacy_layout=False,
-             template_version=TEMPLATE_VERSION, provider_selection=None, resource_bounds=None):
+             template_version=TEMPLATE_VERSION, provider_selection=None, resource_bounds=None,
+             inherit_policy_selection=True):
     """One worker document for the instance `held` describes. READS ONLY.
 
     `template_version` SELECTS THE TEMPLATE THE WORKER IS COMPOSED FOR
@@ -909,6 +910,8 @@ def composed(held, *, worker_id, role, participant, image_reference,
             provider_contract={"selection": selected,
                                "adapter": identities["adapter"],
                                "runtime_profile": identities["runtime_profile"]})
+    if inherit_policy_selection:
+        deployment = _inherited_policy(held, worker_id, deployment)
     worker = held_worker({"worker_id": worker_id, "role": role,
                           "participant": participant,
                           "deployment": deployment})
@@ -922,8 +925,37 @@ def composed(held, *, worker_id, role, participant, image_reference,
                        {"selection": "trusted",
                         "layout_digest": layout["layout_digest"]}),
             "identities": {"profile_digest": identities["profile_digest"],
-                           "policy_digest": identities["policy_digest"],
+                           "policy_digest": worker["deployment"]["policy_digest"],
                            "adapter_digest": identities["adapter_digest"]}}
+
+
+def _inherited_policy(held, worker_id, deployment):
+    """Work 03E: a RECOMPOSED worker keeps its execution-policy selection.
+
+    `pool transition-policy` authorized this worker's `execution_policy_
+    selection` and its configured policy; recomposing it (say, to move its
+    credential account) is not a policy decision, so both carry over: the
+    selection is copied and the composed document is resealed onto the
+    worker's existing policy digest by the policy owner's own rule
+    (`pool_policy.for_policy`). A worker this configuration does not name, or
+    names without a selection, is composed exactly as before.
+    """
+    from copy import deepcopy
+    from baton_v12.contracts import ContractRefusal
+    from tools import pool_policy
+
+    existing = [one for one in held.get("workers") or () if type(one) is dict and one.get("worker_id") == worker_id]
+    before = existing[0].get("deployment") if existing else None
+    if type(before) is not dict or pool_policy.MEMBER not in before:
+        return deployment
+    carried = dict(deployment, **{pool_policy.MEMBER: deepcopy(before[pool_policy.MEMBER])})
+    try:
+        pool_policy.selection(carried)
+        return pool_policy.for_policy(carried, before["policy_digest"])
+    except (ContractRefusal, KeyError) as refusal:
+        raise PoolRefusal("worker " + repr(worker_id) + "'s execution-policy selection cannot be carried over ("
+                          + str(refusal) + "); recompose with --no-inherit-policy-selection to drop it "
+                          "explicitly. Nothing was changed.")
 
 
 def _composed_publication(held, *, worker_id, participant, image_reference,
@@ -1345,6 +1377,9 @@ def main(argv=None, *, stream=sys.stdout):
                                 + TEMPLATE_VERSION + ", byte for byte what "
                                 "this verb has always written; a version "
                                 "this build does not carry is refused")
+    composing.add_argument("--no-inherit-policy-selection", action="store_true",
+                           help="do not carry over the execution-policy selection and policy of the worker "
+                                "this deployment already configures under --worker-id")
     composing.add_argument("--into", required=True,
                            help="the fresh file to write the worker document "
                                 "to; an existing entry is refused")
@@ -1413,7 +1448,9 @@ def main(argv=None, *, stream=sys.stdout):
                         None if taken.verifier_layout is None else
                         _read(taken.verifier_layout, _MAX_MARKER_BYTES,
                               "the selected image's verifier-layout marker")),
-                    legacy_layout=taken.legacy_verifier_layout)
+                    legacy_layout=taken.legacy_verifier_layout,
+                    **({"inherit_policy_selection": False} if taken.no_inherit_policy_selection
+                       and taken.role != bootstrap.PUBLICATION_ROLE else {}))
             return 0
         admit(taken.deployment, read_worker(taken.worker), stream=stream)
         return 0

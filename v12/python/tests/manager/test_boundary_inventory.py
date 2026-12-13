@@ -2231,6 +2231,7 @@ HANDOFF_OPERANDS = {
     "attempt_logs.py:complete_record": ("delivery limit stream", "attempt_logs.py:complete_record"),
     "attempts.py:provider_home_cessation_of": ("attempt_id", "attempts.py:_require_attempt"),
     "attempts.py:execution_inert": ("attempt_id", "attempts.py:_require_attempt"),
+    "attempts.py:execution_blockers": ("participant", "attempts.py:execution_blockers"),
     "credentials.py:CredentialHome.adopt": ("file_slots", "credentials.py:CredentialHome.materialize"),
     "credentials.py:CredentialHome.materialize": ("file_slots", "credentials.py:CredentialHome.materialize"),
     "exchange.py:observed_inbox": ("delivery", "exchange.py:publish_inbox"),
@@ -2268,7 +2269,7 @@ HANDOFF_OPERANDS = {
     "review_cycles.py:retire_settled_unable_writer": ("writer_id", "review_cycles.py:retire_settled_unable_writer"),
     "sealing.py:sealed_result": ("response_room", "sealing.py:sealed_result"),
     "source_boundary.py:layout_directory": ("create name optional parent", "source_boundary.py:layout_directory"),
-    "source_boundary.py:materialize_verifier_layout": ("coexisting", "source_boundary.py:materialize_verifier_layout"),
+    "source_boundary.py:materialize_verifier_layout": ("coexisting idle_proof", "source_boundary.py:materialize_verifier_layout"),
     "source_boundary.py:policy_layout_name": ("policy_digest", "source_boundary.py:policy_layout_name"),
     "stopped_settlement.py:require_expired_removal": ("request", "stopped_settlement.py:_request"),
     "tokens.py:expiry_return_matches": ("control token", "tokens.py:expiry_return_matches"),
@@ -11248,6 +11249,8 @@ class EveryProbeProvesItArrived(BoundaryCase):
               lambda: attempts.observe_activity(store, attempt_id=SURROGATE, bytes_observed=0))
         probe("attempts.py:unstarted_cancellation_of", "attempt_id", "a runtime attempt id",
               lambda: attempts.unstarted_cancellation_of(store, port, SURROGATE))
+        probe("attempts.py:execution_blockers", "participant", "a participant whose attempts are asked",
+              lambda: attempts.execution_blockers(store, participant=SURROGATE))
         # exchange: the command document's session value.
         probe("exchange.py:command_document", "session", "an exchange document value",
               lambda: exchange.command_document(session=SURROGATE, attempt_id="attempt-1"))

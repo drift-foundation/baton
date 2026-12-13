@@ -59,7 +59,7 @@ __all__ = ["TRANSITIONS", "AXES", "CONTEXT_COLUMNS",
            "request_runtime_start",
            "reconcile_runtime", "request_cancellation", "confirm_owner_absence",
            "finalize_quiescent_assignment", "assignment_of",
-           "unstarted_cancellation_of", "execution_inert"]
+           "unstarted_cancellation_of", "execution_inert", "execution_blockers"]
 
 
 def _frozen(moves):
@@ -351,6 +351,25 @@ def execution_inert(store, attempt_id):
     return (row["runtime_id"] is not None
             and row["execution_runtime"] in ("quiescent", "destroyed")
             and start is not None and start["state"] == "committed")
+
+
+def execution_blockers(store, participant=None):
+    """Work 03E: every attempt that is NOT proven inert (`execution_inert`).
+
+    Scoped to `participant` when given -- its own attempts plus any attempt
+    not yet bound to a participant, which could be anybody's -- and to the
+    whole store otherwise. The caller must exclude a serving manager (hold
+    the manager instance lock) for the answer to mean "nothing executes".
+    Answers [{attempt_id, execution_runtime}]; empty is the positive proof.
+    """
+    if participant is not None:
+        boundaries.text(participant, "a participant whose attempts are asked")
+    rows = store._connection.execute(
+        "SELECT runtime_attempt_id AS attempt_id, execution_runtime FROM attempts "
+        "WHERE ? IS NULL OR assignment_participant = ? OR assignment_participant IS NULL "
+        "ORDER BY runtime_attempt_id", (participant, participant)).fetchall()
+    return [{"attempt_id": row["attempt_id"], "execution_runtime": row["execution_runtime"]}
+            for row in rows if not execution_inert(store, row["attempt_id"])]
 
 
 def runtime_recovery_inventory(store):

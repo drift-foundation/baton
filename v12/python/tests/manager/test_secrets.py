@@ -2475,6 +2475,16 @@ class EveryDurableWriterIsGuarded(unittest.TestCase):
         record = source.split("def _record(")[1].split("\n    def ")[0]
         self.assertIn("check_no_durable_secret", record)
 
+    def test_the_verifier_layout_retirement_journal_walks_before_it_writes(self):
+        """Work 03E: a FILE writer, outside the SQL universe above, so it is
+        named here by pattern: the retirement record is walked for a secret
+        before its line is appended."""
+        source = (PACKAGE / "source_boundary.py").read_text(encoding="utf-8")
+        self.assertIn("def _retire_delivered(", source)
+        body = source.split("def _retire_delivered(")[1].split("\ndef ")[0]
+        self.assertIn("check_no_durable_secret", body)
+        self.assertLess(body.index("check_no_durable_secret"), body.index("os.write("))
+
     def test_the_sweep_can_actually_fail(self):
         """Nothing is uncovered today, so relaxing the check changes no
         verdict — measured. The way to test a guard with nothing to catch is
