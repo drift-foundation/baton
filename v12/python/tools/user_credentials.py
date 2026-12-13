@@ -669,12 +669,21 @@ class UserCredentialSources:
         if chosen[0].get("format") in credential_broker.BROKER_FORMATS:
             # Job 03B: the broker is the account's only refresher; the worker
             # receives an access-only file and never the refresh token.
-            if not subscription_file:
-                _refuse(f"a brokered credential for {named} is delivered only as a subscription-login file")
+            # Job 03J: Claude's mounted-readonly consumer materializes its slot
+            # through the plain (non-file) resolver and mounts that slot as the
+            # credentials file, exactly as for WORKER_OAUTH_FORMAT below; so a
+            # Claude broker source answers there with the same access-only
+            # document as text. Codex consumes only the subscription file.
+            claude_text = not subscription_file and chosen[0]["format"] == credential_broker.CLAUDE_FORMAT
+            if not subscription_file and not claude_text:
+                _refuse(f"a brokered credential for {named} is delivered only as a subscription-login file; "
+                        f"select a worker whose provider contract delivers a subscription file "
+                        f"(Codex seeded home) or a Claude mounted-readonly worker")
             try:
-                return credential_broker.access_only(
+                delivered = credential_broker.access_only(
                     chosen[0]["path"], format=chosen[0]["format"], min_validity_seconds=MIN_WORKER_VALIDITY_SECONDS,
                     refresher=self.refresher, token_endpoint=chosen[0]["token_endpoint"], client_id=chosen[0]["client_id"])
+                return delivered.decode("utf-8") if claude_text else delivered
             except credential_broker.BrokerRefusal as refusal:
                 raise SourceRefusal(f"the brokered credential for {named} is unavailable: {refusal}") from None
             except OSError as failure:

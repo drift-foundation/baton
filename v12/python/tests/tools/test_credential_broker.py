@@ -248,11 +248,6 @@ class _TwoRunsSurvive:
             self.assertNotIn(token, str(caught.exception))
         self.assertNotIn(self.root, str(caught.exception))
 
-    def test_a_token_only_resolution_is_refused(self):
-        reader = user_credentials.UserCredentialSources(self.registry, max_bearer=4096, refresher=self.provider.refresh)
-        with self.assertRaises(user_credentials.SourceRefusal):
-            reader(f"{self.kind}-subscription", "shared-account")
-
     def test_a_group_readable_source_is_refused(self):
         os.chmod(self.source, 0o640)
         with self.assertRaises(user_credentials.SourceRefusal):
@@ -371,6 +366,20 @@ class ClaudeBrokeredAccount(_TwoRunsSurvive, _RefreshCrashSafety, _Account):
         self.assertEqual(set(document["claudeAiOauth"]), {"accessToken", "expiresAt", "scopes"})
         self.assertGreater(document["claudeAiOauth"]["expiresAt"] / 1000, self.clock() + 7200)
 
+    def test_03j_mounted_readonly_slot_resolution_delivers_the_access_only_document(self):
+        # The Claude mounted-readonly start (single_worker._credential) and
+        # CredentialHome.materialize call the PLAIN resolver for the claude
+        # slot; the materialized slot is then mounted as .credentials.json.
+        reader = user_credentials.UserCredentialSources(self.registry, max_bearer=4096, refresher=self.provider.refresh)
+        delivered = reader("claude-subscription", "shared-account")
+        self.assertIs(type(delivered), str)
+        self.assertLessEqual(len(delivered), 4096)
+        self.assert_no_refresh_token(delivered.encode())
+        document = json.loads(delivered)
+        self.assertEqual(set(document["claudeAiOauth"]), {"accessToken", "expiresAt", "scopes"})
+        self.assertTrue(self.provider.accepts(document["claudeAiOauth"]["accessToken"]))
+        self.assertEqual(delivered.encode(), self.deliver())
+
 
 class CodexBrokeredAccount(_TwoRunsSurvive, _RefreshCrashSafety, _Account):
     """Codex: seeded-refreshed retained home; the leaf is replaced at 0600 per attempt."""
@@ -398,6 +407,14 @@ class CodexBrokeredAccount(_TwoRunsSurvive, _RefreshCrashSafety, _Account):
     def home_bytes(self, home):
         with open(os.path.join(home, "codex", "auth.json"), "rb") as stream:
             return stream.read()
+
+    def test_03j_a_token_slot_is_refused_with_its_exit(self):
+        reader = user_credentials.UserCredentialSources(self.registry, max_bearer=4096, refresher=self.provider.refresh)
+        with self.assertRaises(user_credentials.SourceRefusal) as caught:
+            reader("codex-subscription", "shared-account")
+        self.assertIn("only as a subscription-login file", str(caught.exception))
+        self.assertIn("select a worker", str(caught.exception))
+        self.assertEqual(self.provider.refreshes, 0)
 
     def test_the_derivative_keeps_codex_shape_and_cannot_refresh(self):
         document = json.loads(self.deliver())
