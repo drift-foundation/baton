@@ -51,7 +51,7 @@ class FakeRefresher:
         self.calls = []
         self.delay = delay
 
-    def __call__(self, *, token_endpoint, client_id, refresh_token):
+    def __call__(self, *, token_endpoint, client_id, refresh_token, scope=None):
         self.calls.append((token_endpoint, client_id))
         time.sleep(self.delay)
         return {"access_token": jwt({"exp": T0 + 864000}), "refresh_token": "rot-" + SECRET, "expires_in": 28800,

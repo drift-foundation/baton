@@ -65,6 +65,7 @@ class RefreshUncertain(BrokerRefusal):
     """The grant may have been spent: no answer was read (timeout, transport)."""
 
 
+USER_AGENT = "baton-credential-broker/12"
 RELOGIN = ("re-login the broker source: a refresh grant may have been spent without its "
            "answer being stored, so the stored refresh token may already be used; replace "
            "the source with a fresh login, then remove its .broker-inflight marker")
@@ -236,6 +237,11 @@ class _Claude:
         return cls.oauth(document)["refreshToken"]
 
     @classmethod
+    def request_scope(cls, document):
+        # Claude Code's own refresh names the stored scopes, space-separated.
+        return " ".join(cls.oauth(document)["scopes"])
+
+    @classmethod
     def with_refresh_token(cls, document, token):
         return dict(document, claudeAiOauth=dict(cls.oauth(document), refreshToken=token))
 
@@ -289,6 +295,11 @@ class _Codex:
     def refresh_token(cls, document):
         return cls.tokens(document)["refresh_token"]
 
+    @staticmethod
+    def request_scope(document):
+        # The codex refresh that works today sends no scope; keep it unchanged.
+        return None
+
     @classmethod
     def with_refresh_token(cls, document, token):
         return dict(document, tokens=dict(cls.tokens(document), refresh_token=token))
@@ -326,13 +337,18 @@ class HttpRefresher:
         self.timeout = timeout
         self.opener = opener or urllib.request.urlopen
 
-    def __call__(self, *, token_endpoint, client_id, refresh_token):
+    def __call__(self, *, token_endpoint, client_id, refresh_token, scope=None):
         if type(token_endpoint) is not str or not token_endpoint.startswith("https://"):
             _refuse("a broker token endpoint is an https URL")
-        body = json.dumps({"grant_type": "refresh_token", "refresh_token": refresh_token,
-                           "client_id": client_id}).encode("utf-8")
+        fields = {"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": client_id}
+        if scope is not None:
+            fields["scope"] = scope
+        body = json.dumps(fields).encode("utf-8")
+        # An explicit User-Agent: urllib's default "Python-urllib/x.y" is refused
+        # (403) by bot filtering in front of the Claude token endpoint.
         request = urllib.request.Request(token_endpoint, data=body, method="POST",
-                                         headers={"Content-Type": "application/json", "Accept": "application/json"})
+                                         headers={"Content-Type": "application/json", "Accept": "application/json",
+                                                  "User-Agent": USER_AGENT})
         try:
             with self.opener(request, timeout=self.timeout) as answer:
                 raw = answer.read(MAX_RESPONSE_BYTES + 1)
@@ -341,7 +357,9 @@ class HttpRefresher:
             if type(status) is int and 400 <= status <= 499:
                 # A provider-authored rejection (invalid_grant/invalid_client,
                 # 429, ...): the grant was not spent.
-                raise BrokerRefusal(f"the account refresh was rejected ({type(failure).__name__}, status {status})") from None
+                raise BrokerRefusal(f"the account refresh was rejected ({type(failure).__name__}, status {status}); "
+                                    f"the stored login was kept: re-check with `broker-accounts refresh <account>`, "
+                                    f"and if it is refused again, `broker-accounts login <account>`") from None
             if type(status) is int:
                 # 5xx and any other status may follow a committed rotation.
                 raise RefreshUncertain(f"the account refresh failed without a definite answer (status {status})") from None
@@ -399,7 +417,7 @@ def access_only(place, *, format, min_validity_seconds, refresher, token_endpoin
             _mark_inflight(place)
             try:
                 answer = refresher(token_endpoint=token_endpoint, client_id=client_id,
-                                   refresh_token=shape.refresh_token(document))
+                                   refresh_token=shape.refresh_token(document), scope=shape.request_scope(document))
             except RefreshUncertain:
                 raise BrokerRefusal(RELOGIN) from None
             except BrokerRefusal:

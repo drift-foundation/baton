@@ -80,7 +80,7 @@ class RotatingProvider:
         with self.lock:
             return self._issue()
 
-    def refresh(self, *, token_endpoint, client_id, refresh_token):
+    def refresh(self, *, token_endpoint, client_id, refresh_token, scope=None):
         with self.lock:
             assert token_endpoint == ENDPOINT and client_id == CLIENT
             if self.revoked or refresh_token != self.live_refresh:
@@ -329,6 +329,55 @@ class _RefreshCrashSafety:
         with self.assertRaises(user_credentials.SourceRefusal) as caught:
             reader.resolve_file(f"{self.kind}-subscription", "shared-account")
         self.assertNotIn("re-login", str(caught.exception))
+        self.assertFalse(os.path.lexists(self.source + ".broker-inflight"))
+        self.assertFalse(self.provider.revoked)
+        self.assertTrue(self.provider.accepts(_access_of(self.kind, self.deliver())))
+
+    def test_the_refresh_request_has_the_cli_shape(self):
+        # 03O: the exact request; urllib's default "Python-urllib" User-Agent drew a live 403.
+        self.clock.advance(self.lifetime)
+        seen = []
+        honest = self.provider.refresh
+
+        class Answer(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def opener(request, timeout):
+            seen.append(request)
+            sent = json.loads(request.data)
+            answer = honest(token_endpoint=ENDPOINT, client_id=CLIENT, refresh_token=sent["refresh_token"])
+            return Answer(json.dumps(answer).encode())
+        reader = user_credentials.UserCredentialSources(
+            self.registry, max_bearer=4096, refresher=credential_broker.HttpRefresher(opener=opener))
+        reader.resolve_file(f"{self.kind}-subscription", "shared-account")
+        self.assertEqual(len(seen), 1)
+        request = seen[0]
+        self.assertEqual((request.full_url, request.get_method()), (ENDPOINT, "POST"))
+        headers = {name.lower(): value for name, value in request.header_items()}
+        self.assertEqual(headers, {"content-type": "application/json", "accept": "application/json",
+                                   "user-agent": credential_broker.USER_AGENT})
+        self.assertNotIn("python-urllib", credential_broker.USER_AGENT.lower())
+        expected = {"grant_type", "refresh_token", "client_id"} | ({"scope"} if self.kind == "claude" else set())
+        sent = json.loads(request.data)
+        self.assertEqual(set(sent), expected)
+        self.assertEqual((sent["grant_type"], sent["client_id"]), ("refresh_token", CLIENT))
+        if self.kind == "claude":
+            self.assertEqual(sent["scope"], "user:inference user:profile")
+
+    def test_a_403_keeps_the_login_and_names_its_next_step(self):
+        self.clock.advance(self.lifetime)
+        reader = self.http_reader(403, b"<html>blocked</html>", spend=False)
+        with self.assertRaises(user_credentials.SourceRefusal) as caught:
+            reader.resolve_file(f"{self.kind}-subscription", "shared-account")
+        message = str(caught.exception)
+        self.assertIn("status 403", message)
+        self.assertNotIn("re-login the broker source", message)
+        self.assertIn("broker-accounts refresh <account>", message)
+        self.assertIn("broker-accounts login <account>", message)
         self.assertFalse(os.path.lexists(self.source + ".broker-inflight"))
         self.assertFalse(self.provider.revoked)
         self.assertTrue(self.provider.accepts(_access_of(self.kind, self.deliver())))
