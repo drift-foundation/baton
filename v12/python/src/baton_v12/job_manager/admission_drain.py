@@ -553,6 +553,65 @@ def end_effect(store, intent):
     return store.transact(operation, END_KIND, job_signature(END_KIND, intent), lambda connection: intent)
 
 
+FAILED_BEFORE_RUNTIME = "launch-failed-before-runtime"
+
+
+def failed_before_runtime(store, intent, control=None):
+    """Work 03P: a launch/dispatch call whose attempt provably started nothing.
+
+    The thrown call left its intent in flight (`effect` never ends an intent
+    on an exception). The scheduler later released that attempt's allocation
+    as `launch-failed-before-runtime` only from the runtime owner's positive
+    start/preparation failure with no uncertain runtime and no failed cleanup.
+    That committed release is the settlement this intent waits for. With the
+    control store, its runtime record must also show no attached runtime (a
+    fenced never-started `cancel-requested` axis is not one), no live or
+    uncertain runtime and no outstanding host preparation. Anything else --
+    a reserved or recovery-required allocation, another release reason, an
+    attached runtime -- keeps the intent pending.
+    """
+    from . import scheduler
+    if intent.get("action") not in ("launch", "dispatch"):
+        return False
+    attempt = intent["attempt_id"]
+    allocation = scheduler.allocation_of(store, attempt)
+    if (allocation is None or allocation["allocation_state"] != "released"
+            or allocation["release_reason"] != FAILED_BEFORE_RUNTIME):
+        return False
+    if control is not None:
+        from ..worker_manager import attempts, workspaces
+        runtime = attempts.attempt_runtime_of(control, attempt)
+        if runtime is not None and (runtime.get("runtime_id") is not None
+                                    or runtime.get("execution_runtime") not in ("not-started", "cancel-requested", "quiescent", "destroyed")
+                                    or runtime.get("cleanup") == "failed"):
+            return False
+        if any(item["attempt_id"] == attempt for item in workspaces.outstanding_preparations(control)):
+            return False
+    return True
+
+
+def settle_failed_launches(store, control):
+    """End every in-flight launch intent `failed_before_runtime` proves over.
+
+    The allocation release reason alone is not proof (a start failure can be
+    recorded after a runtime attached), so the runtime owner's control store
+    is required: without it nothing is ended. Contained per intent: one
+    refusal is reported and the rest still settle, so a serving tick is never
+    crashed by one record.
+    """
+    ended, refused = [], []
+    if control is None:
+        return dict(ended=ended, refused=refused)
+    for intent in pending_effects(store):
+        try:
+            if failed_before_runtime(store, intent, control):
+                end_effect(store, intent)
+                ended.append(intent)
+        except (ContractRefusal, KeyError, ValueError) as problem:
+            refused.append(dict(operation_id=intent["operation_id"], message=str(problem)))
+    return dict(ended=ended, refused=refused)
+
+
 def pending_effects(store):
     ended = {row["operation_id"] for row in _records(store._connection, END_KIND)}
     return [row for row in _records(store._connection, EFFECT_KIND) if row["operation_id"] not in ended]

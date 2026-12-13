@@ -17,6 +17,7 @@ from tests.job_manager.fixtures import admitted_submit as submit
 from tests.job_manager import fixtures
 from tests.tools import test_native_handoffs as native
 from tools import instance, job_manager, stage_execution
+from baton_v12.job_manager.manager import sweep as manager_sweep
 
 
 class OwnerPhaseStart(native.HandoffJobCase):
@@ -769,6 +770,93 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.assertEqual(self.turn(self.control, 'implementation', selected['attempt_id'],
             self.mounted(self.ops, 'implementation', selected['attempt_id']), edits={'harness.py': "print('after preparation fix')\n"}), 0)
         self.drive(self.job, self.ops, 'implementation', 'completed')
+
+    def lost_launch_then_retry(self):
+        """Work 03P: the live shape of Runs 1b8146b1 and 9641e7c6.
+
+        The FIRST implementation launch fails before its runtime started and
+        its call's return is lost, so its dispatch intent stays in flight
+        (simulated: `end_effect` is withheld for that launch only). The owner
+        answers, a SECOND attempt runs, then the Run is cancelled.
+
+        SIMULATION: the lost return is produced by withholding
+        `admission_drain.end_effect` for that one launch call; the live
+        thrown-call path is not reproduced. Real owners otherwise."""
+        from baton_v12.job_manager import admission_drain, cancellation
+        real_end = admission_drain.end_effect
+        def lost(store, intent):
+            return None if intent.get('action') == 'launch' else real_end(store, intent)
+        with mock.patch.object(admission_drain, 'end_effect', side_effect=lost):
+            failed, _, _ = self.prelaunch_refused_implementation()
+        intent = 'instance.dispatch-intent:launch:' + failed
+        self.assertIn(intent, [one['operation_id'] for one in admission_drain.pending_effects(self.job)])
+        selected = self.select('implementation', 'answer-after-preparation', 'Fixed; continue.')
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        cancellation.request(self.job, job_id=self.JOB_ID, reason='Owner cancels after the later attempt')
+        for _ in range(4):
+            manager_sweep(self.job, self.ops, now=fixtures.NOW)
+        return failed, selected['attempt_id'], intent
+
+    def barrier_holds(self):
+        from baton_v12.job_manager import scheduler
+        with Authority.open(self.authority_path, expected_authority_uuid=self.config['authority_uuid']) as authority:
+            return scheduler.replacement_barrier(self.job, authority, self.control,
+                dict(work_id=self.work, predecessor=self.JOB_ID, job_id=self.JOB_ID))['holds']
+
+    def test_03P_cancel_after_an_earlier_prelaunch_failure_settles_its_launch_intent(self):
+        from baton_v12.job_manager import admission_drain
+        failed, later, intent = self.lost_launch_then_retry()
+        self.assertNotEqual(failed, later)
+        self.assertNotIn(intent, [one['operation_id'] for one in admission_drain.pending_effects(self.job)])
+        self.assertEqual([hold for hold in self.barrier_holds() if hold['kind'] == 'dispatch intent requires reconciliation'], [])
+
+    def test_03P_barrier_reads_the_failed_launch_as_over_before_any_tick(self):
+        from baton_v12.job_manager import admission_drain
+        with mock.patch.object(admission_drain, 'settle_failed_launches', create=True, return_value=dict(ended=[], refused=[])):
+            failed, later, intent = self.lost_launch_then_retry()
+        self.assertIn(intent, [one['operation_id'] for one in admission_drain.pending_effects(self.job)])
+        self.assertNotIn(intent, [hold['identity'] for hold in self.barrier_holds()])
+
+    def test_03P_an_uncertain_or_running_launch_still_blocks(self):
+        """Negative: only the proved failed-before-runtime launch is over. An
+        in-flight launch of an attempt whose allocation is still reserved, or
+        whose runtime record shows an attached runtime, keeps holding."""
+        from baton_v12.job_manager import admission_drain, scheduler
+        failed, later, intent = self.lost_launch_then_retry()
+        held = admission_drain.begin_effect(self.job, dict(attempt_id=later, job_id=self.JOB_ID), 'launch')
+        for _ in range(2):
+            manager_sweep(self.job, self.ops, now=fixtures.NOW)
+        self.assertEqual([hold['identity'] for hold in self.barrier_holds() if hold['kind'] == 'dispatch intent requires reconciliation'],
+                         [held['operation_id']])
+        released = dict(scheduler.allocation_of(self.job, later), allocation_state='released', release_reason='launch-failed-before-runtime')
+        with mock.patch.object(scheduler, 'allocation_of', return_value=released), \
+                mock.patch('baton_v12.worker_manager.attempts.attempt_runtime_of',
+                           return_value=dict(runtime_id='container-1', execution_runtime='uncertain', cleanup='pending')):
+            self.assertFalse(admission_drain.failed_before_runtime(self.job, held, self.control))
+            self.assertEqual(admission_drain.settle_failed_launches(self.job, self.control)['ended'], [])
+        self.assertIn(held['operation_id'], [one['operation_id'] for one in admission_drain.pending_effects(self.job)])
+
+    def test_03P_a_start_failure_with_an_attached_runtime_keeps_its_intent(self):
+        """Review blocker: a launch-failed-before-runtime release whose runtime
+        record shows an attached runtime proves nothing. The serving tick and
+        the barrier both keep its intent in flight."""
+        from baton_v12.job_manager import admission_drain
+        from baton_v12.worker_manager import attempts
+        real = attempts.attempt_runtime_of
+        def attached(control, attempt):
+            found = real(control, attempt)
+            return None if found is None else dict(found, runtime_id='container-attached', execution_runtime='destroyed')
+        with mock.patch.object(admission_drain, 'settle_failed_launches', return_value=dict(ended=[], refused=[])):
+            failed, later, intent = self.lost_launch_then_retry()
+        with mock.patch.object(attempts, 'attempt_runtime_of',
+                               side_effect=lambda control, attempt: attached(control, attempt) if attempt == failed else real(control, attempt)):
+            for _ in range(2):
+                manager_sweep(self.job, self.ops, now=fixtures.NOW)
+            self.assertIn(intent, [one['operation_id'] for one in admission_drain.pending_effects(self.job)])
+            self.assertIn(intent, [hold['identity'] for hold in self.barrier_holds()])
+        self.assertEqual(admission_drain.settle_failed_launches(self.job, None)['ended'], [])
+        self.assertIn(intent, [one['operation_id'] for one in admission_drain.pending_effects(self.job)])
 
     def test_prelaunch_refusal_status_names_cause_and_commands(self):
         """Work 030 (c): status names the recorded cause and the exact commands."""
@@ -3545,3 +3633,61 @@ class CancelRetiresPendingStart(unittest.TestCase):
             observed_of=lambda entry: cancellation.observed_from(case.control, entry['attempt']['attempt_id']))
         target = next(one for one in report['targets'] if one['attempt_id'] == selected['attempt_id'])
         self.assertNotIn(target['state'], ('fenced-unstarted', 'retired-before-admission'))
+
+
+class RefusalExits(unittest.TestCase):
+    """Work 03P, owner rule NO DEAD ENDS: each refusal names its exit."""
+
+    def test_failed_review_attachment_refusal_names_cancel_then_replace(self):
+        from baton_v12.worker_manager import attempts, owner_phase_start as custody, review_cycles
+        lines = mock.Mock(fetchall=mock.Mock(return_value=[{'line_id': 'line-1'}]))
+        active = mock.Mock(fetchall=mock.Mock(return_value=[{'runtime_attempt_id': 'attempt-r', 'checkpoint_id': 'cp-1'}]))
+        store = mock.Mock()
+        store._connection.execute.side_effect = [lines, active]
+        with mock.patch.object(attempts, 'runtime_recovery_inventory', return_value=[]), \
+                mock.patch.object(review_cycles, 'line_of', return_value=dict(line_id='line-1', current_checkpoint_id='cp-1', state='reviewing')):
+            with self.assertRaises(ContractRefusal) as refused:
+                custody.inspect(store, authority_uuid='a', work_id='w', attempt_ids=[])
+        self.assertIn('active review attachment', refused.exception.message)
+        self.assertIn('manager cancel-job', refused.exception.message)
+        self.assertIn('manager replace-run', refused.exception.message)
+
+    def test_unknown_verification_status_refusal_names_cancel_then_replace(self):
+        from baton_v12.job_manager import failure_analysis
+        from baton_v12.worker_manager import failure_cause
+        members = dict(declared_ending=(True, failure_analysis.TRIGGER_ENDING), verification_attempted=(True, True),
+                       verification_status=(False, None))
+        with mock.patch.object(failure_cause, 'attempt_failure_cause_of', return_value=object()), \
+                mock.patch.object(failure_cause, 'declaration_of', return_value=members), \
+                mock.patch.object(failure_cause, 'decode', side_effect=lambda value: value):
+            with self.assertRaises(ContractRefusal) as refused:
+                failure_analysis._declared(None, 'attempt-8efa3c3a', dict(status=1))
+        self.assertIn('no verification exit status', refused.exception.message)
+        self.assertIn('manager cancel-job', refused.exception.message)
+        self.assertIn('manager replace-run', refused.exception.message)
+
+    def test_replace_run_dispatch_hold_refusal_names_its_exit(self):
+        from tools import replace_run
+        from baton_v12.job_manager import scheduler
+        document = dict(jobs=[dict(job_id='run-1', stages=[dict(kind='implementation', state='exceptional')], cancellation=dict(shutdown='complete'))])
+        hold = dict(kind='dispatch intent requires reconciliation', identity='instance.dispatch-intent:launch:attempt-x')
+        with mock.patch.object(replace_run.projection, 'status', return_value=document), \
+                mock.patch.object(scheduler, 'replacement_barrier', return_value=dict(holds=[hold])):
+            reason = replace_run.live_reason(mock.Mock(_now=lambda: 'now'), None, None, work_id='w', run='run-1')
+        self.assertIn('manager view', reason)
+        self.assertIn('manager attempt-diagnostics', reason)
+        self.assertIn('same --request-id', reason)
+
+    def test_status_offers_cancel_then_replace_for_a_failed_review(self):
+        from tools import job_observation
+        stages = [dict(stage_id='run-1/implementation', kind='implementation', work_id='W1'),
+                  dict(stage_id='run-1/review', kind='review', work_id='W1')]
+        phases = [dict(stage_id='run-1/implementation', state='awaiting-answer', live_attempt=None),
+                  dict(stage_id='run-1/review', state='exceptional', live_attempt=None)]
+        actions = job_observation.decision_actions(dict(job_id='run-1', stages=stages), phases)
+        self.assertEqual([one['command'] for one in actions if one['phase'] == 'run-1/review'],
+                         ['manager cancel-job --instance <instance> --job run-1 --reason <reason>; manager replace-run --instance <instance> '
+                          '--job W1 --expect-run run-1 --request-id <fresh-uuid> --reason <reason>'])
+        cancelled = job_observation.decision_actions(dict(job_id='run-1', stages=stages, cancellation=dict(shutdown='complete')), phases)
+        self.assertEqual([one['command'] for one in cancelled if one['phase'] == 'run-1/review'],
+                         ['manager replace-run --instance <instance> --job W1 --expect-run run-1 --request-id <fresh-uuid> --reason <reason>'])

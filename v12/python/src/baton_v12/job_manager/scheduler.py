@@ -1639,7 +1639,9 @@ def replacement_barrier(store, authority, control, binding, *, integration_accou
     def hold(kind, identity):
         holds.append(dict(kind=kind, identity=identity))
     for intent in admission_drain.pending_effects(store):
-        if intent['job_id'] in jobs:
+        # Work 03P: a launch that failed before its runtime started is over;
+        # the serving tick ends its intent, and this read does not wait on it.
+        if intent['job_id'] in jobs and not admission_drain.failed_before_runtime(store, intent, control):
             hold('dispatch intent requires reconciliation', intent['operation_id'])
     for job_id in sorted(jobs):
         if run_replacement.final_disposition_in(store._connection, job_id) is not None:

@@ -66,7 +66,14 @@ def live_reason(jobs, control, authority, *, work_id, run):
     barrier = scheduler.replacement_barrier(jobs, authority, control, dict(work_id=work_id, predecessor=run, job_id=run))
     if barrier["holds"]:
         hold = barrier["holds"][0]
-        return "Run " + run + " is live: " + hold["kind"] + " (" + hold["identity"] + ")"
+        reason = "Run " + run + " is live: " + hold["kind"] + " (" + hold["identity"] + ")"
+        if hold["kind"] == "dispatch intent requires reconciliation":
+            # 03P: an in-flight launch whose runtime may still act; no owner
+            # command settles it, the serving manager does from positive evidence.
+            reason += ("; the serving manager settles it from the runtime owner's positive ending -- follow it with "
+                       "`manager view` and inspect the attempt with `manager attempt-diagnostics`, then rerun this "
+                       "replace-run with the same --request-id")
+        return reason
     return None
 
 

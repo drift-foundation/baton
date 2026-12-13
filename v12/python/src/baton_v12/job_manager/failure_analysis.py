@@ -663,7 +663,10 @@ def _declared(control, attempt_id, observed):
     if not known:
         _refuse(f"attempt {name_value(attempt_id)} declares no verification "
                 f"exit status this manager can own; an unknown status is not "
-                f"read as a failure")
+                f"read as a failure; no Start recovers this attempt: end the Run with "
+                f"`manager cancel-job --instance <instance> --job <job> --reason <why>` "
+                f"then `manager replace-run --instance <instance> --job <job> "
+                f"--expect-run <run> --request-id <fresh-uuid> --reason <why>`")
     if status == 0:
         _refuse(f"attempt {name_value(attempt_id)} declares verification "
                 f"status 0; a passed command is not this trigger",

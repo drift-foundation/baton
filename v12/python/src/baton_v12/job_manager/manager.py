@@ -187,6 +187,12 @@ def sweep(store, operations, *, now, recovered=None, attach=False):
     refreshed = _refresh(store, operations)
     held = projection.stage_states(store, operations)
     scheduler.reconcile_allocations(store, held)
+    # Work 03P: a launch intent whose attempt the runtime owner proves never
+    # started (released launch-failed-before-runtime AND no attached, live or
+    # uncertain runtime in the control store) is ended, contained per intent.
+    # Without a reachable control store nothing is ended.
+    from . import admission_drain
+    admission_drain.settle_failed_launches(store, getattr(getattr(operations, "deployment", None), "control", None))
     acts = _adopt(store, operations, held)
     if acts:
         # The receipts changed underneath the derivation, so what is owed is
