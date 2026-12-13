@@ -77,6 +77,20 @@ class ConnectedCreationCase(test_bootstrap.ValidFixture):
     is composed -- which is the fresh-install order itself.
     """
 
+    def setUp(self):
+        super().setUp()
+        # Job 032: credential custody preflight proves every configured
+        # registry and the sources it names. The workers these cases compose
+        # name `<root>/credential-sources.json`, so it exists, private.
+        source = Path(self.root, "fixture-credential")
+        source.write_text("deterministic fixture credential")
+        source.chmod(0o600)
+        registry = Path(self.root, "credential-sources.json")
+        registry.write_text(json.dumps({"schema": "baton.user-credential-sources/1",
+            "sources": [{"provider": "claude", "reference": "operator-file:w202663-development",
+                         "path": str(source)}]}))
+        registry.chmod(0o600)
+
     def document(self, **members):
         members.setdefault("owner_participant", "baton.slaw")
         return super().document(**members)

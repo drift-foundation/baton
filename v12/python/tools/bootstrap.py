@@ -1624,6 +1624,19 @@ def _profile_of(worker):
     return deployment.get("profile_name"), deployment.get("profile_digest")
 
 
+def credential_preflight(document):
+    """Prove user credential custody before installation or lifecycle effects."""
+    from tools import user_credentials
+
+    places = [worker["deployment"]["credential_sources"]
+              for worker in workers_of(document)
+              if worker.get("deployment", {}).get("credential_sources") is not None]
+    try:
+        user_credentials.preflight(places)
+    except user_credentials.SourceRefusal as refusal:
+        raise BootstrapRefusal(str(refusal)) from None
+
+
 def pool_change_preflight(document, uuid=None):
     faults = pool_change_faults(document, uuid)
     if faults:
@@ -1641,6 +1654,7 @@ def prepare(document, *, stream=sys.stdout, opener=None, installing=False):
     whole configuration can be proved before a directory is made.
     """
     document = held(without_installer_members(document))
+    credential_preflight(document)
     places = layout(document["state_root"])
 
     tree = checkout()
@@ -3974,6 +3988,7 @@ def main(argv=None, *, stream=sys.stdout, runner=None):
         except ValueError as failure:
             raise BootstrapRefusal(taken.inputs + " is not one JSON document: "
                                    + str(failure))
+        credential_preflight(document)
         if taken.destination:
             # THE DESTINATION'S OWN LAYOUT IS WHAT THE DEPLOYMENT IS COMPOSED
             # INTO, so the configuration this writes already names the stores

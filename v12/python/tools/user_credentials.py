@@ -41,8 +41,9 @@ FOUR PROPERTIES, and each is a rule below rather than a convention:
   NOTHING LEAVES BUT THE BEARER. `resolve` answers the credential text and
   nothing else. No content and no host source path reaches a grants file, an
   evidence record, a lifecycle record or any worker-visible document -- and
-  because a refusal is prose that can be carried, NO REFUSAL IN THIS MODULE
-  NAMES A PATH, A PROVIDER OR A REFERENCE EITHER. What a refusal names is ONE
+  because a refusal is prose that can be carried, RESOLVER REFUSALS NEVER
+  NAME A PATH, A PROVIDER OR A REFERENCE. The explicit operator preflight
+  names paths so permissions can be repaired, never credential contents. What a refusal names is ONE
   FIXED LABEL for the selection, the two values' encoded-byte WIDTHS, and the
   rule that failed; `_selection` below argues why a bounded prefix of an
   opaque value is not a safer quotation than the whole of it.
@@ -82,7 +83,7 @@ except ImportError:                                        # run as a script
 __all__ = ["ENDING_MODES", "MAX_PATH", "MAX_REGISTRY_BYTES",
            "MAX_SOURCES", "OPERAND", "SCHEMA", "SourceRefusal",
            "UserCredentialSources", "add_operand", "held_registry",
-           "named_operand", "refused_in_ending"]
+           "named_operand", "refused_in_ending", "preflight"]
 
 # THE REGISTRY'S OWN CONTRACT, held by equality at both ends like every other
 # closed document this deployment reads. A registry from another generation is
@@ -308,7 +309,7 @@ def _held_text(value, what):
     # purpose. `UnicodeEncodeError` puts THE WHOLE OFFENDING VALUE in its own
     # text, and this same function holds a source path -- so a refusal raised
     # inside the handler would chain a `__context__` naming one, which is the
-    # single thing no refusal in this module may carry.
+    # single thing no resolver refusal may carry.
     try:
         value.encode("utf-8")
         encodable = True
@@ -346,7 +347,7 @@ def _held_path(value, what):
     here rather than in `_held_text` because they are true of a NAME THIS
     MODULE OPENS rather than of a value the manager also holds. `os.open`
     rejects an embedded NUL with a `ValueError` that is not a `SourceRefusal`,
-    and a path is the one value in this file no refusal may echo -- so a name
+    and a path is a value no resolver refusal may echo -- so a name
     this reader cannot state is refused before it is opened.
     """
     _held_text(value, what)
@@ -452,7 +453,7 @@ def _whole(handle, count):
     return b"".join(chunks)
 
 
-def _proved_read(place, *, limit, what):
+def _proved_read(place, *, limit, what, proof_only=False):
     """One private file, PROVED AT THE DESCRIPTOR and read through it.
 
     `O_NOFOLLOW` so a symbolic link standing where the file should be is
@@ -477,7 +478,9 @@ def _proved_read(place, *, limit, what):
     without it a registry naming one would stop this command inside the open
     rather than at the type check below.
 
-    NO PATH IN ANY REFUSAL. A refusal is prose, and prose travels: into an
+    Resolver callers supply path-free labels. Operator preflight supplies an
+    explicit path label, and proof_only checks sources without reading secrets.
+    A resolver refusal is prose, and prose travels: into an
     operator's terminal, into a report, and -- if anything ever carried it --
     into a durable record. What failed is nameable without a host path.
 
@@ -489,8 +492,7 @@ def _proved_read(place, *, limit, what):
     translates a `SourceRefusal` at its own boundary and lets nothing else
     through, so what an operator saw for an I/O error on their own file was a
     traceback rather than a refusal -- and an `OSError`'s own text carries
-    `strerror` AND THE FILENAME, which is the one thing no refusal in this
-    module may name. Both are bounded here, into the same path-free prose,
+    `strerror` AND THE FILENAME, which a resolver refusal must never name. Both are bounded here, into the same path-free prose,
     and NEITHER SUBSUMES THE FOUR RULES AROUND IT: the open refusal, and the
     type, owner and mode refusals below, are raised as themselves and are not
     `OSError`s, so they pass through these translations untouched.
@@ -502,8 +504,7 @@ def _proved_read(place, *, limit, what):
         raise SourceRefusal(
             f"{what} could not be opened as an ordinary private file "
             f"({type(failure).__name__}); a final symbolic link, an absent "
-            f"file and an unreadable one are all refused here, and no host "
-            f"source path is named in saying so") from None
+            f"file and an unreadable one are all refused here") from None
     try:
         try:
             found = os.fstat(handle)
@@ -511,8 +512,7 @@ def _proved_read(place, *, limit, what):
             raise SourceRefusal(
                 f"{what} could not be interrogated at the descriptor this "
                 f"reader opened ({type(failure).__name__}); a file this "
-                f"reader cannot ask about is not one it proves private, and "
-                f"no host source path is named in saying so") from None
+                f"reader cannot ask about is not one it proves private") from None
         if not stat.S_ISREG(found.st_mode):
             _refuse(f"{what} is not an ordinary file; a credential is read "
                     f"from a file this user wrote, never from a device, a "
@@ -526,6 +526,8 @@ def _proved_read(place, *, limit, what):
             _refuse(f"{what} is mode {oct(mode)}; a user-scoped credential "
                     f"source carries no group and no other permission, "
                     f"because it is read by this user and delivered to nobody")
+        if proof_only:
+            return None
         # ONE MORE THAN THE BOUND, so a file that is too wide is DETECTED
         # rather than silently truncated into a different value.
         try:
@@ -539,8 +541,7 @@ def _proved_read(place, *, limit, what):
             raise SourceRefusal(
                 f"{what} could not be read through the descriptor this "
                 f"reader proved ({type(failure).__name__}); a file this "
-                f"reader cannot hold whole is not one it will deliver a part "
-                f"of, and no host source path is named in saying so") from None
+                f"reader cannot hold whole is not one it will deliver a part of") from None
     finally:
         os.close(handle)
     if len(raw) > limit:
@@ -548,6 +549,32 @@ def _proved_read(place, *, limit, what):
                 f"value this command cannot hold whole is not one it will "
                 f"deliver a prefix of")
     return raw
+
+
+def _registry(raw):
+    try:
+        document = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_members)
+    except (UnicodeDecodeError, ValueError, RecursionError) as broken:
+        raise SourceRefusal(
+            f"the credential source registry is one JSON document and "
+            f"this one is not ({type(broken).__name__})") from None
+    return held_registry(document)
+
+
+def preflight(places):
+    """Read-only operator proof of each registry and EVERY source it names.
+
+    The launch reader remains the sole owner of descriptor/type/uid/mode
+    policy. Source contents are neither read nor returned by this preflight.
+    Paths are explicit operator diagnostics, not worker-visible resolver errors.
+    """
+    for place in dict.fromkeys(places):
+        _held_path(place, "a credential source registry path")
+        raw = _proved_read(place, limit=MAX_REGISTRY_BYTES,
+                           what=f"credential source registry {place!r}")
+        for source in _registry(raw):
+            _proved_read(source["path"], limit=0, proof_only=True,
+                         what=f"credential source {source['path']!r}")
 
 
 # -- the resolver ----------------------------------------------------------------
@@ -628,13 +655,7 @@ class UserCredentialSources:
                     f"granted explicitly or not at all")
         raw = _proved_read(self.place, limit=MAX_REGISTRY_BYTES,
                            what="the credential source registry")
-        try:
-            document = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_members)
-        except (UnicodeDecodeError, ValueError, RecursionError) as broken:
-            raise SourceRefusal(
-                f"the credential source registry is one JSON document and "
-                f"this one is not ({type(broken).__name__})") from None
-        chosen = [one for one in held_registry(document)
+        chosen = [one for one in _registry(raw)
                   if one["provider"] == provider
                   and one["reference"] == reference]
         if not chosen:

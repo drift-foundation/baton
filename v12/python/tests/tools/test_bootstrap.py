@@ -470,6 +470,15 @@ class ARepeatProvisionsTheWorkerSourcesItNames(ValidFixture):
         held = json.loads(Path(self.config["task_document"]).read_bytes())
         held["task_id"] = "installed-task"
         Path(task).write_bytes(json.dumps(held, sort_keys=True).encode())
+        # Bootstrap now proves the same private files that launch consumes.
+        source = Path(self.root, "fixture-credential")
+        source.write_text("deterministic fixture credential")
+        source.chmod(0o600)
+        registry = Path(self.root, "credential-sources.json")
+        registry.write_text(json.dumps({"schema": "baton.user-credential-sources/1",
+            "sources": [{"provider": "claude", "reference": "operator-file:w202663-development",
+                         "path": str(source)}]}))
+        registry.chmod(0o600)
         from baton_v12.worker_manager import source_boundary
         return pool.composed(
             configured, worker_id=worker_id, role=role,
@@ -3388,3 +3397,104 @@ class TheInstallPathRefusesBadBasesBeforeAnyEffect(ValidFixture):
                          "the refusal must precede the destination mkdir")
         self.assertEqual(issued, [],
                          "the refusal must precede any repository command")
+
+
+class CredentialCustodyPreflight(ValidFixture):
+    """032: deterministic local credentials; no engine or provider is invoked."""
+
+    def setUp(self):
+        super().setUp()
+        self.registry = Path(self.root, "credential-sources.json")
+        self.sources = [Path(self.root, "source-one"), Path(self.root, "source-two")]
+        for source in self.sources:
+            source.write_text("fixture-secret-not-for-diagnostics")
+            source.chmod(0o600)
+        self.registry.write_text(json.dumps({"schema": "baton.user-credential-sources/1",
+            "sources": [{"provider": "fixture", "reference": str(i), "path": str(path)}
+                        for i, path in enumerate(self.sources)]}))
+        self.registry.chmod(0o600)
+        self.document_with_credentials = self.document()
+        for worker in self.document_with_credentials["workers"]:
+            worker["deployment"]["credential_sources"] = str(self.registry)
+        self.inputs = Path(self.root, "mode-inputs.json")
+        self.inputs.write_text(json.dumps(self.document_with_credentials))
+
+    def snapshot(self):
+        return {str(path.relative_to(self.root)): (path.lstat().st_mode,
+                os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else None)
+                for path in Path(self.root).rglob("*")}
+
+    def exercise(self, operation):
+        from tools import pool, stack
+        out = io.StringIO()
+        if operation == "pool":
+            return pool.check(str(self.inputs), stream=out)
+        if operation == "prepare":
+            return bootstrap.prepare(self.document_with_credentials, stream=out)
+        if operation in ("bootstrap", "install"):
+            args = ["--inputs", str(self.inputs)]
+            if operation == "install":
+                args += ["--destination", str(Path(self.root, "new-instance")), "--no-repositories"]
+            code = bootstrap.main(args, stream=out)
+            if code:
+                raise bootstrap.BootstrapRefusal(out.getvalue())
+            return code
+        environ = {stack.CONFIG_ENV: str(self.inputs),
+                   "BATON_V12_JOB_STORE": str(Path(self.root, "jobs")),
+                   "BATON_V12_CONTROL_STORE": str(Path(self.root, "control")),
+                   "BATON_V12_AUTHORITY_UUID": "0" * 32}
+        # The process boundary is deterministic; no process may start on refusal.
+        with mock.patch.object(stack, "_start_admitted", return_value=0) as start:
+            result = stack.start(Path(self.root, "stack-state"), environ, stream=out)
+            start.assert_called_once()
+            return result
+
+    def assert_refused_unchanged(self, path, expected):
+        from tools import pool, stack
+        before = self.snapshot()
+        for operation in ("pool", "bootstrap", "install", "prepare", "start"):
+            with self.subTest(operation=operation):
+                with self.assertRaises((bootstrap.BootstrapRefusal, pool.PoolRefusal, stack.StackRefusal)) as caught:
+                    self.exercise(operation)
+                self.assertIn(str(path), str(caught.exception))
+                self.assertIn(expected, str(caught.exception))
+                self.assertNotIn("fixture-secret-not-for-diagnostics", str(caught.exception))
+                self.assertEqual(before, self.snapshot())
+
+    def test_public_registry_refuses_every_entry_before_effects(self):
+        self.registry.chmod(0o644)
+        self.assert_refused_unchanged(self.registry, "0o644")
+
+    def test_public_second_source_refuses_every_entry_before_effects(self):
+        self.sources[1].chmod(0o644)
+        self.assert_refused_unchanged(self.sources[1], "0o644")
+
+    def test_foreign_owner_uses_the_launch_readers_rule(self):
+        from tools import user_credentials
+        with mock.patch.object(user_credentials.os, "geteuid", return_value=os.geteuid() + 1):
+            self.assert_refused_unchanged(self.registry, "owned by uid")
+
+    def test_private_files_pass_pool_prepare_and_start(self):
+        self.assertEqual(self.exercise("pool"), 0)
+        self.exercise("prepare")
+        self.assertEqual(self.exercise("start"), 0)
+
+    def test_private_files_pass_both_bootstrap_preflights(self):
+        # Stop at the first installation/preparation effect, after the real proof.
+        for operation, boundary in (("bootstrap", "prepare_prerequisites"), ("install", "admit")):
+            with self.subTest(operation=operation):
+                with mock.patch.object(bootstrap, boundary, side_effect=RuntimeError("effect boundary")) as effect:
+                    with self.assertRaisesRegex(RuntimeError, "effect boundary"):
+                        self.exercise(operation)
+                    effect.assert_called_once()
+
+    def test_preflight_does_not_read_source_contents(self):
+        from tools import user_credentials
+        original = user_credentials._whole
+        reads = []
+        def read(handle, count):
+            reads.append(os.fstat(handle).st_ino)
+            return original(handle, count)
+        with mock.patch.object(user_credentials, "_whole", side_effect=read):
+            bootstrap.credential_preflight(self.document_with_credentials)
+        self.assertEqual(reads, [self.registry.stat().st_ino])

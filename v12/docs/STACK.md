@@ -1476,6 +1476,16 @@ W02W. A subscription is one provider credential serving one or more workers.
 Adding or removing one changes `install-inputs.json` and is applied by the
 one-operand `bootstrap` repeat; the manager reads it at its next start.
 
+`pool check`, bootstrap preflight (including installation), and stack start
+prove the credential registry and **every source file it names** with the same
+private-file rule used at launch: an ordinary file owned by the effective user,
+with no group or other permission. Use mode `0600` for the registry (for example
+`config/credential-sources.json`) and each user-scoped source. A refusal names
+the exact path and offending mode or owner before any write or process change;
+it does not repair permissions or print credential contents. Run `pool check`
+before stopping the serving stack. Start checks again, so a later permission
+change cannot silently pass the earlier preflight.
+
 **Add.** Register the credential in the instance's credential registry, compose
 each new worker with this build, and append the written documents to a copy of
 `$INSTANCE/install-inputs.json` with `pool_generation` raised by one:

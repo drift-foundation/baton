@@ -1143,3 +1143,22 @@ and refuses one configured in another role; `live_unproduced` refuses live ones
 where the Job store is held. Verify with `just test-one` on those modules plus
 `tests.tools.test_bootstrap`, `tests.tools.test_pool` and
 `tests.job_manager.test_scheduling`. A replacement Run whose predecessor names a removed producer is refused by name when pinned and re-anchored only for a project-pool Job (`tests.tools.test_stage_execution.ReplacementOfARemovedProducer`).
+
+### Credential custody before pool changes and start (032)
+
+`sh v12/python/verify-032-credential-modes.sh` uses plain `python3 -B` and the
+parallel runner (up to 16 workers) for the affected bootstrap, pool, stack and
+user-credential modules. No whole group or slow end-to-end class is selected. It does not
+resolve a prepared interpreter or build a frozen distribution. In a worker it
+uses `/scratch` for temporary files and the supported `BATON_V12_STACK_TEST_ROOT`
+when those settings are absent. Set `BATON_032_SUMMARY` to an external path
+to retain the accounting ledger and adjacent before/after source identities;
+retain the console log alongside them. Run on the final candidate only and
+reuse this focused module evidence during review. The host runs scans and
+whole groups at integration. Affected logical group: `tools-pure`.
+
+The deterministic fixtures prove that a public registry or any public source
+refuses by path and mode before bootstrap/install/start effects, private files
+pass, foreign ownership refuses, and source contents are not read by preflight.
+The installer/process effect boundaries are injected; no live credentials,
+provider, engine or deployment are selected.

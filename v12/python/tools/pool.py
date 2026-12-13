@@ -1270,6 +1270,7 @@ def check(place, *, stream=sys.stdout):
     try:
         document = bootstrap.held(bootstrap.without_installer_members(
             _read(place, stage_execution.MAX_CONFIG_BYTES, "the install-inputs document")))
+        bootstrap.credential_preflight(document)
         faults = bootstrap.pool_change_faults(document)
     except bootstrap.BootstrapRefusal as refusal:
         raise PoolRefusal(str(refusal))

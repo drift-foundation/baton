@@ -690,6 +690,11 @@ def start(root, environ=None, *, stream=sys.stdout, ready_seconds=None,
     ready_seconds = READY_SECONDS if ready_seconds is None else ready_seconds
     environ = dict(os.environ if environ is None else environ)
     settings = configured(environ)
+    from tools import bootstrap
+    try:
+        bootstrap.credential_preflight(json.loads(Path(settings[CONFIG_ENV]).read_bytes()))
+    except (bootstrap.BootstrapRefusal, OSError, ValueError) as refusal:
+        raise StackRefusal(str(refusal)) from None
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     with admission(root, sleep=sleep, monotonic=monotonic):
