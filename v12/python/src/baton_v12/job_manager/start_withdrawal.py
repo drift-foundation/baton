@@ -220,9 +220,11 @@ def views(store, job_id):
                 answer = start.request_answer(store, request)
                 if answer is not None:
                     answers.append(dict(request_id=request['request_id'], answer=answer))
+        state = withdrawal['state'] if withdrawal else 'admitted' if record(store, selection['operation_id']) else 'pending'
+        retired = start.retirement(store, job_id) if state not in ('admitted', 'withdrawn') else None
         result.append(dict(selection=selection, intent_digest=digest(selection), withdrawal=withdrawal, answers=answers,
                            refusals=[one for one in main_thread._records(store, start.KIND + '.failure', job_id) if one['start_operation'] == selection['operation_id']],
-                           state=withdrawal['state'] if withdrawal else 'admitted' if record(store, selection['operation_id']) else 'pending'))
+                           state=retired['state'] if retired else state, retirement=retired))
     return result
 
 

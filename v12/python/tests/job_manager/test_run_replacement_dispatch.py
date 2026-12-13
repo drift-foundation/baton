@@ -860,6 +860,36 @@ class ReplaceRunCommand(TestCase):
         self.assertEqual((runs['selected_job_id'], runs['revision']), (winner['run_id'], 2))
         self.launched(case, held, first, winner, failed)
 
+    def test_cancel_retires_a_pending_owner_start_and_replace_run_succeeds(self):
+        """Work 039, the live shape of Runs 75a622a3 and 23a3e9b2: an owner
+        Start reserved after the pre-launch failure, refused in custody
+        preparation before any Authority routing, then `cancel-job`. The
+        completed cancel retires it and replace-run needs no manual takeover."""
+        from baton_v12.job_manager import cancellation, manual_takeover, owner_phase_start, start_withdrawal
+        from tools import replace_run
+        case, held, first, failed = PrelaunchCancellation.prelaunch_refused(self)
+        owner = case.owner
+        actor = dict(authority_uuid=owner.authority_uuid, participant=owner.participant, principal=owner.principal, uid=owner.uid)
+        def start(operation):
+            # The Job owner's reservation; the installed admission is never
+            # reached (live: custody preparation refused before routing).
+            return owner_phase_start.request(held['jobs'], held['composed'].authority, case.job, 'implementation',
+                                             operation_id=operation, actor=actor, body='Continue.')
+        start('start-before-cancel')
+        self.assertEqual(len(owner_phase_start.pending(held['jobs'], case.job)), 1)
+        cancellation.request(held['jobs'], job_id=case.job, reason='Owner cancels the pre-launch failure')
+        case.ticked(held, rounds=3)
+        self.assertEqual(owner_phase_start.pending(held['jobs'], case.job), [])
+        self.assertEqual([one['state'] for one in start_withdrawal.views(held['jobs'], case.job)], ['retired-by-cancellation'])
+        self.assertIsNone(manual_takeover.receipt_of(held['jobs'], case.job))
+        self.assertIsNone(replace_run.live_reason(held['jobs'], held['control'], held['composed'].authority, work_id=first['work_id'], run=case.job))
+        # A Start requested after the cancel is refused and never pending.
+        with self.assertRaisesRegex(ContractRefusal, 'not admitted after an explicit cancellation'):
+            start('start-after-cancel')
+        self.assertEqual(owner_phase_start.pending(held['jobs'], case.job), [])
+        answer = self.command(case)
+        self.launched(case, held, first, answer, failed)
+
     def test_live_run_is_refused_with_its_reason(self):
         from tests.tools.test_parked_work_nomination import JoinedNomination
         case = JoinedNomination('runTest')

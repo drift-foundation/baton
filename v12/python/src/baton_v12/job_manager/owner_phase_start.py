@@ -28,7 +28,25 @@ def pending(store, job_id):
     from . import start_withdrawal
     completed = {one['operation_id'] for one in selections(store, job_id)}
     completed.update(one['start_operation'] for one in main_thread._records(store, start_withdrawal.KIND, job_id))
+    if retirement(store, job_id) is not None:
+        return []
     return [one for one in main_thread._records(store, INTENT, job_id) if one['operation_id'] not in completed]
+
+
+def retirement(store, job_id):
+    """Job 039: the cancellation that permanently retired every unadmitted Start.
+
+    `admit` refuses inside its own transaction once the Job is fenced, so an
+    unadmitted selection can never run after a committed cancellation or
+    deadline expiry. The fence is the durable recorded reason; an admitted
+    Start is not pending and keeps the ordinary cancellation path.
+    """
+    from . import cancellation
+    fence = cancellation.fenced(store._connection, job_id)
+    if fence is None:
+        return None
+    return dict(state='retired-by-cancellation', trigger=fence.get('trigger', 'operator'),
+                reason=fence['reason'], requested_at=fence['requested_at'])
 
 
 def for_attempt(store, job_id, attempt_id):

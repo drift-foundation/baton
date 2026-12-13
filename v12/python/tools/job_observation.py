@@ -1738,6 +1738,10 @@ def _facts(stage, held, observed_at):
             continue
         withdrawal = _mapping(entry.get("withdrawal"))
         facts.append("Owner Start " + _status_text(selection.get("operation_id")) + ": " + _status_text(entry.get("state")))
+        retired = _mapping(entry.get("retirement"))
+        if retired:
+            facts.append("Retired by " + ("cancellation" if retired.get("trigger") == "operator" else "deadline expiry") + " at "
+                         + _status_text(retired.get("requested_at")) + "; reason: " + json.dumps(retired.get("reason"), ensure_ascii=True))
         if withdrawal:
             facts.append("Withdrawal " + _status_text(withdrawal.get("operation_id")) + " by "
                          + _status_text(_mapping(withdrawal.get("actor")).get("participant")) + " at "

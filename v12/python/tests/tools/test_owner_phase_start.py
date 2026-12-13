@@ -1708,7 +1708,10 @@ class OwnerPhaseStart(native.HandoffJobCase):
         with mock.patch.object(cli, '_failed_input', side_effect=AssertionError('cancelled input reached retention')):
             with self.assertRaises(ContractRefusal):
                 self.select(operation='pending-failure')
-        self.assertEqual(len(owner_phase_start.pending(self.job, self.JOB_ID)), 1)
+        # Work 039: the cancellation retires the unadmitted Start; it is no longer pending.
+        self.assertEqual(owner_phase_start.pending(self.job, self.JOB_ID), [])
+        from baton_v12.job_manager import start_withdrawal
+        self.assertEqual([one['state'] for one in start_withdrawal.views(self.job, self.JOB_ID)], ['admitted', 'retired-by-cancellation'])
         self.assertIsNone(implementation_recovery.current(self.control, line))
         self.assertEqual(len(self.engine.starts), launches)
 
@@ -3431,3 +3434,117 @@ class RecoveryExclusionFamilies(unittest.TestCase):
                        {'ordinary': ordinary, 'abandoned': {'operation': 'abandon'}, 'owner-start': confirming}):
             with self.subTest(sorted(others)), self.assertRaisesRegex(ContractRefusal, 'exactly one is required'):
                 self.exclusion(**others)
+
+
+class CancelRetiresPendingStart(unittest.TestCase):
+    """Work 039: a completed cancel retires the Run's unadmitted owner Starts.
+
+    Live shape (Runs 75a622a3, 23a3e9b2): a pre-launch refusal, an owner Start
+    reserved but never admitted, then `cancel-job`. Real Run, Worker Manager and
+    Authority owners; the provider and engine are the fixture's simulations.
+    """
+
+    def fixture(self):
+        case = OwnerPhaseStart('test_ended_implementation_can_start_again')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        self.failed = case.prelaunch_refused_implementation()[0]
+        return case
+
+    def unadmitted_start(self, case, operation):
+        """The reservation commits; custody preparation refuses before any
+        Authority routing, as on the live Runs."""
+        from contextlib import redirect_stdout, redirect_stderr
+        from baton_v12.worker_manager import owner_phase_start as custody
+        from tools import stack_command
+        refused = ContractRefusal('refused', 'precondition', 'Start needs exact retained writer custody')
+        args = ['manager', 'start-phase', '--instance', case.places['instance'], '--job', case.JOB_ID,
+                '--phase', 'implementation', '--operation', operation, '--body', 'Continue.']
+        with mock.patch.object(custody, 'prepare', side_effect=refused), \
+                mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            try:
+                code = stack_command.main(args)
+            except (ContractRefusal, SystemExit):
+                code = 1
+        self.assertNotEqual(code, 0)
+
+    def cancelled(self, case):
+        from baton_v12.job_manager import cancellation, sweep
+        cancellation.request(case.job, job_id=case.JOB_ID, reason='Owner cancels the pre-launch failure')
+        case.reconnect()
+        for _ in range(3):
+            sweep(case.job, case.ops, now=fixtures.NOW)
+
+    def observed(self, case):
+        from baton_v12.job_manager import cancellation, owner_phase_start, start_withdrawal
+        from tools import replace_run
+        report = cancellation.report(case.job, case.JOB_ID, now='2099-01-01T00:00:00.000Z',
+            observed_of=lambda entry: cancellation.observed_from(case.control, entry['attempt']['attempt_id']))
+        # This fixture's Job is not an Authority-selected Run, so the
+        # replacement barrier always holds here; only the owner-Start and
+        # cancellation reasons are this Work's (ReplaceRunCommand covers the
+        # accepted replace-run end to end).
+        with Authority.open(case.authority_path, expected_authority_uuid=case.config['authority_uuid']) as authority:
+            live = replace_run.live_reason(case.job, case.control, authority, work_id=case.work, run=case.JOB_ID)
+        return dict(shutdown=report['shutdown'], pending=owner_phase_start.pending(case.job, case.JOB_ID),
+                    history=start_withdrawal.views(case.job, case.JOB_ID), live=live)
+
+    def test_cancel_retires_pending_start_and_the_run_ends(self):
+        from baton_v12.job_manager import owner_phase_start
+        from tools import job_observation
+        case = self.fixture()
+        self.unadmitted_start(case, 'start-before-cancel')
+        self.assertEqual(len(owner_phase_start.pending(case.job, case.JOB_ID)), 1)
+        self.cancelled(case)
+        seen = self.observed(case)
+        self.assertEqual(seen['shutdown'], 'complete')
+        self.assertEqual(seen['pending'], [])
+        self.assertEqual([entry['state'] for entry in seen['history']], ['retired-by-cancellation'])
+        retired = seen['history'][0]['retirement']
+        self.assertEqual((retired['trigger'], retired['reason']), ('operator', 'Owner cancels the pre-launch failure'))
+        self.assertEqual(seen['live'], 'Run job-a is live: selection moved or Job satisfied (0000000a-W1)')
+        # Visible in view: the phase names the retired Start and its cancel.
+        from baton_v12.job_manager import status as projected
+        document = projected(case.job, case.ops, observed_at=fixtures.NOW)
+        job = next(one for one in document['jobs'] if one['job_id'] == case.JOB_ID)
+        stage = next(one for one in job['stages'] if one['stage_id'] == case.JOB_ID + '/implementation')
+        self.assertEqual(stage['owner_start_pending'], [])
+        view = job_observation.job_view(document, job)
+        facts = [fact for phase in view['phases'] for fact in phase.get('facts', [])]
+        self.assertIn('Retired by cancellation at ' + retired['requested_at'] + '; reason: "Owner cancels the pre-launch failure"', facts)
+        # A Start requested after the cancel is refused and never pending.
+        self.unadmitted_start(case, 'start-after-cancel')
+        self.assertEqual(owner_phase_start.pending(case.job, case.JOB_ID), [])
+        self.assertEqual(len(owner_phase_start.selections(case.job, case.JOB_ID)), 0)
+
+    def test_replay_is_idempotent(self):
+        case = self.fixture()
+        self.unadmitted_start(case, 'start-before-cancel')
+        self.cancelled(case)
+        first = self.observed(case)
+        self.assertNotIn('owner Start', first['live'])
+        self.unadmitted_start(case, 'start-before-cancel')  # exact replay of the original request
+        case.ops.close()
+        self.cancelled(case)  # replayed cancel and further passes
+        again = self.observed(case)
+        # The replayed request adds only its own refusal; retirement is unchanged.
+        self.assertEqual((again['shutdown'], again['pending'], again['live']), (first['shutdown'], first['pending'], first['live']))
+        self.assertEqual([(one['selection'], one['state'], one['retirement']) for one in again['history']],
+                         [(one['selection'], one['state'], one['retirement']) for one in first['history']])
+
+    def test_admitted_start_keeps_the_cancel_path(self):
+        from baton_v12.job_manager import cancellation, owner_phase_start, start_withdrawal
+        case = self.fixture()
+        selected = case.select('implementation', 'admitted-start', 'Continue.')
+        case.reconnect()
+        case.drive(case.job, case.ops, 'implementation', 'waiting')
+        case.ops.close()
+        self.cancelled(case)
+        history = start_withdrawal.views(case.job, case.JOB_ID)
+        self.assertEqual([(entry['state'], entry.get('retirement', 'absent')) for entry in history], [('admitted', None)])
+        self.assertEqual(owner_phase_start.for_attempt(case.job, case.JOB_ID, selected['attempt_id'])['operation_id'], selected['operation_id'])
+        report = cancellation.report(case.job, case.JOB_ID, now='2099-01-01T00:00:00.000Z',
+            observed_of=lambda entry: cancellation.observed_from(case.control, entry['attempt']['attempt_id']))
+        target = next(one for one in report['targets'] if one['attempt_id'] == selected['attempt_id'])
+        self.assertNotIn(target['state'], ('fenced-unstarted', 'retired-before-admission'))
