@@ -3283,6 +3283,12 @@ class _SingleWorker:
                                             attempt_id=attempt_id,
                                             reason=reason)
 
+    def settle_unstarted_attempt(self, stage):
+        """Work 030: finish a pre-attach fence's ending through its owner."""
+        from baton_v12.worker_manager import intake
+        boundaries.identity(stage["attempt_id"], "a runtime attempt id")
+        return intake.settle_fenced_unstarted(self.control, self.port, attempt_id=stage["attempt_id"])
+
     def recover_failed_input(self, *, stage, selection, failure, authorization, profile, retention_policy_digest):
         from baton_v12.worker_manager import implementation_recovery
         attempt = stage['attempt_id']
@@ -4179,6 +4185,10 @@ class _Operations(ManagerOperations):
     def fence_unstarted_attempt(self, stage, *, reason):
         """W383215: the composed worker's own pre-attach fence, likewise."""
         return self._worker.fence_unstarted_attempt(stage, reason=reason)
+
+    def settle_unstarted_attempt(self, stage):
+        """Work 030: the composed worker's own unstarted settlement."""
+        return self._worker.settle_unstarted_attempt(stage)
 
     def abandon_attempt(self, *, attempt_id, reason, stage, seconds=None,
                         reclaim=None):

@@ -434,7 +434,12 @@ def _settled_runtime(item):
 
 def _unsettled_offers(control, runtimes):
     from ..worker_manager import offers
-    settled = {item["attempt_id"] for item in runtimes if _settled_runtime(item)}
+    from ..worker_manager import owner_phase_start as custody
+    # Work 030: a settled never-started attempt holds no token and no runtime;
+    # its positive absence with terminal cleanup settles its claimed offer.
+    settled = {item["attempt_id"] for item in runtimes if _settled_runtime(item)
+               or (item["runtime"]["cleanup"] in ("complete", "retained") and item["token"] is None
+                   and item["runtime"]["runtime_id"] is None and custody._ceased(control, item))}
     # A claimed offer is immutable claim history, not evidence that its exact
     # runtime outlives the positive cleanup/resource-owner settlement.
     return [item for item in offers.outstanding_offers(control)

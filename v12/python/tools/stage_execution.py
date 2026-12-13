@@ -5869,6 +5869,22 @@ class StageExecution:
                     code="capability")
         return fence(stage, reason=reason)
 
+    def settle_unstarted_attempt(self, stage):
+        """Work 030: settle a fenced never-started attempt through its owner,
+        routed by the recorded allocation exactly as the fence was."""
+        attempt_id = stage["attempt_id"]
+        recorded = allocation_of(self.pooled.store, attempt_id)
+        if recorded is None:
+            _refuse(f"attempt {attempt_id!r} has no recorded allocation, so "
+                    f"this deployment cannot say which worker holds its "
+                    f"claim", category="refused", code="precondition")
+        operations = {one["worker_id"]: one["operations"] for one in self.workers}.get(recorded["worker_id"])
+        settle = getattr(operations, "settle_unstarted_attempt", None)
+        if settle is None:
+            _refuse(f"worker {recorded['worker_id']!r} composes no unstarted "
+                    f"settlement capability", category="refused", code="capability")
+        return settle(stage)
+
     def _declared_kind(self, stage_id):
         """The submitted stage's own kind, from the durable stages relation.
 

@@ -11395,6 +11395,11 @@ class EveryProbeProvesItArrived(BoundaryCase):
                   (lambda fn: lambda: fn(store, port, attempt_id="attempt-1", retention_policy_digest=SURROGATE))(fn))
             probe(f"intake.py:{name}", "port", gate,
                   (lambda fn: lambda: fn(store, object(), attempt_id="attempt-1", retention_policy_digest=RETENTION_POLICY))(fn))
+        # Work 030: the unstarted settlement owns its attempt and its gate capability.
+        probe("intake.py:settle_fenced_unstarted", "attempt_id", aid,
+              lambda: intake.settle_fenced_unstarted(store, port, attempt_id=SURROGATE))
+        probe("intake.py:settle_fenced_unstarted", "port", gate,
+              lambda: intake.settle_fenced_unstarted(store, object(), attempt_id="attempt-1"))
         probe("intake.py:fence_pre_attach_abandonment", "attempt_id", aid,
               lambda: intake.fence_pre_attach_abandonment(store, port, attempt_id=SURROGATE, reason="why"))
         probe("intake.py:fence_pre_attach_abandonment", "reason", "an abandonment reason",

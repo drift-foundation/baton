@@ -711,6 +711,100 @@ class OwnerPhaseStart(native.HandoffJobCase):
             self.mounted(self.ops, 'implementation', selected['attempt_id']), edits={'harness.py': "print('rerun')\n"}), 0)
         self.drive(self.job, self.ops, 'implementation', 'completed')
 
+    def prelaunch_refused_implementation(self):
+        """Work 030: the live shape. The implementation attempt is claimed and
+        its writer granted, then preparation is refused before any runtime
+        starts (`launch-failed-before-runtime`)."""
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import attempts, review_cycles
+        from tools import single_worker
+        actual = single_worker.layout_delivery
+        def refuse_implementation(given, group):
+            if given.get('launch_role') == 'implementation':
+                raise ContractRefusal('policy', 'denied', 'fixture credential registry mode refusal')
+            return actual(given, group)
+        self.reconnect()
+        with mock.patch.object(single_worker, 'layout_delivery', side_effect=refuse_implementation):
+            self.drive(self.job, self.ops, 'implementation', 'exceptional')
+        failed = episodes.live_of(self.job, 'job-a/implementation')['attempt_id']
+        self.assertEqual(scheduler.allocation_of(self.job, failed)['release_reason'], 'launch-failed-before-runtime')
+        runtime = attempts.attempt_runtime_of(self.control, failed)
+        self.assertEqual((runtime['execution_runtime'], runtime['runtime_id']), ('not-started', None))
+        self.assertTrue(attempts.provider_home_cessation_of(self.control, failed)['ended_before_start'])
+        writer = review_cycles.writer_for_attempt(self.control, attempt_id=failed, generation=runtime['assignment']['generation'])
+        self.assertEqual(writer['state'], 'active')
+        line = review_cycles.line_of(self.control, writer['line_id'])
+        self.assertEqual(line['state'], 'writing')
+        self.ops.close()
+        return failed, writer, line
+
+    def test_prelaunch_refusal_answer_resumes_from_the_checkpoint(self):
+        """Work 030 (a): a writer whose runtime never started is clean."""
+        import subprocess
+        from baton_v12.worker_manager import review_cycles
+        failed, writer, line = self.prelaunch_refused_implementation()
+        head = subprocess.run(['git', '-C', line['line_path'], 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout
+        try:
+            selected = self.select('implementation', 'answer-after-preparation', 'The credential registry is fixed; continue.')
+        except ContractRefusal as refused:
+            self.fail('the owner answer after a pre-launch refusal was refused: ' + refused.message)
+        self.assertNotEqual(selected['attempt_id'], failed)
+        self.assertEqual(self.select('implementation', 'answer-after-preparation', 'The credential registry is fixed; continue.'), selected)
+        revoked = review_cycles.writer_of(self.control, writer['writer_id'])
+        self.assertEqual((revoked['state'], revoked['revocation_reason']), ('revoked', 'never-started'))
+        resumed = review_cycles.line_of(self.control, line['line_id'])
+        self.assertEqual(resumed['current_checkpoint_id'], line['current_checkpoint_id'])
+        self.assertEqual(resumed['state'], 'correction-ready' if line['current_checkpoint_id'] else 'idle')
+        # No interruption commit: nothing ran, so the line keeps its head.
+        self.assertEqual(subprocess.run(['git', '-C', line['line_path'], 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout, head)
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        self.assertEqual(self.turn(self.control, 'implementation', selected['attempt_id'],
+            self.mounted(self.ops, 'implementation', selected['attempt_id']), edits={'harness.py': "print('after preparation fix')\n"}), 0)
+        self.drive(self.job, self.ops, 'implementation', 'completed')
+
+    def test_prelaunch_refusal_status_names_cause_and_commands(self):
+        """Work 030 (c): status names the recorded cause and the exact commands."""
+        from baton_v12.job_manager import status as projected
+        from tools import job_observation
+        self.prelaunch_refused_implementation()
+        self.reconnect()
+        document = projected(self.job, self.ops, observed_at=fixtures.NOW)
+        job = next(one for one in document['jobs'] if one['job_id'] == self.JOB_ID)
+        view = job_observation.job_view(document, job)
+        actions = [one for one in job_observation.decision_actions(job, view['phases']) if one['phase'] == 'job-a/implementation']
+        self.assertEqual(len(actions), 1, actions)
+        self.assertIn('preparation refused before the runtime started (policy/denied): fixture credential registry mode refusal', actions[0]['reason'])
+        self.assertEqual(actions[0]['command'], 'manager start-phase --instance <instance> --job job-a --phase implementation'
+                         ' --operation <stable-operation-id> --body <answer>; manager cancel-job --instance <instance> --job job-a --reason <reason>')
+        stage = next(one for one in job['stages'] if one['stage_id'] == 'job-a/implementation')
+        self.assertTrue(job_observation._reason(stage, 'exceptional').startswith('failed: preparation refused before the runtime started'))
+
+    def test_started_writer_still_needs_custody(self):
+        """Work 030 (a), negative: a writer whose runtime started is not clean.
+
+        Its exited runtime is unsettled, so an answer is refused and the
+        writer, its line and the line's head are untouched."""
+        import subprocess
+        from baton_v12.worker_manager import attempts, review_cycles
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        attempt = self.only_attempt(self.ops, 'implementation')
+        workspace = Path(self.mounted(self.ops, 'implementation', attempt)['workspace'])
+        (workspace / 'harness.py').write_text("print('partial edit by a started writer')\n")
+        self.ops.close()
+        self.engine.stopped = True
+        runtime = attempts.attempt_runtime_of(self.control, attempt)
+        self.assertIsNotNone(runtime['runtime_id'])
+        writer = review_cycles.writer_for_attempt(self.control, attempt_id=attempt, generation=runtime['assignment']['generation'])
+        head = subprocess.run(['git', '-C', str(workspace), 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout
+        with self.assertRaises(ContractRefusal):
+            self.select('implementation', 'answer-started-writer', 'Continue.')
+        self.assertEqual(review_cycles.writer_of(self.control, writer['writer_id'])['state'], 'active')
+        self.assertEqual(review_cycles.line_of(self.control, writer['line_id'])['state'], 'writing')
+        self.assertEqual(subprocess.run(['git', '-C', str(workspace), 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout, head)
+        self.assertEqual((workspace / 'harness.py').read_text(), "print('partial edit by a started writer')\n")
+
     def test_ended_start_writer_uncertainty_and_provider_hold_preserve_reservation(self):
         from baton_v12.job_manager import scheduler
         from baton_v12.worker_manager import attempts, intake

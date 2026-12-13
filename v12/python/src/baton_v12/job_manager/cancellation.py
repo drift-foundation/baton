@@ -359,6 +359,28 @@ def _never_started(axes):
     return axes["runtime_id"] is None and axes["execution_runtime"] == "not-started"
 
 
+SETTLE_UNSTARTED = "settle-unstarted"
+
+
+def unstarted_settlement_owed(observed, targets=(), pending_effect=False):
+    """Work 030: a fenced never-started target whose ending is unfinished.
+
+    The fence was recorded for this exact attempt and nothing is attached;
+    the axis still carries the fence's `cancel-requested` with cleanup
+    `pending`, or the settlement is terminal and this store still holds the
+    failed launch's in-flight dispatch intent (`pending_effect`), which the
+    settlement's replay ends. The owner (`intake.settle_fenced_unstarted`)
+    proves the rest.
+    """
+    axes = observed.get("runtime")
+    if axes is None or axes["runtime_id"] is not None:
+        return False
+    if _order_of(targets, axes["attempt_id"], FENCE_UNSTARTED) is None:
+        return False
+    return ((axes["execution_runtime"] == "cancel-requested" and axes["cleanup"] == "pending")
+            or (pending_effect and axes["execution_runtime"] == "destroyed" and axes["cleanup"] == "complete"))
+
+
 def over(entry):
     """Whether this stage's WORK IS OVER by the owners' evidence alone.
 

@@ -257,6 +257,44 @@ def attempt_runtime_of(store, attempt_id):
 
 
 
+UNSTARTED_SETTLE_KIND = "attempt.unstarted-settle"
+
+
+def _unstarted_settle_operation_id(attempt):
+    """Work 030: the ONE settlement identity for a fenced never-started attempt."""
+    return UNSTARTED_SETTLE_KIND + ":" + digest({
+        "attempt_id": attempt["runtime_attempt_id"],
+        "assignment": _fixed_assignment(attempt)})[len("sha256:"):]
+
+
+def _never_started_settled(store, row):
+    """Work 030: positive never-started absence that survived its own fence.
+
+    The pre-attach fence moves `not-started` to `cancel-requested` inside the
+    transaction that commits its declaration, so a start can no longer commit;
+    `settle_fenced_unstarted` later moves it to the terminal `destroyed` with
+    cleanup `complete` and journals its record. Either way no runtime is
+    attached and no `runtime.start` was ever committed, which is the same
+    positive absence a recorded failed preparation proves. Any other value,
+    an attached runtime or a committed start refuses.
+    """
+    if row["runtime_id"] is not None or store.operation_record(_start_operation_id(row)) is not None:
+        return False
+    if row["execution_runtime"] == "cancel-requested":
+        declaration = store.operation_record("attempt.abandon:" + digest({
+            "attempt_id": row["runtime_attempt_id"], "assignment": _fixed_assignment(row)})[len("sha256:"):])
+        if declaration is None or declaration["state"] != "committed" or declaration["kind"] != "attempt.abandon":
+            return False
+        try:
+            return json.loads(declaration["result"]).get("runtime_id", "attached") is None
+        except (TypeError, ValueError, AttributeError):
+            return False
+    if row["execution_runtime"] == "destroyed" and row["cleanup"] == "complete":
+        settled = store.operation_record(_unstarted_settle_operation_id(row))
+        return settled is not None and settled["state"] == "committed" and settled["kind"] == UNSTARTED_SETTLE_KIND
+    return False
+
+
 def provider_home_cessation_of(store, attempt_id):
     """Exact runtime observation time, not a later cleanup/update timestamp.
 
@@ -273,7 +311,7 @@ def provider_home_cessation_of(store, attempt_id):
     if (row["execution_runtime"] == "not-started" and row["runtime_id"] is None
             and store.operation_record(_start_operation_id(row)) is None
             and failure is not None and failure["execution_runtime"] == "not-started"
-            and failure["runtime_id"] is None):
+            and failure["runtime_id"] is None) or _never_started_settled(store, row):
         return {"attempt_id": attempt_id, "runtime": "not-started",
                 "ended_before_start": True, "cleanup": row["cleanup"],
                 "observed_at": None, "last_activity_at": row["activity_at"] or row["created_at"]}

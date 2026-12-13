@@ -82,7 +82,7 @@ __all__ = ["collect_operation", "intake_operation", "request_intake",
            "refused_session_destroy_operation",
            "authorize_refused_session_cleanup",
            "GATE_DISCHARGE_KIND", "QUIESCENCE_GATE", "RUNTIME_ABSENT",
-           "discharge_quiescence_gate", "gate_discharge_of",
+           "discharge_quiescence_gate", "gate_discharge_of", "settle_fenced_unstarted",
            "CLEANUP_ENDINGS", "CLEANUP_RECEIPT", "cleanup_of"]
 
 # The two dispositions that mean the material STAYS. `retain` is policy keeping
@@ -4113,6 +4113,105 @@ def fence_pre_attach_abandonment(store, port, *, attempt_id, reason):
                          expect["work_ref"]["work_id"],
                          expect["work_ref"]["authority_uuid"])
     return {"intent": intent["document"], "fenced": fenced}
+
+
+UNSTARTED_DISCHARGE_KIND = "authority.discharge-quiescence-unstarted"
+
+
+def settle_fenced_unstarted(store, port, *, attempt_id):
+    """Work 030: finish the ending of an attempt FENCED BEFORE IT STARTED.
+
+    `fence_pre_attach_abandonment` ends the assignment and the Authority
+    installs `runtime-quiescence:<generation>`; its declaration moved the
+    axis to `cancel-requested` so no start can commit. Nothing ever carried
+    that ending further: cleanup stayed `pending`, the gate stayed closed and
+    a writer granted at launch stayed active, so the cancelled Run never
+    settled and no successor Run could be admitted.
+
+    THE PROOF IS POSITIVE NEVER-START, not a stop request: a committed
+    pre-attach declaration naming no runtime, no attached runtime, and no
+    committed `runtime.start` for this exact assignment. Under that proof no
+    runtime ever existed, so nothing executed against any line: a writer this
+    attempt was granted is revoked as `never-started` and its line returns to
+    the checkpoint it held (no interruption commit), the axis reaches the
+    terminal `destroyed`, and cleanup `complete`, in ONE transaction. The
+    Authority gate is then discharged with the absence evidence naming the
+    never-started attempt. Both halves replay by their own identities.
+    """
+    boundaries.identity(attempt_id, "a runtime attempt id")
+    boundaries.capability(getattr(port, "satisfy_gate", None), "the authority session's gate discharge")
+    attempt = _attempt_of(store._connection, attempt_id)
+    expect = _require_assignment(attempt, attempt_id)
+    _require_participant(port, expect, attempt_id)
+    operation_id = attempts._unstarted_settle_operation_id(attempt)
+    signature = manager_signature(attempts.UNSTARTED_SETTLE_KIND, {"attempt_id": attempt_id, "expect": expect})
+    found, settled = store.replay(operation_id, signature, kind=attempts.UNSTARTED_SETTLE_KIND)
+    if not found:
+        if not attempts._never_started_settled(store, attempt) or attempt["execution_runtime"] != "cancel-requested":
+            raise ContractRefusal(
+                "refused", "precondition",
+                f"attempt {name_value(attempt_id)} has no positive never-started "
+                f"fence: settling an unstarted ending needs its committed "
+                f"pre-attach declaration, no attached runtime and no committed start")
+
+        def act(connection):
+            row = _attempt_of(connection, attempt_id)
+            if (row["runtime_id"] is not None or row["execution_runtime"] != "cancel-requested"
+                    or row["cleanup"] != "pending"
+                    or store.operation_record(attempts._start_operation_id(row)) is not None):
+                raise ContractRefusal("refused", "precondition",
+                                      f"attempt {name_value(attempt_id)} moved while its unstarted ending was being settled")
+            if connection.execute("SELECT 1 FROM review_attachments WHERE runtime_attempt_id=? AND state='active'",
+                                  (attempt_id,)).fetchone():
+                raise ContractRefusal("refused", "precondition",
+                                      f"attempt {name_value(attempt_id)} holds an active review attachment")
+            now = store._now()
+            lines = []
+            for writer in connection.execute("SELECT writer_id, line_id FROM line_writers WHERE runtime_attempt_id=? AND state='active'",
+                                             (attempt_id,)).fetchall():
+                line = connection.execute("SELECT state, current_checkpoint_id FROM review_lines WHERE line_id=?",
+                                          (writer["line_id"],)).fetchone()
+                if line is None or line["state"] != "writing":
+                    raise ContractRefusal("refused", "precondition",
+                                          f"the never-started writer {name_value(writer['writer_id'])} holds no writing line")
+                returning = "correction-ready" if line["current_checkpoint_id"] is not None else "idle"
+                connection.execute("UPDATE line_writers SET state='revoked', revoked_at=?, revocation_reason='never-started' "
+                                   "WHERE writer_id=? AND state='active'", (now, writer["writer_id"]))
+                connection.execute("UPDATE review_lines SET state=? WHERE line_id=? AND state='writing'",
+                                   (returning, writer["line_id"]))
+                lines.append({"writer_id": writer["writer_id"], "line_id": writer["line_id"], "state": returning,
+                              "checkpoint_id": line["current_checkpoint_id"]})
+            connection.execute("UPDATE attempts SET execution_runtime='destroyed', cleanup='complete' "
+                               "WHERE runtime_attempt_id=? AND execution_runtime='cancel-requested' AND cleanup='pending'",
+                               (attempt_id,))
+            return {"attempt_id": attempt_id, "assignment": expect, "runtime_id": None,
+                    "ended_before_start": True, "cleanup": "complete", "lines": lines, "settled_at": now}
+        settled = store.transact(operation_id, attempts.UNSTARTED_SETTLE_KIND, signature, act)
+    return dict(settled, discharge=_discharge_unstarted(store, port, attempt, expect))
+
+
+def _discharge_unstarted(store, port, attempt, expect):
+    """Carry the settled never-started absence to its exact Authority gate."""
+    attempt_id = attempt["runtime_attempt_id"]
+    gate = _quiescence_gate_token(expect)
+    evidence = {"kind": RUNTIME_ABSENT, "runtime": "never-started:" + attempt_id}
+    operation_id = UNSTARTED_DISCHARGE_KIND + ":" + attempts._unstarted_settle_operation_id(attempt).split(":", 1)[1]
+    signature = manager_signature(UNSTARTED_DISCHARGE_KIND, {"attempt_id": attempt_id, "expect": expect,
+                                                             "gate": gate, "evidence": evidence})
+    found, held = store.replay(operation_id, signature, kind=UNSTARTED_DISCHARGE_KIND)
+    if found:
+        return held
+    _same_authority(port, expect, attempt_id)
+    # The Authority's own token equality refuses a gate this generation does
+    # not hold; that refusal is reported and asked again next pass.
+    answered = port.satisfy_gate(expect["work_ref"]["work_id"], operation_id, gate, evidence)
+    if answered["kind"] != RUNTIME_ABSENT:
+        raise ContractRefusal("integrity", "schema",
+                              f"the authority answered evidence kind {name_value(answered['kind'])} "
+                              f"for attempt {name_value(attempt_id)}")
+    return store.transact(operation_id, UNSTARTED_DISCHARGE_KIND, signature,
+                          lambda connection: {"attempt_id": attempt_id, "assignment": expect, "gate": gate,
+                                              "evidence": evidence, "authority_receipt": dict(answered)})
 
 
 def _declared(connection, attempt_id, document):

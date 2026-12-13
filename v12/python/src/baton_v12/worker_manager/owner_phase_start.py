@@ -9,7 +9,9 @@ def refuse(message):
 
 def _ceased(store, record):
     state, token = record['runtime'], record['token']
-    if state['execution_runtime'] == 'not-started' and token is None:
+    # Work 030: a fenced never-started attempt keeps its positive absence after
+    # the fence moved its axis (and after its settlement made it terminal).
+    if token is None and state.get('runtime_id') is None and state['execution_runtime'] in ('not-started', 'cancel-requested', 'destroyed'):
         proof = attempts.provider_home_cessation_of(store, record['attempt_id'])
         return bool(proof and proof.get('ended_before_start'))
     return (state['execution_runtime'] == 'destroyed' and state['cleanup'] in ('complete', 'retained')
@@ -46,6 +48,32 @@ def inspect(store, *, authority_uuid, work_id, attempt_ids, failed_review=None, 
         if line['state'] in ('integrated', 'integrating'):
             refuse('Start cannot replace an integrated candidate')
     return line
+
+
+def _unstarted_writer(store, selection):
+    """Work 030: the one active writer of a selected attempt that never started.
+
+    Never started is the runtime owner's positive absence
+    (`provider_home_cessation_of(...)['ended_before_start']`): no attached
+    runtime and no committed start, so nothing executed against the line. A
+    writer whose runtime started answers None here and still needs exact
+    retained custody.
+    """
+    found = []
+    for one in selection['prior'].values():
+        runtime = attempts.attempt_runtime_of(store, one['attempt_id'])
+        if runtime is None:
+            continue
+        writer = review_cycles.writer_for_attempt(store, attempt_id=one['attempt_id'], generation=runtime['assignment']['generation'])
+        if writer is not None and writer['state'] == 'active':
+            found.append((writer, runtime))
+    if len(found) != 1:
+        return None
+    writer, runtime = found[0]
+    proof = attempts.provider_home_cessation_of(store, writer['runtime_attempt_id'])
+    if runtime['runtime_id'] is not None or not (proof and proof.get('ended_before_start')):
+        return None
+    return writer
 
 
 def prove_assignment(store, assignment):
@@ -143,7 +171,13 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
     if line['state'] == 'writing':
         if phase not in ('implementation', 'design'):
             refuse('a writing line must first resume its retained writer phase')
-        if candidate is None:
+        if candidate is None and _unstarted_writer(store, selection) is not None:
+            # Work 030 (owner, pilot gate): a writer whose runtime never
+            # started cannot have edited the line. It is clean: the answer
+            # resumes from the line's last frozen checkpoint, with no
+            # interruption commit; the revocation happens in the Start act.
+            pass
+        elif candidate is None:
             writers = []
             for one in selection['prior'].values():
                 runtime = attempts.attempt_runtime_of(store, one['attempt_id'])
@@ -166,13 +200,14 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
             candidate = dict(attempt_id=original, base=line['declared_base'], head=head)
         else:
             original = candidate['attempt_id']
-        fixed = attempts.assignment_of(store, original)
-        if original not in [one['attempt_id'] for one in selection['prior'].values()]:
-            refuse('the retained candidate belongs to another attempt')
-        checkpoint = review_cycles.freeze_unreleased_recovered_checkpoint(
-            store, attempt_id=original, generation=fixed['generation'], profile=profile,
-            candidate={key: candidate[key] for key in ('base', 'head')}, retention_policy_digest=retention_policy_digest)
-        line = review_cycles.line_of(store, checkpoint['line_id'])
+        if candidate is not None:
+            fixed = attempts.assignment_of(store, original)
+            if original not in [one['attempt_id'] for one in selection['prior'].values()]:
+                refuse('the retained candidate belongs to another attempt')
+            checkpoint = review_cycles.freeze_unreleased_recovered_checkpoint(
+                store, attempt_id=original, generation=fixed['generation'], profile=profile,
+                candidate={key: candidate[key] for key in ('base', 'head')}, retention_policy_digest=retention_policy_digest)
+            line = review_cycles.line_of(store, checkpoint['line_id'])
     checkpoint = None if line['current_checkpoint_id'] is None else review_cycles.checkpoint_of(store, line['current_checkpoint_id'])
     if candidate is not None and recovery is None:
         if checkpoint is None or any(checkpoint['evidence'][key] != candidate[key] for key in ('base', 'head')):
@@ -182,7 +217,10 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
             refuse('selected candidate has another producer')
     if phase in ('review', 'design-review') and checkpoint is None:
         refuse('review requires a verified published checkpoint')
-    if not (failed_review and line['state'] == 'reviewing') and line['state'] not in ('idle', 'correction-ready', 'review-ready', 'rejected', 'held', 'accepted'):
+    clean = _unstarted_writer(store, selection) if line['state'] == 'writing' else None
+    if clean is not None and clean['line_id'] != line['line_id']:
+        refuse('the never-started writer holds another line')
+    if not (failed_review and line['state'] == 'reviewing') and clean is None and line['state'] not in ('idle', 'correction-ready', 'review-ready', 'rejected', 'held', 'accepted'):
         refuse('the retained line is not available for the selected phase')
     prior_work = None
     if recovery is not None:
@@ -200,6 +238,15 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
         current = review_cycles.line_of(store, line['line_id'])
         if current['state'] != before or current['current_checkpoint_id'] != line['current_checkpoint_id']:
             refuse('the retained line moved during Start preparation')
+        if clean is not None:
+            # Re-prove never-started under the lock before revoking.
+            if _unstarted_writer(store, selection) != clean:
+                refuse('the never-started writer changed during Start preparation')
+            revoked = connection.execute(
+                "UPDATE line_writers SET state='revoked', revoked_at=?, revocation_reason='never-started' "
+                "WHERE writer_id=? AND line_id=? AND state='active'", (store._now(), clean['writer_id'], line['line_id']))
+            if revoked.rowcount != 1:
+                refuse('the never-started writer no longer holds this line')
         if connection.execute("SELECT 1 FROM line_writers WHERE line_id=? AND state='active'", (line['line_id'],)).fetchone():
             refuse('an active writer still owns the line')
         if failed_review and before == 'reviewing':

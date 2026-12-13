@@ -1114,6 +1114,38 @@ def _cancel(store, operations, held):
         attempt = entry["attempt"]
         effect = cancellation.effect_for(entry["state"], entry["observed"],
                                          entry.get("cancellation_targets", ()))
+        from . import admission_drain
+        inflight = [one for one in admission_drain.pending_effects(store)
+                    if attempt is not None and one["attempt_id"] == attempt["attempt_id"]]
+        if effect is None and cancellation.unstarted_settlement_owed(
+                entry["observed"], entry.get("cancellation_targets", ()), pending_effect=bool(inflight)):
+            # Work 030: the fence ended the assignment of an attempt that
+            # never started; its ending is finished by the same owner.
+            settle = getattr(operations, "settle_unstarted_attempt", None)
+            detail = None
+            if settle is None:
+                outcome = "refused"
+                detail = {"category": "refused", "code": "capability",
+                          "message": "this deployment composes no unstarted settlement capability"}
+            else:
+                try:
+                    settled = settle(attempt)
+                    outcome = "settled"
+                    # A launch that failed before its runtime started left
+                    # its dispatch intent in flight. Positive never-start
+                    # with terminal cleanup proves that call can no longer
+                    # produce a runtime, so the intent is ended here.
+                    if (type(settled) is dict and settled.get("attempt_id") == attempt["attempt_id"]
+                            and settled.get("ended_before_start") is True and settled.get("cleanup") == "complete"):
+                        for intent in inflight:
+                            admission_drain.end_effect(store, intent)
+                except ContractRefusal as refusal:
+                    outcome = "refused" if refusal.durable else "deferred"
+                    detail = {"category": refusal.category, "code": refusal.code, "message": refusal.message}
+            acted.append(documents.stage_cancellation(
+                stage_id=stage_id, episode=attempt["episode"], attempt_id=attempt["attempt_id"],
+                effect=cancellation.SETTLE_UNSTARTED, outcome=outcome, **({} if detail is None else {"detail": detail})))
+            continue
         if effect is None:
             continue
         act = fence if effect == cancellation.FENCE_UNSTARTED else cancel

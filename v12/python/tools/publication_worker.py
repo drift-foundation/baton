@@ -684,6 +684,9 @@ class PerRecoveryOperations:
         return self._serving(stage).fence_unstarted_attempt(stage,
                                                             reason=reason)
 
+    def settle_unstarted_attempt(self, stage):
+        return self._serving(stage).settle_unstarted_attempt(stage)
+
     def _for_attempt(self, attempt_id):
         if self.held is None:
             return self.installed

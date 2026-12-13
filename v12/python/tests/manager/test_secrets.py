@@ -1000,6 +1000,21 @@ COVERED_ELSEWHERE = {
         "own `_ABANDONED_REVOCATION` constant, inside the journalled restore act",
     ("review_cycles.py", "restore_abandoned_correction", "review_lines"):
         "the module's own `_CORRECTION_READY` constant, inside the same act",
+    # Work 030: the unstarted settlement writes only closed constants.
+    ("intake.py", "settle_fenced_unstarted", "attempts"):
+        "the constant terminal axes `destroyed` and `complete`, inside the "
+        "journalled unstarted settlement whose signature walks the attempt and "
+        "its fixed assignment before the transaction opens",
+    ("intake.py", "settle_fenced_unstarted", "line_writers"):
+        "the constant state `revoked`, constant reason `never-started` and the "
+        "manager clock inside that same journalled settlement act",
+    ("intake.py", "settle_fenced_unstarted", "review_lines"):
+        "the state the line returns to, `idle` or `correction-ready`, decided "
+        "from the row under the lock inside that same act",
+    ("owner_phase_start.py", "prepare", "line_writers"):
+        "the constant state `revoked`, constant reason `never-started` and the "
+        "manager clock, within the owner-start transaction whose selection "
+        "signature is walked",
     ("intake.py", "_no_start_declared", "attempts"):
         "the constant axis value `cancel-requested`, written inside the "
         "journalled pre-attach abandonment declaration whose signature walked "

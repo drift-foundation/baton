@@ -350,6 +350,76 @@ class JoinedDispatch(TestCase):
                 self.assertEqual(integrate(), integrated)
 
 
+class PrelaunchCancellation(TestCase):
+    """Work 030 (b): a Run whose acting attempt was refused in preparation,
+    before its runtime started, is cancelled to a terminal settlement and a
+    new Run for the same Job is admitted and launched. Real owners; the
+    provider and engine are the fixture's deterministic simulations."""
+
+    def prelaunch_refused(self):
+        from tests.tools.test_parked_work_nomination import JoinedNomination
+        from tools import single_worker
+        case = JoinedNomination('runTest')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        held = case.deployment()
+        case.capture_pair()
+        first = case.start()
+        case.adopted(held)
+        actual = single_worker.layout_delivery
+        def refuse_implementation(given, group):
+            if given.get('launch_role') == 'implementation':
+                raise ContractRefusal('policy', 'denied', 'fixture credential registry mode refusal')
+            return actual(given, group)
+        with mock.patch.object(single_worker, 'layout_delivery', side_effect=refuse_implementation):
+            case.driven(held, case.job, want='exceptional')
+        failed = episodes.live_of(held['jobs'], case.job + '/implementation')['attempt_id']
+        return case, held, first, failed
+
+    def test_cancel_completes_and_a_new_run_is_admitted(self):
+        from baton_v12.job_manager import cancellation, creation, scheduler, templates
+        from baton_v12.worker_manager import attempts
+        case, held, first, failed = self.prelaunch_refused()
+        self.assertEqual(scheduler.allocation_of(held['jobs'], failed)['release_reason'], 'launch-failed-before-runtime')
+        starts = len(case.engine.starts)
+        cancellation.request(held['jobs'], job_id=case.job, reason='Owner cancels the pre-launch failure')
+        case.ticked(held, rounds=3)
+        runtime = attempts.attempt_runtime_of(held['control'], failed)
+        self.assertEqual((runtime['runtime_id'], runtime['execution_runtime'], runtime['cleanup']), (None, 'destroyed', 'complete'))
+        self.assertTrue(attempts.provider_home_cessation_of(held['control'], failed)['ended_before_start'])
+        report = cancellation.report(held['jobs'], case.job, observed_of=lambda entry: cancellation.observed_from(held['control'], entry['attempt']['attempt_id']), now='2099-01-01T00:00:00.000Z')
+        target = next(one for one in report['targets'] if one['attempt_id'] == failed)
+        self.assertEqual((target['state'], target['cleanup']), ('ceased', 'complete'))
+        self.assertEqual(report['shutdown'], 'complete')
+        work = held['composed'].authority.project_work(first['work_id'])
+        self.assertEqual((work['status'], work['phase'], work['gate']), ('open', 'queued', None))
+        # Idempotent: further passes and an exact replay change nothing.
+        case.ticked(held, rounds=2)
+        self.assertEqual(attempts.attempt_runtime_of(held['control'], failed), runtime)
+        stage = episodes.attempting(submission.stages_of(held['jobs'], case.job)[0], episodes.live_of(held['jobs'], case.job + '/implementation'))
+        replayed = held['composed'].settle_unstarted_attempt(stage)
+        self.assertEqual(held['composed'].settle_unstarted_attempt(stage), replayed)
+        self.assertTrue(replayed['ended_before_start'])
+        self.assertEqual(replayed['discharge']['gate'], 'runtime-quiescence:' + str(runtime['assignment']['generation']))
+        self.assertEqual(admission_drain.pending_effects(held['jobs']), [])
+        # W386766: the recorded pre-launch failure keeps reading as failed;
+        # the completed cancellation is reported beside it.
+        self.assertEqual(case.states(held, case.job)['implementation'], 'exceptional')
+        original = creation.resolution_of(held['jobs'], case.job)
+        request = templates._request_of(original)
+        successor = str(uuid4())
+        request['task'] = dict(request['task'], job_id=successor, submission_id='replacement-' + successor)
+        resolved = templates.resolve(request, configuration=templates._configuration_of(original))
+        run_replacement.replace_run(held['jobs'], held['composed'].authority, case.owner,
+            operation_id=str(uuid4()), instance_id=case.owned['root'], work_id=first['work_id'], expect_run=case.job,
+            expect_revision=1, reason='New Run after the cancelled pre-launch failure', resolution=resolved,
+            source=creation.project_source_of(held['jobs'], case.job))
+        new = case.driven(held, successor)
+        self.assertEqual(held['composed'].authority.job_runs(first['work_id'])['acting_job_id'], successor)
+        self.assertEqual(len(case.engine.starts), starts + 1)
+        self.assertNotEqual(new['attempt_id'], failed)
+
+
 class SnapshotBoundary(TestCase):
     setUp = Successor.setUp
 

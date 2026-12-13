@@ -147,6 +147,14 @@ def decision_actions(job, phases):
                 + "; " + "; ".join(key + "=" + _status_text(value) for key, value in {**target, **detail}.items()
                                   if key in ("canonical_target_id", "entry_id", "lease_id", "publication_id", "attempt_id")),
                 "baton-v12-stack status --instance <instance>")
+        refused = preparation_refusal(stage) if phase["state"] == "exceptional" else None
+        if (refused is not None and phase["live_attempt"] and stage.get("kind") in ("implementation", "design")
+                and not stage.get("owner_start_pending") and type(job.get("cancellation")) is not dict):
+            # Work 030: nothing ran, so the owner either answers (the same line
+            # retries from its last frozen checkpoint) or cancels the Job.
+            add(identity, refused + "; correct the cause, then answer to retry from the line's checkpoint, or cancel the Job",
+                "manager start-phase" + common + " --phase " + kind + " --operation <stable-operation-id> --body <answer>"
+                + "; manager cancel-job" + common + " --reason <reason>")
         if phase["state"] in TERMINAL_STATES:
             continue
         hold = _owner_hold(stage)
@@ -1452,6 +1460,23 @@ def recorded_worker_fault(stage, sentence, attempt=None):
     return sentence(detail, attempt)
 
 
+def preparation_refusal(stage):
+    """Work 030: the exact attempt's recorded refusal before its runtime started, in this view's words, or None.
+
+    Read from the attempt's own failure-cause document: a recorded preparation
+    failure with no failed start, which is the runtime owner's positive
+    never-started ending. Absent or unknown members answer None.
+    """
+    diagnostic = _diagnostic(stage, stage.get("attempt_id"))
+    if _declared_fact(diagnostic, "preparation_failure_recorded") is not True or _declared_fact(diagnostic, "start_failure_recorded") is not False:
+        return None
+    pair = "/".join(_status_text(one) for one in (_declared_fact(diagnostic, "preparation_failure_category"),
+                                                   _declared_fact(diagnostic, "preparation_failure_code")) if type(one) is str)
+    message = _declared_fact(diagnostic, "preparation_failure_message")
+    return ("preparation refused before the runtime started" + (" (" + pair + ")" if pair else "")
+            + (": " + _status_text(message) if type(message) is str and message else ""))
+
+
 def _reason(stage, state):
     # W386766 R2: an interrupted removal keeps the ordinary account of the attempt and says where it stopped.
     reason, pending = _ordinary_reason(stage, state), _unconfirmed_removal(stage)
@@ -1488,6 +1513,8 @@ def _ordinary_reason(stage, state):
         return "agent not confirmed running; runtime " + _recorded_runtime_word(stage)
     if state == "exceptional" and removal_sentence(stage) is not None:
         return removal_sentence(stage)
+    if state == "exceptional" and preparation_refusal(stage) is not None:
+        return "failed: " + preparation_refusal(stage) + "; the line is unchanged"
     if state == "exceptional":
         exchange = stage.get("exchange")
         terminal = exchange.get("terminal") if type(exchange) is dict else None
