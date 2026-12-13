@@ -51,8 +51,13 @@ def accounts_at(path):
         raise ValueError('accounts must be a nonempty array')
     labels, result = set(), []
     for entry in entries:
-        if not isinstance(entry, dict) or set(entry) - {'provider', 'label', 'home'}:
-            raise ValueError('each account needs provider, label and optional home')
+        if not isinstance(entry, dict) or set(entry) - {'provider', 'label', 'home', 'mode'}:
+            raise ValueError('each account needs provider, label, optional home and optional mode')
+        # `timing` is for broker sources (Job 03B): the broker must stay the ONLY
+        # refresher, so no CLI is launched there -- only the token timing is read.
+        mode = entry.get('mode', 'live')
+        if mode not in ('live', 'timing'):
+            raise ValueError('mode must be live or timing')
         provider, label = entry.get('provider'), entry.get('label')
         if provider not in ('codex', 'claude'):
             raise ValueError('provider must be codex or claude')
@@ -60,7 +65,7 @@ def accounts_at(path):
             raise ValueError('labels must be unique, 1-64 letters/digits/spaces/dots/hyphens/underscores')
         labels.add(label)
         home = location(entry.get('home', str(Path.home() / ('.' + provider))))
-        result.append((provider, label, home))
+        result.append((provider, label, home, mode))
     return result
 
 
@@ -454,13 +459,22 @@ def main(argv=None):
         print('Configuration unavailable or invalid. See docs/PROVIDER-CHECKS.md; expected accounts with provider, label, optional home.', file=sys.stderr)
         return 2
     failed = 0
+    checks = 0
     def interrupted(_signal, _frame):
         raise KeyboardInterrupt
     previous = signal.signal(signal.SIGTERM, interrupted)
     try:
         with tempfile.TemporaryDirectory(prefix='baton-provider-checks-') as cwd:
-            for provider, label, home in accounts:
-                print(f'[{provider}/{label}]', flush=True)
+            for provider, label, home, mode in accounts:
+                print(f'[{provider}/{label}]' + (' (broker source: timing only, no CLI launched)' if mode == 'timing' else ''), flush=True)
+                if mode == 'timing':
+                    lines = render_token(None, token_times(provider, home))
+                    for line in lines or ['Token: credential unavailable']:
+                        print('  ' + line, flush=True)
+                    failed += not lines
+                    checks += 1
+                    continue
+                checks += 2
                 verdicts = []
                 live_result = None
                 before = token_times(provider, home)
@@ -484,7 +498,7 @@ def main(argv=None):
         return 130
     finally:
         signal.signal(signal.SIGTERM, previous)
-    print(f'{len(accounts)} accounts, {len(accounts) * 2} checks, {failed} failed/inconclusive')
+    print(f'{len(accounts)} accounts, {checks} checks, {failed} failed/inconclusive')
     print('Report completed: ' + readable_time(utc_time(time.time())))
     return 1 if failed else 0
 

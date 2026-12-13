@@ -476,6 +476,31 @@ class ProviderChecks(unittest.TestCase):
         for secret in ('SECRET','sk-ant','sk-','refresh_token','accessToken'):
             self.assertNotIn(secret,result.stdout+result.stderr)
 
+    def test_timing_only_broker_account_launches_no_cli(self):
+        """Job 03B: a broker source must have exactly one refresher, so a
+        `timing` account reads token timing only and never starts a CLI."""
+        self.write_credentials('good')
+        home=self.root/'homes with spaces'/'good'
+        path=self.root/'timing.json'
+        path.write_text(json.dumps({'accounts':[{'provider':'claude','label':'claude broker','home':str(home),'mode':'timing'},
+                                                {'provider':'codex','label':'codex broker','home':str(home),'mode':'timing'}]}))
+        result=self.invoke(path)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertFalse((self.root/'calls').exists() and (self.root/'calls').read_text().strip(), 'a timing account launched a CLI')
+        self.assertIn('broker source: timing only, no CLI launched',result.stdout)
+        self.assertEqual(sum(line.strip().startswith('Token: age') for line in result.stdout.splitlines()),2)
+        self.assertIn('2 accounts, 2 checks, 0 failed',result.stdout)
+        for secret in ('SECRET','sk-'):
+            self.assertNotIn(secret,result.stdout+result.stderr)
+        # A missing broker source is a failure, not a silent pass.
+        path.write_text(json.dumps({'accounts':[{'provider':'claude','label':'gone','home':str(self.root/'absent'),'mode':'timing'}]}))
+        result=self.invoke(path)
+        self.assertEqual(result.returncode,1)
+        self.assertIn('Token: credential unavailable',result.stdout)
+        # Unknown modes are refused.
+        path.write_text(json.dumps({'accounts':[{'provider':'claude','label':'x','mode':'refresh'}]}))
+        self.assertEqual(self.invoke(path).returncode,2)
+
     def test_token_changed_during_check_is_flagged(self):
         home=self.root/'home';home.mkdir()
         cred=home/'.credentials.json'

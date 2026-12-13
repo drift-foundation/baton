@@ -35,6 +35,13 @@ or `~/...`; spaces are supported. It is a literal path, not shell code. Do not
 put credentials in this file or commit your private inventory. No directories
 are scanned for accounts and no credential files are read by this helper.
 
+Broker sources (Job 03B) must have exactly one refresher, the credential
+broker. Mark them `"mode": "timing"`: the check then launches no CLI and only
+prints the `Token:` line (age and expiry) read from the credential file. A
+missing or unreadable broker source counts as a failure. The default `"mode":
+"live"` runs the login and live checks as before; never use it on a broker
+source, because a live check can refresh the token and revoke the broker's chain.
+
 Omitted homes mean `$HOME/.codex` and `$HOME/.claude`. They **do not** inherit
 `CODEX_HOME` or `CLAUDE_CONFIG_DIR` from the invoking agent. Explicit directories
 must already exist; a missing directory fails both checks without CLI execution.
