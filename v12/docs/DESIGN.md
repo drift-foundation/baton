@@ -2060,6 +2060,8 @@ dedicated, private (owner-only 0600) host source per account. That source MUST
 NOT be shared with any interactive host CLI or any other process that may
 refresh it; a second refresher reintroduces refresh-token reuse revocation.
 
+Owner ruling 2026-12-13, approved (Job 03H): archiving applies to Jobs only, never Runs. A Job is archivable once it has a terminal outcome and none of its Runs is active or unfinished (a Run ended by completion, cancellation, failure or supersession does not block). Archiving is an owner action; it hides the Job and all its Runs from the default view, deletes nothing, and is reversible with restore. A Run superseded by replace-run leaves the default view automatically (shown with --archive all) and is never archived on its own. Refusals name the failing condition and its resolving command. Legacy Run-level archive receipts are honoured read-only.
+
 Every delivery takes an exclusive lock on the source and re-reads it under that
 lock. When the access token would not outlive the minimum worker validity (at
 least the selected provider bound) plus a margin, the broker performs at most
@@ -2619,7 +2621,7 @@ must refuse/reconcile, never retarget the effect to the new Run silently.
 | `disposition integrated` | Item proposal integration evidence; J, proposal, integration/evidence O | `job integrated J`; pin the exact R/proposal/target evidence, never infer integration |
 | `disposition close`, `disposition satisfied-elsewhere` | Item closure; J, outcome/reason, evidence and O | `job close J`, `job satisfied-elsewhere J`; preserve closure and dependency semantics |
 | `manager close-job` | Manual/owner Run closure; R, comment and O | `job close J`; compose applicable Run closure and Job closure safely, retain manual-takeover requirements |
-| `manager archive-job`, `manager restore-job` | Run visibility; R and O | `job archive J`, `job restore J`; OBS-J2 deliberately changes the target noun |
+| `manager archive-work`, `manager restore-work` (retired: `manager archive-job`, `manager restore-job`) | Job visibility; J and O | `job archive J`, `job restore J`; archiving applies to Jobs only, never Runs (owner 2026-12-13, Job 03H) |
 | `manager cancel-job`, `manager cancel-status` | Run cancellation and its exact episodes; R | `job cancel J`, `job cancel-status J`; pin selected R/episodes and await all required endings before closed outcome |
 | `manager take-manual-control` | Run advancement mode; R and O | `job take-manual-control J`; pin selected R and fence automatic admission |
 | `manager add-phase`, `manager finish-phase` | MANUAL Run plan/phase; R, P and O | `run add-phase R`, `run finish-phase R`; explicit detail/advanced control |
