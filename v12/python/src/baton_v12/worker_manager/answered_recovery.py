@@ -118,12 +118,11 @@ def _cause(failure):
 def _mount_table():
     from . import workspaces
     try:
-        with open(workspaces.MOUNTINFO, encoding="utf-8") as table:
-            mounts = []
-            for entry in table:
-                fields = entry.split(" - ", 1)[0].split()
-                device, root, point = fields[2:5]
-                mounts.append((device, workspaces._unescaped(root), workspaces._unescaped(point)))
+        mounts = []
+        for entry in workspaces._mountinfo_text().splitlines():
+            fields = entry.split(" - ", 1)[0].split()
+            device, root, point = fields[2:5]
+            mounts.append((device, workspaces._unescaped(root), workspaces._unescaped(point)))
     except (OSError, ValueError, IndexError) as failure:
         refuse(f"cannot read the host mount table ({_cause(failure)})")
     return mounts

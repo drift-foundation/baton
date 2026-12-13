@@ -648,19 +648,22 @@ def _held_directory(path, what):
             or os.path.normpath(path) != path or path.startswith("//"):
         _refuse(f"{what} is one canonical absolute path",
                 category="integrity", code="path")
-    holder = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    holder = os.open("/", os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
     opened = [holder]
     try:
         for name in [one for one in path.split("/") if one]:
             try:
-                holder = os.open(name, os.O_RDONLY | os.O_DIRECTORY
+                holder = os.open(name, os.O_PATH | os.O_DIRECTORY
                                  | os.O_NOFOLLOW, dir_fd=holder)
             except OSError as failed:
                 _denied(f"{what} is not reachable without following a link "
                         f"({failed.errno}); {name!r} is a link, a file or "
                         f"absent")
             opened.append(holder)
-        return opened.pop()
+        try:
+            return os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=holder)
+        except OSError as failed:
+            _denied(f"{what} is not readable ({failed.errno})")
     finally:
         for one in opened:
             os.close(one)

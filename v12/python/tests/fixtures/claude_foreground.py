@@ -50,6 +50,10 @@ def main():
     import dogfood_entry
     import worker_inbox
     root = Path(sys.argv[1])
+    # The staged image is this fixture's legacy container, not its enclosing
+    # worker image. Keep both topology inputs inside the private fixture root.
+    claude_agent.ClaudeAgent.LAYOUT_DOCUMENT = str(root / 'absent-layout-selection')
+    claude_agent.ClaudeAgent.LAYOUT_MARKER = str(root / 'absent-layout-marker')
     baton_worker.INPUT_ROOT = claude_agent.INPUT_ROOT = str(root / 'input')
     baton_worker.OUTPUT_ROOT = claude_agent.OUTPUT_ROOT = str(root / 'output')
     claude_agent.CREDENTIAL_ROOT = str(root / 'credentials')

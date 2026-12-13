@@ -172,11 +172,11 @@ def _directory(place, what):
     out from under a check that already passed.
     """
     place = os.path.abspath(place)
-    held = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY)
+    held = os.open(os.sep, os.O_PATH | os.O_DIRECTORY)
     try:
         for name in [one for one in place.split(os.sep) if one]:
             try:
-                opened = os.open(name, os.O_RDONLY | os.O_DIRECTORY
+                opened = os.open(name, os.O_PATH | os.O_DIRECTORY
                                  | os.O_NOFOLLOW, dir_fd=held)
             except OSError as failure:
                 _refuse(what + " is not reachable without following a link at "
@@ -184,6 +184,9 @@ def _directory(place, what):
                         + str(getattr(failure, "strerror", "")) + ")")
             os.close(held)
             held = opened
+        reader = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=held)
+        os.close(held)
+        held = reader
     except BaseException:
         os.close(held)
         raise

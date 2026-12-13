@@ -4,7 +4,7 @@ set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
-if [ -d /scratch ]; then export TMPDIR=/scratch; fi
+if [ -z "${TMPDIR:-}" ] && [ -d /scratch ]; then export TMPDIR=/scratch; fi
 : "${BATON_V12_STACK_DISTRO:?select a fresh host build with BATON_V12_STACK_DISTRO}"
 export BATON_V12_STACK_PACKAGING_REQUIRED=1
 PYTHON=$(python3 -m tools.environment interpreter)
@@ -24,7 +24,7 @@ repo = str(Path.cwd().parents[1])
 before = source_identity.identity(repo, ["v12"], parallel_test.consumed_inputs())
 print("[convert-frozen] Python", sys.version.split()[0], "jsonschema", importlib.metadata.version("jsonschema"), flush=True)
 started = time.monotonic()
-with tempfile.TemporaryDirectory(prefix="convert-frozen-", dir="/scratch" if Path("/scratch").is_dir() else None) as directory:
+with tempfile.TemporaryDirectory(prefix="convert-frozen-", dir=os.environ.get("TMPDIR") or ("/scratch" if Path("/scratch").is_dir() else None)) as directory:
     plan, report = Path(directory, "plan.json"), Path(directory, "report.json")
     plan.write_text(json.dumps(dict(ids=ids, report=str(report))))
     status = parallel_test.run_shard(plan)

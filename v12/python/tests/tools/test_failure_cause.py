@@ -32,7 +32,7 @@ class FailureCause(adapter.LineCase):
                                             os.path.join(self.home, 'no-layout-selection')))
         self.enterContext(mock.patch.object(claude_agent.ClaudeAgent, 'LAYOUT_MARKER',
                                             os.path.join(self.home, 'no-layout-marker')))
-        # Isolation is opt-in (owner 2026-12-11, option C); these cases prove it when ON.
+        # Exercise explicit enablement while full compatibility acceptance is pending.
         self.enterContext(mock.patch.dict(os.environ, {claude_agent.VERIFICATION_ISOLATION_VARIABLE: 'landlock'}))
         self.logs = Path(self.home, 'logs')
         self.logs.mkdir()
@@ -178,6 +178,149 @@ unittest.main()
         self.assertIn('-> OK', agent._verification_tails['stdout_tail'])
         self.assertEqual(agent._verification_isolation, 'enforced: Linux Landlock read allowlist')
 
+    def test_pty_and_disk_probe_in_verifier_and_descendant(self):
+        repo = Path(__file__).resolve().parents[4]
+        agent = claude_agent.ClaudeAgent(run=subprocess.run)
+        environment = {'PATH': os.path.dirname(sys.executable) + os.pathsep + '/usr/bin:/bin',
+                       'TMPDIR': str(self.command), 'HOME': str(self.command),
+                       'PYTHONPATH': os.pathsep.join((str(repo / 'v12/python'), str(repo / 'v12/python/src')))}
+        probe = """import os, pty
+from pathlib import Path
+from baton_v12.worker_manager import workspaces, source_boundary
+from tests.tools.test_stack import _disk_root_outside_the_checkout
+# Landlock REFER must permit ordinary fixture moves and hard links.
+import tempfile
+with tempfile.TemporaryDirectory() as room:
+    a, b = Path(room, 'a'), Path(room, 'b')
+    a.mkdir(); b.mkdir()
+    Path(a, 'original').write_text('fixture')
+    os.rename(a / 'original', b / 'moved')
+    os.link(b / 'moved', a / 'linked')
+    assert Path(a, 'linked').read_text() == 'fixture'
+master, slave = pty.openpty()
+try:
+    os.write(slave, b'pty-ready\\n')
+    assert b'pty-ready' in os.read(master, 128)
+finally:
+    os.close(master)
+    os.close(slave)
+root = _disk_root_outside_the_checkout()
+assert source_boundary.filesystem_of(root) not in source_boundary.MEMORY_FILESYSTEMS
+assert workspaces.mount_table()
+for forbidden in ('/proc/self/environ', '/proc/self/mountinfo', '/proc/1/environ'):
+    try: Path(forbidden).read_bytes()
+    except PermissionError: pass
+    else: raise AssertionError('general process access was granted')
+print('pty and disk probe passed')
+"""
+        code = probe + f"\nimport subprocess, sys\nsubprocess.run([sys.executable, '-c', {probe!r}], check=True)\n"
+        self.assertEqual(agent._ran([sys.executable, '-c', code], cwd=repo, seconds=30, env=environment), 0,
+                         agent._verification_tails)
+        self.assertEqual(agent._verification_tails['stdout_tail'].count('pty and disk probe passed'), 2)
+
+    def test_ancestor_pinning_needs_no_directory_listing(self):
+        repo = Path(__file__).resolve().parents[4]
+        agent = claude_agent.ClaudeAgent(run=subprocess.run)
+        environment = {'PATH': os.path.dirname(sys.executable) + os.pathsep + '/usr/bin:/bin',
+                       'TMPDIR': str(self.command), 'HOME': str(self.command),
+                       'PYTHONPATH': os.pathsep.join((str(repo / 'v12/python'), str(repo / 'v12/python/src'), str(repo / 'v12/worker'), str(repo / 'v12/python/src/baton_v12')))}
+        code = """import os, tempfile
+from pathlib import Path
+from baton_v12.contracts import digest_of_bytes, ContractRefusal
+from tools import integration_bundle
+import integration_contract, reconciliation_task, claude_agent
+import multiprocessing
+lock = multiprocessing.get_context("fork").Lock()
+with lock: pass
+from baton_v12.provider_policy import home
+from baton_v12.worker_manager import provider_home, context_delivery, review_response, answered_recovery, workspaces
+with tempfile.TemporaryDirectory() as room:
+    target = str(Path(room, 'private'))
+    with provider_home._directory(target, create=True) as fd:
+        assert os.fstat(fd).st_ino == os.stat(target).st_ino
+    assert home.checked_home(target) == target
+    held = integration_bundle._held_directory(target, 'fixture')
+    assert os.listdir(held) == []
+    os.close(held)
+    assert answered_recovery.prospective_regions(target)
+    held, pins = context_delivery._open_absolute(target)
+    os.close(held)
+    assert pins[-1] == [os.stat(target).st_dev, os.stat(target).st_ino]
+    for fd in (integration_contract.open_bundle_root(target), reconciliation_task._directory(target, 'fixture')):
+        assert os.listdir(fd) == []
+        os.close(fd)
+    claude_agent.CONTEXT_ROOT = target
+    fd = claude_agent.ClaudeAgent()._context_open()
+    os.close(fd)
+    path = Path(target, 'evidence')
+    path.write_bytes(b'fixture')
+    assert home._file_identity(str(path)) == (path.stat().st_dev, path.stat().st_ino)
+    record = dict(locator=path.as_uri(), bytes=7, content_digest=digest_of_bytes(b'fixture'))
+    assert review_response._read(record, 100) == b'fixture'
+original = os.environ['BATON_VERIFICATION_MOUNTINFO']
+try:
+    os.environ['BATON_VERIFICATION_MOUNTINFO'] = '/etc/passwd'
+    try: workspaces.mount_table()
+    except ContractRefusal: pass
+    else: raise AssertionError('an arbitrary mount-table substitute was accepted')
+finally:
+    os.environ['BATON_VERIFICATION_MOUNTINFO'] = original
+try: os.listdir('/')
+except PermissionError: pass
+else: raise AssertionError('root listing was granted')
+print('ancestor pinning passed without directory-listing access')
+"""
+        self.assertEqual(agent._ran([sys.executable, '-c', code], cwd=repo, seconds=30, env=environment), 0,
+                         agent._verification_tails)
+
+    def test_field_tmpfs_environment_can_use_private_disk_scratch(self):
+        import verification_isolation
+        from tests.manager import disk_roots
+        repo = Path(__file__).resolve().parents[4]
+        # Model the image's separate disk scratch with a real external disk
+        # directory, so host tests need not create the fixed /scratch mount.
+        # HOME/TMPDIR stay separate; no mount or credential access is mocked.
+        with tempfile.TemporaryDirectory(dir=disk_roots.disk_backed_root()) as disk, tempfile.TemporaryDirectory(dir='/tmp') as room:
+            self.enterContext(mock.patch.object(verification_isolation, '_DISK_SCRATCH', disk))
+            home = Path(room, 'home'); home.mkdir()
+            secret = Path(room, 'secret'); secret.write_text('fixture-secret')
+            env = {'PATH': '/usr/bin:/bin', 'HOME': str(home), 'TMPDIR': str(home),
+                   'PYTHONPATH': os.pathsep.join((str(repo / 'v12/python'), str(repo / 'v12/python/src')))}
+            code = """import os, subprocess, tempfile
+from pathlib import Path
+from tests.tools.test_stack import _disk_root_outside_the_checkout
+from baton_v12.worker_manager.source_boundary import filesystem_of, MEMORY_FILESYSTEMS
+os.environ['BATON_V12_STACK_TEST_ROOT'] = SCRATCH
+root = _disk_root_outside_the_checkout()
+assert filesystem_of(root) not in MEMORY_FILESYSTEMS
+with tempfile.TemporaryDirectory(dir=root) as place:
+    program = Path(place, 'probe')
+    program.write_text('#!/bin/sh\\nprintf disk-ready\\n')
+    program.chmod(0o700)
+    assert subprocess.check_output([str(program)]) == b'disk-ready'
+try: Path(SECRET).read_bytes()
+except PermissionError: pass
+else: raise AssertionError('credential read permitted')
+""".replace('SECRET', repr(str(secret))).replace('SCRATCH', repr(disk))
+            forbidden = [str(secret), '/run/baton/credentials', '/run/baton/provider-home']
+            def run(script, protected):
+                boundary = verification_isolation.Boundary(cwd=repo, environment=env, pass_fds=(), forbidden=protected)
+                try:
+                    env[verification_isolation.MOUNTINFO_VARIABLE] = boundary.mountinfo
+                    return subprocess.run([sys.executable, '-B', '-c', script], cwd=repo, env=env,
+                        pass_fds=(boundary.fd,), preexec_fn=boundary.enter, capture_output=True, timeout=30)
+                finally:
+                    boundary.close()
+            result = run(code, forbidden)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # A selected provider home beneath disk scratch removes that
+            # optional grant; it never turns the whole parent into a read root.
+            protected = Path(disk, 'provider-home'); protected.mkdir()
+            (protected / 'credential').write_text('fixture-provider-secret')
+            denied = f"import os\ntry: os.listdir({disk!r})\nexcept PermissionError: pass\nelse: raise AssertionError('protected scratch was granted')\n"
+            result = run(denied, forbidden + [str(protected)])
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_provider_unable_keeps_its_structured_reason(self):
         record = self.run_turn("print('changed')\n", unable=dict(category='dependency/tooling',
             reason='required fixture package is absent', step='python -m fixture_tests', test_ids=['tests.example.case']))
@@ -217,6 +360,11 @@ for path in paths:
         print('denied credential/process read')
     else:
         raise AssertionError('credential boundary allowed a read')
+# REFER must not let a verifier move or link a credential into a readable root.
+for operation in (os.link, os.rename):
+    try: operation(paths[0], 'stolen-credential')
+    except OSError: pass
+    else: raise AssertionError('credential relinking was permitted')
 probe = subprocess.run([sys.executable, '-c', 'open(' + repr(paths[0]) + ').read()'], capture_output=True)
 assert probe.returncode != 0
 assert b'PermissionError' in probe.stderr
@@ -231,11 +379,21 @@ sys.exit(1)
         self.assertEqual(details['isolation'], 'enforced: Linux Landlock read allowlist')
         self.assertNotIn('opaque-fixture-credential-value', json.dumps(details))
 
-    def test_isolation_off_by_default_withholds_output_but_names_the_cause(self):
-        # Owner 2026-12-11 option C: without the opt-in the verifier could read
-        # credentials, so no tail is retained; the failure is still explained.
+    def test_isolation_remains_opt_in_until_compatibility_is_complete(self):
         with mock.patch.dict(os.environ):
             os.environ.pop(claude_agent.VERIFICATION_ISOLATION_VARIABLE, None)
+            self.assertFalse(claude_agent.verification_isolation_enabled())
+            for value in ('off', '', 'typo'):
+                os.environ[claude_agent.VERIFICATION_ISOLATION_VARIABLE] = value
+                self.assertFalse(claude_agent.verification_isolation_enabled())
+            os.environ[claude_agent.VERIFICATION_ISOLATION_VARIABLE] = 'landlock'
+            self.assertTrue(claude_agent.verification_isolation_enabled())
+
+    def test_explicit_isolation_opt_out_withholds_output_but_names_the_cause(self):
+        # With explicit opt-out the verifier could read
+        # credentials, so no tail is retained; the failure is still explained.
+        with mock.patch.dict(os.environ):
+            os.environ[claude_agent.VERIFICATION_ISOLATION_VARIABLE] = 'off'
             self.assertFalse(claude_agent.verification_isolation_enabled())
             record = self.run_turn('import sys\nprint("SECRET-SHAPED-OUTPUT")\nsys.exit(3)\n')
         details = json.dumps(record)

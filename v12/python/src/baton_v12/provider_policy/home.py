@@ -22,12 +22,15 @@ def _parts(path):
 def _open_home(path):
     if not os.path.isabs(path) or os.path.normpath(path) != path:
         raise PolicyRefusal("provider home must be absolute and canonical")
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    fd = os.open("/", os.O_PATH | os.O_DIRECTORY)
     try:
         for part in PurePosixPath(path).parts[1:]:
-            below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            below = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = below
+        reader = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+        os.close(fd)
+        fd = reader
         state = os.fstat(fd)
         if state.st_uid != os.getuid() or stat.S_IMODE(state.st_mode) != 0o700:
             raise PolicyRefusal("provider home ownership or permissions disagree")
@@ -195,10 +198,10 @@ def _file_identity(path):
     parts = PurePosixPath(path).parts
     if not os.path.isabs(path) or os.path.normpath(path) != path:
         raise PolicyRefusal("credential mount path is not canonical")
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    fd = os.open("/", os.O_PATH | os.O_DIRECTORY)
     try:
         for part in parts[1:-1]:
-            below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            below = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = below
         info = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)

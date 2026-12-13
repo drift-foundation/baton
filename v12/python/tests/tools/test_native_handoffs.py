@@ -1516,6 +1516,9 @@ class ResponsePreflight(unittest.TestCase):
         self.assertNotIn('--check', channel.instruction('research'))
 
     def test_all_phase_contracts_repair_once_and_replay_never_dispatches(self):
+        import worker_inbox
+        # These standalone phase fixtures have no delivered Job inbox.
+        self.enterContext(mock.patch.object(worker_inbox, "available", return_value=False))
         import contextlib
         import pathlib
         import tempfile

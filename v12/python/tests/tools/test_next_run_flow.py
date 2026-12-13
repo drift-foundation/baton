@@ -49,7 +49,13 @@ class JoinedFlow(unittest.TestCase):
 
     def invoke(self, record, packet, root, args):
         helper = Path(__file__).with_name('next_run_flow_fixture.py')
-        result = subprocess.run([sys.executable, '-I', '-B', str(helper), str(root / 'code'), str(Path(__file__).resolve().parents[2]), str(self.trace), *args], env=managed.dispatch_environment(record, packet, root), cwd=root / 'code', capture_output=True, text=True, timeout=180, umask=0o077)
+        environment = managed.dispatch_environment(record, packet, root)
+        # This unprivileged host simulation remains inside the containing
+        # verifier's mount namespace. Carry its narrow kernel-table locator;
+        # the production privileged dispatch environment stays closed.
+        if 'BATON_VERIFICATION_MOUNTINFO' in os.environ:
+            environment['BATON_VERIFICATION_MOUNTINFO'] = os.environ['BATON_VERIFICATION_MOUNTINFO']
+        result = subprocess.run([sys.executable, '-I', '-B', str(helper), str(root / 'code'), str(Path(__file__).resolve().parents[2]), str(self.trace), *args], env=environment, cwd=root / 'code', capture_output=True, text=True, timeout=180, umask=0o077)
         # Model uid attribution for files created by this simulated dropped-uid
         # child. Modes remain the real modes created under the production umask.
         for path in Path(record['storage']).rglob('*'):

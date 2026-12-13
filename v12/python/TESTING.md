@@ -1162,3 +1162,12 @@ refuses by path and mode before bootstrap/install/start effects, private files
 pass, foreign ownership refuses, and source contents are not read by preflight.
 The installer/process effect boundaries are injected; no live credentials,
 provider, engine or deployment are selected.
+
+## Verification read isolation
+
+Task verification currently opts into Landlock with
+`BATON_VERIFICATION_ISOLATION=landlock`; `off` disables it. Default enablement
+remains gated on completing Work 028 compatibility acceptance. See [LANDLOCK-VERIFICATION.md](LANDLOCK-VERIFICATION.md)
+for admitted filesystem paths, mount probing, credential-denial guarantees and
+the plain-Python `verify-landlock-compat.sh` gate. Setting the variable alone
+does not isolate a shell: compatibility sweeps must actually enter the boundary.

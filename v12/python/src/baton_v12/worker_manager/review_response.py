@@ -28,9 +28,9 @@ def _read(artifact, limit):
         refuse('noncanonical custody path')
     try:
         with ExitStack() as stack:
-            parent = stack.enter_context(worker_response.opened('/', os.O_RDONLY | os.O_DIRECTORY))
+            parent = stack.enter_context(worker_response.opened('/', os.O_PATH | os.O_DIRECTORY))
             for part in parts[:-1]:
-                parent = stack.enter_context(worker_response.opened(part, os.O_RDONLY | os.O_DIRECTORY, parent))
+                parent = stack.enter_context(worker_response.opened(part, os.O_PATH | os.O_DIRECTORY, parent))
             raw = worker_response._bytes(parent, parts[-1], limit)
     except (OSError, worker_response.Refusal) as error:
         refuse('retained evidence unreadable: ' + str(error))

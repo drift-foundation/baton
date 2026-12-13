@@ -906,8 +906,8 @@ def _aggregate(fmt, state, carried, reason=None):
 
 
 
-# Owner 2026-12-11 (Work 024 follow-up, option C): Landlock verification
-# isolation is opt-in until a compatibility sweep of the project's gates passes.
+# Work 028: keep verification isolation opt-in until the compatibility
+# sweep failures and required module verification are resolved.
 VERIFICATION_ISOLATION_VARIABLE = "BATON_VERIFICATION_ISOLATION"
 
 
@@ -5211,13 +5211,16 @@ class ClaudeAgent:
         return baton_worker.context_delivery(seen)
 
     def _context_open(self):
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
         fd = os.open("/", flags)
         try:
             for part in CONTEXT_ROOT.strip("/").split("/"):
                 child = os.open(part, flags, dir_fd=fd)
                 os.close(fd)
                 fd = child
+            reader = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = reader
             info = os.fstat(fd)
             if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
                 raise TaskRefusal("context use root ownership disagrees")
@@ -5809,9 +5812,8 @@ class ClaudeAgent:
         boundary = None
         isolated = False
         if not verification_isolation_enabled():
-            # Owner 2026-12-11 (option C): Landlock isolation is opt-in until a
-            # compatibility sweep passes. Without it the verifier can read the
-            # credential mount, so NO tail is retained (owner ruling B); the
+            # An explicit opt-out lets the verifier read the credential mount,
+            # so NO tail is retained (owner ruling B); the
             # cause category, exit status and step are still reported.
             try:
                 answered = self._run(argv, cwd=cwd, env=env, timeout=seconds, pass_fds=pass_fds,
@@ -5850,7 +5852,7 @@ class ClaudeAgent:
             if set(env) - allowed:
                 raise verification_isolation.IsolationError("verification environment contains undeclared keys")
             try:
-                answered = self._run(argv, cwd=cwd, env=env, timeout=seconds,
+                answered = self._run(argv, cwd=cwd, env={**env, verification_isolation.MOUNTINFO_VARIABLE: boundary.mountinfo}, timeout=seconds,
                                      pass_fds=(*pass_fds, boundary.fd), preexec_fn=boundary.enter,
                                      stdin=subprocess.DEVNULL,
                                      stdout=out.fileno_or_devnull,

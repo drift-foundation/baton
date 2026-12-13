@@ -59,19 +59,26 @@ def _directory(path, *, create=False):
     path = Path(path)
     if not path.is_absolute():
         raise HomeRefusal("provider home storage must be absolute")
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    fd = os.open("/", os.O_PATH | os.O_DIRECTORY)
     try:
         for name in path.parts[1:]:
             if create:
                 try:
                     os.mkdir(name, 0o700, dir_fd=fd)
-                    os.fsync(fd)
+                    sync = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+                    try:
+                        os.fsync(sync)
+                    finally:
+                        os.close(sync)
                 except FileExistsError:
                     pass
-            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            child = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW,
                             dir_fd=fd)
             os.close(fd)
             fd = child
+        reader = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+        os.close(fd)
+        fd = reader
         yield fd
     finally:
         os.close(fd)

@@ -4328,6 +4328,13 @@ class ComposedOneJobCase(ServingCase):
 
     def setUp(self):
         super().setUp()
+        from tests.manager import test_claude_agent as adapter
+        # Every simulated worker in this fixture selects its own legacy layout,
+        # including integration turns that do not use turn(). Explicit topology
+        # fixtures can override these paths on their adapter instances.
+        for name in ("LAYOUT_DOCUMENT", "LAYOUT_MARKER"):
+            self.enterContext(mock.patch.object(adapter.claude_agent.ClaudeAgent, name,
+                                                os.path.join(self.root, "absent-" + name)))
         from baton_v12.authority import Authority
         from baton_v12.contracts import digest, digest_of_bytes
         from tests.job_manager import fixtures
@@ -6075,7 +6082,7 @@ class OrdinaryTerminalLifecycle(ComposedOneJobCase):
         os.mkdir(credentials, 0o700)
         self.write(os.path.join(credentials, "claude"), "not-a-credential\n")
         room = os.path.join(delivery.root, "response")
-        with patch.object(claude_agent, "CREDENTIAL_ROOT", credentials), patch.object(claude_agent.worker_response, "ROOT", room), patch.object(claude_agent.worker_response, "PATH", os.path.join(room, "response.json")):
+        with patch("worker_inbox.available", return_value=False), patch.object(claude_agent, "CREDENTIAL_ROOT", credentials), patch.object(claude_agent.worker_response, "ROOT", room), patch.object(claude_agent.worker_response, "PATH", os.path.join(room, "response.json")):
             return integration_entry.main(
                 agent=claude_agent.ClaudeAgent(run=runner, home=agent_home),
                 launch_place=launch_place, assignment_root=delivery.assignment_root,
@@ -11025,7 +11032,7 @@ class TwoBoundJobsTraverseServingAndCorrection(
         self.write(os.path.join(places["credentials"], "claude"),
                    "not-a-credential\n")
         room = os.path.join(delivery.root, "response")
-        with patch.object(claude_agent, "CREDENTIAL_ROOT", places["credentials"]), patch.object(claude_agent.worker_response, "ROOT", room), patch.object(claude_agent.worker_response, "PATH", os.path.join(room, "response.json")):
+        with patch("worker_inbox.available", return_value=False), patch.object(claude_agent, "CREDENTIAL_ROOT", places["credentials"]), patch.object(claude_agent.worker_response, "ROOT", room), patch.object(claude_agent.worker_response, "PATH", os.path.join(room, "response.json")):
             return integration_entry.main(
                 agent=claude_agent.ClaudeAgent(run=runner,
                                                home=places["agent"]),
@@ -14786,6 +14793,8 @@ def _research_worker_exchange(mounts, phase, channel, contributor):
          mock.patch.object(home, "checked_home", side_effect=lambda path: check(host_home)), \
          mock.patch.object(home, "prepare", side_effect=prepared_home):
         agent = claude_agent.ClaudeAgent(run=run, home=scratch)
+        agent.LAYOUT_DOCUMENT = os.path.join(scratch, "absent-layout")
+        agent.LAYOUT_MARKER = os.path.join(scratch, "absent-marker")
         raise SystemExit(baton_worker.serve_exchange(agent, seen, seen["session"],
                                                      mounts[exchange.COMMAND_TARGET], mounts[exchange.EVENT_TARGET]))
 

@@ -497,7 +497,7 @@ def open_bundle_root(root):
     if not parts:
         _refuse("a bundle root names a directory beneath the filesystem root")
     try:
-        holder = os.open("/", _DIRECTORY)
+        holder = os.open("/", os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as failed:
         _refuse(f"the filesystem root is not readable ({failed.errno})")
     opened = [holder]
@@ -506,13 +506,16 @@ def open_bundle_root(root):
             if name in (".", ".."):
                 _refuse("a bundle root has no current or parent component")
             try:
-                holder = os.open(name, _DIRECTORY, dir_fd=holder)
+                holder = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=holder)
             except OSError as failed:
                 _refuse(f"the bundle root is not a directory this reader can "
                         f"reach without following a link ({failed.errno}); "
                         f"{name!r} is a link, a file or absent")
             opened.append(holder)
-        return opened.pop()
+        try:
+            return os.open(".", _DIRECTORY, dir_fd=holder)
+        except OSError as failed:
+            _refuse(f"the bundle root is not readable ({failed.errno})")
     finally:
         for one in opened:
             os.close(one)

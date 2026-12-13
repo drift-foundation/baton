@@ -55,6 +55,7 @@ import errno
 import fcntl
 import json
 import os
+import re
 import stat
 import threading
 from types import MappingProxyType
@@ -154,6 +155,25 @@ def _unescaped(field):
     return field.replace(*_ESCAPES[-1])
 
 
+def _mountinfo_text():
+    """Read our kernel table, or the verifier supervisor's granted live table."""
+    try:
+        with open(MOUNTINFO, "r", encoding="utf-8") as reading:
+            raw = reading.read()
+    except PermissionError:
+        # Verification's Landlock domain denies general /proc access.
+        # Its supervisor grants only this live table in the same mount
+        # namespace and remains alive for the verification lifetime.
+        # Prefer our own table whenever readable; never substitute for
+        # another selected reader, missing file or malformed locator.
+        shared = os.environ.get("BATON_VERIFICATION_MOUNTINFO", "")
+        if MOUNTINFO != "/proc/self/mountinfo" or not re.fullmatch(r"/proc/[1-9][0-9]*/mountinfo", shared):
+            raise
+        with open(shared, "r", encoding="utf-8") as reading:
+            raw = reading.read()
+    return raw
+
+
 def mount_table(*, what="this manager's mount boundary"):
     """Every live mount as `(point, filesystem_type)`, from the kernel.
 
@@ -179,8 +199,7 @@ def mount_table(*, what="this manager's mount boundary"):
     """
     what = label_of(what)
     try:
-        with open(MOUNTINFO, "r", encoding="utf-8") as reading:
-            raw = reading.read()
+        raw = _mountinfo_text()
     except OSError as failure:
         _refuse(f"this build cannot read {name_value(MOUNTINFO)} "
                 f"({type(failure).__name__}), so it cannot say which "

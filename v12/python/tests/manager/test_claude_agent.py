@@ -220,6 +220,10 @@ class AdapterCase(unittest.TestCase):
         home = tempfile.mkdtemp(prefix="v12-w39357-")
         self.addCleanup(shutil.rmtree, home, True)
         self.home = home
+        # This simulated legacy container owns its topology selection; never
+        # consume the enclosing field worker's image marker or launch input.
+        self.enterContext(mock.patch.object(ClaudeAgent, "LAYOUT_DOCUMENT", os.path.join(home, "no-layout-selection")))
+        self.enterContext(mock.patch.object(ClaudeAgent, "LAYOUT_MARKER", os.path.join(home, "no-layout-marker")))
         channel = claude_agent.worker_response
         self.response_room = os.path.join(home, "response")
         os.mkdir(self.response_room)

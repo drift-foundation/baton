@@ -1,0 +1,62 @@
+{
+  "purpose": "Evidence for required rebase prerequisite; no implementation or verification completion claimed.",
+  "required_base": "06a4b27b2f31dbfc7d4700f4ed0deff205fdc440",
+  "observations": [
+    {
+      "command": [
+        "git",
+        "rev-parse",
+        "HEAD"
+      ],
+      "exit_code": 0,
+      "stdout": "b0d5da959ea279600f9f49a6d9dc8847a60e5f9e\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "git",
+        "status",
+        "--porcelain=v1"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "git",
+        "cat-file",
+        "-t",
+        "06a4b27b2f31dbfc7d4700f4ed0deff205fdc440"
+      ],
+      "exit_code": 128,
+      "stdout": "",
+      "stderr": "fatal: git cat-file: could not get object info\n"
+    },
+    {
+      "command": [
+        "git",
+        "-C",
+        "/input/source",
+        "cat-file",
+        "-t",
+        "06a4b27b2f31dbfc7d4700f4ed0deff205fdc440"
+      ],
+      "exit_code": 128,
+      "stdout": "",
+      "stderr": "fatal: git cat-file: could not get object info\n"
+    },
+    {
+      "command": [
+        "git",
+        "rev-parse",
+        "origin/main"
+      ],
+      "exit_code": 0,
+      "stdout": "b60a13cf6b3ae82506eb2ac9a049c9124f198a86\n",
+      "stderr": ""
+    }
+  ],
+  "configured_local_origin_available": false,
+  "changes_this_turn": "Only this regular evidence file and response attachments; no product edits, tests, rebase or fetch."
+}

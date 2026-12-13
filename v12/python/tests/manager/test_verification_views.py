@@ -73,6 +73,10 @@ class ViewCase(unittest.TestCase):
         home = tempfile.mkdtemp(prefix="v12-w321776-")
         self.addCleanup(shutil.rmtree, home, True)
         self.home = home
+        # The staged legacy verifier owns its topology, independently of the
+        # field worker image hosting this simulation.
+        self.enterContext(mock.patch.object(ClaudeAgent, "LAYOUT_DOCUMENT", os.path.join(home, "no-layout-selection")))
+        self.enterContext(mock.patch.object(ClaudeAgent, "LAYOUT_MARKER", os.path.join(home, "no-layout-marker")))
         import worker_inbox
         self.enterContext(mock.patch.object(worker_inbox, "available", return_value=False))
         channel = claude_agent.worker_response

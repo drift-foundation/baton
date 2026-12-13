@@ -2,14 +2,20 @@
 
 Prepare in the parent, enforce in the forked child before exec. No candidate
 code runs before enforcement. No capabilities, mount changes or second uid.
-Only read/execute rights are handled; ordinary write policy remains the worker's.
+Read/execute rights are confined; REFER permits moves within admitted roots.
+Ordinary write policy remains the worker's.
 """
 import ctypes
 import errno
 import os
 import platform
+import re
 import stat
 import sys
+
+
+MOUNTINFO_VARIABLE = "BATON_VERIFICATION_MOUNTINFO"
+_DISK_SCRATCH = "/scratch"
 
 
 class IsolationError(OSError):
@@ -37,12 +43,23 @@ class Boundary:
             # Deny reads/exec everywhere unless a specific inode is allowed.
             # /proc is not allowed: no parent memory, environment, fd aliases
             # or root aliases. Landlock also denies ptrace across this domain.
-            rights = 1 | 4 | 8
+            # REFER is denied by Landlock even when omitted from handled
+            # rights. Allow cross-directory rename/link within admitted roots;
+            # otherwise ordinary fixture moves fail with EXDEV.
+            rights = 1 | 4 | 8 | (1 << 13)
             rule = Ruleset(rights)
             self.fd = self._call(444, ctypes.byref(rule), ctypes.sizeof(rule), 0)
             denied = [os.path.realpath(p) for p in forbidden]
             denied += ['/proc', '/sys', '/run/baton/credentials']
             roots = ['/usr', '/bin', '/lib', '/lib64', '/etc', sys.prefix]
+            # Field workers expose task-private executable disk scratch here;
+            # the fixed verifier TMPDIR is a noexec tmpfs. Ordinary suites need
+            # this fallback, but never grant it over a selected credential or
+            # provider-home subtree (including nested test/verifier fixtures).
+            for optional in (_DISK_SCRATCH, "/dev/shm"):
+                scratch = os.path.realpath(optional)
+                if os.path.isdir(scratch) and not any(os.path.commonpath((scratch, blocked)) in (scratch, blocked) for blocked in denied):
+                    roots.append(scratch)
             # A missing cwd grants nothing. Let the process launcher report its
             # ordinary FileNotFoundError (and preserve injected runner semantics).
             # If created later, it still has no grant from this ruleset.
@@ -60,8 +77,18 @@ class Boundary:
                 if any(os.path.commonpath((path, blocked)) in (path, blocked) for blocked in denied):
                     raise IsolationError('verification read root overlaps protected credentials or process state')
                 self._allow(path, rights, directory=True)
-            for path in ('/dev/null', '/dev/urandom', '/dev/random'):
-                self._allow(path, 4, directory=False)
+            for path in ('/dev/null', '/dev/urandom', '/dev/random', '/dev/ptmx'):
+                self._allow(os.path.realpath(path), 4, directory=False)
+            self._allow('/dev/pts', 4 | 8, directory=True)
+            # Grant exactly the supervising process's live mount table, not
+            # /proc/self (which resolves to a different inode after fork/exec).
+            # The supervisor stays alive while the verifier and its children
+            # run in the same mount namespace. Nested verification reuses the
+            # already granted table rather than widening the outer boundary.
+            self.mountinfo = os.environ.get(MOUNTINFO_VARIABLE, f'/proc/{os.getpid()}/mountinfo')
+            if not re.fullmatch(r'/proc/[1-9][0-9]*/mountinfo', self.mountinfo):
+                raise IsolationError('invalid verification mount information path')
+            self._allow(self.mountinfo, 4, directory=False)
         except BaseException as failure:
             self.close()
             if isinstance(failure, (OSError, ValueError)) and not isinstance(failure, IsolationError):

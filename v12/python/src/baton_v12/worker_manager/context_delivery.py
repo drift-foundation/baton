@@ -32,16 +32,19 @@ def _pin(fd):
 def _open_absolute(path):
     if type(path) is not str or not path.startswith("/") or path != os.path.normpath(path):
         context._refuse("storage path is not canonical and absolute")
-    fd = os.open("/", _DIR_FLAGS)
+    fd = os.open("/", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
     pins = [_pin(fd)]
     try:
         for part in path.split("/")[1:]:
             if not part:
                 continue
-            child = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            child = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
             os.close(fd)
             fd = child
             pins.append(_pin(fd))
+        reader = os.open(".", _DIR_FLAGS, dir_fd=fd)
+        os.close(fd)
+        fd = reader
         return fd, pins
     except OSError:
         os.close(fd)
