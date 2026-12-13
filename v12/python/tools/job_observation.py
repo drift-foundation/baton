@@ -1077,6 +1077,14 @@ def _hold_action(stage, job=None):
         # 02P: name only the action this state accepts; nothing it would refuse.
         return ("owner settle-attempt --accept-unconfirmed-attribution accepts this result with the requested model "
                 "recorded and the actual model unconfirmed")
+    if _mapping(stage.get("runtime")).get("provider_failure") == "credential":
+        # Work 038: the provider rejected its login. The new attempt Start
+        # launches re-seeds ONLY the retained home's credential leaf from the
+        # current configured source (00H), keeping conversation state.
+        return ("credential fault, not acceptable work; re-login the configured provider source on the host if it is stale, "
+                "then owner start-phase settles the stopped runtime, re-seeds the retained provider credential from the current source and retries the phase"
+                if _mapping(stage.get("runtime")).get("execution_runtime") in ("quiescent", "destroyed")
+                else "credential fault, not acceptable work; the runtime has not stopped, so it is not settled or re-seeded yet")
     if _mapping(stage.get("runtime")).get("provider_failure"):
         return ("not acceptable work; owner start-phase settles the stopped runtime as non-work and retries the phase"
                 if _mapping(stage.get("runtime")).get("execution_runtime") in ("quiescent", "destroyed")

@@ -701,14 +701,14 @@ class SelectedCase(SelectedBase):
         self.assertEqual(account["outcome"], "held")
         stage = next(one for one in status(job, composed, observed_at=fixtures.NOW)["jobs"][0]["stages"] if one["kind"] == "implementation")
         reason = job_observation._reason(stage, stage.get("state"))
-        self.assertTrue(reason.startswith("held: provider failure: authentication"), reason)
-        self.assertEqual(model_attribution.provider_failure(control, attempt)["kind"], "authentication")
+        self.assertTrue(reason.startswith("held: provider failure: credential"), reason)
+        self.assertEqual(model_attribution.provider_failure(control, attempt)["kind"], "credential")
         self.assertNotIn("model-attribution", reason)
         self.assertNotIn("accept-unconfirmed", reason)
-        self.assertTrue(model_attribution.diagnostic_of(control, attempt).startswith("Provider failure: authentication"))
+        self.assertTrue(model_attribution.diagnostic_of(control, attempt).startswith("Provider failure: credential"))
         operands = {"job_id": self.submission["jobs"][0]["job_id"], "phase": "implementation", "attempt_id": attempt,
                     "operation_id": "accept-auth-failure", "accept_attribution": "unconfirmed"}
-        with self.assertRaisesRegex(ContractRefusal, "provider failure: authentication"):
+        with self.assertRaisesRegex(ContractRefusal, "provider failure: credential"):
             owner_settlement.settle(job, control, composed, operands, {"participant": "baton.slaw"}, {"runtime_digest": "sha256:" + "0" * 64})
         self.assertIsNone(model_attribution.acceptance_of(control, attempt))
         self.assertIsNone(model_attribution._read(control, "provider.attribution-ending", attempt))
@@ -2877,7 +2877,7 @@ class ProviderFailureRetry(unittest.TestCase):
         self.assertEqual(self.decided(case), [])
 
     def test_authentication_failure_retries_with_start_phase(self):
-        self.retried("Failed to authenticate: OAuth token revoked", 'authentication')
+        self.retried("Failed to authenticate: OAuth token revoked", 'credential')
 
     def test_limit_failure_retries_with_start_phase(self):
         self.retried("Claude usage limit reached; your limit will reset at 5pm", 'limit')
@@ -2886,3 +2886,136 @@ class ProviderFailureRetry(unittest.TestCase):
 def episodes_live(job):
     from baton_v12.job_manager import episodes
     return episodes.live_of(job, 'job-a/implementation')
+
+
+class CodexCredentialFaultRetry(unittest.TestCase):
+    """Work 038: a Codex login rejected mid-turn (revoked refresh token) is a
+    CREDENTIAL fault. The owner's one recovery command, `start-phase`, settles
+    the stopped runtime as non-work and launches a new attempt whose
+    preparation re-seeds ONLY the retained home's credential leaf from the
+    CURRENT configured source (00H). Real owners; FIXTURE credentials, the
+    provider and the engine are this module's simulations."""
+
+    REVOKED = (b'{"type":"thread.started","thread_id":"fixture"}\n'
+               b'{"type":"turn.started"}\n'
+               b'{"type":"turn.failed","error":{"message":"Your access token could not be refreshed because your '
+               b'refresh token was revoked. Please log out and sign in again."}}\n')
+
+    def held_fault(self, sweeps=4):
+        from tests.tools import test_owner_phase_start as owner_tests
+        from baton_v12.worker_manager import attempts
+        class Fixture(owner_tests.OwnerPhaseStart, CodexToClaude):
+            turn = CodexToClaude.turn
+            provider = CodexToClaude.provider
+            worker = CodexToClaude.worker
+
+            def bootstrap_document(self):
+                stages = self.submission['jobs'][0]['stages']
+                for stage in stages:
+                    stage['profile_digest'] = self.config['profile_digest']
+                stages[0].update(profile_name='synthetic-codex', profile_digest=self.codex_profile)
+                return super().bootstrap_document()
+
+        case = Fixture('test_standalone_implementation_settlement')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        case.codex_stdout = lambda raw: self.REVOKED
+        from tools import stage_execution
+        original = stage_execution.operations_from
+        class SyntheticSources:
+            # The CURRENT configured source of the fixture subscription.
+            def __call__(self, *args): return case.secret
+            def resolve_file(self, provider, reference): return case.subscription_value
+        def compose(*args, **kwargs):
+            kwargs['credential_provider'] = SyntheticSources()
+            return original(*args, **kwargs)
+        case.enterContext(mock.patch.object(stage_execution, 'operations_from', side_effect=compose))
+        real_engine = type(case.engine).__call__
+        def filtered(engine, argv, **kwargs):
+            if argv[1] == 'ps' and any(str(word).startswith('name=') for word in argv):
+                return engine.answer(stdout='')
+            return real_engine(engine, argv, **kwargs)
+        case.enterContext(mock.patch.object(type(case.engine), '__call__', filtered))
+        case.reconnect()
+        case.drive(case.job, case.ops, 'implementation', 'waiting')
+        attempt = case.only_attempt(case.ops, 'implementation')
+        case.turn(case.control, 'implementation', attempt, case.mounted(case.ops, 'implementation', attempt),
+                  edits={'harness.py': "print('not work')\n"})
+        for _ in range(sweeps):
+            sweep(case.job, case.ops, now=fixtures.NOW)
+        if sweeps:
+            self.assertEqual(model_attribution.assessment_of(case.control, attempt)['outcome'], 'held')
+        return case, attempt
+
+    def stop(self, case, attempt):
+        from baton_v12.worker_manager import attempts
+        case.engine.stopped = True
+        case.worker_of(case.ops, 'implementation').refresh_runtime(dict(episodes_live(case.job), job_id='job-a', stage_id='job-a/implementation', kind='implementation'))
+        self.assertEqual(attempts.attempt_runtime_of(case.control, attempt)['execution_runtime'], 'quiescent')
+        case.ops.close()
+
+    def test_revoked_refresh_is_a_credential_fault_with_its_cause_and_recovery(self):
+        case, attempt = self.held_fault()
+        failure = model_attribution.provider_failure(case.control, attempt)
+        self.assertIsNotNone(failure, 'a Codex turn.failed login rejection must not be an attribution question')
+        self.assertEqual(failure['kind'], 'credential')
+        self.assertIn('refresh token was revoked', failure['detail'])
+        self.assertIn('Provider failure: credential', model_attribution.diagnostic_of(case.control, attempt))
+        self.stop(case, attempt)
+        actions = ProviderFailureRetry.decided(self, case)
+        self.assertEqual([one['command'] for one in actions],
+                         ['manager start-phase --instance <instance> --job job-a --phase implementation --operation <stable-operation-id>'])
+        self.assertIn('provider failure: credential', actions[0]['reason'])
+        self.assertIn('re-seeds the retained provider credential from the current source and retries the phase', actions[0]['reason'])
+
+    def test_start_is_refused_while_the_faulted_runtime_might_execute(self):
+        from baton_v12.contracts import ContractRefusal
+        case, attempt = self.held_fault(sweeps=0)
+        self.assertEqual((model_attribution.provider_failure(case.control, attempt) or {}).get('kind'), 'credential')
+        case.ops.close()
+        from baton_v12.worker_manager import attempts
+        launches = len(case.engine.starts)
+        self.assertEqual(attempts.attempt_runtime_of(case.control, attempt)['execution_runtime'], 'running')
+        with self.assertRaises(ContractRefusal) as refused:
+            case.select('implementation', 'reseed-while-running')
+        self.assertIn("runtime is 'running'", refused.exception.message)
+        self.assertEqual(len(case.engine.starts), launches)
+        self.assertEqual(len(case.engine.starts), launches)
+
+    def test_retry_reseeds_only_the_credential_keeps_context_and_replays(self):
+        from baton_v12.contracts import ContractRefusal
+        case, attempt = self.held_fault()
+        first = model_attribution.selection_of(case.control, attempt)['delivery']
+        home = provider_home.location(case.config['provider_home_root'], first['home_identity']) / 'home'
+        auth = home / 'codex/auth.json'
+        self.assertTrue(auth.read_bytes() == case.subscription_value, 'first fixture credential mismatch (masked)')
+        conversation = home / 'codex/sessions/rollout-fixture.jsonl'
+        conversation.parent.mkdir(parents=True, exist_ok=True)
+        conversation.write_bytes(b'SYNTHETIC CONVERSATION STATE\n')
+        self.stop(case, attempt)
+        # The owner re-logged: the configured source now holds a new value.
+        rotated = b'SYNTHETIC RE-LOGGED SUBSCRIPTION FILE\n'
+        case.subscription_value = rotated
+        launches = len(case.engine.starts)
+        try:
+            selected = case.select('implementation', 'reseed-after-credential-fault')
+        except ContractRefusal as refused:
+            self.fail('start-phase after a credential fault was refused: ' + refused.message)
+        self.assertNotEqual(selected['attempt_id'], attempt)
+        self.assertEqual(case.select('implementation', 'reseed-after-credential-fault'), selected)
+        case.reconnect()
+        case.drive(case.job, case.ops, 'implementation', 'waiting')
+        self.assertEqual(len(case.engine.starts), launches + 1)
+        fresh = selected['attempt_id']
+        later = model_attribution.selection_of(case.control, fresh)['delivery']
+        self.assertEqual(later['home_identity'], first['home_identity'])
+        case.codex_stdout = lambda raw: raw
+        calls = len(case.invocations)
+        # The provider fixture asserts the launch received the re-logged value.
+        self.assertEqual(case.turn(case.control, 'implementation', fresh, case.mounted(case.ops, 'implementation', fresh),
+                                   edits={'harness.py': "print('retried')\n"}), 0)
+        self.assertGreater(len(case.invocations), calls)
+        self.assertTrue(auth.read_bytes() == rotated, 're-seeded fixture credential mismatch (masked)')
+        self.assertEqual(auth.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(conversation.read_bytes(), b'SYNTHETIC CONVERSATION STATE\n')
+        self.assertIsNone(model_attribution.provider_failure(case.control, fresh))

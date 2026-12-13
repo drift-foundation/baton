@@ -55,19 +55,48 @@ ACCEPTABLE_CAUSES = ("model-attribution-incomplete", "model-attribution-missing"
 ACCEPTED_OUTCOME = "owner-accepted-unconfirmed"
 # Work 033: a provider that refused for its usage or rate limit did no work either.
 _LIMIT = ("usage limit", "rate limit", "rate_limit", "limit reached", "429", "quota")
-_AUTHENTICATION = ("authenticate", "authentication", "oauth", "unauthorized", "401", "invalid api key", "token revoked")
+_AUTHENTICATION = ("authenticate", "authentication", "oauth", "unauthorized", "401", "invalid api key", "token revoked",
+                   # Work 038: Codex's revoked-refresh terminal and its 401 refresh status.
+                   "refresh token", "token_revoke", "access token could not be refreshed", "sign in again", "log out")
+# Work 038: a provider that rejected its login is a CREDENTIAL fault, not an
+# attribution question. Its recovery is a new attempt, whose launch re-seeds
+# only the retained home's credential leaf from the CURRENT configured source.
+CREDENTIAL = "credential"
+
+
+def _kind(text):
+    lowered = text.lower()
+    return (CREDENTIAL if any(word in lowered for word in _AUTHENTICATION)
+            else "limit" if any(word in lowered for word in _LIMIT) else "error")
+
+
+def _terminal(value, provider):
+    """The provider-authored failure text of one terminal stream record, or None."""
+    if type(value) is not dict:
+        return None
+    if provider == "codex":
+        # Codex 0.169 ends a failed turn with `turn.failed` carrying `error.message`.
+        error = value.get("error")
+        if value.get("type") == "turn.failed" and type(error) is dict and type(error.get("message")) is str:
+            return error["message"]
+        return None
+    if value.get("type") == "result" and value.get("is_error") is True:
+        return str(value.get("result") or value.get("subtype") or "")
+    return None
 
 
 def provider_failure(control, attempt):
     """The provider invocation's own failure, read from its retained terminal.
 
-    A turn whose terminal says `is_error: true` did not do the work; holding
-    it as an attribution question hides the real cause. Read-only and derived:
-    the frozen assessment is never rewritten.
+    A turn whose terminal says `is_error: true` (Claude) or `turn.failed`
+    (Codex, Work 038) did not do the work; holding it as an attribution
+    question hides the real cause. Read-only and derived: the frozen
+    assessment is never rewritten.
     """
     selected = selection_of(control, attempt)
-    if selected is None or selected["delivery"]["contract"]["selection"]["provider"] == "codex":
+    if selected is None:
         return None
+    provider = selected["delivery"]["contract"]["selection"]["provider"]
     raw = attempt_logs.complete_record(attempt_logs.AttemptLogs(root=selected["logs_root"], attempt_id=attempt),
                                        "provider.stdout", limit=attribution.MAX_OUTPUT)
     if type(raw) is not bytes:
@@ -78,11 +107,10 @@ def provider_failure(control, attempt):
             value = json.loads(line)
         except (ValueError, UnicodeError, RecursionError):
             continue
-        if type(value) is dict and value.get("type") == "result" and value.get("is_error") is True:
-            text = str(value.get("result") or value.get("subtype") or "")
-            kind = ("authentication" if any(word in text.lower() for word in _AUTHENTICATION)
-                    else "limit" if any(word in text.lower() for word in _LIMIT) else "error")
-            return {"kind": kind, "detail": text[:200]}
+        text = _terminal(value, provider)
+        if text is not None:
+            from ..fault_detail import safe_detail
+            return {"kind": _kind(text), "detail": safe_detail(text)[:200]}
     return None
 
 
