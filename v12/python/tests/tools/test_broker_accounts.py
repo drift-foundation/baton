@@ -1,0 +1,267 @@
+"""Job 03D broker-accounts over fixture roots, fake CLIs and fake refreshers only.
+
+Never reads a real home or credential file, never contacts a provider.
+"""
+import base64
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from unittest import mock
+
+from tools import broker_accounts, credential_broker
+
+T0 = 1800000000
+SECRET = "SECRET-token-value"
+FAKE_CLI = """#!/bin/sh
+home="$(printenv $VAR)"
+printf '%s|%s|%s|%s\\n' "$0 $*" "$VAR" "$home" "$(ls -A "$home")" >> "$LOG"
+[ -n "$FAIL" ] && exit 3
+[ -n "$NEWDOC" ] && cp "$NEWDOC" "$home/$FILE" && chmod 0644 "$home/$FILE"
+exit 0
+"""
+
+
+def jwt(claims):
+    body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return f"h.{body}.s"
+
+
+def claude_doc(expires):
+    return {"claudeAiOauth": {"accessToken": SECRET + "-a", "refreshToken": SECRET + "-r",
+                              "expiresAt": int(expires * 1000), "scopes": ["user:inference"]}}
+
+
+def codex_doc(exp, refreshed):
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(refreshed))
+    return {"tokens": {"access_token": jwt({"exp": int(exp)}), "refresh_token": SECRET + "-r",
+                       "id_token": jwt({"exp": int(exp)}), "account_id": "acct"}, "last_refresh": stamp}
+
+
+class FakeRefresher:
+    def __init__(self, delay=0):
+        self.calls = []
+        self.delay = delay
+
+    def __call__(self, *, token_endpoint, client_id, refresh_token):
+        self.calls.append((token_endpoint, client_id))
+        time.sleep(self.delay)
+        return {"access_token": jwt({"exp": T0 + 864000}), "refresh_token": "rot-" + SECRET, "expires_in": 28800,
+                "id_token": jwt({"exp": T0 + 864000})}
+
+
+class BrokerAccountsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="broker-accounts-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.root = self.tmp / "root"
+        self.root.mkdir()
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.log = self.tmp / "cli.log"
+        for name in ("claude", "codex"):
+            path = self.bin / name
+            path.write_text(FAKE_CLI)
+            path.chmod(0o755)
+        self.clock = lambda: float(T0)
+
+    def account(self, name, document=None):
+        directory = self.root / name
+        directory.mkdir(mode=0o700)
+        directory.chmod(0o700)
+        if document is not None:
+            path = directory / broker_accounts.PROVIDERS[name.split("-")[0]]["file"]
+            path.write_text(json.dumps(document))
+            path.chmod(0o600)
+            return path
+        return directory
+
+    def run_tool(self, *argv, env=None, **kwargs):
+        out = io.StringIO()
+        environment = {"BATON_BROKER_ROOT": str(self.root), "PATH": f"{self.bin}:/usr/bin:/bin", "LOG": str(self.log)}
+        environment.update(env or {})
+        with mock.patch.dict(os.environ, environment), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = broker_accounts.main(list(argv), clock=self.clock, **kwargs)
+        text = out.getvalue()
+        self.assertNotIn(SECRET, text)
+        return code, text
+
+    def cli_calls(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def test_status_launches_nothing_and_reports_timing(self):
+        self.account("claude-a", claude_doc(T0 + 3600))
+        self.account("codex-b", codex_doc(T0 + 864000, T0 - 60))
+        self.account("claude-missing")
+        (self.root / "other-dir").mkdir()
+        with mock.patch("subprocess.call", side_effect=AssertionError("launched")), \
+                mock.patch("subprocess.Popen", side_effect=AssertionError("launched")):
+            code, text = self.run_tool("status", env={"FILE": ".credentials.json"})
+        self.assertEqual(code, 0)
+        self.assertEqual(self.cli_calls(), [])
+        self.assertIn("(3 accounts)", text)
+        self.assertIn("[claude-a]", text)
+        self.assertIn("access expires in", text)
+        self.assertIn("since last refresh", text)
+        self.assertIn("marker no; modes ok yes", text)
+        self.assertIn("[claude-missing] credential unavailable; marker no; modes ok no; needs login: source missing", text)
+        self.assertNotIn("other-dir", text)
+
+    def test_refresh_touches_only_expired_account(self):
+        expired = self.account("claude-old", claude_doc(T0 + 60))
+        fresh = self.account("claude-new", claude_doc(T0 + 86400))
+        fresh_codex = self.account("codex-new", codex_doc(T0 + 864000, T0 - 60))
+        before = fresh.read_bytes(), fresh_codex.read_bytes()
+        refresher = FakeRefresher()
+        code, text = self.run_tool("refresh", "--claude-endpoint", "https://fixture.invalid/t", refresher=refresher)
+        self.assertEqual(code, 0, text)
+        self.assertEqual(refresher.calls, [("https://fixture.invalid/t", broker_accounts.PROVIDERS["claude"]["client_id"])])
+        self.assertEqual((fresh.read_bytes(), fresh_codex.read_bytes()), before)
+        self.assertFalse(os.path.exists(str(fresh) + ".broker-lock"))
+        rotated = json.loads(expired.read_text())["claudeAiOauth"]
+        self.assertEqual(rotated["refreshToken"], "rot-" + SECRET)
+        self.assertEqual(expired.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(os.path.exists(str(expired) + ".broker-inflight"))
+        self.assertIn("[claude-old] refreshed", text)
+        # Rerun: nothing left to do.
+        code, text = self.run_tool("refresh", refresher=refresher)
+        self.assertEqual(len(refresher.calls), 1)
+        self.assertIn("nothing changed", text)
+
+    def test_stale_codex_last_refresh_is_refreshed(self):
+        source = self.account("codex-old", codex_doc(T0 + 864000, T0 - 8 * 86400))
+        refresher = FakeRefresher()
+        code, text = self.run_tool("refresh", refresher=refresher)
+        self.assertEqual(code, 0, text)
+        self.assertEqual(refresher.calls[0][1], broker_accounts.PROVIDERS["codex"]["client_id"])
+        self.assertEqual(json.loads(source.read_text())["tokens"]["refresh_token"], "rot-" + SECRET)
+
+    def test_refresh_skips_marked_and_records_invalid_grant(self):
+        marked = self.account("claude-marked", claude_doc(T0 + 60))
+        Path(str(marked) + ".broker-inflight").touch()
+        rejected = self.account("codex-rejected", codex_doc(T0 + 60, T0))
+        def opener(request, timeout):
+            raise urllib.error.HTTPError(request.full_url, 400, "Bad", {}, io.BytesIO(b'{"error":"invalid_grant"}'))
+        with mock.patch("urllib.request.urlopen", opener):
+            code, text = self.run_tool("refresh")
+        self.assertEqual(code, 1)
+        self.assertIn("[claude-marked] skipped: needs login", text)
+        self.assertTrue(os.path.exists(str(rejected) + ".broker-relogin"))
+        code, text = self.run_tool("status")
+        self.assertIn("needs login: refresh refused with invalid_grant", text)
+
+    def login_env(self, provider, document):
+        path = self.tmp / f"newdoc-{provider}-{len(list(self.tmp.iterdir()))}"
+        path.write_text(document if isinstance(document, str) else json.dumps(document))
+        var, name = ("CLAUDE_CONFIG_DIR", ".credentials.json") if provider == "claude" else ("CODEX_HOME", "auth.json")
+        return {"VAR": var, "FILE": name, "NEWDOC": str(path)}
+
+    def new_claude(self):
+        return dict(claude_doc(T0 + 86400), claudeAiOauth=dict(claude_doc(T0 + 86400)["claudeAiOauth"], refreshToken="new-" + SECRET))
+
+    def test_login_runs_exact_argv_in_empty_staging_only_where_needed(self):
+        self.account("claude-ok", claude_doc(T0 + 86400))
+        missing = self.account("claude-gone")
+        marked = self.account("codex-marked", codex_doc(T0 + 864000, T0))
+        Path(str(marked) + ".broker-inflight").touch()
+        Path(str(marked) + ".broker-relogin").touch()
+        missing.chmod(0o755)
+        code, text = self.run_tool("login", "claude-gone", "claude-ok", env=self.login_env("claude", self.new_claude()))
+        self.assertEqual(code, 0, text)
+        fresh_codex = dict(codex_doc(T0 + 864000, T0), tokens=dict(codex_doc(T0 + 864000, T0)["tokens"], refresh_token="new-" + SECRET))
+        code, text = self.run_tool("login", "codex-marked", env=self.login_env("codex", fresh_codex))
+        self.assertEqual(code, 0, text)
+        calls = [line.split("|") for line in self.cli_calls()]
+        self.assertEqual([(one[0], one[1]) for one in calls], [
+            (f"{self.bin}/claude auth login", "CLAUDE_CONFIG_DIR"), (f"{self.bin}/codex login --device-auth", "CODEX_HOME")])
+        for _, _, home, listing in calls:
+            # A fresh, empty staging directory: never the account directory or the old source.
+            self.assertEqual(listing, "")
+            self.assertTrue(Path(home).name.startswith(".login-"))
+            self.assertFalse(Path(home).exists())
+        self.assertEqual(missing.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((missing / ".credentials.json").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(marked.read_text())["tokens"]["refresh_token"], "new-" + SECRET)
+        self.assertEqual(marked.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(os.path.exists(str(marked) + ".broker-inflight"))
+        self.assertFalse(os.path.exists(str(marked) + ".broker-relogin"))
+        code, text = self.run_tool("login", env=self.login_env("claude", self.new_claude()))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.cli_calls()), 2)
+        self.assertIn("nothing changed", text)
+
+    def assert_kept(self, source, before, text):
+        self.assertIn("markers kept", text)
+        self.assertEqual(source.read_bytes(), before)
+        self.assertTrue(Path(str(source) + ".broker-inflight").exists())
+        self.assertTrue(Path(str(source) + ".broker-relogin").exists())
+        self.assertEqual([one for one in self.root.iterdir() if one.name.startswith(".login-")], [])
+
+    def test_failed_old_or_malformed_login_keeps_markers_and_source(self):
+        source = self.account("claude-m", claude_doc(T0 + 86400))
+        Path(str(source) + ".broker-inflight").touch()
+        Path(str(source) + ".broker-relogin").touch()
+        before = source.read_bytes()
+        cases = [dict(self.login_env("claude", self.new_claude()), FAIL="1"),
+                 self.login_env("claude", claude_doc(T0 + 99999)),  # exit 0, rewrites the OLD login
+                 self.login_env("claude", "{not json"),
+                 self.login_env("claude", {"claudeAiOauth": {"accessToken": "x"}}),
+                 {"VAR": "CLAUDE_CONFIG_DIR", "FILE": ".credentials.json"}]  # exit 0, writes nothing
+        for env in cases:
+            code, text = self.run_tool("login", env=env)
+            self.assertEqual(code, 1, text)
+            self.assert_kept(source, before, text)
+        code, text = self.run_tool("login", env=self.login_env("claude", self.new_claude()))
+        self.assertEqual(code, 0, text)
+        self.assertFalse(Path(str(source) + ".broker-inflight").exists())
+        self.assertFalse(Path(str(source) + ".broker-relogin").exists())
+
+    def test_force_relogs_one_healthy_account(self):
+        self.account("claude-h", claude_doc(T0 + 86400))
+        self.account("claude-other", claude_doc(T0 + 86400))
+        code, text = self.run_tool("login", "--force", "claude-h", env=self.login_env("claude", self.new_claude()))
+        self.assertEqual(code, 0, text)
+        self.assertEqual(len(self.cli_calls()), 1)
+        self.assertIn("[claude-other] healthy", text)
+
+    def test_env_root_honoured_and_roots_independent(self):
+        other = self.tmp / "other-root"
+        other.mkdir()
+        (other / "claude-x").mkdir(mode=0o700)
+        self.account("claude-here", claude_doc(T0 + 86400))
+        code, text = self.run_tool("status", env={"BATON_BROKER_ROOT": str(other)})
+        self.assertIn(f"broker root: {other} (1 accounts)", text)
+        self.assertIn("[claude-x]", text)
+        self.assertNotIn("claude-here", text)
+        code, text = self.run_tool("--root", str(self.root), "status", env={"BATON_BROKER_ROOT": str(other)})
+        self.assertIn("[claude-here]", text)
+
+    def test_same_root_instances_serialize_through_broker_lock(self):
+        source = self.account("claude-race", claude_doc(T0 + 60))
+        refresher = FakeRefresher(delay=0.3)
+        clock = mock.Mock(side_effect=lambda: float(T0))
+        results = []
+        def one():
+            results.append(broker_accounts.cmd_refresh(
+                broker_accounts.accounts_at(self.root, []), mock.Mock(claude_endpoint=None, claude_client_id=None),
+                T0, refresher=refresher, clock=clock))
+        with contextlib.redirect_stdout(io.StringIO()):
+            threads = [threading.Thread(target=one) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(len(refresher.calls), 1)
+        self.assertEqual(results, [0, 0])
+        self.assertEqual(json.loads(source.read_text())["claudeAiOauth"]["refreshToken"], "rot-" + SECRET)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -503,6 +503,10 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     # provider, network or shared resource. The tests.tools package assigns
     # this module to tools-pure.
     "tests.tools.test_provider_checks",
+    # 03D broker-accounts over fixture roots, fake CLIs and fake refreshers;
+    # no engine, provider, network or shared resource. The tests.tools
+    # package assigns this module to tools-pure.
+    "tests.tools.test_broker_accounts",
     "tests.tools.test_terminal_job_archive",
     "tests.tools.test_live_ab",
     "tests.tools.test_managed_integration",

@@ -40,6 +40,12 @@ provider-checks $PROVIDER_CHECKS_CONFIG="":
 	set -euo pipefail
 	exec python3 "{{justfile_directory()}}/python/tools/provider_checks.py"
 
+# Broker account sources: status | refresh | login [ACCOUNT...]; root from BATON_BROKER_ROOT or --root.
+broker-accounts +ARGS:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	exec python3 "{{justfile_directory()}}/python/tools/broker_accounts.py" {{ARGS}}
+
 # Run every required test with accounting; LOG defaults to disk-backed work/scratch/test-all/.
 test LOG='' JOBS='':
 	#!/usr/bin/env bash
