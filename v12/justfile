@@ -34,6 +34,12 @@ promote timestamp:
 	mv -Tf -- "$tmp/current" "$root/current"
 	printf '%s -> %s\n' "$root/current" "$stamp"
 
+# Check saved login and one live request for every user-configured provider account.
+provider-checks $PROVIDER_CHECKS_CONFIG="":
+	#!/usr/bin/env bash
+	set -euo pipefail
+	exec python3 "{{justfile_directory()}}/python/tools/provider_checks.py"
+
 # Run every required test with accounting; LOG defaults to disk-backed work/scratch/test-all/.
 test LOG='' JOBS='':
 	#!/usr/bin/env bash

@@ -498,6 +498,11 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     # network or shared resource. The tests.tools package assigns this
     # module to tools-pure.
     "tests.tools.test_row_blink",
+    # The ported v11 host provider-checks tool over fake provider CLIs and
+    # fixture homes in case-owned temporary directories; no engine, live
+    # provider, network or shared resource. The tests.tools package assigns
+    # this module to tools-pure.
+    "tests.tools.test_provider_checks",
     "tests.tools.test_terminal_job_archive",
     "tests.tools.test_live_ab",
     "tests.tools.test_managed_integration",
