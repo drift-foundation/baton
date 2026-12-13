@@ -1000,3 +1000,157 @@ class AddingOrRemovingASubscription(ServingCase):
         self.assertEqual(removed.code, 0, removed.said)
         self.assertEqual([one["worker_id"] for one in self.configuration()["workers"]], ["impl-a", "review-b"])
         self.started()  # and the manager starts over the smaller pool
+
+    # W02X (owner choice A): only LIVE Jobs and unreleased allocations pin a
+    # worker. A terminal Job keeps naming its producer in its records and
+    # binding, and no longer blocks that producer's removal.
+    def two_implementers(self):
+        self.instance()
+        workers = [self.subscribed("impl-a", "implementation", "baton.impl-a"), self.subscribed("review-a", "review", "baton.reviewer"),
+                   self.subscribed("impl-b", "implementation", "baton.impl-b", reference="claude-aggati")]
+        self.configured(workers)
+        self.register_creation_project()
+        code, said = self.created(task="history", statement="A Job produced by impl-b.", implementation_worker="impl-b")
+        self.assertEqual(code, 0, said)
+        job_id = json.loads(said)["job_id"]
+        jobs, control = self.started()
+        self.assertEqual(self.bindings()[job_id]["source_worker_id"], "impl-b")
+        return job_id, jobs, control
+
+    def owner(self, *argv):
+        from tools import instance
+
+        out = io.StringIO()
+        selector = instance.layout(self.state)["instance"]
+        self.assertEqual(job_manager.main([*argv[:1], "--instance", selector, *argv[1:]], stream=out), 0, out.getvalue())
+        return json.loads(out.getvalue())
+
+    def closed(self, job_id):
+        """The Job made terminal through the owner's own commands (take manual control, close)."""
+        from baton_v12.authority import Authority
+        from tools import instance
+        from tools.manual_job import _owner_actor
+
+        selector = instance.layout(self.state)["instance"]
+        actor = _owner_actor(instance.read(selector), selector)
+        with Authority.open(self.owned["authority_store"]) as authority:
+            authority.grant_capability(actor["participant"], "close", scope=authority.project_work(self.bindings()[job_id]["job_work_id"])["scope"])
+        self.owner("take-manual-control", "--job", job_id, "--operation", "take-" + job_id)
+        return self.owner("close-job", "--job", job_id, "--operation", "close-" + job_id, "--comment", "Settled elsewhere.")
+
+    def without(self, worker_id, **changes):
+        document = dict(self.install_document(), pool_generation=2, **changes)
+        return dict(document, workers=[w for w in document["workers"] if w["worker_id"] != worker_id])
+
+    def test_an_implementer_used_only_by_terminal_jobs_is_removed_and_its_history_kept(self):
+        from baton_v12.job_manager import submission
+        from tools import job_viewer
+
+        job_id, jobs, control = self.two_implementers()
+        receipt = self.closed(job_id)
+        self.assertIn(job_id, [one["job_id"] for one in self.install_document()["jobs"] if one["source_worker_id"] == "impl-b"])
+        stages = submission.stages_of(jobs, job_id)
+        removed = self.attempt(self.inputs(self.without("impl-b")))
+        self.assertEqual(removed.check, 0, removed.checked)
+        self.assertEqual(removed.code, 0, removed.said)
+        self.assertEqual([one["worker_id"] for one in self.configuration()["workers"]], ["impl-a", "review-a"])
+        # THE HISTORY STAYS: the binding still names its producer, the stages are unchanged.
+        self.assertEqual(self.bindings()[job_id]["source_worker_id"], "impl-b")
+        jobs, control = self.started()
+        self.assertEqual(submission.stages_of(jobs, job_id), stages)
+        # AND STATUS (the operator's observed form), THE VIEWER AND
+        # ARCHIVE/RESTORE STILL RENDER IT.
+        document = self.observed_status()
+        job = next(one for one in document["jobs"] if one["job_id"] == job_id)
+        self.assertEqual(job["owner_closure"], receipt)
+        out = io.StringIO()
+        job_viewer.main(["--job", job_id], source=lambda: document, stream=out)
+        self.assertIn("CLOSED", out.getvalue())
+        self.owner("archive-job", "--job", job_id, "--operation", "archive-" + job_id)
+        self.assertTrue(next(one for one in self.observed_status()["jobs"] if one["job_id"] == job_id)["archived"])
+        self.owner("restore-job", "--job", job_id, "--operation", "restore-" + job_id)
+        self.assertFalse(next(one for one in self.observed_status()["jobs"] if one["job_id"] == job_id)["archived"])
+
+    def observed_status(self):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {stage_execution.CONFIG_ENV: os.path.join(self.state, "deployment.json")}):
+            self.assertEqual(job_manager.main(["--store", self.owned["job_store"], "--incarnation", "status",
+                "--authority-uuid", self.owned["authority_uuid"], "status", "--control", self.owned["control_store"],
+                "--observe", "tools.stage_execution:observing_factory"], stream=out), 0)
+        return json.loads(out.getvalue())
+
+    def test_a_new_job_after_removal_never_inherits_the_removed_producer(self):
+        """02X review round 1: with no `implementation_worker`, a creation
+        derived its producer from the FIRST install Job -- here the terminal
+        one naming the removed `impl-b`."""
+        job_id, _jobs, _control = self.two_implementers()
+        self.assertEqual(self.install_document()["jobs"][0]["job_id"], job_id)
+        self.closed(job_id)
+        removed = self.attempt(self.inputs(self.without("impl-b")))
+        self.assertEqual(removed.code, 0, removed.said)
+        kept = Path(self.state, "install-inputs.json").read_bytes()
+        try:
+            code, said = self.created(task="after-removal", statement="A Job created after impl-b left.")
+        except bootstrap.BootstrapRefusal as refusal:
+            code, said = 2, str(refusal)
+        if code != 0:  # a refused creation leaves no published install entry behind
+            self.assertEqual(Path(self.state, "install-inputs.json").read_bytes(), kept, said)
+        self.assertEqual(code, 0, said)
+        created = json.loads(said)["job_id"]
+        self.assertEqual(self.bindings()[created]["source_worker_id"], "impl-a")
+        self.assertEqual(self.bindings()[job_id]["source_worker_id"], "impl-b")
+        self.assertEqual(self.attempt(self.inputs(dict(self.install_document(), pool_generation=3))).check, 0)
+
+    def test_a_live_job_still_pins_its_implementer_by_name(self):
+        job_id, _jobs, _control = self.two_implementers()
+        configuration = Path(self.state, "deployment.json").read_bytes()
+        refused = self.attempt(self.inputs(self.without("impl-b")))
+        self.assertEqual(refused.code, 2, refused.said)
+        self.assertEqual(refused.check, 2, refused.checked)
+        for text in (refused.said, refused.checked):
+            self.assertIn("'impl-b'", text)
+            self.assertIn(job_id, text)
+            self.assertIn("the Job is not terminal", text)
+        self.assertEqual(Path(self.state, "deployment.json").read_bytes(), configuration)
+        # AND THE MANAGER REFUSES A CONFIGURATION THAT STRANDS IT ANYWAY.
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import JobStore
+        held = dict(json.loads(configuration), workers=[w for w in json.loads(configuration)["workers"] if w["worker_id"] != "impl-b"])
+        with JobStore.open_readonly(self.owned["job_store"], authority_uuid=self.owned["authority_uuid"], incarnation="reader",
+                                    clock=job_manager._utc_clock()) as jobs, \
+                ControlStore.open_readonly(self.owned["control_store"], incarnation="reader", clock=job_manager._utc_clock()) as control:
+            with self.assertRaisesRegex(ContractRefusal, "not terminal"):
+                stage_execution.operations_from(held, jobs, control, checkout=self.checkout, checkpoint_profile=self.profile)
+
+    def test_a_recomposition_whose_live_stage_needs_the_old_profile_is_refused_before_anything_changes(self):
+        from baton_v12.job_manager import scheduler, submission
+        from baton_v12.job_manager.store import job_signature
+
+        self.instance()
+        workers = [self.subscribed("impl-a", "implementation", "baton.impl-a"), self.subscribed("review-a", "review", "baton.reviewer"),
+                   self.subscribed("review-b", "review", "baton.reviewer-b", reference="claude-aggati")]
+        self.configured(workers)
+        self.register_creation_project()
+        code, said = self.created(task="recomposed", statement="A Job whose review is bound.")
+        self.assertEqual(code, 0, said)
+        jobs, _ = self.started()
+        job_id = json.loads(said)["job_id"]
+        stage = next(one for one in submission.stages_of(jobs, job_id) if one["kind"] == "review")
+        pinned = next(one for one in scheduler.pool_workers(jobs) if one["worker_id"] == "review-b")
+        jobs.transact("fixture.bind:" + job_id, "fixture.bind", job_signature("fixture.bind", {"job_id": job_id}),
+                      lambda connection: scheduler.bind_role(connection, stage, pinned, jobs._now()) or {})
+        recomposed = self.subscribed("review-b", "review", "baton.reviewer-b", reference="claude-aggati", cpu_millis=1000, memory_bytes=2 * 1024**3)
+        self.assertNotEqual(recomposed["deployment"]["profile_name"], pinned["profile_name"])
+        document = dict(self.install_document(), pool_generation=2)
+        document["workers"] = [recomposed if w["worker_id"] == "review-b" else w for w in document["workers"]]
+        configuration = Path(self.state, "deployment.json").read_bytes()
+        kept = Path(self.state, "install-inputs.json").read_bytes()
+        refused = self.attempt(self.inputs(document))
+        self.assertEqual(refused.check, 2, refused.checked)
+        self.assertEqual(refused.code, 2, refused.said)
+        for text in (refused.said, refused.checked):
+            self.assertIn("'review-b' cannot be recomposed", text)
+            self.assertIn(job_id + "/review", text)
+            self.assertIn(pinned["profile_name"], text)
+        self.assertEqual(Path(self.state, "deployment.json").read_bytes(), configuration)
+        self.assertEqual(Path(self.state, "install-inputs.json").read_bytes(), kept)

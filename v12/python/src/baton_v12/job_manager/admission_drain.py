@@ -326,38 +326,46 @@ def reopen_worker(store, owner, *, operation_id, worker_id):
     return _worker_change(store, owner, operation_id=operation_id, worker_id=worker_id, action="reopen")
 
 
-def outstanding_bindings(store, worker_id=None):
+def job_terminal(store, job_id):
+    """W02X: whether this store records a final owner disposition for the Job.
+
+    Terminal is exactly one of the three committed receipts: owner closure,
+    successful done, or a declined integration. A Job with none of them is
+    live, including one this store has never recorded at all.
+    """
     from . import owner_closure, job_integration, successful_done
+    return (owner_closure.receipt_in(store._connection, job_id) is not None
+            or successful_done.receipt_of(store, job_id) is not None
+            or job_integration.declined_of(store, job_id) is not None)
+
+
+def outstanding_bindings(store, worker_id=None):
     rows = read_rows(store._connection, 'role_assignments', order=('job_id', 'role')).fetchall()
     result = []
     for row in rows:
         if worker_id is not None and row["worker_id"] != worker_id:
             continue
-        if (owner_closure.receipt_in(store._connection, row["job_id"]) is not None
-                or successful_done.receipt_of(store, row["job_id"]) is not None
-                or job_integration.declined_of(store, row["job_id"]) is not None):
+        if job_terminal(store, row["job_id"]):
             continue
         result.append(dict(row))
     return result
 
 
-def validate_pool(store, pool, principals):
-    """Pure own-store checks, called inside the activation transaction."""
-    from . import scheduler, submission, profile_choices
-    from .stage_roles import assignment_role
+def _covered(pool, stage, worker, *, allocation=False):
+    from . import scheduler, profile_choices
+    change = pool.get("stage_image_upgrades", {}).get(stage["stage_id"], {})
+    applicable = change.get("kind") == stage["kind"] and ("worker_ids" in change or
+        (change.get("original_name"), change.get("original_digest")) == (stage["profile_name"], stage["profile_digest"]))
+    if allocation and not applicable:
+        return False
+    return (scheduler.upgrade_allows(change, worker["worker_id"], worker["profile_name"], worker["profile_digest"])
+            and profile_choices.matches(scheduler.effective_stage(stage, pool), worker["profile_name"], worker["profile_digest"]))
 
-    def covered(stage, worker, *, allocation=False):
-        change = pool.get("stage_image_upgrades", {}).get(stage["stage_id"], {})
-        applicable = change.get("kind") == stage["kind"] and ("worker_ids" in change or
-            (change.get("original_name"), change.get("original_digest")) == (stage["profile_name"], stage["profile_digest"]))
-        if allocation and not applicable:
-            return False
-        return (scheduler.upgrade_allows(change, worker["worker_id"], worker["profile_name"], worker["profile_digest"])
-                and profile_choices.matches(scheduler.effective_stage(stage, pool), worker["profile_name"], worker["profile_digest"]))
-    proposed = {w["worker_id"]: dict(w, canonical_principal=principals[w["participant"]]) for w in pool["workers"]}
-    for worker_id in proposed:
-        if worker_state(store, worker_id)["retired"]:
-            _refuse("proposed pool contains retired worker " + worker_id)
+
+def _pins(store):
+    """Every live pin: (retained worker row, blocker, its stages, is-allocation)."""
+    from . import scheduler, submission
+    from .stage_roles import assignment_role
     required = []
     for binding in outstanding_bindings(store):
         rows = store._connection.execute("SELECT * FROM pool_workers WHERE worker_id=? AND participant=? AND canonical_principal=? ORDER BY generation DESC LIMIT 1",
@@ -371,11 +379,38 @@ def validate_pool(store, pool, principals):
             old = next(w for w in scheduler.pool_workers(store, allocation["generation"]) if w["worker_id"] == allocation["worker_id"])
             stages = [stage for stage in submission.stage_rows(store) if stage["stage_id"] == allocation["stage_id"]]
             required.append((old, allocation["assignment_id"], stages, True))
-    for old, blocker, stages, allocation in required:
+    return required
+
+
+def _profile_strands(pool, old, new, stages, allocation):
+    return (any(new[key] != old[key] for key in ("profile_name", "profile_digest"))
+            and (not stages or not all(_covered(pool, stage, new, allocation=allocation) for stage in stages)))
+
+
+def recomposed_pins(store, pool):
+    """W02X: pins a re-composed worker's new runtime profile would strand, READ-ONLY.
+
+    `pool` names `workers` (each `worker_id`, `profile_name`, `profile_digest`)
+    and optional `stage_image_upgrades`. Answers sorted `(worker_id, blocker)`
+    pairs for every live pin whose worker stays in `pool` under another profile
+    its stages cannot run; the same rule `validate_pool` refuses at activation.
+    """
+    proposed = {w["worker_id"]: w for w in pool["workers"]}
+    return sorted({(old["worker_id"], blocker) for old, blocker, stages, allocation in _pins(store)
+                   if old["worker_id"] in proposed and _profile_strands(pool, old, proposed[old["worker_id"]], stages, allocation)})
+
+
+def validate_pool(store, pool, principals):
+    """Pure own-store checks, called inside the activation transaction."""
+    proposed = {w["worker_id"]: dict(w, canonical_principal=principals[w["participant"]]) for w in pool["workers"]}
+    for worker_id in proposed:
+        if worker_state(store, worker_id)["retired"]:
+            _refuse("proposed pool contains retired worker " + worker_id)
+    for old, blocker, stages, allocation in _pins(store):
         new = proposed.get(old["worker_id"])
         incompatible = new is None or any(new[key] != old[key] for key in ("participant", "canonical_principal", "lane")) or not set(json.loads(old["eligible_kinds"])) <= set(new["eligible_kinds"])
-        if not incompatible and any(new[key] != old[key] for key in ("profile_name", "profile_digest")):
-            incompatible = not stages or not all(covered(stage, new, allocation=allocation) for stage in stages)
+        if not incompatible:
+            incompatible = _profile_strands(pool, old, new, stages, allocation)
         if incompatible:
             _refuse("pool would strand worker " + old["worker_id"] + " bound to " + blocker + "; wait or explicitly reassign after settlement")
 

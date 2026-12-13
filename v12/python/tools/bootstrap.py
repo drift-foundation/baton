@@ -590,11 +590,17 @@ def held(document):
     bound = [job["job_id"] for job in jobs_of(document)]
     if len(set(bound)) != len(bound):
         faults.append("every job_id is distinct; these are " + repr(bound))
-    for job in jobs_of(document):
-        if job["source_worker_id"] not in producing:
+    # W02X: A TERMINAL JOB DOES NOT PIN ITS PRODUCER. Its history keeps the
+    # worker id; only a live Job naming an unconfigured producer is a fault,
+    # and "terminal" is the Job store owner's answer, read here read-only.
+    unproduced = [job for job in jobs_of(document) if job["source_worker_id"] not in producing]
+    settled = terminal_jobs(document, [job["job_id"] for job in unproduced]) if unproduced else ()
+    for job in unproduced:
+        if job["job_id"] not in settled:
             faults.append("job " + repr(job["job_id"]) + " names the producer "
                           + repr(job["source_worker_id"])
-                          + ", which is not a configured implementation worker")
+                          + ", which is not a configured implementation worker"
+                            " and the Job is not terminal")
 
     # THE DISTINCT-BASE COUNT RULE NO LONGER LIVES HERE. W202663 owner212383
     # selects review212328's bounded amendment: this pure validator cannot
@@ -611,6 +617,30 @@ def held(document):
         raise BootstrapRefusal("this deployment cannot be prepared: "
                                + "; ".join(faults))
     return document
+
+
+def terminal_jobs(document, job_ids, uuid=None):
+    """W02X: which of `job_ids` this instance's Job store records as terminal, READ-ONLY.
+
+    Answered by the store's owner (`admission_drain.job_terminal`). An instance
+    with no Job store, or a state root that cannot name one, has recorded none.
+    """
+    root = document.get("state_root")
+    if type(root) is not str or not os.path.isabs(root):
+        return set()
+    places = layout(root)
+    if not os.path.isfile(places["job_store"]):
+        return set()
+    from baton_v12.job_manager import JobStore, admission_drain
+    from tools import stage_execution
+    if uuid is None:
+        uuid = identity(places)[0]
+    jobs = JobStore.open_readonly(places["job_store"], authority_uuid=uuid,
+                                  incarnation="bootstrap-preflight", clock=stage_execution._now)
+    try:
+        return {job_id for job_id in job_ids if admission_drain.job_terminal(jobs, job_id)}
+    finally:
+        jobs.close()
 
 
 def _routing_faults(document, reviewers, producers):
@@ -1545,7 +1575,14 @@ def pool_change_faults(document, uuid=None):
         previous = {}
     removed = sorted({one["worker_id"] for one in workers_of(previous)}
                      - {one["worker_id"] for one in workers_of(document)})
-    if removed and os.path.isfile(places["job_store"]):
+    # W02X: AND A WORKER KEPT UNDER ANOTHER RUNTIME PROFILE. The manager's
+    # `validate_pool` refuses a re-composition whose live stage still needs the
+    # old profile, but only at its next start -- after the stack was stopped.
+    profiles = {one["worker_id"]: _profile_of(one) for one in workers_of(previous)}
+    recomposed = sorted(one["worker_id"] for one in workers_of(document)
+                        if one["worker_id"] in profiles and _profile_of(one) != profiles[one["worker_id"]])
+    if (removed or recomposed) and os.path.isfile(places["job_store"]):
+        from baton_v12.contracts import ContractRefusal
         from baton_v12.job_manager import JobStore, admission_drain, scheduler
         from tools import stage_execution
         if uuid is None:
@@ -1561,9 +1598,30 @@ def pool_change_faults(document, uuid=None):
                     faults.append("worker " + repr(worker_id) + " cannot be removed: it is pinned by "
                                   + ", ".join(pins) + "; wait for those Jobs to settle, or close it with "
                                   "`manager close-worker` until they do")
+            if recomposed:
+                pool = {"workers": [dict(worker_id=one["worker_id"], profile_name=_profile_of(one)[0], profile_digest=_profile_of(one)[1])
+                                    for one in workers_of(document)],
+                        **({"stage_image_upgrades": document["stage_image_upgrades"]} if document.get("stage_image_upgrades") else {})}
+                try:
+                    stranded = admission_drain.recomposed_pins(jobs, pool)
+                except ContractRefusal as refusal:
+                    stranded, faults = [], faults + [str(refusal)]
+                for worker_id in recomposed:
+                    pins = sorted(blocker for one, blocker in stranded if one == worker_id)
+                    if pins:
+                        faults.append("worker " + repr(worker_id) + " cannot be recomposed under runtime profile "
+                                      + repr(_profile_of(next(w for w in workers_of(document) if w["worker_id"] == worker_id))[0])
+                                      + ": its live " + ", ".join(pins) + " still pins its old profile "
+                                      + repr(profiles[worker_id][0]) + "; wait for that stage to settle, or select "
+                                      "the change with `pool upgrade-image`")
         finally:
             jobs.close()
     return faults
+
+
+def _profile_of(worker):
+    deployment = worker.get("deployment") or {}
+    return deployment.get("profile_name"), deployment.get("profile_digest")
 
 
 def pool_change_preflight(document, uuid=None):

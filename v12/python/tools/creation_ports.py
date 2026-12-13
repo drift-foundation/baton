@@ -459,6 +459,10 @@ class NewJobBinding(DeploymentBinding):
         # THE INPUT FILE FIRST, which is the inherited recovery story: an
         # input naming a Job the configuration does not yet bind is the
         # harmless direction, and `prepare` is what makes it real.
+        # 02X: BUT NEVER AN INPUT `prepare` WOULD REFUSE. A refused entry
+        # published here would wedge every later `pool check` and repeat
+        # `bootstrap`, so the document's own rules are proved first.
+        bootstrap.held(bootstrap.without_installer_members(document))
         self._publish_install(document)
         bootstrap.prepare(document,
                           stream=self._stream if self._stream is not None
@@ -519,15 +523,18 @@ class NewJobBinding(DeploymentBinding):
         Historical Jobs still use this identity as their execution restriction.
         For new project-pool Jobs it only locates installed task/test settings.
         """
-        for one in jobs:
-            if one.get("source_worker_id") not in (None, ""):
-                return one.get("source_worker_id")
         from tools import bootstrap
 
         found = [one for one in bootstrap.workers_of(document)
                  if one.get("role") == "implementation"]
         if not found:
             raise BindingRefusal("no configured implementation worker")
+        # 02X: a terminal Job may name a REMOVED producer; history is never
+        # inherited as a new Job's anchor unless that worker is still configured.
+        configured = {one["worker_id"] for one in found}
+        for one in jobs:
+            if one.get("source_worker_id") in configured:
+                return one["source_worker_id"]
         # Source/configuration anchor only. New unpinned project Jobs select
         # execution capacity separately; old bindings retain their semantics.
         return min(one["worker_id"] for one in found)

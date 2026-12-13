@@ -1243,7 +1243,7 @@ def check(place, *, stream=sys.stdout):
         raise PoolRefusal(str(refusal))
     if faults:
         raise PoolRefusal("this pool change would be refused: " + "; ".join(faults) + ". Nothing was changed.")
-    print("pool check: %d workers; no certification collision and no pinned worker removed; nothing was changed"
+    print("pool check: %d workers; no certification collision and no pinned worker removed or recomposed; nothing was changed"
           % len(bootstrap.workers_of(document)), file=stream)
     return 0
 

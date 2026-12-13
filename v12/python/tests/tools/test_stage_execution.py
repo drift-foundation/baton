@@ -8263,14 +8263,35 @@ class EachJobBindsItsOwnDeploymentAndLine(ComposedOneJobCase):
         held = self.refused_two(job_bindings=bindings + [bindings[0]])
         self.assertIn("binds one source", held.message)
 
-    def test_a_source_worker_this_deployment_does_not_configure_is_refused(
+    def test_a_source_worker_configured_in_another_role_is_refused(
             self):
         bindings = copy.deepcopy(self.two_jobs()["job_bindings"])
-        bindings[1]["source_worker_id"] = "implementation-worker-nobody"
+        bindings[1]["source_worker_id"] = "review-worker"
         held = self.refused_two(job_bindings=bindings)
         self.assertEqual((held.category, held.code),
                          ("refused", "precondition"))
-        self.assertIn("does not configure", held.message)
+        self.assertIn("configures in another role", held.message)
+
+    def test_a_removed_source_worker_is_history_until_a_store_says_live(
+            self):
+        """W02X: the document validator holds no Job store, so a binding
+        naming a worker this deployment no longer configures is accepted
+        here; `live_unproduced` refuses the live ones where the store is
+        held, and the Job store owner decides what is terminal."""
+        from unittest import mock
+        bindings = copy.deepcopy(self.two_jobs()["job_bindings"])
+        bindings[1]["source_worker_id"] = "implementation-worker-removed"
+        given = self.held_two(job_bindings=bindings)
+        self.assertEqual(given["job_bindings"][1]["source_worker_id"],
+                         "implementation-worker-removed")
+        from baton_v12.job_manager import admission_drain
+        with mock.patch.object(admission_drain, "job_terminal",
+                               lambda store, job_id: job_id == "job-b"):
+            self.assertEqual(stage_execution.live_unproduced(given, None), [])
+        with mock.patch.object(admission_drain, "job_terminal",
+                               lambda store, job_id: False):
+            self.assertEqual(stage_execution.live_unproduced(given, None),
+                             [("job-b", "implementation-worker-removed")])
 
     def test_a_review_work_that_differs_from_the_implementation_is_refused(
             self):
@@ -15302,3 +15323,44 @@ class InventoryEngine:
 
 
 from tests.job_manager.fixtures import admitted_manual
+
+
+class ReplacementOfARemovedProducer(unittest.TestCase):
+    """02X review round 2: a replacement Run whose terminal predecessor names a
+    REMOVED producer. A pinned producer is never substituted; only a
+    project-pool Job re-anchors to a configured implementation worker (the
+    anchor locates settings; `servable_workers` selects freely for a pool Job)."""
+
+    SOURCE = {"source": "nominated", "revision": "a" * 40}
+
+    def binding(self, pool):
+        from unittest import mock
+        from baton_v12.job_manager import creation, run_replacement
+
+        deployment = object.__new__(stage_execution.StageDeployment)
+        deployment.jobs = mock.Mock()
+        deployment.given = {"workers": [{"worker_id": "impl-c", "role": "implementation"}, {"worker_id": "impl-a", "role": "implementation"},
+                                        {"worker_id": "review-a", "role": "review"}],
+                            "job_bindings": [{"job_id": "old", "job_work_id": "W", "review_work_id": "W", "line_declared_base": "b",
+                                              "canonical_target_id": "t", "source_worker_id": "impl-b"}]}
+        with mock.patch.object(run_replacement, "reservations", lambda connection: [{"job_id": "new", "operation_id": "op", "predecessor": "old", "source": self.SOURCE}]), \
+                mock.patch.object(run_replacement, "receipt", lambda *a: {}), \
+                mock.patch.object(creation, "project_binding_of", lambda *a: {"selected": True}), \
+                mock.patch.object(creation, "project_pool_of", lambda *a: pool):
+            try:
+                return deployment.binding_for("new")
+            finally:
+                self.assertEqual(deployment.jobs.transact.call_count, 0)  # nothing changed
+                self.assertEqual(deployment.given["job_bindings"][0]["source_worker_id"], "impl-b")
+
+    def test_a_pinned_replacement_is_refused_by_name(self):
+        with self.assertRaises(ContractRefusal) as caught:
+            self.binding(pool=False)
+        self.assertEqual((caught.exception.category, caught.exception.code), ("refused", "precondition"))
+        self.assertIn("replacement Run for Job new", str(caught.exception))
+        self.assertIn("'impl-b' is no longer configured", str(caught.exception))
+
+    def test_a_pool_replacement_binds_a_configured_anchor_and_stays_free(self):
+        bound = self.binding(pool=True)
+        self.assertEqual(bound["source_worker_id"], "impl-a")
+        self.assertEqual((bound["job_id"], bound["project_pool"]), ("new", True))

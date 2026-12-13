@@ -1124,3 +1124,22 @@ Run on the final candidate only. `BATON_WORKER_CREDENTIAL_SUMMARY` retains the
 JSON ledger, collected/executed IDs, duration, environment and before/after source
 identities. Retain the console log beside them. The gate includes all touched
 module tests, so those need no duplicate run on the same bytes.
+
+### Terminal Jobs do not pin a removed worker (02X)
+
+Three tests added to `tests.tools.test_creation_while_serving.AddingOrRemovingASubscription`
+(existing module, `tools-pure`; no registry change): an implementer used only by
+a terminal (owner-closed) Job is removed by `pool check` and the repeat
+`bootstrap`, its binding and stages are kept, and the observed `status`, the
+viewer and archive/restore still render the Job; a live Job's implementer is
+refused by name (and the manager refuses the stranded configuration); a
+recomposition whose live stage still needs the old profile is refused before
+anything changes; a Job created with no `implementation_worker` after the
+removal anchors to a configured implementer, never the removed one, and a
+refused creation leaves `install-inputs.json` byte-unchanged. One changed expectation in
+`tests.tools.test_stage_execution.EachJobBindsItsOwnDeploymentAndLine`: the
+document validator now accepts a binding naming an unconfigured worker (history)
+and refuses one configured in another role; `live_unproduced` refuses live ones
+where the Job store is held. Verify with `just test-one` on those modules plus
+`tests.tools.test_bootstrap`, `tests.tools.test_pool` and
+`tests.job_manager.test_scheduling`. A replacement Run whose predecessor names a removed producer is refused by name when pinned and re-anchored only for a project-pool Job (`tests.tools.test_stage_execution.ReplacementOfARemovedProducer`).

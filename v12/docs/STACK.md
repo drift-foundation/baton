@@ -1494,8 +1494,18 @@ share one name and one digest.
 
 **Remove.** Drop the worker from the copy of `install-inputs.json` and raise
 `pool_generation`. To stop new Jobs reaching it first, `manager close-worker
-<worker-id> --instance … --operation-id … --reason …`. An implementation worker
-that a Job binding names as its producer (`source_worker_id`) stays configured.
+<worker-id> --instance … --operation-id … --reason …`. W02X: only LIVE Jobs
+pin a worker. A Job that is done, closed or declined (as its Job store records
+it) keeps its binding and history, still naming the removed worker as its
+`source_worker_id`, and status, the viewer and archive/restore still render it;
+it no longer blocks the removal. An implementation worker that a live Job names
+as its producer stays configured until that Job is terminal.
+
+**Recompose.** Replacing a worker's document under the same `worker_id` with a
+different runtime profile (for example new resource bounds) is a pool change
+too. While a live stage of that worker still needs its old profile, it is
+refused; wait for the stage to settle, or select the change with
+`pool upgrade-image`.
 
 **Check, while the stack is still serving, then apply:**
 
@@ -1517,10 +1527,18 @@ handles. It refuses, naming the worker, when:
 - a removed worker is still pinned: it holds a Job role binding of a Job that is
   not done, closed or declined, or an unreleased stage allocation. The refusal
   lists `<job-id>/<role>` and `stage <id>`. Wait for those Jobs to settle, or
-  reassign the role, and check again.
+  reassign the role, and check again;
+- a removed implementation worker is the producer of a Job that is not
+  terminal (`job '<id>' names the producer '<worker>' … and the Job is not
+  terminal`);
+- a recomposed worker's live role binding or unreleased allocation still needs
+  its old runtime profile (`worker '<id>' cannot be recomposed …`), the rule the
+  manager would otherwise apply only at its next start, after `just stop`.
 
 The repeat `bootstrap` runs the same check before it creates a root, clones a
-source or writes a configuration, so a refused change changes nothing.
+source or writes a configuration, so a refused change changes nothing. The
+manager also refuses at start a configuration in which a live Job's producer is
+not configured.
 
 ### Recover an answered implementation whose runtime is gone
 

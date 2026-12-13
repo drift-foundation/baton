@@ -896,6 +896,25 @@ def _held_judgments(given, checkout):
     return held
 
 
+def _settleable(worker_id, workers):
+    """W02X: an unconfigured source worker is history; one in another role is a fault."""
+    return all(one["worker_id"] != worker_id for one in workers)
+
+
+def live_unproduced(given, job_store):
+    """W02X: `(job_id, worker_id)` of every LIVE Job whose source worker is not configured.
+
+    Terminal is the Job store owner's answer (`admission_drain.job_terminal`),
+    never inferred from the configuration. A terminal Job's binding keeps
+    naming its removed worker; a live one would have nothing to run on.
+    """
+    from baton_v12.job_manager import admission_drain
+    producers = {one["worker_id"] for one in given["workers"] if one["role"] == "implementation"}
+    return [(one["job_id"], one["source_worker_id"]) for one in given["job_bindings"]
+            if one["job_id"] is not None and one["source_worker_id"] not in producers
+            and not admission_drain.job_terminal(job_store, one["job_id"])]
+
+
 def _held_bindings(given):
     """Every Job's own binding, or the one the one-Job document already is.
 
@@ -950,10 +969,14 @@ def _held_bindings(given):
         _text(binding["line_declared_base"], f"Job {job_id}'s declared base")
         _text(binding["canonical_target_id"], f"Job {job_id}'s target")
         _text(binding["source_worker_id"], f"Job {job_id}'s source worker")
-        if binding["source_worker_id"] not in producers:
+        # W02X: A TERMINAL JOB KEEPS ITS HISTORY AFTER ITS WORKER IS REMOVED.
+        # This validator holds no Job store, so it cannot tell a terminal Job
+        # from a live one; `live_unproduced` refuses the live ones by name
+        # where the store is held (`operations_from`, the bootstrap preflight).
+        if binding["source_worker_id"] not in producers and not _settleable(binding["source_worker_id"], given["workers"]):
             _refuse(f"Job {job_id!r} binds its source to worker "
                     f"{binding['source_worker_id']!r}, which this deployment "
-                    f"does not configure as an implementation worker",
+                    f"configures in another role",
                     category="refused", code="precondition")
         if binding["job_work_id"] != binding["review_work_id"]:
             _refuse(f"Job {job_id!r} implements {binding['job_work_id']!r} and "
@@ -4584,6 +4607,17 @@ class StageDeployment:
             if project is None:
                 _refuse('replacement admission is incomplete')
             prior = self.binding_for(reserved['predecessor'])
+            # 02X: a terminal predecessor may name a REMOVED producer. Only a
+            # project-pool replacement re-anchors (SCH-3a selects freely); a
+            # pinned producer is never substituted silently.
+            producers = sorted(one["worker_id"] for one in self.given["workers"] if one["role"] == "implementation")
+            if prior["source_worker_id"] not in producers:
+                if not creation.project_pool_of(self.jobs, job_id):
+                    _refuse(f"replacement Run for Job {job_id}: its predecessor's pinned producer "
+                            f"{prior['source_worker_id']!r} is no longer configured", category="refused", code="precondition")
+                if not producers:
+                    _refuse("replacement has no configured implementation worker", category="refused", code="precondition")
+                prior = dict(prior, source_worker_id=producers[0])
             return dict(prior, job_id=job_id, work_selection=project,
                         project_source=reserved['source'], project_pool=creation.project_pool_of(self.jobs, job_id),
                         line_declared_base=reserved['source']['revision'])
@@ -8074,6 +8108,11 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
         _refuse(f"this Job store is bound to Authority {held!r} and this "
                 f"configuration names {given['authority_uuid']!r}",
                 category="refused", code="operation-collision")
+    for job_id, worker_id in live_unproduced(given, job_store):
+        _refuse(f"Job {job_id!r} binds its source to worker {worker_id!r}, "
+                f"which this deployment does not configure as an "
+                f"implementation worker, and the Job is not terminal",
+                category="refused", code="precondition")
     _context_roots(given, control_store)
     profile = _profile_of(given, checkpoint_profile)
     # W130224 review 2026-09-09T21-58-10Z: THE PORT BINDING IS PROVED HERE,
