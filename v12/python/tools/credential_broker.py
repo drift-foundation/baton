@@ -1,0 +1,431 @@
+"""Job 03B: ONE host-side refresher per provider subscription account.
+
+THE DEFECT THIS CLOSES. Several workers share one subscription account. Each
+used to receive a copy of the account's whole OAuth login, refresh token
+included, and each copy's provider CLI refreshed on its own. Providers rotate
+refresh tokens and treat a second use of a rotated one as reuse, so the first
+worker to refresh revoked every other copy, and running Runs died with
+"refresh token was revoked" / "OAuth token revoked".
+
+THE RULE (owner option A). The broker is the ONLY refresher of an account.
+
+  - The account's full login (refresh token included) lives in ONE dedicated,
+    private host source that only this broker writes. It must not also be the
+    file an interactive host CLI uses: that CLI would be a second refresher.
+  - Every read and every refresh happens under an exclusive lock on that
+    source, so two concurrent Runs on one account see one refresh, never two.
+    The source is re-read under the lock, so the second caller observes the
+    first caller's rotation instead of reusing a rotated refresh token.
+  - Workers receive an ACCESS-ONLY derivative. The refresh token never leaves
+    this module; the delivered document cannot refresh, so no worker can rotate
+    or revoke anything.
+  - A derivative is delivered only when its access token stays valid longer
+    than the minimum worker validity (the provider bound plus a margin). The
+    broker refreshes first when it would not, and refuses when it cannot.
+
+STANDARD LIBRARY ONLY, like `user_credentials`, which is its one caller.
+No refusal names a path, a token or a response body.
+"""
+
+import base64
+import datetime
+import fcntl
+import json
+import os
+import stat
+import time
+import urllib.request
+
+__all__ = ["BROKER_FORMATS", "BrokerRefusal", "HttpRefresher", "RELOGIN", "RefreshUncertain",
+           "MIN_REFRESH_MARGIN_SECONDS", "access_only"]
+
+CLAUDE_FORMAT = "claude-oauth-broker"
+CODEX_FORMAT = "codex-oauth-broker"
+BROKER_FORMATS = (CLAUDE_FORMAT, CODEX_FORMAT)
+
+# Refresh when less than (minimum worker validity + this margin) remains, so a
+# derivative handed out now outlives the provider bound with room to spare.
+MIN_REFRESH_MARGIN_SECONDS = 1800
+
+# Codex refreshes on its own once `last_refresh` is older than eight days
+# (codex-rs login: TOKEN_REFRESH_INTERVAL). A derivative must never reach that
+# age while a worker holds it, or the worker would try to refresh.
+CODEX_REFRESH_AGE_SECONDS = 8 * 24 * 3600
+
+MAX_SOURCE_BYTES = 1048576
+MAX_RESPONSE_BYTES = 65536
+_PRIVATE = 0o077
+
+
+class BrokerRefusal(Exception):
+    """A broker outcome; its text names no path, token or response body."""
+
+
+class RefreshUncertain(BrokerRefusal):
+    """The grant may have been spent: no answer was read (timeout, transport)."""
+
+
+RELOGIN = ("re-login the broker source: a refresh grant may have been spent without its "
+           "answer being stored, so the stored refresh token may already be used; replace "
+           "the source with a fresh login, then remove its .broker-inflight marker")
+
+
+def _refuse(message):
+    raise BrokerRefusal(message)
+
+
+def _lock_path(place):
+    return place + ".broker-lock"
+
+
+def _inflight_path(place):
+    return place + ".broker-inflight"
+
+
+def _mark_inflight(place):
+    handle = os.open(_inflight_path(place), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+    _fsync_directory(os.path.dirname(place))
+
+
+def _clear_inflight(place):
+    os.unlink(_inflight_path(place))
+    _fsync_directory(os.path.dirname(place))
+
+
+def _fsync_directory(directory):
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
+def _read_locked_source(place):
+    try:
+        handle = os.open(place, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError as failure:
+        raise BrokerRefusal(f"the broker source could not be opened ({type(failure).__name__})") from None
+    try:
+        found = os.fstat(handle)
+        if not stat.S_ISREG(found.st_mode) or found.st_uid != os.geteuid() or stat.S_IMODE(found.st_mode) & _PRIVATE:
+            _refuse("the broker source must be an ordinary private file owned by this user")
+        chunks = []
+        total = 0
+        while step := os.read(handle, MAX_SOURCE_BYTES + 1 - total):
+            chunks.append(step)
+            total += len(step)
+            if total > MAX_SOURCE_BYTES:
+                _refuse("the broker source exceeds 1048576 bytes")
+        return b"".join(chunks)
+    finally:
+        os.close(handle)
+
+
+def _write_source(place, document):
+    """Atomic same-directory replacement at mode 0600; the old file is whole until rename."""
+    payload = json.dumps(document, indent=2).encode("utf-8")
+    directory = os.path.dirname(place)
+    temporary = os.path.join(directory, "." + os.path.basename(place) + ".broker-" + os.urandom(8).hex())
+    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            os.fchmod(handle, 0o600)
+            view = memoryview(payload)
+            while view:
+                view = view[os.write(handle, view):]
+            os.fsync(handle)
+        finally:
+            os.close(handle)
+        os.replace(temporary, place)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+    _fsync_directory(directory)
+
+
+def _unique(pairs):
+    document = {}
+    for key, value in pairs:
+        if key in document:
+            raise ValueError("duplicate member")
+        document[key] = value
+    return document
+
+
+def _parse(raw):
+    try:
+        document = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    except (UnicodeError, ValueError, RecursionError):
+        raise BrokerRefusal("the broker source is not unambiguous UTF-8 JSON") from None
+    if type(document) is not dict:
+        _refuse("the broker source is one JSON object")
+    return document
+
+
+def _text(value, what):
+    if type(value) is not str or not value or not value.isascii() or any(ord(one) < 0x21 or ord(one) == 0x7F for one in value):
+        _refuse(f"the broker source {what} is not a usable token")
+    return value
+
+
+def _jwt_claim(token, name):
+    try:
+        body = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    except (IndexError, ValueError, TypeError):
+        raise BrokerRefusal("the codex access token is not a readable JWT") from None
+    value = claims.get(name) if type(claims) is dict else None
+    if type(value) is not int or type(value) is bool:
+        _refuse(f"the codex access token carries no integer {name} claim")
+    return value
+
+
+def _instant(text):
+    if type(text) is not str:
+        _refuse("the codex source last_refresh is not an instant")
+    try:
+        moment = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        raise BrokerRefusal("the codex source last_refresh is not an instant") from None
+    if moment.tzinfo is None:
+        _refuse("the codex source last_refresh carries no zone")
+    return moment.timestamp()
+
+
+def _rfc3339(seconds):
+    return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+# -- provider shapes -----------------------------------------------------------
+
+
+class _Claude:
+    """`.credentials.json`: claudeAiOauth{accessToken, refreshToken, expiresAt (ms), scopes}.
+
+    The derivative is exactly the dedicated-worker shape Claude workers already
+    run on (01K): accessToken, expiresAt and scopes, with no refresh token.
+    """
+
+    @staticmethod
+    def oauth(document):
+        oauth = document.get("claudeAiOauth")
+        if type(oauth) is not dict:
+            _refuse("the claude broker source carries no claudeAiOauth login")
+        _text(oauth.get("accessToken"), "access token")
+        _text(oauth.get("refreshToken"), "refresh token")
+        if type(oauth.get("expiresAt")) is not int or type(oauth.get("expiresAt")) is bool:
+            _refuse("the claude broker source carries no integer expiresAt")
+        scopes = oauth.get("scopes")
+        if type(scopes) is not list or not scopes or any(type(one) is not str for one in scopes):
+            _refuse("the claude broker source carries no scopes")
+        return oauth
+
+    @classmethod
+    def remaining(cls, document, now):
+        return cls.oauth(document)["expiresAt"] / 1000 - now
+
+    @classmethod
+    def refresh_token(cls, document):
+        return cls.oauth(document)["refreshToken"]
+
+    @classmethod
+    def with_refresh_token(cls, document, token):
+        return dict(document, claudeAiOauth=dict(cls.oauth(document), refreshToken=token))
+
+    @classmethod
+    def rotated(cls, document, answer, now):
+        oauth = dict(cls.oauth(document))
+        oauth["accessToken"] = _text(answer.get("access_token"), "refreshed access token")
+        # A provider that does not rotate keeps the old refresh token valid.
+        if answer.get("refresh_token") is not None:
+            oauth["refreshToken"] = _text(answer["refresh_token"], "refreshed refresh token")
+        lifetime = answer.get("expires_in")
+        if type(lifetime) is not int or type(lifetime) is bool or lifetime <= 0:
+            _refuse("the claude refresh answer carries no positive expires_in")
+        oauth["expiresAt"] = int((now + lifetime) * 1000)
+        if type(answer.get("scope")) is str and answer["scope"].split():
+            oauth["scopes"] = answer["scope"].split()
+        return dict(document, claudeAiOauth=oauth)
+
+    @classmethod
+    def derivative(cls, document):
+        oauth = cls.oauth(document)
+        return {"claudeAiOauth": {"accessToken": oauth["accessToken"], "expiresAt": oauth["expiresAt"],
+                                  "scopes": list(oauth["scopes"])}}
+
+
+class _Codex:
+    """`auth.json`: tokens{id_token, access_token, refresh_token, account_id}, last_refresh.
+
+    Codex's token record requires a `refresh_token` member, so the derivative
+    keeps the member and empties it. `last_refresh` is the broker's own, so the
+    CLI's age-based refresh never fires while a worker holds the derivative.
+    """
+
+    @staticmethod
+    def tokens(document):
+        tokens = document.get("tokens")
+        if type(tokens) is not dict:
+            _refuse("the codex broker source carries no ChatGPT tokens")
+        _text(tokens.get("access_token"), "access token")
+        _text(tokens.get("refresh_token"), "refresh token")
+        _text(tokens.get("id_token"), "id token")
+        return tokens
+
+    @classmethod
+    def remaining(cls, document, now):
+        expiry = _jwt_claim(cls.tokens(document)["access_token"], "exp") - now
+        age_limit = _instant(document.get("last_refresh")) + CODEX_REFRESH_AGE_SECONDS - now
+        return min(expiry, age_limit)
+
+    @classmethod
+    def refresh_token(cls, document):
+        return cls.tokens(document)["refresh_token"]
+
+    @classmethod
+    def with_refresh_token(cls, document, token):
+        return dict(document, tokens=dict(cls.tokens(document), refresh_token=token))
+
+    @classmethod
+    def rotated(cls, document, answer, now):
+        tokens = dict(cls.tokens(document))
+        tokens["access_token"] = _text(answer.get("access_token"), "refreshed access token")
+        if answer.get("id_token") is not None:
+            tokens["id_token"] = _text(answer["id_token"], "refreshed id token")
+        if answer.get("refresh_token") is not None:
+            tokens["refresh_token"] = _text(answer["refresh_token"], "refreshed refresh token")
+        return dict(document, tokens=tokens, last_refresh=_rfc3339(now))
+
+    @classmethod
+    def derivative(cls, document):
+        tokens = dict(cls.tokens(document), refresh_token="")
+        return dict(document, tokens=tokens)
+
+
+_SHAPES = {CLAUDE_FORMAT: _Claude, CODEX_FORMAT: _Codex}
+
+
+# -- the refresh capability ------------------------------------------------------
+
+
+class HttpRefresher:
+    """The production refresh: one standard OAuth 2.0 refresh_token grant.
+
+    The token endpoint and client id are the operator's registry entry, not
+    constants of this module. Called only by the broker, under the source lock.
+    """
+
+    def __init__(self, *, timeout=30, opener=None):
+        self.timeout = timeout
+        self.opener = opener or urllib.request.urlopen
+
+    def __call__(self, *, token_endpoint, client_id, refresh_token):
+        if type(token_endpoint) is not str or not token_endpoint.startswith("https://"):
+            _refuse("a broker token endpoint is an https URL")
+        body = json.dumps({"grant_type": "refresh_token", "refresh_token": refresh_token,
+                           "client_id": client_id}).encode("utf-8")
+        request = urllib.request.Request(token_endpoint, data=body, method="POST",
+                                         headers={"Content-Type": "application/json", "Accept": "application/json"})
+        try:
+            with self.opener(request, timeout=self.timeout) as answer:
+                raw = answer.read(MAX_RESPONSE_BYTES + 1)
+        except OSError as failure:
+            status = getattr(failure, "code", None)
+            if type(status) is int and 400 <= status <= 499:
+                # A provider-authored rejection (invalid_grant/invalid_client,
+                # 429, ...): the grant was not spent.
+                raise BrokerRefusal(f"the account refresh was rejected ({type(failure).__name__}, status {status})") from None
+            if type(status) is int:
+                # 5xx and any other status may follow a committed rotation.
+                raise RefreshUncertain(f"the account refresh failed without a definite answer (status {status})") from None
+            raise RefreshUncertain(f"the account refresh got no answer ({type(failure).__name__})") from None
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise RefreshUncertain("the account refresh answer is too large")
+        try:
+            document = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, ValueError, RecursionError):
+            raise RefreshUncertain("the account refresh answer is not JSON") from None
+        if type(document) is not dict:
+            raise RefreshUncertain("the account refresh answer is not one JSON object")
+        return document
+
+
+# -- the broker -------------------------------------------------------------------
+
+
+def access_only(place, *, format, min_validity_seconds, refresher, token_endpoint, client_id, clock=None):
+    """The access-only derivative of ONE account's source, refreshing it first if needed.
+
+    Under an exclusive lock on the source's sibling lock file: re-read the
+    source, refresh it when the access token would not outlive
+    `min_validity_seconds + MIN_REFRESH_MARGIN_SECONDS`, write the rotated
+    source back atomically at 0600, and return the derivative's bytes. The
+    returned document never carries a refresh token.
+
+    CRASH SAFETY. Only a provider-authored 4xx rejection (HttpRefresher's
+    plain BrokerRefusal) is definite and clears the marker; 5xx, other
+    statuses and transport failures are RefreshUncertain. A durable `.broker-inflight` marker brackets each grant. The
+    newest refresh token is stored before the rest of the answer is validated;
+    a grant whose answer could not be stored (crash, timeout, unreadable or
+    unusable answer) leaves the marker, and every later delivery refuses with
+    RELOGIN until the operator replaces the source and removes the marker.
+    """
+    clock = (lambda: time.time()) if clock is None else clock
+    shape = _SHAPES.get(format)
+    if shape is None:
+        _refuse("unsupported broker credential format")
+    if type(min_validity_seconds) is not int or min_validity_seconds <= 0:
+        _refuse("a broker minimum validity is a positive whole number of seconds")
+    lock = os.open(_lock_path(place), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.path.lexists(_inflight_path(place)):
+            # A previous refresh ended between the grant and storing its answer.
+            _refuse(RELOGIN)
+        document = _parse(_read_locked_source(place))
+        now = clock()
+        if shape.remaining(document, now) < min_validity_seconds + MIN_REFRESH_MARGIN_SECONDS:
+            # THE GRANT SPENDS THE STORED REFRESH TOKEN. The marker is durable
+            # before the request and cleared only once the newest refresh token
+            # is durable (or the provider definitely refused), so a crash in
+            # between ends in RELOGIN instead of a reuse revocation.
+            _mark_inflight(place)
+            try:
+                answer = refresher(token_endpoint=token_endpoint, client_id=client_id,
+                                   refresh_token=shape.refresh_token(document))
+            except RefreshUncertain:
+                raise BrokerRefusal(RELOGIN) from None
+            except BrokerRefusal:
+                _clear_inflight(place)
+                raise
+            # STORE THE NEWEST REFRESH TOKEN FIRST, before any validation of the
+            # rest of the answer can refuse.
+            if type(answer) is not dict:
+                # Not an answer this broker can store: the grant may be spent.
+                raise BrokerRefusal(RELOGIN)
+            rotated_token = answer.get("refresh_token")
+            if rotated_token is not None:
+                try:
+                    _text(rotated_token, "refreshed refresh token")
+                except BrokerRefusal:
+                    # Unusable rotation: the stored token may be spent.
+                    raise BrokerRefusal(RELOGIN) from None
+                document = shape.with_refresh_token(document, rotated_token)
+                _write_source(place, document)
+            _clear_inflight(place)
+            now = clock()
+            document = shape.rotated(document, answer, now)
+            _write_source(place, document)
+            if shape.remaining(document, now) < min_validity_seconds:
+                _refuse("the refreshed access token does not outlive the minimum worker validity")
+        derivative = shape.derivative(document)
+    finally:
+        os.close(lock)
+    return json.dumps(derivative, indent=2).encode("utf-8")

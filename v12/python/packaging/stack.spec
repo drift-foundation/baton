@@ -57,7 +57,7 @@ hidden = [
     "tools.stage_execution", "tools.single_worker", "tools.integration_worker",
     "tools.integration_placement", "tools.integration_bundle",
     "tools.dogfood_operator", "tools.job_manager", "tools.job_viewer",
-    "tools.stack", "tools.bootstrap", "tools.instance", "tools.user_credentials",
+    "tools.stack", "tools.bootstrap", "tools.instance", "tools.user_credentials", "tools.credential_broker",
     "tools.worker_image",
     # The validator's own dynamic selection.
     "jsonschema", "jsonschema_specifications", "referencing", "rpds",

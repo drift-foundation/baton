@@ -2052,6 +2052,52 @@ seeded-retained use (including qualification launchers) keeps the
 configure-once rule. Live subscription refresh is verified by the owner after
 rollout.
 
+Owner selection 2026-12-13, approved (Job 03B, one refresher per subscription account):
+for a subscription account whose credential source uses a brokered format
+(`claude-oauth-broker`, `codex-oauth-broker`), the host credential broker is the
+ONLY refresher of that account. The account's refreshable login lives in one
+dedicated, private (owner-only 0600) host source per account. That source MUST
+NOT be shared with any interactive host CLI or any other process that may
+refresh it; a second refresher reintroduces refresh-token reuse revocation.
+
+Every delivery takes an exclusive lock on the source and re-reads it under that
+lock. When the access token would not outlive the minimum worker validity (at
+least the selected provider bound) plus a margin, the broker performs at most
+one refresh grant. It writes the newest refresh token durably and atomically
+(0600) into the source BEFORE validating the rest of the answer, then stores
+the rest. A refusal after a successful grant keeps the newest refresh token and
+is secret-free. The broker delivers an access-only derivative:
+
+- Claude: the 01K access-only shape `{claudeAiOauth: {accessToken, expiresAt, scopes}}`.
+- Codex: the native `auth.json` with an empty `refresh_token` and the broker's
+  `last_refresh`, refreshed before the CLI's own age-based refresh would fire.
+
+Workers MUST NOT receive or retain a refresh token and MUST NOT be able to
+refresh. A token that cannot outlive the provider bound refuses before launch.
+
+Crash during refresh: a durable in-flight marker brackets each grant. If the
+grant may have been spent without its answer being stored (process crash,
+timeout, unreadable or unusable answer), the marker remains and every later
+delivery for that account refuses with an explicit "re-login the broker source"
+recovery. The operator replaces the source with a fresh login and removes the
+marker. Only a provider-authored rejection (a 4xx answer, e.g. OAuth 400/401
+`invalid_grant`/`invalid_client`, or 429) is definite and clears the marker.
+Every 5xx, every other status, any failure without a status, and any answer
+that is not one storable JSON object is uncertain: the marker stays and
+deliveries refuse with the re-login recovery.
+The broker never reuses a possibly spent refresh token.
+
+Supersession: for brokered formats this supersedes 00H's "fresh private copy of
+the currently delivered subscription file". The Codex retained-home leaf is
+replaced per attempt with the broker's access-only derivative; the leaf-only
+atomic replacement and the preservation of the rest of the home are unchanged.
+It also narrows 01K's "do not add per-attempt Claude credential refresh
+machinery": refresh is host-side, per account and serialized, never per attempt
+or inside a worker. Dedicated non-refreshable 01K sources are unchanged.
+Mid-attempt re-delivery is not provided. A provider bound longer than the
+guaranteed validity of the delivered token MUST refuse at admission until it is
+specified. The owner verifies live refresh after rollout.
+
 Explicit audited recovery MAY withdraw a failed first-initialization receipt
 only when retained evidence establishes that initialization never succeeded,
 the home is verified unchanged, and no runtime can write to it. Otherwise the

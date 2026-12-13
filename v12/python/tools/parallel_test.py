@@ -263,6 +263,7 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     # in this phase takes its own -- a shard that cannot
                     # import them FAILS rather than passing quietly.
                     "tests.tools.test_user_credentials",
+                    "tests.tools.test_credential_broker",
                     "tests.tools.test_parallel_runner",
                     "tests.tools.test_worker_image_build",
                     # W71875's persistent Job manager. APPENDED rather than

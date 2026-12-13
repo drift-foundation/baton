@@ -1,0 +1,420 @@
+"""Job 03B: one host-side refresher per provider account (owner option A).
+
+SIMULATED PROVIDER. `RotatingProvider` is a deterministic fake of a provider's
+OAuth token service with refresh-token rotation and reuse detection: a refresh
+token works once, and presenting an already-rotated one revokes the whole token
+family, which is how the deployed Runs died. No live provider is called.
+
+The real reader (`UserCredentialSources.resolve_file`), the real broker and the
+real Codex seeded-refreshed leaf replacement (`provider_policy.home.prepare`)
+are exercised.
+"""
+
+import base64
+import io
+import json
+import os
+import stat
+import tempfile
+import threading
+import unittest
+import urllib.error
+from unittest import mock
+
+from baton_v12.provider_policy import home as provider_home
+from tools import credential_broker, user_credentials
+
+T0 = 1800000000
+ENDPOINT = "https://auth.invalid/oauth/token"
+CLIENT = "fixture-client"
+
+
+class Clock:
+    def __init__(self):
+        self.now = float(T0)
+        self.lock = threading.Lock()
+
+    def __call__(self):
+        with self.lock:
+            return self.now
+
+    def advance(self, seconds):
+        with self.lock:
+            self.now += seconds
+
+
+def _jwt(claims):
+    def part(value):
+        return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
+    return f"{part({'alg': 'none'})}.{part(claims)}.fixture-signature"
+
+
+class RotatingProvider:
+    """Fake token service. Thread-safe. Never a live endpoint."""
+
+    def __init__(self, clock, *, kind, lifetime):
+        self.clock, self.kind, self.lifetime = clock, kind, lifetime
+        self.lock = threading.Lock()
+        self.serial = 0
+        self.live_refresh = None
+        self.used_refresh = set()
+        self.access = {}
+        self.issued_refresh = []
+        self.revoked = False
+        self.refreshes = 0
+
+    def _issue(self):
+        self.serial += 1
+        now = self.clock()
+        refresh = f"rt-fixture-{self.kind}-{self.serial}-never-a-live-token"
+        if self.kind == "codex":
+            access = _jwt({"iat": int(now), "exp": int(now) + self.lifetime, "n": self.serial})
+        else:
+            access = f"sk-ant-oat01-fixture-{self.serial}"
+        self.access[access] = now + self.lifetime
+        self.live_refresh = refresh
+        self.issued_refresh.append(refresh)
+        return access, refresh
+
+    def login(self):
+        with self.lock:
+            return self._issue()
+
+    def refresh(self, *, token_endpoint, client_id, refresh_token):
+        with self.lock:
+            assert token_endpoint == ENDPOINT and client_id == CLIENT
+            if self.revoked or refresh_token != self.live_refresh:
+                # Reuse of a rotated refresh token: the whole family is revoked.
+                self.revoked = True
+                raise credential_broker.BrokerRefusal("refresh token was revoked")
+            self.used_refresh.add(refresh_token)
+            self.refreshes += 1
+            access, refresh = self._issue()
+            answer = {"access_token": access, "refresh_token": refresh, "expires_in": self.lifetime}
+            if self.kind == "codex":
+                answer["id_token"] = _jwt({"sub": "fixture"})
+            return answer
+
+    def accepts(self, access):
+        with self.lock:
+            return not self.revoked and access in self.access and self.access[access] > self.clock()
+
+
+def _claude_source(access, refresh, expires_at):
+    return {"claudeAiOauth": {"accessToken": access, "refreshToken": refresh, "expiresAt": int(expires_at * 1000),
+                              "scopes": ["user:inference", "user:profile"], "subscriptionType": "max"}}
+
+
+def _codex_source(access, refresh, last_refresh):
+    return {"OPENAI_API_KEY": None, "tokens": {"id_token": _jwt({"sub": "fixture"}), "access_token": access,
+            "refresh_token": refresh, "account_id": "fixture-account"},
+            "last_refresh": credential_broker._rfc3339(last_refresh)}
+
+
+def _access_of(kind, delivered):
+    document = json.loads(delivered)
+    return document["claudeAiOauth"]["accessToken"] if kind == "claude" else document["tokens"]["access_token"]
+
+
+class _Account(unittest.TestCase):
+    kind = None
+    lifetime = None
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="broker-")
+        self.addCleanup(self._clean)
+        self.clock = Clock()
+        self.provider = RotatingProvider(self.clock, kind=self.kind, lifetime=self.lifetime)
+        access, refresh = self.provider.login()
+        self.source = os.path.join(self.root, "account.json")
+        document = (_claude_source(access, refresh, self.clock() + self.lifetime) if self.kind == "claude"
+                    else _codex_source(access, refresh, self.clock()))
+        self._private(self.source, json.dumps(document))
+        self.registry = os.path.join(self.root, "registry.json")
+        self._private(self.registry, json.dumps({"schema": user_credentials.SCHEMA, "sources": [{
+            "provider": f"{self.kind}-subscription", "reference": "shared-account", "path": self.source,
+            "format": f"{self.kind}-oauth-broker", "token_endpoint": ENDPOINT, "client_id": CLIENT}]}))
+        patcher = mock.patch.object(credential_broker.time, "time", self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        user_time = mock.patch.object(user_credentials.time, "time", self.clock)
+        user_time.start()
+        self.addCleanup(user_time.stop)
+
+    def _clean(self):
+        import shutil
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _private(self, place, text):
+        with open(os.open(place, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+            stream.write(text)
+
+    def deliver(self):
+        reader = user_credentials.UserCredentialSources(self.registry, max_bearer=4096, refresher=self.provider.refresh)
+        return reader.resolve_file(f"{self.kind}-subscription", "shared-account")
+
+    def assert_no_refresh_token(self, delivered):
+        for token in self.provider.issued_refresh:
+            self.assertNotIn(token.encode(), delivered)
+
+
+class _TwoRunsSurvive:
+    """Mixin: two concurrent Runs on one account survive several refresh cycles."""
+
+    cycles = 4
+
+    def run_attempt(self, run, results):
+        delivered = self.deliver()
+        self.assert_no_refresh_token(delivered)
+        results[run] = delivered
+
+    def test_two_concurrent_runs_survive_several_refresh_cycles(self):
+        homes = {run: os.path.join(self.root, f"home-{run}") for run in ("run-a", "run-b")}
+        for place in homes.values():
+            os.mkdir(place, 0o700)
+        start = self.provider.refreshes
+        for cycle in range(self.cycles):
+            results = {}
+            barrier = threading.Barrier(2)
+
+            def attempt(run):
+                barrier.wait()
+                self.run_attempt(run, results)
+            threads = [threading.Thread(target=attempt, args=(run,)) for run in homes]
+            for one in threads:
+                one.start()
+            for one in threads:
+                one.join()
+            self.assertEqual(set(results), set(homes))
+            for run, delivered in results.items():
+                self.place_in_home(homes[run], delivered)
+            # Both Runs keep working for the whole provider bound.
+            for step in range(4):
+                for run in homes:
+                    self.assertTrue(self.provider.accepts(_access_of(self.kind, self.home_bytes(homes[run]))),
+                                    f"{run} lost its credential in cycle {cycle}")
+                self.clock.advance(1800)
+            # Let the access token age into the broker's refresh window.
+            self.clock.advance(self.lifetime - 7200 - credential_broker.MIN_REFRESH_MARGIN_SECONDS)
+        self.assertFalse(self.provider.revoked)
+        # One refresher: at most one refresh per cycle, never one per Run.
+        self.assertGreaterEqual(self.provider.refreshes - start, self.cycles - 1)
+        self.assertLessEqual(self.provider.refreshes - start, self.cycles)
+        for place in homes.values():
+            for folder, _, names in os.walk(place):
+                for name in names:
+                    with open(os.path.join(folder, name), "rb") as stream:
+                        self.assert_no_refresh_token(stream.read())
+        self.assertEqual(stat.S_IMODE(os.stat(self.source).st_mode), 0o600)
+        # The source holds the one live refresh token and nothing else holds it.
+        with open(self.source, "rb") as stream:
+            self.assertIn(self.provider.live_refresh.encode(), stream.read())
+
+    def test_simultaneous_stale_deliveries_refresh_once(self):
+        self.clock.advance(self.lifetime - 60)
+        start = self.provider.refreshes
+        results = {}
+        barrier = threading.Barrier(6)
+
+        def attempt(run):
+            barrier.wait()
+            self.run_attempt(run, results)
+        threads = [threading.Thread(target=attempt, args=(f"run-{n}",)) for n in range(6)]
+        for one in threads:
+            one.start()
+        for one in threads:
+            one.join()
+        self.assertEqual(len(results), 6)
+        self.assertEqual(self.provider.refreshes - start, 1)
+        self.assertEqual(len({_access_of(self.kind, one) for one in results.values()}), 1)
+        self.assertFalse(self.provider.revoked)
+
+    def test_the_fake_models_the_defect_when_workers_refresh(self):
+        """Control: two holders of one refresh token refreshing independently revoke the family."""
+        with open(self.source, "rb") as stream:
+            document = json.loads(stream.read())
+        token = (document["claudeAiOauth"]["refreshToken"] if self.kind == "claude" else document["tokens"]["refresh_token"])
+        self.provider.refresh(token_endpoint=ENDPOINT, client_id=CLIENT, refresh_token=token)
+        with self.assertRaises(credential_broker.BrokerRefusal):
+            self.provider.refresh(token_endpoint=ENDPOINT, client_id=CLIENT, refresh_token=token)
+        self.assertTrue(self.provider.revoked)
+
+    def test_a_failed_refresh_refuses_without_naming_a_token(self):
+        self.clock.advance(self.lifetime)
+        self.provider.revoked = True
+        with self.assertRaises(user_credentials.SourceRefusal) as caught:
+            self.deliver()
+        for token in [*self.provider.issued_refresh, *self.provider.access]:
+            self.assertNotIn(token, str(caught.exception))
+        self.assertNotIn(self.root, str(caught.exception))
+
+    def test_a_token_only_resolution_is_refused(self):
+        reader = user_credentials.UserCredentialSources(self.registry, max_bearer=4096, refresher=self.provider.refresh)
+        with self.assertRaises(user_credentials.SourceRefusal):
+            reader(f"{self.kind}-subscription", "shared-account")
+
+    def test_a_group_readable_source_is_refused(self):
+        os.chmod(self.source, 0o640)
+        with self.assertRaises(user_credentials.SourceRefusal):
+            self.deliver()
+
+
+class _RefreshCrashSafety:
+    """Mixin: a spent grant never leaves a used refresh token stored."""
+
+    def test_a_malformed_answer_keeps_the_newest_refresh_token(self):
+        self.clock.advance(self.lifetime)
+        honest = self.provider.refresh
+
+        def malformed(**kwargs):
+            answer = honest(**kwargs)
+            answer.pop("expires_in", None)
+            answer["access_token"] = "not a token"
+            return answer
+        reader = user_credentials.UserCredentialSources(self.registry, max_bearer=4096, refresher=malformed)
+        with self.assertRaises(user_credentials.SourceRefusal) as caught:
+            reader.resolve_file(f"{self.kind}-subscription", "shared-account")
+        for token in self.provider.issued_refresh:
+            self.assertNotIn(token, str(caught.exception))
+        with open(self.source, "rb") as stream:
+            self.assertIn(self.provider.live_refresh.encode(), stream.read())
+        self.assertEqual(stat.S_IMODE(os.stat(self.source).st_mode), 0o600)
+        delivered = self.deliver()
+        self.assertFalse(self.provider.revoked)
+        self.assertTrue(self.provider.accepts(_access_of(self.kind, delivered)))
+        self.assert_no_refresh_token(delivered)
+
+    def test_a_spent_grant_without_an_answer_demands_relogin(self):
+        self.clock.advance(self.lifetime)
+        honest = self.provider.refresh
+
+        def lost(**kwargs):
+            honest(**kwargs)
+            raise credential_broker.RefreshUncertain("the account refresh got no answer (TimeoutError)")
+        reader = user_credentials.UserCredentialSources(self.registry, max_bearer=4096, refresher=lost)
+        for _ in range(2):
+            with self.assertRaises(user_credentials.SourceRefusal) as caught:
+                reader.resolve_file(f"{self.kind}-subscription", "shared-account")
+            self.assertIn("re-login the broker source", str(caught.exception))
+        # The spent token was never presented again.
+        self.assertFalse(self.provider.revoked)
+
+    def http_reader(self, status, body, *, spend):
+        honest = self.provider.refresh
+
+        def opener(request, timeout):
+            if spend:
+                # The backend commits the rotation, then the gateway fails.
+                sent = json.loads(request.data)
+                honest(token_endpoint=ENDPOINT, client_id=CLIENT, refresh_token=sent["refresh_token"])
+            raise urllib.error.HTTPError(request.full_url, status, "fixture", {}, io.BytesIO(body))
+        return user_credentials.UserCredentialSources(
+            self.registry, max_bearer=4096, refresher=credential_broker.HttpRefresher(opener=opener))
+
+    def test_a_gateway_5xx_after_rotation_keeps_the_marker(self):
+        self.clock.advance(self.lifetime)
+        for status in (502, 504, 302, 503):
+            reader = self.http_reader(status, b"", spend=status == 503)
+            with self.assertRaises(user_credentials.SourceRefusal) as caught:
+                reader.resolve_file(f"{self.kind}-subscription", "shared-account")
+            self.assertIn("re-login the broker source", str(caught.exception))
+            self.assertTrue(os.path.lexists(self.source + ".broker-inflight"))
+            if status != 503:
+                # Fixture only: these grants were not spent; clear to probe the next status.
+                os.unlink(self.source + ".broker-inflight")
+        # The next ordinary delivery refuses too; the spent token is never reused.
+        with self.assertRaises(user_credentials.SourceRefusal) as caught:
+            self.deliver()
+        self.assertIn("re-login the broker source", str(caught.exception))
+        self.assertFalse(self.provider.revoked)
+
+    def test_a_400_invalid_grant_is_definite_and_clears_the_marker(self):
+        self.clock.advance(self.lifetime)
+        reader = self.http_reader(400, b'{"error": "invalid_grant"}', spend=False)
+        with self.assertRaises(user_credentials.SourceRefusal) as caught:
+            reader.resolve_file(f"{self.kind}-subscription", "shared-account")
+        self.assertNotIn("re-login", str(caught.exception))
+        self.assertFalse(os.path.lexists(self.source + ".broker-inflight"))
+        self.assertFalse(self.provider.revoked)
+        self.assertTrue(self.provider.accepts(_access_of(self.kind, self.deliver())))
+
+    def test_a_non_object_answer_keeps_the_marker(self):
+        self.clock.advance(self.lifetime)
+        reader = user_credentials.UserCredentialSources(self.registry, max_bearer=4096, refresher=lambda **kwargs: ["x"])
+        with self.assertRaises(user_credentials.SourceRefusal) as caught:
+            reader.resolve_file(f"{self.kind}-subscription", "shared-account")
+        self.assertIn("re-login the broker source", str(caught.exception))
+        self.assertTrue(os.path.lexists(self.source + ".broker-inflight"))
+
+
+class ClaudeBrokeredAccount(_TwoRunsSurvive, _RefreshCrashSafety, _Account):
+    """Claude: delivered per attempt, read-only, as the 01K access-only shape."""
+
+    kind = "claude"
+    lifetime = 8 * 3600
+
+    def place_in_home(self, home, delivered):
+        # Claude's consumer reads the delivered file as-is (mounted read-only).
+        self.leaf = os.path.join(home, ".credentials.json")
+        if os.path.exists(self.leaf):
+            os.unlink(self.leaf)
+        with open(os.open(self.leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(delivered)
+
+    def home_bytes(self, home):
+        with open(os.path.join(home, ".credentials.json"), "rb") as stream:
+            return stream.read()
+
+    def test_the_derivative_is_the_dedicated_worker_shape(self):
+        document = json.loads(self.deliver())
+        self.assertEqual(set(document), {"claudeAiOauth"})
+        self.assertEqual(set(document["claudeAiOauth"]), {"accessToken", "expiresAt", "scopes"})
+        self.assertGreater(document["claudeAiOauth"]["expiresAt"] / 1000, self.clock() + 7200)
+
+
+class CodexBrokeredAccount(_TwoRunsSurvive, _RefreshCrashSafety, _Account):
+    """Codex: seeded-refreshed retained home; the leaf is replaced at 0600 per attempt."""
+
+    kind = "codex"
+    lifetime = 10 * 24 * 3600
+
+    def place_in_home(self, home, delivered):
+        staged = os.path.join(self.root, "delivered-" + os.path.basename(home))
+        if os.path.exists(staged):
+            os.unlink(staged)
+        with open(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640), "wb") as stream:
+            stream.write(delivered)
+        os.makedirs(os.path.join(home, "codex"), mode=0o700, exist_ok=True)
+        os.makedirs(os.path.join(home, "sessions"), mode=0o700, exist_ok=True)
+        conversation = os.path.join(home, "sessions", "kept.jsonl")
+        if not os.path.exists(conversation):
+            with open(conversation, "w") as stream:
+                stream.write("{}\n")
+        provider_home.prepare(home, credential_path="codex/auth.json", delivered=staged, mode="seeded-refreshed")
+        leaf = os.path.join(home, "codex", "auth.json")
+        self.assertEqual(stat.S_IMODE(os.stat(leaf).st_mode), 0o600)
+        self.assertTrue(os.path.exists(conversation))
+
+    def home_bytes(self, home):
+        with open(os.path.join(home, "codex", "auth.json"), "rb") as stream:
+            return stream.read()
+
+    def test_the_derivative_keeps_codex_shape_and_cannot_refresh(self):
+        document = json.loads(self.deliver())
+        self.assertEqual(document["tokens"]["refresh_token"], "")
+        self.assertEqual(set(document["tokens"]), {"id_token", "access_token", "refresh_token", "account_id"})
+        self.assertIn("last_refresh", document)
+
+    def test_age_based_codex_refresh_is_preempted(self):
+        # Access token still valid, but its last_refresh nears Codex's own
+        # eight-day refresh age: the broker refreshes first.
+        self.clock.advance(credential_broker.CODEX_REFRESH_AGE_SECONDS - 3600)
+        start = self.provider.refreshes
+        document = json.loads(self.deliver())
+        self.assertEqual(self.provider.refreshes - start, 1)
+        refreshed = credential_broker._instant(document["last_refresh"])
+        self.assertEqual(refreshed, self.clock())
+
+
+if __name__ == "__main__":
+    unittest.main()

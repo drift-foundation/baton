@@ -71,6 +71,14 @@ import os
 import stat
 import time
 
+# Imported as `tools.user_credentials` by the suite and the stack, and as a
+# top-level `user_credentials` when a sibling tool runs as a script (see
+# dogfood_operator): the broker must resolve either way.
+try:
+    from . import credential_broker
+except ImportError:                                        # run as a script
+    import credential_broker
+
 __all__ = ["ENDING_MODES", "MAX_PATH", "MAX_REGISTRY_BYTES",
            "MAX_SOURCES", "OPERAND", "SCHEMA", "SourceRefusal",
            "UserCredentialSources", "add_operand", "held_registry",
@@ -110,6 +118,8 @@ MAX_PATH = 4096
 
 _REGISTRY_MEMBERS = ("schema", "sources")
 _SOURCE_MEMBERS = ("path", "provider", "reference")
+# Job 03B: a brokered source names the account's own OAuth refresh endpoint.
+_BROKER_MEMBERS = ("token_endpoint", "client_id")
 WORKER_OAUTH_FORMAT = "claude-worker-oauth"
 # A dedicated source must outlive the selected worker invocation. Operators
 # select a larger margin when their provider limit exceeds this minimum.
@@ -388,10 +398,15 @@ def held_registry(document):
     held = []
     seen = []
     for entry in sources:
-        members = (*_SOURCE_MEMBERS, "format") if type(entry) is dict and "format" in entry else _SOURCE_MEMBERS
+        brokered = type(entry) is dict and entry.get("format") in credential_broker.BROKER_FORMATS
+        members = (*_SOURCE_MEMBERS, "format", *_BROKER_MEMBERS) if brokered else (*_SOURCE_MEMBERS, "format") if type(entry) is dict and "format" in entry else _SOURCE_MEMBERS
         _document(entry, "a user credential source", members)
-        if "format" in entry and entry["format"] != WORKER_OAUTH_FORMAT:
+        if "format" in entry and entry["format"] != WORKER_OAUTH_FORMAT and not brokered:
             _refuse("unsupported credential source format")
+        if brokered:
+            if type(entry["token_endpoint"]) is not str or not entry["token_endpoint"].startswith("https://"):
+                _refuse("a brokered credential source names an https token endpoint")
+            _held_text(entry["client_id"], "a brokered credential client id")
         # BOTH HELD THE SAME WAY THE MANAGER HOLDS THEM, and neither
         # interpreted. `credentials.resolved_delivery` proves the provider and
         # the reference of one slot's mapping as exact non-empty encodable
@@ -416,6 +431,8 @@ def held_registry(document):
                      "path": path})
         if "format" in entry:
             held[-1]["format"] = entry["format"]
+        if brokered:
+            held[-1].update(token_endpoint=entry["token_endpoint"], client_id=entry["client_id"])
     return tuple(held)
 
 
@@ -558,9 +575,9 @@ class UserCredentialSources:
     replaces.
     """
 
-    __slots__ = ("place", "max_bearer")
+    __slots__ = ("place", "max_bearer", "refresher")
 
-    def __init__(self, place, *, max_bearer):
+    def __init__(self, place, *, max_bearer, refresher=None):
         # THE MANAGER'S OWN BOUND, AS AN OPERAND. There is no default: a second
         # spelling of `credentials.MAX_BEARER` here would be a second bound
         # with nothing comparing the two, and the one that governs the bytes
@@ -578,6 +595,9 @@ class UserCredentialSources:
             _held_path(place, "a credential source registry path")
         self.place = place
         self.max_bearer = max_bearer
+        # Job 03B: the ONE refresh capability of brokered sources. Injected by
+        # tests (a fake rotating provider); the production grant otherwise.
+        self.refresher = credential_broker.HttpRefresher() if refresher is None else refresher
 
     def __call__(self, provider, reference):
         return self.resolve(provider, reference)
@@ -625,6 +645,19 @@ class UserCredentialSources:
                     f"those is this reader choosing a credential the trusted "
                     f"profile did not name")
         # EXACTLY ONE, because `held_registry` refuses a duplicated pair.
+        if chosen[0].get("format") in credential_broker.BROKER_FORMATS:
+            # Job 03B: the broker is the account's only refresher; the worker
+            # receives an access-only file and never the refresh token.
+            if not subscription_file:
+                _refuse(f"a brokered credential for {named} is delivered only as a subscription-login file")
+            try:
+                return credential_broker.access_only(
+                    chosen[0]["path"], format=chosen[0]["format"], min_validity_seconds=MIN_WORKER_VALIDITY_SECONDS,
+                    refresher=self.refresher, token_endpoint=chosen[0]["token_endpoint"], client_id=chosen[0]["client_id"])
+            except credential_broker.BrokerRefusal as refusal:
+                raise SourceRefusal(f"the brokered credential for {named} is unavailable: {refusal}") from None
+            except OSError as failure:
+                raise SourceRefusal(f"the brokered credential for {named} is unavailable ({type(failure).__name__})") from None
         from baton_v12.provider_policy.home import MAX_SUBSCRIPTION_BYTES
         raw = _proved_read(chosen[0]["path"], limit=MAX_SUBSCRIPTION_BYTES if subscription_file else self.max_bearer,
                            what=f"the credential source for {named}")
