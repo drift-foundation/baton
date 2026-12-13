@@ -2561,7 +2561,7 @@ must refuse/reconcile, never retarget the effect to the new Run silently.
 | `manager submit` | Admission document; request O and document Run IDs | `job submit --document`, explicitly identified batch Jobs/runs and replay O |
 | `manager start-work` (both forwarding paths) | Captured item; `--work` J, new R, exact commit | `job schedule J`, first selection only; exact replay always original R |
 | `manager fresh-attempt` | Recovery admission; `--prior-job` R, optional successor R/full Work ID | `job replace-run J --expect-run R`; same objective stays on J under JR-2; changed acceptance uses successor Job |
-| No existing replace-run leaf | Expected current Run of J; new O and R | `job replace-run J --expect-run R --operation O`; explicit retry-run may be an alias with identical CAS, never ordinary schedule |
+| `manager replace-run --job J --expect-run R --request-id O --reason TEXT` (Work 034; refuses a live current Run) | Expected current Run of J; new O; Baton mints the successor Run | `job replace-run J --expect-run R --request-id O`; explicit retry-run may be an alias with identical CAS, never ordinary schedule |
 | `work list`, `work show` | Item list or J | `job list`, `job status J` (detail includes runs) |
 | `work label-work`, `work unlabel-work`, `work labels` | Item labels; J and O for mutation | `job label J`, `job unlabel J`, `job labels J` |
 | `work tag-work`, `work untag-work`, `work tags` | Item key/value tags; J and O | `job tag J`, `job untag J`, `job tags J` |

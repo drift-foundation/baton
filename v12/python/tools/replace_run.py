@@ -1,0 +1,187 @@
+"""Owner replace-run: a fresh Run on the same Job (DESIGN JR-1, JR-2, JR-4).
+
+Work 034. A thin installed surface over the existing S3 owners: Authority's
+run selection elects one successor, `run_replacement.replace_run` reserves and
+binds it, and the serving manager's `resume_replacements` settles the old Run's
+barrier, admits the successor and launches it. This module only resolves the
+operator's operands, refuses a Run that is still live, derives the retained
+input the Worker Manager already attests, and reports the new Run.
+
+`--request-id` is the idempotency key: the same id with the same arguments
+replays the original receipt, including the reserved successor; the same id
+with different arguments is refused. The successor's UUID is minted here once,
+on the first acceptance, and is read back from the reservation on every replay.
+"""
+from tools import command_errors
+from contextlib import ExitStack
+import json
+import sys
+from uuid import uuid4
+
+from baton_v12.authority import Authority, Refusal
+from baton_v12.contracts import ContractRefusal
+from baton_v12.job_manager import JobStore, creation, documents, projection, run_replacement, scheduler, templates
+from baton_v12.job_manager.reading import _ReadOnly
+from baton_v12.worker_manager import ControlStore, boundaries
+from tools import instance, project_catalog
+
+COMMAND = "replace-run"
+SCHEMA = "baton.v12.replace-run/1"
+# A stage in one of these states is still being worked, offered or answered:
+# its Run is live and is not replaced. `blocked` is a dependent that a failed
+# or cancelled phase will never open.
+_LIVE_STATES = tuple(state for state in documents.STAGE_STATES
+                     if state not in documents.TERMINAL_STAGE_STATES and state != "blocked")
+_ENDED_STATES = ("exceptional", "cancelled")
+
+
+def _refuse(message):
+    raise ContractRefusal("refused", "precondition", message)
+
+
+def live_reason(jobs, control, authority, *, work_id, run):
+    """Why Run `run` is still live, or None when it failed or was cancelled.
+
+    Replacement is for a Run that has ended: a cancellation whose shutdown is
+    complete, or a failed phase with nothing still running, offered, answered
+    or pending an owner Start. The S3 barrier is then read for the Run itself,
+    so a runtime that may still execute, an unreleased allocation, an active
+    writer, an unsettled offer or an Authority assignment keeps it live.
+    """
+    document = projection.status(jobs, _ReadOnly(control), observed_at=jobs._now(), job_ids=[run])
+    job = next((one for one in document["jobs"] if one["job_id"] == run), None)
+    if job is None:
+        return "Run " + run + " is not recorded in this instance"
+    for stage in job["stages"]:
+        if stage["state"] in _LIVE_STATES:
+            return "Run " + run + " is live: phase " + stage["kind"] + " is " + stage["state"]
+        if stage.get("owner_start_pending"):
+            return "Run " + run + " is live: phase " + stage["kind"] + " has a pending owner Start"
+    cancellation = job.get("cancellation")
+    shutdown = (cancellation or {}).get("shutdown")
+    if cancellation is not None and shutdown != "complete":
+        return "Run " + run + " is live: its cancellation has not completed (shutdown " + str(shutdown) + ")"
+    if shutdown != "complete" and not any(stage["state"] in _ENDED_STATES for stage in job["stages"]):
+        return "Run " + run + " is live: no phase failed and it was not cancelled"
+    barrier = scheduler.replacement_barrier(jobs, authority, control, dict(work_id=work_id, predecessor=run, job_id=run))
+    if barrier["holds"]:
+        hold = barrier["holds"][0]
+        return "Run " + run + " is live: " + hold["kind"] + " (" + hold["identity"] + ")"
+    return None
+
+
+def retained_input(jobs, control, *, work_id, run, base):
+    """The predecessor line's current frozen checkpoint, as attributed input.
+
+    The Worker Manager's own attestation decides: the line of `run` (its Run
+    scope, or the Work's original line), its current checkpoint's head and
+    tree, and the attempt whose writer froze it. A line with no checkpoint, or
+    one whose head is the original review base, carries nothing and the new
+    Run starts from that base. S3 re-proves custody, writer release, base and
+    head before it materializes this input.
+    """
+    scope = creation.run_scope_of(jobs, run)
+    line = control._connection.execute(
+        "SELECT line_id,declared_base,current_checkpoint_id FROM review_lines WHERE authority_uuid=? AND work_id=? AND coalesce(run_id,'')=?",
+        (jobs.authority_uuid, work_id, scope or "")).fetchone()
+    if line is None or line["current_checkpoint_id"] is None:
+        return None
+    if line["declared_base"] != base:
+        _refuse("the predecessor line's base differs from the original review base; carry it explicitly")
+    checkpoint = control._connection.execute(
+        "SELECT c.head_object,c.tree_object,c.state,w.runtime_attempt_id FROM line_checkpoints c JOIN line_writers w ON w.writer_id=c.writer_id WHERE c.checkpoint_id=?",
+        (line["current_checkpoint_id"],)).fetchone()
+    if checkpoint is None or checkpoint["state"] != "frozen":
+        _refuse("the predecessor line's current checkpoint is not frozen")
+    if checkpoint["head_object"] == base:
+        return None
+    return dict(head=checkpoint["head_object"], tree=checkpoint["tree_object"], producing_attempt=checkpoint["runtime_attempt_id"])
+
+
+def _successor_resolution(jobs, run, successor):
+    original = creation.resolution_of(jobs, run)
+    if original is None:
+        _refuse("Run " + run + " has no frozen resolution to replace")
+    request = templates._request_of(original)
+    request["task"] = dict(request["task"], job_id=successor, submission_id="replacement-" + successor)
+    return templates.resolve(request, configuration=templates._configuration_of(original))
+
+
+def _next_action(jobs, control, authority, binding, display):
+    barrier = scheduler.replacement_barrier(jobs, authority, control, binding)
+    first = binding["selection"]["job_id"]
+    if scheduler_active(jobs, binding):
+        return "Run " + first + " is the acting Run of Job " + display + "; follow it with manager view"
+    if barrier["holds"]:
+        hold = barrier["holds"][0]
+        return ("waiting: the serving manager launches Run " + first + " after the predecessor's "
+                + hold["kind"] + " (" + hold["identity"] + ") settles")
+    return "the serving manager admits Run " + first + " and launches its first phase on its next pass"
+
+
+def scheduler_active(jobs, binding):
+    return jobs.operation_record(scheduler.REPLACEMENT_ACTIVE + ":" + binding["operation_id"]) is not None
+
+
+def replace(selector_path, *, job, expect_run, request_id, reason, clock):
+    selector = instance.read(selector_path)
+    instance.verify(selector)
+    places = instance.layout(selector["destination"])
+    owner = project_catalog._authenticate(selector, selector_path)
+    boundaries.text(reason, "replacement reason")
+    if not reason.strip():
+        _refuse("replace-run requires a nonblank --reason")
+    with ExitStack() as opened:
+        authority = opened.enter_context(Authority.open(places["authority_store"], expected_authority_uuid=selector["authority_uuid"]))
+        jobs = opened.enter_context(JobStore.open(selector["job_store"], authority_uuid=selector["authority_uuid"], incarnation="owner-replace-run", clock=clock))
+        control = opened.enter_context(ControlStore.open_readonly(selector["control_store"], incarnation="owner-replace-run", clock=clock))
+        work_id = authority.resolve_work(job)
+        display = authority.work_display_id(work_id)
+        reserved = run_replacement.receipt(jobs, request_id, run_replacement.RESERVE)
+        if reserved is not None:
+            # Exact replay: every operand comes back from the reservation; a
+            # changed argument is refused by the reservation's own signature.
+            if (reserved["work_id"], reserved["predecessor"], reserved["reason"], reserved["instance_id"]) != (work_id, expect_run, reason, selector["destination"]):
+                _refuse("request id " + request_id + " was used with different arguments")
+            operands = dict(expect_revision=reserved["expect_revision"], resolution=reserved["resolution"],
+                            source=reserved["source"], retained=reserved["retained"])
+        else:
+            runs = authority.job_runs(work_id)
+            if runs["selected_job_id"] != expect_run:
+                _refuse("--expect-run " + expect_run + " is not the current Run of Job " + display
+                        + " (current: " + str(runs["selected_job_id"]) + ")")
+            reason_live = live_reason(jobs, control, authority, work_id=work_id, run=expect_run)
+            if reason_live is not None:
+                _refuse(reason_live + "; replace-run needs an ended Run")
+            source = creation.project_source_of(jobs, expect_run)
+            if source is None:
+                _refuse("Run " + expect_run + " has no frozen project source")
+            successor = str(uuid4())
+            operands = dict(expect_revision=runs["revision"], resolution=_successor_resolution(jobs, expect_run, successor),
+                            source=source, retained=retained_input(jobs, control, work_id=work_id, run=expect_run, base=source["revision"]))
+        binding = run_replacement.replace_run(jobs, authority, owner, operation_id=request_id, instance_id=selector["destination"],
+                                              work_id=work_id, expect_run=expect_run, reason=reason, **operands)
+        return dict(schema=SCHEMA, request_id=request_id, job=display, work_id=work_id, predecessor=expect_run,
+                    run_id=binding["job_id"], revision=binding["selection"]["revision"],
+                    original_review_base=binding["original_review_base"], retained=binding["retained"],
+                    next_action=_next_action(jobs, control, authority, binding, display))
+
+
+def main(argv, *, clock=None, stream=None):
+    from tools.job_manager import _utc_clock
+    parser = command_errors.ArgumentParser(prog="manager replace-run", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--instance", required=True, help="installed instance.json selector")
+    parser.add_argument("--job", required=True, help="the Job: its display id (e.g. 02M) or full Work id")
+    parser.add_argument("--expect-run", required=True, help="the full UUID of the Job's current Run; a stale Run refuses with no effects")
+    parser.add_argument("--request-id", required=True,
+                        help="a fresh UUID you generate; the same id with the same arguments replays the original result; "
+                             "the same id with different arguments is refused")
+    parser.add_argument("--reason", required=True, help="why the Run is replaced")
+    args = parser.parse_args(argv)
+    try:
+        result = replace(instance.selector_path(args.instance), job=args.job, expect_run=args.expect_run,
+                         request_id=args.request_id, reason=args.reason, clock=clock or _utc_clock())
+    except Refusal as refusal:
+        raise ContractRefusal("refused", "precondition", str(refusal)) from refusal
+    print(json.dumps(result, sort_keys=True), file=stream or sys.stdout)
+    return 0

@@ -95,6 +95,7 @@
   {"module": "worker_assignment", "argv": ["manager", "reassign-worker"]},
   {"module": "manual_takeover", "argv": ["manager", "take-manual-control"]},
   {"module": "start_withdrawal", "argv": ["manager", "withdraw-start"]},
+  {"module": "replace_run", "argv": ["manager", "replace-run"]},
   {"module": "design_approval_command", "argv": ["manager", "design-proposal"]},
   {"module": "design_approval_command", "argv": ["manager", "approve-design"]},
   {"module": "recover_answered", "argv": ["manager", "recover-answered"]},

@@ -695,3 +695,182 @@ class RecoveryCuts(TestCase):
         self.assertEqual(self.case.authority.job_runs(self.case.work)['acting_job_id'], binding['job_id'])
         self.assertEqual(self.store._connection.execute('SELECT count(*) FROM operations WHERE kind=?', (scheduler.REPLACEMENT_ACTIVE,)).fetchone()[0], 1)
         scheduler.require_run_dispatch(self.store, binding['job_id'])
+
+
+
+class ReplaceRunCommand(TestCase):
+    """Work 034: `manager replace-run` over the existing S3 owners.
+
+    The installed command runs against the fixture's real instance, Authority,
+    Run store and Worker Manager; only the provider and engine are the
+    fixture's deterministic simulations. Each test fails on a tree without the
+    command (`replace-run` is not a manager verb there).
+    """
+
+    def failed_run(self, reviewed=False):
+        """An implementation whose worker declared `unable`: a FAILED Run.
+
+        `reviewed` first freezes a checkpoint that a review returned with
+        changes requested, so the failed correction leaves retained commits.
+        """
+        from tests.tools.test_parked_work_nomination import JoinedNomination
+        from baton_v12.worker_manager import review_cycles
+        case = JoinedNomination('runTest')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        held = case.deployment()
+        case.capture_pair()
+        first = case.start()
+        case.adopted(held)
+        old = case.driven(held, case.job)
+        self.checkpoint = None
+        if reviewed:
+            self.producer = old['attempt_id']
+            self.assertEqual(case.turn(held, 'implementation', old['attempt_id'], case.job), 0)
+            review = case.driven(held, case.job, kind='review')
+            reviewer = case.worker_of(held['composed'], 'review')
+            attachment = review_cycles.review_for_attempt(held['control'], attempt_id=review['attempt_id'], generation=reviewer.stage.deployment.generation_of(review['attempt_id']))
+            self.checkpoint = review_cycles.checkpoint_of(held['control'], attachment['checkpoint_id'])
+            case._judging = case.reviewing_agent(self.checkpoint['evidence'], verdict='changes-requested')
+            self.assertEqual(case.turn(held, 'review', review['attempt_id'], case.job), 0)
+            case._judging = None
+            old = case.driven(held, case.job)
+        producing = case.producing_agent
+        def unable():
+            agent = producing()
+            work = agent.work
+            agent.work = lambda seen, declared: dict(work(seen, declared), disposition='unable')
+            return agent
+        case.producing_agent = unable
+        self.assertEqual(case.turn(held, 'implementation', old['attempt_id'], case.job), 0)
+        case.ticked(held, rounds=3)
+        case.producing_agent = producing
+        self.assertEqual(case.states(held, case.job)['implementation'], 'exceptional')
+        return case, held, first, old['attempt_id']
+
+    def cancelled_run(self):
+        from baton_v12.job_manager import cancellation
+        case, held, first, failed = PrelaunchCancellation.prelaunch_refused(self)
+        cancellation.request(held['jobs'], job_id=case.job, reason='Owner cancels the pre-launch failure')
+        case.ticked(held, rounds=3)
+        return case, held, first, failed
+
+    def command(self, case, *, job=None, expect_run=None, request_id=None, reason='Fresh Run of the unchanged objective'):
+        import io
+        import json
+        from tools import job_manager
+        out = io.StringIO()
+        argv = ['replace-run', '--instance', case.selector, '--job', job or case.captures[1]['work_id'],
+                '--expect-run', expect_run or case.job, '--request-id', request_id or str(uuid4()), '--reason', reason]
+        try:
+            code = job_manager.main(argv, stream=out)
+        except SystemExit as exit:
+            code = exit.code  # a tree without the verb rejects it in its parser
+        self.assertEqual(code, 0)
+        return json.loads(out.getvalue())
+
+    def unchanged(self, case, held, first, runs):
+        from baton_v12.job_manager import run_replacement
+        self.assertEqual(held['composed'].authority.job_runs(first['work_id']), runs)
+        self.assertEqual(run_replacement.reservations(held['jobs']._connection), [])
+
+    def launched(self, case, held, first, answer, prior_attempt):
+        starts = len(case.engine.starts)
+        successor = answer['run_id']
+        self.assertNotEqual(successor, case.job)
+        self.assertEqual(answer['predecessor'], case.job)
+        new = case.driven(held, successor)
+        self.assertEqual(held['composed'].authority.job_runs(first['work_id'])['acting_job_id'], successor)
+        self.assertEqual(len(case.engine.starts), starts + 1)
+        self.assertNotEqual(new['attempt_id'], prior_attempt)
+        self.assertNotEqual(held['composed'].deployment.line_for(case.job)['line_id'], held['composed'].deployment.line_for(successor)['line_id'])
+        self.assertEqual(case.turn(held, 'implementation', new['attempt_id'], successor), 0)
+        return new
+
+    def test_replace_after_cancel_admits_launches_and_acts(self):
+        case, held, first, failed = self.cancelled_run()
+        answer = self.command(case, job=held['composed'].authority.work_display_id(first['work_id']))
+        self.assertEqual(answer['retained'], None)
+        self.assertIn(answer['run_id'], answer['next_action'])
+        self.launched(case, held, first, answer, failed)
+
+    def test_replace_after_failed_run_admits_launches_and_acts(self):
+        from baton_v12.job_manager import main_thread, worker_inbox
+        case, held, first, failed = self.failed_run()
+        owner = case.owner
+        actor = dict(authority_uuid=owner.authority_uuid, participant=owner.participant, principal=owner.principal, uid=owner.uid)
+        main_thread.note(held['jobs'], held['composed'].authority, case.job, 'Owner guidance given to the failed Run',
+                         actor=actor, operation_id=str(uuid4()))
+        answer = self.command(case)
+        self.launched(case, held, first, answer, failed)
+        # Inherited owner guidance reaches the new Run's inbox.
+        inbox = worker_inbox.read(held['jobs'], held['composed'].authority, answer['run_id'])['entries']
+        self.assertTrue(any('Owner guidance given to the failed Run' in str(entry['body']) for entry in inbox))
+
+    def test_failed_run_after_review_carries_its_checkpoint_head(self):
+        case, held, first, failed = self.failed_run(reviewed=True)
+        # Deterministic checkpoint-profile boundary, as in JoinedDispatch.
+        case.profile_seam.head_of = lambda path: case.profile_seam.held[case.profile_seam.current_revision]['head']
+        answer = self.command(case)
+        evidence = self.checkpoint['evidence']
+        self.assertEqual(answer['retained'], dict(head=evidence['head'], tree=evidence['tree'], producing_attempt=self.producer))
+        self.assertEqual(answer['original_review_base'], evidence['base'])
+        self.launched(case, held, first, answer, failed)
+
+    def test_stale_expected_run_refuses_without_effects(self):
+        case, held, first, failed = self.cancelled_run()
+        runs = held['composed'].authority.job_runs(first['work_id'])
+        with self.assertRaisesRegex(ContractRefusal, 'is not the current Run'):
+            self.command(case, expect_run=str(uuid4()))
+        self.unchanged(case, held, first, runs)
+
+    def test_replay_is_idempotent_and_changed_arguments_refuse(self):
+        case, held, first, failed = self.cancelled_run()
+        request = str(uuid4())
+        answer = self.command(case, request_id=request)
+        runs = held['composed'].authority.job_runs(first['work_id'])
+        again = self.command(case, request_id=request)
+        self.assertEqual(again['run_id'], answer['run_id'])
+        self.assertEqual({k: v for k, v in again.items() if k != 'next_action'}, {k: v for k, v in answer.items() if k != 'next_action'})
+        self.assertEqual(held['composed'].authority.job_runs(first['work_id']), runs)
+        with self.assertRaisesRegex(ContractRefusal, 'different arguments'):
+            self.command(case, request_id=request, reason='Another reason')
+        self.assertEqual(held['composed'].authority.job_runs(first['work_id']), runs)
+        self.launched(case, held, first, answer, failed)
+
+    def test_two_concurrent_replacements_of_one_run_have_one_winner(self):
+        import threading
+        case, held, first, failed = self.cancelled_run()
+        gate = threading.Barrier(2)
+        outcomes = []
+        def attempt():
+            gate.wait()
+            try:
+                outcomes.append(('won', self.command(case)))
+            except (ContractRefusal, Refusal) as refusal:
+                outcomes.append(('lost', str(refusal)))
+        threads = [threading.Thread(target=attempt) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(120)
+        self.assertEqual(sorted(kind for kind, _ in outcomes), ['lost', 'won'], outcomes)
+        winner = next(value for kind, value in outcomes if kind == 'won')
+        runs = held['composed'].authority.job_runs(first['work_id'])
+        self.assertEqual((runs['selected_job_id'], runs['revision']), (winner['run_id'], 2))
+        self.launched(case, held, first, winner, failed)
+
+    def test_live_run_is_refused_with_its_reason(self):
+        from tests.tools.test_parked_work_nomination import JoinedNomination
+        case = JoinedNomination('runTest')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        held = case.deployment()
+        case.capture_pair()
+        first = case.start()
+        case.adopted(held)
+        case.driven(held, case.job)
+        runs = held['composed'].authority.job_runs(first['work_id'])
+        with self.assertRaisesRegex(ContractRefusal, 'is live: phase implementation is (starting|waiting|running)'):
+            self.command(case)
+        self.unchanged(case, held, first, runs)
