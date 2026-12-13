@@ -291,3 +291,51 @@ def transfer_acting(core, *, binding, barrier):
                            (work_id, current['revision']))
         return dict(work_id=work_id, job_id=job_id, predecessor=binding['predecessor'], revision=current['revision'])
     return core._store.replay(operation, signature_of('run-acting', operands), act, at=core._now())
+
+
+def withdraw(core, owner, *, reservation, reason):
+    """Owner-authenticated entry; see `complete_withdrawal`."""
+    from .catalog import _owner
+    return complete_withdrawal(core, actor=_owner(core, owner), reservation=reservation, reason=reason)
+
+
+def complete_withdrawal(core, *, actor, reservation, reason):
+    """03F: return a pending, never-acting replacement election to its predecessor.
+
+    The Run owner has already journaled its withdrawal, which admission checks
+    under its own lock, so the successor can no longer be admitted. The
+    elected history row keeps its receipt and is marked withdrawn (the same
+    kind of disposition update acting transfer makes); the selection names the
+    predecessor again at the same revision, which a fresh replacement expects.
+    The withdrawal receipt is this operation's own journal. A reservation that was never elected changes
+    nothing here. Exact replay returns the same receipt.
+    """
+    from .identity import signature_of
+    from ..contracts import digest
+    work_id = reservation['work_id']
+    check_work_id(work_id)
+    operation = 'run-replacement-withdrawn:' + reservation['operation_id']
+    operands = dict(reservation_digest=digest(reservation), actor=actor, reason=reason)
+    at = core._now()
+    def act():
+        current = read(core, work_id)
+        elected = [row for row in current['history'] if row['receipt'].get('reservation_operation') == reservation['operation_id']]
+        if not elected:
+            return dict(work_id=work_id, job_id=reservation['job_id'], predecessor=reservation['predecessor'], elected=False, revision=current['revision'])
+        if (current['selected_job_id'] != reservation['job_id'] or current['acting_job_id'] == reservation['job_id']
+                or current['history'][-1]['disposition'] != 'replacement-pending'
+                or current['history'][-1]['receipt'].get('reservation_operation') != reservation['operation_id']):
+            raise Refusal('replacement Run ' + reservation['job_id'] + ' is no longer a pending election (selected Run '
+                          + str(current['selected_job_id']) + ', acting Run ' + str(current['acting_job_id'])
+                          + '), so there is nothing to withdraw; the selected Run is ' + str(current['selected_job_id'])
+                          + ': follow it with `manager view`, stop it with `manager cancel-job --job ' + work_id
+                          + '`, or once it has ended replace it with `manager replace-run --job ' + work_id + ' --expect-run ' + str(current['selected_job_id']) + '`')
+        revision = current['revision']
+        receipt = dict(schema='baton.v12.run-replacement-withdrawal/1', authority_uuid=core.authority_uuid, work_id=work_id,
+                       job_id=reservation['predecessor'], withdrawn_job_id=reservation['job_id'], revision=revision,
+                       operation_id=operation, reservation_operation=reservation['operation_id'], reason=reason, actor=actor, at=at)
+        connection = core._store._db
+        connection.execute("UPDATE work_run_history SET disposition='replacement-withdrawn' WHERE work_id=? AND revision=?", (work_id, revision))
+        connection.execute('UPDATE work_run_state SET selected_job_id=? WHERE work_id=?', (reservation['predecessor'], work_id))
+        return dict(receipt, elected=True)
+    return core._store.replay(operation, signature_of('run-replacement-withdrawn', operands), act, at=at)

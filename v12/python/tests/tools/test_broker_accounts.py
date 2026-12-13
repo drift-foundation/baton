@@ -6,6 +6,7 @@ import base64
 import contextlib
 import io
 import json
+import fcntl
 import os
 from pathlib import Path
 import tempfile
@@ -242,6 +243,29 @@ class BrokerAccountsTest(unittest.TestCase):
         self.assertNotIn("claude-here", text)
         code, text = self.run_tool("--root", str(self.root), "status", env={"BATON_BROKER_ROOT": str(other)})
         self.assertIn("[claude-here]", text)
+
+    def test_marker_of_a_refresh_in_progress_is_not_a_relogin(self):
+        # Batch 2026-12-13 race: a second instance saw the first one's in-flight marker
+        # outside the broker lock and reported "needs login" for a healthy account.
+        source = self.account("claude-busy", claude_doc(T0 + 86400))
+        account = broker_accounts.accounts_at(self.root, [])[0]
+        lock = os.open(str(source) + ".broker-lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        Path(str(source) + ".broker-inflight").write_text("")
+        def finish():
+            time.sleep(0.2)
+            os.unlink(str(source) + ".broker-inflight")
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        holder = threading.Thread(target=finish)
+        holder.start()
+        try:
+            self.assertIsNone(account.login_reason())
+        finally:
+            holder.join()
+            os.close(lock)
+        # A marker that outlives its lock holder still means RELOGIN.
+        Path(str(source) + ".broker-inflight").write_text("")
+        self.assertEqual(account.login_reason(), "in-flight marker present (RELOGIN)")
 
     def test_same_root_instances_serialize_through_broker_lock(self):
         source = self.account("claude-race", claude_doc(T0 + 60))

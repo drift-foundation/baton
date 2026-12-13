@@ -1721,7 +1721,7 @@ def template_version_of(store, job_id):
         {"template_version": schema.TEMPLATE_JOB_COLUMNS["template_version"]})["template_version"])
 
 
-def _task_agrees(resolution, derived):
+def _task_agrees(resolution, derived, *, recorded=False):
     """This Job's submitted input identity IS the task it will be delivered.
 
     W363066. The whole finding is that these two can disagree: a Job whose
@@ -1736,11 +1736,18 @@ def _task_agrees(resolution, derived):
     """
     if "input_manifest" not in derived:
         return
-    from ..contracts.manifest import job_input_identity
+    from ..contracts.manifest import job_input_identity, names_job_input
 
     named = job_input_identity(derived["input_manifest"],
                                what="a created Job's own input")
     submitted = resolution["submission"]["jobs"][0]["input_digest"]
+    # 03F: A RECORDED identity (a replacement re-submitting its predecessor's
+    # frozen input) is held to `names_job_input`, the reader that also accepts
+    # the pre-02O projection a Job admitted before 02O recorded. A fresh
+    # creation still derives and must name the current projection.
+    if recorded and names_job_input(derived["input_manifest"], submitted,
+                                    what="a created Job's own input"):
+        return
     if named != submitted:
         _refuse(f"this Job's submitted input identity is "
                 f"{name_value(submitted)} and the manifest naming its own "
@@ -2001,7 +2008,7 @@ def admit_replacement(store, binding):
     if len(snapshots) != 1:
         _refuse('replacement predecessor has no exact input snapshot')
     derived = json.loads(json.loads(snapshots[0]['result'])['derived'])
-    _task_agrees(resolution, derived)
+    _task_agrees(resolution, derived, recorded=True)
     derived = dict(derived, project_source=reserved['source'])
     prior_binding = project_binding_of(store, prior['job_id'])
     project = dict(prior_binding, job_id=reserved['job_id'], request_digest=reserved['request_digest'],
@@ -2012,6 +2019,8 @@ def admit_replacement(store, binding):
     def perform(connection):
         if run_replacement.receipt(store, binding['operation_id'], run_replacement.BIND) != binding:
             _refuse('replacement binding changed before admission')
+        if run_replacement.withdrawn_in(connection, binding['operation_id']) is not None:
+            _refuse('replacement was withdrawn by the owner; it is not admitted')
         if any(reserved[key] != binding[key] for key in ('job_id', 'work_id', 'predecessor')):
             _refuse('replacement reservation and binding disagree')
         operands = _intent_of(reserved)

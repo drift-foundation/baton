@@ -1632,6 +1632,9 @@ def main(argv, *, clock=None, stream=None):
     if argv and argv[0] == "replace-run":
         from tools import replace_run
         return replace_run.main(argv[1:], clock=clock, stream=stream)
+    if argv and argv[0] == "withdraw-replacement":
+        from tools import replacement_withdrawal
+        return replacement_withdrawal.main(argv[1:], clock=clock, stream=stream)
     if argv and argv[0] == "withdraw-start":
         from tools import start_withdrawal
         return start_withdrawal.main(argv[1:], clock=clock, stream=stream)
@@ -1686,7 +1689,7 @@ def main(argv, *, clock=None, stream=None):
         prog="job_manager",
         description="Submit Jobs to the v12 Job manager, read its status, or "
                     "run its control loop. Instance-addressed commands: "
-                    "reassign-worker, replace-run, settle-attempt, settlement-preview, settle-stopped, settlement-status, settlement-remove, "
+                    "reassign-worker, replace-run, withdraw-replacement, settle-attempt, settlement-preview, settle-stopped, settlement-status, settlement-remove, "
                     "create --mode manual, add-phase, start-phase, withdraw-start, finish-phase, close-job, archive-job, restore-job, "
                     "design-proposal, approve-design, "
                     "cancel-job, cancel-status, recovery-item, "

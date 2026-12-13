@@ -219,6 +219,13 @@ def _job_headline(job, phases):
                                 + _status_text(declined["candidate"]["checkpoint_id"]) + "; recorded by "
                                 + _status_text(declined["recorded_by"]["participant"]) + " at "
                                 + _status_text(declined["recorded_at"]) + ".")
+    # 03F: A REFUSED REPLACEMENT IS AN OWNER DECISION ON THE PREDECESSOR'S ROW:
+    # its successor Run has no row of its own until it is admitted.
+    replacement = _mapping(job.get("replacement"))
+    if replacement.get("state") == "refused":
+        return "REPLACEMENT REFUSED", ("Replacement Run " + _status_text(replacement.get("run_id")) + " was refused admission: "
+                                       + _status_text(_mapping(replacement.get("refusal")).get("message")) + ". Next: "
+                                       + _status_text(replacement.get("next_action")) + ".")
     # W386766 (owner ruling 2026-11-28): A RECORDED FAILURE KEEPS FAILED, with any cancellation shown on its
     # own line. A legacy removal records no ending at all, so once the Job's cancellation has completed it is
     # not a failure this view can claim: that Job reads CANCELLED below.

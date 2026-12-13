@@ -365,6 +365,10 @@ def replacement_run_lineage(connection, legacy):
                 or value['original_review_base'] != reserved['original_review_base'] or value['retained'] != reserved['retained']
                 or any(value[key] != reserved[key] or selection[key] != reserved[key] for key in ('job_id', 'work_id', 'predecessor'))):
             refuse('replacement binding differs from its reserved contract')
+        if run_replacement.withdrawn_in(connection, reserved['operation_id']) is not None:
+            # 03F: an owner-withdrawn, never-admitted successor confers no
+            # lineage; the predecessor may be replaced again.
+            continue
         prior = rows.get(value['predecessor'])
         if prior is None or prior['work_id'] != value['work_id']:
             refuse('replacement predecessor belongs to another Job')

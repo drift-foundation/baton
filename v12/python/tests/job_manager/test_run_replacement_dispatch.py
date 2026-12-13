@@ -936,3 +936,278 @@ class UpgradeOverAFencedNeverStartedAttempt(TestCase):
         case.ticked(held, rounds=3)
         self.assertEqual(attempts.attempt_runtime_of(held['control'], failed)['execution_runtime'], 'destroyed')
         self.assertTrue(attempts.execution_inert(held['control'], failed))
+
+
+class ContainedReplacementAdmission(TestCase):
+    """03F: one refused replacement admission never stops the serving tick.
+
+    Real Authority, Run store and creation owners. The refusal itself is an
+    interposition on `creation.admit_replacement` for one binding only (the
+    live 028 refusal is corrected below, so it can no longer be reproduced).
+    """
+    def setUp(self):
+        from pathlib import Path
+        self.case = test_run_replacement.Replacement('runTest')
+        self.addCleanup(self.case.doCleanups)
+        self.case.setUp()
+        self.store = self.case.store
+        fixture = self.case.fixture
+        self.other = fixture.start(work=fixture.captures[0]['work_id'], task='Selected A', job_id=str(uuid4()),
+                                   request_file=str(Path(fixture.root, 'nomination-a.json')))
+        self.control = ControlStore.open_readonly(fixture.owned['control_store'], incarnation='s3-contained', clock=lambda: '2026-09-02T00:00:00.000Z')
+        self.addCleanup(self.control.close)
+
+    def operands_for(self, prior, work):
+        from baton_v12.job_manager import creation, templates
+        original = creation.resolution_of(self.store, prior)
+        request = templates._request_of(original)
+        request['task'] = dict(request['task'], job_id=str(uuid4()), submission_id='replacement-' + str(uuid4()))
+        resolution = templates.resolve(request, configuration=templates._configuration_of(original))
+        return dict(operation_id=str(uuid4()), instance_id=self.case.fixture.owned['root'], work_id=work, expect_run=prior,
+                    expect_revision=1, reason='Retry unchanged acceptance', resolution=resolution,
+                    source=creation.project_source_of(self.store, prior), retained=None)
+
+    def status_of(self, store, job_id):
+        from baton_v12.job_manager import projection
+        from baton_v12.job_manager.reading import _ReadOnly
+        document = projection.status(store, _ReadOnly(self.control), observed_at=store._now(), job_ids=[job_id])
+        return next(one for one in document['jobs'] if one['job_id'] == job_id)
+
+    def refusing_pair(self):
+        from baton_v12.job_manager import creation
+        refusing = self.case.accept(self.case.operands(retained=None))
+        admitted = self.case.accept(self.operands_for(self.other['job_id'], self.other['work_id']))
+        real = creation.admit_replacement
+        calls = []
+        def admit(store, binding):
+            calls.append(binding['operation_id'])
+            if binding['operation_id'] == refusing['operation_id']:
+                raise ContractRefusal('refused', 'precondition', 'fixture refusal of this one replacement')
+            return real(store, binding)
+        return refusing, admitted, calls, mock.patch.object(creation, 'admit_replacement', admit)
+
+    def tick(self, store=None):
+        """One resume pass; a refusal escaping it is what would stop serve."""
+        from baton_v12.job_manager import scheduler
+        try:
+            scheduler.resume_replacements(store or self.store, self.case.authority, self.control)
+        except ContractRefusal as refusal:
+            return refusal
+        return None
+
+    def test_a_refusing_replacement_does_not_stop_the_tick_and_others_proceed(self):
+        refusing, admitted, calls, patched = self.refusing_pair()
+        with patched:
+            escaped = self.tick()
+        self.assertIsNone(escaped, 'one refused replacement stopped the serving tick')
+        self.assertEqual(self.case.authority.job_runs(self.other['work_id'])['acting_job_id'], admitted['job_id'])
+        self.assertEqual(self.case.authority.job_runs(self.case.work)['acting_job_id'], self.case.prior)
+
+    def test_the_refusal_is_visible_on_the_run_with_a_next_action(self):
+        from tools import job_observation
+        refusing, admitted, calls, patched = self.refusing_pair()
+        with patched:
+            self.tick()
+        shown = self.status_of(self.store, self.case.prior).get('replacement')
+        self.assertIsNotNone(shown, 'the refusal is not visible in status')
+        self.assertEqual((shown['state'], shown['run_id']), ('refused', refusing['job_id']))
+        self.assertIn('fixture refusal of this one replacement', shown['refusal']['message'])
+        self.assertIn('withdraw-replacement', shown['next_action'])
+        headline, reason = job_observation._job_headline(self.status_of(self.store, self.case.prior), [])
+        self.assertEqual(headline, 'REPLACEMENT REFUSED')
+        self.assertIn('withdraw-replacement', reason)
+
+    def test_no_hot_loop_retry_only_after_restart_and_admits_once_fixed(self):
+        from baton_v12.job_manager import JobStore
+        refusing, admitted, calls, patched = self.refusing_pair()
+        with patched:
+            for _ in range(4):
+                self.tick()
+            self.assertEqual(calls.count(refusing['operation_id']), 1, 'a refused replacement is retried every tick')
+            # A manager restart (new incarnation) retries it exactly once.
+            restarted = JobStore.open(self.case.fixture.owned['job_store'], authority_uuid=self.store.authority_uuid,
+                                      incarnation='s3-contained-restart', clock=lambda: '2026-09-02T00:00:01.000Z')
+            self.addCleanup(restarted.close)
+            self.tick(restarted)
+            self.tick(restarted)
+            self.assertEqual(calls.count(refusing['operation_id']), 2)
+        # Once the cause is gone, the next start admits it with no owner action.
+        fixed = JobStore.open(self.case.fixture.owned['job_store'], authority_uuid=self.store.authority_uuid,
+                              incarnation='s3-contained-fixed', clock=lambda: '2026-09-02T00:00:02.000Z')
+        self.addCleanup(fixed.close)
+        self.assertIsNone(self.tick(fixed))
+        self.assertEqual(self.case.authority.job_runs(self.case.work)['acting_job_id'], refusing['job_id'])
+        self.assertEqual(self.status_of(fixed, self.case.prior)['replacement']['state'], 'active')
+
+
+class PreO2OManifestReplacement(TestCase):
+    """03F root cause, Job 028's shape: the predecessor's per-Job manifest was
+    admitted under the pre-02O Job input projection, so its recorded
+    `input_digest` is the legacy identity of that manifest. Real owners; the
+    pre-02O projection is selected only while the predecessor is created."""
+    def test_legacy_recorded_identity_admits_its_replacement(self):
+        from baton_v12.contracts import manifest
+        from baton_v12.job_manager import creation, scheduler
+        import json
+        case = test_run_replacement.Replacement('runTest')
+        self.addCleanup(case.doCleanups)
+        with mock.patch.object(manifest, 'JOB_INPUT_EXCLUDED', manifest._LEGACY_JOB_INPUT_EXCLUDED):
+            case.setUp()
+        store = case.store
+        snapshots = [store.operation_record(kind + ':' + case.prior) for kind in (creation.SOURCE_SNAPSHOT, creation.START_SNAPSHOT)]
+        derived = json.loads(json.loads(next(one for one in snapshots if one is not None)['result'])['derived'])
+        recorded = creation.resolution_of(store, case.prior)['submission']['jobs'][0]['input_digest']
+        # Precondition: the shape the live refusal named -- a per-Job manifest
+        # whose current identity differs from the identity the Run recorded.
+        self.assertIn('input_manifest', derived)
+        self.assertNotEqual(manifest.job_input_identity(derived['input_manifest']), recorded)
+        self.assertTrue(manifest.names_job_input(derived['input_manifest'], recorded))
+        control = ControlStore.open_readonly(case.fixture.owned['control_store'], incarnation='s3-legacy', clock=lambda: '2026-09-02T00:00:00.000Z')
+        self.addCleanup(control.close)
+        binding = case.accept(case.operands(retained=None))
+        before = creation.job_task_of(store, case.prior)
+        try:
+            scheduler.resume_replacements(store, case.authority, control)
+        except ContractRefusal as refusal:
+            self.fail('the 028-shaped replacement was refused: ' + refusal.message)
+        self.assertEqual(case.authority.job_runs(case.work)['acting_job_id'], binding['job_id'])
+        self.assertEqual(creation.job_task_of(store, binding['job_id']), before)
+        self.assertEqual(creation.resolution_of(store, binding['job_id'])['submission']['jobs'][0]['input_digest'], recorded)
+
+
+class ReplacementWithdrawal(TestCase):
+    """03F owner verb: withdraw an unadmitted replacement reservation."""
+    def setUp(self):
+        self.case = test_run_replacement.Replacement('runTest')
+        self.addCleanup(self.case.doCleanups)
+        self.case.setUp()
+        self.store = self.case.store
+        self.control = ControlStore.open_readonly(self.case.fixture.owned['control_store'], incarnation='s3-withdraw', clock=lambda: '2026-09-02T00:00:00.000Z')
+        self.addCleanup(self.control.close)
+
+    def withdraw(self, binding, reason='Replacement admission refused; abandon it'):
+        return run_replacement.withdraw(self.store, self.case.authority, self.case.owner, work_id=self.case.work, run=binding['job_id'], reason=reason)
+
+    def test_withdraw_before_admission_unfences_and_allows_another_replacement(self):
+        from baton_v12.job_manager import scheduler
+        binding = self.case.accept(self.case.operands(retained=None))
+        self.assertIsNotNone(run_replacement.fence_in(self.store._connection, self.case.prior))
+        receipt = self.withdraw(binding)
+        self.assertEqual(receipt['predecessor'], self.case.prior)
+        runs = self.case.authority.job_runs(self.case.work)
+        self.assertEqual((runs['selected_job_id'], runs['acting_job_id']), (self.case.prior, self.case.prior))
+        self.assertIsNone(run_replacement.fence_in(self.store._connection, self.case.prior))
+        run_replacement.require_unfenced(self.store._connection, self.case.prior)
+        # Never admitted afterwards, however often the manager ticks.
+        scheduler.resume_replacements(self.store, self.case.authority, self.control)
+        self.assertIsNone(self.store.operation_record(run_replacement.ADMITTED + ':' + binding['operation_id']))
+        self.assertEqual(submission.stages_of(self.store, binding['job_id']), [])
+        # The ended predecessor can be replaced again, and that one is admitted.
+        again = self.case.accept(self.case.operands(retained=None, expect_revision=runs['revision']))
+        self.store.run_lineage()
+        scheduler.resume_replacements(self.store, self.case.authority, self.control)
+        self.assertEqual(self.case.authority.job_runs(self.case.work)['acting_job_id'], again['job_id'])
+
+    def test_withdraw_replays_exactly_and_refuses_changed_reason(self):
+        binding = self.case.accept(self.case.operands(retained=None))
+        first = self.withdraw(binding)
+        self.assertEqual(self.withdraw(binding), first)
+        changed = self.withdraw(binding, reason='A different reason')
+        self.assertEqual(changed['reason'], first['reason'])
+        self.assertIn('original reason', changed['note'])
+
+    def test_wrong_run_names_the_reserved_replacement_and_its_command(self):
+        binding = self.case.accept(self.case.operands(retained=None))
+        with self.assertRaisesRegex(ContractRefusal, 'reserved replacement is Run ' + binding['job_id'] + '.*replacement.run_id.*withdraw-replacement'):
+            run_replacement.withdraw(self.store, self.case.authority, self.case.owner, work_id=self.case.work, run=str(uuid4()), reason='x')
+        self.withdraw(binding)
+        with self.assertRaisesRegex(ContractRefusal, 'no unadmitted replacement.*replacement.run_id.*close-job.*replace-run'):
+            run_replacement.withdraw(self.store, self.case.authority, self.case.owner, work_id=self.case.work, run=str(uuid4()), reason='x')
+
+    def test_crash_between_halves_heals_on_the_next_tick_and_status_never_offers_a_refusing_close(self):
+        from baton_v12.authority import run_selection
+        from baton_v12.job_manager import scheduler, projection
+        from baton_v12.job_manager.reading import _ReadOnly
+        binding = self.case.accept(self.case.operands(retained=None))
+        with mock.patch.object(run_selection, 'complete_withdrawal', side_effect=RuntimeError('injected crash between halves')):
+            with self.assertRaisesRegex(RuntimeError, 'injected crash'):
+                self.withdraw(binding)
+        self.assertEqual(self.case.authority.job_runs(self.case.work)['selected_job_id'], binding['job_id'])
+        def shown():
+            document = projection.status(self.store, _ReadOnly(self.control), observed_at=self.store._now(), job_ids=[self.case.prior])
+            return next(one for one in document['jobs'] if one['job_id'] == self.case.prior)['replacement']
+        self.assertEqual(shown()['state'], 'withdrawing')
+        self.assertNotIn('close-job', shown()['next_action'])
+        self.assertIn('withdraw-replacement', shown()['next_action'])
+        scheduler.resume_replacements(self.store, self.case.authority, self.control)
+        runs = self.case.authority.job_runs(self.case.work)
+        self.assertEqual(runs['selected_job_id'], self.case.prior)
+        self.assertEqual(shown()['state'], 'withdrawn')
+        self.assertIn('close-job', shown()['next_action'])
+        self.assertIsNone(self.store.operation_record(run_replacement.ADMITTED + ':' + binding['operation_id']))
+        again = self.case.accept(self.case.operands(retained=None, expect_revision=runs['revision']))
+        scheduler.resume_replacements(self.store, self.case.authority, self.control)
+        self.assertEqual(self.case.authority.job_runs(self.case.work)['acting_job_id'], again['job_id'])
+
+    def test_withdraw_is_refused_once_admitted(self):
+        from baton_v12.job_manager import scheduler
+        binding = self.case.accept(self.case.operands(retained=None))
+        scheduler.resume_replacements(self.store, self.case.authority, self.control)
+        with self.assertRaisesRegex(ContractRefusal, 'already admitted.*manager view.*cancel-job'):
+            self.withdraw(binding)
+        self.assertEqual(self.case.authority.job_runs(self.case.work)['acting_job_id'], binding['job_id'])
+
+
+class InterruptedWithdrawal(TestCase):
+    """03F: only the Run-store half committed; a second withdraw (other reason) finishes it."""
+    def test_second_withdraw_completes_with_recorded_reason_and_replace_run_works(self):
+        from baton_v12.authority import run_selection
+        from baton_v12.job_manager import scheduler
+        case = test_run_replacement.Replacement('runTest')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        control = ControlStore.open_readonly(case.fixture.owned['control_store'], incarnation='s3-interrupted', clock=lambda: '2026-09-02T00:00:00.000Z')
+        self.addCleanup(control.close)
+        binding = case.accept(case.operands(retained=None))
+        with mock.patch.object(run_selection, 'complete_withdrawal', side_effect=RuntimeError('injected crash after the Run-store half')):
+            with self.assertRaises(RuntimeError):
+                run_replacement.withdraw(case.store, case.authority, case.owner, work_id=case.work, run=binding['job_id'], reason='Recorded reason')
+        self.assertEqual(case.authority.job_runs(case.work)['selected_job_id'], binding['job_id'])
+        finished = run_replacement.withdraw(case.store, case.authority, case.owner, work_id=case.work, run=binding['job_id'], reason='Another reason')
+        self.assertEqual(finished['reason'], 'Recorded reason')
+        self.assertEqual(finished['selection']['reason'], 'Recorded reason')
+        runs = case.authority.job_runs(case.work)
+        self.assertEqual(runs['selected_job_id'], case.prior)
+        again = case.accept(case.operands(retained=None, expect_revision=runs['revision']))
+        scheduler.resume_replacements(case.store, case.authority, control)
+        self.assertEqual(case.authority.job_runs(case.work)['acting_job_id'], again['job_id'])
+
+
+class RefusedWithdrawalHealing(TestCase):
+    """03F: a refused tick heal of a half-done withdrawal is recorded and shown."""
+    def test_refused_heal_is_recorded_once_and_shown_on_withdrawing_status(self):
+        from baton_v12.authority import run_selection
+        from baton_v12.job_manager import projection, scheduler
+        from baton_v12.job_manager.reading import _ReadOnly
+        case = test_run_replacement.Replacement('runTest')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        control = ControlStore.open_readonly(case.fixture.owned['control_store'], incarnation='s3-heal', clock=lambda: '2026-09-02T00:00:00.000Z')
+        self.addCleanup(control.close)
+        binding = case.accept(case.operands(retained=None))
+        with mock.patch.object(run_selection, 'complete_withdrawal', side_effect=RuntimeError('crash after the Run-store half')):
+            with self.assertRaises(RuntimeError):
+                run_replacement.withdraw(case.store, case.authority, case.owner, work_id=case.work, run=binding['job_id'], reason='Recorded reason')
+        calls = []
+        def refuse(*args, **kwargs):
+            calls.append(1)
+            raise Refusal('fixture refusal of the Authority half')
+        with mock.patch.object(run_selection, 'complete_withdrawal', refuse):
+            for _ in range(3):
+                scheduler.resume_replacements(case.store, case.authority, control)
+        self.assertEqual(len(calls), 1)
+        document = projection.status(case.store, _ReadOnly(control), observed_at=case.store._now(), job_ids=[case.prior])
+        shown = next(one for one in document['jobs'] if one['job_id'] == case.prior)['replacement']
+        self.assertEqual(shown['state'], 'withdrawing')
+        self.assertIn('fixture refusal of the Authority half', shown['refusal']['message'])
+        self.assertIn('withdraw-replacement', shown['next_action'])

@@ -19,6 +19,13 @@ from .store import job_signature
 
 RESERVE = 'run-replacement.reserved'
 BIND = 'run-replacement.bound'
+# 03F: an owner's withdrawal of an unadmitted replacement, and the serving
+# manager's durable record of a refused replacement admission.
+WITHDRAWN = 'run-replacement.withdrawn'
+REFUSED = 'run-replacement.admission-refused'
+WITHDRAWN_COMPLETE = 'run-replacement.withdrawal-completed'
+HEAL_REFUSED = 'run-replacement.withdrawal-refused'
+ADMITTED = 'run-replacement.admitted'
 
 
 def _refuse(message):
@@ -38,6 +45,12 @@ def reservations(connection):
     return [json.loads(row[0]) for row in read_rows(connection, "operations", columns=("result",), equal=(("kind", RESERVE), ("state", "committed")), order=("rowid",))]
 
 
+def withdrawn_in(connection, operation_id):
+    """03F: the owner's committed withdrawal of this reservation, or None."""
+    row = read_rows(connection, "operations", columns=("result",), equal=(("operation_id", WITHDRAWN + ':' + operation_id), ("state", "committed"))).fetchone()
+    return None if row is None else json.loads(row[0])
+
+
 def fence_in(connection, job_id):
     """An inert reservation closes new predecessor effects, not settlement.
 
@@ -45,7 +58,9 @@ def fence_in(connection, job_id):
     reservation is not dispatch permission, even if election never succeeds.
     """
     from .publication_recovery import prior_job_in
-    fences = {one['predecessor']: one for one in reversed(reservations(connection))}
+    # 03F: a withdrawn reservation no longer fences its predecessor.
+    fences = {one['predecessor']: one for one in reversed(reservations(connection))
+              if withdrawn_in(connection, one['operation_id']) is None}
     if not fences:
         return None
     seen = set()
@@ -201,3 +216,143 @@ def replace_run(store, authority, owner, *, operation_id, instance_id, work_id, 
                     original_review_base=reserved['original_review_base'], retained=retained)
     return store.transact(BIND + ':' + operation_id, BIND,
                           job_signature(BIND, dict(reservation=reserved, selection=selection)), bind)
+
+
+def refusals(store, operation_id, kind=REFUSED):
+    """03F: every recorded refusal (admission, or withdrawal completion) of one replacement, oldest first."""
+    return [json.loads(row[0]) for row in read_rows(store._connection, "operations", columns=("result",), equal=(("kind", kind), ("state", "committed")), order=("rowid",))
+            if json.loads(row[0])['operation_id'] == operation_id]
+
+
+def record_refusal(store, binding, refusal, kind=REFUSED):
+    """03F: durably record one refused admission of `binding` for this incarnation.
+
+    One record per binding per serving incarnation: the serving manager skips a
+    binding already refused under its own incarnation, so a refusal is retried
+    only after a restart (for example after deploying a fix) or never, once the
+    owner withdraws the replacement. Nothing else is written.
+    """
+    value = dict(schema='baton.v12.run-replacement-refusal/1', operation_id=binding['operation_id'],
+                 work_id=binding['work_id'], job_id=binding['job_id'], predecessor=binding['predecessor'],
+                 category=getattr(refusal, 'category', 'refused'), code=getattr(refusal, 'code', 'precondition'),
+                 message=getattr(refusal, 'message', str(refusal)), incarnation=store.incarnation, at=store._now())
+    operation = kind + ':' + binding['operation_id'] + ':' + digest(store.incarnation)[7:23]
+    operands = dict(operation_id=binding['operation_id'], incarnation=store.incarnation)
+    return store.transact(operation, kind, job_signature(kind, operands), lambda connection: value)
+
+
+def refused_this_incarnation(store, operation_id, kind=REFUSED):
+    return any(one['incarnation'] == store.incarnation for one in refusals(store, operation_id, kind))
+
+
+def reported(store, job_id):
+    """03F: the replacement of Run `job_id` as status reports it, or None.
+
+    Names the successor Run, its state (pending, refused, admitted, withdrawn)
+    and, for a refused or pending one, the owner's next action.
+    """
+    from . import scheduler
+    held = [one for one in reservations(store._connection) if one['predecessor'] == job_id]
+    if not held:
+        return None
+    reserved = held[-1]
+    operation = reserved['operation_id']
+    withdrawn = withdrawn_in(store._connection, operation)
+    found = dict(operation_id=operation, run_id=reserved['job_id'], predecessor=job_id)
+    if withdrawn is not None:
+        if store.operation_record(WITHDRAWN_COMPLETE + ':' + operation) is None:
+            # The Authority half has not been recorded yet: close/replace would
+            # still refuse, so they are not offered.
+            healing = refusals(store, operation, HEAL_REFUSED)
+            if healing:
+                found = dict(found, refusal=dict(message=healing[-1]['message'], category=healing[-1]['category'],
+                                                 code=healing[-1]['code'], at=healing[-1]['at'], incarnation=healing[-1]['incarnation']))
+            return dict(found, state='withdrawing', reason=withdrawn['reason'], withdrawn_at=withdrawn['at'],
+                        next_action=('the serving manager completes this withdrawal on its next pass; or rerun `manager withdraw-replacement --instance INSTANCE --job '
+                                     + reserved['work_id'] + ' --expect-run ' + reserved['job_id'] + ' --reason ' + json.dumps(withdrawn['reason']) + '`'))
+        return dict(found, state='withdrawn', reason=withdrawn['reason'], withdrawn_at=withdrawn['at'],
+                    next_action=('Run ' + job_id + ' is ended and unfenced: close it with `manager close-job` or replace it again with `manager replace-run --job '
+                                 + reserved['work_id'] + ' --expect-run ' + job_id + '`'))
+    if store.operation_record(scheduler.REPLACEMENT_ACTIVE + ':' + operation) is not None:
+        return dict(found, state='active', next_action='follow Run ' + reserved['job_id'])
+    admitted = store.operation_record(ADMITTED + ':' + operation)
+    if admitted is not None and admitted['state'] == 'committed':
+        return dict(found, state='admitted', next_action='the serving manager transfers acting authority to Run ' + reserved['job_id'])
+    withdraw = ('manager withdraw-replacement --instance INSTANCE --job ' + reserved['work_id'] + ' --expect-run '
+                + reserved['job_id'] + ' --reason REASON')
+    refused = refusals(store, operation)
+    if refused:
+        last = refused[-1]
+        return dict(found, state='refused', refusal=dict(message=last['message'], category=last['category'], code=last['code'],
+                    at=last['at'], incarnation=last['incarnation']),
+                    next_action=('admission is retried once after the next manager restart; to abandon this replacement run `'
+                                 + withdraw + '`'))
+    return dict(found, state='pending', next_action='the serving manager admits Run ' + reserved['job_id'] + ' on its next pass; to abandon it run `' + withdraw + '`')
+
+
+def _command(work_id, run, reason='REASON'):
+    return ('manager withdraw-replacement --instance INSTANCE --job ' + work_id + ' --expect-run ' + run
+            + ' --reason ' + (json.dumps(reason) if reason != 'REASON' else reason))
+
+
+def complete_withdrawal(store, authority, withdrawn, reserved):
+    """03F: the Authority half of a withdrawal, then its Run-store completion mark.
+
+    Replay-safe, needs no owner session (the authenticated actor is the one the
+    Run-store withdrawal recorded), and called by the owner verb and by every
+    serving tick, so a crash between the halves heals itself.
+    """
+    selection = run_selection.complete_withdrawal(authority._core, actor=withdrawn['actor'], reservation=reserved, reason=withdrawn['reason'])
+    store.transact(WITHDRAWN_COMPLETE + ':' + reserved['operation_id'], WITHDRAWN_COMPLETE,
+                   job_signature(WITHDRAWN_COMPLETE, dict(operation_id=reserved['operation_id'])), lambda connection: selection)
+    return selection
+
+
+def withdraw(store, authority, owner, *, work_id, run, reason):
+    """03F: withdraw an unadmitted replacement reservation (owner verb).
+
+    The Run store's withdrawal commits first and is what admission checks under
+    its own lock, so a withdrawal and an admission cannot both win. The
+    Authority's pending election is then returned to the predecessor
+    (`complete_withdrawal`, which the serving tick also completes after a
+    crash). Exact replay returns the same receipt; every refusal names the
+    command that resolves it.
+    """
+    from . import scheduler
+    core = authority._core
+    actor = _owner(core, owner)
+    _uuid(run)
+    boundaries.text(reason, 'withdrawal reason')
+    if not reason.strip():
+        _refuse('withdrawal requires a nonblank reason; rerun `' + _command(work_id, run) + '` with a nonblank --reason')
+    held = [one for one in reservations(store._connection) if one['job_id'] == run and one['work_id'] == work_id]
+    if not held:
+        open_ones = [one for one in reservations(store._connection) if one['work_id'] == work_id
+                     and withdrawn_in(store._connection, one['operation_id']) is None
+                     and store.operation_record(ADMITTED + ':' + one['operation_id']) is None]
+        if open_ones:
+            _refuse('Run ' + run + ' is not a reserved replacement of this Job; its reserved replacement is Run '
+                    + open_ones[-1]['job_id'] + ' (replacement.run_id on predecessor Run ' + open_ones[-1]['predecessor']
+                    + ' in `manager status`): run `' + _command(work_id, open_ones[-1]['job_id']) + '`')
+        _refuse('Run ' + run + ' is not a reserved replacement of this Job and the Job has no unadmitted replacement to withdraw; '
+                'the replacement.run_id on the predecessor Run in `manager status` names any replacement, and the current Run is closed with '
+                '`manager close-job` or replaced with `manager replace-run`')
+    reserved = held[-1]
+    operation = reserved['operation_id']
+    prior = withdrawn_in(store._connection, operation)
+    if prior is not None:
+        # The Run-store half is committed: finish the Authority half with the
+        # RECORDED reason and actor, whatever reason this call gives.
+        selection = complete_withdrawal(store, authority, prior, reserved)
+        note = None if prior['reason'] == reason else ('already withdrawn with the original reason ' + json.dumps(prior['reason']) + '; that reason is kept')
+        return dict(prior, selection=selection, **({'note': note} if note else {}))
+    operands = dict(operation_id=operation, work_id=work_id, job_id=run, predecessor=reserved['predecessor'], actor=actor, reason=reason)
+    def act(connection):
+        admitted = read_rows(connection, "operations", columns=("state",), equal=(("operation_id", ADMITTED + ':' + operation),)).fetchone()
+        if admitted is not None and admitted[0] == 'committed':
+            _refuse('replacement Run ' + run + ' is already admitted, so it can no longer be withdrawn; follow Run ' + run
+                    + ' with `manager view`, or stop it with `manager cancel-job --instance INSTANCE --job ' + work_id + ' --reason REASON`')
+        return dict(operands, schema='baton.v12.run-replacement-withdrawal/1', at=store._now())
+    withdrawn = store.transact(WITHDRAWN + ':' + operation, WITHDRAWN, job_signature(WITHDRAWN, operands), act)
+    selection = complete_withdrawal(store, authority, withdrawn, reserved)
+    return dict(withdrawn, selection=selection)

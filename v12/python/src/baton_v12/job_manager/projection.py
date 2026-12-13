@@ -1313,6 +1313,13 @@ def status(store, operations, *, observed_at, job_ids=None):
         job["control_mode"] = "MANUAL" if takeover else "AUTOMATIC"
         from . import work_dependencies
         job["work_dependencies"] = work_dependencies.gate(store, job["job_id"])
+        # 03F: this Run's replacement, when one is reserved: pending, refused
+        # (with the recorded refusal), admitted, active or withdrawn, and the
+        # owner's next action.
+        from . import run_replacement
+        replacement = run_replacement.reported(store, job["job_id"])
+        if replacement is not None:
+            job["replacement"] = replacement
         closure = snapshot["closures"].get(job["job_id"])
         if closure:
             job.update(lifecycle="closed", closed_at=closure["recorded_at"], owner_closure=closure)

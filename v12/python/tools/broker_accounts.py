@@ -71,11 +71,25 @@ class Account:
     def login_reason(self):
         if not os.path.lexists(self.source):
             return "source missing"
-        if os.path.lexists(self.marker):
+        if os.path.lexists(self.marker) and self._marker_survives_lock():
             return "in-flight marker present (RELOGIN)"
         if os.path.lexists(self.relogin):
             return "refresh refused with invalid_grant"
         return None
+
+    def _marker_survives_lock(self):
+        """A marker seen without the broker lock may belong to a refresh still in progress
+        (another instance holds the lock). Wait for that lock, then look again: only a
+        marker that outlives its holder means the grant may have been spent (RELOGIN)."""
+        try:
+            lock = os.open(self.source + ".broker-lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        except OSError:
+            return True
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            return os.path.lexists(self.marker)
+        finally:
+            os.close(lock)
 
     def modes_ok(self):
         try:

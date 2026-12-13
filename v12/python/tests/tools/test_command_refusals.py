@@ -31,6 +31,7 @@ MODULES = {
  'manual_takeover': (['manager','take-manual-control'], []),
  'start_withdrawal': (['manager','withdraw-start'], []),
  'replace_run': (['manager','replace-run'], []),
+ 'replacement_withdrawal': (['manager','withdraw-replacement'], []),
  'design_approval_command': (['manager'], []),
  'recover_answered': (['manager','recover-answered'], []),
  'job_integration_command': (['manager'], []), 'credential_recovery': (['manager'], []),

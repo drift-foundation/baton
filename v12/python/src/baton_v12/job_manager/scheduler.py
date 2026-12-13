@@ -1687,32 +1687,67 @@ def resume_replacements(store, authority, control, *, integration_account=None):
     from . import run_replacement, creation
     from ..authority import run_selection, Refusal
     answers = []
+    # 03F: heal a withdrawal interrupted between its Run-store and Authority halves.
+    for reserved in run_replacement.reservations(store._connection):
+        if (run_replacement.withdrawn_in(store._connection, reserved['operation_id']) is not None
+                and store.operation_record(run_replacement.WITHDRAWN_COMPLETE + ':' + reserved['operation_id']) is None
+                and not run_replacement.refused_this_incarnation(store, reserved['operation_id'], run_replacement.HEAL_REFUSED)):
+            try:
+                run_replacement.complete_withdrawal(store, authority, run_replacement.withdrawn_in(store._connection, reserved['operation_id']), reserved)
+            except (ContractRefusal, Refusal) as refusal:
+                # Recorded like a refused admission (once per incarnation) and
+                # shown on the 'withdrawing' status with the rerun command.
+                run_replacement.record_refusal(store, reserved, refusal, run_replacement.HEAL_REFUSED)
     for row in store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (run_replacement.BIND,)).fetchall():
         binding = json.loads(row[0])
         operation = binding['operation_id']
         if store.operation_record(REPLACEMENT_ACTIVE + ':' + operation) is not None:
             continue
-        barrier = replacement_barrier(store, authority, control, binding, integration_account=integration_account)
-        answers.append(barrier)
-        if barrier['holds']:
+        # 03F: a withdrawn replacement is never resumed, and one this serving
+        # incarnation already refused is not retried in a hot loop: it is
+        # retried once per manager start (e.g. after deploying a fix).
+        if run_replacement.withdrawn_in(store._connection, operation) is not None:
             continue
-        # Inputs are recorded before acting authority transfers. Admission
-        # allocates no worker and its stages remain fenced until ACTIVE.
-        creation.admit_replacement(store, binding)
-        def ready(connection):
-            # Local effects cannot be newly admitted after the reservation;
-            # reread finality at this last local cut before crossing owners.
-            if run_replacement.final_disposition_in(connection, binding['predecessor']) is not None:
-                _refuse('predecessor final disposition prevents acting transfer')
-            return barrier
-        durable = store.transact(REPLACEMENT_BARRIER + ':' + operation, REPLACEMENT_BARRIER,
-            job_signature(REPLACEMENT_BARRIER, binding), ready)
+        if run_replacement.refused_this_incarnation(store, operation):
+            continue
         try:
-            transferred = run_selection.transfer_acting(authority._core, binding=binding, barrier=durable)
-        except Refusal:
-            # Closure can win at the other store. Retain the admitted but
-            # unlaunched selection; never infer transfer from a lost reply.
+            answer = _resume_one(store, authority, control, binding, integration_account=integration_account)
+        except (ContractRefusal, Refusal) as refusal:
+            # 03F CONTAINMENT: one binding's refusal is recorded durably and
+            # visibly against its Run and Job; the other bindings and the rest
+            # of the serving tick proceed.
+            run_replacement.record_refusal(store, binding, refusal)
+            answers.append(dict(binding=binding, holds=[], refused=getattr(refusal, 'message', str(refusal))))
             continue
-        store.transact(REPLACEMENT_ACTIVE + ':' + operation, REPLACEMENT_ACTIVE,
-            job_signature(REPLACEMENT_ACTIVE, binding), lambda connection: transferred)
+        if answer is not None:
+            answers.append(answer)
     return answers
+
+
+def _resume_one(store, authority, control, binding, *, integration_account=None):
+    from . import run_replacement, creation
+    from ..authority import run_selection, Refusal
+    operation = binding['operation_id']
+    barrier = replacement_barrier(store, authority, control, binding, integration_account=integration_account)
+    if barrier['holds']:
+        return barrier
+    # Inputs are recorded before acting authority transfers. Admission
+    # allocates no worker and its stages remain fenced until ACTIVE.
+    creation.admit_replacement(store, binding)
+    def ready(connection):
+        # Local effects cannot be newly admitted after the reservation;
+        # reread finality at this last local cut before crossing owners.
+        if run_replacement.final_disposition_in(connection, binding['predecessor']) is not None:
+            _refuse('predecessor final disposition prevents acting transfer')
+        return barrier
+    durable = store.transact(REPLACEMENT_BARRIER + ':' + operation, REPLACEMENT_BARRIER,
+        job_signature(REPLACEMENT_BARRIER, binding), ready)
+    try:
+        transferred = run_selection.transfer_acting(authority._core, binding=binding, barrier=durable)
+    except Refusal:
+        # Closure can win at the other store. Retain the admitted but
+        # unlaunched selection; never infer transfer from a lost reply.
+        return barrier
+    store.transact(REPLACEMENT_ACTIVE + ':' + operation, REPLACEMENT_ACTIVE,
+        job_signature(REPLACEMENT_ACTIVE, binding), lambda connection: transferred)
+    return barrier
