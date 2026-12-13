@@ -226,8 +226,15 @@ class OwnerPhaseStart(native.HandoffJobCase):
         (distro / 'baton-v12-stack').write_text('successor fixture runtime')
         def upgrade():
             return runtime_upgrade.upgrade(selector, str(distro), stream=io.StringIO(), identity_of=said)
-        with self.assertRaisesRegex(runtime_upgrade.UpgradeRefusal, 'review is answering'):
-            upgrade()
+        # Work 037: the published document alone still holds the stopped
+        # answering review; the upgrade's own check admits it only with the
+        # Worker Manager's inertness proof for that exact attempt.
+        from baton_v12.worker_manager import attempts
+        held = job_status.read(instance.settings(instance.read(selector)))
+        self.assertIn('review is answering', '; '.join(runtime_upgrade.unresolved(held)))
+        answering = next(stage for job in held['jobs'] for stage in job['stages'] if stage['state'] == 'answering')
+        self.assertEqual(runtime_upgrade.unresolved(held, inert=lambda one: attempts.execution_inert(self.control, one['attempt_id'])), [])
+        self.assertTrue(attempts.execution_inert(self.control, answering['attempt_id']))
         receipt = self.settle_exact(attempt)
         def review():
             status = job_status.read(instance.settings(instance.read(selector)))

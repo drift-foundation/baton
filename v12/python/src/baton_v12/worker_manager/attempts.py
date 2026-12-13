@@ -59,7 +59,7 @@ __all__ = ["TRANSITIONS", "AXES", "CONTEXT_COLUMNS",
            "request_runtime_start",
            "reconcile_runtime", "request_cancellation", "confirm_owner_absence",
            "finalize_quiescent_assignment", "assignment_of",
-           "unstarted_cancellation_of"]
+           "unstarted_cancellation_of", "execution_inert"]
 
 
 def _frozen(moves):
@@ -323,6 +323,34 @@ def provider_home_cessation_of(store, attempt_id):
     return {"attempt_id": attempt_id, "runtime": row["execution_runtime"],
             "cleanup": row["cleanup"], "observed_at": observation["observed_at"],
             "last_activity_at": row["activity_at"] or row["created_at"]}
+
+
+def execution_inert(store, attempt_id):
+    """Work 037: positive evidence that this attempt is not executing and cannot
+    begin to while no manager serves the instance.
+
+    Two shapes qualify. A never-started attempt, by the same owner predicate
+    that releases its provider home (`provider_home_cessation_of`'s
+    `ended_before_start`: a recorded failed preparation, or Work 030's fenced
+    declaration or settlement, each with no runtime and no committed start).
+    Or a started attempt whose one fixed `runtime.start` is committed and whose
+    attached runtime was observed `quiescent` or `destroyed`: neither axis
+    value has a transition back to `running` except through a new engine
+    observation (`uncertain`), which only a serving manager makes, and the
+    committed start is the attempt's only start, so its own reservation cannot
+    launch another runtime. `start-requested`, `running`, `stopping`,
+    `uncertain` and a cancellation of an attached runtime are not inert.
+    """
+    cessation = provider_home_cessation_of(store, attempt_id)
+    if cessation is None:
+        return False
+    if cessation.get("ended_before_start") is True:
+        return True
+    row = _attempt_row(store, attempt_id)
+    start = store.operation_record(_start_operation_id(row))
+    return (row["runtime_id"] is not None
+            and row["execution_runtime"] in ("quiescent", "destroyed")
+            and start is not None and start["state"] == "committed")
 
 
 def runtime_recovery_inventory(store):

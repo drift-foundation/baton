@@ -2230,6 +2230,7 @@ HANDOFF_OPERANDS = {
     "read_snapshot.py:load": ("jobs all_records", "read_snapshot.py:load"),
     "attempt_logs.py:complete_record": ("delivery limit stream", "attempt_logs.py:complete_record"),
     "attempts.py:provider_home_cessation_of": ("attempt_id", "attempts.py:_require_attempt"),
+    "attempts.py:execution_inert": ("attempt_id", "attempts.py:_require_attempt"),
     "credentials.py:CredentialHome.adopt": ("file_slots", "credentials.py:CredentialHome.materialize"),
     "credentials.py:CredentialHome.materialize": ("file_slots", "credentials.py:CredentialHome.materialize"),
     "exchange.py:observed_inbox": ("delivery", "exchange.py:publish_inbox"),

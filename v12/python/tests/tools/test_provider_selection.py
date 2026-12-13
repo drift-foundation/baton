@@ -2821,6 +2821,9 @@ class ProviderFailureRetry(unittest.TestCase):
         case.reconnect()
         case.drive(case.job, case.ops, 'implementation', 'waiting')
         attempt = case.only_attempt(case.ops, 'implementation')
+        # Work 037: while the turn is executing, the attempt is not inert.
+        self.executing = (attempts.attempt_runtime_of(case.control, attempt)['execution_runtime'],
+                          attempts.execution_inert(case.control, attempt))
         self.assertEqual(case.turn(case.control, 'implementation', attempt, case.mounted(case.ops, 'implementation', attempt),
                                    edits={'harness.py': "print('not work')\n"}), 0)
         for _ in range(4):
@@ -2875,6 +2878,28 @@ class ProviderFailureRetry(unittest.TestCase):
         self.assertEqual(episodes.live_of(case.job, 'job-a/implementation')['attempt_id'], selected['attempt_id'])
         self.assertEqual(len(case.engine.starts), launches + 1)
         self.assertEqual(self.decided(case), [])
+
+    def test_held_quiescent_failure_is_proven_inert_for_the_upgrade(self):
+        """Work 037 (b): 02T's shape. The held implementation is `answering`
+        with a stopped (`quiescent`) runtime and its own reserved allocation;
+        the Worker Manager proves it inert, so a runtime upgrade is not refused.
+        While its runtime was still running the same phase refuses."""
+        from baton_v12.job_manager import status, scheduler
+        from baton_v12.worker_manager import attempts
+        from tools import runtime_upgrade
+        case, attempt = self.held_failure("Failed to authenticate: OAuth token revoked")
+        inert = lambda one: attempts.execution_inert(case.control, one['attempt_id'])
+        case.reconnect()
+        document = status(case.job, case.ops, observed_at=fixtures.NOW)
+        case.ops.close()
+        self.assertIs(document['canonical'], True)
+        stage = next(one for one in document['jobs'][0]['stages'] if one['kind'] == 'implementation')
+        self.assertEqual((stage['state'], stage['runtime']['execution_runtime']), ('answering', 'quiescent'))
+        self.assertEqual(scheduler.allocation_of(case.job, attempt)['allocation_state'], 'reserved')
+        self.assertTrue(inert(stage))
+        self.assertEqual(self.executing, ('running', False))
+        self.assertEqual(runtime_upgrade.unresolved(document), ['job-a/implementation is answering'])
+        self.assertEqual(runtime_upgrade.unresolved(document, inert=inert), [])
 
     def test_authentication_failure_retries_with_start_phase(self):
         self.retried("Failed to authenticate: OAuth token revoked", 'credential')

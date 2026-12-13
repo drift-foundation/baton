@@ -337,6 +337,72 @@ class EndedExecutionCanKeepItsWorkflowHold(Fixture):
         self.assertUnchanged()
 
 
+class ProvenInertPhasesAreSettled(Fixture):
+    """Work 037: a phase the Worker Manager PROVES inert (`attempts.execution_inert`) does not block an upgrade.
+
+    The proof itself is the store owner's and is exercised on real stores in
+    `test_run_replacement_dispatch.UpgradeOverAFencedNeverStartedAttempt` and
+    `test_provider_selection.ProviderFailureRetry`; here the published document's own guards are proved around it.
+    """
+
+    @staticmethod
+    def held(name, state, runtime, *, job="job-a", other=False):
+        one = stage(name, state, runtime=runtime)
+        one["stage_id"] = job + "/" + name
+        one["allocations"] = [{"assignment_id": "attempt-other" if other else one["attempt_id"], "episode": 1,
+                               "allocation_state": "reserved", "worker_id": "claude-implementer-1"}]
+        return one
+
+    def test_a_fenced_never_started_attempt_is_settled_only_with_its_proof(self):
+        fenced = document(dict(stage("implementation", "exceptional", runtime="cancel-requested"), allocations=[]))
+        self.assertEqual(runtime_upgrade.unresolved(fenced), ["job-a/implementation (exceptional) has a runtime cancel-requested"])
+        self.assertEqual(runtime_upgrade.unresolved(fenced, inert=lambda one: False),
+                         ["job-a/implementation (exceptional) has a runtime cancel-requested"])
+        self.assertEqual(runtime_upgrade.unresolved(fenced, inert=lambda one: True), [])
+
+    def test_a_held_quiescent_phase_with_only_its_own_reservation_is_settled(self):
+        for axis in ("quiescent", "destroyed"):
+            with self.subTest(axis):
+                held = document(self.held("implementation", "answering", axis))
+                self.assertEqual(runtime_upgrade.unresolved(held), ["job-a/implementation is answering"])
+                self.assertEqual(runtime_upgrade.unresolved(held, inert=lambda one: True), [])
+                self.assertNotEqual(runtime_upgrade.unresolved(held, inert=lambda one: False), [])
+        foreign = document(self.held("implementation", "answering", "quiescent", other=True))
+        self.assertEqual(runtime_upgrade.unresolved(foreign, inert=lambda one: True), ["job-a/implementation is answering"])
+
+    def test_running_uncertain_and_start_requested_refuse_even_beside_a_proof(self):
+        for state, axis in (("running", "running"), ("answering", "running"), ("answering", "uncertain"),
+                            ("exceptional", "uncertain"), ("starting", "start-requested"),
+                            ("answering", "start-requested"), ("answering", "stopping")):
+            with self.subTest(state=state, axis=axis):
+                found = runtime_upgrade.unresolved(document(self.held("implementation", state, axis)),
+                                                   inert=lambda one: True)
+                self.assertNotEqual(found, [])
+
+    def test_the_worker_image_reservation_gate_still_applies(self):
+        held = document(self.held("implementation", "answering", "quiescent"))
+        self.assertEqual(runtime_upgrade.unresolved(held, inert=lambda one: True, worker_id="claude-implementer-1"),
+                         ["stage job-a/implementation, attempt attempt-implementation1 has a reserved allocation on claude-implementer-1"])
+
+    def test_a_mix_like_the_live_instance_upgrades(self):
+        jobs = [{"job_id": job, "stages": [dict(self.held("implementation", state, axis, job=job),
+                                                allocations=[] if state == "exceptional" else
+                                                self.held("implementation", state, axis, job=job)["allocations"]),
+                                           dict(stage("review", "blocked", episode=0, runtime=None), stage_id=job + "/review")]}
+                for job, state, axis in (("23a3e9b2", "exceptional", "cancel-requested"), ("6d14962b", "answering", "quiescent"),
+                                         ("75a622a3", "exceptional", "cancel-requested"), ("b29b2fca", "answering", "quiescent"))]
+        live = dict(document(), jobs=jobs)
+        # This fixture has no control store: the proof fails closed and the deadlock's refusal is said.
+        said_out = self.refused(reader=lambda _s: live)
+        self.assertIn("23a3e9b2/implementation (exceptional) has a runtime cancel-requested", said_out)
+        self.assertIn("b29b2fca/implementation is answering", said_out)
+        self.assertUnchanged()
+        with mock.patch.object(runtime_upgrade, "_inert_reader", lambda document: (lambda one: True)):
+            code, _ = self.upgrade(reader=lambda _s: live)
+        self.assertEqual(code, 0)
+        self.assertEqual(instance.read(self.places["instance"])["runtime"]["digest"], self.new["digest"])
+
+
 class WhatIsNotIdentifiedIsNotReplaced(Fixture):
 
     def test_an_installed_runtime_that_is_not_the_recorded_one_refuses(self):

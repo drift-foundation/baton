@@ -55,6 +55,13 @@ SETTLED_STATES = ("blocked", "queued", "awaiting-answer", "answered",
 # names a container the serving runtime would have to manage, so it is not
 # settled here.
 SETTLED_RUNTIMES = ("not-started", "destroyed")
+# Work 037: a held phase whose runtime the Worker Manager proves inert
+# (`attempts.execution_inert`) and whose only live reservation is its own.
+HELD_STATES = ("answering",)
+# The only axis values that proof may settle: a fenced never-started attempt
+# (`cancel-requested`), a stopped container (`quiescent`) or a destroyed one.
+# `start-requested`, `running`, `stopping` and `uncertain` never are.
+PROVEN_RUNTIMES = ("cancel-requested", "quiescent", "destroyed")
 
 
 class UpgradeRefusal(Exception):
@@ -83,7 +90,7 @@ def _stopped(root):
                 "nothing was changed.")
 
 
-def unresolved(status, *, worker_id=None):
+def unresolved(status, *, worker_id=None, inert=None):
     """Every phase of a durable status document that is, or may be, executing.
 
     Read from what the document actually publishes for each stage: its
@@ -93,6 +100,13 @@ def unresolved(status, *, worker_id=None):
     evidence for its current attempt. A runtime still attached or a document
     that does not describe every Job is not settled. Shared by the
     upgrade and by the field launcher's guard before it stops anything.
+
+    Work 037: `inert(stage)`, when given, is the Worker Manager's positive
+    answer that the stage's current attempt is not executing and cannot start
+    to while no manager serves (`attempts.execution_inert`). It settles a
+    fenced never-started attempt's `cancel-requested` axis, and a held
+    `answering` phase whose quiescent or destroyed runtime's only live
+    reservation is its own attempt's. Without it nothing new is settled.
     """
     if type(status) is not dict or status.get("canonical") is not True \
             or type(status.get("jobs")) is not list:
@@ -115,7 +129,9 @@ def unresolved(status, *, worker_id=None):
                         if row["worker_id"] == worker_id and row["allocation_state"] in scheduler.LIVE_STATES:
                             found.append(f"stage {name}, attempt {row['assignment_id']} has a {row['allocation_state']} allocation on {worker_id}")
             state = stage.get("state")
-            if state not in SETTLED_STATES and not _execution_ended(stage):
+            proven = inert is not None and _inert(stage, inert)
+            if state not in SETTLED_STATES and not _execution_ended(stage) \
+                    and not (state in HELD_STATES and proven):
                 found.append(name + " is " + str(state))
                 continue
             runtime = stage.get("runtime")
@@ -123,10 +139,31 @@ def unresolved(status, *, worker_id=None):
                 continue
             axis = runtime.get("execution_runtime") if type(runtime) is dict \
                 else None
-            if axis not in SETTLED_RUNTIMES:
+            if axis not in SETTLED_RUNTIMES and not proven:
                 found.append(name + " (" + str(state) + ") has a runtime "
                              + str(axis))
     return found
+
+
+def _inert(stage, inert):
+    """The Worker Manager's inertness proof for this stage's current attempt,
+    and no live reservation held by any other attempt."""
+    attempt = stage.get("attempt_id")
+    allocations = stage.get("allocations")
+    runtime = stage.get("runtime")
+    if not isinstance(attempt, str) or not attempt or type(allocations) is not list:
+        return False
+    if type(runtime) is not dict or runtime.get("execution_runtime") not in PROVEN_RUNTIMES:
+        return False
+    # A workspace token still activating is a launch in progress.
+    token = ((stage.get("attempt_diagnostics") or {}).get("token") or {}) if type(stage.get("attempt_diagnostics")) is dict else {}
+    activating = token.get("activating") if type(token) is dict else None
+    if type(activating) is dict and activating.get("known") is True and activating.get("value") is True:
+        return False
+    for row in allocations:
+        if type(row) is not dict or (row.get("allocation_state") in scheduler.LIVE_STATES and row.get("assignment_id") != attempt):
+            return False
+    return inert(stage) is True
 
 
 def _execution_ended(stage):
@@ -195,6 +232,21 @@ def _execution_ended(stage):
             and all(row.get("allocation_state") == "released" for row in allocations))
 
 
+def _inert_reader(document):
+    """`attempts.execution_inert` over a read-only open of the control store."""
+    from baton_v12.worker_manager import ControlStore, attempts
+
+    def inert(stage):
+        # Fails closed: a read this build cannot make proves nothing.
+        try:
+            with ControlStore.open_readonly(instance.settings(document)["BATON_V12_CONTROL_STORE"],
+                                            incarnation="runtime-upgrade-check", clock=_now) as control:
+                return attempts.execution_inert(control, stage["attempt_id"])
+        except Exception:                                    # noqa: BLE001
+            return False
+    return inert
+
+
 def _quiet(document, reader, *, worker_id=None):
     """The durable read, by THIS code, completes and shows nothing executing.
 
@@ -209,7 +261,7 @@ def _quiet(document, reader, *, worker_id=None):
             "this runtime cannot read the instance's stores and configuration ("
             + type(failure).__name__ + ": " + str(failure)[:400]
             + "); nothing was changed.") from failure
-    found = unresolved(status, worker_id=worker_id)
+    found = unresolved(status, worker_id=worker_id, inert=_inert_reader(document))
     if found:
         raise UpgradeRefusal(
             "not settled: " + "; ".join(found)

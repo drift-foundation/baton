@@ -874,3 +874,35 @@ class ReplaceRunCommand(TestCase):
         with self.assertRaisesRegex(ContractRefusal, 'is live: phase implementation is (starting|waiting|running)'):
             self.command(case)
         self.unchanged(case, held, first, runs)
+
+
+class UpgradeOverAFencedNeverStartedAttempt(TestCase):
+    """Work 037 (a): the live deadlock. A build without Work 030's settlement
+    fenced a never-started attempt (`cancel-requested`) and could not settle
+    it; the runtime upgrade that brings the settlement must not refuse it.
+    Real owners; the settlement is withheld as that older build withheld it."""
+
+    def test_a_fenced_never_started_attempt_is_proven_inert_for_the_upgrade(self):
+        from baton_v12.job_manager import cancellation, status
+        from baton_v12.worker_manager import attempts, intake
+        from tools import runtime_upgrade
+        case, held, first, failed = PrelaunchCancellation.prelaunch_refused(self)
+        withheld = ContractRefusal('refused', 'precondition', 'fixture: a runtime without the Work 030 settlement')
+        with mock.patch.object(intake, 'settle_fenced_unstarted', side_effect=withheld):
+            cancellation.request(held['jobs'], job_id=case.job, reason='Owner cancels the pre-launch failure')
+            case.ticked(held, rounds=3)
+        runtime = attempts.attempt_runtime_of(held['control'], failed)
+        self.assertEqual((runtime['runtime_id'], runtime['execution_runtime']), (None, 'cancel-requested'))
+        self.assertTrue(attempts.provider_home_cessation_of(held['control'], failed)['ended_before_start'])
+        self.assertTrue(attempts.execution_inert(held['control'], failed))
+        document = status(held['jobs'], held['composed'], observed_at='2099-01-01T00:00:00.000Z')
+        self.assertIs(document['canonical'], True)
+        stage = next(one for job in document['jobs'] if job['job_id'] == case.job for one in job['stages'] if one['kind'] == 'implementation')
+        self.assertEqual((stage['state'], stage['runtime']['execution_runtime']), ('exceptional', 'cancel-requested'))
+        mine = dict(document, jobs=[job for job in document['jobs'] if job['job_id'] == case.job])
+        self.assertEqual(runtime_upgrade.unresolved(mine), [case.job + '/implementation (exceptional) has a runtime cancel-requested'])
+        self.assertEqual(runtime_upgrade.unresolved(mine, inert=lambda one: attempts.execution_inert(held['control'], one['attempt_id'])), [])
+        # The upgraded runtime's next pass then settles it (Work 030).
+        case.ticked(held, rounds=3)
+        self.assertEqual(attempts.attempt_runtime_of(held['control'], failed)['execution_runtime'], 'destroyed')
+        self.assertTrue(attempts.execution_inert(held['control'], failed))
