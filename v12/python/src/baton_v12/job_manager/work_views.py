@@ -49,6 +49,14 @@ def availability(document):
     return 'Works observed ' + str(envelope.get('observed_at', 'unknown'))
 
 
+PARKED_HINT = 'Run cancelled; Work open: resume with `manager replace-run --job <job> --expect-run <run>` (or `start-work`), or close it with `baton-v12-stack disposition close`'
+
+
+def run_cancelled(run):
+    """03W: the Run's cancellation shutdown is complete."""
+    return isinstance(run, dict) and ((run.get('cancellation') or {}).get('shutdown') == 'complete')
+
+
 def view(document, work):
     labels = project_views.labels(dict(document, jobs=document.get('works', [])), dict(work, job_id=work['work_id']))
     state = 'NOMINATED — admission incomplete / join pending' if work.get('job_id') else str(work.get('phase', 'unknown')).upper()
@@ -160,7 +168,9 @@ def job_projection(document, store, authority, control=None, recovery=None):
             if outcome == 'satisfying' and history['satisfying_job_id'] and history['done_receipt']:
                 word = 'DONE'
         else:
-            word = 'ACTIVE' if identities else 'PARKED'
+            # 03W (owner, 2026-12-13): an open Work whose current Run was cancelled is PARKED, not
+            # CANCELLED; CANCELLED belongs to a Work closed as cancelled.
+            word = 'PARKED' if not identities or run_cancelled(current) else 'ACTIVE'
         rows.append(dict(work, job_word=word, outcome_evidence='available' if word else 'unavailable',
                          selected_run_id=selected, acting_run_id=acting, satisfying_run_id=history['satisfying_job_id'],
                          runs=[dict(selection=entry, observation=runs.get(entry['job_id'])) for entry in history['history']],

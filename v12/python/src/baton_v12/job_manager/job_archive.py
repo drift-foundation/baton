@@ -138,6 +138,11 @@ def check(work, display, runs, selection, unknown=()):
         current = (selection or {}).get("acting_job_id") or (selection or {}).get("selected_job_id")
         how = ("record its outcome first: `manager mark-done --instance INSTANCE --job " + current + " --request NEW_UUID --reason REASON` "
                "when its Run delivered, or ") if current else "record its outcome first: "
+        if work.get("status") == "open" and current and any(one.get("job_id") == current and (one.get("cancellation") or {}).get("shutdown") == "complete" for one in runs):
+            _refuse("Job " + job + " cannot be archived: it is PARKED (Work open; its Run " + current + " was cancelled); resume it with "
+                    "`manager replace-run --instance INSTANCE --job " + job + " --expect-run " + current + " --request-id NEW_UUID --reason TEXT` (or `start-work`), or close it with "
+                    "`baton-v12-stack disposition close --participant OWNER --work " + job + " --operation-id NEW_UUID --outcome cancelled --rationale TEXT`, "
+                    "then rerun `" + COMMAND.format(job=job) + "`")
         _refuse("Job " + job + " cannot be archived: it has no terminal outcome (status " + str(work.get("status")) + ", phase "
                 + str(work.get("phase")) + "); " + how + "close it with `baton-v12-stack disposition close --participant OWNER --work "
                 + job + " --operation-id NEW_UUID --outcome OUTCOME --rationale TEXT` or `baton-v12-stack disposition satisfied-elsewhere ...`, "

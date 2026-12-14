@@ -143,6 +143,8 @@ def view_of(snapshot, project=None, archive="visible"):
         held = next((stage.get("work_id") for stage in (job.get("stages") or ())
                      if isinstance(stage, dict)), None)
         if displays.get(held):
+            if works[held].get("status") == "open" and work_views.run_cancelled(job):
+                seen = dict(seen, headline="PARKED", headline_reason=work_views.PARKED_HINT)  # 03W
             seen = dict(seen, work_display=displays[held], work_id=held, work_name=works[held].get("display_name"), work_alias=(works[held].get("capture") or {}).get("display_id"))
             if seen["phases"]:
                 first, *rest = seen["phases"]

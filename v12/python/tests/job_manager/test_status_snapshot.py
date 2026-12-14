@@ -466,6 +466,24 @@ class SharedJobProjection(TestCase):
         document = dict(works=[dict(work, outcome='satisfying', run_history=history)], jobs=[])
         self.assertEqual(work_views.job_projection(document, None, None)['job_rows'][0]['job_word'], 'DONE')
 
+    def test_03W_an_open_work_whose_current_run_was_cancelled_is_parked(self):
+        from baton_v12.job_manager import job_archive, work_views
+        from baton_v12.contracts import ContractRefusal
+        work = dict(self.row(self.read()), status='open', outcome=None)
+        acting = work['run_history']['acting_job_id'] or work['run_history']['selected_job_id']
+        cancelled = dict(job_id=acting, stages=[dict(stage_id='s', state='cancelled')], cancellation=dict(shutdown='complete'))
+        def word(work_, run):
+            return work_views.job_projection(dict(works=[work_], jobs=[run]), None, None)['job_rows'][0]['job_word']
+        self.assertEqual(word(work, cancelled), 'PARKED')
+        self.assertEqual(word(dict(work, status='closed', outcome='cancelled'), cancelled), 'CANCELLED')
+        running = dict(job_id=acting, stages=[dict(stage_id='s', state='running')])
+        self.assertEqual(word(work, running), 'ACTIVE')
+        with self.assertRaises(ContractRefusal) as refused:
+            job_archive.check(work, '03Q', [cancelled], work['run_history'])
+        self.assertIn('PARKED', str(refused.exception))
+        self.assertIn('replace-run --instance INSTANCE --job 03Q --expect-run ' + acting, str(refused.exception))
+        self.assertIn('disposition close', str(refused.exception))
+
 
 class RecoveryEvidenceReads(TestCase):
     """Initialization metadata is observed without touching the mounted home."""
