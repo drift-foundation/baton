@@ -1,4 +1,12 @@
-"""Bounded, sequential saved-login and live checks of user-configured accounts."""
+"""Credential checks of the Baton broker sources, timing only; opt-in live checks of interactive homes.
+
+Job 043 (owner): the default is the non-interactive Baton broker credentials. With
+no configuration file the sources are discovered under
+`~/.config/baton/broker/<label>` and checked in timing mode -- no CLI is ever
+launched in a broker source. Live (CLI) checks of interactive homes run only
+behind `--live` or an explicit `"mode": "live"` entry. Every account names the
+credential SOURCE it read; credential contents are never printed.
+"""
 from __future__ import annotations
 
 import argparse
@@ -55,8 +63,10 @@ def accounts_at(path):
             raise ValueError('each account needs provider, label, optional home and optional mode')
         # `timing` is for broker sources (Job 03B): the broker must stay the ONLY
         # refresher, so no CLI is launched there -- only the token timing is read.
-        mode = entry.get('mode', 'live')
-        if mode not in ('live', 'timing'):
+        # Job 043: live is opt-in; an entry without a mode is `None` here and
+        # becomes live only under `--live`.
+        mode = entry.get('mode')
+        if mode not in (None, 'live', 'timing'):
             raise ValueError('mode must be live or timing')
         provider, label = entry.get('provider'), entry.get('label')
         if provider not in ('codex', 'claude'):
@@ -67,6 +77,76 @@ def accounts_at(path):
         home = location(entry.get('home', str(Path.home() / ('.' + provider))))
         result.append((provider, label, home, mode))
     return result
+
+
+def config_root():
+    return Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'baton'
+
+
+# Resolved exactly as `tools/broker_accounts.py` resolves it (ROOT_ENV,
+# DEFAULT_ROOT); not imported, because that module imports this one.
+BROKER_ROOT_ENV = 'BATON_BROKER_ROOT'
+BROKER_DEFAULT_ROOT = '~/.config/baton/broker'
+# The broker's own lock and in-flight marker beside a credential file
+# (`credential_broker._lock_path` / `_inflight_path`).
+BROKER_MARKERS = ('.broker-lock', '.broker-inflight')
+
+
+def broker_root():
+    """Where the Baton broker keeps its non-interactive credential sources."""
+    return Path(os.environ.get(BROKER_ROOT_ENV) or BROKER_DEFAULT_ROOT).expanduser()
+
+
+def _inferred(source):
+    """codex/claude from the label prefix, else from the credential file inside."""
+    for provider in ('codex', 'claude'):
+        if source.name.startswith(provider + '-'):
+            return provider
+    found = [provider for provider, name in (('codex', 'auth.json'), ('claude', '.credentials.json'))
+             if (source / name).is_file()]
+    return found[0] if len(found) == 1 else None
+
+
+def discovered(root=None):
+    """Broker sources as (provider, label, home, 'timing'), plus skipped names.
+
+    A missing broker directory discovers nothing; a source whose provider
+    cannot be inferred is reported by name and skipped (nothing is read)."""
+    root = broker_root() if root is None else root
+    accounts, skipped = [], []
+    try:
+        entries = sorted(one for one in root.iterdir() if one.is_dir())
+    except OSError:
+        return accounts, skipped
+    for source in entries:
+        provider = _inferred(source)
+        if provider is None or not re.fullmatch(r'[\w .-]{1,64}', source.name, re.ASCII):
+            skipped.append(source.name)
+            continue
+        accounts.append((provider, source.name, str(source), 'timing'))
+    return accounts, skipped
+
+
+def in_broker(home):
+    """A broker source: under the broker root, or -- whatever its root -- a
+    home holding the broker's own lock or in-flight marker."""
+    try:
+        Path(home).resolve().relative_to(broker_root().resolve())
+        return True
+    except ValueError:
+        pass
+    try:
+        return any(one.name.endswith(BROKER_MARKERS) for one in Path(home).iterdir())
+    except OSError:
+        return False
+
+
+def shown(path):
+    """A source path for display, `~`-abbreviated under HOME."""
+    try:
+        return '~/' + str(Path(path).relative_to(Path.home()))
+    except ValueError:
+        return str(path)
 
 
 def child_environment(provider, home):
@@ -447,17 +527,34 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path)
     parser.add_argument('--timeout', type=float, default=45, help='seconds per check (default 45, max 300)')
+    parser.add_argument('--live', action='store_true',
+                        help='opt in: live CLI checks of configured interactive homes whose entry names no mode')
     args = parser.parse_args(argv)
     if not math.isfinite(args.timeout) or not 0 < args.timeout <= 300:
         parser.error('--timeout must be greater than zero and at most 300')
     selected = args.config or os.environ.get('PROVIDER_CHECKS_CONFIG')
-    path = Path(selected).expanduser() if selected else Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'baton/provider-checks.json'
-    try:
-        accounts = accounts_at(path)
-    except (OSError, ValueError):
-        # Don't echo a configuration's content or provider diagnostics.
-        print('Configuration unavailable or invalid. See docs/PROVIDER-CHECKS.md; expected accounts with provider, label, optional home.', file=sys.stderr)
-        return 2
+    path = Path(selected).expanduser() if selected else config_root() / 'provider-checks.json'
+    if selected or path.exists():
+        try:
+            accounts = accounts_at(path)
+        except (OSError, ValueError):
+            # Don't echo a configuration's content or provider diagnostics.
+            print('Configuration unavailable or invalid. See docs/PROVIDER-CHECKS.md; expected accounts with provider, label, optional home.', file=sys.stderr)
+            return 2
+        print(f'config: {shown(path)}', flush=True)
+    else:
+        accounts, skipped = discovered()
+        for name in skipped:
+            print(f'skipped broker source {name!r}: provider not inferable (name it codex-<x> or claude-<x>)', flush=True)
+        if not accounts:
+            print(f'No config ({shown(path)}) and no broker sources under {shown(broker_root())}. '
+                  f'See docs/PROVIDER-CHECKS.md.', file=sys.stderr)
+            return 2
+        print(f'no config: discovered {len(accounts)} broker sources under {shown(broker_root())}', flush=True)
+    # Job 043: a broker source is never checked live; an entry without a mode is
+    # live only under `--live`; everything else reads token timing only.
+    accounts = [(provider, label, home, 'timing' if in_broker(home) else mode if mode is not None else ('live' if args.live else 'timing'))
+                for provider, label, home, mode in accounts]
     failed = 0
     checks = 0
     def interrupted(_signal, _frame):
@@ -466,7 +563,9 @@ def main(argv=None):
     try:
         with tempfile.TemporaryDirectory(prefix='baton-provider-checks-') as cwd:
             for provider, label, home, mode in accounts:
-                print(f'[{provider}/{label}]' + (' (broker source: timing only, no CLI launched)' if mode == 'timing' else ''), flush=True)
+                kind = ('broker, timing only' if in_broker(home) else
+                        'interactive home, timing only' if mode == 'timing' else 'interactive home, live check')
+                print(f'[{provider}/{label}] source {shown(home)} ({kind})', flush=True)
                 if mode == 'timing':
                     lines = render_token(None, token_times(provider, home))
                     for line in lines or ['Token: credential unavailable']:

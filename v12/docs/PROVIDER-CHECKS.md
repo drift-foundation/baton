@@ -1,77 +1,79 @@
 # Provider account checks
 
-From `v12/`, `just provider-checks` (or `python3 v12/python/tools/provider_checks.py` from the repository root) checks saved login status and makes one small live request
-for every configured Codex and Claude account, sequentially. Each account gets
-separate `login` and `live` results plus informational allowance lines. Invoking this task selects live provider
-requests, which can consume usage; it does not log in or repair authentication.
+From `v12/`, `just provider-checks` (or `python3 v12/python/tools/provider_checks.py`
+from the repository root) checks the **non-interactive Baton broker credentials**
+the workers use (Job 043, owner ruling). By default it reads token timing only
+and launches no provider CLI; live checks of interactive homes are opt-in.
 
-Requires Linux/POSIX, Python 3, `just`, and the provider CLIs on PATH. The helper
-uses current CLI flags; unsupported versions report failure/inconclusive rather
-than falling back to a different execution mode.
+## Default: broker sources, timing only
 
-## Setup
+With no configuration file the helper discovers the broker sources under the
+broker root, resolved as `tools/broker_accounts.py` resolves it:
+`$BATON_BROKER_ROOT`, else `~/.config/baton/broker` (one `<label>` per source). The provider is inferred
+from a `codex-` / `claude-` label prefix, otherwise from the credential file
+inside (`auth.json` for Codex, `.credentials.json` for Claude); a source whose
+provider cannot be inferred is reported by name and skipped. Interactive homes
+(`~/.codex`, `~/.claude`, ...) are never discovered.
 
-Create a private user-local configuration directory:
+A broker source must have exactly one refresher, the credential broker (Job
+03B), so **no CLI is ever launched in a broker source** -- not even when a
+configuration entry asks for `"mode": "live"`. A broker source is any home under
+the broker root, or any home holding the broker's own lock or in-flight marker
+(`*.broker-lock`, `*.broker-inflight`), whatever its root. The check prints the `Token:`
+line (age and access expiry) read from the credential file; a missing or
+unreadable source counts as a failure. Credential contents are never printed.
 
-```sh
-mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/baton"
+Every account section names the credential SOURCE it read, once per
+subscription, so a green report cannot be mistaken for the workers'
+credentials when it read something else:
+
+```text
+no config: discovered 2 broker sources under ~/.config/baton/broker
+[codex/codex-pushcoin] source ~/.config/baton/broker/codex-pushcoin (broker, timing only)
+  Token: age 0:41:07 (since last refresh)
+[claude/claude-main] source ~/.config/baton/broker/claude-main (broker, timing only)
+  Token: age 2:03:11 (since written); access expires in 5:56:49
+2 accounts, 2 checks, 0 failed/inconclusive
 ```
 
-Save a JSON document as
-`${XDG_CONFIG_HOME:-$HOME/.config}/baton/provider-checks.json`. For example:
+The first line names the configuration used (`config: <path>`) or says
+`no config: discovered N broker sources`. With neither a configuration nor a
+broker source the helper exits 2 naming both locations.
+
+## Optional configuration and opt-in live checks
+
+A JSON document at `${XDG_CONFIG_HOME:-$HOME/.config}/baton/provider-checks.json`
+(or `--config PATH` / `PROVIDER_CHECKS_CONFIG`) replaces discovery:
 
 ```json
 {
   "accounts": [
-    {"provider": "codex", "label": "codex-default"},
-    {"provider": "claude", "label": "claude-default"}
+    {"provider": "codex", "label": "codex-pushcoin", "home": "~/.config/baton/broker/codex-pushcoin"},
+    {"provider": "claude", "label": "claude-interactive", "home": "~/.claude", "mode": "live"}
   ]
 }
 ```
 
-Add an entry for each additional account using a unique label and `home` naming
-its existing provider configuration directory. `home` accepts an absolute path
-or `~/...`; spaces are supported. It is a literal path, not shell code. Do not
-put credentials in this file or commit your private inventory. No directories
-are scanned for accounts and no credential files are read by this helper.
+`home` accepts an absolute path or `~/...` (a literal path, not shell code);
+omitted homes mean `$HOME/.codex` / `$HOME/.claude` and do not inherit
+`CODEX_HOME` or `CLAUDE_CONFIG_DIR`. Do not put credentials in this file.
 
-Broker sources (Job 03B) must have exactly one refresher, the credential
-broker. Mark them `"mode": "timing"`: the check then launches no CLI and only
-prints the `Token:` line (age and expiry) read from the credential file. A
-missing or unreadable broker source counts as a failure. The default `"mode":
-"live"` runs the login and live checks as before; never use it on a broker
-source, because a live check can refresh the token and revoke the broker's chain.
-
-Omitted homes mean `$HOME/.codex` and `$HOME/.claude`. They **do not** inherit
-`CODEX_HOME` or `CLAUDE_CONFIG_DIR` from the invoking agent. Explicit directories
-must already exist; a missing directory fails both checks without CLI execution.
-The selected directory is passed to the provider CLI, which owns credential
-lookup, including any OS credential store. These checks report CLI availability
-for that configured home; they do not independently attest a person's identity
-or prove that two homes map to different remote accounts.
-
-Run all configured accounts with one task:
+An entry's `mode` is `timing` or `live`. **Live is opt-in**: an entry runs the
+saved-login and one live request only when it says `"mode": "live"`, or when it
+names no mode and the helper runs with `--live`. Otherwise it is read for timing
+only. Live requests can consume usage and refresh the home's token; they never
+reach a broker source. A live check of a missing home fails without CLI
+execution. The selected home is passed to the provider CLI, which owns
+credential lookup; the check does not attest a person's identity.
 
 ```sh
-just provider-checks
+just provider-checks                                   # discovered broker sources
+just provider-checks "$HOME/provider accounts.json"    # explicit configuration
+python3 v12/python/tools/provider_checks.py --live --timeout 30
 ```
 
-Or use an explicit private configuration path:
-
-```sh
-just provider-checks "$HOME/provider accounts.json"
-```
-
-The helper also supports a path override and a per-check timeout directly:
-
-```sh
-python3 v12/python/tools/provider_checks.py --config "$HOME/provider accounts.json" --timeout 30
-```
-
-Direct helper invocation accepts `PROVIDER_CHECKS_CONFIG` when `--config` is
-absent; the just task's optional positional parameter supplies that variable.
-Missing, empty or malformed configuration fails before any CLI starts, with a
-setup pointer. No private configuration is installed automatically.
+Missing (when named explicitly), empty or malformed configuration fails before
+any CLI starts, with a setup pointer.
 
 ## Results and limits
 
@@ -133,7 +135,7 @@ Known credential, endpoint and alternate-backend environment overrides are
 removed from **child** environments so an inherited API key does not silently
 replace a selected saved login; parent environment is unchanged. This task
 checks saved-login accounts, not ambient API-key/Bedrock/Vertex/Foundry setups.
-Provider CLI/keychain semantics still apply; raw auth storage is never inspected.
+Provider CLI/keychain semantics still apply. Timing mode reads only the credential file's timing fields (Codex `auth.json` `last_refresh`, Claude `.credentials.json` `expiresAt`) and never prints a token value; live mode leaves credential lookup to the provider CLI.
 
 ## Credential token timing
 

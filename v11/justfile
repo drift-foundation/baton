@@ -24,11 +24,11 @@ stop MAILBOX:
 status MAILBOX:
 	python3 tools/infra_deployment.py status "{{MAILBOX}}"
 
-# Check saved login and one live request for every user-configured provider account.
+# Check the Baton broker credentials (timing only, no CLI); live checks of interactive homes are opt-in via a config "mode": "live".
 provider-checks $PROVIDER_CHECKS_CONFIG="":
 	#!/usr/bin/env bash
 	set -euo pipefail
-	# The maintained tool lives in v12 (timing-only broker accounts, token age).
+	# The maintained tool lives in v12 (broker discovery, source paths, token age; Job 043).
 	exec python3 "{{justfile_directory()}}/../v12/python/tools/provider_checks.py"
 
 # Create the repository-local development environment. Baton itself remains

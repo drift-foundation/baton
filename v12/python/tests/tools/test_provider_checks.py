@@ -124,13 +124,14 @@ class ProviderChecks(unittest.TestCase):
                         OPENAI_API_KEY='DO-NOT-PRINT', ANTHROPIC_API_KEY='DO-NOT-PRINT',
                         CLAUDE_CODE_OAUTH_TOKEN='DO-NOT-PRINT', OPENAI_BASE_URL='https://wrong.invalid')
         self.env.pop('PROVIDER_CHECKS_CONFIG', None)
+        self.env.pop('BATON_BROKER_ROOT', None)
 
     def config(self, entries):
         accounts=[]
         for provider, mode in entries:
             home=self.root / 'homes with spaces' / mode
             home.mkdir(parents=True,exist_ok=True)
-            accounts.append({'provider':provider,'label':provider+' '+mode,'home':str(home)})
+            accounts.append({'provider':provider,'label':provider+' '+mode,'home':str(home),'mode':'live'})
         path=self.root / 'config with spaces $(false).json'
         path.write_text(json.dumps({'accounts':accounts}))
         return path
@@ -163,7 +164,7 @@ class ProviderChecks(unittest.TestCase):
         p=self.config([('codex','quota'),('claude','auth'),('codex','malformed'),('claude','good')])
         result=self.invoke(p)
         self.assertEqual(result.returncode,1)
-        for word in ('usage-limited','not-logged-in','authentication-error','inconclusive','[claude/claude good]\n  login: ok; live: ok'):
+        for word in ('usage-limited','not-logged-in','authentication-error','inconclusive','[claude/claude good] source ~/homes with spaces/good (interactive home, live check)\n  login: ok; live: ok'):
             self.assertIn(word,result.stdout)
         self.assertEqual(len(self.calls()),10)
         self.assertNotIn('DO-NOT-PRINT',result.stdout+result.stderr)
@@ -173,7 +174,10 @@ class ProviderChecks(unittest.TestCase):
         p=Path(self.env['XDG_CONFIG_HOME'])/'baton/provider-checks.json'
         p.parent.mkdir(parents=True)
         p.write_text(json.dumps({'accounts':[{'provider':v,'label':v} for v in ('codex','claude')]}))
-        self.assertEqual(self.invoke().returncode,0)
+        # Job 043: without the opt-in, the interactive homes are read for timing only.
+        self.assertIn('interactive home, timing only',self.invoke().stdout)
+        self.assertFalse((self.root/'calls').exists())
+        self.assertEqual(self.invoke(command=[sys.executable,'-B',str(ROOT/'tools/provider_checks.py'),'--timeout','2','--live']).returncode,0)
         self.assertEqual({c['home'] for c in self.calls()},{str(self.root/'.codex'),str(self.root/'.claude')})
         with patch.dict(os.environ,self.env,clear=True):
             before=dict(os.environ);checks.child_environment('codex','/selected');self.assertEqual(dict(os.environ),before)
@@ -192,7 +196,7 @@ class ProviderChecks(unittest.TestCase):
         result=self.invoke(p)
         self.assertEqual(result.returncode,1)
         self.assertIn('missing-cli',result.stdout)
-        self.assertIn('[claude/claude good]\n  login: ok; live: ok',result.stdout)
+        self.assertIn('[claude/claude good] source ~/homes with spaces/good (interactive home, live check)\n  login: ok; live: ok',result.stdout)
         doc=json.loads(p.read_text());doc['accounts'][0]['home']=str(self.root/'absent');p.write_text(json.dumps(doc))
         self.assertIn('missing-home',self.invoke(p).stdout)
 
@@ -208,7 +212,7 @@ class ProviderChecks(unittest.TestCase):
         result=self.invoke(self.config([('codex','hang'),('claude','good')]),timeout='.2')
         self.assertEqual(result.returncode,1)
         self.assertIn('timeout',result.stdout)
-        self.assertIn('[claude/claude good]\n  login: ok; live: ok',result.stdout)
+        self.assertIn('[claude/claude good] source ~/homes with spaces/good (interactive home, live check)\n  login: ok; live: ok',result.stdout)
         self.child_stopped()
 
     def test_sigterm_cleans_process_group(self):
@@ -300,7 +304,7 @@ class ProviderChecks(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('Session: 87% remaining; resets 2033-05-18 03:33:20 UTC', result.stdout)
         self.assertNotIn('Weekly:', result.stdout)
-        self.assertIn('[claude/claude good]\n  login: ok; live: ok\n2 accounts', result.stdout)
+        self.assertIn('[claude/claude good] source ~/homes with spaces/good (interactive home, live check)\n  login: ok; live: ok\n2 accounts', result.stdout)
         self.assertEqual([c['phase'] for c in self.calls()], ['login', 'live', 'login', 'live'])
         self.assertTrue(all(c['overrides'] == {} for c in self.calls()))
 
@@ -487,7 +491,7 @@ class ProviderChecks(unittest.TestCase):
         result=self.invoke(path)
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertFalse((self.root/'calls').exists() and (self.root/'calls').read_text().strip(), 'a timing account launched a CLI')
-        self.assertIn('broker source: timing only, no CLI launched',result.stdout)
+        self.assertIn('[claude/claude broker] source ~/homes with spaces/good (interactive home, timing only)',result.stdout)
         self.assertEqual(sum(line.strip().startswith('Token: age') for line in result.stdout.splitlines()),2)
         self.assertIn('2 accounts, 2 checks, 0 failed',result.stdout)
         for secret in ('SECRET','sk-'):
@@ -500,6 +504,80 @@ class ProviderChecks(unittest.TestCase):
         # Unknown modes are refused.
         path.write_text(json.dumps({'accounts':[{'provider':'claude','label':'x','mode':'refresh'}]}))
         self.assertEqual(self.invoke(path).returncode,2)
+
+    def broker(self, name, files=()):
+        """A fake broker source with fixture (never real) credentials."""
+        source=Path(self.env.get('BATON_BROKER_ROOT') or self.root/'.config/baton/broker')/name
+        source.mkdir(parents=True)
+        for file in files:
+            (source/file).write_text(json.dumps({'claudeAiOauth':{'accessToken':'sk-ant-oat-SECRET','expiresAt':4102444800000}} if file=='.credentials.json'
+                                                else {'tokens':{'access_token':'SECRET-ACCESS'},'last_refresh':'2026-01-01T00:30:00Z'}))
+        return source
+
+    def test_043_no_config_discovers_broker_sources_timing_only_with_paths(self):
+        self.broker('codex-pushcoin',('auth.json',))
+        self.broker('claude-main',('.credentials.json',))
+        self.broker('work',('auth.json',))            # provider from the file inside
+        self.broker('mystery')                          # not inferable: skipped by name
+        (self.root/'.codex').mkdir()                    # an interactive home is never discovered
+        result=self.invoke()
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        out=result.stdout
+        self.assertIn('no config: discovered 3 broker sources under ~/.config/baton/broker',out)
+        for provider,label in (('codex','codex-pushcoin'),('claude','claude-main'),('codex','work')):
+            line=f'[{provider}/{label}] source ~/.config/baton/broker/{label} (broker, timing only)'
+            self.assertEqual(out.count(line),1,out)
+        self.assertIn("skipped broker source 'mystery'",out)
+        self.assertNotIn('.codex',out)
+        self.assertEqual(sum(l.strip().startswith('Token: age') for l in out.splitlines()),3)
+        self.assertIn('3 accounts, 3 checks, 0 failed',out)
+        self.assertFalse((self.root/'calls').exists(),'a broker source launched a CLI')
+        for secret in ('SECRET','sk-'):self.assertNotIn(secret,out+result.stderr)
+
+    def test_043_live_is_opt_in_and_never_reaches_a_broker_source(self):
+        source=self.broker('claude-main',('.credentials.json',))
+        live=self.root/'homes with spaces'/'good';live.mkdir(parents=True)
+        path=self.root/'mixed.json'
+        path.write_text(json.dumps({'accounts':[{'provider':'claude','label':'interactive','home':str(live)},
+                                                {'provider':'claude','label':'broker','home':str(source),'mode':'live'}]}))
+        result=self.invoke(path)
+        self.assertIn('config: ~/mixed.json',result.stdout)
+        self.assertIn('[claude/interactive] source ~/homes with spaces/good (interactive home, timing only)',result.stdout)
+        self.assertIn('[claude/broker] source ~/.config/baton/broker/claude-main (broker, timing only)',result.stdout)
+        self.assertFalse((self.root/'calls').exists())
+        result=self.invoke(command=[sys.executable,'-B',str(ROOT/'tools/provider_checks.py'),'--timeout','2','--live','--config',str(path)])
+        self.assertIn('[claude/interactive] source ~/homes with spaces/good (interactive home, live check)\n  login: ok; live: ok',result.stdout)
+        self.assertIn('(broker, timing only)',result.stdout)
+        self.assertEqual({call['home'] for call in self.calls()},{str(live)})
+
+    def test_043_a_home_under_BATON_BROKER_ROOT_or_with_broker_markers_is_never_live(self):
+        self.env['BATON_BROKER_ROOT']=str(self.root/'elsewhere broker')
+        source=self.broker('claude-main',('.credentials.json',))
+        marked=self.root/'homes with spaces'/'marked';marked.mkdir(parents=True)
+        (marked/'auth.json').write_text(json.dumps({'last_refresh':'2026-01-01T00:30:00Z'}))
+        (marked/'auth.json.broker-lock').write_text('')
+        path=self.root/'live.json'
+        path.write_text(json.dumps({'accounts':[{'provider':'claude','label':'rooted','home':str(source),'mode':'live'},
+                                                {'provider':'codex','label':'marked','home':str(marked),'mode':'live'}]}))
+        result=self.invoke(command=[sys.executable,'-B',str(ROOT/'tools/provider_checks.py'),'--timeout','2','--live','--config',str(path)])
+        self.assertFalse((self.root/'calls').exists(),'a broker source launched a CLI')
+        self.assertIn('[claude/rooted] source ~/elsewhere broker/claude-main (broker, timing only)',result.stdout)
+        self.assertIn('[codex/marked] source ~/homes with spaces/marked (broker, timing only)',result.stdout)
+        # Discovery lists the same root.
+        result=self.invoke()
+        self.assertIn('no config: discovered 1 broker sources under ~/elsewhere broker',result.stdout)
+        self.assertIn('[claude/claude-main] source ~/elsewhere broker/claude-main (broker, timing only)',result.stdout)
+        self.assertFalse((self.root/'calls').exists())
+
+    def test_043_missing_broker_directory_and_missing_source(self):
+        result=self.invoke()
+        self.assertEqual(result.returncode,2)
+        self.assertIn('no broker sources under ~/.config/baton/broker',result.stderr)
+        self.broker('codex-empty')
+        result=self.invoke()
+        self.assertEqual(result.returncode,1)
+        self.assertIn('[codex/codex-empty] source ~/.config/baton/broker/codex-empty (broker, timing only)\n  Token: credential unavailable',result.stdout)
+        self.assertFalse((self.root/'calls').exists())
 
     def test_token_changed_during_check_is_flagged(self):
         home=self.root/'home';home.mkdir()
