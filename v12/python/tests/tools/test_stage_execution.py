@@ -4298,6 +4298,41 @@ SHARED_OUTPUTS = (("proposal", "git-change-proposal"),
                   ("logs", "directory-result"))
 
 
+class TheTurnFixtureKeepsAttemptNamespacesSeparate(unittest.TestCase):
+    """Fixture regression only; the scheduler trace covers the real owners."""
+
+    def test_shared_display_prefix_cannot_reuse_another_turns_private_roots(self):
+        import tempfile
+        import baton_worker
+        import claude_agent
+        from baton_v12.worker_manager import launch, provider_context
+
+        case = ComposedOneJobCase()
+        with tempfile.TemporaryDirectory() as directory:
+            case.root = directory
+            case.config = dict(launch_home=directory, launch_contract="fixture")
+            roots = dict(inputs=directory, workspace=directory)
+            delivered = SimpleNamespace(document={"session": "fixture"}, exchange=SimpleNamespace(command_root=directory, event_root=directory))
+            observed = []
+
+            def serve(agent, *args):
+                # Exercise the adapter's exclusive-create rule, not just path
+                # spelling. A repeated attempt must still refuse reuse.
+                agent._new_directory(agent._scratch(), "review")
+                observed.append(agent._scratch())
+                return 0
+
+            with mock.patch.object(case, "mounted_view", return_value=roots), mock.patch.object(case, "job_execution_for", return_value=None), mock.patch.object(launch, "adopt", return_value=delivered), mock.patch.object(launch, "payload_of", side_effect=lambda value: value), mock.patch.object(provider_context, "context_invocation_of", return_value=None), mock.patch.object(single_worker, "configured_workspace_group", return_value=os.getgid()), mock.patch.object(baton_worker, "serve_exchange", side_effect=serve):
+                for prefix in ("judgment-abc", "attempt-abcd"):
+                    first, second = prefix + "1" * 61, prefix + "2" * 61
+                    self.assertEqual(first[:12], second[:12])
+                    for attempt in (first, second):
+                        self.assertEqual(case.turn(None, "review", attempt, roots), 0)
+                    with self.assertRaisesRegex(claude_agent.TaskRefusal, "already exists"):
+                        case.turn(None, "review", first, roots)
+            self.assertEqual(len(set(observed)), 4)
+
+
 class ComposedOneJobCase(ServingCase):
     """W119114: the real factory, ordinary manager ticks, one real worker turn.
 
@@ -4741,7 +4776,9 @@ class ComposedOneJobCase(ServingCase):
             held.append((module, name, getattr(module, name)))
             setattr(module, name, value)
         try:
-            scratch = os.path.join(self.root, "scratch-" + attempt_id[:12])
+            # A display prefix is not an exclusive namespace: judgment- leaves
+            # only three hex digits in [:12], so unrelated turns can collide.
+            scratch = os.path.join(self.root, "scratch-" + attempt_id)
             os.makedirs(scratch, exist_ok=True)
             # W376586: THE CONTAINER DOCUMENT IS THE `/5` WRAPPER'S PAYLOAD,
             # and the fixture asks for it the way the product does -- through
@@ -9975,6 +10012,8 @@ class TwoBoundJobsTraverseServingAndCorrection(
         return {job_id: held}
 
     def judgment_turn(self, held, execution, verdict="accepted"):
+        import contextlib
+        import io
         from unittest.mock import patch
         attempt_id = execution.intent["attempt_id"]
         worker = execution.operations._worker
@@ -9996,8 +10035,11 @@ class TwoBoundJobsTraverseServingAndCorrection(
         self.assertEqual(self.vcs_in(worker.given["source_nomination"].place, "rev-parse", "HEAD").strip(), execution.subject["candidate"])
         report = dict(self.REPORT, verdict=verdict)
         with patch.object(self, "config", execution.given), patch.object(self, "mounted_view", lambda *args: dict(roots, inputs=staged)):
-            self.assertEqual(self.turn(held.control, "review", attempt_id, roots,
-                                      edits={"review-report.json": json.dumps(report)}), 0)
+            diagnostics = io.StringIO()
+            with contextlib.redirect_stderr(diagnostics):
+                status = self.turn(held.control, "review", attempt_id, roots,
+                                   edits={"review-report.json": json.dumps(report)})
+            self.assertEqual(status, 0, f"judgment {attempt_id}: {diagnostics.getvalue() or 'no worker stderr diagnostic'}")
 
     def pending_judgments(self):
         from baton_v12.integration import reconciliation

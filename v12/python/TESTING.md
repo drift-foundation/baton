@@ -1171,3 +1171,22 @@ remains gated on completing Work 028 compatibility acceptance. See [LANDLOCK-VER
 for admitted filesystem paths, mount probing, credential-denial guarantees and
 the plain-Python `verify-landlock-compat.sh` gate. Setting the variable alone
 does not isolate a shell: compatibility sweeps must actually enter the boundary.
+
+### Scheduler trace judgment namespace regression (03N)
+
+`sh v12/python/verify-03N-flake.sh` uses plain worker `python3 -B` and at most
+four parallel runner workers. Worker temporary files use `/scratch` when available.
+It selects the four-Job integration schedule and
+the deterministic shared-prefix fixture regression by exact test ID. The real
+owners, independent judgments, dependency edge and serialized integrations remain
+under assertion. Provider and engine boundaries are simulated. No whole logical
+group, scans group, live provider, engine or frozen build is selected.
+
+Set `BATON_03N_SUMMARY` to an external JSON path to retain the ledger, environment,
+measured duration and before/after source identities beside the console log.
+Affected test group: `tools-pure`; the touched module is `test_stage_execution`
+and its joined consumer is `test_scheduler_trace`. Select their individual IDs
+through the parallel runner for module coverage; reuse applicable gate evidence.
+Repeated load qualification is accounted separately from this focused gate.
+The namespace regression uses two different full identities with equal display
+prefixes and preserves refusal of repeated private scratch-root reuse.
