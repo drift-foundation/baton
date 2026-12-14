@@ -47,6 +47,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import threading
 import unittest
 from unittest import mock
@@ -1742,7 +1743,7 @@ class RecoveryAdmissionIsNotRunnable(RecoveryCase):
         from tests.job_manager.fixtures import FakeOperations
         operations = FakeOperations(authority_uuid=self.AUTHORITY)
         report = sweep(self.jobs, operations, now=now)
-        self.assertFalse([act for act in report["acts"] if job_id in json.dumps(act)])
+        self.assertNotRegex(json.dumps(report["acts"]), rf"(?<![\w-]){re.escape(job_id)}(?![\w-])")
         state = projection.stage_states(self.jobs, operations)[job_id + "/review"]
         self.assertNotIn(state["state"], ("queued", "offered"))
         gate = projection.gates_of(state["stage"], {job_id + "/review": state})[0]
@@ -1751,7 +1752,7 @@ class RecoveryAdmissionIsNotRunnable(RecoveryCase):
         intent = retained_recovery.successor_intent_of(self.jobs, gate["decision_id"])
         self.assertEqual(gate["candidate"], intent["candidate"])
         self.assertEqual(gate["lineage"], intent["lineage"])
-        self.assertFalse([call for call in operations.calls if job_id in json.dumps(call)])
+        self.assertNotRegex(json.dumps(operations.calls), rf"(?<![\w-]){re.escape(job_id)}(?![\w-])")
 
     def test_unknown_verification_and_restart_never_offer_review(self):
         self.assert_no_offer()

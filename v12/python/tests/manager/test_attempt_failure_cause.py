@@ -2539,7 +2539,7 @@ class TheWorkerDeclaredAxisIsComposedFromSEALEDEVIDENCE(OutputCase):
         held = self.values(declaration)
         self.assertEqual(held["declared_ending"], (False, None))
         self.assertIn("does not read", declaration["declared_ending"]["why"])
-        self.assertNotIn("99", json.dumps(declaration, default=list))
+        self.assertNotRegex(json.dumps(declaration, default=list), r"(?<!\w)99(?!\w)")
 
     def test_a_VALUE_OUTSIDE_THE_CLOSED_VOCABULARY_is_unknown_and_not_echoed(self):
         declaration = self.declared(

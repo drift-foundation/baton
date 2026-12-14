@@ -1446,7 +1446,7 @@ class ThePackagedResourcesResolve(ConnectedCreationCase):
         self.assertEqual(selector["authority_uuid"],
                          self.owned["authority_uuid"])
         self.assertIn("worker-control-1.0",
-                      json.dumps(selector["identity"]["schema_assets"]))
+                      selector["identity"]["schema_assets"])
         self.assertEqual(len(selector["runtime"]["digest"]), 64)
         # AND THE COMMAND THE SELECTOR NAMES IS THE COPIED ONE, under this
         # destination rather than anywhere this fixture ran from.

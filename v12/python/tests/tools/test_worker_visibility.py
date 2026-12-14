@@ -724,7 +724,7 @@ class NoObservationIsAttachedToAnAttemptThatDidNotEarnIt(VisibilityCase):
                       held["reason"])
         self.assertFalse(held["attempt_association"]["verified"])
         self.assertFalse(held["facts"]["worker_id"]["known"])
-        self.assertNotIn(allocation["worker_id"],
+        self.assertNotIn(json.dumps(allocation["worker_id"]),
                          json.dumps(self.row(after, "job-a/implementation")))
 
     def test_the_old_episodes_activity_is_refused_on_the_new_one(self):
@@ -737,7 +737,7 @@ class NoObservationIsAttachedToAnAttemptThatDidNotEarnIt(VisibilityCase):
         self.assertEqual(held["presence"], "unknown")
         self.assertIn("names another attempt", held["reason"])
         self.assertIsNone(held["facts"]["bytes_observed"]["value"])
-        self.assertNotIn("4096", json.dumps(held))
+        self.assertFalse(held["facts"]["bytes_observed"]["known"])
 
     def test_the_episode_instant_comes_from_the_live_record_only(self):
         """No history fallback: the ended episode's `opened_at` is in the same

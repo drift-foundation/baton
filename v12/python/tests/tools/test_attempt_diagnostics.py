@@ -607,7 +607,10 @@ class JobFactsAndObservationTimeReachTheReport(JobManagerCase):
                 self.assertIsNone(fact["value"], fact)
                 self.assertIn("does not own", fact["why"])
                 self.assertNotIn(str(value), fact["why"])
-                self.assertNotIn(str(value), json.dumps(held))
+                if isinstance(value, int):
+                    self.assertNotRegex(json.dumps(held), rf"(?<!\w){value}(?!\w)")
+                else:
+                    self.assertNotIn(value, json.dumps(held))
 
     def test_BOTH_owned_origins_are_reported_as_known_provenance(self):
         """`job` and `compatibility` are the two the producer writes."""

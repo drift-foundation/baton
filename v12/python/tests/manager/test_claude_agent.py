@@ -2032,9 +2032,8 @@ class FailureIsHonest(AdapterCase):
                          self.SELECTED_SECONDS)
         self.assertEqual(held["provider"]["seconds_bound_source"],
                          claude_agent.JOB_SELECTED_BOUND)
-        self.assertIn(f"within {self.SELECTED_SECONDS}s", held["why"])
-        self.assertNotIn(str(claude_agent.PROVIDER_SECONDS),
-                         json.dumps(held))
+        self.assertEqual(held["why"],
+                         f"the provider did not finish within {self.SELECTED_SECONDS}s")
 
     def test_a_provider_that_never_started_still_reports_its_bound(self):
         """A turn with no child at all still ran under a ceiling, and the
@@ -2684,19 +2683,36 @@ class ThePreparedLineTurnCommitsAndDeclaresItsObjects(LineCase):
         real bound beside a `seconds_bound` naming the constant. A turn that
         timed out also published no commit, which this asserts stays true --
         the bound repair does not soften a failure."""
+        # A real, fixed Git object reproduces the accidental digit collision.
+        # Its tree is the unchanged LineCase fixture, and no hash search runs.
+        commit = ("tree 0845c665cabf8239cc434af84f5b4505a009e1cb\n"
+                  "author Baton Test <test@baton.invalid> 1700000000 +0000\n"
+                  "committer Baton Test <test@baton.invalid> 1700000000 +0000\n"
+                  "\nTimeout hash fixture 7923\n")
+        written = subprocess.run(
+            ["git", "-C", self.outputs, "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=commit, capture_output=True, text=True,
+            env=self.fixture_environment(), timeout=30)
+        self.assertEqual(written.returncode, 0, written.stderr)
+        self.base = written.stdout.strip()
+        self.assertEqual(self.base, "97243af9e5c3600020daa8fed3f649061ac61c86")
+        self.git("update-ref", "HEAD", self.base)
+        self.task(dict(LINE_TASK, declared_base=self.base))
         answered = self.worked(timeout=True,
                                seen=self.launched(
                                    seconds=self.SELECTED_SECONDS))
         self.assertEqual(answered["disposition"], "unable")
+        self.assertEqual(self.result()["base"], self.base)
+        self.assertIsNone(self.result()["head"])
         self.assertEqual(self.result()["disposition"], "provider-failed")
         self.assertEqual(self.result()["provider"]["seconds_bound"],
                          self.SELECTED_SECONDS)
         self.assertEqual(self.result()["provider"]["failure_reason"],
                          claude_agent.PROVIDER_TIMED_OUT)
-        self.assertIn(f"within {self.SELECTED_SECONDS}s",
-                      self.result()["why"])
-        self.assertNotIn(str(claude_agent.PROVIDER_SECONDS),
-                         json.dumps(self.result()))
+        self.assertEqual(self.result()["why"],
+                         f"the provider did not finish within {self.SELECTED_SECONDS}s")
+        self.assertEqual(self.result()["provider"]["seconds_bound_source"],
+                         claude_agent.JOB_SELECTED_BOUND)
 
     def test_the_reserved_names_are_this_workers_and_never_the_candidates(self):
         self.assertEqual(claude_agent.COMPLETION_MANIFEST,
@@ -3565,8 +3581,8 @@ class NoUsableReportIsNoVerdictAtAll(ReviewCase):
                          claude_agent.JOB_SELECTED_BOUND)
         self.assertEqual(held["provider"]["failure_reason"],
                          claude_agent.PROVIDER_TIMED_OUT)
-        self.assertNotIn(str(claude_agent.PROVIDER_SECONDS),
-                         json.dumps(held))
+        self.assertNotEqual(held["provider"]["seconds_bound"],
+                            claude_agent.PROVIDER_SECONDS)
         self.assertIn(claude_agent.PROVIDER_TIMED_OUT, answered["recap"])
 
     def test_a_review_that_wrote_nothing_still_reports_the_default_bound(self):

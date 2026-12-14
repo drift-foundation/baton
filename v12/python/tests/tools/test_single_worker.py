@@ -4878,7 +4878,7 @@ class CredentialRestartProvesTheLiveRuntimeFirst(PreparationCase):
         self.assertIn("carries 0 binds", detail)
         self.assertIn("1 exactly identified runtime(s) were stopped", detail,
                       "the one candidate the ruling permits stopping")
-        self.assertIn(engine.runtime_id, json.dumps(engine.vectors),
+        self.assertIn(engine.runtime_id, [arg for argv in engine.vectors for arg in argv],
                       "the stop never reached the engine")
         self.assertEqual(engine.starts, [],
                          "a refused recovery started a replacement")

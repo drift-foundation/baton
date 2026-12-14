@@ -638,8 +638,8 @@ class TheConnectedPreparationPath(DeliveryCase):
         second = json.loads(self.published(roots[SECOND]).decode())
         self.assertEqual(first["task_id"], FIRST)
         self.assertEqual(second["task_id"], SECOND)
-        self.assertNotIn(SECOND, json.dumps(first))
-        self.assertNotIn(FIRST, json.dumps(second))
+        self.assertNotIn(json.dumps(SECOND), json.dumps(first))
+        self.assertNotIn(json.dumps(FIRST), json.dumps(second))
         self.assertEqual(worker.given["task_bytes"], installed)
 
     def test_a_reopened_preparation_proves_the_same_root(self):

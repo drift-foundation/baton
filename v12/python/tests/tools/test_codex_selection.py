@@ -258,7 +258,7 @@ class CodexMissingAttribution(unittest.TestCase):
             with self.assertRaises(ContractRefusal):
                 host.bind_ending(object(),attempt,{"checkpoint_id":"must-not-publish"})
             write.assert_not_called()
-        self.assertNotIn("gpt-6-astra",json.dumps(account))
+        self.assertNotIn(json.dumps("gpt-6-astra"),json.dumps(account))
 
     def test_codex_does_not_reinterpret_claude_participation_or_tier(self):
         import json

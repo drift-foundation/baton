@@ -655,8 +655,7 @@ class OneApprovedRecoveryVerifiesTheRetainedBytesAndReachesReview(
             "passed")
         self.assertFalse(self.gate()["open"])
         report, operations = self.swept()
-        self.assertEqual([one for one in report["acts"]
-                          if "recovery-D1" in json.dumps(one)], [])
+        self.assertNotRegex(json.dumps(report["acts"]), r"(?<![\w-])recovery-D1(?![\w-])")
         # AND THE HANDOFF OPENS IT, after which the ORDINARY tick admits the
         # review stage automatically. No case writes a gate.
         self.ticked()
@@ -999,8 +998,7 @@ class ARenewedFailureEarnsOneAnalysisAndOneOwnerItemAndNoSuccessor(
         self.assertFalse(gate["open"])
         self.assertEqual(gate["reason"], retained_recovery.GATE_UNAVAILABLE)
         report, operations = self.swept()
-        self.assertEqual([one for one in report["acts"]
-                          if "recovery-D1" in json.dumps(one)], [])
+        self.assertNotRegex(json.dumps(report["acts"]), r"(?<![\w-])recovery-D1(?![\w-])")
         held = self.refusal(self.hand_off)
         self.assertEqual((held.category, held.code), ("policy", "denied"))
 
