@@ -2067,22 +2067,6 @@ def answered_recovery_pending(row, stage):
             and _mapping(stage.get('allocation')).get('allocation_state') == 'reserved')
 
 
-def historical_review_cleanup_blocked(row, stage):
-    """03Z: an interrupted review ending lacks committed positive cleanup.
-
-    Keep settled custody distinct from the still-uncommitted ending. The
-    recorded hold/refusal remains evidence after owner settlement releases it.
-    """
-    ending = _mapping(_mapping(row.get('recovery_endings')).get(stage.get('attempt_id')))
-    return (stage.get('kind') == 'review' and bool(ending.get('intent')) and not ending.get('settlement')
-            and (_held_code(stage).startswith('cleanup/') or any(
-                item.get('act') == 'conclude' and item.get('outstanding') is True
-                and item.get('attempt_id') == stage.get('attempt_id')
-                and (item.get('category') == 'refused' or (item.get('code') == 'refused/precondition'
-                    and 'historical review has no committed positive cleanup' in str(item.get('message', ''))))
-                for item in _rows(stage.get('deferral')))))
-
-
 def recovery_actions(row, run, phases):
     """Recovery commands from typed current-attempt evidence only.
 
@@ -2224,14 +2208,9 @@ def shared_job_view(document, row, *, now=None):
             actions.append(dict(phase=stage['stage_id'], choice='inspect',
                                 reason='Ending record unavailable (' + str(recorded_ending.get('reason', 'unreadable')) + '); inspect the exact attempt',
                                 command='status --instance <instance> --json'))
-    for stage in stages:
-        if historical_review_cleanup_blocked(row, stage):
-            for action in actions:
-                if action.get('choice') == 'answer' or action.get('phase') == stage['stage_id']:
-                    action.update(blocked_dependency='03Z', reason='Custody settlement only; ending commit blocked by 03Z (historical review lacks positive cleanup)')
-                    # Once custody is settled, only inspection is admitted.
-                    if not pending_decision_settlement(stage):
-                        action['command'] = 'status --instance <instance> --json'
+    # 03Z: an accepted review interrupted at cleanup is no longer a blocked
+    # dependency: `settle-attempt` settles its custody and the serving
+    # manager then commits the accepted ending from that owner settlement.
     result['next_actions'] = actions
     if run.get('cancellation') and _mapping(run['cancellation']).get('shutdown') != 'complete':
         run_word = 'STOPPING'

@@ -2329,6 +2329,22 @@ def _absence_proof(store, attempt, attempt_id, retention_policy_digest):
             f"the absence of one")
     operation = destroy_operation(attempt, receipt["receipt_digest"],
                                   retention_policy_digest)
+    if store.operation_record(operation["operation_id"]) is None:
+        # 03Z: THE OWNER SETTLEMENT, EXPLICITLY ADMITTED. An ordinary ending
+        # interrupted before its own cleanup is settled by `settle-attempt`,
+        # whose `runtime.owner-start-retained` record `owner_start_cleanup_of`
+        # validates whole (exact runtime, fixed assignment, start token,
+        # committed writer cessation, retained cleanup). That is the positive
+        # absence of this exact runtime; with neither record this refuses.
+        owned = owner_start_cleanup_of(store, attempt_id=attempt_id)
+        if owned is not None:
+            if owned["state"] != "absent" or owned["cleanup"] not in _ABSENT_ENDINGS:
+                raise ContractRefusal(
+                    "refused", "precondition",
+                    f"attempt {name_value(attempt_id)}'s owner settlement observed its runtime "
+                    f"{name_value(owned['state'])} and settled {name_value(owned['cleanup'])}; "
+                    f"the gate takes positive absence")
+            return owned
     settled = _committed(store, operation, "runtime.destroy",
                          f"attempt {name_value(attempt_id)}'s gate discharge")
     taken = boundaries.document(
@@ -6506,7 +6522,13 @@ def settle_ended_attempt(store, adapter, *, attempt_id, retire_stopped=False):
             token={key: token[key] for key in ("domain", "generation", "owner", "launch")}))
     state, _, _ = attempts._observed(adapter, row["runtime_id"])
     if state not in (("quiescent", "absent") if retire_stopped else ("absent",)):
-        raise ContractRefusal("refused", "precondition", "settlement exact runtime termination is unproved: " + state)
+        # 03Z: no dead end -- the refusal names the exits.
+        raise ContractRefusal("refused", "precondition", "settlement exact runtime termination is unproved: " + state
+                              + ("; settlement is not a way to stop work -- cancel the Run with `manager cancel-job`, "
+                                 "or take manual control and stop the exact container, then retry this settlement"
+                                 if state == "running" else
+                                 "; check the exact container on the host, then preview it with `manager "
+                                 "settlement-preview` (or retry this settlement once the engine answers)"))
     surviving, unknown = _surviving_writers(adapter, store, attempt_id)
     if surviving or unknown:
         raise ContractRefusal("refused", "precondition", "settlement cannot exclude custody writers: " + str(unknown or surviving))

@@ -3148,7 +3148,30 @@ def _cleaned_review(store, attachment, attempt, result, verdict):
     policy = next(iter(policies))
     operation = intake.destroy_operation(attempt, receipt["receipt_digest"], policy)
     record = store.operation_record(operation["operation_id"])
-    if record is None or record["kind"] != "runtime.destroy" or record["state"] != "committed":
+    if record is None:
+        # 03Z: THE OWNER SETTLEMENT IS THE OTHER POSITIVE CLEANUP. An ending
+        # interrupted before its own cleanup (unsettled, or its finishing step
+        # refused) is settled by `settle-attempt`, whose owner-start custody
+        # records the exact runtime absent, the writer cessation and a
+        # RETAINED cleanup -- `owner_start_cleanup_of` validates all three and
+        # refuses anything else. Absent BOTH records, the refusal names the
+        # owner command that supplies one.
+        settled = intake.owner_start_cleanup_of(store, attempt_id=attempt["runtime_attempt_id"])
+        if settled is None:
+            raise ContractRefusal("refused", "precondition",
+                                  "historical review has no committed positive cleanup; settle the stopped "
+                                  "attempt with `manager settle-attempt --instance <instance> --job <job> "
+                                  "--phase review --attempt " + attempt["runtime_attempt_id"]
+                                  + " --operation <uuid>`, then the serving manager commits the ending")
+        if settled["cleanup"] != "retained" or settled["state"] != "absent":
+            raise ContractRefusal("refused", "precondition",
+                                  "historical review cleanup does not prove positive absence and its retained material; "
+                                  "inspect it with `manager settlement-preview --instance <instance> --job <job> --attempt "
+                                  + attempt["runtime_attempt_id"] + "`, then settle it with `manager settle-attempt "
+                                  "--instance <instance> --job <job> --phase review --attempt "
+                                  + attempt["runtime_attempt_id"] + " --operation <uuid>`")
+        return
+    if record["kind"] != "runtime.destroy" or record["state"] != "committed":
         raise ContractRefusal("refused", "precondition",
                               "historical review has no committed positive cleanup")
     signature = manager_signature("runtime.destroy", {

@@ -860,8 +860,9 @@ class DecisionCommandAdmission(unittest.TestCase):
             self.assertIsNotNone(cancellation.requests_of(self.case.job).get(self.case.JOB_ID))
 
     def test_cleanup_hold_answer_choice(self):
-        """Base defect diagnostic, NOT a successful recovery acceptance test."""
-        self.blocked_cleanup('cleanup')
+        """03Z: an accepted review interrupted at cleanup settles and its
+        accepted ending commits; the Run reaches its next state."""
+        self.settled_cleanup('cleanup')
 
     def test_cleanup_hold_success_choice(self):
         self.held_choice('cleanup', 1)
@@ -878,15 +879,15 @@ class DecisionCommandAdmission(unittest.TestCase):
     def test_rejected_verdict_hold_failed_choice(self):
         self.held_choice('verdict', 2)
 
-    def blocked_cleanup(self, category):
+    def settled_cleanup(self, category):
         from baton_v12.job_manager import ending, sweep, scheduler
         from baton_v12.worker_manager import attempts
-        from baton_v12.contracts import ContractRefusal
         from tests.job_manager import fixtures
         attempt = self.held_review(category)
         row = self.view()
         action = row['next_actions'][0]
-        self.assertEqual(action['blocked_dependency'], '03Z')
+        # 03Z: no longer a blocked dependency; the settlement is the exit.
+        self.assertNotIn('blocked_dependency', action)
         self.assertIn('settle-attempt', action['command'])
         if category == 'refused':
             self.assertIn('simulated finishing step refused', json.dumps(row['causes']))
@@ -894,19 +895,31 @@ class DecisionCommandAdmission(unittest.TestCase):
         runtime = attempts.attempt_runtime_of(self.case.control, attempt)
         self.assertEqual((runtime['execution_runtime'], runtime['cleanup']), ('destroyed', 'retained'))
         self.assertEqual(scheduler.allocation_of(self.case.job, attempt)['allocation_state'], 'released')
-        self.assertIsNone(ending.settlement_of(self.case.job, 'job-a/review', 1))
         self.case.reconnect()
         for _ in range(3):
             sweep(self.case.job, self.case.ops, now=fixtures.NOW)
-        self.assertIn('historical review has no committed positive cleanup', json.dumps(self.view()['causes']))
-        self.assertIsNone(ending.settlement_of(self.case.job, 'job-a/review', 1))
         self.case.ops.close()
-        with self.assertRaisesRegex(ContractRefusal, 'runtime.destroy:.*committed no such operation'):
-            self.command('manager start-phase --instance <instance> --job job-a --phase review --operation <uuid> --body <answer>')
-        after = self.view()['next_actions']
-        self.assertEqual(after[0]['blocked_dependency'], '03Z')
-        self.command(after[0]['command'])
-        # The original verdict remains readable despite the blocked ending.
+        # The accepted ending commits through its owning path.
+        self.assertEqual(ending.settlement_of(self.case.job, 'job-a/review', 1)['evidence']['outcome'], 'accepted')
+        view = self.view()
+        self.assertNotIn('historical review has no committed positive cleanup', json.dumps(view['causes']))
+        self.assertFalse(any(one.get('blocked_dependency') for one in view['next_actions']))
+        self.assertEqual(self.case.states(self.case.job, self.case.ops)['review'], 'completed')
+        from tools import job_status
+        document = job_status.read(instance.settings(instance.read(self.case.places['instance'])))
+        run = next(one for one in document['jobs'] if one['job_id'] == self.case.JOB_ID)
+        # The Run reaches its next state: both phases completed, READY FOR
+        # INTEGRATION. This fixture has no real target repository for
+        # `record-integration`, so the owner completes it with mark-done.
+        self.assertEqual(job_observation.job_view(document, run)['headline'], 'READY FOR INTEGRATION')
+        if category == 'cleanup':
+            from baton_v12.job_manager import successful_done
+            self.command('manager mark-done --instance <instance> --job job-a --request <uuid> --reason <text>')
+            self.assertEqual(successful_done.receipt_of(self.case.job, self.case.JOB_ID)['kind'], 'owner-marked')
+            document = job_status.read(instance.settings(instance.read(self.case.places['instance'])))
+            run = next(one for one in document['jobs'] if one['job_id'] == self.case.JOB_ID)
+            self.assertEqual(job_observation.job_view(document, run)['headline'], 'DONE')
+        # The original verdict remains readable.
         from baton_v12.worker_manager import review_cycles
         from baton_v12.contracts import digest
         attachment = review_cycles.review_for_attempt(self.case.control, attempt_id=attempt,
@@ -915,9 +928,59 @@ class DecisionCommandAdmission(unittest.TestCase):
             attachment_id=attachment['attachment_id'], disposition='accepted')).split(':', 1)[1])
         self.assertEqual(verdict['disposition'], 'accepted')
 
+    def live_axis_refuses(self, axis):
+        """Negative: the simulated engine reports the exact runtime running,
+        or cannot describe it (uncertain); settlement refuses, nothing is
+        removed or released and no ending commits."""
+        from baton_v12.job_manager import ending, scheduler
+        from baton_v12.worker_manager import attempts
+        from baton_v12.contracts import ContractRefusal
+        attempt = self.held_review('cleanup')
+        before = scheduler.allocation_of(self.case.job, attempt)['allocation_state']
+        axes = {k: attempts.attempt_runtime_of(self.case.control, attempt)[k] for k in ('execution_runtime', 'cleanup')}
+        action = self.view()['next_actions'][0]
+        engine = type(self.case.engine).__call__
+        def observed(fake, argv, **kwargs):
+            if argv[1] == 'inspect':
+                return (fake.answer(status=1, stderr='engine unavailable') if axis == 'uncertain'
+                        else fake.answer(stdout=json.dumps([{'Id': argv[-1], 'State': {'Status': 'running', 'Running': True}}])))
+            return engine(fake, argv, **kwargs)
+        with mock.patch.object(type(self.case.engine), '__call__', observed):
+            with self.assertRaises(ContractRefusal) as refused:
+                self.command(action['command'])
+        self.assertIn('manager cancel-job' if axis == 'running' else 'manager settlement-preview', refused.exception.message)
+        self.assertEqual(scheduler.allocation_of(self.case.job, attempt)['allocation_state'], before)
+        self.assertEqual({k: attempts.attempt_runtime_of(self.case.control, attempt)[k] for k in ('execution_runtime', 'cleanup')}, axes)
+        self.assertIsNone(ending.settlement_of(self.case.job, 'job-a/review', 1))
+
+    def test_03Z_an_owner_settlement_without_positive_absence_names_its_exits(self):
+        from baton_v12.job_manager import sweep
+        from baton_v12.worker_manager import intake
+        from tests.job_manager import fixtures
+        attempt = self.held_review('cleanup')
+        self.command(self.view()['next_actions'][0]['command'])
+        real = intake.owner_start_cleanup_of
+        def unproved(store, *, attempt_id, retention_policy_digest=None):
+            held = real(store, attempt_id=attempt_id)
+            return None if held is None else dict(held, state='present')
+        self.case.reconnect()
+        with mock.patch.object(intake, 'owner_start_cleanup_of', side_effect=unproved):
+            report = sweep(self.case.job, self.case.ops, now=fixtures.NOW)
+        self.case.ops.close()
+        message = json.dumps(report['spoken'])
+        self.assertIn('does not prove positive absence', message)
+        self.assertIn('manager settlement-preview --instance <instance> --job <job> --attempt ' + attempt, message)
+        self.assertIn('manager settle-attempt --instance <instance> --job <job> --phase review --attempt ' + attempt, message)
+
+    def test_03Z_a_running_runtime_still_refuses(self):
+        self.live_axis_refuses('running')
+
+    def test_03Z_an_uncertain_runtime_still_refuses(self):
+        self.live_axis_refuses('uncertain')
+
     def test_refused_finishing_step_settles_and_retains_verdict(self):
-        """Base defect diagnostic, NOT a successful recovery acceptance test."""
-        self.blocked_cleanup('refused')
+        """03Z: the refused-finishing-step variant reaches the same committed ending."""
+        self.settled_cleanup('refused')
 
     def test_review_uncertainty_displays_admitted_inspection_without_acceptance(self):
         from baton_v12.job_manager import review_uncertainty
