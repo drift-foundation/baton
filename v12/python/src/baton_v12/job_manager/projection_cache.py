@@ -71,7 +71,7 @@ a retained row. A consumer that wants a private copy takes one.
 
 import sqlite3
 
-__all__ = ["ObservationCache", "cached_snapshot", "evaluated_controls",
+__all__ = ["ObservationCache", "cached_snapshot", "evaluated_controls", "journal_memo",
            "note_benign_changes", "retain_snapshot", "store_watermark"]
 
 # The runtime-axis values no live worker process can advance without a manager
@@ -122,6 +122,47 @@ def note_benign_changes(store, delta):
     discounted; every unreported write still invalidates."""
     if delta:
         setattr(store, _BENIGN, getattr(store, _BENIGN, 0) + delta)
+
+
+_JOURNAL = "_journal_memo"
+
+
+def journal_memo(store, key, compute, *, copy=True):
+    """047: one whole-journal derivation per store CHANGE, not per call.
+
+    Keyed exactly like the retained snapshot (02T): the live connection's
+    `(data_version, total_changes)` less the accounted benign clock delta,
+    read BEFORE the derivation, so a commit landing meanwhile can only
+    over-invalidate. Any write by this connection or a commit by another
+    moves the key and the next call derives fresh: an unchanged store
+    re-decodes nothing and a changed one is never answered stale. A detached
+    `Records` snapshot cannot change, so its answer is kept on the snapshot.
+    A store without a readable watermark is never memoized. A refusal is
+    never kept. Callers receive a deep copy unless `copy=False`, where they
+    promise to copy what they hand on.
+    """
+    import copy as copying
+    from ..records import Records
+    connection = getattr(store, "_connection", None)
+    if isinstance(connection, Records):
+        held = connection.indexes.get(("journal", key))
+        if held is None:
+            held = connection.indexes[("journal", key)] = compute(store)
+        return copying.deepcopy(held) if copy else held
+    # 047 review: INSIDE A TRANSACTION THE WATERMARK IS NOT A FACT. Its
+    # `total_changes` counts this connection's uncommitted writes, so an
+    # answer cached here could hold rows a rollback removes while the mark
+    # never moves again. Compute, and neither read nor fill the memo.
+    if getattr(connection, "in_transaction", False):
+        return compute(store)
+    mark = store_watermark(store)
+    if mark is None or not hasattr(store, "__dict__"):
+        return compute(store)
+    memo = store.__dict__.setdefault(_JOURNAL, {})
+    held = memo.get(key)
+    if held is None or held[0] != mark:
+        held = memo[key] = (mark, compute(store))
+    return copying.deepcopy(held[1]) if copy else held[1]
 
 
 def cached_snapshot(store, stages, job_ids):

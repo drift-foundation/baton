@@ -711,6 +711,12 @@ def retire_ceased_writers(store, operations, control):
 
 
 def pending_effects(store):
+    """Dispatch effects with no recorded end; one journal decode per store change (047)."""
+    from .projection_cache import journal_memo
+    return journal_memo(store, "admission_drain.pending_effects", _pending_effects)
+
+
+def _pending_effects(store):
     ended = {row["operation_id"] for row in _records(store._connection, END_KIND)}
     return [row for row in _records(store._connection, EFFECT_KIND) if row["operation_id"] not in ended]
 

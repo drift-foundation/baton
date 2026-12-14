@@ -413,3 +413,180 @@ class IdleCostIsProportionalToChange(CacheCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class JournalScansAreKeyedOnTheWatermark(JobManagerCase):
+    """047: whole-journal scans decode once per store CHANGE.
+
+    SIMULATION LABEL: real Job store and real sweep, poll predicates and
+    status derivation; FakeOperations stands in for the provider/engine side.
+    The journal is grown with real dispatch intents/ends and real inbox
+    `fetched` records. Cost is counted as JSON decodes, which is what grew.
+    """
+
+    def grown(self, size):
+        import json as _json
+        from baton_v12.job_manager import admission_drain, worker_inbox
+        from baton_v12.job_manager.store import job_signature
+        self.job_path = os.path.join(self.root, "jobs-%d.sqlite3" % size)
+        store = self.store()
+        operations = FakeOperations()
+        submit(store, submission(jobs=[job("job-a")]))
+        sweep(store, operations, now=NOW)
+        for n in range(size // 4):
+            intent = admission_drain.begin_effect(store, dict(attempt_id="old-%d" % n, job_id="job-old"), "admit")
+            admission_drain.end_effect(store, intent)
+        for n in range(size // 2):
+            operands = dict(job_id="job-a", attempt_id="old-%d" % n, last_sequence=1)
+            store.transact("fetched-%d" % n, worker_inbox.FETCHED, job_signature(worker_inbox.FETCHED, operands), lambda _, one=operands: one)
+        return store, operations, _json
+
+    def poll(self, store):
+        from baton_v12.job_manager import admission_drain, owner_phase_start, owner_settlement, recovery_admission
+        return (admission_drain.pending_effects(store), owner_phase_start.queued(store),
+                owner_settlement.queued(store), recovery_admission.pending(store))
+
+    def idle_decodes(self, size):
+        from unittest import mock
+        store, operations, json_module = self.grown(size)
+        loads = json_module.loads
+        for _ in range(2):  # warm: the first derivations after growth decode once
+            sweep(store, operations, now=LATER)
+            self.poll(store)
+            status(store, operations, observed_at=LATER)
+        counted = []
+        with mock.patch("json.loads", side_effect=lambda *a, **k: counted.append(1) or loads(*a, **k)):
+            for _ in range(3):
+                sweep(store, operations, now=LATER)
+                for _ in range(5):
+                    self.poll(store)
+                status(store, operations, observed_at=LATER)
+        return len(counted), store
+
+    def test_idle_tick_poll_and_status_cost_stays_flat_as_the_journal_grows(self):
+        small, _ = self.idle_decodes(500)
+        large, _ = self.idle_decodes(5000)
+        self.assertLess(large, small + 50, "idle decodes grew with the journal: %d at 500 ops, %d at 5000" % (small, large))
+
+    def test_a_single_new_event_is_seen_on_the_next_call(self):
+        from baton_v12.job_manager import admission_drain, main_thread, worker_inbox
+        from baton_v12.job_manager.store import job_signature
+        _, store = self.idle_decodes(500)
+        settled = admission_drain.pending_effects(store)
+        intent = admission_drain.begin_effect(store, dict(attempt_id="new-1", job_id="job-new"), "admit")
+        self.assertEqual([one["operation_id"] for one in admission_drain.pending_effects(store)],
+                         [one["operation_id"] for one in settled] + [intent["operation_id"]])
+        admission_drain.end_effect(store, intent)
+        self.assertEqual(admission_drain.pending_effects(store), settled)
+        # A write by ANOTHER connection (a CLI process) is seen too.
+        before = worker_inbox.fetched_of(store, "job-a", "new-attempt")
+        self.assertIsNone(before)
+        other = self.store(incarnation="cli")
+        operands = dict(job_id="job-a", attempt_id="new-attempt", last_sequence=7)
+        other.transact("fetched-new", worker_inbox.FETCHED, job_signature(worker_inbox.FETCHED, operands), lambda _: operands)
+        self.assertEqual(worker_inbox.fetched_of(store, "job-a", "new-attempt"), 7)
+        # Callers own their copies: mutating an answer never changes the next one.
+        main_thread._records(store, worker_inbox.FETCHED, "job-a").clear()
+        self.assertTrue(main_thread._records(store, worker_inbox.FETCHED, "job-a"))
+
+    def test_the_serving_poll_runs_its_predicates_only_after_the_store_moves(self):
+        from tools.job_manager import _QuietPoll
+        store = self.store()
+        calls = []
+        poll = _QuietPoll(store, lambda: calls.append(1) or False)
+        for _ in range(10):
+            self.assertFalse(poll())
+        self.assertEqual(len(calls), 1)
+        other = self.store(incarnation="cli")
+        submit(other, submission(jobs=[job("job-z")]))
+        self.assertFalse(poll())
+        self.assertEqual(len(calls), 2)
+        found = _QuietPoll(store, lambda: calls.append(1) or True)
+        self.assertTrue(found())
+        self.assertTrue(found())  # a true answer is never remembered
+        self.assertEqual(len(calls), 4)
+
+
+class AnOpenTransactionIsNeverCached(JobManagerCase):
+    """047 review: rows written inside a transaction and rolled back are never
+    served from a memo or a remembered quiet poll."""
+
+    def uncommitted_effect(self, store):
+        """BEGIN, then one dispatch intent copied from a committed one. Answers its id."""
+        from baton_v12.job_manager import admission_drain
+        connection = store._connection
+        row = dict(connection.execute("SELECT * FROM operations WHERE kind = ? LIMIT 1", (admission_drain.EFFECT_KIND,)).fetchone())
+        connection.execute("BEGIN")
+        row["operation_id"] = admission_drain.EFFECT_KIND + ":admit:rolled-back"
+        import json as _json
+        row["result"] = _json.dumps(dict(_json.loads(row["result"]), operation_id=row["operation_id"], attempt_id="rolled-back"))
+        connection.execute("INSERT INTO operations (" + ", ".join(row) + ") VALUES (" + ", ".join("?" for _ in row) + ")", tuple(row.values()))
+        return row["operation_id"]
+
+    def setUp(self):
+        super().setUp()
+        from baton_v12.job_manager import admission_drain
+        self.jobs = self.store()
+        intent = admission_drain.begin_effect(self.jobs, dict(attempt_id="seed", job_id="job-seed"), "admit")
+        admission_drain.end_effect(self.jobs, intent)
+
+    def test_each_memoized_scan_reflects_a_rollback(self):
+        from baton_v12.job_manager import admission_drain, ending, main_thread, owner_phase_start, owner_settlement, recovery_admission, worker_inbox
+        scans = [lambda: [one["operation_id"] for one in admission_drain.pending_effects(self.jobs)],
+                 lambda: ending.pending_endings(self.jobs), lambda: recovery_admission.pending(self.jobs),
+                 lambda: owner_phase_start.queued(self.jobs), lambda: owner_settlement.queued(self.jobs),
+                 lambda: main_thread._records(self.jobs, worker_inbox.FETCHED, "job-a")]
+        committed = [scan() for scan in scans]
+        written = self.uncommitted_effect(self.jobs)
+        self.assertIn(written, scans[0]())          # the transaction sees its own row
+        for scan in scans[1:]:
+            scan()                                   # every scan read inside it
+        self.jobs._connection.rollback()
+        self.assertEqual([scan() for scan in scans], committed)
+        self.assertNotIn(written, scans[0]())
+
+    def test_the_poll_reflects_a_rollback(self):
+        from baton_v12.job_manager import admission_drain
+        from tools.job_manager import _QuietPoll
+        poll = _QuietPoll(self.jobs, lambda: bool(admission_drain.pending_effects(self.jobs)))
+        self.assertFalse(poll())
+        self.uncommitted_effect(self.jobs)
+        self.assertTrue(poll())
+        self.jobs._connection.rollback()
+        self.assertFalse(poll())
+        # A quiet answer read inside a transaction is not remembered either.
+        quiet = []
+        remembered = _QuietPoll(self.jobs, lambda: quiet.append(1) or False)
+        self.jobs._connection.execute("BEGIN")
+        remembered()
+        self.jobs._connection.rollback()
+        remembered()
+        self.assertEqual(len(quiet), 2)
+
+
+class TheStackSamplerIsOptIn(unittest.TestCase):
+
+    def test_off_by_default_and_writes_folded_stacks_when_asked(self):
+        import tempfile
+        import threading
+        from tools.job_manager import STACK_SAMPLES, _stack_sampler
+        self.assertIsNone(_stack_sampler({}))
+        path = os.path.join(tempfile.mkdtemp(prefix="v12-sampler-"), "samples.txt")
+        busy = threading.Event()
+
+        def spin():
+            while not busy.is_set():
+                sum(range(1000))
+        worker = threading.Thread(target=spin)
+        worker.start()
+        try:
+            sampler = _stack_sampler({STACK_SAMPLES: path, "BATON_V12_STACK_SAMPLE_SECONDS": "0.01"}, thread_id=worker.ident)
+            time.sleep(0.2)
+            sampler.final()  # what atexit runs: stop and flush while the target still runs
+            self.assertFalse(sampler.is_alive())
+        finally:
+            busy.set()
+            worker.join()
+        text = open(path, encoding="utf-8").read()
+        self.assertTrue(text.startswith("# baton-v12 stack samples: "))
+        self.assertIn(":spin:", text)

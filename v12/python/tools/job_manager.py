@@ -1288,10 +1288,112 @@ def _release(operations, stream):
     return None
 
 
+STACK_SAMPLES = "BATON_V12_STACK_SAMPLES"
+STACK_SAMPLE_SECONDS = "BATON_V12_STACK_SAMPLE_SECONDS"
+
+
+class _QuietPoll:
+    """047: the serving wait's request poll, gated on the store's watermark.
+
+    Every predicate the poll runs reads only this store, so while its
+    `(data_version, total_changes)` stands where the last all-false answer
+    was read, the answer is still false and nothing is scanned. Any commit --
+    a CLI request from another process moves `data_version`, this process's
+    own writes move `total_changes` -- runs the predicates on the next poll.
+    A store whose watermark is unreadable is asked every time.
+    """
+
+    def __init__(self, store, predicate):
+        self._store, self._predicate, self._quiet = store, predicate, None
+
+    def forget(self):
+        self._quiet = None
+
+    def __call__(self):
+        from baton_v12.job_manager import projection_cache
+        connection = self._store._connection
+        if getattr(connection, "in_transaction", False):
+            # 047 review: an open transaction's mark can be rolled back to.
+            self._quiet = None
+            return bool(self._predicate())
+        mark = projection_cache.connection_watermark(connection)
+        if mark is not None and mark == self._quiet:
+            return False
+        found = bool(self._predicate())
+        self._quiet = None if found else mark
+        return found
+
+
+def _stack_sampler(environ=None, *, thread_id=None):
+    """047: OPT-IN in-process stack sampling of the serving thread; off by default.
+
+    With `BATON_V12_STACK_SAMPLES=<file>` set, a daemon thread samples the
+    serving thread's Python stack every `BATON_V12_STACK_SAMPLE_SECONDS`
+    (default 0.05) and rewrites `<file>` about every 10 s with folded stacks
+    (`frame;frame;... count`, flamegraph input) plus a header naming the
+    sample count and interval. Nothing is written, and no thread runs, when
+    the variable is unset. It reads only interpreter frames: no store, no
+    credentials, no arguments or locals. Answers the thread (or `None`).
+    """
+    import os
+    import sys
+    import threading
+    import time
+    environ = os.environ if environ is None else environ
+    path = environ.get(STACK_SAMPLES)
+    if not path:
+        return None
+    interval = float(environ.get(STACK_SAMPLE_SECONDS) or 0.05)
+    target = threading.get_ident() if thread_id is None else thread_id
+    counts = {}
+    stop = threading.Event()
+
+    def flush(taken):
+        lines = ["# baton-v12 stack samples: %d samples at %.3fs" % (taken, interval)]
+        lines.extend("%s %d" % (stack, count) for stack, count in sorted(counts.items(), key=lambda one: -one[1]))
+        temporary = path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+        os.replace(temporary, path)
+
+    def run():
+        taken, flushed = 0, time.monotonic()
+        while not stop.wait(interval):
+            frame = sys._current_frames().get(target)
+            if frame is None:
+                break
+            names = []
+            while frame is not None:
+                code = frame.f_code
+                names.append("%s:%s:%d" % (os.path.basename(code.co_filename), code.co_name, frame.f_lineno))
+                frame = frame.f_back
+            key = ";".join(reversed(names))
+            counts[key] = counts.get(key, 0) + 1
+            taken += 1
+            if time.monotonic() - flushed >= 10:
+                flush(taken)
+                flushed = time.monotonic()
+        flush(taken)
+
+    thread = threading.Thread(target=run, name="baton-stack-sampler", daemon=True)
+    thread.stop = stop
+    thread.start()
+
+    def final():
+        # 047 review: the last samples are flushed at exit, not lost with the daemon.
+        stop.set()
+        thread.join(timeout=5)
+    import atexit
+    atexit.register(final)
+    thread.final = final
+    return thread
+
+
 def _serve(taken, clock, stream):
     import signal
     import time
 
+    _stack_sampler()
     with _job_store(taken, clock) as store:
         with ControlStore.open(taken.control, incarnation=taken.incarnation,
                                clock=clock) as control:
@@ -1355,7 +1457,12 @@ def _serve(taken, clock, stream):
                     configuration = getattr(operations, "configuration", {})
                     return _admission_signal(store, configuration)
 
-                def asked():
+                def _found():
+                    return _asked()
+
+                asked = _QuietPoll(store, _found)
+
+                def _asked():
                     from baton_v12.job_manager import admission_drain
                     return bool(admission_drain.pending_execution_resumes(store)) or bool(admission_drain.pending_lossless_stops(store)) or bool(admission_drain.pending_stops(store)) or bool(start_withdrawal.queued(store)) or bool(manual_takeover.queued(store)) or admission_signal() != admission_seen[0] or bool(owner_phase_start.queued(store)) or bool(owner_settlement.queued(store))
 
@@ -1419,6 +1526,7 @@ def _serve(taken, clock, stream):
                     root = str(Path(configuration["state_root"]).parent) if configuration.get("state_root") else None
                     ownership = _answer_requests(taken, store, control, instance_id=root)
                     admission_seen[0] = admission_signal()
+                    asked.forget()  # 047: the remembered quiet answer compared the previous signal
                     if ownership is None:
                         continue
                     # A CREATED JOB IS ADOPTED WITHOUT THE PROCESS ENDING. A

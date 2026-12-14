@@ -57,7 +57,6 @@ from ..contracts.errors import name_value
 from ..worker_manager import boundaries
 from . import episodes, schema, submission
 from .store import job_signature
-from ..records import snapshot_memo
 
 __all__ = ["ASSIGNMENT_MEMBERS", "EVIDENCE_MEMBERS", "EVIDENCE_OPTIONAL",
            "INTENT_KIND", "INTENT_MEMBERS", "SELECTORS", "SETTLED_KIND",
@@ -632,7 +631,9 @@ def pending_endings(store):
     asks this once per stage, and each answer re-proved every ending record:
     124 stages made 50,700 signature proofs, two thirds of an 11-second read.
     """
-    return snapshot_memo(store, "pending_endings", _pending_endings)
+    # 047: and one per store CHANGE on the live store the sweep serves.
+    from .projection_cache import journal_memo
+    return journal_memo(store, "pending_endings", _pending_endings)
 
 
 def superseded_holds(store):

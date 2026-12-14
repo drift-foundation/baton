@@ -71,6 +71,12 @@ def request_answer(store, request):
 
 
 def queued(store):
+    """047: derived once per store change (`journal_memo`)."""
+    from .projection_cache import journal_memo
+    return journal_memo(store, "owner_settlement.queued", _queued)
+
+
+def _queued(store):
     rows = read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', QUEUE), ('state', 'committed'),), order=('rowid',))
     return [request for row in rows for request in [json.loads(row['result'])] if request_answer(store, request) is None]
 

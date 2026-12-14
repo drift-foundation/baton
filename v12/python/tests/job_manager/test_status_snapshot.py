@@ -324,7 +324,7 @@ class Snapshot(fixtures.JobManagerCase):
 
     # Work 020: whole-store derivations run once per detached snapshot.
 
-    def test_pending_endings_is_derived_once_per_snapshot_and_never_on_a_live_store(self):
+    def test_pending_endings_is_derived_once_per_snapshot_and_once_per_live_store_change(self):
         from baton_v12.job_manager import ending
         for number in range(4):
             identity = str(Uuid(int=number + 1))
@@ -333,7 +333,12 @@ class Snapshot(fixtures.JobManagerCase):
         with mock.patch.object(ending, '_pending_endings', side_effect=derive) as counted:
             self.status()
             self.assertEqual(counted.call_count, 1)
+            # 047 supersedes "never on a live store": the live store derives
+            # once per CHANGE of its watermark, and again after any write.
             ending.pending_endings(self.jobs)
+            ending.pending_endings(self.jobs)
+            self.assertEqual(counted.call_count, 2)
+            fixtures.admitted_submit(self.jobs, fixtures.submission('memo-late', [fixtures.job(str(Uuid(int=99)), stages=[fixtures.stage(work_id='0000000a-W99')])]))
             ending.pending_endings(self.jobs)
             self.assertEqual(counted.call_count, 3)
         self.assertEqual(self.status(), self.reference())

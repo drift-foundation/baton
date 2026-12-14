@@ -171,7 +171,14 @@ def admit(store, authorization, *, operation_id, prior_job_id, document, work_id
 
 
 def pending(store):
-    """Pending recovery operations in original acceptance order, including CUT A."""
+    """Pending recovery operations in original acceptance order, including CUT A.
+
+    047: derived once per store change (`journal_memo`)."""
+    from .projection_cache import journal_memo
+    return journal_memo(store, "recovery_admission.pending", _pending)
+
+
+def _pending(store):
     from . import fresh_attempt, retained_recovery, same_job_recovery, publication_recovery
     items = {}
     for row in read_rows(store._connection, 'operations', columns=('rowid', 'kind', 'result'), equal=(('state', 'committed'),), order=('rowid',)):

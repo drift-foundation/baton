@@ -36,9 +36,25 @@ def _job(store, job_id):
 
 
 def _records(store, kind, job_id):
+    """One kind's committed records for one Job, in journal order.
+
+    047: the kind is decoded ONCE per store change (live watermark or
+    detached snapshot) and grouped by Job; each call copies only its Job's
+    records. A status read asked this per stage and per attempt, re-decoding
+    the whole kind every time."""
+    import copy
+    from .projection_cache import journal_memo
+    return copy.deepcopy(journal_memo(store, ("main_thread", kind), lambda one: _by_job(one, kind), copy=False).get(job_id, []))
+
+
+def _by_job(store, kind):
+    grouped = {}
     rows = read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', kind), ('state', 'committed'),), order=('rowid',)).fetchall()
-    return [record for row in rows if row["result"] is not None
-            for record in [json.loads(row["result"])] if record.get("job_id") == job_id]
+    for row in rows:
+        if row["result"] is not None:
+            record = json.loads(row["result"])
+            grouped.setdefault(record.get("job_id"), []).append(record)
+    return grouped
 
 
 def decision_of(store, job_id, request_id):

@@ -1154,6 +1154,9 @@ def _cancel(store, operations, held):
     cancel = getattr(operations, "cancel_attempt", None)
     fence = getattr(operations, "fence_unstarted_attempt", None)
     reasons = {}
+    from . import admission_drain
+    # 047: ONCE PER SWEEP, not per stage; re-read only after this pass ends an effect.
+    effects = admission_drain.pending_effects(store) if any(one.get("cancellation") is not None for one in held.values()) else []
     for stage_id in sorted(held):
         entry = held[stage_id]
         record = entry.get("cancellation")
@@ -1162,8 +1165,7 @@ def _cancel(store, operations, held):
         attempt = entry["attempt"]
         effect = cancellation.effect_for(entry["state"], entry["observed"],
                                          entry.get("cancellation_targets", ()))
-        from . import admission_drain
-        inflight = [one for one in admission_drain.pending_effects(store)
+        inflight = [one for one in effects
                     if attempt is not None and one["attempt_id"] == attempt["attempt_id"]]
         if effect is None and cancellation.unstarted_settlement_owed(
                 entry["observed"], entry.get("cancellation_targets", ()), pending_effect=bool(inflight)):
@@ -1187,6 +1189,8 @@ def _cancel(store, operations, held):
                             and settled.get("ended_before_start") is True and settled.get("cleanup") == "complete"):
                         for intent in inflight:
                             admission_drain.end_effect(store, intent)
+                        if inflight:
+                            effects = admission_drain.pending_effects(store)
                 except ContractRefusal as refusal:
                     outcome = "refused" if refusal.durable else "deferred"
                     detail = {"category": refusal.category, "code": refusal.code, "message": refusal.message}
