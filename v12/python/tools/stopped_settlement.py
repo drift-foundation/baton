@@ -10,7 +10,7 @@ import sys
 from baton_v12.authority import Authority
 from baton_v12.contracts import ContractRefusal, digest
 from baton_v12.job_manager import JobStore, episodes, scheduler, submission
-from baton_v12.worker_manager import ControlStore, attempts, boundaries, intake, tokens
+from baton_v12.worker_manager import ControlStore, attempts, boundaries, intake, tokens, frozen_output_of
 from baton_v12.worker_manager import stopped_settlement as owner
 from tools import instance, single_worker, stage_execution
 from tools.fresh_attempt_ports import InstanceOwnership
@@ -172,6 +172,15 @@ def _removal_plan(configuration, jobs, control, binding, *, job_id, attempt_id, 
             "allocation_state": allocation["allocation_state"], "runtime_id": runtime_id,
             "recorded": None if before is None else {"execution_runtime": before["execution_runtime"], "cleanup": before["cleanup"]},
             "observed": None, "declared": declared is not None, "action": None}
+    # 03Y: WHICH OWNER ENDS A STOPPED RUNTIME. An attempt whose worker never
+    # answered is abandoned (`intake.abandon_attempt`, which refuses an
+    # answered one); an ANSWERED attempt -- its output frozen, possibly sealed
+    # and offered with cleanup pending -- is retired by the ordinary settlement
+    # owner (`settle_ended_attempt(retire_stopped=True)`), which removes the
+    # exact stopped runtime and retains every output byte. Named in the plan,
+    # so the digest binds the owner the removal will use.
+    if declared is None and runtime_id is not None and frozen_output_of(control, attempt_id) is not None:
+        plan["owner"] = "settlement"
     refusal, observation = None, None
     recorded = None if before is None else before["execution_runtime"]
     if declared is not None:
@@ -407,7 +416,23 @@ def remove(selector_path, *, job_id, attempt_id, digest_given, reason, phase=Non
         # THE DECLARATION DECIDES, NOT THIS CALL: a removal already declared
         # replays its own reason.
         used = reason if declared is None else declared["reason"]
-        abandoned = operations.abandon_attempt(attempt_id=attempt_id, stage=stage, reason=used)
+        if plan.get("owner") == "settlement":
+            # THE ALLOCATION'S OWN WORKER, as the uncertain branch above: the
+            # pooled entry refuses a recovery-required allocation for Start,
+            # and this removal is that allocation's recovery owner.
+            workers = getattr(operations, "workers", None)
+            worker = operations if workers is None else next((one["operations"] for one in workers if one["worker_id"] == plan["worker_id"]), None)
+            if worker is None:
+                _refuse(f"removal worker {plan['worker_id']!r} is not composed by this deployment")
+            worker.settle_ended_attempt(stage=stage, retire_stopped=True)
+            # And, as owner Start does after the same settlement, the stopped
+            # review's attachment is released (no verdict is authored); a
+            # non-review attempt has none and this answers None.
+            from baton_v12.worker_manager import review_cycles
+            review_cycles.end_retained_review(control, attempt_id=attempt_id)
+            abandoned = None
+        else:
+            abandoned = operations.abandon_attempt(attempt_id=attempt_id, stage=stage, reason=used)
         after = attempts.attempt_runtime_of(control, attempt_id)
         removed = after["execution_runtime"] == "destroyed" and after["cleanup"] in ("complete", "retained")
         allocation = scheduler.allocation_of(jobs, attempt_id)

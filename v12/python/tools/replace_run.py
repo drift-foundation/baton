@@ -52,8 +52,13 @@ def live_reason(jobs, control, authority, *, work_id, run):
     job = next((one for one in document["jobs"] if one["job_id"] == run), None)
     if job is None:
         return "Run " + run + " is not recorded in this instance"
+    # 03Y: a cancellation whose shutdown is COMPLETE has proved every runtime
+    # ceased and settled; a phase still projected `answering` (a held review
+    # answer the conclusion owner will never take after cancellation) is not
+    # execution. The S3 barrier below still decides what keeps the Run live.
+    ended = (job.get("cancellation") or {}).get("shutdown") == "complete"
     for stage in job["stages"]:
-        if stage["state"] in _LIVE_STATES:
+        if stage["state"] in _LIVE_STATES and not (ended and stage["state"] == "answering"):
             return "Run " + run + " is live: phase " + stage["kind"] + " is " + stage["state"]
         if stage.get("owner_start_pending"):
             return "Run " + run + " is live: phase " + stage["kind"] + " has a pending owner Start"

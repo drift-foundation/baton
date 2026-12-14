@@ -658,6 +658,90 @@ class OwnerPhaseStart(native.HandoffJobCase):
             self.settle_exact(attempt)
         self.assertEqual(scheduler.allocation_of(self.job, attempt), before)
 
+    def removal(self, attempt, *, remove=True):
+        out = io.StringIO()
+        code = job_manager.main(['settlement-preview', '--instance', self.places['instance'], '--job', 'job-a',
+            '--attempt', attempt], clock=lambda: fixtures.NOW, stream=out)
+        if code != 0 or not remove:
+            return code, out.getvalue(), None
+        previewed = json.loads(out.getvalue())
+        out = io.StringIO()
+        code = job_manager.main(['settlement-remove', '--instance', self.places['instance'], '--job', 'job-a',
+            '--attempt', attempt, '--digest', previewed['digest'], '--reason', 'stopped sealed review'],
+            clock=lambda: fixtures.NOW, stream=out)
+        return code, out.getvalue(), previewed
+
+    def test_03Y_stopped_sealed_review_in_recovery_is_removed_as_previewed(self):
+        """02M (S4): a stopped field review, its output SEALED and cleanup
+        pending, quarantined recovery-required. The removal the preview
+        offers must succeed: allocation released, sealed output retained."""
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import attempts, frozen_output_of
+        attempt = self.stopped_field()
+        scheduler.require_recovery(self.job, attempt)
+        sealed = frozen_output_of(self.control, attempt)
+        code, text, previewed = self.removal(attempt)
+        self.assertEqual(code, 0, text)
+        self.assertEqual(previewed['plan']['action'], 'remove-stopped-runtime')
+        removed = json.loads(text)
+        self.assertTrue(removed['removed'], removed)
+        runtime = attempts.attempt_runtime_of(self.control, attempt)
+        self.assertEqual(runtime['execution_runtime'], 'destroyed')
+        self.assertIn(runtime['cleanup'], ('complete', 'retained'))
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'released')
+        self.assertEqual(frozen_output_of(self.control, attempt), sealed)
+        # The Run is now replaceable: the ordinary settlement owner releases
+        # the exact assignment, cancel, then replace-run sees it ended.
+        self.settle_exact(attempt)
+        from baton_v12.job_manager import cancellation
+        from tools import replace_run
+        cancellation.request(self.job, job_id=self.JOB_ID, reason='Owner cancels the recovered review')
+        self.reconnect()
+        for _ in range(4):
+            manager_sweep(self.job, self.ops, now=fixtures.NOW)
+        self.ops.close()
+        with Authority.open(self.authority_path, expected_authority_uuid=self.config['authority_uuid']) as authority:
+            # This fixture records no Run selection (selected_job_id None), so
+            # the barrier's selection hold is the only one left; every
+            # execution, custody and Authority-assignment hold is gone.
+            self.assertIsNone(authority.job_runs(self.work)['selected_job_id'])
+            self.assertEqual(replace_run.live_reason(self.job, self.control, authority, work_id=self.work, run=self.JOB_ID),
+                             'Run job-a is live: selection moved or Job satisfied (' + self.work + ')')
+
+    def stopped_sealed_review_now(self, execution_runtime):
+        """Negative shape: only the runtime-axis read is simulated to report
+        the sealed review's runtime as `execution_runtime`."""
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import attempts
+        attempt = self.stopped_field()
+        scheduler.require_recovery(self.job, attempt)
+        real = attempts.attempt_runtime_of
+        def read(store, one):
+            held = real(store, one)
+            return dict(held, execution_runtime=execution_runtime) if one == attempt and held is not None else held
+        self.enterContext(mock.patch.object(attempts, 'attempt_runtime_of', side_effect=read))
+        return attempt
+
+    def test_03Y_a_running_sealed_review_is_not_removed(self):
+        from baton_v12.job_manager import scheduler
+        attempt = self.stopped_sealed_review_now('running')
+        with self.assertRaisesRegex(ContractRefusal, "recorded 'running'"):
+            self.removal(attempt, remove=False)
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'recovery-required')
+
+    def test_03Y_an_uncertain_sealed_review_the_engine_cannot_describe_is_not_removed(self):
+        from baton_v12.job_manager import scheduler
+        attempt = self.stopped_sealed_review_now('uncertain')
+        real_engine = type(self.engine).__call__
+        def unanswered(engine, argv, **kwargs):
+            if argv[1] == 'inspect':
+                return engine.answer(status=1, stderr='engine unavailable')
+            return real_engine(engine, argv, **kwargs)
+        with mock.patch.object(type(self.engine), '__call__', unanswered):
+            with self.assertRaisesRegex(ContractRefusal, 'UNCERTAIN'):
+                self.removal(attempt, remove=False)
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'recovery-required')
+
     def test_cancel_ended_review_releases_only_after_custody_is_proved(self):
         from baton_v12.job_manager import cancellation, scheduler, sweep, review_verdicts
         from baton_v12.worker_manager import attempts, review_cycles
