@@ -192,7 +192,9 @@ def sweep(store, operations, *, now, recovered=None, attach=False):
     # uncertain runtime in the control store) is ended, contained per intent.
     # Without a reachable control store nothing is ended.
     from . import admission_drain
-    admission_drain.settle_failed_launches(store, getattr(getattr(operations, "deployment", None), "control", None))
+    prelaunch_control = getattr(getattr(operations, "deployment", None), "control", None)
+    admission_drain.settle_failed_launches(store, prelaunch_control)
+
     acts = _adopt(store, operations, held)
     if acts:
         # The receipts changed underneath the derivation, so what is owed is
@@ -241,6 +243,15 @@ def sweep(store, operations, *, now, recovered=None, attach=False):
     # runtime after an earlier order is ordered again through its owner.
     cancelled = _cancel(store, operations,
                         projection.stage_states(store, operations))
+    # Work 03Q: AFTER the cancellation pass, the rest of what a cancelled Run's
+    # never-started attempts hold, through the worker that owns each claim.
+    # An attempt the pass above acted on successfully this tick stays with it;
+    # one it was refused on (e.g. its active review attachment) is settled here.
+    from . import admission_drain
+    admission_drain.settle_prelaunch_custody(
+        store, operations, getattr(getattr(operations, "deployment", None), "control", None),
+        skip={one.get("attempt_id") for one in cancelled
+              if isinstance(one, dict) and one.get("outcome") not in ("refused", "deferred")})
     # W119733: AND THE COMPOSED ENDINGS NO PROJECTION OF A LIVE EPISODE CAN
     # REACH, LAST AND FROM THE JOB JOURNAL RATHER THAN FROM `held`. A
     # correction round ends the episode that owed the ending and opens its

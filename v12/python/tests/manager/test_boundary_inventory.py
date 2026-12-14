@@ -11404,6 +11404,9 @@ class EveryProbeProvesItArrived(BoundaryCase):
               lambda: intake.settle_fenced_unstarted(store, port, attempt_id=SURROGATE))
         probe("intake.py:settle_fenced_unstarted", "port", gate,
               lambda: intake.settle_fenced_unstarted(store, object(), attempt_id="attempt-1"))
+        # Work 03Q: the pre-launch custody settlements own their attempt.
+        for name in ("release_prelaunch_review", "finish_prelaunch_unfenced"):
+            probe(f"intake.py:{name}", "attempt_id", aid, (lambda fn: lambda: fn(store, attempt_id=SURROGATE))(getattr(intake, name)))
         probe("intake.py:fence_pre_attach_abandonment", "attempt_id", aid,
               lambda: intake.fence_pre_attach_abandonment(store, port, attempt_id=SURROGATE, reason="why"))
         probe("intake.py:fence_pre_attach_abandonment", "reason", "an abandonment reason",

@@ -5892,6 +5892,22 @@ class StageExecution:
                     code="capability")
         return fence(stage, reason=reason)
 
+    def settle_prelaunch_custody(self, stage, *, reason):
+        """Work 03Q: settle a never-started attempt's custody through the
+        worker that holds its claim, routed by the recorded allocation."""
+        attempt_id = stage["attempt_id"]
+        recorded = allocation_of(self.pooled.store, attempt_id)
+        if recorded is None:
+            _refuse(f"attempt {attempt_id!r} has no recorded allocation, so "
+                    f"this deployment cannot say which worker holds its "
+                    f"claim", category="refused", code="precondition")
+        operations = {one["worker_id"]: one["operations"] for one in self.workers}.get(recorded["worker_id"])
+        settle = getattr(operations, "settle_prelaunch_custody", None)
+        if settle is None:
+            _refuse(f"worker {recorded['worker_id']!r} composes no pre-launch "
+                    f"custody settlement capability", category="refused", code="capability")
+        return settle(stage, reason=reason)
+
     def settle_unstarted_attempt(self, stage):
         """Work 030: settle a fenced never-started attempt through its owner,
         routed by the recorded allocation exactly as the fence was."""

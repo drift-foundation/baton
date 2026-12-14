@@ -810,6 +810,13 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.assertNotEqual(failed, later)
         self.assertNotIn(intent, [one['operation_id'] for one in admission_drain.pending_effects(self.job)])
         self.assertEqual([hold for hold in self.barrier_holds() if hold['kind'] == 'dispatch intent requires reconciliation'], [])
+        # 03Q: everything the never-started attempt held is settled through its
+        # owners (offer included); remaining holds belong to the later, started
+        # attempt, whose cessation this fixture does not drive.
+        from baton_v12.worker_manager import attempts
+        suffix = failed[len('attempt-'):]
+        self.assertEqual([hold for hold in self.barrier_holds() if suffix in hold['identity']], [])
+        self.assertEqual(attempts.attempt_runtime_of(self.control, failed)['cleanup'], 'complete')
 
     def test_03P_barrier_reads_the_failed_launch_as_over_before_any_tick(self):
         from baton_v12.job_manager import admission_drain
@@ -847,7 +854,8 @@ class OwnerPhaseStart(native.HandoffJobCase):
         def attached(control, attempt):
             found = real(control, attempt)
             return None if found is None else dict(found, runtime_id='container-attached', execution_runtime='destroyed')
-        with mock.patch.object(admission_drain, 'settle_failed_launches', return_value=dict(ended=[], refused=[])):
+        with mock.patch.object(admission_drain, 'settle_failed_launches', return_value=dict(ended=[], refused=[])), \
+                mock.patch.object(admission_drain, 'settle_prelaunch_custody', return_value=dict(settled=[], refused=[])):
             failed, later, intent = self.lost_launch_then_retry()
         with mock.patch.object(attempts, 'attempt_runtime_of',
                                side_effect=lambda control, attempt: attached(control, attempt) if attempt == failed else real(control, attempt)):
@@ -855,6 +863,8 @@ class OwnerPhaseStart(native.HandoffJobCase):
                 manager_sweep(self.job, self.ops, now=fixtures.NOW)
             self.assertIn(intent, [one['operation_id'] for one in admission_drain.pending_effects(self.job)])
             self.assertIn(intent, [hold['identity'] for hold in self.barrier_holds()])
+            self.assertIn('offer-' + failed[len('attempt-'):], [hold['identity'] for hold in self.barrier_holds()])
+            self.assertEqual(attempts.attempt_runtime_of(self.control, failed)['cleanup'], 'pending')
         self.assertEqual(admission_drain.settle_failed_launches(self.job, None)['ended'], [])
         self.assertIn(intent, [one['operation_id'] for one in admission_drain.pending_effects(self.job)])
 
@@ -3677,6 +3687,12 @@ class RefusalExits(unittest.TestCase):
         self.assertIn('manager view', reason)
         self.assertIn('manager attempt-diagnostics', reason)
         self.assertIn('same --request-id', reason)
+        offer = dict(kind='offer requires settlement', identity='offer-x')
+        with mock.patch.object(replace_run.projection, 'status', return_value=document), \
+                mock.patch.object(scheduler, 'replacement_barrier', return_value=dict(holds=[offer])):
+            reason = replace_run.live_reason(mock.Mock(_now=lambda: 'now'), None, None, work_id='w', run='run-1')
+        for named in ('manager cancel-job', 'manager cancel-status', 'same --request-id'):
+            self.assertIn(named, reason)
 
     def test_status_offers_cancel_then_replace_for_a_failed_review(self):
         from tools import job_observation

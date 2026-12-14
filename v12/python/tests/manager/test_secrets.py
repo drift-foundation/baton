@@ -1011,6 +1011,21 @@ COVERED_ELSEWHERE = {
     ("intake.py", "settle_fenced_unstarted", "review_lines"):
         "the state the line returns to, `idle` or `correction-ready`, decided "
         "from the row under the lock inside that same act",
+    # Work 03Q: the pre-launch custody settlement writes only closed constants,
+    # row-derived states and the manager clock, inside one journalled act whose
+    # signature walks the attempt, its fixed assignment and `finish` first.
+    ("intake.py", "_settle_prelaunch_custody", "attempts"):
+        "the constant cleanup `complete`, guarded by the constant axis "
+        "`not-started`, inside the journalled pre-launch settlement",
+    ("intake.py", "_settle_prelaunch_custody", "line_writers"):
+        "the constant state `revoked`, constant reason `never-started` and the "
+        "manager clock inside that same journalled act",
+    ("intake.py", "_settle_prelaunch_custody", "review_attachments"):
+        "the constant state `ended` and the manager clock, selected by the "
+        "attachment id read under the lock inside that same act",
+    ("intake.py", "_settle_prelaunch_custody", "review_lines"):
+        "the state the line returns to, `idle`, `correction-ready` or "
+        "`review-ready`, decided from the row under the lock inside that act",
     ("owner_phase_start.py", "prepare", "line_writers"):
         "the constant state `revoked`, constant reason `never-started` and the "
         "manager clock, within the owner-start transaction whose selection "

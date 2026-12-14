@@ -73,6 +73,13 @@ def live_reason(jobs, control, authority, *, work_id, run):
             reason += ("; the serving manager settles it from the runtime owner's positive ending -- follow it with "
                        "`manager view` and inspect the attempt with `manager attempt-diagnostics`, then rerun this "
                        "replace-run with the same --request-id")
+        elif hold["kind"] in ("offer requires settlement", "allocation requires settlement", "custody resource requires release",
+                              "runtime custody requires positive cessation and returned resources"):
+            # 03Q: a cancelled Run's never-started attempts are settled by the
+            # serving manager through the worker that holds their claim.
+            reason += ("; the serving manager settles it through the worker that holds the attempt's claim once the Run is "
+                       "cancelled -- if it is not, run `manager cancel-job`; follow it with `manager cancel-status` "
+                       "and `manager attempt-diagnostics`, then rerun this replace-run with the same --request-id")
         return reason
     return None
 

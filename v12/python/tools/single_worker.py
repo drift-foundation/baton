@@ -3283,6 +3283,52 @@ class _SingleWorker:
                                             attempt_id=attempt_id,
                                             reason=reason)
 
+    def _assignment_ended(self, expect):
+        """Work 03Q: POSITIVE evidence that this exact assignment generation ended.
+
+        Only the Authority's own projection counts: a later generation was
+        minted for the Work (`generation_counter` past it) or the generation is
+        recorded fenced. An absent live assignment, a live one, a malformed
+        member or a failed read is uncertain and answers False (fence instead).
+        """
+        projection = self.port.project_work(expect["work_ref"]["work_id"])
+        if not isinstance(projection, dict):
+            return False
+        generation = expect["generation"]
+        counter, fenced = projection.get("generation_counter"), projection.get("fenced_generations")
+        if type(generation) is not int:
+            return False
+        if type(counter) is int and counter > generation:
+            return True
+        return isinstance(fenced, (list, tuple)) and generation in fenced
+
+    def settle_prelaunch_custody(self, stage, *, reason):
+        """Work 03Q: end a never-started attempt of a cancelled Run through its owners.
+
+        Its review attachment is released first (the fenced settlement refuses
+        an attempt holding one). A fenced attempt then finishes through
+        `settle_fenced_unstarted`. A not-started attempt whose exact
+        assignment the Authority does not POSITIVELY show ended is fenced first
+        (`fence_unstarted_attempt`), so the Authority ends it; only one whose
+        generation the Authority shows superseded or fenced is finished by the
+        runtime owner alone (`_assignment_ended`).
+        """
+        from baton_v12.worker_manager import intake
+        boundaries.identity(stage["attempt_id"], "a runtime attempt id")
+        attempt_id = stage["attempt_id"]
+        runtime = attempt_runtime_of(self.control, attempt_id)
+        if runtime is None:
+            _refuse(f"attempt {attempt_id!r} has no runtime record", category="refused", code="precondition")
+        expect = runtime["assignment"]
+        released = intake.release_prelaunch_review(self.control, attempt_id=attempt_id) \
+            if runtime["cleanup"] == "pending" else None
+        if runtime["execution_runtime"] == "not-started":
+            if self._assignment_ended(expect):
+                return dict(released=released, finished=intake.finish_prelaunch_unfenced(self.control, attempt_id=attempt_id))
+            # Absent, live or unreadable: uncertain, so the Authority fences it.
+            self.fence_unstarted_attempt(stage, reason=reason)
+        return dict(released=released, settled=intake.settle_fenced_unstarted(self.control, self.port, attempt_id=attempt_id))
+
     def settle_unstarted_attempt(self, stage):
         """Work 030: finish a pre-attach fence's ending through its owner."""
         from baton_v12.worker_manager import intake
@@ -4185,6 +4231,10 @@ class _Operations(ManagerOperations):
     def fence_unstarted_attempt(self, stage, *, reason):
         """W383215: the composed worker's own pre-attach fence, likewise."""
         return self._worker.fence_unstarted_attempt(stage, reason=reason)
+
+    def settle_prelaunch_custody(self, stage, *, reason):
+        """Work 03Q: the composed worker's own pre-launch custody settlement."""
+        return self._worker.settle_prelaunch_custody(stage, reason=reason)
 
     def settle_unstarted_attempt(self, stage):
         """Work 030: the composed worker's own unstarted settlement."""

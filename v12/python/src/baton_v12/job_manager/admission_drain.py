@@ -612,6 +612,54 @@ def settle_failed_launches(store, control):
     return dict(ended=ended, refused=refused)
 
 
+def settle_prelaunch_custody(store, operations, control, *, skip=()):
+    """Work 03Q: a CANCELLED Run's never-started attempts settle through their owner.
+
+    For every attempt of a Run whose cancellation is requested, released as
+    `launch-failed-before-runtime` and whose runtime owner still records
+    pending cleanup with positive never-start, the worker that holds its
+    claim settles its custody (`settle_prelaunch_custody`): line writer,
+    review attachment, cleanup and -- for a fenced attempt -- its Authority
+    gate. That ends the offer, custody and attachment holds the replacement
+    barrier reads, from the owner's own records rather than a skip.
+
+    Only cancelled Runs: an open Run's owner Start retries a pre-launch
+    failure itself and owns that line custody. Without the control store or
+    the capability nothing is settled. Contained per attempt.
+    """
+    from . import cancellation, episodes, scheduler, submission
+    from ..authority import Refusal
+    from ..worker_manager import attempts
+    settled, refused = [], []
+    settle = getattr(operations, "settle_prelaunch_custody", None)
+    if control is None or settle is None:
+        return dict(settled=settled, refused=refused)
+    for job in submission.job_rows(store):
+        if cancellation.fence_of(store, job["job_id"]) is None:
+            continue
+        for stage in submission.stages_of(store, job["job_id"]):
+            for allocation in scheduler.allocation_rows(store, stage["stage_id"]):
+                attempt = allocation["assignment_id"]
+                try:
+                    if (allocation["allocation_state"] != "released" or allocation["release_reason"] != FAILED_BEFORE_RUNTIME
+                            or attempt in skip):
+                        continue
+                    runtime = attempts.attempt_runtime_of(control, attempt)
+                    if (runtime is None or runtime.get("runtime_id") is not None or runtime.get("cleanup") != "pending"
+                            or not (attempts.provider_home_cessation_of(control, attempt) or {}).get("ended_before_start")):
+                        continue
+                    episode = next((one for one in episodes.episodes_of(store, stage["stage_id"]) if one["attempt_id"] == attempt), None)
+                    if episode is None:
+                        continue
+                    fence = cancellation.fence_of(store, job["job_id"])
+                    settled.append(settle(episodes.attempting(stage, episode), reason=fence["reason"]))
+                except (ContractRefusal, Refusal, OSError, KeyError, ValueError) as problem:
+                    # Authority refusals and I/O on the owner's crossing are this
+                    # item's; they are reported and the tick keeps serving.
+                    refused.append(dict(attempt_id=attempt, message=type(problem).__name__ + ": " + str(problem)))
+    return dict(settled=settled, refused=refused)
+
+
 def pending_effects(store):
     ended = {row["operation_id"] for row in _records(store._connection, END_KIND)}
     return [row for row in _records(store._connection, EFFECT_KIND) if row["operation_id"] not in ended]

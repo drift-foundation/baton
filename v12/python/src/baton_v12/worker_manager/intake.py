@@ -83,6 +83,7 @@ __all__ = ["collect_operation", "intake_operation", "request_intake",
            "authorize_refused_session_cleanup",
            "GATE_DISCHARGE_KIND", "QUIESCENCE_GATE", "RUNTIME_ABSENT",
            "discharge_quiescence_gate", "gate_discharge_of", "settle_fenced_unstarted",
+           "release_prelaunch_review", "finish_prelaunch_unfenced",
            "CLEANUP_ENDINGS", "CLEANUP_RECEIPT", "cleanup_of"]
 
 # The two dispositions that mean the material STAYS. `retain` is policy keeping
@@ -4116,6 +4117,108 @@ def fence_pre_attach_abandonment(store, port, *, attempt_id, reason):
 
 
 UNSTARTED_DISCHARGE_KIND = "authority.discharge-quiescence-unstarted"
+
+
+PRELAUNCH_SETTLE_KIND = "attempt.prelaunch-settle"
+
+
+def _settle_prelaunch_custody(store, attempt_id, finish):
+    """Work 03Q: release what a launch that FAILED BEFORE ITS RUNTIME STARTED holds.
+
+    THE PROOF IS THE RUNTIME OWNER'S OWN POSITIVE NEVER-START
+    (`provider_home_cessation_of(...)['ended_before_start']`: a recorded failed
+    preparation, or a committed pre-attach fence, each with no attached
+    runtime and no committed `runtime.start`), re-read inside the write
+    transaction. Under it nothing executed against any line, so:
+
+    - an active review attachment of the attempt is ended and its line, still
+      `reviewing` that checkpoint, returns to `review-ready` -- always, since
+      `settle_fenced_unstarted` refuses an attempt that holds one;
+    - with `finish` (a NOT-STARTED attempt whose Authority assignment is no
+      longer live, so no fence can end it and no quiescence gate exists): an
+      active writer is revoked `never-started`, its line returns to its
+      checkpoint, and cleanup becomes `complete`, which is its whole ending;
+      its claimed offer is then settled by the existing never-started rule.
+
+    Without `finish` the attempt's ending (fence, writer, cleanup and gate)
+    stays with `fence_pre_attach_abandonment` + `settle_fenced_unstarted`.
+    An attached runtime, a committed start or any other axis refuses.
+    Replays by its own identity.
+    """
+    attempt = _attempt_of(store._connection, attempt_id)
+    expect = _require_assignment(attempt, attempt_id)
+    operation_id = PRELAUNCH_SETTLE_KIND + ":" + attempts._unstarted_settle_operation_id(attempt).split(":", 1)[1]
+    signature = manager_signature(PRELAUNCH_SETTLE_KIND, {"attempt_id": attempt_id, "expect": expect, "finish": bool(finish)})
+    if finish:
+        operation_id += ":finish"
+    found, settled = store.replay(operation_id, signature, kind=PRELAUNCH_SETTLE_KIND)
+    if found:
+        return settled
+
+    def proved(row):
+        return (row["runtime_id"] is None and row["execution_runtime"] in ("not-started", "cancel-requested")
+                and row["cleanup"] == "pending"
+                and store.operation_record(attempts._start_operation_id(row)) is None
+                and (attempts.provider_home_cessation_of(store, attempt_id) or {}).get("ended_before_start") is True)
+
+    if not proved(attempt):
+        raise ContractRefusal("refused", "precondition",
+                              f"attempt {name_value(attempt_id)} has no positive never-started proof with pending "
+                              f"cleanup; only the runtime owner's ending settles it")
+
+    def act(connection):
+        row = _attempt_of(connection, attempt_id)
+        if not proved(row):
+            raise ContractRefusal("refused", "precondition",
+                                  f"attempt {name_value(attempt_id)} moved while its pre-launch custody was being settled")
+        now = store._now()
+        lines = []
+        if finish and row["execution_runtime"] != "not-started":
+            raise ContractRefusal("refused", "precondition",
+                                  f"attempt {name_value(attempt_id)} was fenced; its ending belongs to the fenced settlement")
+        for writer in (connection.execute("SELECT writer_id, line_id FROM line_writers WHERE runtime_attempt_id=? AND state='active'",
+                                          (attempt_id,)).fetchall() if finish else ()):
+            line = connection.execute("SELECT state, current_checkpoint_id FROM review_lines WHERE line_id=?",
+                                      (writer["line_id"],)).fetchone()
+            if line is None or line["state"] != "writing":
+                raise ContractRefusal("refused", "precondition",
+                                      f"the never-started writer {name_value(writer['writer_id'])} holds no writing line")
+            returning = "correction-ready" if line["current_checkpoint_id"] is not None else "idle"
+            connection.execute("UPDATE line_writers SET state='revoked', revoked_at=?, revocation_reason='never-started' "
+                               "WHERE writer_id=? AND state='active'", (now, writer["writer_id"]))
+            connection.execute("UPDATE review_lines SET state=? WHERE line_id=? AND state='writing'", (returning, writer["line_id"]))
+            lines.append({"writer_id": writer["writer_id"], "line_id": writer["line_id"], "state": returning})
+        for review in connection.execute("SELECT attachment_id, line_id, checkpoint_id FROM review_attachments "
+                                         "WHERE runtime_attempt_id=? AND state='active'", (attempt_id,)).fetchall():
+            line = connection.execute("SELECT state, current_checkpoint_id FROM review_lines WHERE line_id=?",
+                                      (review["line_id"],)).fetchone()
+            if line is None or line["state"] != "reviewing" or line["current_checkpoint_id"] != review["checkpoint_id"]:
+                raise ContractRefusal("refused", "precondition",
+                                      f"the never-started review {name_value(review['attachment_id'])} no longer owns its line's checkpoint")
+            connection.execute("UPDATE review_attachments SET state='ended', ended_at=? WHERE attachment_id=? AND state='active'",
+                               (now, review["attachment_id"]))
+            connection.execute("UPDATE review_lines SET state='review-ready' WHERE line_id=? AND state='reviewing'", (review["line_id"],))
+            lines.append({"attachment_id": review["attachment_id"], "line_id": review["line_id"], "state": "review-ready"})
+        cleanup = "pending"
+        if finish:
+            connection.execute("UPDATE attempts SET cleanup='complete' WHERE runtime_attempt_id=? "
+                               "AND execution_runtime='not-started' AND runtime_id IS NULL AND cleanup='pending'", (attempt_id,))
+            cleanup = "complete"
+        return {"attempt_id": attempt_id, "assignment": expect, "runtime_id": None, "ended_before_start": True,
+                "execution_runtime": row["execution_runtime"], "cleanup": cleanup, "lines": lines, "settled_at": now}
+    return store.transact(operation_id, PRELAUNCH_SETTLE_KIND, signature, act)
+
+
+def release_prelaunch_review(store, *, attempt_id):
+    """Work 03Q: end a never-started attempt's review attachment only."""
+    boundaries.identity(attempt_id, "a runtime attempt id")
+    return _settle_prelaunch_custody(store, attempt_id, False)
+
+
+def finish_prelaunch_unfenced(store, *, attempt_id):
+    """Work 03Q: wholly end a never-started attempt no fence can reach."""
+    boundaries.identity(attempt_id, "a runtime attempt id")
+    return _settle_prelaunch_custody(store, attempt_id, True)
 
 
 def settle_fenced_unstarted(store, port, *, attempt_id):

@@ -1450,3 +1450,127 @@ class SupersededPredecessor(TestCase):
         self.assert_superseded(self.other['job_id'], other['job_id'])
         self.assertNotIn('superseded', self.status_of(self.store, self.case.prior))
         self.assertEqual(len(calls), 1, 'a refused disposition is retried every tick')
+
+
+class PrelaunchReviewCancellation(TestCase):
+    """Work 03Q: the live shape of Run 9641e7c6 (02M), real owners.
+
+    The implementation completes; the review's FIRST launch fails before its
+    runtime started and the call's return is lost. SIMULATION: the lost
+    return is produced by withholding `admission_drain.end_effect` for that
+    launch; the provider and engine are the fixture's deterministic ones.
+    The owner then cancels and replaces the Run."""
+
+    def lost_review_launch(self):
+        from tests.tools.test_parked_work_nomination import JoinedNomination
+        from tools import single_worker
+        case = JoinedNomination('runTest')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        held = case.deployment()
+        case.capture_pair()
+        first = case.start()
+        case.adopted(held)
+        old = case.driven(held, case.job)
+        self.assertEqual(case.turn(held, 'implementation', old['attempt_id'], case.job), 0)
+        actual, real_end = single_worker.layout_delivery, admission_drain.end_effect
+        def refuse_review(given, group):
+            if given.get('launch_role') == 'review':
+                raise ContractRefusal('policy', 'denied', 'fixture credential registry mode refusal')
+            return actual(given, group)
+        def lost(store, intent):
+            return None if intent.get('action') == 'launch' else real_end(store, intent)
+        with mock.patch.object(single_worker, 'layout_delivery', side_effect=refuse_review), \
+                mock.patch.object(admission_drain, 'end_effect', side_effect=lost):
+            case.driven(held, case.job, kind='review', want='exceptional')
+        failed = episodes.live_of(held['jobs'], case.job + '/review')['attempt_id']
+        return case, held, first, failed
+
+    def barrier(self, held, first, case):
+        from baton_v12.job_manager import scheduler
+        return scheduler.replacement_barrier(held['jobs'], held['composed'].authority, held['control'],
+                                             dict(work_id=first['work_id'], predecessor=case.job, job_id=case.job))['holds']
+
+    def test_lost_review_launch_cancel_then_replace_run_passes_the_whole_barrier(self):
+        from baton_v12.job_manager import cancellation
+        case, held, first, failed = self.lost_review_launch()
+        cancellation.request(held['jobs'], job_id=case.job, reason='Owner cancels the pre-launch review failure')
+        case.ticked(held, rounds=4)
+        self.assertEqual(self.barrier(held, first, case), [])
+        answer = ReplaceRunCommand.command(self, case, job=held['composed'].authority.work_display_id(first['work_id']))
+        self.assertEqual(answer['predecessor'], case.job)
+
+    def test_a_raising_authority_crossing_is_contained_and_settled_on_a_later_tick(self):
+        from baton_v12.authority import Refusal
+        from baton_v12.job_manager import cancellation
+        case, held, first, failed = self.lost_review_launch()
+        composed = held['composed']
+        real = composed.settle_prelaunch_custody
+        calls = []
+        def flaky(stage, *, reason):
+            calls.append(stage['attempt_id'])
+            if len(calls) == 1:
+                raise Refusal('fixture: Authority unavailable')
+            if len(calls) == 2:
+                raise OSError('fixture: Authority socket reset')
+            return real(stage, reason=reason)
+        with mock.patch.object(composed, 'settle_prelaunch_custody', side_effect=flaky):
+            cancellation.request(held['jobs'], job_id=case.job, reason='Owner cancels the pre-launch review failure')
+            case.ticked(held, rounds=5)  # raises nothing: serve keeps running
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertEqual(self.barrier(held, first, case), [])
+
+    def test_an_attached_runtime_is_skipped_by_the_real_settlement_and_holds(self):
+        """Negative, real settlement: only the runtime READ is simulated to show
+        an attached runtime for the failed review attempt."""
+        from baton_v12.job_manager import cancellation
+        from baton_v12.worker_manager import attempts
+        case, held, first, failed = self.lost_review_launch()
+        real = attempts.attempt_runtime_of
+        def attached(control, attempt):
+            found = real(control, attempt)
+            return dict(found, runtime_id='container-attached') if attempt == failed and found else found
+        with mock.patch.object(attempts, 'attempt_runtime_of', side_effect=attached):
+            cancellation.request(held['jobs'], job_id=case.job, reason='Owner cancels')
+            case.ticked(held, rounds=4)
+        self.assertEqual(real(held['control'], failed)['cleanup'], 'pending')
+        self.assertIn('offer-' + failed[len('attempt-'):], [hold['identity'] for hold in self.barrier(held, first, case)])
+
+    def test_an_absent_or_unreadable_assignment_read_fences_and_never_finishes(self):
+        """(c): without positive evidence that the exact generation ended, the
+        owner fences through the Authority and never takes the unfenced finish.
+        The worker seam is called directly on the never-started (unfenced)
+        attempt; simulated: only the Authority projection read."""
+        from baton_v12.worker_manager import attempts, authority_port, intake
+        for answer in ('absent', 'raises', 'superseded'):
+            with self.subTest(answer=answer):
+                case, held, first, failed = self.lost_review_launch()
+                stage = episodes.attempting(submission.stages_of(held['jobs'], case.job)[1],
+                                            episodes.live_of(held['jobs'], case.job + '/review'))
+                self.assertEqual(stage['attempt_id'], failed)
+                real = authority_port.AuthorityPort.project_work
+                generation = attempts.attempt_runtime_of(held['control'], failed)['assignment']['generation']
+                def read(port, work_id):
+                    if answer == 'raises':
+                        raise OSError('fixture: unreadable projection')
+                    counter = generation + 1 if answer == 'superseded' else None
+                    return dict(real(port, work_id), generation_counter=counter, fenced_generations=None)
+                finished = mock.Mock(side_effect=intake.finish_prelaunch_unfenced)
+                with mock.patch.object(authority_port.AuthorityPort, 'project_work', autospec=True, side_effect=read), \
+                        mock.patch.object(intake, 'finish_prelaunch_unfenced', finished):
+                    if answer == 'raises':
+                        with self.assertRaises(OSError):
+                            held['composed'].settle_prelaunch_custody(stage, reason='Owner cancels')
+                    else:
+                        held['composed'].settle_prelaunch_custody(stage, reason='Owner cancels')
+                runtime = attempts.attempt_runtime_of(held['control'], failed)
+                if answer == 'superseded':
+                    finished.assert_called_once()
+                    self.assertEqual((runtime['execution_runtime'], runtime['cleanup']), ('not-started', 'complete'))
+                elif answer == 'absent':
+                    finished.assert_not_called()
+                    self.assertEqual((runtime['execution_runtime'], runtime['cleanup']), ('destroyed', 'complete'))
+                    self.assertIsNone(held['composed'].authority.assignment_of(first['work_id']))
+                else:
+                    finished.assert_not_called()
+                    self.assertEqual((runtime['execution_runtime'], runtime['cleanup']), ('not-started', 'pending'))
