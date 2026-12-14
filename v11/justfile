@@ -29,7 +29,7 @@ provider-checks $PROVIDER_CHECKS_CONFIG="":
 	#!/usr/bin/env bash
 	set -euo pipefail
 	# The maintained tool lives in v12 (broker discovery, source paths, token age; Job 043).
-	exec python3 "{{justfile_directory()}}/../v12/python/tools/provider_checks.py"
+	exec python3 "{{source_directory()}}/../v12/python/tools/provider_checks.py"
 
 # Create the repository-local development environment. Baton itself remains
 # stdlib-only; this installs test tooling only.
