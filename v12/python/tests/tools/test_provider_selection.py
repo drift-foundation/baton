@@ -2920,6 +2920,57 @@ class ProviderFailureRetry(unittest.TestCase):
         self.assertEqual(runtime_upgrade.unresolved(document), ['job-a/implementation is answering'])
         self.assertEqual(runtime_upgrade.unresolved(document, inert=inert), [])
 
+    def test_03V_reclaimed_provider_failure_retries_with_start_phase(self):
+        """Work 03V: the reclaimed shape. After the provider failure is held and
+        stopped, the runtime is removed (engine boundary simulation) and the
+        manager observes it `destroyed` with cleanup pending; ticks re-answer
+        the hold. The status-offered start-phase must admit attempt 2 through
+        the real owners, with the old token returned and writer custody moved."""
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import episodes, scheduler
+        from baton_v12.worker_manager import attempts, review_cycles
+        case, attempt = self.held_failure("Failed to authenticate: OAuth token revoked")
+        case.reconnect()
+        from datetime import datetime, timedelta
+        from tools import job_manager as jm
+        from baton_v12.worker_manager import intake, tokens
+        runtime_id = attempts.attempt_runtime_of(case.control, attempt)['runtime_id']
+        case.engine.__dict__.setdefault('gone', set()).add(runtime_id)
+        later = (datetime.fromisoformat(fixtures.NOW.replace('Z', '+00:00')) + timedelta(seconds=tokens.LIFETIME_SECONDS + 60)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        adapter = jm._ReclaimAdapter('docker', case.engine, custodian_image_digest='sha256:' + 'c' * 64)
+        with mock.patch.object(case.control, '_clock', return_value=later):
+            intake.reclaim_expired_resource(case.control, adapter, attempt_id=attempt, govern=tokens.workspace_governance())
+            intake.settle_revoked_resource(case.control, adapter, attempt_id=attempt, govern=tokens.workspace_governance())
+            for _ in range(3):
+                report = sweep(case.job, case.ops, now=later)
+                self.assertNotIn('still holds writer', str(report))
+        self.assertEqual(attempts.attempt_runtime_of(case.control, attempt)['execution_runtime'], 'destroyed')
+        self.assertNotIn(attempts.attempt_runtime_of(case.control, attempt)['cleanup'], ('complete', 'retained'))
+        self.assertEqual(model_attribution.assessment_of(case.control, attempt)['outcome'], 'held')
+        self.enterContext(mock.patch.object(fixtures, 'NOW', later))
+        case.ops.close()
+        old_writer = case.control._connection.execute("SELECT writer_id FROM line_writers WHERE runtime_attempt_id=?", (attempt,)).fetchone()[0]
+        actions = self.decided(case)
+        # Status offers settle-attempt and start-phase; start-phase alone must
+        # finish the settlement (no dead end behind the re-answered hold).
+        self.assertIn('manager start-phase --instance <instance> --job job-a --phase implementation --operation <stable-operation-id>',
+                      [one['command'] for one in actions])
+        try:
+            selected = case.select('implementation', 'retry-after-reclaimed-failure')
+        except ContractRefusal as refused:
+            self.fail('start-phase from the reclaimed shape was refused: ' + refused.message)
+        self.assertNotEqual(selected['attempt_id'], attempt)
+        token = next(one['token'] for one in attempts.runtime_recovery_inventory(case.control) if one['attempt_id'] == attempt)
+        self.assertTrue(token and token['returned'])
+        self.assertEqual(scheduler.allocation_of(case.job, attempt)['allocation_state'], 'released')
+        self.assertEqual(review_cycles.writer_of(case.control, old_writer)['state'], 'revoked')
+        case.reconnect()
+        case.drive(case.job, case.ops, 'implementation', 'waiting')
+        live = episodes.live_of(case.job, 'job-a/implementation')['attempt_id']
+        self.assertEqual(live, selected['attempt_id'])
+        new_writer = case.control._connection.execute("SELECT state FROM line_writers WHERE runtime_attempt_id=?", (live,)).fetchone()
+        self.assertEqual(new_writer['state'], 'active')
+
     def test_authentication_failure_retries_with_start_phase(self):
         self.retried("Failed to authenticate: OAuth token revoked", 'credential')
 

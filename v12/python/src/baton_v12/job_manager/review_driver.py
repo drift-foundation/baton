@@ -491,6 +491,25 @@ def _correlated(control, frozen, terminal, attempt_id):
     return validated
 
 
+def _held_before_ending(control, attempt_id, *, writer_id, retention_policy_digest):
+    """Work 03V: the attribution hold an ending already returned, or None.
+
+    Only when the hold is positively recorded and still actionable (not owner
+    accepted) AND the ordinary ending provably never got past it: the writer
+    still holds its line and no ordinary cleanup committed. Anything else is a
+    real resume and goes to `_resumed_implementation`'s own proofs.
+    """
+    from ..worker_manager import model_attribution
+    held = model_attribution.held(model_attribution.assessment_of(control, attempt_id))
+    if held is None:
+        return None
+    if review_cycles.writer_of(control, writer_id)["state"] != "active":
+        return None
+    if cleanup_of(control, attempt_id=attempt_id, retention_policy_digest=retention_policy_digest) is not None:
+        return None
+    return held
+
+
 def _destroyed(control, attempt_id):
     """Whether this attempt's runtime is already gone, from its own axis.
 
@@ -907,6 +926,15 @@ def end_implementation(control, port, adapter, publication, *, attempt_id,
     from ..worker_manager import answered_recovery
     recovering = answered_recovery.permitted(control, attempt_id)
     if _destroyed(control, attempt_id) and not recovering:
+        # Work 03V: AN ENDING THAT STOPPED AT ITS ATTRIBUTION HOLD, whose runtime
+        # was then reclaimed, has neither a revoked writer nor a committed
+        # cleanup for the resume to prove: it is the SAME held ending, owned by
+        # the owner's settlement / Start (provider failure: retry), and is
+        # answered as that hold again rather than refused as a broken resume.
+        repeated = _held_before_ending(control, attempt_id, writer_id=writer_id,
+                                       retention_policy_digest=retention_policy_digest)
+        if repeated is not None:
+            return repeated
         return _resumed_implementation(
             control, port, adapter, publication, attempt_id=attempt_id,
             disposition=disposition, terminal=terminal, writer_id=writer_id,

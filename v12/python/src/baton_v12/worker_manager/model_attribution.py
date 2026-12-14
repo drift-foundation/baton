@@ -111,7 +111,36 @@ def provider_failure(control, attempt):
         if text is not None:
             from ..fault_detail import safe_detail
             return {"kind": _kind(text), "detail": safe_detail(text)[:200]}
-    return None
+    return _declared_timeout(control, attempt)
+
+
+def _declared_timeout(control, attempt):
+    """Work 03V: a provider turn CUT at its bound wrote no terminal record.
+
+    The worker's own typed declaration (`failure_cause`) says so instead:
+    ending `provider-failed`, reason `timeout`, and the bound it ran under.
+    That is a provider failure (DESIGN owner ruling 2026-12-12: shown as a
+    provider failure to retry, never acceptable work), not an attribution
+    question. An unknown or unreadable declaration answers None.
+    """
+    from . import failure_cause
+    try:
+        held = failure_cause.declaration_of(failure_cause.attempt_failure_cause_of(control, attempt))
+    except ContractRefusal:
+        return None
+    if held is None:
+        return None
+    def member(name):
+        value = held.get(name)
+        try:
+            return failure_cause.decode(value) if isinstance(value, dict) else (False, None)
+        except ContractRefusal:
+            return (False, None)
+    ending, reason, bound = (member(name) for name in ("declared_ending", "failure_reason", "seconds_bound"))
+    if ending != (True, "provider-failed") or reason != (True, "timeout"):
+        return None
+    at = str(bound[1]) + "s" if bound[0] and type(bound[1]) is int else "its bound"
+    return {"kind": "timeout", "detail": "provider timed out at " + at}
 
 
 def acceptance_of(control, attempt):

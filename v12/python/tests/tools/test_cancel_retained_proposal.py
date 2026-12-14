@@ -95,7 +95,67 @@ class HeldUnableWriterOwnership(unittest.TestCase):
         self.assertEqual(seen['active'], 0)
 
 
-def scenario(self, *, safety=False, incomplete=False, shallow=False, owner_settled=False, interrupted_settlement=False, after_settlement=None):
+class ProviderTimeoutConclusion(unittest.TestCase):
+    """Work 03V, the live shape of Run 252c022a: the provider turn is CUT at its
+    7200 s bound (deterministic fake provider), the ending holds on attribution,
+    and the runtime is then reclaimed. Real owners otherwise."""
+
+    def timed_out(self):
+        case = providers.CodexToClaude()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        return case, scenario(case, after_destroyed=lambda case, job, control, composed, attempt: (job, control, composed, attempt))
+
+    def test_a_timed_out_turn_is_a_provider_failure_offering_its_retry(self):
+        from baton_v12.job_manager import status
+        from baton_v12.worker_manager import attempts, model_attribution, review_cycles
+        from tools import job_observation
+        case, (job, control, composed, attempt) = self.timed_out()
+        self.assertEqual(model_attribution.provider_failure(control, attempt),
+                         {"kind": "timeout", "detail": "provider timed out at 7200s"})
+        writer = case.worker_of(composed, "implementation").stage._prepared[attempt]["writer_id"]
+        for _ in range(3):
+            report = sweep(job, composed, now=fixtures.NOW)
+            # The resumed-ending refusals of the live loop are gone.
+            self.assertNotIn("still holds writer", str(report))
+            self.assertNotIn("no committed ordinary cleanup", str(report))
+        # Nothing pre-empted the owner: the writer still holds the line at its
+        # checkpoint and the workspace is kept for the retry's custody.
+        self.assertEqual(review_cycles.writer_of(control, writer)["state"], "active")
+        self.assertEqual(attempts.attempt_runtime_of(control, attempt)["cleanup"], "pending")
+        document = status(job, composed, observed_at=fixtures.NOW)
+        view = document["jobs"][0]
+        actions = job_observation.decision_actions(view, job_observation.job_view(document, view)["phases"])
+        retry = [one for one in actions if one["command"].startswith("manager start-phase")]
+        self.assertEqual(len(retry), 1, actions)
+        self.assertIn("timeout", retry[0]["reason"])
+        # And no attribution acceptance is offered for a provider failure.
+        self.assertEqual(model_attribution.hold_refusal(control, attempt),
+                         "provider failure: timeout is not acceptable work; retry the phase")
+
+    def test_a_held_ending_with_a_committed_cleanup_still_takes_the_resume_proofs(self):
+        """Negative: the repeated hold is answered only while the ending never
+        got past it; a committed cleanup sends the call to the resume."""
+        from baton_v12.job_manager import review_driver
+        case, (job, control, composed, attempt) = self.timed_out()
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.worker_manager import intake, tokens
+        worker = case.worker_of(composed, "implementation")
+        held = worker.stage._prepared[attempt]
+        policy = case.config["retention_policy_digest"]
+        self.assertIsNotNone(policy)
+        self.assertIsNotNone(review_driver._held_before_ending(control, attempt, writer_id=held["writer_id"], retention_policy_digest=policy))
+        # The real cleanup owner refuses a committed cleanup while this
+        # assignment is live ("still authorized to execute"), so that state is
+        # only reachable after the ending; its reader is simulated here.
+        with self.assertRaisesRegex(ContractRefusal, "still the live assignment"):
+            intake.authorize_cleanup(control, worker.port, worker._adapter(held["boundary"]["roots"], None, None, None, stage={"job_id": "job-a", "stage_id": "job-a/implementation", "kind": "implementation"}, attempt_id=attempt),
+                                     attempt_id=attempt, retention_policy_digest=policy, govern=tokens.workspace_governance())
+        with mock.patch.object(review_driver, "cleanup_of", return_value={"cleanup": "retained"}):
+            self.assertIsNone(review_driver._held_before_ending(control, attempt, writer_id=held["writer_id"], retention_policy_digest=policy))
+
+
+def scenario(self, *, safety=False, incomplete=False, shallow=False, owner_settled=False, interrupted_settlement=False, after_settlement=None, after_destroyed=None):
     from baton_v12.job_manager import cancellation, ending, scheduler, status, JobStore
     from baton_v12.worker_manager import frozen_output_of, intake, review_cycles, attempts, tokens, ControlStore
     from tools import stage_execution
@@ -187,6 +247,10 @@ def scenario(self, *, safety=False, incomplete=False, shallow=False, owner_settl
     self.worker_of(composed, "implementation").refresh_runtime(dict(self.stage_for(attempt), attempt_id=attempt))
     self.assertEqual(attempts.attempt_runtime_of(control, attempt)["execution_runtime"], "destroyed")
     self.assertEqual(attempts.attempt_runtime_of(control, attempt)["cleanup"], "pending")
+    if after_destroyed is not None:
+        # Work 03V: the live shape stops here (timeout, held, runtime reclaimed);
+        # the caller drives the ordinary conclusion instead of a cancellation.
+        return after_destroyed(self, job, control, composed, attempt)
     starts, turns = list(self.engine.starts), list(self.invocations)
     cancellation.request(job, job_id=job_id, reason="retire failed correction")
     alloc = scheduler.allocation_of(job, attempt)
