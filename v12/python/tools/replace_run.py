@@ -105,7 +105,7 @@ def retained_input(jobs, control, *, work_id, run, base):
         # holds its predecessor's retained input. Carry it forward from the
         # line that input came from, at that line's CURRENT checkpoint, so a
         # second replacement neither drops the candidate nor repeats a stale one.
-        carried = next((one['retained'] for one in run_replacement.reservations(jobs._connection) if one['job_id'] == run), None)
+        carried = _carried(jobs, control, work_id=work_id, run=run, base=base)
         if carried is None:
             return None
         line = control._connection.execute(
@@ -114,6 +114,12 @@ def retained_input(jobs, control, *, work_id, run, base):
         if line is None:
             _refuse("the retained input of Run " + run + " names a producer whose line is gone; replace Run " + run
                     + " is not possible with its candidate -- close the Job with manager close-job or submit a successor Job")
+    elif line is not None and scope is not None and line["current_checkpoint_id"] is None:
+        # 03X: this Run's line froze nothing of its own (an `unable` ending
+        # checkpoints nothing), so its only candidate is the input it was
+        # given. Carry that input on; `line_for` re-proves it is still its
+        # producer line's current frozen checkpoint.
+        return _carried(jobs, control, work_id=work_id, run=run, base=base)
     if line is None or line["current_checkpoint_id"] is None:
         return None
     if line["declared_base"] != base:
@@ -124,8 +130,36 @@ def retained_input(jobs, control, *, work_id, run, base):
     if checkpoint is None or checkpoint["state"] != "frozen":
         _refuse("the predecessor line's current checkpoint is not frozen")
     if checkpoint["head_object"] == base:
+        # 03X: a line created at the base (its reserved input was dropped)
+        # that froze only the base produced nothing; the candidate it should
+        # have carried is still the nearest retained input up its lineage.
+        if scope is not None and _reserved(jobs, run) is None:
+            return _carried(jobs, control, work_id=work_id, run=run, base=base)
         return None
     return dict(head=checkpoint["head_object"], tree=checkpoint["tree_object"], producing_attempt=checkpoint["runtime_attempt_id"])
+
+
+def _reserved(jobs, run):
+    """The retained input recorded when Run `run` was reserved, or None."""
+    return next((one['retained'] for one in run_replacement.reservations(jobs._connection) if one['job_id'] == run), None)
+
+
+def _carried(jobs, control, *, work_id, run, base):
+    """03X: the retained input Run `run` holds when its own line froze nothing.
+
+    Its reservation's input when one was recorded; when that reservation
+    dropped it (null), the candidate its PREDECESSOR carries, measured afresh
+    by the same rules, so a newer frozen checkpoint on the predecessor's line
+    still wins over an older input further up the lineage.
+    """
+    retained = _reserved(jobs, run)
+    if retained is not None:
+        return retained
+    from baton_v12.job_manager import job_control
+    lineage = job_control.run_lineage_in(jobs._connection, run)
+    if len(lineage) < 2:
+        return None
+    return retained_input(jobs, control, work_id=work_id, run=lineage[1], base=base)
 
 
 def _successor_resolution(jobs, run, successor):

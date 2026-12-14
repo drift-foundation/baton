@@ -886,6 +886,110 @@ class ReplaceRunCommand(TestCase):
         self.assertEqual(again['original_review_base'], answer['original_review_base'])
         case.driven(held, again['run_id'])
 
+    def unable_successor(self, case, held, run, *, reviewed=False):
+        """Drive Run `run`'s implementation to `unable`; `reviewed` first
+        freezes a newer checkpoint that review returns with changes requested."""
+        from baton_v12.worker_manager import review_cycles
+        new = case.driven(held, run)
+        frozen = None
+        if reviewed:
+            case.profile_seam.head_of = lambda path: case.profile_seam.held[case.profile_seam.current_revision]['head']
+            self.assertEqual(case.turn(held, 'implementation', new['attempt_id'], run), 0)
+            review = case.driven(held, run, kind='review')
+            reviewer = case.worker_of(held['composed'], 'review')
+            attachment = review_cycles.review_for_attempt(held['control'], attempt_id=review['attempt_id'], generation=reviewer.stage.deployment.generation_of(review['attempt_id']))
+            frozen = review_cycles.checkpoint_of(held['control'], attachment['checkpoint_id'])
+            case._judging = case.reviewing_agent(frozen['evidence'], verdict='changes-requested')
+            self.assertEqual(case.turn(held, 'review', review['attempt_id'], run), 0)
+            case._judging = None
+            producer, new = new['attempt_id'], case.driven(held, run)
+            frozen = dict(head=frozen['evidence']['head'], tree=frozen['evidence']['tree'], producing_attempt=producer)
+        producing = case.producing_agent
+        def unable():
+            agent = producing()
+            work = agent.work
+            agent.work = lambda seen, declared: dict(work(seen, declared), disposition='unable')
+            return agent
+        case.producing_agent = unable
+        self.assertEqual(case.turn(held, 'implementation', new['attempt_id'], run), 0)
+        case.ticked(held, rounds=3)
+        case.producing_agent = producing
+        self.assertEqual(case.states(held, run)['implementation'], 'exceptional')
+        return frozen
+
+    def test_03X_middle_unable_run_that_froze_nothing_still_carries_the_original_head(self):
+        """The live shape of 02V (6d14962b -> 1b8146b1 -> b42f675b): the middle
+        Run materialized the retained input, ended `unable` with no checkpoint
+        of its own, and its replacement must still carry the original head."""
+        from baton_v12.worker_manager import review_cycles
+        case, held, first, answer = self.replaced_with_retained_input()
+        case.profile_seam.head_of = lambda path: case.profile_seam.held[case.profile_seam.current_revision]['head']
+        self.assertIsNone(self.unable_successor(case, held, answer['run_id']))
+        middle = held['composed'].deployment.line_for(answer['run_id'])
+        self.assertIsNone(review_cycles.line_of(held['control'], middle['line_id'])['current_checkpoint_id'])
+        again = self.command(case, expect_run=answer['run_id'])
+        self.assertEqual(again['retained'], answer['retained'])
+        self.assertEqual(again['original_review_base'], answer['original_review_base'])
+        case.driven(held, again['run_id'])
+        self.assertEqual(held['composed'].deployment.line_for(again['run_id'])['line_id'] != middle['line_id'], True)
+
+    def test_03X_a_run_reserved_without_its_input_defers_up_the_lineage(self):
+        """b42f675b: a replacement reserved BEFORE this fix carried null; once
+        it too ends without a checkpoint, replacing it walks up the lineage."""
+        from tools import replace_run
+        case, held, first, answer = self.replaced_with_retained_input()
+        case.profile_seam.head_of = lambda path: case.profile_seam.held[case.profile_seam.current_revision]['head']
+        self.unable_successor(case, held, answer['run_id'])
+        with mock.patch.object(replace_run, 'retained_input', return_value=None):
+            dropped = self.command(case, expect_run=answer['run_id'])
+        self.assertIsNone(dropped['retained'])
+        self.unable_successor(case, held, dropped['run_id'])
+        again = self.command(case, expect_run=dropped['run_id'])
+        self.assertEqual(again['retained'], answer['retained'])
+        case.driven(held, again['run_id'])
+
+    def test_03X_a_run_reserved_without_its_input_that_froze_only_the_base_defers_up_the_lineage(self):
+        """b42f675b exactly: reserved with null before this fix, its line froze
+        checkpoint 1 AT THE BASE; replacing it still carries the original head."""
+        from tools import replace_run
+        from baton_v12.worker_manager import review_cycles
+        case, held, first, answer = self.replaced_with_retained_input()
+        case.profile_seam.head_of = lambda path: case.profile_seam.held[case.profile_seam.current_revision]['head']
+        self.unable_successor(case, held, answer['run_id'])
+        with mock.patch.object(replace_run, 'retained_input', return_value=None):
+            dropped = self.command(case, expect_run=answer['run_id'])
+        self.assertIsNone(dropped['retained'])
+        seam = case.profile_seam
+        freeze = type(seam).freeze
+        def at_base(profile, repository, *, line_id, revision, declared_base):
+            # Deterministic profile boundary: this round's commit is the base itself.
+            evidence = dict(freeze(profile, repository, line_id=line_id, revision=revision, declared_base=declared_base), head=declared_base)
+            profile.held[revision] = profile.by_reference[evidence['reference']] = evidence
+            return dict(evidence)
+        validate = type(seam).validate
+        def by_reference(profile, repository, evidence, *, current=False):
+            if evidence['head'] == evidence['base'] and profile.by_reference.get(evidence['reference']) == evidence:
+                return dict(evidence)
+            return validate(profile, repository, evidence, current=current)
+        with mock.patch.object(type(seam), 'freeze', at_base), mock.patch.object(type(seam), 'validate', by_reference):
+            frozen = self.unable_successor(case, held, dropped['run_id'], reviewed=True)
+        line = review_cycles.line_of(held['control'], held['composed'].deployment.line_for(dropped['run_id'])['line_id'])
+        self.assertIsNotNone(line['current_checkpoint_id'])
+        self.assertEqual(frozen['head'], answer['original_review_base'])
+        again = self.command(case, expect_run=dropped['run_id'])
+        self.assertEqual(again['retained'], answer['retained'])
+        case.driven(held, again['run_id'])
+
+    def test_03X_middle_run_that_froze_a_newer_checkpoint_carries_that_one(self):
+        """Negative: the middle Run DID freeze a newer checkpoint before it
+        ended `unable`; that checkpoint, not the older input, is carried."""
+        case, held, first, answer = self.replaced_with_retained_input()
+        frozen = self.unable_successor(case, held, answer['run_id'], reviewed=True)
+        self.assertNotEqual(frozen['producing_attempt'], answer['retained']['producing_attempt'])
+        again = self.command(case, expect_run=answer['run_id'])
+        self.assertEqual(again['retained'], frozen)
+        case.driven(held, again['run_id'])
+
     def test_stale_expected_run_refuses_without_effects(self):
         case, held, first, failed = self.cancelled_run()
         runs = held['composed'].authority.job_runs(first['work_id'])
