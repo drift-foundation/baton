@@ -1193,7 +1193,26 @@ class JobHeadlines(unittest.TestCase):
                 job["cancellation"] = {"trigger":"operator"}
                 self.check(doc, "CANCELLATION REQUESTED", position + "; admission")
 
-    def test_a_completed_cancellation_keeps_a_failure_and_an_owner_decision_first(self):
+    def test_cancellation_retires_answer_delivery_and_nonterminal_counts(self):
+        doc = document()
+        job = doc["jobs"][0]
+        stage = job["stages"][0]
+        stage.update(state="awaiting-answer", owner_start_required=True)
+        stage["runtime"] = {"execution_runtime": "destroyed", "cleanup": "retained"}
+        job["control_mode"] = "MANUAL"
+        job["owner_questions"] = [{"phase": "implementation", "state": "answered", "question": "Retained question"}]
+        job["cancellation"] = {"trigger": "operator", "shutdown": "complete"}
+        observed = model.job_view(doc, job)
+        self.assertEqual(observed["headline"], "CANCELLED")
+        self.assertEqual(observed["open_admitted"], 0)
+        self.assertEqual(model.decision_actions(job, observed["phases"]), [])
+        for pending in ("within-bound", "unresolved", "unknown-time"):
+            job["cancellation"]["shutdown"] = pending
+            self.assertGreater(model.job_view(doc, job)["open_admitted"], 0)
+        stage["owner_start_required"] = False
+        self.assertEqual(model.job_view(doc, job)["headline"], "CANCELLATION REQUESTED")
+
+    def test_a_completed_cancellation_keeps_a_failure_but_retires_owner_actions(self):
         """The original failure and review details stay as they were; only the cancellation line's word changes."""
         doc = document()
         job = doc["jobs"][0]
@@ -1201,7 +1220,8 @@ class JobHeadlines(unittest.TestCase):
         stage = job["stages"][0]
         stage["state"] = "answering"
         stage["runtime"]["model_attribution_hold"] = "model-attribution-missing"
-        self.check(doc, "DECISION", reason="model-attribution-missing")
+        self.check(doc, "CANCELLED", reason="Cancellation shutdown complete")
+        self.assertEqual(model.decision_actions(job, model.job_view(doc, job)["phases"]), [])
         job["stages"].append({"stage_id":"failed","state":"exceptional"})
         self.check(doc, "FAILED", "model-attribution-missing")
 

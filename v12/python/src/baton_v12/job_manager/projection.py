@@ -1379,6 +1379,15 @@ def status(store, operations, *, observed_at, job_ids=None):
         from . import manual_status
         jobs = manual_status.combine(jobs, snapshot["manual_jobs"])
         version = documents.MANUAL_STATUS_SCHEMA
+    # 023: completed shutdown ends unfinished phases for readers, without
+    # rewriting the stage/episode journals or feeding display state into the
+    # cancellation reconciler. Keep recorded outcomes and all runtime evidence.
+    for job in jobs:
+        if (job.get("cancellation") or {}).get("shutdown") == "complete":
+            for stage in job["stages"]:
+                if stage["state"] not in ("completed", "changes-requested", "exceptional", "cancelled"):
+                    stage["state"] = "cancelled"
+                stage["owner_start_required"] = False
     # 03H: visibility belongs to the Job (Work); its Runs follow it, and a
     # superseded Run is never archived on its own (it leaves the default view, 03L).
     from . import job_archive

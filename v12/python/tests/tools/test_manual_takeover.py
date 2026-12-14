@@ -167,6 +167,79 @@ class ManualTakeover(unittest.TestCase):
         c.drive(c.job, c.ops, 'implementation', 'waiting')
         self.assertEqual(c.only_attempt(c.ops, 'implementation'), chosen['attempt_id'])
 
+    def test_cancelled_question_and_answering_review_are_ended_on_all_surfaces(self):
+        from copy import deepcopy
+        from baton_v12.job_manager import cancellation
+        from tools import job_observation, job_viewer, job_tui, runtime_upgrade
+        from tests.tools import test_job_observation as displays
+        from tests.tools import test_native_handoffs as native
+        c = self.case
+        engine_call = type(c.engine).__call__
+        def engine_without_helpers(engine, argv, **kwargs):
+            if argv[1] == 'ps' and any(word.startswith('name=') for word in argv):
+                return engine.answer(stdout='')
+            return engine_call(engine, argv, **kwargs)
+        self.enterContext(mock.patch.object(type(c.engine), '__call__', engine_without_helpers))
+        c.reconnect()
+        c.drive(c.job, c.ops, 'implementation', 'waiting')
+        attempt = c.only_attempt(c.ops, 'implementation')
+        self.assertEqual(c.turn(c.control, 'implementation', attempt, c.mounted(c.ops, 'implementation', attempt),
+            edits={'harness.py': "print('partial')\n", 'handoff/request.json': json.dumps(native.REQUEST)}), 0)
+        c.drive(c.job, c.ops, 'implementation', 'awaiting-answer')
+        c.drive(c.job, c.ops, 'review', 'waiting')
+        review = c.only_attempt(c.ops, 'review')
+        # No response file: a real held ending, with a simulated provider.
+        self.assertEqual(c.turn(c.control, 'review', review, c.mounted(c.ops, 'review', review)), 0)
+        c.drive(c.job, c.ops, 'review', 'answering')
+        self.take()
+        before = projection.status(c.job, c.ops, observed_at=fixtures.NOW)
+        self.assertEqual([s['state'] for s in before['jobs'][0]['stages']], ['awaiting-answer', 'answering'])
+        history = [episodes.episodes_of(c.job, 'job-a/' + kind) for kind in ('implementation', 'review')]
+        cancellation.request(c.job, job_id='job-a', reason='End the paused manual Run')
+        for _ in range(12):
+            sweep(c.job, c.ops, now=fixtures.NOW)
+            doc = projection.status(c.job, c.ops, observed_at=fixtures.NOW)
+            if doc['jobs'][0]['cancellation']['shutdown'] == 'complete':
+                break
+        if doc['jobs'][0]['cancellation']['shutdown'] != 'complete':
+            c.ops.close()
+            c.settle_exact(review, phase='review', operation='settle-cancelled-review')
+            c.reconnect()
+            sweep(c.job, c.ops, now=fixtures.NOW)
+            doc = projection.status(c.job, c.ops, observed_at=fixtures.NOW)
+        job = doc['jobs'][0]
+        self.assertEqual(job['cancellation']['shutdown'], 'complete', json.dumps(job['cancellation']))
+        self.assertEqual([s['state'] for s in job['stages']], ['cancelled', 'cancelled'])
+        self.assertTrue(all(s['runtime']['execution_runtime'] == 'destroyed' for s in job['stages']))
+        self.assertFalse(any(s['owner_start_required'] for s in job['stages']))
+        self.assertEqual(history, [episodes.episodes_of(c.job, 'job-a/' + kind) for kind in ('implementation', 'review')])
+        # The JSON document is the publisher's status payload; round-trip it
+        # through the same read model used by stopped status and the TUI.
+        published = json.loads(json.dumps(doc))
+        for archived in (False, True):
+            published['jobs'][0]['archived'] = archived
+            observed = job_observation.job_view(published, published['jobs'][0])
+            self.assertEqual(observed['headline'], 'CANCELLED')
+            self.assertEqual(observed['open_admitted'], 0)
+            self.assertEqual(job_observation.decision_actions(published['jobs'][0], observed['phases']), [])
+            for rendered in displays.views(published):
+                self.assertNotIn('Owner Start required', rendered)
+                self.assertNotIn('start-phase', rendered)
+                self.assertNotIn('2 admitted attempt(s) in nonterminal phases', rendered)
+            snapshot = job_viewer.read_snapshot(published, received_at=0)
+            state = job_tui.State(job_id='job-a', archive='all')
+            painted = job_tui.frame(state, snapshot, 0, displays.EPOCH, 80, 200)
+            text = '\n'.join(painted.lines)
+            self.assertIn('CANCELLED', text)
+            self.assertNotIn('DECISION', text)
+            self.assertNotIn('Owner Start required', text)
+        self.assertEqual(runtime_upgrade.unresolved(doc), [])
+        # A terminal display label never excuses a live or unknown runtime.
+        for axis in ('running', 'uncertain', 'stopping'):
+            unsafe = deepcopy(doc)
+            unsafe['jobs'][0]['stages'][1]['runtime']['execution_runtime'] = axis
+            self.assertTrue(runtime_upgrade.unresolved(unsafe))
+
     def test_concurrent_installed_requests_share_one_receipt(self):
         import subprocess
         import sys

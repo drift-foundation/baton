@@ -1163,6 +1163,30 @@ pass, foreign ownership refuses, and source contents are not read by preflight.
 The installer/process effect boundaries are injected; no live credentials,
 provider, engine or deployment are selected.
 
+### Cancelled MANUAL Run status (023)
+
+`sh v12/python/verify-023-cancelled-manual.sh` runs touched modules and focused
+status/rollout test IDs with the parallel runner and plain `python3 -B`, using
+at most four workers. It runs no whole groups and needs no prepared interpreter
+or frozen distribution.
+Affected groups are `job_manager` and `tools-pure`; the focused module selection
+avoids unrelated slow end-to-end classes. `BATON_023_SUMMARY` retains the ledger,
+source identities; retain the console log beside them.
+
+The real stores, cancellation/settlement owners and shared status reader are
+exercised with simulated engine/provider I/O. A MANUAL Run paused at
+`awaiting-answer`/`answering` is cancelled and settled, then its JSON status,
+text views and TUI show CANCELLED without owner actions or nonterminal attempts.
+Archive visibility is also exercised in the display document. Completed shutdown
+projects unfinished phases as cancelled only for status: stage/episode history
+and execution evidence remain intact. Recorded failures keep their precedence,
+including the existing failed-review replacement action (03P), whose exact
+regression is included alongside the cancelled-phase checks.
+The rollout precheck still refuses live/uncertain runtimes independently of the
+terminal phase label. Existing cancellation tests now expect the projected
+unstarted phase to be cancelled while its scheduling state remains queued;
+completed-cancellation display tests now reject stale owner actions.
+
 ## Verification read isolation
 
 Task verification currently opts into Landlock with

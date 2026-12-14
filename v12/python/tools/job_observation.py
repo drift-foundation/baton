@@ -73,6 +73,27 @@ def decision_actions(job, phases):
         if action not in actions:
             actions.append(action)
 
+    def review_replacement():
+        # 03P: a failed review keeps its review attachment, which no Start replaces.
+        # With nothing else owed, the supported exit is ending and replacing the Run.
+        failed_review, review_stage = next(((phase, stage) for stage, phase in zip(_rows(job.get("stages")), phases)
+                                            if stage.get("kind") == "review" and phase["state"] == "exceptional"), (None, None))
+        if failed_review is not None and not actions and not job.get("replacement"):
+            work = shlex.quote(str(review_stage.get("work_id") or "<job>"))
+            replace = ("manager replace-run --instance <instance> --job " + work + " --expect-run " + job_id
+                       + " --request-id <fresh-uuid> --reason <reason>")
+            if type(job.get("cancellation")) is not dict:
+                add(failed_review["stage_id"], "Review failed and still holds its review attachment, which no Start replaces; cancel the Run, then replace it",
+                    "manager cancel-job" + common + " --reason <reason>; " + replace)
+            elif _mapping(job.get("cancellation")).get("shutdown") == "complete":
+                add(failed_review["stage_id"], "Review failed and the Run is cancelled; replace the Run", replace)
+        return actions
+
+    if _mapping(job.get("cancellation")).get("shutdown") == "complete":
+        # Settled cancellation retires old phase actions. A recorded review
+        # failure still has its independent replacement exit (03P).
+        return review_replacement()
+
     for question in _rows(job.get("owner_questions")):
         if question.get("state") == "open" and question.get("kind") == "escalation" and question.get("destination"):
             phase = str(question.get("phase", "unknown"))
@@ -181,20 +202,7 @@ def decision_actions(job, phases):
         # or for a Start already queued with the serving manager.
         if phase["state"] in (*HELD_STATES, "awaiting-answer", "answered") and not _mapping(job.get("budget")).get("expired") and (manual or unselected or stage.get("owner_start_required") is True) and not stage.get("owner_start_pending") and all(gate.get("state") == "manual-control" for gate in closed):
             add(identity, "Owner Start required", "manager start-phase" + common + " --phase " + kind + " --operation <stable-operation-id>")
-    # 03P: a failed review keeps its review attachment, which no Start replaces.
-    # With nothing else owed, the supported exit is ending and replacing the Run.
-    failed_review, review_stage = next(((phase, stage) for stage, phase in zip(_rows(job.get("stages")), phases)
-                                        if stage.get("kind") == "review" and phase["state"] == "exceptional"), (None, None))
-    if failed_review is not None and not actions and not job.get("replacement"):
-        work = shlex.quote(str(review_stage.get("work_id") or "<job>"))
-        replace = ("manager replace-run --instance <instance> --job " + work + " --expect-run " + job_id
-                   + " --request-id <fresh-uuid> --reason <reason>")
-        if type(job.get("cancellation")) is not dict:
-            add(failed_review["stage_id"], "Review failed and still holds its review attachment, which no Start replaces; cancel the Run, then replace it",
-                "manager cancel-job" + common + " --reason <reason>; " + replace)
-        elif _mapping(job.get("cancellation")).get("shutdown") == "complete":
-            add(failed_review["stage_id"], "Review failed and the Run is cancelled; replace the Run", replace)
-    return actions
+    return review_replacement()
 
 
 def _job_headline(job, phases):
@@ -285,14 +293,15 @@ def _job_headline(job, phases):
     if actions and not moving and not job.get("owner_closure"):
         return "DECISION", "; ".join(action["phase"] + ": " + action["reason"] for action in actions)
     questions = _rows(job.get("owner_questions"))
-    if questions and not moving and all(one.get("state") != "open" for one in questions):
+    if questions and not moving and not job.get("cancellation") and all(one.get("state") != "open" for one in questions):
         return "ANSWER RECORDED", "; ".join(_status_text(one.get("phase")) + ": " + _status_text(one.get("question")) for one in questions) + "; awaiting delivery"
     if type(job.get("cancellation")) is dict:
         # W386732: A CANCELLATION IS CANCELLED ONLY ONCE ITS SHUTDOWN IS COMPLETE. The published report's own
         # `shutdown` decides: `complete` means every target settled (M386700 after settlement: implementation
         # ended-before-request, review retired-before-admission). Anything else -- pending cleanup, unresolved,
         # within-bound, absent or unreadable -- is still a request. A failure or owner decision answered above
-        # keeps priority, and every phase row below is unchanged either way.
+        # keeps priority while shutdown is pending. Completed shutdown owes no
+        # owner action; recorded failures above keep their precedence.
         if job["cancellation"].get("shutdown") == "complete":
             return "CANCELLED", "Cancellation shutdown complete: every target has settled and nothing further is admitted."
         return "CANCELLATION REQUESTED", ""
@@ -1953,6 +1962,8 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
     phases = [stage_view(stage, _mapping(document).get("observed_at"), job, fault_sentence=fault_sentence)
               for stage in _rows(_mapping(job).get("stages"))]
     count = sum(phase["attempt_count"] for phase in phases if phase["state"] in _STATUS_STAGE_STATES and phase["state"] not in TERMINAL_STATES)
+    if _mapping(job.get("cancellation")).get("shutdown") == "complete":
+        count = 0
     headline, reason = _job_headline(job, phases)
     actions = decision_actions(job, phases)
     if phases:

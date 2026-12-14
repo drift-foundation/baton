@@ -207,8 +207,9 @@ class QueuedAndOfferedTargets(CancellationCase):
         self.assertEqual(report["shutdown"], "complete")
         self.assertEqual(report["trigger_at"], NOW)
         self.assertEqual(report["shutdown_bound_seconds"], 120)
-        # The stage keeps its ordinary vocabulary: no new state was invented.
-        self.assertEqual(self.projected()["stages"][0]["state"], "queued")
+        # Completed cancellation projects the unstarted phase as ended.
+        self.assertEqual(self.projected()["stages"][0]["state"], "cancelled")
+        self.assertEqual(stage_states(self.jobs, self.acts)["job-a/implementation"]["state"], "queued")
 
     def test_an_offered_stage_is_never_claimed_and_waits_for_the_lapse(self):
         self.submit()

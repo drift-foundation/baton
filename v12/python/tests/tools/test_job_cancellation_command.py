@@ -192,7 +192,9 @@ class TheRequestWhileServing(InstalledCancellation):
         self.cancel()
         for _ in range(3):
             self.tick()
-        self.assertEqual(self.state(), "queued")
+        # 023: a retired, never-admitted phase of a completed cancellation
+        # reads as ended (cancelled); it was never launched or reserved.
+        self.assertEqual(self.state(), "cancelled")
         self.assertEqual(self.engine.starts, [])
         from baton_v12.job_manager import scheduler
         self.assertEqual(scheduler.allocation_rows(self.jobs), [])

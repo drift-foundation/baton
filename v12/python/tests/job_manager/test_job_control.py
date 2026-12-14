@@ -487,7 +487,10 @@ class TheExpiryFence(ControlCase):
         self.assertEqual(report["acts"], [])
         self.assertEqual(self.acts.calls, [])
         held = self.projected()
-        self.assertEqual(held["stages"][0]["state"], "queued")
+        # 023 (DESIGN 12 / closed outcomes): once the deadline's cancellation
+        # has completed, the never-admitted phase reads as ended, not queued;
+        # the retirement before admission is the target's recorded state.
+        self.assertEqual(held["stages"][0]["state"], "cancelled")
         self.assertEqual(held["cancellation"]["targets"][0]["state"],
                          "retired-before-admission")
         self.assertEqual(held["cancellation"]["shutdown"], "complete")
@@ -564,8 +567,10 @@ class TheExpiryFence(ControlCase):
         self.assertEqual(report["acts"], [])
         held = {one["kind"]: one["state"]
                 for one in self.projected()["stages"]}
+        # 023: the fenced successor never ran; with the shutdown complete it
+        # reads as ended (cancelled), and no act is owed for it.
         self.assertEqual(held, {"implementation": "completed",
-                                "review": "queued"})
+                                "review": "cancelled"})
         self.assertEqual(owed_acts(self.jobs, self.acts), [])
 
     def test_a_stage_that_finished_in_time_does_not_close_its_successor(self):
