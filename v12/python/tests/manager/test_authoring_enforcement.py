@@ -417,7 +417,7 @@ class ProcessComposition(unittest.TestCase):
             script = root / 'blocked_author.py'
             partial = root / 'partial.txt'
             script.write_text('''
-import sys, time, json
+import sys, threading, json
 from pathlib import Path
 from unittest.mock import patch
 from contextlib import ExitStack
@@ -435,8 +435,8 @@ class Operations:
     def cancel_attempt(self, **kwargs): return {'requested':True}
 def sweep(*args, **kwargs):
     (root/'partial.txt').write_text('retained before blocked serving sweep')
-    time.sleep(60)
-    return {}
+    (root/'sweep-ready').touch()
+    threading.Event().wait()
 limits={'boundaries':{'provider_turn':{'seconds':180,'origin':'job'}}}
 with ExitStack() as stack:
     for owner, name, answer in [
@@ -460,12 +460,31 @@ with ExitStack() as stack:
             def factory(config, job, control, **kwargs):
                 created.append((threading.get_ident(), kwargs))
                 return SimpleNamespace(configuration=config, close=lambda:None, cancel_attempt=Mock())
-            guard = enforcement.Guard(value, factory=factory).start()
             with open(root/'child.log','wb') as output, open(root/'lock','w') as lock:
-                report = enforcement.supervise_process(value, guard, lambda: enforcement.Process(
-                    [sys.executable, str(script), str(supervisor), str(root)], output=output, lock_fd=lock.fileno()))
+                child = enforcement.Process([sys.executable, str(script), str(supervisor), str(root)], output=output, lock_fd=lock.fileno())
+                try:
+                    # Import/startup contention is not the blocked-sweep deadline.
+                    # Establish that cut before starting the real guard's clock;
+                    # the child cannot return from this sweep on its own.
+                    ready_by = time.monotonic() + 30
+                    while not (root/'sweep-ready').exists():
+                        self.assertIsNone(child.poll(), (root/'child.log').read_text())
+                        self.assertLess(time.monotonic(), ready_by, 'child did not reach blocked sweep: ' + (root/'child.log').read_text())
+                        time.sleep(.01)
+                    self.assertIsNone(child.poll())
+                    guard = enforcement.Guard(value, factory=factory).start()
+                    launch = Mock(side_effect=AssertionError('child already owned'))
+                    report = enforcement.supervise_process(value, guard, launch, owned_child=child)
+                    launch.assert_not_called()
+                finally:
+                    # Also reap on a failed readiness/guard assertion. Do not
+                    # signal a reaped PID, which could already have been reused.
+                    if child.child.returncode is None:
+                        child.kill()
+                        child.wait(timeout=5)
             self.assertTrue(report['child_started'], report)
             self.assertTrue(report['child_exited'], report)
+            self.assertLess(report['child_status'], 0, report)
             self.assertEqual(report['state'], 'held')
             self.assertLess(report['elapsed_seconds'], 5, report)
             self.assertEqual(partial.read_text(), 'retained before blocked serving sweep', (root/'child.log').read_text())
