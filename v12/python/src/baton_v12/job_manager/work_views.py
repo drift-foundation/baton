@@ -53,8 +53,8 @@ PARKED_HINT = 'Run cancelled; Work open: resume with `manager replace-run --job 
 
 
 def run_cancelled(run):
-    """03W: the Run's cancellation shutdown is complete."""
-    return isinstance(run, dict) and ((run.get('cancellation') or {}).get('shutdown') == 'complete')
+    """03W: the Run's cancellation shutdown is complete (full Run or 040 summary)."""
+    return isinstance(run, dict) and ((run.get('cancellation') or {}).get('shutdown') == 'complete' or run.get('cancellation_shutdown') == 'complete')
 
 
 def view(document, work):
@@ -114,6 +114,32 @@ def validate(document):
     project_views.validate(dict(jobs=works))
 
 
+def run_summary(run):
+    """040: a Job row REFERENCES its Runs; the whole Run document lives once,
+    in the status document's `jobs`, and is read from there by `run_id`
+    (`run_document`). Repeating it per row made the document grow with
+    rows x Runs (96 MB live, past every reader's bound)."""
+    if not isinstance(run, dict):
+        return None
+    cancellation = run.get('cancellation') or {}
+    return dict(reference='jobs', job_id=run.get('job_id'), display_name=run.get('display_name'),
+                lifecycle=run.get('lifecycle'), project_binding=run.get('project_binding'),
+                cancellation_shutdown=cancellation.get('shutdown') if isinstance(cancellation, dict) else None,
+                stages=[dict(stage_id=stage.get('stage_id'), kind=stage.get('kind'), state=stage.get('state'),
+                             attempt_id=stage.get('attempt_id')) for stage in run.get('stages') or [] if isinstance(stage, dict)])
+
+
+def run_document(document, summary):
+    """The full Run a row's summary references, from `jobs`; `None` when the
+    document carries no such Run (an absent observation, never a guess).
+    A row built before 040 carried the full Run and is answered as is."""
+    if not isinstance(summary, dict):
+        return None
+    if summary.get('reference') != 'jobs':
+        return summary
+    return next((run for run in (document or {}).get('jobs') or [] if run.get('job_id') == summary.get('job_id')), None)
+
+
 def job_projection(document, store, authority, control=None, recovery=None):
     """One durable Job row, with Run evidence kept in detail.
 
@@ -171,10 +197,13 @@ def job_projection(document, store, authority, control=None, recovery=None):
             # 03W (owner, 2026-12-13): an open Work whose current Run was cancelled is PARKED, not
             # CANCELLED; CANCELLED belongs to a Work closed as cancelled.
             word = 'PARKED' if not identities or run_cancelled(current) else 'ACTIVE'
+        own = {stage.get('attempt_id') for run_id in identities for stage in (runs.get(run_id) or {}).get('stages', [])} - {None}
         rows.append(dict(work, job_word=word, outcome_evidence='available' if word else 'unavailable',
                          selected_run_id=selected, acting_run_id=acting, satisfying_run_id=history['satisfying_job_id'],
-                         runs=[dict(selection=entry, observation=runs.get(entry['job_id'])) for entry in history['history']],
-                         acting_run=current, recovery_endings=recovery_endings, recovery_outputs=recovery_outputs, replacement_barrier=barrier, archived=False, archive_receipt=None,
+                         runs=[dict(selection=entry, observation=run_summary(runs.get(entry['job_id']))) for entry in history['history']],
+                         acting_run=run_summary(current),
+                         recovery_endings={key: value for key, value in recovery_endings.items() if key in own},
+                         recovery_outputs={key: value for key, value in recovery_outputs.items() if key in own}, replacement_barrier=barrier, archived=False, archive_receipt=None,
                          credential_recovery={stage['attempt_id']: (recovery or {}).get(stage['attempt_id'], dict(availability='unavailable'))
                                               for stage in (current or {}).get('stages', []) if stage.get('attempt_id')},
                          review_uncertainty=[item for item in uncertainties if item['job_id'] in identities],
@@ -184,4 +213,4 @@ def job_projection(document, store, authority, control=None, recovery=None):
                          observed_at=document.get('observed_at')))
     return dict(job_projection=dict(state='available', schema='baton.v12.job-projection/1',
                                     observed_at=document.get('observed_at'), meaning='recorded evidence; no runtime refresh'),
-                job_rows=rows, recovery_endings=recovery_endings, recovery_outputs=recovery_outputs, unbound_runs=[dict(run, diagnostic='unbound historical Run') for key, run in runs.items() if key not in bound])
+                job_rows=rows, recovery_endings=recovery_endings, recovery_outputs=recovery_outputs, unbound_runs=[dict(run_summary(run), diagnostic='unbound historical Run') for key, run in runs.items() if key not in bound])

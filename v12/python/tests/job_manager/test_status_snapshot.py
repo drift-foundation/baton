@@ -586,3 +586,69 @@ class DetachedReviewUncertainty(fixtures.JobManagerCase):
         self.assertEqual(review_uncertainty.items_of(read_snapshot.load(store)), review_uncertainty.items_of(store))
         self.assertEqual([row['evidence']['attempt_id'] for row in review_uncertainty.items_of(read_snapshot.load(store))], ['z-first', 'a-second'])
         self.assertEqual(before, list(store._connection.iterdump()))
+
+
+class JobRowsReferenceTheirRuns(TestCase):
+    """040: a Job row carries ITS OWN recovery facts and Run summaries that
+    reference `jobs`; nothing instance-wide or whole-Run repeats per row.
+    Live, 150 rows each repeating the instance tables and whole Runs made a
+    96 MB status document, over the TUI's 16 MB view bound."""
+
+    RUN_PADDING = 40_000      # bytes of Run detail, about the live average
+    TUI_BOUND = 16 * 1024 * 1024
+
+    def document(self, jobs, attempts):
+        from types import SimpleNamespace
+        from baton_v12.job_manager import work_views
+        runs, works, outputs = [], [], []
+        for n in range(jobs):
+            run_id = 'run-%04d' % n
+            stages = [dict(stage_id='%s/s%d' % (run_id, m), kind='implementation', state='completed',
+                           attempt_id='att-%04d-%d' % (n, m), episode=1, detail='x' * (self.RUN_PADDING // attempts))
+                      for m in range(attempts)]
+            runs.append(dict(job_id=run_id, stages=stages, project_binding=dict(state='unassigned', project_id=None)))
+            outputs.extend(dict(runtime_attempt_id=stage['attempt_id'], output='sealed') for stage in stages)
+            entry = dict(job_id=run_id, disposition='selected', receipt={})
+            works.append(dict(work_id='W%04d' % n, status='open', outcome=None, project_binding=dict(state='unassigned', project_id=None),
+                              run_history=dict(selected_job_id=run_id, acting_job_id=run_id, satisfying_job_id=None,
+                                               done_receipt=None, history=[entry])))
+        document = dict(jobs=runs, works=works, observed_at='2026-12-14T00:00:00.000Z')
+        store = SimpleNamespace(_connection=Records({'operations': []}))
+        control = SimpleNamespace(_connection=Records({'attempts': outputs}))
+        ending = lambda store, stage_id, episode: dict(intent=dict(attempt_id=stage_id, padding='e' * 1000))
+        with mock.patch('baton_v12.job_manager.ending.ending_of', ending):
+            projected = work_views.job_projection(document, store, None, control)
+        return dict(document, **projected)
+
+    @staticmethod
+    def size(value):
+        return len(json.dumps(value, default=str))
+
+    def test_a_row_carries_only_its_own_recovery_facts_and_run_references(self):
+        document = self.document(5, 3)
+        for row, run in zip(document['job_rows'], document['jobs']):
+            own = {stage['attempt_id'] for stage in run['stages']}
+            self.assertEqual(set(row['recovery_endings']), own)
+            self.assertEqual(set(row['recovery_outputs']), own)
+            self.assertEqual(row['acting_run']['reference'], 'jobs')
+            self.assertNotIn('detail', json.dumps(row['acting_run']) + json.dumps(row['runs']))
+            from baton_v12.job_manager import work_views
+            self.assertIs(work_views.run_document(document, row['acting_run']), run)
+            from tools import job_observation
+            self.assertIs(job_observation.referenced_run(document, row['acting_run']), run)
+        # The shared view resolves the reference: completed stages read READY, not UNCERTAIN.
+        from tools import job_observation
+        self.assertEqual({row['run_word'] for row in job_observation.project_jobs(document)['job_rows']}, {'READY'})
+
+    def test_rows_grow_linearly_with_their_own_jobs_and_stay_under_the_tui_bound(self):
+        small = self.size(self.document(20, 4)['job_rows'])
+        large = self.size(self.document(40, 4)['job_rows'])
+        self.assertLess(large, 2.2 * small)
+        # Rows are a small fraction of the Runs they reference.
+        live = self.document(150, 6)
+        rows, runs = self.size(live['job_rows']), self.size(live['jobs'])
+        self.assertLess(rows, runs / 4)
+        # Live scale (150 Jobs, about 6 MB of Runs): the whole document is the
+        # Runs once plus small rows, well under the TUI's bound.
+        self.assertLess(self.size(live), 1.6 * runs)
+        self.assertLess(self.size(live), 0.75 * self.TUI_BOUND)

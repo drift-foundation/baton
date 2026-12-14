@@ -2302,6 +2302,18 @@ def recovery_actions(row, run, phases):
     return actions
 
 
+def referenced_run(document, summary):
+    """040: a Job row carries a Run SUMMARY referencing `jobs`; the full Run
+    is read from the document's `jobs` by id (one copy per document). A row
+    carrying a full Run (no `reference`) is answered as is. Mirrors
+    `work_views.run_document`; this module stays import-free of the product."""
+    if not isinstance(summary, dict):
+        return None
+    if summary.get('reference') != 'jobs':
+        return summary
+    return next((run for run in _rows(_mapping(document).get('jobs')) if run.get('job_id') == summary.get('job_id')), None)
+
+
 def shared_job_view(document, row, *, now=None):
     """Job index presentation over the shared join; old Run wire facts stay intact.
 
@@ -2309,7 +2321,7 @@ def shared_job_view(document, row, *, now=None):
     evidence timestamp so refresh and offline clients can apply the same age
     rule without converting an old observation into current running evidence.
     """
-    run = row.get('acting_run')
+    run = referenced_run(document, row.get('acting_run'))
     word = row.get('job_word')
     result = dict(job_word=word, run_word=None, next_actions=[], causes=[],
                   evidence_state=row.get('observation_state', 'unavailable'))
