@@ -47,6 +47,7 @@ from baton_v12.worker_manager import (ControlStore,               # noqa: E402
                                       observe_activity,
                                       record_attempt)
 
+from baton_v12.worker_manager import attempts                    # noqa: E402
 from tools import worker_visibility                              # noqa: E402
 from tools.worker_visibility import (VisibilityRefusal, rows_of,  # noqa: E402
                                      visibility)
@@ -523,6 +524,96 @@ class TheRuntimeIsReportedAndNeverDiagnosed(VisibilityCase):
         held = self.row(document, "job-a/implementation")["runtime"]
         self.assertEqual(held["presence"], "unknown")
         self.assertFalse(held["facts"]["execution_runtime"]["known"])
+
+
+class TheRuntimeEntryInstantsAreRecordedTransitions(VisibilityCase):
+    """03T: the instants a workers page measures busy and held time from are
+    the manager's own observation rows, read only by the status path through
+    a bounded window; the hot `attempt_runtime_of` read is untouched and an
+    axis no row moved answers None rather than a guess."""
+
+    def moving(self):
+        self.submitted(submission(jobs=[job("job-a")]))
+        attempt_id = self.attempt_of()
+        control, runtime = self.observed_runtime(attempt_id)
+        clock = ["2026-11-26T11:00:00.000Z"]
+
+        def moved(value, at, *, axis="execution_runtime"):
+            clock[0] = at
+            with mock.patch.object(control, "_now", lambda: clock[0]):
+                attempts.observe(control, attempt_id=attempt_id, axis=axis, value=value)
+            return attempts.execution_entry_instants(control, attempt_id)
+        return attempt_id, control, runtime, moved
+
+    def test_running_since_is_the_recorded_running_transition(self):
+        attempt_id, control, runtime, moved = self.moving()
+        self.assertNotIn("running_since", runtime)       # the hot read is unchanged
+        self.assertEqual(attempts.execution_entry_instants(control, attempt_id),
+                         {"execution_runtime_since": None, "running_since": None})
+        moved("start-requested", "2026-11-26T11:00:00.000Z")
+        running = moved("running", "2026-11-26T11:10:00.000Z")
+        stopping = moved("stopping", "2026-11-26T11:20:00.000Z")
+        stopped = moved("quiescent", "2026-11-26T11:30:00.000Z")
+        self.assertEqual(running, {"execution_runtime_since": "2026-11-26T11:10:00.000Z",
+                                   "running_since": "2026-11-26T11:10:00.000Z"})
+        # Stopping is still busy: the running stretch keeps its first instant.
+        self.assertEqual(stopping, {"execution_runtime_since": "2026-11-26T11:20:00.000Z",
+                                    "running_since": "2026-11-26T11:10:00.000Z"})
+        self.assertEqual(stopped, {"execution_runtime_since": "2026-11-26T11:30:00.000Z",
+                                   "running_since": None})
+
+    def test_a_run_older_than_the_window_is_unknown_not_truncated(self):
+        attempt_id, control, _runtime, moved = self.moving()
+        moved("start-requested", "2026-11-26T11:00:00.000Z")
+        moved("running", "2026-11-26T11:10:00.000Z")
+        with mock.patch.object(attempts, "ENTRY_WINDOW", 2):
+            self.assertEqual(attempts.execution_entry_instants(control, attempt_id)["running_since"],
+                             "2026-11-26T11:10:00.000Z")
+        with mock.patch.object(attempts, "ENTRY_WINDOW", 1):
+            self.assertIsNone(attempts.execution_entry_instants(control, attempt_id)["running_since"])
+
+    def test_entry_reads_stay_flat_as_observation_rows_grow(self):
+        """In the style of test_dependency_observation_growth: the status
+        path's entry read and the hot runtime read execute the same SQLite
+        work at 500 and at 5000 observation rows of one attempt (seeded rows
+        are labelled fixture history; the real observe path writes the
+        running transition on top)."""
+        attempt_id, control, _runtime, moved = self.moving()
+        moved("start-requested", "2026-11-26T11:00:00.000Z")
+
+        def seed(total):
+            connection = control._connection
+            start = connection.execute("SELECT COALESCE(MAX(manager_seq), 0) FROM observations "
+                                       "WHERE runtime_attempt_id = ?", (attempt_id,)).fetchone()[0]
+            connection.executemany(
+                "INSERT INTO observations (runtime_attempt_id, incarnation, source_seq, runtime_id, "
+                "observation_digest, manager_seq, observed_at) VALUES (?, 'fixture-history', ?, NULL, ?, ?, ?)",
+                [(attempt_id, start + n, "sha256:" + "0" * 64, start + n, "2026-11-26T10:00:00.000Z")
+                 for n in range(1, total + 1)])
+            moved("running", "2026-11-26T11:10:00.000Z") if total == 500 else None
+
+        def cost(read):
+            steps = [0]
+
+            def tick():
+                steps[0] += 1
+                return 0
+            control._connection.set_progress_handler(tick, 1)
+            try:
+                read()
+            finally:
+                control._connection.set_progress_handler(None, 1)
+            return steps[0]
+        seed(500)
+        small = (cost(lambda: attempts.execution_entry_instants(control, attempt_id)),
+                 cost(lambda: attempt_runtime_of(control, attempt_id)))
+        seed(4500)
+        large = (cost(lambda: attempts.execution_entry_instants(control, attempt_id)),
+                 cost(lambda: attempt_runtime_of(control, attempt_id)))
+        print("MEASURE " + json.dumps(dict(case="03T-entry-growth", rows=[500, 5000], small=small, large=large)),
+              file=sys.stderr, flush=True)
+        for before, after in zip(small, large):
+            self.assertLessEqual(after, before * 1.1 + 50, (small, large))
 
 
 class TheActivityCountIsBytesAndNothingElse(VisibilityCase):

@@ -257,6 +257,67 @@ def attempt_runtime_of(store, attempt_id):
 
 
 
+
+
+# 03T: the runtime values a viewer reads as a worker being busy.
+RUNNING_RUNTIMES = ("running", "cancel-requested", "stopping")
+# 03T: how many of an attempt's newest observation rows the status read walks.
+ENTRY_WINDOW = 64
+
+
+def execution_entry_instants(store, attempt_id):
+    """03T: recorded entry instants of the execution axis, for the STATUS
+    read's live allocations only (never the tick or worker paths), BOUNDED.
+
+    No column records when an axis entered its value (`attempts.observed_at`
+    is the last change of ANY axis), so this reads the observation rows every
+    accepted observation writes, whose digest is `digest({"attempt_id",
+    "axis", "value"})`. Per attempt it reads only the newest `window` rows
+    through the `observations_manager_order` index (runtime_attempt_id,
+    manager_seq), `window` being ENTRY_WINDOW, so cost stays flat however long
+    the history grows. Walking
+    them newest first, `execution_runtime_since` is the earliest row of the
+    trailing run recording the current value and `running_since` the earliest
+    of the trailing run inside RUNNING_RUNTIMES (only while current is one of
+    them). A run still open at the window's edge, or one no row records,
+    answers None -- unknown, never a guess.
+    """
+    boundaries.identity(attempt_id, "a runtime attempt id")
+    window = ENTRY_WINDOW
+    found = store._connection.execute(
+        "SELECT execution_runtime FROM attempts WHERE runtime_attempt_id = ?", (attempt_id,)).fetchone()
+    if found is None:
+        return None
+    current = found["execution_runtime"]
+    values = {digest({"attempt_id": attempt_id, "axis": "execution_runtime", "value": value}): value
+              for value in TRANSITIONS["execution_runtime"]}
+    rows = store._connection.execute(
+        "SELECT observation_digest, observed_at FROM observations WHERE runtime_attempt_id = ? "
+        "ORDER BY manager_seq DESC LIMIT ?", (attempt_id, window)).fetchall()
+    since = running = None
+    same = in_running = True
+    closed = False
+    for row in rows:
+        value = values.get(row["observation_digest"])
+        if value is None:
+            continue
+        same = same and value == current
+        in_running = in_running and value in RUNNING_RUNTIMES
+        if same:
+            since = row["observed_at"]
+        if in_running:
+            running = row["observed_at"]
+        if not same and not in_running:
+            closed = True
+            break
+    if not closed and len(rows) == window:
+        # The window ended inside a run: its first row may be older.
+        since = None if same else since
+        running = None if in_running else running
+    return {"execution_runtime_since": since,
+            "running_since": running if current in RUNNING_RUNTIMES else None}
+
+
 UNSTARTED_SETTLE_KIND = "attempt.unstarted-settle"
 
 

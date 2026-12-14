@@ -34,8 +34,8 @@ from tools import job_observation, job_viewer
 from baton_v12.job_manager import project_views, work_views, job_archive
 
 __all__ = ["MIN_ROWS", "MIN_COLUMNS", "INTERVAL_SECONDS", "BLINK_SECONDS",
-           "DECISION_NEEDED", "ABSENT", "State", "View", "Frame", "Session",
-           "view_of", "settle", "step", "frame", "row_attribute", "key_name",
+           "DECISION_NEEDED", "ABSENT", "PAGES", "State", "View", "Frame", "Session",
+           "view_of", "settle", "step", "frame", "command", "row_attribute", "key_name",
            "main"]
 
 # Below this the two screens cannot say anything useful; the program says so
@@ -56,9 +56,14 @@ DECISION_NEEDED = "DECISION"
 BLINK_SECONDS = 3.0
 ABSENT = " — not in the current snapshot"
 
-LIST, DETAIL, THREAD = "list", "detail", "thread"
+LIST, DETAIL, THREAD, WORKERS = "list", "detail", "thread", "workers"
 
-LIST_KEYS = " / search   L labels    ↑↓ select   Enter open   p project   a archive filter   r read now   q quit   M manual; blank automatic/no Job"
+# 03T: the vi-style command pages. `:` opens the command line; a page name
+# opens its page; `:help` (and an unknown word) list what can be opened.
+PAGES = {"jobs": LIST, "workers": WORKERS}
+
+LIST_KEYS = " : cmd   / search   L labels    ↑↓ select   Enter open   p project   a archive filter   r read now   q quit   M manual; blank automatic/no Job"
+WORKERS_KEYS = " ↑↓ PgUp/PgDn Home/End | :jobs list | Esc back | r read | q quit"
 DETAIL_KEYS = " i inbox | M manual; blank automatic/no Job | ↑↓ phase Esc back r read q quit"
 # When the selected phase has more lines than the screen: ↑↓ move through its
 # lines first and reach the neighbouring phase only at its first or last line.
@@ -81,10 +86,12 @@ class State:
     stage_top: int = 0
     thread_line: int = 0        # independent scrolling in the selected Job main thread
     stage_line: int = 0         # lines of the selected phase scrolled past, when it is taller than the screen
+    workers_line: int = 0       # lines of the workers page scrolled past
     query: str = ""
     labels: str = ""
     editing: str = ""
     draft: str = ""
+    message: str = ""           # one command-line answer (:help, unknown command); any key clears it
     quit: bool = False
 
 
@@ -180,6 +187,21 @@ def occurrences(text, query):
 def search_hits(view, query):
     return [key for key, seen, record in view.jobs if (seen.get('kind') == 'work' or seen.get('work_id')) and any(
         occurrences(str(value), query) for value in (seen.get('work_name') or record.get('display_name', ''), record.get('work_id') or seen.get('work_id'), seen.get('work_display') or '', seen.get('work_alias') or (record.get('capture') or {}).get('display_id') or ''))]
+
+
+def command(state, text):
+    """One committed `:` command. A known page opens it; `:help` and an
+    unknown word answer with the available pages; a blank commit does nothing.
+    """
+    word = text.strip()
+    if not word:
+        return state
+    if word in PAGES:
+        return dataclasses.replace(state, screen=PAGES[word], workers_line=0, message="")
+    pages = "pages: " + "  ".join(":" + name for name in sorted(PAGES)) + "  :help"
+    if word == "help":
+        return dataclasses.replace(state, message=pages)
+    return dataclasses.replace(state, message="unknown command :" + word + " — " + pages)
 
 
 def _entries(present, selected, at):
@@ -292,6 +314,17 @@ def step(state, key, view, *, page=10, rows=None, columns=None):
                     "pgup": state.thread_line - page, "pgdn": state.thread_line + page,
                     "home": 0, "end": limit}[key]
             return dataclasses.replace(state, thread_line=max(0, min(limit, line)))
+        return state
+    if state.screen == WORKERS:
+        if key == "back":
+            return dataclasses.replace(state, screen=LIST)
+        if key in ("up", "down", "pgup", "pgdn", "home", "end"):
+            # The paint clamps to the page's own content, exactly as THREAD
+            # does; `end` asks for the last window and lets the clamp decide.
+            line = {"up": state.workers_line - 1, "down": state.workers_line + 1,
+                    "pgup": state.workers_line - page, "pgdn": state.workers_line + page,
+                    "home": 0, "end": 1 << 20}[key]
+            return dataclasses.replace(state, workers_line=max(0, line))
         return state
     if key == "inbox" and view.job(state.job_id) is not None and not isinstance(state.job_id, tuple):
         return dataclasses.replace(state, screen=THREAD, thread_line=0)
@@ -568,6 +601,38 @@ def _thread_lines(view, columns):
     return lines
 
 
+def _worker_lines(document, columns):
+    """The workers page body: a few lines per published worker, every word
+    from `job_observation.worker_rows` over the same status snapshot."""
+    held = (document or {}).get("admission_control")
+    if not held:
+        return ["This snapshot publishes no worker state (no admission control)."]
+    if "unavailable" in held:
+        return [_cut("Worker state unavailable: " + str(held["unavailable"]), columns)]
+    lines = []
+    for row in job_observation.worker_rows(document):
+        if row["basis"] == "reservation" and row["state"] == "held" and row["seconds"] is not None:
+            timing = "held · since reservation " + _age(row["seconds"])
+        else:
+            timing = row["state"] + " for " + _age(row["seconds"])
+        lines.append(_cut(str(row["worker_id"]) + "   " + (row["role"] or "role unknown")
+                          + "   " + timing + (" · draining" if row["draining"] else ""), columns))
+        profile = (("provider " + row["provider"] + " · ") if row["provider"] else "") \
+            + ("profile " + row["profile"] if row["profile"] else "no pool facts in this snapshot") \
+            + ((" · " + row["participant"]) if row["participant"] else "")
+        lines.append(_cut("      " + profile, columns))
+        if row["job_id"] or row["stage_id"]:
+            job = "Job " + (row["work_display"] or "(no display id in this snapshot)") \
+                + " · Run " + str(row["job_id"] or "unknown")
+            if row["bound"]:
+                lines.append(_cut("      bound to " + job
+                                  + (" · role " + str(row["stage_kind"]) if row["stage_kind"] else ""), columns))
+            else:
+                lines.append(_cut("      " + job + (" · stage " + str(row["stage_kind"] or row["stage_id"])
+                                                    if (row["stage_kind"] or row["stage_id"]) else ""), columns))
+    return lines or ["No workers are published in this snapshot."]
+
+
 def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()):
     """The whole screen as text. Pure: the same inputs paint the same lines.
 
@@ -597,6 +662,18 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
         body = details[top:top + height]
         state = dataclasses.replace(state, thread_line=top)
         at, keys = None, " ↑↓ PgUp/PgDn Home/End | Esc detail | r refresh | q quit"
+    elif state.screen == WORKERS:
+        # 03T: read-only, from the same published snapshot the list reads.
+        worker_line = job_observation.worker_header(snapshot.document or {})
+        role_line = job_observation.worker_role_line(snapshot.document or {})
+        head = [_cut("Baton v12 Workers" + ((" | " + worker_line) if worker_line else ""), columns)] \
+            + ([_cut(role_line, columns)] if role_line else []) + [_cut(said, columns), ""]
+        details = _worker_lines(snapshot.document or {}, columns)
+        height = max(1, rows - len(head) - 1)
+        top = max(0, min(state.workers_line, len(details) - height))
+        body = details[top:top + height]
+        state = dataclasses.replace(state, workers_line=top)
+        at, keys = None, WORKERS_KEYS
     elif state.screen == LIST:
         waiting = sum(1 for one in view.jobs if one[1]["headline"] == DECISION_NEEDED)
         count = sum(not isinstance(one[0], tuple) for one in view.jobs)
@@ -612,7 +689,7 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
         head.extend(_cut(line, columns) for line in admission)
         if state.labels:
             head.append(_cut('Labels: ' + state.labels + ' (L edit)', columns))
-        if state.editing:
+        if state.editing in ('search', 'labels'):
             head.append(_cut(('Search: ' if state.editing == 'search' else 'Labels (+include -exclude): ') + state.draft, columns))
         elif state.query:
             head.append(_cut('Search: ' + state.query + ' — %d hits' % len(search_hits(view, state.query)), columns))
@@ -631,7 +708,7 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
                        else "  no snapshot has been read"]]
         body, at, top = _window(blocks, selected, state.job_top, rows - len(head) - 1)
         state = dataclasses.replace(state, job_top=top)
-        keys = " Enter commit | Esc cancel | Backspace edit" if state.editing else " n next | p previous | Esc clear | / edit | L labels | P project" if state.query else LIST_KEYS
+        keys = " Enter commit | Esc cancel | Backspace edit" if state.editing in ('search', 'labels') else " n next | p previous | Esc clear | / edit | L labels | P project" if state.query else LIST_KEYS
     else:
         held = view.job(state.job_id)
         if held is None:
@@ -688,7 +765,14 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
         state = dataclasses.replace(state, stage_top=top)
     lines = head + body
     lines += [""] * (rows - 1 - len(lines))
-    lines.append(_cut(keys, columns))
+    # 03T: the vi-style command line and its one-line answers own the bottom
+    # row while they are in play; the ordinary key hints return with any key.
+    if state.editing == "command":
+        lines.append(_cut(":" + state.draft, columns))
+    elif state.message:
+        lines.append(_cut(state.message, columns))
+    else:
+        lines.append(_cut(keys, columns))
     highlights = tuple((len(head) + row - top, start, end) for row, start, end in matches
                        if top <= row < top + len(body)) if state.screen == LIST else ()
     blinking = tuple(len(head) + row - top for row in pulsing
@@ -861,17 +945,26 @@ class Session:
 
     def key(self, name, *, page=10):
         previous_screen = self.state.screen
+        if self.state.message and name is not None:
+            # A command-line answer survives repaints and refreshes; the next
+            # key returns the bottom row to the ordinary hints.
+            self.state = dataclasses.replace(self.state, message='')
         if self.state.editing:
             if name == 'open':
-                field = 'query' if self.state.editing == 'search' else 'labels'
-                self.state = dataclasses.replace(self.state, **{field: self.state.draft}, editing='', draft='')
-                self.filter(self.state.project)
+                if self.state.editing == 'command':
+                    self.state = command(dataclasses.replace(self.state, editing='', draft=''), self.state.draft)
+                else:
+                    field = 'query' if self.state.editing == 'search' else 'labels'
+                    self.state = dataclasses.replace(self.state, **{field: self.state.draft}, editing='', draft='')
+                    self.filter(self.state.project)
             elif name == 'back':
                 self.state = dataclasses.replace(self.state, editing='', draft='')
             elif name == 'erase':
                 self.state = dataclasses.replace(self.state, draft=self.state.draft[:-1])
             elif name and name.startswith('text:'):
                 self.state = dataclasses.replace(self.state, draft=self.state.draft + name[5:])
+        elif name == 'command':
+            self.state = dataclasses.replace(self.state, editing='command', draft='')
         elif name == 'filter' and self.state.query and self.state.screen == LIST:
             self.state = step(self.state, name, self.view)
         elif name == "archive-filter":
@@ -918,7 +1011,7 @@ def source_from(place, *, max_snapshot_bytes=job_viewer.MAX_SNAPSHOT_BYTES):
     return read
 
 
-_NAMED = {"i": "inbox", "/": "search", "L": "labels", "P": "project-filter", "a": "archive-filter", "p": "filter", "k": "up", "j": "down", "g": "home", "G": "end", "n": "next", "r": "read",
+_NAMED = {"i": "inbox", ":": "command", "/": "search", "L": "labels", "P": "project-filter", "a": "archive-filter", "p": "filter", "k": "up", "j": "down", "g": "home", "G": "end", "n": "next", "r": "read",
           "q": "quit", "\n": "open", "\r": "open", "l": "open", "h": "back",
           "\x1b": "back", "\x7f": "back", "\x08": "back", "\x03": "quit"}
 

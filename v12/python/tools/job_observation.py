@@ -1237,22 +1237,24 @@ def confirmed_running(stage):
     return _mapping(stage.get("runtime")).get("execution_runtime") in CONFIRMED_RUNNING_RUNTIMES
 
 
-def admission_header(document, lines):
-    """Bounded worker presentation of the existing instance-wide observations.
+def worker_states(document):
+    """03T: the shared busy/idle/held/unavailable reading of every published
+    worker, as `(worker, state)` pairs in the snapshot's own order.
 
-    Bindings and closures overlap activity counts. UNKNOWN worker *safety* can
-    result from another worker's runtime, so it is not an activity/health fact.
-    Keep the detailed CLI summary and the authoritative safety answers intact.
+    The compact header counts and the workers page both present exactly this
+    classification, so the two surfaces cannot disagree. Bindings and closures
+    are separate overlapping facts. UNKNOWN worker *safety* can result from
+    another worker's runtime, so it is not an activity/health fact. Absent or
+    unavailable admission control classifies nobody.
     """
     held = document.get("admission_control")
     if not held or "unavailable" in held:
-        return lines
-    workers = held["workers"]
+        return []
     stages = {stage.get("attempt_id"): stage for job in document.get("jobs", [])
               for stage in job.get("stages", []) if stage.get("attempt_id")}
     unstarted = set(held["safety"].get("held_unstarted", []))
-    counts = dict(busy=0, idle=0, held=0, unavailable=0)
-    for worker in workers:
+    classified = []
+    for worker in held["workers"]:
         allocations = worker["allocations"]
         attempts = [stages.get(row["assignment_id"], {}) for row in allocations]
         unavailable = (worker.get("runtime_revision") is None
@@ -1268,14 +1270,174 @@ def admission_header(document, lines):
             state = "unavailable"
         else:
             state = "held" if allocations else "idle"
+        classified.append((worker, state))
+    return classified
+
+
+# 03T: the operator's role words over the published pool facts. The lane says
+# which stages the scheduler offers a worker; a worker whose eligibility is
+# design alone is the design capacity the owner asked to see separately.
+_WORKER_ROLES = {"implementation": "implementer", "review": "reviewer",
+                 "publication": "publication"}
+_ROLE_ORDER = ("implementer", "reviewer", "design", "publication")
+_ROLE_PLURALS = {"implementer": "implementers", "reviewer": "reviewers",
+                 "design": "design", "publication": "publication"}
+
+
+def worker_role(worker):
+    """The published worker's role word, or None when its snapshot carries no
+    pool facts (an earlier producer's document renders as before)."""
+    pool = _mapping(worker.get("pool"))
+    kinds = pool.get("eligible_kinds")
+    if type(kinds) is list and kinds and all(kind == "design" for kind in kinds):
+        return "design"
+    return _WORKER_ROLES.get(pool.get("lane"))
+
+
+def role_breakdown(classified):
+    """' · implementers 3/6 busy · …' over the roles the snapshot names, in a
+    fixed order; '' when no published worker carries pool facts."""
+    totals, busy = {}, {}
+    for worker, state in classified:
+        role = worker_role(worker)
+        if role is None:
+            continue
+        totals[role] = totals.get(role, 0) + 1
+        if state == "busy":
+            busy[role] = busy.get(role, 0) + 1
+    return "".join(" · " + _ROLE_PLURALS[role] + " " + str(busy.get(role, 0)) + "/"
+                   + str(totals[role]) + " busy" for role in _ROLE_ORDER if role in totals)
+
+
+def worker_header(document):
+    """The one-line worker summary with the per-role breakdown, or None when
+    the document publishes no admission control."""
+    held = document.get("admission_control")
+    if not held or "unavailable" in held:
+        return None
+    workers = held["workers"]
+    classified = worker_states(document)
+    counts = dict(busy=0, idle=0, held=0, unavailable=0)
+    for _worker, state in classified:
         counts[state] += 1
-    worker_line = "Workers " + str(len(workers)) + "".join(" · " + key + " " + str(value) for key, value in counts.items())
-    worker_line += " · bound " + str(sum(bool(worker["outstanding_bindings"]) for worker in workers))
-    worker_line += " · draining " + str(sum(bool(worker["closed"]) for worker in workers))
+    line = "Workers " + str(len(workers)) + "".join(" · " + key + " " + str(value) for key, value in counts.items())
+    line += " · bound " + str(sum(bool(worker["outstanding_bindings"]) for worker in workers))
+    line += " · draining " + str(sum(bool(worker["closed"]) for worker in workers))
+    return line
+
+
+def worker_role_line(document):
+    """03T: 'Roles: implementers 3/6 busy · …' on its own line, so the counts
+    are never clipped off the end of the worker line at ordinary widths; None
+    when no published worker carries pool facts."""
+    breakdown = role_breakdown(worker_states(document))
+    return "Roles: " + breakdown[3:] if breakdown else None
+
+
+def admission_header(document, lines):
+    """Bounded worker presentation of the existing instance-wide observations.
+
+    Bindings and closures overlap activity counts. Keep the detailed CLI
+    summary and the authoritative safety answers intact.
+    """
+    worker_line = worker_header(document)
+    if worker_line is None:
+        return lines
+    workers = document["admission_control"]["workers"]
     # Summary's first two lines are admission and safety; its next N lines
     # are the per-worker CLI detail. Pending request detail remains visible.
     admission, rest = lines[0].split("; ", 1)
-    return [admission + "; " + lines[1] + "; " + rest, worker_line] + lines[2 + len(workers):]
+    roles = worker_role_line(document)
+    return ([admission + "; " + lines[1] + "; " + rest, worker_line] + ([roles] if roles else [])
+            + lines[2 + len(workers):])
+
+
+def worker_rows(document, observed_at=None):
+    """03T: the workers page — one bounded row per published worker, every
+    value from the status snapshot the Job list already reads.
+
+    `seconds` is the time in the CURRENT state, measured only from a recorded
+    instant the worker entered it, and `basis` names that instant:
+
+    - busy: `running` — the live allocation's `running_since` (the recorded
+      observation row that began the current running stretch);
+    - held: `reservation` while the attempt never started (reservation is the
+      recorded instant it became held), `runtime` once it ran and stopped (the
+      allocation's `execution_runtime_since` of the stopped value); a stopped
+      attempt with no such row keeps `reservation`, which the page words as
+      "since reservation" rather than as time held;
+    - idle: `release` (the worker's `last_released_at`), else `activation`
+      (its pool generation's `activated_at`);
+    - unavailable, or no recorded instant: `seconds` None, an unknown time —
+      never a wall-clock guess.
+
+    The bound Job is the Work's compact display ID (`work_display`) beside its
+    Run UUID (`job_id`); an idle worker with an outstanding role binding joins
+    that binding's Run to its Work through the same snapshot, `bound` True.
+    """
+    observed_at = observed_at if observed_at is not None else document.get("observed_at")
+    displays = {work.get("work_id"): work.get("display_id")
+                for work in document.get("works", []) if isinstance(work, dict)}
+    jobs = {job.get("job_id"): job for job in document.get("jobs", []) if isinstance(job, dict)}
+    stage_jobs = {}
+    for job in jobs.values():
+        for stage in job.get("stages", []):
+            if isinstance(stage, dict) and stage.get("stage_id"):
+                stage_jobs[stage["stage_id"]] = (job, stage)
+
+    def display_of(job):
+        held = next((one.get("work_id") for one in _rows(_mapping(job).get("stages"))
+                     if isinstance(one, dict) and one.get("work_id")), None)
+        return displays.get(held)
+
+    rows = []
+    for worker, state in worker_states(document):
+        pool = _mapping(worker.get("pool"))
+        allocations = [_mapping(one) for one in _rows(worker.get("allocations"))]
+        live = None
+        if state == "busy":
+            live = next((one for one in allocations
+                         if confirmed_running(stage_jobs.get(one.get("stage_id"), (None, {}))[1])), None)
+        live = live or (allocations[0] if allocations else None)
+        binding = next((_mapping(one) for one in _rows(worker.get("outstanding_bindings"))), None)
+        job_id = stage_id = stage_kind = work_display = None
+        stage = {}
+        bound = False
+        if live is not None:
+            stage_id = live.get("stage_id")
+            job, stage = stage_jobs.get(stage_id, (None, {}))
+            if job is not None:
+                job_id, stage_kind, work_display = job.get("job_id"), stage.get("kind"), display_of(job)
+        elif binding is not None:
+            job_id, stage_kind, bound = binding.get("job_id"), binding.get("role"), True
+            work_display = display_of(jobs.get(job_id))
+        runtime = _mapping(_mapping(stage).get("runtime"))
+        since = basis = None
+        # The entry instants travel on the live allocation (the status read's
+        # bounded `execution_entry_instants`), never on the hot runtime read.
+        entry = live or {}
+        if state == "busy":
+            since, basis = entry.get("running_since"), "running"
+        elif state == "held":
+            if runtime.get("execution_runtime") in (None, "not-started", "start-requested") \
+                    or not entry.get("execution_runtime_since"):
+                since, basis = live.get("reserved_at"), "reservation"
+            else:
+                since, basis = entry.get("execution_runtime_since"), "runtime"
+        elif state == "idle":
+            if worker.get("last_released_at"):
+                since, basis = worker["last_released_at"], "release"
+            else:
+                since, basis = pool.get("activated_at"), "activation"
+        seconds = _elapsed(since, None, observed_at)
+        rows.append(dict(worker_id=worker.get("worker_id"), role=worker_role(worker),
+                         provider=pool.get("provider"), participant=pool.get("participant"),
+                         profile=pool.get("profile_name"), state=state,
+                         draining=bool(worker.get("closed")), since=since if seconds is not None else None,
+                         basis=basis if seconds is not None else None, seconds=seconds,
+                         work_display=work_display, job_id=job_id, stage_id=stage_id,
+                         stage_kind=stage_kind, bound=bound))
+    return rows
 
 
 def _recorded_runtime_word(stage):

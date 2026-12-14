@@ -540,6 +540,58 @@ status projection reads that receipt in the same snapshot as the Job rows and
 publishes the optional `display_name` member. The TUI reads that member only;
 names never select Jobs, and no name backfill or store write occurs on refresh.
 
+### Command mode and the workers page (03T)
+
+`:` opens a vi-style command line on the bottom row (Enter commits, Esc
+cancels, Backspace edits). `:workers` opens the workers page, `:jobs` returns
+to the Job list, and `:help` — like any unknown command — answers with the
+available pages on the same row; the next key restores the ordinary hints.
+The command line works on every screen and changes nothing about Job list
+semantics or selection.
+
+The workers page is read-only and reads the same published status snapshot as
+the list; it opens no store and performs no act. It shows, per published
+worker: its id; its role (**implementer**, **reviewer**, **design** — a worker
+whose eligibility is design alone — or **publication**), read from the
+published pool facts; the provider the pool document names for it (when one is
+named) and its profile and participant; its state (**busy**, **idle**,
+**held**, **unavailable**, with **draining** marked beside a closed worker) —
+exactly the classification the compact header counts; its bound Job (the
+Work's compact display ID, labelled Job, beside the Run UUID, labelled Run, and
+the stage kind) — for an idle worker still holding an outstanding binding the
+same Job display ID and Run are joined from the snapshot's Work and Run data,
+with the bound role; and the time in its current state. Below the worker line
+the header carries a separate per-role line (e.g. `Roles: implementers 3/6
+busy · reviewers 1/6 busy`) over the same classification, so the counts are
+not clipped at ordinary widths; snapshots an earlier producer published carry
+no pool facts and render without it, exactly as before.
+
+Time in state is measured only from the recorded instant the worker entered
+its displayed state, never from the wall clock: a busy worker from its
+live allocation's `running_since` (the observation row that began the current
+running stretch; time held before it never counts as busy); a held worker
+whose attempt never started from its allocation's `reserved_at` (the
+reservation is when it became held), and one whose attempt ran and stopped
+from the allocation's `execution_runtime_since` (when it stopped) — without that
+row it reads `held · since reservation`; an idle worker from its
+`last_released_at` (falling back to its pool generation's `activated_at`).
+A state with no recorded instant — busy without `running_since`, or
+unavailable — reads `an unknown time`.
+
+Every displayed field travels in the published status document: each entry of
+`admission_control.workers` carries `pool` (its latest pool-generation row —
+`generation`, `lane`, `participant`, `profile_name`, `profile_digest`,
+`eligible_kinds`, `activated_at` — plus the optional `provider` the
+generation's own pool document names) and `last_released_at` (the worker's
+last recorded allocation release, or null), beside the existing allocations,
+bindings, closure and safety members. Each live allocation there carries
+`execution_runtime_since` and `running_since`, computed only by the status
+read (`attempts.execution_entry_instants`) from the newest 64 `observations`
+rows of that attempt through the `(runtime_attempt_id, manager_seq)` index, so
+its cost stays flat as history grows and the manager's tick path is untouched;
+null when no row in that window records the transition. Viewers never reach
+back into a store for them.
+
 ### Main conversation
 
 Every Job has an implicit `main` conversation. `manager thread --instance

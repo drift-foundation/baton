@@ -777,6 +777,58 @@ class RetirementSafety(WorkerClosure):
             scheduler.activate_pool(self.jobs, proposed, pools.principals(proposed))
 
 
+class WorkerPoolFacts(WorkerClosure):
+    """03T: the status document carries every field the workers page shows."""
+
+    def test_published_workers_carry_pool_facts_and_release_anchor(self):
+        from baton_v12.job_manager import scheduler
+        self.configured()
+        attempt = self.attempt("outstanding")
+        scheduler.reserve(self.jobs, attempt)
+        safe = controls.worker_safety(self.jobs, None, "impl-a")
+        self.assertEqual(safe["pool"], dict(generation=1, lane="implementation",
+                         participant="baton.impl-a", profile_name="reference",
+                         profile_digest=safe["pool"]["profile_digest"],
+                         eligible_kinds=["implementation", "integration"], activated_at=NOW))
+        self.assertNotIn("provider", safe["pool"])
+        self.assertIsNone(safe["last_released_at"])
+        self.assertEqual([one["reserved_at"] for one in safe["allocations"]], [NOW])
+        scheduler.release(self.jobs, attempt["attempt_id"], "completed")
+        safe = controls.worker_safety(self.jobs, None, "impl-a")
+        self.assertEqual(safe["last_released_at"], NOW)
+        self.assertEqual(safe["allocations"], [])
+
+    def test_a_named_provider_reaches_the_published_worker(self):
+        from baton_v12.job_manager import scheduler
+        from tests.job_manager import test_scheduling as pools
+        document = pools.pool(workers=[dict(pools.worker("impl-a", "implementation",
+                                            "baton.impl-a", ["implementation"]), provider="claude"),
+                                       pools.worker("review-a", "review", "baton.review-a", ["review"])])
+        scheduler.activate_pool(self.jobs, document, pools.principals(document))
+        self.assertEqual(controls.worker_safety(self.jobs, None, "impl-a")["pool"]["provider"], "claude")
+        self.assertNotIn("provider", controls.worker_safety(self.jobs, None, "review-a")["pool"])
+
+    def test_the_composed_status_read_publishes_the_same_fields(self):
+        import json
+        from baton_v12.job_manager import reading, scheduler
+        self.configured()
+        attempt = self.attempt("outstanding")
+        scheduler.reserve(self.jobs, attempt)
+        document = reading.read_status(self.jobs.database, authority_uuid=UUID, incarnation="03T-check",
+                                       clock=lambda: NOW, control_store=self.control.database,
+                                       authority_store=self.authority_path, instance_id=self.instance_id)
+        held = document["admission_control"]
+        self.assertNotIn("unavailable", held)
+        workers = {worker["worker_id"]: worker for worker in held["workers"]}
+        self.assertEqual(workers["impl-a"]["pool"]["lane"], "implementation")
+        self.assertEqual(workers["impl-a"]["pool"]["eligible_kinds"], ["implementation", "integration"])
+        self.assertEqual(workers["impl-a"]["pool"]["activated_at"], NOW)
+        self.assertEqual(workers["review-a"]["pool"]["lane"], "review")
+        self.assertIsNone(workers["impl-b"]["last_released_at"])
+        self.assertEqual([one["reserved_at"] for one in workers["impl-a"]["allocations"]], [NOW])
+        json.dumps(document)    # the publisher document stays serializable
+
+
 class RestartRetention(DocumentAcceptance):
     def test_legacy_four_replay_cases(self):
         from tests.tools import test_project_job_binding as fixtures

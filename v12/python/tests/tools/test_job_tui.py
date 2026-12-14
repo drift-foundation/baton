@@ -2927,6 +2927,320 @@ class CompactWorkerHeader(Case):
                 self.assertIn("Admission control: unknown (owner evidence unavailable)", painted.lines)
 
 
+def pool_facts(lane, kinds, participant, provider=None, activated_at="2026-11-26T10:00:00.000Z"):
+    """03T: the published per-worker pool facts, as `worker_safety` composes them."""
+    return dict(generation=1, lane=lane, participant=participant, profile_name="reference",
+                profile_digest="sha256:0", eligible_kinds=list(kinds), activated_at=activated_at,
+                **({"provider": provider} if provider else {}))
+
+
+def workers_snapshot():
+    """03T: one deterministic snapshot with a busy implementer on a displayed
+    Work, an idle implementer with a recorded release, a draining bound
+    reviewer, a design worker and an unavailable worker."""
+    from baton_v12.job_manager import work_views
+    doc = document(running_job("running-job"), queued_job("queued-job"))
+    doc["works"] = [dict(authority_uuid="authority", work_id="work:running-job", display_id="03T"),
+                    dict(authority_uuid="authority", work_id="work:queued-job", display_id="03U")]
+    doc["work_read"] = dict(schema=work_views.SCHEMA, state="available", observed_at=NOW)
+    doc["jobs"][0]["stages"][0]["work_id"] = "work:running-job"
+    doc["jobs"][1]["stages"][0]["work_id"] = "work:queued-job"
+    # Reserved at 11:48, recorded running from 11:50: busy time starts at the
+    # running transition, never at the reservation.
+    doc["admission_control"] = dict(
+        drain=dict(open=None), stop=dict(open=None), requests=[], creation_requests=[], recovery_requests=[],
+        safety=dict(safe_to_stop=False, held_unstarted=[]), switch=dict(ready_to_switch=False),
+        workers=[
+            dict(worker_id="impl-a", classification="ACTIVE", closed=False,
+                 allocations=[dict(assignment_id="attempt-running-job", allocation_state="reserved",
+                                   stage_id="running-job/implementation", reserved_at="2026-11-26T11:48:00.000Z",
+                                   execution_runtime_since="2026-11-26T11:50:00.000Z",
+                                   running_since="2026-11-26T11:50:00.000Z")],
+                 outstanding_bindings=[], runtime_revision=1, blockers=[],
+                 pool=pool_facts("implementation", ["implementation"], "baton.impl-a", provider="claude"),
+                 last_released_at=None),
+            dict(worker_id="impl-b", classification="IDLE", closed=False,
+                 allocations=[], outstanding_bindings=[], runtime_revision=1, blockers=[],
+                 pool=pool_facts("implementation", ["implementation"], "baton.impl-b", provider="codex"),
+                 last_released_at="2026-11-26T11:00:00.000Z"),
+            dict(worker_id="rev-a", classification="IDLE", closed=True,
+                 allocations=[], outstanding_bindings=[dict(job_id="queued-job", role="review")],
+                 runtime_revision=1, blockers=[],
+                 pool=pool_facts("review", ["review", "design-review"], "baton.rev-a"),
+                 last_released_at=None),
+            dict(worker_id="des-a", classification="IDLE", closed=False,
+                 allocations=[], outstanding_bindings=[], runtime_revision=1, blockers=[],
+                 pool=pool_facts("implementation", ["design"], "baton.des-a"),
+                 last_released_at=None),
+            dict(worker_id="impl-c", classification="UNKNOWN", closed=False,
+                 allocations=[], outstanding_bindings=[], runtime_revision=None, blockers=[],
+                 pool=pool_facts("implementation", ["implementation"], "baton.impl-c"),
+                 last_released_at=None)])
+    return doc
+
+
+class CommandMode(Case):
+    """03T: the vi-style ':' command line over every screen."""
+
+    def opened(self, first=None):
+        session = self.session(first if first is not None else workers_snapshot())
+        read(session)
+        return session
+
+    def typed(self, session, text):
+        session.key("command")
+        for character in text:
+            session.key("text:" + character)
+        session.key("open")
+        return session
+
+    def test_colon_opens_the_command_line_on_the_bottom_row(self):
+        session = self.opened()
+        session.key("command")
+        for character in "work":
+            session.key("text:" + character)
+        painted = self.painted(session)
+        self.assertEqual(painted.lines[-1], ":work")
+        self.assertEqual(session.state.editing, "command")
+        # The list header never shows the search or label editors for it.
+        self.assertFalse(any(line.startswith("Search:") for line in painted.lines))
+        session.key("erase")
+        self.assertEqual(self.painted(session).lines[-1], ":wor")
+        session.key("back")
+        self.assertEqual(session.state.editing, "")
+        self.assertEqual(self.painted(session, 24, 240).lines[-1], job_tui.LIST_KEYS)
+
+    def test_workers_jobs_and_escape_navigate_between_the_pages(self):
+        session = self.opened()
+        self.typed(session, "workers")
+        self.assertEqual(session.state.screen, job_tui.WORKERS)
+        self.assertTrue(self.painted(session).lines[0].startswith("Baton v12 Workers"))
+        self.typed(session, "jobs")
+        self.assertEqual(session.state.screen, job_tui.LIST)
+        self.assertTrue(self.painted(session).lines[0].startswith("Baton v12 Jobs"))
+        self.typed(session, "workers")
+        session.key("back")
+        self.assertEqual(session.state.screen, job_tui.LIST)
+
+    def test_selection_survives_a_visit_to_the_workers_page(self):
+        session = self.opened()
+        session.key("down")
+        chosen = session.state.job_id
+        self.assertEqual(chosen, "queued-job")
+        self.typed(session, "workers")
+        self.typed(session, "jobs")
+        self.assertEqual(session.state.job_id, chosen)
+        self.assertIn("queued-job", self.selected_line(session))
+
+    def test_help_lists_the_available_pages(self):
+        session = self.opened()
+        self.typed(session, "help")
+        painted = self.painted(session)
+        self.assertEqual(painted.lines[-1], "pages: :jobs  :workers  :help")
+        self.assertEqual(session.state.screen, job_tui.LIST)
+
+    def test_an_unknown_command_is_answered_and_the_next_key_clears_it(self):
+        session = self.opened()
+        self.typed(session, "nope")
+        painted = self.painted(session)
+        self.assertEqual(painted.lines[-1], "unknown command :nope — pages: :jobs  :workers  :help")
+        self.assertEqual(session.state.screen, job_tui.LIST)
+        session.key("down")
+        self.assertEqual(self.painted(session, 24, 240).lines[-1], job_tui.LIST_KEYS)
+
+    def test_a_blank_commit_changes_nothing(self):
+        session = self.opened()
+        before = session.state
+        self.typed(session, "")
+        self.assertEqual(session.state, before)
+        self.assertEqual(self.painted(session, 24, 240).lines[-1], job_tui.LIST_KEYS)
+
+    def test_the_command_line_opens_from_the_detail_screen(self):
+        session = self.opened()
+        session.key("open")
+        self.assertEqual(session.state.screen, job_tui.DETAIL)
+        self.typed(session, "workers")
+        self.assertEqual(session.state.screen, job_tui.WORKERS)
+        self.typed(session, "jobs")
+        self.assertEqual(session.state.screen, job_tui.LIST)
+
+    def test_command_keys_are_text_while_editing_and_reads_are_not_triggered(self):
+        session = self.opened()
+        reads = self.fed.reads
+        session.key("command")
+        for character in "jrq:":            # j/r/q/: are ordinary characters here
+            session.key("text:" + character)
+        self.assertEqual(session.state.draft, "jrq:")
+        self.assertFalse(session.state.quit)
+        self.assertEqual(self.fed.reads, reads)
+        session.key("back")
+
+
+class WorkersPage(Case):
+    """03T: the read-only workers page over the same published snapshot."""
+
+    def shown(self, doc=None, rows=24, columns=120):
+        session = self.session(doc if doc is not None else workers_snapshot())
+        read(session)
+        session.key("command")
+        for character in "workers":
+            session.key("text:" + character)
+        session.key("open")
+        return session, self.painted(session, rows, columns)
+
+    def test_the_page_and_the_list_header_carry_the_per_role_breakdown(self):
+        session, painted = self.shown(columns=240)
+        roles = "Roles: implementers 1/3 busy · reviewers 0/1 busy · design 0/1 busy"
+        self.assertEqual(painted.lines[0], "Baton v12 Workers | Workers 5 · busy 1 · idle 3 · held 0"
+                         + " · unavailable 1 · bound 1 · draining 1")
+        self.assertEqual(painted.lines[1], roles)
+        session.key("back")
+        listed = self.painted(session, 24, 240)
+        self.assertEqual(sum(line.startswith("Workers ") for line in listed.lines), 1)
+        self.assertIn(roles, listed.lines)
+
+    def test_per_role_counts_are_not_clipped_at_practical_widths(self):
+        roles = "Roles: implementers 1/3 busy · reviewers 0/1 busy · design 0/1 busy"
+        for columns in (80, 100, 120):
+            session, painted = self.shown(columns=columns)
+            self.assertIn(roles, painted.lines, columns)
+            session.key("back")
+            self.assertIn(roles, self.painted(session, 24, columns).lines, columns)
+
+    def test_each_worker_shows_id_role_provider_profile_state_and_binding(self):
+        _session, painted = self.shown()
+        text = "\n".join(painted.lines)
+        self.assertIn("impl-a   implementer   busy for 10m00s", text)
+        self.assertIn("provider claude · profile reference · baton.impl-a", text)
+        self.assertIn("Job 03T · Run running-job · stage implementation", text)
+        self.assertIn("impl-b   implementer   idle for 1h00m", text)
+        self.assertIn("provider codex · profile reference · baton.impl-b", text)
+        self.assertIn("rev-a   reviewer   idle for 2h00m · draining", text)
+        self.assertIn("bound to Job 03U · Run queued-job · role review", text)
+        self.assertNotIn("Job queued-job", text)
+        self.assertIn("des-a   design   idle for 2h00m", text)
+        self.assertIn("impl-c   implementer   unavailable for an unknown time", text)
+        self.assertEqual(painted.lines[-1], job_tui.WORKERS_KEYS)
+
+    def test_time_in_state_is_measured_between_recorded_instants_only(self):
+        from tools import job_observation
+        doc = workers_snapshot()
+        rows = {row["worker_id"]: row for row in job_observation.worker_rows(doc)}
+        self.assertEqual(rows["impl-a"]["seconds"], 600.0)       # running_since, busy
+        self.assertEqual(rows["impl-a"]["basis"], "running")
+        self.assertEqual(rows["impl-b"]["seconds"], 3600.0)      # last_released_at, idle
+        self.assertEqual(rows["rev-a"]["seconds"], 7200.0)       # pool activated_at, never released
+        self.assertIsNone(rows["impl-c"]["seconds"])             # unavailable: no recorded instant
+        held = next(one for one in doc["admission_control"]["workers"] if one["worker_id"] == "rev-a")
+        held["pool"]["activated_at"] = None
+        self.assertIsNone(next(row for row in job_observation.worker_rows(doc)
+                               if row["worker_id"] == "rev-a")["seconds"])
+
+    def test_busy_without_a_recorded_running_instant_is_unknown_not_reservation(self):
+        from tools import job_observation
+        doc = workers_snapshot()
+        doc["admission_control"]["workers"][0]["allocations"][0]["running_since"] = None
+        row = next(one for one in job_observation.worker_rows(doc) if one["worker_id"] == "impl-a")
+        self.assertIsNone(row["seconds"])
+        _session, painted = self.shown(doc)
+        self.assertIn("impl-a   implementer   busy for an unknown time", "\n".join(painted.lines))
+
+    def test_held_time_starts_at_its_own_recorded_transition(self):
+        from tools import job_observation
+        doc = workers_snapshot()
+        runtime = doc["jobs"][0]["stages"][0]["runtime"]
+        # Never started: the reservation is the recorded instant it became held.
+        runtime.clear()
+        runtime["execution_runtime"] = "not-started"
+        row = next(one for one in job_observation.worker_rows(doc) if one["worker_id"] == "impl-a")
+        self.assertEqual((row["state"], row["basis"], row["seconds"]), ("held", "reservation", 720.0))
+        _session, painted = self.shown(doc)
+        self.assertIn("impl-a   implementer   held · since reservation 12m00s", "\n".join(painted.lines))
+        # Ran, then stopped while still allocated: held from the recorded stop,
+        # so the busy stretch before it is not counted as held.
+        runtime["execution_runtime"] = "quiescent"
+        doc["admission_control"]["workers"][0]["allocations"][0].update(
+            execution_runtime_since="2026-11-26T11:55:00.000Z", running_since=None)
+        row = next(one for one in job_observation.worker_rows(doc) if one["worker_id"] == "impl-a")
+        self.assertEqual((row["state"], row["basis"], row["seconds"]), ("held", "runtime", 300.0))
+        _session, painted = self.shown(doc)
+        self.assertIn("impl-a   implementer   held for 5m00s", "\n".join(painted.lines))
+
+    def test_scrolling_moves_through_the_rows_and_stops_at_the_edges(self):
+        session, painted = self.shown(rows=8)
+        first = painted.lines[4]
+        session.key("down")
+        moved = self.painted(session, 8, 120)
+        self.assertNotEqual(moved.lines[4], first)
+        session.key("home")
+        self.assertEqual(self.painted(session, 8, 120).lines[4], first)
+        session.key("up")
+        self.assertEqual(self.painted(session, 8, 120).lines[4], first)
+        session.key("end")
+        ended = self.painted(session, 8, 120)
+        session.key("down")
+        self.assertEqual(self.painted(session, 8, 120).lines, ended.lines)
+
+    def test_a_snapshot_without_pool_facts_renders_as_before_without_roles(self):
+        doc = workers_snapshot()
+        for worker in doc["admission_control"]["workers"]:
+            worker.pop("pool")
+            worker.pop("last_released_at")
+        session, painted = self.shown(doc, columns=240)
+        self.assertEqual(painted.lines[0], "Baton v12 Workers | Workers 5 · busy 1 · idle 3 · held 0"
+                         " · unavailable 1 · bound 1 · draining 1")
+        self.assertFalse(any(line.startswith("Roles:") for line in painted.lines))
+        text = "\n".join(painted.lines)
+        self.assertIn("impl-a   role unknown   busy for 10m00s", text)
+        self.assertIn("no pool facts in this snapshot", text)
+        session.key("back")
+        listed = self.painted(session, 24, 240)
+        line = next(line for line in listed.lines if line.startswith("Workers "))
+        self.assertEqual(line, "Workers 5 · busy 1 · idle 3 · held 0 · unavailable 1 · bound 1 · draining 1")
+
+    def test_absent_and_unavailable_admission_control_are_said_not_invented(self):
+        doc = document(queued_job("visible-job"))
+        _session, painted = self.shown(doc)
+        self.assertEqual(painted.lines[0], "Baton v12 Workers")
+        self.assertIn("This snapshot publishes no worker state (no admission control).", painted.lines)
+        doc = document(queued_job("visible-job"))
+        doc["admission_control"] = dict(unavailable="simulated read failure")
+        _session, painted = self.shown(doc)
+        self.assertIn("Worker state unavailable: simulated read failure", painted.lines)
+
+    def test_the_page_is_read_only_refresh_follows_the_snapshot(self):
+        session, painted = self.shown()
+        reads = self.fed.reads
+        for key in ("down", "up", "pgdn", "pgup", "home", "end", "open", "inbox"):
+            session.key(key)
+            self.painted(session)
+        self.assertEqual(self.fed.reads, reads)
+        self.assertEqual(session.state.screen, job_tui.WORKERS)
+        changed = workers_snapshot()
+        changed["admission_control"]["workers"][0]["allocations"] = []
+        changed["jobs"][0]["stages"][0]["runtime"]["execution_runtime"] = "quiescent"
+        self.fed.next = changed
+        read(session)
+        text = "\n".join(self.painted(session, 24, 120).lines)
+        self.assertIn("impl-a   implementer   idle", text)
+
+    def test_job_list_semantics_are_unchanged_by_the_snapshot_fields(self):
+        doc = workers_snapshot()
+        plain = copy.deepcopy(doc)
+        for worker in plain["admission_control"]["workers"]:
+            worker.pop("pool")
+            worker.pop("last_released_at")
+        session = self.session(doc)
+        read(session)
+        other = self.session(plain)
+        read(other)
+        mine = self.painted(session, 24, 240)
+        theirs = self.painted(other, 24, 240)
+        # The Roles line is the only addition; blank padding absorbs it.
+        self.assertEqual([line for line in mine.lines if line and not line.startswith(("Workers ", "Roles: "))],
+                         [line for line in theirs.lines if line and not line.startswith("Workers ")])
+
+
 class MainThreadInbox(Case):
     def thread(self, job='job-a', entries=None):
         return dict(job_id=job, thread_id='main-' + job, entries=entries or [], requests=[], rulings=[])

@@ -20,9 +20,10 @@ def read_status(job_store, *, authority_uuid, incarnation, clock, control_store=
     with ExitStack() as stack:
         jobs = stack.enter_context(JobStore.open_readonly(job_store, authority_uuid=authority_uuid, incarnation=incarnation, clock=clock))
         jobs = load_jobs(jobs, job_ids)
-        control = None
+        control = live_control = None
         if control_store is not None:
             control = stack.enter_context(ControlStore.open_readonly(control_store, incarnation=incarnation, clock=clock))
+            live_control = control
             control = load_control(control, jobs, all_records=job_ids is None)
         observed = observation_factory(jobs, control) if observation_factory is not None else None
         if observed is not None and getattr(observed, 'close', None) is not None:
@@ -43,7 +44,17 @@ def read_status(job_store, *, authority_uuid, incarnation, clock, control_store=
             try:
                 if authority is None:
                     raise Refusal('Authority snapshot unavailable')
-                document['admission_control'] = admission_drain.report(jobs, control, authority, instance_id, authority_store=authority_store, jobs=document['jobs'])
+                # 03T: entry instants for the live allocations only, read
+                # through a bounded indexed window (never the whole history).
+                entries = None
+                if live_control is not None:
+                    from ..worker_manager.attempts import execution_entry_instants
+                    live = sorted({row['assignment_id'] for row in jobs._connection.tables['stage_allocations']
+                                   if row['allocation_state'] != 'released'})
+                    with live_control.snapshot():
+                        entries = {one: found for one in live
+                                   if (found := execution_entry_instants(live_control, one)) is not None}
+                document['admission_control'] = admission_drain.report(jobs, control, authority, instance_id, authority_store=authority_store, jobs=document['jobs'], entries=entries)
             except (OSError, Refusal, ContractRefusal) as exc:
                 document['admission_control'] = dict(instance_id=instance_id, unavailable=str(exc))
         return document

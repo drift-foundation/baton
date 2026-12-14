@@ -11240,7 +11240,8 @@ class EveryProbeProvesItArrived(BoundaryCase):
 
         # attempts: `_attempt_row` refuses an id that is not an id before any read.
         for name in ("assignment_of", "attempt_activity_of", "attempt_runtime_of",
-                     "attempt_start_failure_of", "label_context", "recorded_input_of"):
+                     "attempt_start_failure_of", "label_context", "recorded_input_of",
+                     "execution_entry_instants"):  # 03T: the status read's entry instants
             probe(f"attempts.py:{name}", "attempt_id", "a runtime attempt id",
                   (lambda fn: lambda: fn(store, SURROGATE))(getattr(attempts, name)))
         probe("attempts.py:authorize_input_root", "attempt_id", "a runtime attempt id",

@@ -786,10 +786,50 @@ def revision(store):
     return row[0] if row else 0
 
 
-def worker_safety(store, control, worker_id):
+def worker_pool_facts(store, worker_id):
+    """03T: the worker's configured capacity facts for the status document.
+
+    The latest pool-generation row that names this worker supplies its lane,
+    participant, profile and eligible kinds; the generation's own retained
+    pool document supplies the optional provider the operator named there and
+    the generation's activation instant. Viewers read these published facts;
+    they never reach back into a store. A worker no generation names (which
+    an allocation-integrity check would already refuse) publishes nothing.
+    """
+    row = read_rows(store._connection, "pool_workers", equal=(("worker_id", worker_id),),
+                    order=("-generation",), limit=1).fetchone()
+    if row is None:
+        return None
+    generation = read_rows(store._connection, "pool_generations",
+                           equal=(("generation", row["generation"]),), limit=1).fetchone()
+    named = {}
+    if generation is not None:
+        document = json.loads(generation["document"])
+        named = next((one for one in document.get("workers", [])
+                      if isinstance(one, dict) and one.get("worker_id") == worker_id), {})
+    return dict(generation=row["generation"], lane=row["lane"], participant=row["participant"],
+                profile_name=row["profile_name"], profile_digest=row["profile_digest"],
+                eligible_kinds=json.loads(row["eligible_kinds"]),
+                activated_at=generation["activated_at"] if generation is not None else None,
+                **({"provider": named["provider"]} if "provider" in named else {}))
+
+
+def worker_safety(store, control, worker_id, *, entries=None):
     from . import scheduler
     state = worker_state(store, worker_id)
-    allocations = [item for item in scheduler.allocation_rows(store) if item["worker_id"] == worker_id and item["allocation_state"] != "released"]
+    rows = scheduler.allocation_rows(store)
+    allocations = [item for item in rows if item["worker_id"] == worker_id and item["allocation_state"] != "released"]
+    if entries is not None:
+        # 03T: the status read's bounded entry instants for each live
+        # allocation's attempt (`attempts.execution_entry_instants`).
+        allocations = [dict(item, **entries.get(item["assignment_id"],
+                                                {"execution_runtime_since": None, "running_since": None}))
+                       for item in allocations]
+    # 03T: the last recorded release anchors "idle for" in read-only viewers;
+    # absence stays absent rather than becoming a wall-clock guess.
+    last_released = max((item["released_at"] for item in rows
+                         if item["worker_id"] == worker_id and item["allocation_state"] == "released"
+                         and item["released_at"]), default=None)
     bindings = outstanding_bindings(store, worker_id)
     instance = safety(store, control)
     # Until all attributed runtime/context evidence is settled, the broader
@@ -801,7 +841,8 @@ def worker_safety(store, control, worker_id):
     classification = "SAFE TO RETIRE" if retire else "SAFE TO REBOOT" if reboot else "ACTIVE" if allocations else "IDLE" if idle else "UNKNOWN"
     return dict(**state, classification=classification, safe_to_reboot=reboot, safe_to_retire=retire,
                 allocations=allocations, outstanding_bindings=bindings, blockers=instance["blockers"],
-                job_revision=instance["job_revision"], runtime_revision=instance["runtime_revision"])
+                job_revision=instance["job_revision"], runtime_revision=instance["runtime_revision"],
+                pool=worker_pool_facts(store, worker_id), last_released_at=last_released)
 
 
 def retire_worker(store, control, owner, *, operation_id, worker_id, ownership):
@@ -863,7 +904,7 @@ def switch_readiness(store, control, authority, instance_id, *, target=None, aut
                 observed_at=observed["observed_at"], job_revision=observed["job_revision"], runtime_revision=observed["runtime_revision"])
 
 
-def report(store, control, authority, instance_id, *, target=None, authority_store=None, jobs=None):
+def report(store, control, authority, instance_id, *, target=None, authority_store=None, jobs=None, entries=None):
     from . import scheduler, request_acceptance, creation_requests, recovery_admission
     from .projection import status
     from .delegation import Unobserved
@@ -891,7 +932,7 @@ def report(store, control, authority, instance_id, *, target=None, authority_sto
                 requests=pending, creation_requests=creation_requests.pending(store), recovery_requests=recovery,
                 permits=permits,
                 **({} if jobs is not None else {"jobs": result["jobs"]}),
-                workers=[worker_safety(store, control, worker_id) for worker_id in workers])
+                workers=[worker_safety(store, control, worker_id, entries=entries) for worker_id in workers])
 
 
 def summary(document):
