@@ -1379,6 +1379,44 @@ class Readiness(Fixture):
             self.assertIsNotNone(stack.read_record(self.root, name), name)
 
 
+class DelayedKillCleanup(unittest.TestCase):
+    def take_back(self, final):
+        record = {"name": "publisher", "pid": 123}
+        killed = False
+        observations = 0
+
+        def signal(record, number):
+            nonlocal killed
+            if number == stack.signal.SIGKILL:
+                killed = True
+
+        def ownership(record):
+            nonlocal observations
+            if not killed:
+                return stack.LIVE
+            observations += 1
+            return stack.LIVE if observations == 1 else final
+
+        stream = io.StringIO()
+        with mock.patch.object(stack, "_signal", signal), mock.patch.object(stack, "ownership", ownership), mock.patch.object(stack.time, "sleep"), mock.patch.object(stack.time, "monotonic", side_effect=[n / 10 for n in range(30)]), mock.patch.object(stack, "clear_record") as clear, mock.patch.object(stack, "_collect") as collect:
+            stack._take_back(Path("unused"), record, stream)
+        return clear, collect, stream.getvalue()
+
+    def test_delayed_kill_is_observed_before_clearing(self):
+        clear, collect, text = self.take_back(stack.GONE)
+        clear.assert_called_once_with(Path("unused"), "publisher")
+        collect.assert_called_once_with(123)
+        self.assertEqual(text, "")
+
+    def test_live_or_unknown_after_the_bound_retains_the_record(self):
+        for final in (stack.LIVE, stack.UNKNOWN):
+            with self.subTest(ownership=final):
+                clear, collect, text = self.take_back(final)
+                clear.assert_not_called()
+                collect.assert_not_called()
+                self.assertIn("record retained", text)
+
+
 class RuntimeBoundary(Fixture):
     """R4. Stopping a supervisor is not evidence that execution finished."""
 

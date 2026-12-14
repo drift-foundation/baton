@@ -315,7 +315,7 @@ def _held_digest(place):
         return None
 
 
-def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, worker_images=None):
+def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, worker_images=None, prior_reader=None):
     """Replace the runtime under `place`'s destination with `distro`."""
     from tools import bootstrap, job_status
 
@@ -383,7 +383,7 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
             except bootstrap.BootstrapRefusal as refusal:
                 raise UpgradeRefusal(str(refusal)) from refusal
             _stopped(Path(document["state"]))
-            batch = policy.prepare(document, place, wanted) if wanted else None
+            batch = policy.prepare(document, place, wanted, prior_reader=prior_reader) if wanted else None
             if batch:
                 policy.validate(document, batch, reader)
             else:

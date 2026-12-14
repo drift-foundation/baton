@@ -72,7 +72,7 @@ def qualify(worker, source, build):
     return dict(evidence, adapter_digest=dep["adapter_digest"])
 
 
-def prepare(document, place, wanted):
+def prepare(document, place, wanted, *, prior_reader=None):
     if any(p.is_symlink() for p in paths(document)):
         raise UpgradeRefusal("worker configuration must be local regular files")
     inputs, deployment = [pool.read_configuration(p) for p in paths(document)]
@@ -82,7 +82,7 @@ def prepare(document, place, wanted):
     if workers != {r["worker"] for r in wanted["workers"]} or workers != {
             w["worker_id"] for w in inputs["workers"] if w["deployment"].get("provider_contract")}:
         raise UpgradeRefusal("select every configured provider worker exactly once")
-    status = prior_status(document, place)
+    status = (prior_reader or prior_status)(document, place)
     check_settled(status, wanted)
     after = images.prepare_workers(deployment, inputs, images.upgrade_stages(document, status), wanted["workers"])
     evidence = {}

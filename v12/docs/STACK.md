@@ -1438,12 +1438,71 @@ configuration untouched, and retires only the stale layout.
 An observed CLI version qualifies the build identity. A Claude build still
 needs a qualified contributor evidence source for its turn to pass attribution.
 
-#### Upgrade the runtime and all provider workers together
+#### Snapshot and forward-only upgrade
 
-When worker instructions, provider arguments or the credential contract change, run the
-new distro's command from outside the stopped instance. Include one row per configured
-provider worker, even when several use the same image. Use the immutable image IDs
-and the v12 source directory used for the replacement images.
+Keep an installation at a stable absolute path. For a new installation, use
+`baton-instances/<name>/instance/`; `<name>` defaults to the operator's login.
+`current` is a convenience link to `instance`, never to a versioned directory.
+Owner commands use the real `instance/instance.json` selector. Existing instances
+stay at their recorded paths: do not move or rename a live installation.
+
+```sh
+NAME=${NAME:-$(id -un)}
+HOME_ROOT="$HOME/baton-instances/$NAME"
+INSTANCE="$HOME_ROOT/instance"
+mkdir -p "$HOME_ROOT/snapshots"
+# At initial installation only, after bootstrap into "$INSTANCE":
+ln -s instance "$HOME_ROOT/current"
+```
+
+The layout is `baton-instances/<name>/{instance/, snapshots/<date>-<version>/,
+current -> instance}`. Version, commit, runtime manifest and file checksums live
+in each snapshot's `snapshot.json`; upgrades replace the runtime inside the same
+instance. These commands replace ad hoc `recovery/release-*/rollout.sh` procedures.
+
+A snapshot is safe while the stack runs:
+
+```sh
+"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json"
+# Retain this absolute path for replay or verification:
+"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" --output "$HOME_ROOT/snapshots/20261213-v12"
+"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" --verify "$HOME_ROOT/snapshots/20261213-v12"
+```
+
+Snapshot uses SQLite online backup for Authority, Run (physical Job), control
+and integration stores, without retaining transactions across stores or file
+operations. Source change counters must remain unchanged over the capture;
+these overlapping stable intervals establish a common cross-store cut. Readers
+and writers may continue during the copy, but a concurrent commit or store
+replacement refuses publication of the entire snapshot. Retry when writers are
+briefly idle; a busy instance may require another attempt. Each output is a standalone SQLite file, including committed WAL
+pages, with no required WAL sidecar. Configuration publication and lifecycle
+changes are excluded during capture. A busy store refuses safely; retry the same
+command after the named contention ends. Incomplete or changed captures are never published
+as a completed snapshot.
+
+The copy includes `deployment.json`, `install-inputs.json`, `bootstrap.json`,
+`instance.json` (including runtime identity), `authority-identity.json`, and every
+credential source registry named in the configuration. Registries must be mode
+0600; their copies retain that mode in a private snapshot directory. The manifest
+records each original path, checksum and mode. Provider credential payloads named
+by a registry are not copied. Workspaces, repository mirrors and logs are excluded
+by default. `--include-data` adds `repo`, `workers`, `deployment-state` and `logs`
+only on a stopped, settled instance, and refuses symlinks in those trees. Retain
+the matching distro separately for disaster recovery. Copy the entire snapshot
+directory offsite with permissions preserved.
+
+For recovery testing on an isolated offline copy, the database files can be
+restored with plain file copy; no SQLite replay or checkpoint is needed. Copy
+configuration to its recorded paths and preserve modes (`cp -p`), including any
+external registry paths listed in the manifest. Never copy old stores over a
+serving or upgraded instance. `snapshot --verify` refuses another instance's
+snapshot, modified bytes, unsafe paths, or changed permissions. It performs no
+restore. Rollback and downgrade are unsupported: repair a broken release forward.
+
+Upgrade uses the **new distro's command**, outside the instance. Include one row
+per configured provider worker in the image plan, even when workers share images.
+The plan uses immutable image IDs and the source used for the replacement images:
 
 ```json
 {"source":"/srv/baton/source/v12","workers":[
@@ -1452,23 +1511,36 @@ and the v12 source directory used for the replacement images.
 ```
 
 ```sh
-"$INSTANCE/distro/baton-v12-stack" stop --instance "$INSTANCE/instance.json"
-/srv/baton/new/distro/baton-v12-stack upgrade-runtime --instance "$INSTANCE/instance.json" --distro /srv/baton/new/distro --worker-images "$PLAN"
-"$INSTANCE/distro/baton-v12-stack" start --instance "$INSTANCE/instance.json"
+NEW=/srv/baton/new/distro
+"$NEW/baton-v12-stack" upgrade --instance "$INSTANCE/instance.json" --distro /srv/baton/new/distro --worker-images "$PLAN" --wait-seconds 600
 ```
 
-The installed runtime verifies the old configuration against its own adapter policy.
-The new runtime checks that all affected workers have settled, validates the complete
-replacement configuration, and qualifies every selected image and CLI. Each image
-computes the digest of its own adapter with networking disabled. All checks happen
-before the runtime swap. The command publishes the worker changes as one pool generation.
-Existing stage choices and prior attempt receipts remain available.
+The command records `upgrade.json`, drains new admissions (or retains an existing
+drain), waits for positive cessation of all attempts, stops the stack, takes a
+snapshot, prepares and verifies required forward store conversions, cuts them
+over, runs `upgrade-runtime` with the worker image selection, starts the stack,
+and verifies unchanged Job/Work/Run identity sets and counts and the new runtime
+identity. The existing runtime/image owner publishes the pool generation once;
+the wrapper never bumps it a second time. Credential registry permissions remain
+unchanged. Image qualification uses the existing engine
+boundary; building images is a separate operator action before upgrade.
 
-Here `/srv/baton/new/distro` is the external replacement distro. After an interruption, rerun the upgrade command from the same external distro with the
-same plan. It recognizes either recorded configuration at each publication step, retires
-stale verifier layouts and records one receipt in `runtime-upgrades.jsonl`. Start after
-the command completes. For a runtime change with the same adapter policy, the existing
-runtime-only command still applies.
+A wait timeout leaves the stack running and admissions drained. Every refusal
+names its reason and a retry command. Retry the **same external distro and image
+plan** after an interruption: committed drain, snapshot, conversion and runtime
+steps replay without duplicate effects. Failed conversion before cutover leaves
+the old stores and runtime usable; the original command can continue after the
+cause is fixed. A repaired forward distro can supersede a failed conversion
+before cutover, retaining its prior journal and snapshot. Once cutover begins,
+finish that recorded upgrade before selecting another release; never restore an
+older snapshot. Unexpected new/deleted identities during the maintenance window
+hold verification for investigation rather than reporting success.
+
+On success, admissions remain drained. The report prints the observed epoch and
+an actionable `manager resume-admissions --instance ... --epoch ...
+--operation-id OWNER-NEW-ID` command. The owner selects a fresh operation ID and
+resumes explicitly. The lower-level `upgrade-runtime` and store conversion
+commands remain available for diagnosis and separately selected maintenance.
 
 ### Add or remove a subscription (worker)
 

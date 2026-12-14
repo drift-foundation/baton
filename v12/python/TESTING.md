@@ -1190,3 +1190,34 @@ through the parallel runner for module coverage; reuse applicable gate evidence.
 Repeated load qualification is accounted separately from this focused gate.
 The namespace regression uses two different full identities with equal display
 prefixes and preserves refusal of repeated private scratch-root reuse.
+
+### Online snapshot and forward upgrade (02V)
+
+`sh v12/python/verify-02V-upgrade.sh` runs on plain `python3 -B`, without a prepared
+host environment or a frozen build. When system packages differ from the lock,
+the gate downloads the five exact hash-locked runtime wheels into disposable
+scratch storage and loads them on that same interpreter (network is needed only
+for this dependency preparation). It selects the maintenance module and focused
+runtime/conversion owner tests through the parallel runner's accounted shards,
+the installed-command refusal/inventory and Work vocabulary modules and the exact direct-helper
+documentation check, plus focused failed-start cleanup regressions. Real SQLite stores and runtime
+publication are exercised with simulated process/engine/provider boundaries.
+`BATON_02V_UPGRADE_SUMMARY` retains the focused ledger and before/after source
+identities. Keep the console log beside them. Affected logical group:
+`tools-pure`. Owner ruling 2026-12-14 supersedes the earlier full-group/scans
+selection: this gate and pre-handoff checks select only focused IDs/modules,
+with at most four parallel workers on plain `python3 -B`. The owner's full
+batch is the integration check. This gate selects no whole group, requires
+no host-prepared environment and builds no frozen distribution.
+
+02V also gives the two finite-recursion subprocess probes in
+`test_boundary_inventory.AdoptedHelperOriginsAreContextual` a 30-second bound:
+their previous two-second bound included importing the inventory under 16-way
+CPU contention. The termination assertions and probe programs are unchanged.
+
+Snapshot regressions require no retained source transaction during filesystem
+or cross-store operations (DESIGN DB-1/DB-4). A concurrent commit or replaced
+source refuses the entire capture; retry obtains a common consistent cut once
+the sources stay stable. This replaces the earlier test's expectation that a
+capture spanning concurrent commits succeeds by retaining cross-store read
+transactions. Successful snapshots still preserve all four stores consistently.

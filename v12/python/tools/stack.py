@@ -670,6 +670,9 @@ def _take_back(root, record, stream):
             _signal(record, signal.SIGKILL)
         except StackRefusal:
             pass
+        deadline = time.monotonic() + 1
+        while ownership(record) == LIVE and time.monotonic() < deadline:
+            time.sleep(0.05)
     held = ownership(record)
     if held != GONE:
         # [C1]: ONLY A POSITIVE `gone` CLEARS A RECORD. This waited on LIVE and
@@ -1546,6 +1549,14 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
     upgrading.add_argument("--distro", required=True,
                            help="the built one-folder runtime to install; run "
                                 "this command from that runtime")
+    backup = commands.add_parser("snapshot", help="consistent online backup of this instance's stores and configuration")
+    backup.add_argument("--output", help="retained snapshot directory directly under ../snapshots")
+    backup.add_argument("--include-data", action="store_true", help="also copy stopped, settled workspaces, mirrors and logs")
+    backup.add_argument("--verify", metavar="SNAPSHOT", help="verify checksums and binding to this instance; never restore")
+    release = commands.add_parser("upgrade", help="drain, stop, snapshot and upgrade forward in place")
+    release.add_argument("--distro", required=True)
+    release.add_argument("--worker-images", help="complete provider worker image selection JSON")
+    release.add_argument("--wait-seconds", type=float, default=600)
     converting = commands.add_parser(
         "job-store",
         help="convert a STOPPED instance's Job store forward, once, from "
@@ -1580,6 +1591,31 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
         job_archive.arguments(surface)
     taken = parser.parse_args(argv)
     environ = os.environ if environ is None else environ
+    if taken.command in ("snapshot", "upgrade"):
+        from tools import instance_maintenance as maintenance
+        from tools import instance as instances, runtime_upgrade
+        from tools.fresh_attempt_ports import BindingRefusal
+        import sqlite3
+        if not taken.instance:
+            command_errors.diagnostic("refused: " + taken.command + " requires --instance; retry with the absolute instance.json", file=stream)
+            return 2
+        try:
+            if taken.command == "upgrade":
+                import math
+                if not math.isfinite(taken.wait_seconds) or taken.wait_seconds < 0:
+                    raise maintenance.MaintenanceRefusal("--wait-seconds must be finite and nonnegative; retry upgrade --wait-seconds 600")
+                return maintenance.upgrade(taken.instance, taken.distro, stream=stream,
+                                           worker_images=taken.worker_images, wait_seconds=taken.wait_seconds)
+            if taken.verify:
+                maintenance.verify_snapshot(taken.instance, taken.verify)
+                print("snapshot verified " + taken.verify, file=stream)
+            else:
+                maintenance.snapshot(taken.instance, stream=stream, output=taken.output, include_data=taken.include_data)
+            return 0
+        except (maintenance.MaintenanceRefusal, instances.InstanceRefusal, StackRefusal,
+                runtime_upgrade.UpgradeRefusal, BindingRefusal, OSError, ValueError, sqlite3.Error) as refusal:
+            command_errors.diagnostic("refused: " + str(refusal) + "; next: retry " + taken.command + " with the original --instance after correcting the named condition", file=stream)
+            return 2
     if taken.command == "upgrade-runtime":
         # BEFORE `instance_settings`: that verifies the INSTALLED runtime is
         # the one running, which is exactly what an upgrade is not, and a

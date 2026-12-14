@@ -57,6 +57,7 @@ _EXPECTED = {
     ('tools.bootstrap', 'BootstrapRefusal'),
     ('tools.job_viewer', 'ViewerRefusal'),
     ('tools.runtime_upgrade', 'UpgradeRefusal'),
+    ('tools.instance_maintenance', 'MaintenanceRefusal'),
     ('tools.job_store_conversion', 'ConversionRefusal'),
     ('tools.worker_visibility', 'VisibilityRefusal'),
     ('tools.user_credentials', 'SourceRefusal'),

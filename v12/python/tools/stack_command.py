@@ -297,6 +297,8 @@ COMMANDS = {
     # W386447: THE OWNER-RUN IN-PLACE RUNTIME UPGRADE of a stopped instance,
     # run from the NEW runtime: `upgrade-runtime --instance X --distro D`.
     "upgrade-runtime": _stack("upgrade-runtime"),
+    "snapshot": _stack("snapshot"),
+    "upgrade": _stack("upgrade"),
     # THE ONE-TIME JOB STORE CONVERSION (schema 16 -> 17) of a stopped
     # instance, run from the NEW runtime before `upgrade-runtime`:
     # `job-store --instance X convert|verify|cutover|show`.

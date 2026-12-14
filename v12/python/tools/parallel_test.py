@@ -90,6 +90,7 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     # network or serial resource.
                     "tests.tools.test_instance",
                     "tests.tools.test_runtime_upgrade",
+                    "tests.tools.test_instance_maintenance",
                     # The one-time Job store conversion (16 -> 17): a stand-in
                     # runtime of ordinary files and real SQLite stores; no
                     # Docker, engine, network or serial resource.

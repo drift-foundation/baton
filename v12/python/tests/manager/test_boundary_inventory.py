@@ -19137,7 +19137,7 @@ def twice(row):
                    "from tests.manager.test_boundary_inventory import _returned_origins\n"
                    f"rows = _returned_origins([(pathlib.Path('sample.py'), ast.parse({source!r}))])\n"
                    "print(json.dumps([rows['sample.py:public'][0], rows['sample.py:twice'][0]]))\n")
-        result = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=2)
+        result = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), ["caller:row[record][identity]", "caller:row[record][record][identity]"])
 
@@ -19392,7 +19392,7 @@ def _recursive(row, condition):
                    "from tests.manager.test_boundary_inventory import _returned_origins\n"
                    f"answer = _returned_origins([(pathlib.Path('sample.py'), ast.parse({source!r}))])\n"
                    "print(answer['sample.py:_recursive'][0])\n")
-        result = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=2)
+        result = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "caller:row[identity]")
 

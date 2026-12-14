@@ -5,6 +5,8 @@
   {"module": "stack", "argv": ["status"]},
   {"module": "stack", "argv": ["repository"]},
   {"module": "stack", "argv": ["upgrade-runtime"]},
+  {"module": "stack", "argv": ["snapshot"]},
+  {"module": "stack", "argv": ["upgrade"]},
   {"module": "stack", "argv": ["job-store", "convert"]},
   {"module": "stack", "argv": ["job-store", "verify"]},
   {"module": "stack", "argv": ["job-store", "cutover"]},
