@@ -531,10 +531,22 @@ def materialized(store, stages=None, *, job_ids=None):
     from . import same_job_recovery
 
     from . import verification_profiles, creation, project_views, manual, main_thread, owner_phase_start, start_withdrawal, owner_settlement, job_archive, manual_takeover, owner_closure, work_dependencies, successful_done
+    from . import projection_cache
     from .read_snapshot import load
+    # 02T: AN UNCHANGED STORE ANSWERS THE RETAINED SNAPSHOT. The mark is read
+    # BEFORE the derivation so a concurrent commit can only over-invalidate.
+    # The retained entry holds only store-event-determined members; the
+    # clock-derived control evaluations are computed on every read, hit or
+    # miss (owner ruling 2026-12-14).
+    held = projection_cache.cached_snapshot(store, stages, job_ids)
+    if held is not None:
+        return held
+    mark = projection_cache.snapshot_mark(store, stages, job_ids)
+    source = store
     store = load(store, job_ids)
     with store.read_snapshot():
-        manual_jobs = manual.snapshot_in(store._connection, store._now())
+        now = store._now()
+        manual_jobs = manual.snapshot_in(store._connection, now)
         selections = {phase["execution_job_id"]: dict(job_id=job["job_id"], phase=phase["phase"], state=phase["state"],
                                                      expired=job["budget"]["expired"], timing=job["budget"]["timing"])
                       for job in manual_jobs for phase in job["phases"]}
@@ -656,7 +668,6 @@ def materialized(store, stages=None, *, job_ids=None):
                     if live is not None else None),
                 "allocations": scheduler.allocation_rows(store, stage_id),
                 "allocation": allocation,
-                "work_dependency_gate": work_dependencies.gate(store, stage["job_id"]),
                 "successful_done": successful_done.receipt_of(store, stage["job_id"]),
                 "design_gate": _design_gate(store, stage)}
         # THE JOBS AND THEIR STAGES, GROUPED FROM THE ONE ROW SET the states
@@ -667,7 +678,7 @@ def materialized(store, stages=None, *, job_ids=None):
         grouped = {job["job_id"]: [] for job in jobs}
         for stage in rows:
             grouped.setdefault(stage["job_id"], []).append(stage)
-        return {"store": store, "closures": {job["job_id"]: owner_closure.receipt_in(store._connection, job["job_id"]) for job in jobs},
+        snapshot = {"store": store, "closures": {job["job_id"]: owner_closure.receipt_in(store._connection, job["job_id"]) for job in jobs},
                 "takeovers": {job["job_id"]: manual_takeover.receipt_of(store, job["job_id"]) for job in jobs},
                 "archives": job_archive.states(store), "legacy_archives": job_archive.legacy_states(store), "jobs": jobs, "stages": rows, "owned": owned, "manual_jobs": manual_jobs,
                 "project_bindings": {job["job_id"]: project_views.binding(store, job["job_id"]) for job in jobs},
@@ -684,17 +695,30 @@ def materialized(store, stages=None, *, job_ids=None):
                 # -- and every derivation below reads it as one thing.
                 "cancellations": cancellation.fences_of(store),
                 "cancellation_targets": cancellation.targets_of(store),
-                # W383217: AND EACH CONTROLLED JOB'S EVALUATION, from this
-                # same read view and this store's own clock: origins,
-                # deadlines, the trusted-clock timing and the first reached
-                # deadline. A pure read; the watermark is advanced only by
-                # the passes and guards that write.
                 "job_origins": {job["job_id"]: job_control.job_origin_in(store._connection, job["job_id"]) for job in jobs},
-                "controls": {job["job_id"]: job_control.evaluate(
-                    store._connection, job["job_id"], store._now())
-                    for job in jobs},
                 "limits": {job["job_id"]: submission.execution_limits_of(
                     store, job["job_id"]) for job in jobs}}
+        projection_cache.retain_snapshot(source, mark, snapshot)
+        # W383217 / 02T (owner ruling 2026-12-14): EACH CONTROLLED JOB'S
+        # EVALUATION -- origins are rows above; deadlines reached, the
+        # trusted-clock timing and rollback evaluation are CLOCK-DERIVED, so
+        # they are computed at every read, against this same read view, and
+        # travel only on the returned copy. The retained entry holds no
+        # clock-derived value, and the trusted-clock watermark is read from
+        # `source` -- the live store -- on this and every later read.
+        return dict(snapshot, controls=projection_cache.evaluated_controls(
+            snapshot, now, source),
+            work_dependency_gates=projection_cache.dependency_gates(snapshot))
+
+
+def _dependency_gate(snapshot, store, job_id):
+    """02T: this Job's Work-dependency gate from the read's one per-Job set;
+    a snapshot composed without it (a caller's own) derives it here."""
+    gates = snapshot.get("work_dependency_gates")
+    if gates is not None and job_id in gates:
+        return gates[job_id]
+    from . import work_dependencies
+    return work_dependencies.gate(store, job_id)
 
 
 def _observing_outside_a_boundary(store, what):
@@ -810,6 +834,15 @@ def stage_states(store, operations, stages=None, snapshot=None):
         # open. Everything it is composed from was materialized above.
         held[stage_id] = dict(
             owned,
+            # 02T: THE ANNOTATED MEMBER IS COPIED, NOT SHARED. The loop below
+            # marks a dispatch reason's staleness IN PLACE, and the snapshot
+            # these entries come from is retained across derivations -- a mark
+            # written into the snapshot's own row would outlive the evidence
+            # it was derived from.
+            deferral=([dict(one) for one in owned["deferral"]]
+                      if owned["deferral"] else owned["deferral"]),
+            # 02T: one Work-dependency gate per Job, derived at read (below).
+            work_dependency_gate=_dependency_gate(snapshot, store, owned["stage"]["job_id"]),
             cancellation=snapshot["cancellations"].get(
                 owned["stage"]["job_id"]),
             cancellation_targets=snapshot["cancellation_targets"].get(
@@ -1312,7 +1345,7 @@ def status(store, operations, *, observed_at, job_ids=None):
         takeover = snapshot["takeovers"].get(job["job_id"])
         job["control_mode"] = "MANUAL" if takeover else "AUTOMATIC"
         from . import work_dependencies
-        job["work_dependencies"] = work_dependencies.gate(store, job["job_id"])
+        job["work_dependencies"] = _dependency_gate(snapshot, store, job["job_id"])
         # 03F: this Run's replacement, when one is reserved: pending, refused
         # (with the recorded refusal), admitted, active or withdrawn, and the
         # owner's next action.

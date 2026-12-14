@@ -36,7 +36,7 @@ def read_status(job_store, *, authority_uuid, incarnation, clock, control_store=
             try:
                 authority = stack.enter_context(Authority.open_readonly(authority_store, expected_authority_uuid=authority_uuid))
                 authority = load_authority(authority)
-                document['admission_control'] = admission_drain.report(jobs, control, authority, instance_id, authority_store=authority_store)
+                document['admission_control'] = admission_drain.report(jobs, control, authority, instance_id, authority_store=authority_store, jobs=document['jobs'])
             except (OSError, Refusal, ContractRefusal) as exc:
                 document['admission_control'] = dict(instance_id=instance_id, unavailable=str(exc))
         return document

@@ -395,7 +395,22 @@ def observation_of(operations, stage, job):
     own read refuses at the next read rather than something this pass can
     miss; and a foreign CLAIM arriving after the proof is compared below at the
     moment it is read, never trusted from an earlier look.
+
+    02T: A SERVING COMPOSITION MAY CARRY AN OBSERVATION CACHE, discovered by
+    name so every other surface keeps its exact behaviour. The cache reuses
+    one QUIESCENT bound observation -- acquired through this very function,
+    binding proof included -- only until the control store's watermark moves;
+    an attempt whose runtime a live process could still advance is re-acquired
+    on every call. See `projection_cache.ObservationCache`.
     """
+    cache = getattr(operations, "observation_cache", None)
+    if cache is None:
+        return _acquired(operations, stage, job)
+    return cache.observed(stage, lambda: _acquired(operations, stage, job))
+
+
+def _acquired(operations, stage, job):
+    """One fresh acquisition: the binding proof, the read, and the bind."""
     check_binding(operations, stage, job)
     return _bound(operations.observe(stage), stage)
 

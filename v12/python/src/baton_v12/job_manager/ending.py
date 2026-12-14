@@ -164,9 +164,11 @@ def _stage_row(store, stage_id, rows=None):
         if found is not None:
             return found
     else:
-        for row in submission.stage_rows(store):
-            if row["stage_id"] == stage_id:
-                return row
+        # 02T: ONE row, read and validated exactly as the whole-table walk
+        # read it; walking every stage per question made this quadratic.
+        found = submission.stage_row(store, stage_id)
+        if found is not None:
+            return found
     _refuse(f"this Job store carries no stage {name_value(stage_id)}; a "
             f"composed ending belongs to a stage this scheduler holds",
             category="refused", code="precondition")

@@ -529,7 +529,11 @@ def _deadline(origin, seconds):
         return None
 
 
-def evaluate(connection, job_id, now, *, stages=None):
+_ROW_WATERMARK = object()
+
+
+def evaluate(connection, job_id, now, *, stages=None,
+             watermark=_ROW_WATERMARK):
     """One Job's control evaluation at `now`, from durable rows only.
 
     PURE: reads this database and writes nothing, so a status read and a
@@ -543,12 +547,23 @@ def evaluate(connection, job_id, now, *, stages=None):
     `now`, the watermark and the origins -- the latest instant this store
     durably knows happened -- so a rollback never un-reaches a deadline and
     never reports less elapsed time than the rows already prove.
+
+    `watermark` is for a caller whose `connection` is DETACHED ROWS of the
+    store it serves (owner ruling 2026-12-14): the sweep's own watermark
+    advance is deliberately discounted from the snapshot cache's event
+    watermark, so a detached copy's `meta` row can sit behind the live
+    store's; such a caller reads the live row itself and passes it here,
+    and the value stands in for this connection's row. The live watermark
+    never moves backwards, so it is never less evidence than the row it
+    replaces. Left unset, the row of `connection` decides, exactly as
+    before.
     """
     control = control_in(connection, job_id)
     if control is None:
         return None
     policy = control["resolved"]
-    watermark = watermark_in(connection)
+    if watermark is _ROW_WATERMARK:
+        watermark = watermark_in(connection)
     job_origin = job_origin_in(connection, job_id)
     stage_rows = stages if stages is not None else [
         row["stage_id"] for row in read_rows(connection, 'stages', columns=('stage_id',), equal=(('job_id', job_id),), order=('ordinal',))]

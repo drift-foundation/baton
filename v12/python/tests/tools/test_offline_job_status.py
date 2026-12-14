@@ -290,6 +290,69 @@ def prepare_fixture():
     # the composition is closed, and process exit releases the serving guard.
 
 
+class AcceptanceShapeStatusRead(test_connected_creation.ConnectedCreationCase):
+    """02T acceptance (owner ruling 2026-12-14): the status bound is measured
+    on the REAL detached status CLI read path -- the exact reader
+    `baton-v12-stack status` composes (`job_status.read` over the installed
+    configuration and stores, opened read-only in a cold process-equivalent:
+    no serving manager, no retained projection) -- never on a warmed
+    in-process projection. SIMULATION LABEL: provider/engine events are the
+    deterministic fake fixture; the instance, installer, configuration,
+    stores, Authority and the whole read path are real.
+    """
+
+    def test_detached_status_read_is_bounded_on_the_acceptance_shape(self):
+        from tests.job_manager import fixtures
+        from tools import bootstrap, job_status
+
+        self.installed(jobs=[])
+        places = bootstrap.layout(self.state)
+        self.session = fixtures.FakeSession()
+        self.jobs = JobStore.open(self.owned["job_store"],
+                                  authority_uuid=self.owned["authority_uuid"],
+                                  incarnation="fixture",
+                                  clock=lambda: fixtures.NOW)
+        self.addCleanup(self.jobs.close)
+        self.acts = fixtures.FakeOperations(self.owned["authority_uuid"])
+        fixtures.acceptance_fixture(self)
+        # The deployment's own act, before any serve: the status readers
+        # construct each worker's observation surface over the recorded group.
+        from baton_v12.worker_manager import configure_workspace_group
+        with ControlStore.open(self.owned["control_store"],
+                               incarnation="fixture",
+                               clock=lambda: fixtures.NOW) as control:
+            configure_workspace_group(control, os.getgid())
+        settings = {
+            "BATON_V12_STAGE_EXECUTION_CONFIG": str(places["configuration"]),
+            "BATON_V12_JOB_STORE": self.owned["job_store"],
+            "BATON_V12_CONTROL_STORE": self.owned["control_store"],
+            "BATON_V12_AUTHORITY_UUID": self.owned["authority_uuid"]}
+        started = time.monotonic()
+        document = job_status.read(settings)
+        elapsed = time.monotonic() - started
+        self.assertEqual(len(document["jobs"]), 50)
+        # NOTHING IS ACTIVE: every stage is durably claimed with no runtime.
+        # (The fixture's frozen results live on the fake control plane the
+        # serving derivations read; the stores alone carry the claims.)
+        self.assertEqual({stage["state"] for job in document["jobs"]
+                          for stage in job["stages"]}, {"claimed"})
+        self.assertEqual(sum(len(job["stages"]) for job in document["jobs"]),
+                         100)
+        self.assertLess(elapsed, 0.5,
+                        "the detached status CLI read on the acceptance "
+                        "shape (~100 Works/50 Jobs, nothing active) must "
+                        "answer in under 0.5 s; measured %.3fs" % elapsed)
+        # EVERY COMMITTED EVENT IS ON THE NEXT READ. The detached path holds
+        # no cache; a Job-store commit after the measured read is in the very
+        # next document.
+        self.session.open_work(fixtures.WORK_A)
+        fixtures.admitted_submit(self.jobs, fixtures.submission(
+            submission_id="one-more", jobs=[fixtures.job("job-one-more")]))
+        after = job_status.read(settings)
+        self.assertIn("job-one-more",
+                      {job["job_id"] for job in after["jobs"]})
+
+
 class ReadOnlyLaunchAdoption(unittest.TestCase):
     def setUp(self):
         from tests.manager import test_exchange

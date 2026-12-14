@@ -549,6 +549,19 @@ def stage_rows(store):
             for record in read_rows(store._connection, 'stages', order=('job_id', 'ordinal')).fetchall()]
 
 
+def stage_row(store, stage_id):
+    """ONE stage's validated row, or None -- read, never accepted.
+
+    02T: readers that prove one stage used to walk `stage_rows` whole, which
+    validated every stage of every Job per question and made a per-stage pass
+    quadratic in the store. Same read boundary, same validation, one row.
+    """
+    boundaries.identity(stage_id, "a stage id")
+    record = read_rows(store._connection, 'stages',
+                       equal=(('stage_id', stage_id),)).fetchone()
+    return None if record is None else _stage_record(store, record)
+
+
 def stages_of(store, job_id):
     boundaries.identity(job_id, "a Job id")
     return [_stage_record(store, record)

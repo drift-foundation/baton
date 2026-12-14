@@ -1,0 +1,415 @@
+"""02T — the projection is regenerated only on new events.
+
+SIMULATION LABEL. Real Job store, the real sweep/status derivations and the
+real change-keyed caches; the provider/engine side is the deterministic
+`FakeOperations` fixture, extended here so that every simulated event also
+moves a real SQLite watermark -- exactly as every production event moves the
+control store's. No live engine or provider is touched.
+
+WHAT IS PROVED:
+
+  * an unchanged store costs ~nothing: across many idle sweeps the retained
+    snapshot is reused, no canonical observation is re-acquired, and the
+    sweep's work does not grow with history;
+  * every event kind invalidates: a submission, an admission, a claim, a
+    canonical offer ending, a runtime attach, an exchange answer, a frozen
+    output and an engine refresh each reach the very next sweep's projection
+    and the very next status document;
+  * a LIVE attempt is never cached: a runtime observed `running` is
+    re-observed on every derivation even when no store changed, because its
+    exchange moves through files no watermark covers;
+  * the retained entry holds NO clock-derived value (owner ruling
+    2026-12-14): `controls` is computed on every read and never retained, a
+    deadline reached between ticks of an unchanged store is reached on the
+    next read, and the trusted-clock watermark is read LIVE from the store
+    on every read -- the sweep's discounted advance is never served from the
+    detached copy's retained row (the reviewer's NOW+1000/NOW+500 rollback
+    reproduction);
+  * the serving inbox tick delivers only where a process can read: a
+    `quiescent` or `destroyed` runtime's launch is not re-adopted, so the
+    idle tick does not grow with finished history, while `running`,
+    `start-requested` and `uncertain` runtimes keep receiving;
+  * the idle-tick acceptance bound holds on the acceptance shape (~100
+    Works/50 Jobs, no activity): the idle tick is bounded and performs no
+    re-derivation at all. The STATUS acceptance bound is measured on the real
+    detached status CLI read path in
+    `tests.tools.test_offline_job_status.AcceptanceShapeStatusRead`, per the
+    same ruling.
+"""
+
+import os
+import sqlite3
+import time
+import unittest
+from uuid import uuid4
+
+from baton_v12.job_manager import projection, projection_cache, status, sweep
+from baton_v12.job_manager.episodes import identities
+
+from tests.job_manager.fixtures import admitted_submit as submit
+
+if __package__:
+    from .fixtures import (NOW, SOON, LATER, FakeOperations, JobManagerCase,
+                           acceptance_fixture, job, stage, submission)
+else:
+    from fixtures import (NOW, SOON, LATER, FakeOperations, JobManagerCase,
+                          acceptance_fixture, job, stage, submission)
+
+
+class _Marked:
+    """A real SQLite watermark the fake moves on every simulated event."""
+
+    def __init__(self, path):
+        self._connection = sqlite3.connect(path, isolation_level=None)
+        self._connection.execute("CREATE TABLE IF NOT EXISTS marks (n)")
+
+    def close(self):
+        self._connection.close()
+
+    def bump(self):
+        self._connection.execute("INSERT INTO marks (n) VALUES (1)")
+
+
+class WatermarkedFake(FakeOperations):
+    """`FakeOperations` whose every configured event moves the watermark.
+
+    In production every provider/engine event is journalled in the control
+    store before a projection can see it; the fake records events in plain
+    dictionaries, so this wrapper moves a real store's watermark beside each
+    one. The observation cache is the production class over that store.
+    """
+
+    def __init__(self, marked):
+        super().__init__()
+        self.marked = marked
+        self.observation_cache = projection_cache.ObservationCache(marked)
+        self.observe_count = 0
+
+    def observe(self, stage):
+        self.observe_count += 1
+        return super().observe(stage)
+
+    def _bumped(self, name, *args, **kwargs):
+        result = getattr(super(), name)(*args, **kwargs)
+        self.marked.bump()
+        return result
+
+    def observed(self, *args, **kwargs):
+        return self._bumped("observed", *args, **kwargs)
+
+    def frozen(self, *args, **kwargs):
+        return self._bumped("frozen", *args, **kwargs)
+
+    def commanded(self, *args, **kwargs):
+        return self._bumped("commanded", *args, **kwargs)
+
+    def canonical_state(self, *args, **kwargs):
+        return self._bumped("canonical_state", *args, **kwargs)
+
+    def starts(self, *args, **kwargs):
+        return self._bumped("starts", *args, **kwargs)
+
+    def refreshed(self, *args, **kwargs):
+        return self._bumped("refreshed", *args, **kwargs)
+
+
+class CacheCase(JobManagerCase):
+
+    def setUp(self):
+        super().setUp()
+        self.jobs = self.store()
+        self.marked = _Marked(os.path.join(self.root, "marks.sqlite3"))
+        self.addCleanup(self.marked.close)
+        self.acts = WatermarkedFake(self.marked)
+
+    def state_of(self, stage_id):
+        held = projection.stage_states(self.jobs, self.acts)
+        return held[stage_id]["state"]
+
+    def status_state(self, stage_id):
+        document = status(self.jobs, self.acts, observed_at=NOW)
+        return {stage["stage_id"]: stage["state"]
+                for one in document["jobs"] for stage in one["stages"]}[
+            stage_id]
+
+
+class EveryEventKindInvalidates(CacheCase):
+    """Each simulated provider/engine event reaches the next tick's reads."""
+
+    def test_lifecycle_events_each_reach_the_next_sweep_and_status(self):
+        gated = job("job-a", stages=[
+            stage("implementation"),
+            stage("review", depends_on=[{"job_id": "job-a",
+                                         "kind": "implementation"}])])
+        # EVENT: a submission. The store moved, so the first derivation sees
+        # the new Job at once.
+        submit(self.jobs, submission(jobs=[gated]))
+        self.assertEqual(self.state_of("job-a/implementation"), "queued")
+        # EVENT: the admission (sweep act; writes this store's receipt).
+        sweep(self.jobs, self.acts, now=NOW)
+        self.assertEqual(self.state_of("job-a/implementation"), "offered")
+        self.assertEqual(self.status_state("job-a/implementation"), "offered")
+        # EVENT: the canonical claim, recorded by the manager (fake journal
+        # plus watermark) and adopted by the next sweep.
+        offer_id, attempt_id = identities(self.jobs.authority_uuid,
+                                          "job-a/implementation", 1)
+        self.acts.committed("claim", offer_id, {"offer_id": offer_id,
+                                                "state": "claimed"})
+        self.acts.observed("job-a/implementation", claimed_by=True)
+        sweep(self.jobs, self.acts, now=NOW)
+        self.assertEqual(self.state_of("job-a/implementation"), "claimed")
+        # EVENT: the runtime attach (engine).
+        self.acts.observed("job-a/implementation", claimed_by=True,
+                           runtime={"attempt_id": attempt_id,
+                                    "runtime_id": "runtime-1",
+                                    "execution_runtime": "running",
+                                    "cleanup": None, "assignment": None})
+        self.assertEqual(self.state_of("job-a/implementation"), "starting")
+        # EVENT: the exchange answer (provider).
+        self.acts.commanded("job-a/implementation", state="answered")
+        self.assertEqual(self.state_of("job-a/implementation"), "answering")
+        # EVENT: the frozen output (provider ending; cleanup settled).
+        self.acts.frozen("job-a/implementation", "completed")
+        self.assertEqual(self.state_of("job-a/implementation"), "completed")
+        self.assertEqual(self.status_state("job-a/implementation"),
+                         "completed")
+        # ...and the dependent gate opens on the very next sweep.
+        report = sweep(self.jobs, self.acts, now=SOON)
+        self.assertIn(("admit", "job-a/review"), self.acts.calls)
+        self.assertEqual(self.state_of("job-a/review"), "offered")
+
+    def test_a_canonical_offer_ending_reaches_the_next_sweep(self):
+        submit(self.jobs, submission(jobs=[job("job-c")]))
+        sweep(self.jobs, self.acts, now=NOW)
+        offer_id, attempt_id = identities(self.jobs.authority_uuid,
+                                          "job-c/implementation", 1)
+        # EVENT: the canonical store ends the offer (a replaceable ending).
+        self.acts.canonical_state(offer_id, attempt_id,
+                                  "abandoned-after-restart")
+        sweep(self.jobs, self.acts, now=SOON)
+        # The ended episode was recorded and replaced on that same tick.
+        from baton_v12.job_manager import episodes
+        history = episodes.episodes_of(self.jobs, "job-c/implementation")
+        self.assertEqual([one["ended_state"] for one in history][:1],
+                         ["abandoned-after-restart"])
+        self.assertEqual(len(history), 2)
+
+    def test_an_engine_refresh_reaches_the_projection(self):
+        submit(self.jobs, submission(jobs=[job("job-d")]))
+        sweep(self.jobs, self.acts, now=NOW)
+        offer_id, attempt_id = identities(self.jobs.authority_uuid,
+                                          "job-d/implementation", 1)
+        self.acts.committed("claim", offer_id, {"offer_id": offer_id,
+                                                "state": "claimed"})
+        self.acts.observed("job-d/implementation", claimed_by=True,
+                           runtime={"attempt_id": attempt_id,
+                                    "runtime_id": "runtime-d",
+                                    "execution_runtime": "running",
+                                    "cleanup": None, "assignment": None})
+        self.acts.commanded("job-d/implementation", state="working")
+        self.assertEqual(self.state_of("job-d/implementation"), "running")
+        # EVENT: the engine reports the runtime gone (fake engine refresh).
+        self.acts.refreshed("job-d/implementation", "quiescent")
+        sweep(self.jobs, self.acts, now=SOON)
+        self.assertEqual(self.state_of("job-d/implementation"), "exceptional")
+
+
+class LiveAttemptsAreNeverCached(CacheCase):
+
+    def test_a_running_attempt_is_reobserved_without_any_store_change(self):
+        submit(self.jobs, submission(jobs=[job("job-e")]))
+        sweep(self.jobs, self.acts, now=NOW)
+        offer_id, attempt_id = identities(self.jobs.authority_uuid,
+                                          "job-e/implementation", 1)
+        self.acts.committed("claim", offer_id, {"offer_id": offer_id,
+                                                "state": "claimed"})
+        self.acts.observed("job-e/implementation", claimed_by=True,
+                           runtime={"attempt_id": attempt_id,
+                                    "runtime_id": "runtime-e",
+                                    "execution_runtime": "running",
+                                    "cleanup": None, "assignment": None})
+        projection.stage_states(self.jobs, self.acts)
+        before = self.acts.observe_count
+        projection.stage_states(self.jobs, self.acts)
+        self.assertGreater(self.acts.observe_count, before,
+                           "a running attempt must be re-observed on every "
+                           "derivation; its exchange moves through files no "
+                           "store watermark covers")
+        # The same attempt, quiescent with a settled cleanup, IS reused.
+        self.acts.frozen("job-e/implementation", "completed")
+        projection.stage_states(self.jobs, self.acts)
+        settled = self.acts.observe_count
+        projection.stage_states(self.jobs, self.acts)
+        self.assertEqual(self.acts.observe_count, settled)
+
+
+class AnEndedRuntimeReadsNoInbox(CacheCase):
+    """02T: the serving inbox tick delivers only where a process can read.
+
+    `StageExecution._inbox_tick` re-adopts an attempt's launch to write inbox
+    pages into its exchange. A `quiescent` or `destroyed` runtime has no
+    process left to fetch them, and re-adopting every finished attempt's
+    launch (manifest digests included) made the idle tick's cost proportional
+    to history rather than to activity. An `uncertain` runtime keeps
+    receiving: a container this manager cannot see may still be reading. The
+    stores and the live episode are real; the allocation and runtime rows are
+    the control store's seam, supplied here directly.
+    """
+
+    def test_only_a_runtime_a_process_can_read_receives_delivery(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from tools import stage_execution
+
+        submit(self.jobs, submission(jobs=[job("job-i")]))
+        sweep(self.jobs, self.acts, now=NOW)
+        worker = mock.Mock()
+        worker._adopted.return_value = None
+        composed = stage_execution.StageExecution(
+            None, authority=None, integration=None,
+            workers=[{"worker_id": "worker-1",
+                      "operations": SimpleNamespace(_worker=worker)}],
+            given={},
+            deployment=SimpleNamespace(jobs=self.jobs, control=object(),
+                                       publication=None,
+                                       integration_profile=None))
+
+        def adoptions(runtime):
+            worker._adopted.reset_mock()
+            with mock.patch.object(stage_execution, "allocation_of",
+                                   return_value={"worker_id": "worker-1"}), \
+                 mock.patch.object(stage_execution, "attempt_runtime_of",
+                                   return_value=runtime):
+                composed._inbox_tick()
+            return worker._adopted.call_count
+
+        def runtime(word):
+            return {"runtime_id": "runtime-1", "execution_runtime": word,
+                    "cleanup": None, "assignment": None}
+
+        for word, delivered in (("running", 1), ("start-requested", 1),
+                                ("uncertain", 1), ("quiescent", 0),
+                                ("destroyed", 0)):
+            with self.subTest(execution_runtime=word):
+                self.assertEqual(adoptions(runtime(word)), delivered)
+        # The prior skips are kept: no runtime row, and no started runtime.
+        self.assertEqual(adoptions(None), 0)
+        self.assertEqual(adoptions(dict(runtime("running"),
+                                        runtime_id=None)), 0)
+
+
+class IdleCostIsProportionalToChange(CacheCase):
+    """The acceptance shape: ~100 Works/50 Jobs, no activity."""
+
+    def test_idle_sweeps_reuse_the_snapshot_and_every_observation(self):
+        acceptance_fixture(self)
+        sweep(self.jobs, self.acts, now=NOW)
+        retained = getattr(self.jobs, "_projection_snapshot_cache")
+        kept = retained["snapshot"]
+        # THE RETAINED ENTRY HOLDS NO CLOCK-DERIVED VALUE (owner ruling
+        # 2026-12-14): the control evaluations are computed per read and
+        # travel only on the returned copy.
+        self.assertNotIn("controls", kept)
+        self.assertNotIn("now", retained)
+        observed = self.acts.observe_count
+        started = time.monotonic()
+        rounds = 20
+        for _ in range(rounds):
+            sweep(self.jobs, self.acts, now=NOW)
+        elapsed = (time.monotonic() - started) / rounds
+        # NO RE-DERIVATION AT ALL: the snapshot object is the retained one and
+        # not one canonical observation was re-acquired across 20 idle ticks.
+        self.assertIs(getattr(self.jobs, "_projection_snapshot_cache")
+                      ["snapshot"], kept)
+        self.assertEqual(self.acts.observe_count, observed)
+        # The acceptance CPU bound, with margin for a loaded CI host: under
+        # 2% of a 5-second tick is 0.1 s; an idle tick that re-derived would
+        # cost this fixture far more than that.
+        self.assertLess(elapsed, 0.1,
+                        "an idle tick must cost ~nothing; measured %.3fs"
+                        % elapsed)
+
+    def test_one_event_updates_status_within_one_tick(self):
+        # The status TIMING acceptance is deliberately not asserted here: a
+        # warmed in-process projection is not the measured surface (owner
+        # ruling 2026-12-14). The bound lives on the real detached status CLI
+        # read path in tests.tools.test_offline_job_status.
+        acceptance_fixture(self)
+        sweep(self.jobs, self.acts, now=NOW)
+        document = status(self.jobs, self.acts, observed_at=NOW)
+        self.assertEqual(len(document["jobs"]), 50)
+        self.assertEqual(
+            {stage["state"] for one in document["jobs"]
+             for stage in one["stages"]}, {"completed"})
+        # ONE NEW EVENT -- a canonical offer expiry -- reaches the next tick.
+        offer_id, attempt_id = identities(self.jobs.authority_uuid,
+                                          "job-007/review", 1)
+        self.acts.canonical_state(offer_id, attempt_id, "expired")
+        sweep(self.jobs, self.acts, now=SOON)
+        after = status(self.jobs, self.acts, observed_at=SOON)
+        held = {stage["stage_id"]: stage for one in after["jobs"]
+                for stage in one["stages"]}
+        self.assertEqual(held["job-007/review"]["episodes"][0]["ended_state"],
+                         "expired")
+
+    def test_a_deadline_is_reached_on_an_unchanged_store(self):
+        """Time-triggered facts are never served stale from the cache."""
+        from tests.job_manager.test_job_control import JOB_SECONDS, at, controlled
+        submit(self.jobs, controlled("job-t"))
+        sweep(self.jobs, self.acts, now=NOW)
+        snapshot = projection.materialized(self.jobs)
+        evaluation = snapshot["controls"]["job-t"]
+        self.assertIsNotNone(evaluation)
+        deadline = evaluation["job"]["deadline_at"]
+        self.assertFalse(evaluation["job"]["reached"])
+        # No store write happens between the two reads; only the clock moves
+        # past the deadline. The cache HIT is proved by the shared retained
+        # members (each read returns its own copy, carrying evaluations the
+        # retained entry never holds), and the evaluation at the later
+        # instant reaches the deadline.
+        self.instants.append(at(JOB_SECONDS + 60))
+        again = projection.materialized(self.jobs)
+        self.assertIsNot(again, snapshot)
+        for member in ("stages", "jobs", "owned", "store"):
+            self.assertIs(again[member], snapshot[member])
+        self.assertNotIn(
+            "controls",
+            getattr(self.jobs, "_projection_snapshot_cache")["snapshot"])
+        self.assertTrue(again["controls"]["job-t"]["job"]["reached"])
+        self.assertFalse(snapshot["controls"]["job-t"]["job"]["reached"])
+
+    def test_a_watermark_advance_is_read_live_on_a_cache_hit(self):
+        """The reviewer's reproduction (owner ruling 2026-12-14): advance
+        the trusted-clock watermark to NOW+1000 with the sweep's own
+        discounted write, then read at NOW+500. The discount keeps the
+        retained snapshot valid while its detached `meta` row still says
+        NOW, so an evaluation against the detached row would call the
+        rolled-back clock trusted; the cached read must instead answer
+        exactly the live evaluation -- `uncertain` against the NOW+1000
+        watermark -- because the watermark is read live on every read."""
+        from baton_v12.job_manager import job_control
+        from tests.job_manager.test_job_control import at, controlled
+        submit(self.jobs, controlled("job-w"))
+        sweep(self.jobs, self.acts, now=NOW)
+        kept = getattr(self.jobs, "_projection_snapshot_cache")["snapshot"]
+        # THE SWEEP'S OWN DISCOUNTED ADVANCE, exactly `manager._control`'s
+        # sequence: the event watermark does not move, so the next read is
+        # a cache HIT over a detached copy whose watermark row is behind.
+        before = self.jobs._connection.total_changes
+        self.assertEqual(job_control.observe(self.jobs, at(1000)), at(1000))
+        projection_cache.note_benign_changes(
+            self.jobs, self.jobs._connection.total_changes - before)
+        self.assertEqual(job_control.watermark_in(kept["store"]._connection),
+                         NOW)
+        self.instants.append(at(500))
+        held = projection.materialized(self.jobs)
+        for member in ("stages", "jobs", "owned", "store"):
+            self.assertIs(held[member], kept[member])
+        live = job_control.evaluate(self.jobs._connection, "job-w", at(500))
+        self.assertEqual(live["timing"], "uncertain")
+        self.assertEqual(live["watermark"], at(1000))
+        self.assertEqual(held["controls"]["job-w"], live)
+
+
+if __name__ == "__main__":
+    unittest.main()

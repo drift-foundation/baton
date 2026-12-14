@@ -72,6 +72,9 @@ ROOT = HERE.parents[1]
 PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     "tests.tools.test_command_refusals",
                     "tests.job_manager.test_status_snapshot",
+                    # 02T: the change-keyed projection caches; deterministic
+                    # fake provider/engine, no daemon or shared resource.
+                    "tests.job_manager.test_projection_cache",
                     "tests.job_manager.test_accepted_offer_retirement",
                     "tests.tools.test_stack",
                     # W183883. The prepared-environment checks: the one command

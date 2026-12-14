@@ -774,3 +774,52 @@ def installed_selector(root, authority_uuid):
         instance.create(places["instance"], instance.emit(root, authority_uuid=authority_uuid,
             identity={"fixture": "simulated runtime"}, runtime=instance.manifest(distro), now=NOW))
     return places["instance"]
+
+
+def acceptance_fixture(case, jobs_count=50):
+    """~100 Works / 50 Jobs, every stage completed, nothing active (02T).
+
+    The acceptance shape of the idle-CPU ruling, over a REAL Job store with
+    the deterministic fake provider/engine: `case` supplies `session`, `jobs`
+    and `acts`. Shared by the projection-cache cases and the detached status
+    CLI read bound.
+    """
+    from baton_v12.job_manager import sweep
+    documents = []
+    for index in range(jobs_count):
+        job_id = "job-%03d" % index
+        work_a = "0000000a-W%d" % (1000 + index * 2)
+        work_b = "0000000a-W%d" % (1001 + index * 2)
+        case.session.open_work(work_a)
+        case.session.open_work(work_b)
+        documents.append(job(job_id, stages=[
+            stage("implementation", work_a),
+            stage("review", work_b,
+                  depends_on=[{"job_id": job_id,
+                               "kind": "implementation"}])]))
+    admitted_submit(case.jobs, submission(submission_id="acceptance-100",
+                                          jobs=documents))
+    sweep(case.jobs, case.acts, now=NOW)
+
+    def completed(kind):
+        """The claimed lifecycle: the claim is a DURABLE Job-store fact a
+        detached read derives without this fake's journal; the frozen result
+        lives on the fake's control plane, so the serving derivations read
+        every stage completed while a detached read of the stores alone reads
+        the claims with no runtime -- either way, nothing is active."""
+        from baton_v12.job_manager.episodes import identities
+        for index in range(jobs_count):
+            stage_id = "job-%03d/%s" % (index, kind)
+            offer_id, attempt_id = identities(case.jobs.authority_uuid,
+                                              stage_id, 1)
+            case.acts.committed("claim", offer_id, {"offer_id": offer_id,
+                                                    "state": "claimed"})
+            case.acts.observed(stage_id, claimed_by=True)
+        sweep(case.jobs, case.acts, now=NOW)
+        for index in range(jobs_count):
+            case.acts.frozen("job-%03d/%s" % (index, kind), "completed")
+        sweep(case.jobs, case.acts, now=NOW)
+
+    completed("implementation")
+    completed("review")
+    return documents

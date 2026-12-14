@@ -5631,6 +5631,11 @@ class StageExecution:
         # W385695 / REC-9: the publication seam, bound here for the same
         # reason -- `manager._publish` discovers it with `getattr`.
         self.recovery_publication = None
+        # 02T: the serving observation cache, bound in `__init__` for
+        # `activity`'s reason -- `observation_of` and the sweep discover it
+        # with `getattr`, and an unbound name would delegate to the pooled
+        # surface. `operations_from` installs one over the live control store.
+        self.observation_cache = None
         self.authority = authority
         self.integration = integration
         self.workers = workers
@@ -5653,6 +5658,9 @@ class StageExecution:
         from baton_v12.authority.read_snapshot import load as load_authority
         from baton_v12.integration.read_snapshot import load as load_integration
         result = copy(self)
+        # 02T: a detached read derives from `Records`, whose rows the live
+        # control store's watermark says nothing about; the copy reads fresh.
+        result.observation_cache = None
         result.pooled = self.pooled.for_snapshot(snapshot)
         integration_stages = [one['stage'] for one in snapshot['owned'].values()
                               if one['stage']['kind'] == 'integration' and one['episode'] is not None]
@@ -5801,6 +5809,15 @@ class StageExecution:
                 continue
             runtime_state = attempt_runtime_of(self.deployment.control, stage["attempt_id"])
             if runtime_state is None or runtime_state["runtime_id"] is None:
+                continue
+            # 02T: AN ENDED RUNTIME READS NO INBOX. Delivery writes into the
+            # attempt's exchange for a live worker process to fetch; a
+            # quiescent or destroyed runtime has nobody to fetch it, and
+            # re-adopting every finished attempt's launch (manifest digests
+            # included) made the idle tick's cost proportional to history
+            # rather than to activity. An `uncertain` runtime keeps receiving:
+            # a container this manager cannot see may still be reading.
+            if runtime_state["execution_runtime"] in ("quiescent", "destroyed"):
                 continue
             try:
                 launched = worker._adopted(stage)
@@ -8193,6 +8210,12 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
 
     composed = StageExecution(None, authority=None, integration=None,
                               workers=[], given=given)
+    # 02T: the serving loop's observation cache, keyed by this control store's
+    # own change watermark. A quiescent attempt's bound observation is reused
+    # until the store changes; a live attempt is re-read on every derivation.
+    from baton_v12.job_manager import projection_cache
+    composed.observation_cache = projection_cache.ObservationCache(
+        control_store)
     try:
         composed.authority = Authority.open(
             given["authority_store"],

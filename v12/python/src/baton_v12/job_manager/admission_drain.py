@@ -863,11 +863,18 @@ def switch_readiness(store, control, authority, instance_id, *, target=None, aut
                 observed_at=observed["observed_at"], job_revision=observed["job_revision"], runtime_revision=observed["runtime_revision"])
 
 
-def report(store, control, authority, instance_id, *, target=None, authority_store=None):
+def report(store, control, authority, instance_id, *, target=None, authority_store=None, jobs=None):
     from . import scheduler, request_acceptance, creation_requests, recovery_admission
     from .projection import status
     from .delegation import Unobserved
-    result = status(store, Unobserved(), observed_at=store._now())
+    # 02T: a composed read that already derived this store's Job documents
+    # hands them in rather than paying a second whole-store derivation; the
+    # standalone report keeps deriving its own, unobserved as before. Nothing
+    # reads the embedded copy -- the composed document's own `jobs` member is
+    # the one every viewer consumes -- so the handed-in documents are not
+    # duplicated into the report's serialization either.
+    result = ({"jobs": jobs} if jobs is not None
+              else status(store, Unobserved(), observed_at=store._now()))
     drain = drain_state(store)
     permits = authority.admission_permits(instance_id)
     pending = request_acceptance.pending(store)
@@ -882,7 +889,8 @@ def report(store, control, authority, instance_id, *, target=None, authority_sto
                 pending_lossless_stops=pending_lossless_stops(store), lossless_stop_answers=_records(store._connection, LOSSLESS_ANSWER),
                 switch=switch_readiness(store, control, authority, instance_id, target=target, authority_store=authority_store),
                 requests=pending, creation_requests=creation_requests.pending(store), recovery_requests=recovery,
-                permits=permits, jobs=result["jobs"],
+                permits=permits,
+                **({} if jobs is not None else {"jobs": result["jobs"]}),
                 workers=[worker_safety(store, control, worker_id) for worker_id in workers])
 
 

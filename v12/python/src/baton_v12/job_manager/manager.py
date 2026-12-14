@@ -894,7 +894,22 @@ def _observe(store, operations, *, attach, admitted_only=False):
 
     Answers how many assertions were applied, so a tick that resynchronized
     can say so rather than leaving it to be inferred from what followed.
+
+    02T: AN UNCHANGED CONTROL STORE IS NOT RE-ATTACHED. What an attach
+    republishes is canonical state read FROM that store, and the republication
+    is level-triggered exactly so that a repeat is harmless -- so once one
+    attach-and-drain has completed at a watermark, repeating it at the SAME
+    watermark publishes the same assertions to the same idempotent handler
+    and can repair nothing. The serving composition's cache keeps that mark;
+    a surface carrying none (every fake, the resume path's first tick in a
+    fresh process) attaches exactly as before.
     """
+    cache = getattr(operations, "observation_cache", None)
+    mark = None
+    if attach and cache is not None:
+        mark = cache.pending_attach()
+        if mark is False:
+            attach = False
     if attach:
         live = _live_episodes(store)
         if admitted_only:
@@ -902,10 +917,13 @@ def _observe(store, operations, *, attach, admitted_only=False):
                     if "admit" in projection.receipts_of(store, episode["stage_id"], episode["episode"])]
         if live or not admitted_only:
             operations.attach([episode["offer_id"] for episode in live])
-    return operations.drain(
+    drained = operations.drain(
         {events.OFFER_STATE_KIND: lambda event: apply_offer_state(store,
                                                                   event)},
         quiescent=(lambda: store._connection.in_transaction,))
+    if attach and cache is not None:
+        cache.attach_performed(mark)
+    return drained
 
 
 def _refresh(store, operations):
@@ -1056,7 +1074,16 @@ def _control(store, operations, now):
     controls = job_control.controls_of(store)
     if not controls:
         return acted
+    # 02T: THE WATERMARK ADVANCE IS ACCOUNTED AS BENIGN for the snapshot
+    # cache. It moves on every tick whose instant moved and changes no fact a
+    # snapshot derives: evaluation reads the LATER of `now` and the watermark,
+    # and on the connection that just wrote it `now` IS the later one. Only
+    # this exact row delta is discounted; every other write still invalidates.
+    before = store._connection.total_changes
     job_control.observe(store, now)
+    from . import projection_cache
+    projection_cache.note_benign_changes(
+        store, store._connection.total_changes - before)
     held = projection.stage_states(store, operations)
     over = {}
     for entry in held.values():
