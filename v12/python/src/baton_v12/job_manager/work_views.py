@@ -17,7 +17,7 @@ def join(document, snapshot, projects, teams):
     for raw in snapshot['works']:
         capture = raw.get('capture') or {}
         nomination = raw.get('nomination') or {}
-        link = (nomination.get('selection') or {}).get('job_id')
+        link = (nomination.get('selection') or {}).get('job_id')  # 03L: the Work row keeps its nominated Run; the current Run is run_selection's
         project = capture.get('project_uuid')
         binding = dict(schema=project_views.SCHEMA, state='unassigned', project_id=None)
         if project:
@@ -104,3 +104,74 @@ def validate(document):
         if work.get('display_id') is not None and not isinstance(work['display_id'], str):
             raise ValueError('unreadable Work display ID')
     project_views.validate(dict(jobs=works))
+
+
+def job_projection(document, store, authority, control=None, recovery=None):
+    """One durable Job row, with Run evidence kept in detail.
+
+    Cross-owner snapshots are observations, not dispatch permission. In
+    particular, missing custody evidence cannot discharge a replacement hold.
+    Historical per-Run archive receipts never hide a Job.
+    """
+    from . import run_replacement, scheduler, review_uncertainty, ending
+    runs = {run['job_id']: run for run in document.get('jobs', [])}
+    from ..contracts import ContractRefusal
+
+    def ending_or_unavailable(stage):
+        # One unreadable ending record is labelled on its own attempt; it
+        # never fails the whole status read.
+        try:
+            return ending.ending_of(store, stage["stage_id"], stage["episode"])
+        except ContractRefusal as exc:  # decode faults arrive as ContractRefusal (boundaries.adopted)
+            return dict(availability='unavailable', reason='ending record unreadable: ' + str(exc))
+    recovery_endings = {stage["attempt_id"]: ending_or_unavailable(stage)
+                        for run in runs.values() for stage in run.get("stages", [])
+                        if store is not None and stage.get("attempt_id") and stage.get("episode")}
+    from ..records import read_rows
+    recovery_outputs = {one['runtime_attempt_id']: one['output'] for one in read_rows(control._connection, 'attempts',
+                        columns=('runtime_attempt_id', 'output'))} if control is not None else {}
+    rows, bound = [], set()
+    uncertainties = review_uncertainty.items_of(store) if store is not None else []
+    for work in document.get('works', []):
+        history = work['run_history']
+        selected, acting = history['selected_job_id'], history['acting_job_id']
+        identities = [entry['job_id'] for entry in history['history']]
+        bound.update(identities)
+        pending = bool(history['history'] and history['history'][-1]['disposition'] == 'replacement-pending')
+        barrier = dict(state='not-pending')
+        if pending:
+            entry = history['history'][-1]['receipt']
+            operation = entry.get('reservation_operation')
+            binding = run_replacement.receipt(store, operation, run_replacement.BIND) if store is not None and operation else None
+            if binding is None or control is None:
+                barrier = dict(state='unavailable', reason='replacement binding or control snapshot unavailable')
+            else:
+                try:
+                    barrier = dict(scheduler.replacement_barrier(store, authority, control, binding), state='observed',
+                                   observed_at=document.get('observed_at'), meaning='recorded evidence; no runtime refresh')
+                except ContractRefusal as exc:  # decode faults arrive as ContractRefusal (boundaries.adopted)
+                    barrier = dict(state='unavailable', reason='replacement evidence unreadable: ' + str(exc))
+        current = runs.get(acting or selected)
+        outcome = work.get('outcome')
+        if history['satisfying_job_id'] and history['done_receipt'] and outcome in (None, 'satisfying'):
+            word = 'DONE'
+        elif work.get('status') == 'closed':
+            word = {'satisfied-elsewhere': 'SATISFIED', 'cancelled': 'CANCELLED', 'rejected': 'REJECTED', 'non-satisfying': 'UNSATISFIED'}.get(outcome)
+            if outcome == 'satisfying' and history['satisfying_job_id'] and history['done_receipt']:
+                word = 'DONE'
+        else:
+            word = 'ACTIVE' if identities else 'PARKED'
+        rows.append(dict(work, job_word=word, outcome_evidence='available' if word else 'unavailable',
+                         selected_run_id=selected, acting_run_id=acting, satisfying_run_id=history['satisfying_job_id'],
+                         runs=[dict(selection=entry, observation=runs.get(entry['job_id'])) for entry in history['history']],
+                         acting_run=current, recovery_endings=recovery_endings, recovery_outputs=recovery_outputs, replacement_barrier=barrier, archived=False, archive_receipt=None,
+                         credential_recovery={stage['attempt_id']: (recovery or {}).get(stage['attempt_id'], dict(availability='unavailable'))
+                                              for stage in (current or {}).get('stages', []) if stage.get('attempt_id')},
+                         review_uncertainty=[item for item in uncertainties if item['job_id'] in identities],
+                         inherited_decisions=[dict(run_id=run_id, decisions=runs[run_id].get('owner_decisions', []),
+                                                   questions=runs[run_id].get('owner_questions', [])) for run_id in identities if run_id in runs],
+                         observation_state='available' if current is not None or not identities else 'unavailable',
+                         observed_at=document.get('observed_at')))
+    return dict(job_projection=dict(state='available', schema='baton.v12.job-projection/1',
+                                    observed_at=document.get('observed_at'), meaning='recorded evidence; no runtime refresh'),
+                job_rows=rows, recovery_endings=recovery_endings, recovery_outputs=recovery_outputs, unbound_runs=[dict(run, diagnostic='unbound historical Run') for key, run in runs.items() if key not in bound])

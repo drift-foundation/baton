@@ -31,15 +31,44 @@ def read_status(job_store, *, authority_uuid, incarnation, clock, control_store=
         document = status(jobs, operations, observed_at=clock())
         if authority_store is None:
             return document
-        document = project_views.catalog(document, authority_store, authority_uuid, jobs)
+        authority = None
+        try:
+            authority = stack.enter_context(Authority.open_readonly(authority_store, expected_authority_uuid=authority_uuid, clock=jobs._now))
+            authority = load_authority(authority)
+        except (OSError, Refusal, ContractRefusal):
+            pass  # The catalog reports the unavailable owner's evidence.
+        recovery = _recovery_evidence(document, control)
+        document = project_views.catalog(document, authority_store, authority_uuid, jobs, control, authority, recovery)
         if instance_id is not None:
             try:
-                authority = stack.enter_context(Authority.open_readonly(authority_store, expected_authority_uuid=authority_uuid))
-                authority = load_authority(authority)
+                if authority is None:
+                    raise Refusal('Authority snapshot unavailable')
                 document['admission_control'] = admission_drain.report(jobs, control, authority, instance_id, authority_store=authority_store, jobs=document['jobs'])
             except (OSError, Refusal, ContractRefusal) as exc:
                 document['admission_control'] = dict(instance_id=instance_id, unavailable=str(exc))
         return document
+
+
+def _recovery_evidence(document, control):
+    """Compose bounded provider-home metadata from the detached selection."""
+    from ..worker_manager import model_attribution, provider_home
+    evidence = {}
+    for run in document.get('jobs', []):
+        for stage in run.get('stages', []):
+            attempt = stage.get('attempt_id')
+            if attempt is None:
+                continue
+            value = dict(availability='unavailable', reason='provider selection unavailable')
+            try:
+                selection = model_attribution.selection_of(control, attempt) if control is not None else None
+                if selection is not None:
+                    delivery = selection['delivery']
+                    value = provider_home.recovery_evidence_of(selection['home_root'], delivery['home_identity'],
+                                                              delivery['contract']['adapter']['credential']['path'])
+            except (ContractRefusal, OSError, ValueError, TypeError, KeyError):
+                pass
+            evidence[attempt] = value
+    return evidence
 
 
 def _read_status(job_store, **kwargs):

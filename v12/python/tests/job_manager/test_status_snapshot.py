@@ -2,7 +2,7 @@
 import contextlib
 import io
 import json
-from unittest import mock
+from unittest import TestCase, mock
 from uuid import UUID as Uuid
 
 from baton_v12.contracts import ContractRefusal
@@ -366,3 +366,205 @@ class LoneSurrogate(fixtures.JobManagerCase):
         from baton_v12.contracts import canonical
         for text, expected in (('', False), ('plain', False), ('a\U0001F600b', False), ('a\ud800b', True), ('\udfff', True), ('x' * 10000 + '\udc00', True)):
             self.assertEqual(canonical._has_lone_surrogate(text), expected, repr(text[-3:]))
+
+
+class SharedJobProjection(TestCase):
+    """S4 uses real stores and the canonical S2/S3 owners; no live engine."""
+
+    def setUp(self):
+        from tests.job_manager.test_run_replacement import Replacement
+        self.case = Replacement('runTest')
+        self.addCleanup(self.case.doCleanups)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.case.setUp()
+
+    def read(self, *, control=True):
+        from baton_v12.job_manager.reading import read_status
+        places = self.case.fixture.owned
+        return read_status(places['job_store'], authority_uuid=self.case.store.authority_uuid,
+                           incarnation='s4-status', clock=self.case.store._now,
+                           authority_store=places['authority_store'],
+                           control_store=places['control_store'] if control else None)
+
+    def row(self, document):
+        return next(row for row in document['job_rows'] if row['work_id'] == self.case.work)
+
+    def test_replacement_keeps_one_row_and_exact_acting_run_without_read_effects(self):
+        from baton_v12.job_manager import admission_drain, run_replacement, scheduler
+        from baton_v12.worker_manager import ControlStore
+        from baton_v12.authority.read_snapshot import load as load_authority
+        from baton_v12.worker_manager.read_snapshot import load as load_control
+        stage = submitted.stages_of(self.case.store, self.case.prior)[0]
+        stage = episodes.attempting(stage, episodes.live_of(self.case.store, stage['stage_id']))
+        intent = admission_drain.begin_effect(self.case.store, stage, 'launch')
+        binding = self.case.accept(self.case.operands())
+        before = list(self.case.store._connection.iterdump())
+        with ControlStore.open_readonly(self.case.fixture.owned['control_store'], incarnation='s4-test', clock=self.case.store._now) as control:
+            live = scheduler.replacement_barrier(self.case.store, self.case.authority, control, binding)
+            detached = read_snapshot.load(self.case.store)
+            recorded = scheduler.replacement_barrier(detached, load_authority(self.case.authority), load_control(control, detached, all_records=True), binding)
+        self.assertEqual(live, recorded)
+        document = self.read()
+        row = self.row(document)
+        self.assertEqual(len([one for one in document['job_rows'] if one['work_id'] == self.case.work]), 1)
+        self.assertEqual(row['selected_run_id'], binding['job_id'])
+        self.assertEqual(row['acting_run_id'], self.case.prior)
+        self.assertEqual(row['acting_run']['job_id'], self.case.prior)
+        self.assertEqual(row['job_word'], 'ACTIVE')
+        self.assertEqual(len(row['runs']), 2)
+        self.assertIn(dict(kind='dispatch intent requires reconciliation', identity=intent['operation_id']), row['replacement_barrier']['holds'])
+        self.assertEqual(row['replacement_barrier']['holds'], live['holds'])
+        self.assertFalse(row['archived'])
+        self.assertEqual(list(self.case.store._connection.iterdump()), before)
+        self.assertIsNone(run_replacement.receipt(self.case.store, binding['operation_id'], scheduler.REPLACEMENT_ACTIVE))
+
+    def test_absent_control_does_not_claim_empty_replacement_barrier(self):
+        self.case.accept(self.case.operands())
+        row = self.row(self.read(control=False))
+        self.assertEqual(row['replacement_barrier']['state'], 'unavailable')
+        self.assertNotIn('holds', row['replacement_barrier'])
+        self.assertEqual(row['acting_run_id'], self.case.prior)
+
+    def test_one_run_and_parked_job_are_distinct_rows(self):
+        document = self.read()
+        row = self.row(document)
+        self.assertEqual(row['selected_run_id'], self.case.prior)
+        self.assertEqual(len(row['runs']), 1)
+        parked = [one for one in document['job_rows'] if not one['runs']]
+        self.assertTrue(parked)
+        self.assertTrue(all(one['job_word'] == 'PARKED' for one in parked))
+        self.assertEqual(document['unbound_runs'], [])
+
+    def test_bound_successor_done_projects_real_receipt_and_satisfying_run(self):
+        from uuid import uuid4
+        from baton_v12.job_manager import scheduler, successful_done
+        from baton_v12.worker_manager import ControlStore
+        binding = self.case.accept(self.case.operands(retained=None))
+        with ControlStore.open(self.case.fixture.owned['control_store'], incarnation='s4-done', clock=self.case.store._now) as control:
+            scheduler.resume_replacements(self.case.store, self.case.authority, control)
+            actor = {key: getattr(self.case.owner, key) for key in ('authority_uuid', 'participant', 'principal', 'uid')}
+            receipt = successful_done.mark(self.case.store, self.case.authority, control, binding['job_id'],
+                operation_id=str(uuid4()), reason='Owner confirms delivery', actor=actor)
+        row = self.row(self.read())
+        self.assertEqual(row['job_word'], 'DONE')
+        self.assertEqual(row['satisfying_run_id'], binding['job_id'])
+        self.assertEqual(row['run_history']['done_receipt'], receipt)
+        self.assertEqual(len(row['runs']), 2)
+        self.assertFalse(row['archived'])
+
+    def test_declared_closures_do_not_invent_done(self):
+        from baton_v12.job_manager import work_views
+        work = self.row(self.read())
+        work = dict(work, status='closed')
+        for outcome, expected in [('satisfied-elsewhere', 'SATISFIED'), ('cancelled', 'CANCELLED'),
+                                  ('rejected', 'REJECTED'), ('non-satisfying', 'UNSATISFIED'), ('satisfying', None), (None, None)]:
+            with self.subTest(outcome=outcome):
+                document = dict(works=[dict(work, outcome=outcome)], jobs=[])
+                row = work_views.job_projection(document, None, None)['job_rows'][0]
+                self.assertEqual(row['job_word'], expected)
+        history = dict(work['run_history'], satisfying_job_id=self.case.prior, done_receipt={'receipt': 'explicit test evidence'})
+        document = dict(works=[dict(work, outcome='satisfying', run_history=history)], jobs=[])
+        self.assertEqual(work_views.job_projection(document, None, None)['job_rows'][0]['job_word'], 'DONE')
+
+
+class RecoveryEvidenceReads(TestCase):
+    """Initialization metadata is observed without touching the mounted home."""
+
+    def setUp(self):
+        from tests.manager import test_provider_home
+        self.case = test_provider_home.FailedInitializationRecovery('runTest')
+        self.addCleanup(self.case.doCleanups)
+        self.case.setUp()
+
+    def evidence(self, path='codex/auth.json'):
+        from baton_v12.worker_manager import provider_home
+        return provider_home.recovery_evidence_of(self.case.mount.root, self.case.mount.identity, path)
+
+    def test_metadata_reader_is_lockless_and_does_not_enter_home(self):
+        from baton_v12.worker_manager import provider_home
+        before = (self.case.state / 'credential.json').read_bytes()
+        original = provider_home._directory
+        visited = []
+        def directory(path, **kw):
+            self.assertEqual(str(path), str(self.case.state))
+            self.assertFalse(kw.get('create'))
+            visited.append(str(path))
+            return original(path, **kw)
+        with mock.patch.object(provider_home, '_directory', directory), \
+             mock.patch.object(provider_home.fcntl, 'flock', side_effect=AssertionError('read must not lock')), \
+             mock.patch.object(provider_home, '_home_snapshot', side_effect=AssertionError('read must not walk home')), \
+             mock.patch.object(provider_home, '_write', side_effect=AssertionError('read must not write')):
+            evidence = self.evidence()
+        self.assertEqual(evidence, dict(availability='available', state='initializing',
+            receipt_id=self.case.original['receipt_id'], path='codex/auth.json'))
+        self.assertEqual(visited, [str(self.case.state)])
+        self.assertEqual((self.case.state / 'credential.json').read_bytes(), before)
+
+    def test_missing_malformed_private_and_mismatched_records_are_unavailable(self):
+        from baton_v12.worker_manager import provider_home
+        path = self.case.state / 'credential.json'
+        self.assertEqual(self.evidence('other/auth.json')['availability'], 'unavailable')
+        original = path.read_bytes()
+        for payload in (b'null', b'{}', b'[]', b'{broken'):
+            path.write_bytes(payload)
+            value = self.evidence()
+            self.assertEqual(value['availability'], 'unavailable')
+            self.assertNotIn('receipt_id', value)
+        path.write_bytes(original)
+        path.chmod(0o644)
+        self.assertEqual(self.evidence()['availability'], 'unavailable')
+        path.unlink()
+        self.assertEqual(self.evidence()['availability'], 'unavailable')
+        self.assertEqual(provider_home.recovery_evidence_of(None, {}, None)['availability'], 'unavailable')
+
+    def test_detached_selection_composes_only_bounded_metadata(self):
+        from baton_v12.job_manager.reading import _recovery_evidence
+        from baton_v12.worker_manager.read_snapshot import load
+        from types import SimpleNamespace
+        control = load(self.case.control, SimpleNamespace(), all_records=True)
+        document = dict(jobs=[dict(stages=[dict(attempt_id=self.case.kw['attempt_id'])])])
+        self.assertEqual(_recovery_evidence(document, control)[self.case.kw['attempt_id']], self.evidence())
+        self.assertEqual(_recovery_evidence(document, None)[self.case.kw['attempt_id']]['availability'], 'unavailable')
+
+    def test_displayed_credential_command_withdraws_fenced_initialization(self):
+        import shlex
+        from tools import job_observation, stack_command
+        self.case.fence()
+        attempt = self.case.kw['attempt_id']
+        stage = dict(stage_id='synthetic-job/implementation', kind='implementation', attempt_id=attempt,
+                     state='exceptional', runtime={}, allocation={})
+        actions = job_observation.recovery_actions(dict(credential_recovery={attempt: self.evidence()}),
+            dict(job_id='synthetic-job', stages=[stage]), [])
+        [action] = actions
+        self.assertNotIn('fresh-attempt', action['command'])
+        operands = {'<control-store>': self.case.case.path, '<owner-decision-id>': self.case.args['decision_id']}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(stack_command.main([str(operands.get(word, word)) for word in shlex.split(action['command'])]), 0)
+        result = json.loads(out.getvalue())
+        self.assertEqual(result['receipt_id'], self.case.args['receipt_id'])
+        self.assertFalse(result['automatic_retry'])
+        self.assertEqual(self.evidence()['state'], 'withdrawn')
+
+    def test_withdrawn_metadata_keeps_exact_receipt_and_decision(self):
+        from tools import credential_recovery
+        self.case.fence()
+        result = credential_recovery.withdraw(self.case.control, attempt_id=self.case.kw['attempt_id'], **self.case.args)
+        self.assertFalse(result['automatic_retry'])
+        value = self.evidence()
+        self.assertEqual(value['state'], 'withdrawn')
+        self.assertEqual(value['receipt_id'], self.case.args['receipt_id'])
+        self.assertEqual(value['decision_id'], self.case.args['decision_id'])
+
+
+class DetachedReviewUncertainty(fixtures.JobManagerCase):
+    def test_live_and_detached_items_keep_commit_order_and_original_bytes(self):
+        from baton_v12.job_manager import review_uncertainty
+        store = self.store()
+        for name in ('z-first', 'a-second'):
+            record = dict(job_id='example', state='held-for-owner', evidence=dict(attempt_id=name))
+            store.transact(name, review_uncertainty.KIND, job_signature(review_uncertainty.KIND, record), lambda connection, record=record: record)
+        before = list(store._connection.iterdump())
+        self.assertEqual(review_uncertainty.items_of(read_snapshot.load(store)), review_uncertainty.items_of(store))
+        self.assertEqual([row['evidence']['attempt_id'] for row in review_uncertainty.items_of(read_snapshot.load(store))], ['z-first', 'a-second'])
+        self.assertEqual(before, list(store._connection.iterdump()))

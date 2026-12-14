@@ -41,13 +41,14 @@ def binding(store, job_id):
                 receipt=receipt, names_source="admission receipt")
 
 
-def catalog(document, path, authority_uuid, jobs=None):
+def catalog(document, path, authority_uuid, jobs=None, control=None, authority=None, recovery=None):
     """Enrich names and include empty projects, without changing admission facts."""
     from baton_v12.authority import Authority, Refusal
     import sqlite3
+    from contextlib import nullcontext
     result = dict(document)
     try:
-        with Authority.open_readonly(path, expected_authority_uuid=authority_uuid, clock=jobs._now if jobs is not None else None) as authority:
+        with (nullcontext(authority) if authority is not None else Authority.open_readonly(path, expected_authority_uuid=authority_uuid, clock=jobs._now if jobs is not None else None)) as authority:
             from ..authority.read_snapshot import load
             authority = load(authority)
             if jobs is not None:
@@ -59,10 +60,13 @@ def catalog(document, path, authority_uuid, jobs=None):
                 for work in work_snapshot["works"]:
                     if work.get("capture"):
                         work["dependency_view"] = work_dependencies.evaluate(jobs, authority, work["work_id"])
+            for work in work_snapshot["works"]:
+                work["run_history"] = authority.job_runs(work["work_id"])
             projects = authority.catalog_projects()
             teams = {row["team_uuid"]: row["display_name"] for row in authority.catalog_teams()}
         from . import work_views
         result.update(work_views.join(document, work_snapshot, projects, teams))
+        result.update(work_views.job_projection(result, jobs, authority, control, recovery))
         result["project_catalog"] = dict(state="available", projects=projects)
         indexed = {row["project_uuid"]: row for row in projects}
         result["jobs"] = []
@@ -78,6 +82,9 @@ def catalog(document, path, authority_uuid, jobs=None):
     except (Refusal, OSError, ValueError, sqlite3.Error) as exc:
         result["work_read"] = dict(schema="baton.v12.work-read/1", state="unavailable", reason=str(exc))
         result["works"] = []
+        result["job_projection"] = dict(state="unavailable", reason=str(exc))
+        result["job_rows"] = []
+        result["unbound_runs"] = []
         result["project_catalog"] = dict(state="unavailable", reason=str(exc))
         result["jobs"] = [dict(job, project_binding=dict(job["project_binding"], state="unavailable", reason="catalog unavailable"))
                           if (job.get("project_binding") or {}).get("state") == "bound" else job for job in document["jobs"]]
@@ -108,6 +115,9 @@ def select(document, project=None):
     selected = dict(document, jobs=[job for job in jobs if matches(job)], project_filter=project, project_filter_unavailable=max(unavailable, document.get("project_filter_unavailable", 0)))
     if "works" in document:
         selected["works"] = [work for work in document["works"] if matches(work)]
+    for key in ('job_rows', 'unbound_runs'):
+        if key in document:
+            selected[key] = [row for row in document[key] if matches(row)]
     return selected
 
 

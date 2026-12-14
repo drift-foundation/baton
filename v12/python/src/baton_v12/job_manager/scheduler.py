@@ -1677,9 +1677,9 @@ def replacement_barrier(store, authority, control, binding, *, integration_accou
     for offer in admission_drain._unsettled_offers(control, runtimes):
         if offer['work_id'] == work_id and offer['authority_uuid'] == store.authority_uuid:
             hold('offer requires settlement', offer['offer_id'])
-    for line in control._connection.execute('SELECT line_id FROM review_lines WHERE authority_uuid=? AND work_id=?', (store.authority_uuid, work_id)):
+    for line in read_rows(control._connection, 'review_lines', columns=('line_id',), equal=(('authority_uuid', store.authority_uuid), ('work_id', work_id))):
         for table, key in (('line_writers', 'writer_id'), ('review_attachments', 'attachment_id')):
-            for active in control._connection.execute('SELECT ' + key + ', runtime_attempt_id FROM ' + table + " WHERE line_id=? AND state='active'", (line['line_id'],)):
+            for active in read_rows(control._connection, table, columns=(key, 'runtime_attempt_id'), equal=(('line_id', line['line_id']), ('state', 'active'))):
                 hold('custody resource requires release', active[0])
                 holds[-1]['attempt_id'] = active[1]  # 03U: the attempt that holds it, for the refusal
     work = authority.project_work(work_id)

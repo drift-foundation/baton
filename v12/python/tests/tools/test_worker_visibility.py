@@ -308,8 +308,8 @@ class TheProducerShapeIsWhatThisViewWasBuiltAgainst(VisibilityCase):
         document = self.document()
         runtime = document["jobs"][0]["stages"][0]["runtime"]
         self.assertEqual(sorted(runtime),
-                         ["activity", "assignment", "execution_runtime",
-                          "runtime_id"])
+                         ["activity", "assignment", "cleanup", "execution_runtime",
+                          "runtime_id"])  # S4: outstanding cleanup is shown (DESIGN.md 1513, 2324)
         self.assertNotIn("attempt_id", runtime)
         self.assertEqual(runtime["activity"]["attempt_id"], attempt_id)
 

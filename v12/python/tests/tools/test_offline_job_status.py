@@ -441,3 +441,681 @@ class MissingStatusStores(unittest.TestCase):
 
 
 from tests.job_manager.fixtures import admitted_manual
+
+
+class SharedJobDisplay(unittest.TestCase):
+    """S4 display contract; synthetic observations are not recovery proofs."""
+
+    def document(self):
+        from tests.tools import test_job_observation
+        document = test_job_observation.document()
+        run = dict(document['jobs'][0], activity_word='CODING')
+        document['jobs'] = [run]
+        document['job_rows'] = [dict(work_id='stable-work', display_id='00H', job_word='ACTIVE',
+                                     selected_run_id=run['job_id'], acting_run_id=run['job_id'],
+                                     acting_run=run, observation_state='available')]
+        return document, run, run['stages'][0]
+
+    def view(self, document, **kwargs):
+        return job_observation.project_jobs(document, **kwargs)['job_rows'][0]
+
+    def test_activity_and_review_words_do_not_include_run_or_attempt_numbers(self):
+        document, run, stage = self.document()
+        row = self.view(document)
+        self.assertEqual((row['job_word'], row['run_word']), ('ACTIVE', 'CODING'))
+        stage['kind'] = 'review'
+        self.assertEqual(self.view(document)['run_word'], 'REVIEW')
+        stage['kind'] = 'research'
+        run.pop('activity_word')
+        self.assertEqual(self.view(document)['run_word'], 'WORKING')
+
+    def test_stale_and_absent_running_evidence_are_uncertain_without_mutating_input(self):
+        import copy
+        from tests.tools import test_job_observation
+        document, run, stage = self.document()
+        before = copy.deepcopy(document)
+        row = self.view(document, now=test_job_observation.EPOCH + 60)
+        self.assertEqual((row['run_word'], row['evidence_state']), ('UNCERTAIN', 'stale'))
+        self.assertEqual(document, before)
+        stage['runtime'] = None
+        self.assertEqual(self.view(document)['run_word'], 'UNCERTAIN')
+        document['job_rows'][0]['acting_run'] = None
+        self.assertEqual(self.view(document)['evidence_state'], 'unavailable')
+
+    def test_closed_job_words_ignore_stale_or_failed_run_evidence(self):
+        document, run, stage = self.document()
+        stage['state'] = 'exceptional'
+        for word in ('PARKED', 'DONE', 'SATISFIED', 'CANCELLED', 'REJECTED', 'UNSATISFIED'):
+            with self.subTest(word=word):
+                document['job_rows'][0]['job_word'] = word
+                row = self.view(document, now=0)
+                self.assertEqual(row['job_word'], word)
+                self.assertIsNone(row['run_word'])
+                self.assertEqual(row['next_actions'], [])
+
+    def test_decision_has_exactly_three_owner_choices_and_never_fresh_attempt(self):
+        document, run, stage = self.document()
+        stage['state'] = 'awaiting-answer'
+        row = self.view(document)
+        self.assertEqual(row['run_word'], 'DECISION')
+        self.assertEqual([action['choice'] for action in row['next_actions']], ['answer', 'success', 'failed'])
+        self.assertIn('start-phase --instance <instance> --job job-a --phase implementation --operation <uuid> --body <answer>', row['next_actions'][0]['command'])
+        self.assertNotIn('fresh-attempt', json.dumps(row))
+
+    def test_pending_cancellation_and_ready_are_separate_from_job_closure(self):
+        document, run, stage = self.document()
+        run['cancellation'] = dict(shutdown='pending')
+        self.assertEqual(self.view(document)['run_word'], 'STOPPING')
+        run.pop('cancellation')
+        stage['state'] = 'completed'
+        self.assertEqual(self.view(document)['run_word'], 'READY')
+        self.assertEqual(self.view(document)['job_word'], 'ACTIVE')
+
+    def test_project_selection_filters_shared_rows_and_unbound_diagnostics(self):
+        document, run, stage = self.document()
+        bound = dict(schema=project_views.SCHEMA, state='bound', project_id='p', team_id='t')
+        run['project_binding'] = bound
+        document['job_rows'][0]['project_binding'] = bound
+        document['job_rows'].append(dict(work_id='other', project_binding=dict(bound, project_id='q')))
+        document['unbound_runs'] = [dict(job_id='historical', project_binding=dict(schema=project_views.SCHEMA, state='unassigned', project_id=None))]
+        selected = project_views.select(document, 'p')
+        self.assertEqual([one['work_id'] for one in selected['job_rows']], ['stable-work'])
+        self.assertEqual(selected['unbound_runs'], [])
+
+    def test_settlement_predicate_uses_custody_facts_not_ending_text(self):
+        document, run, stage = self.document()
+        stage['state'] = 'awaiting-answer'
+        stage['allocation'] = dict(allocation_state='released')
+        for execution, cleanup, pending in (('destroyed', 'retained', False), ('quiescent', 'complete', False),
+                                             ('not-started', 'pending', False), ('quiescent', 'pending', True)):
+            with self.subTest(execution=execution, cleanup=cleanup):
+                stage['runtime'].update(execution_runtime=execution, cleanup=cleanup)
+                command = self.view(document)['next_actions'][1]['command']
+                self.assertEqual(command.startswith('manager settle-attempt '), pending)
+        stage['runtime'].update(execution_runtime='destroyed', cleanup='retained')
+        stage['allocation']['allocation_state'] = 'reserved'
+        self.assertTrue(self.view(document)['next_actions'][1]['command'].startswith('manager settle-attempt '))
+
+
+class DecisionCommandAdmission(unittest.TestCase):
+    """Installed commands and real custody owners; engine/provider are simulated."""
+
+    def setUp(self):
+        from tests.tools import test_owner_phase_start
+        from tests.tools import test_native_handoffs
+        from baton_v12.authority import Authority
+        self.case = test_owner_phase_start.OwnerPhaseStart()
+        self.addCleanup(self.case.doCleanups)
+        self.case.setUp()
+        with Authority.open(self.case.authority_path) as authority:
+            authority.grant_capability(test_native_handoffs.OWNER, 'close', scope=authority.project_work(self.case.work)['scope'])
+
+    def view(self):
+        from tools import job_status
+        document = job_status.read(instance.settings(instance.read(self.case.places['instance'])))
+        run = next(one for one in document['jobs'] if one['job_id'] == self.case.JOB_ID)
+        # The legacy fixture is intentionally unbound. Exercise the shared Run
+        # interpretation without inventing an Authority selection receipt.
+        return job_observation.shared_job_view(document, dict(job_word='ACTIVE', acting_run=run, observation_state='available', recovery_endings=document.get('recovery_endings', {}), recovery_outputs=document.get('recovery_outputs', {})))
+
+    def command(self, command):
+        import shlex
+        from uuid import uuid4
+        from contextlib import redirect_stdout
+        from tools import stack_command, job_manager
+        from tests.job_manager import fixtures
+        operands = shlex.split(command)
+        replacements = {'<instance>': self.case.places['instance'], '<uuid>': str(uuid4()),
+                        '<text>': 'Owner reviewed retained result', '<answer>': 'Continue the retained work',
+                        '<stable-operation-id>': str(uuid4()), **getattr(self, 'operands', {})}
+        operands = [replacements.get(word, word) for word in operands]
+        out = io.StringIO()
+        stack_main = stack.main
+        with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), redirect_stdout(out), \
+             mock.patch.object(stack, 'main', side_effect=lambda argv: stack_main(argv, stream=out)):
+            self.assertEqual(stack_command.main(operands), 0)
+        return json.loads(out.getvalue())
+
+    def test_one_unreadable_ending_record_does_not_fail_the_status_read(self):
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import ending
+        from tools import job_status
+        attempt = self.case.stopped_field()
+        import sys
+        real = ending.ending_of
+        def faulty(*args):
+            # Only the shared Job projection's read is faulted.
+            frame = sys._getframe(1)
+            while frame is not None and frame.f_code.co_name != 'ending_or_unavailable':
+                frame = frame.f_back
+            if frame is not None:
+                raise ContractRefusal('refused', 'precondition', 'invalid half-record')
+            return real(*args)
+        with mock.patch.object(ending, 'ending_of', side_effect=faulty):
+            document = job_status.read(instance.settings(instance.read(self.case.places['instance'])))
+        self.assertNotIn('unavailable', document['job_projection'].get('state'))
+        self.assertEqual(document['recovery_endings'][attempt]['availability'], 'unavailable')
+        self.assertIn('invalid half-record', document['recovery_endings'][attempt]['reason'])
+        self.assertIn(self.case.JOB_ID, [run['job_id'] for run in document['jobs']])
+        run = next(one for one in document['jobs'] if one['job_id'] == self.case.JOB_ID)
+        row = job_observation.shared_job_view(document, dict(job_word='ACTIVE', acting_run=run, observation_state='available',
+                                              recovery_endings=document['recovery_endings'], recovery_outputs=document.get('recovery_outputs', {})))
+        # Every faulted attempt gets inspection; none is treated as "no ending".
+        inspect = {action['phase']: action for action in row['next_actions'] if action.get('choice') == 'inspect'}
+        faulted = {stage['stage_id'] for stage in run['stages'] if stage.get('attempt_id') in document['recovery_endings']}
+        self.assertEqual(set(inspect), faulted, row['next_actions'])
+        self.assertIn('Ending record unavailable', inspect[next(iter(faulted))]['reason'])
+        self.assertFalse([action for action in row['next_actions'] if attempt in action['command']], row['next_actions'])
+
+    def test_held_success_settles_before_mark_done(self):
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import scheduler, successful_done
+        from baton_v12.worker_manager import attempts
+        attempt = self.case.stopped_field()
+        row = self.view()
+        self.assertEqual(row['run_word'], 'DECISION')
+        self.assertEqual([one['choice'] for one in row['next_actions']], ['answer', 'success', 'failed'])
+        commands = row['next_actions'][1]['command'].split('; ')
+        self.assertEqual(len(commands), 2)
+        self.assertTrue(commands[0].startswith('manager settle-attempt '))
+        self.assertTrue(row['next_actions'][0]['command'].startswith(commands[0]))
+        # Admission evidence, not a defect: custody must be settled first.
+        with self.assertRaisesRegex(ContractRefusal, 'mark-done requires settled runtime and cleanup'):
+            self.command(commands[1])
+        self.command(commands[0])
+        runtime = attempts.attempt_runtime_of(self.case.control, attempt)
+        self.assertEqual((runtime['execution_runtime'], runtime['cleanup']), ('destroyed', 'retained'))
+        self.assertEqual(scheduler.allocation_of(self.case.job, attempt)['allocation_state'], 'released')
+        self.command(commands[1])
+        self.assertEqual(successful_done.receipt_of(self.case.job, self.case.JOB_ID)['kind'], 'owner-marked')
+        from tools import job_status
+        document = job_status.read(instance.settings(instance.read(self.case.places['instance'])))
+        run = next(one for one in document['jobs'] if one['job_id'] == self.case.JOB_ID)
+        self.assertEqual(job_observation.job_view(document, run)['headline'], 'DONE')
+
+    def test_settled_decision_success_is_bare_and_admitted(self):
+        attempt = self.case.stopped_field()
+        self.case.settle_exact(attempt)
+        actions = self.view()['next_actions']
+        self.assertEqual([one['choice'] for one in actions], ['answer', 'success', 'failed'])
+        self.assertTrue(all('; ' not in one['command'] for one in actions))
+        self.command(actions[1]['command'])
+
+    def test_held_answer_settles_then_admits_same_run_retry(self):
+        attempt = self.case.stopped_field()
+        commands = self.view()['next_actions'][0]['command'].split('; ')
+        self.assertEqual(len(commands), 2)
+        self.command(commands[0])
+        selected = self.command(commands[1])
+        self.assertNotEqual(selected['attempt_id'], attempt)
+
+    def test_settled_decision_answer_is_bare_and_admitted(self):
+        attempt = self.case.stopped_field()
+        self.case.settle_exact(attempt)
+        command = self.view()['next_actions'][0]['command']
+        self.assertNotIn('; ', command)
+        self.assertNotEqual(self.command(command)['attempt_id'], attempt)
+
+    def test_held_failed_choice_admits_cancellation(self):
+        self.case.stopped_field()
+        command = self.view()['next_actions'][2]['command']
+        self.assertNotIn('; ', command)
+        self.command(command)
+        from baton_v12.job_manager import cancellation
+        self.assertIsNotNone(cancellation.requests_of(self.case.job).get(self.case.JOB_ID))
+
+    def test_settled_failed_choice_admits_cancellation(self):
+        attempt = self.case.stopped_field()
+        self.case.settle_exact(attempt)
+        self.command(self.view()['next_actions'][2]['command'])
+
+    def unable(self, commits):
+        import claude_agent
+        import subprocess
+        from baton_v12.job_manager import sweep
+        from tests.job_manager import fixtures
+        self.case.reconnect()
+        self.case.drive(self.case.job, self.case.ops, 'implementation', 'waiting')
+        attempt = self.case.only_attempt(self.case.ops, 'implementation')
+        original = self.case.write_provider_response
+        def response(cwd, edits):
+            original(cwd, edits)
+            if commits:
+                Path(cwd, 'harness.py').write_text("print('partial committed work')\n")
+                for args in (['add', 'harness.py'], ['-c', 'user.name=fixture', '-c', 'user.email=fixture@invalid',
+                             '-c', 'commit.gpgsign=false', 'commit', '--quiet', '--no-verify', '-m', 'partial work']):
+                    subprocess.run(['git', '-C', cwd, *args], check=True, capture_output=True)
+            channel = claude_agent.worker_response
+            path = Path(channel.ROOT, channel.NAME)
+            document = json.loads(path.read_text())
+            document.update(outcome='unable', body=dict(category='other', reason='Need owner guidance', step='fixture', test_ids=[]))
+            path.write_text(json.dumps(document))
+        with mock.patch.object(self.case, 'write_provider_response', side_effect=response):
+            self.case.turn(self.case.control, 'implementation', attempt, self.case.mounted(self.case.ops, 'implementation', attempt))
+        for _ in range(12):
+            sweep(self.case.job, self.case.ops, now=fixtures.NOW)
+        self.case.ops.close()
+        return attempt
+
+    def unable_choice(self, commits, choice):
+        attempt = self.unable(commits)
+        row = self.view()
+        actions = row['next_actions']
+        self.assertEqual([one['choice'] for one in actions], ['answer', 'success', 'failed'])
+        self.assertIn('worker declared unable: other:', json.dumps(row['causes']))
+        for command in actions[choice]['command'].split('; '):
+            result = self.command(command)
+        if choice == 0:
+            self.assertNotEqual(result['attempt_id'], attempt)
+
+    def test_unable_with_commits_answer_recovers_same_run(self):
+        self.unable_choice(True, 0)
+
+    def test_unable_with_commits_success_is_admitted(self):
+        self.unable_choice(True, 1)
+
+    def test_unable_with_commits_failed_is_admitted(self):
+        self.unable_choice(True, 2)
+
+    def test_unable_without_commits_answer_recovers_same_run(self):
+        self.unable_choice(False, 0)
+
+    def test_unable_without_commits_success_is_admitted(self):
+        self.unable_choice(False, 1)
+
+    def test_unable_without_commits_failed_is_admitted(self):
+        self.unable_choice(False, 2)
+
+    def test_verification_failure_settlement_and_retry_preserve_recovery_input(self):
+        old, attempt, line = self.case.failed_after_checkpoint()
+        row = self.view()
+        [action] = row['next_actions']
+        self.assertIn('verification-failed', action['reason'])
+        self.assertIn('verification exited 7', json.dumps(row['causes']))
+        commands = action['command'].split('; ')
+        self.assertEqual(len(commands), 2)
+        self.command(commands[0])
+        selected = self.command(commands[1])
+        self.assertEqual(selected['recovery_input']['failure']['attempt_id'], attempt)
+
+    def yielded(self, kind):
+        from tests.tools import test_native_handoffs as native
+        self.case.reconnect()
+        self.case.drive(self.case.job, self.case.ops, 'implementation', 'waiting')
+        attempt = self.case.only_attempt(self.case.ops, 'implementation')
+        self.assertEqual(self.case.turn(self.case.control, 'implementation', attempt,
+            self.case.mounted(self.case.ops, 'implementation', attempt),
+            edits={'harness.py': "print('partial work')\n", 'handoff/request.json': json.dumps(dict(native.REQUEST, kind=kind))}), 0)
+        self.case.drive(self.case.job, self.case.ops, 'implementation', 'awaiting-answer')
+        self.case.ops.close()
+        return attempt
+
+    def test_question_answer_choice_is_admitted(self):
+        attempt = self.yielded('clarification-request')
+        actions = self.view()['next_actions']
+        self.assertEqual([one['choice'] for one in actions], ['answer', 'success', 'failed'])
+        for command in actions[0]['command'].split('; '):
+            result = self.command(command)
+        self.assertNotEqual(result['attempt_id'], attempt)
+
+    def test_question_success_choice_is_admitted(self):
+        self.yielded('clarification-request')
+        for command in self.view()['next_actions'][1]['command'].split('; '):
+            self.command(command)
+
+    def test_question_failed_choice_is_admitted(self):
+        self.yielded('clarification-request')
+        self.command(self.view()['next_actions'][2]['command'])
+
+    def test_finding_answer_choice_is_admitted(self):
+        attempt = self.yielded('finding-request')
+        for command in self.view()['next_actions'][0]['command'].split('; '):
+            result = self.command(command)
+        self.assertNotEqual(result['attempt_id'], attempt)
+
+    def test_finding_success_choice_is_admitted(self):
+        self.yielded('finding-request')
+        for command in self.view()['next_actions'][1]['command'].split('; '):
+            self.command(command)
+
+    def test_finding_failed_choice_is_admitted(self):
+        self.yielded('finding-request')
+        self.command(self.view()['next_actions'][2]['command'])
+
+    def test_recovery_required_sealed_review_is_removed_as_previewed(self):
+        """03Y fixed on main: the displayed preview's removal is admitted and settles."""
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import frozen_output_of
+        from tools import single_worker
+        attempt = self.case.stopped_field()
+        scheduler.require_recovery(self.case.job, attempt)
+        sealed = frozen_output_of(self.case.control, attempt)
+        row = self.view()
+        [action] = row['next_actions']
+        self.assertTrue(action['command'].startswith('manager settlement-preview '))
+        self.assertNotIn('blocked_dependency', action)
+        self.assertIn('settlement removal', action['reason'])
+        with mock.patch.object(single_worker, 'effective_engine_run', return_value=self.case.engine):
+            preview = self.command(action['command'])
+            self.assertEqual(preview['plan']['action'], 'remove-stopped-runtime')
+            import shlex
+            removal = [('<text>' if word == '<why>' else word) for word in preview['command']]
+            removed = self.command(shlex.join(removal))
+        self.assertTrue(removed['removed'], removed)
+        self.assertEqual(scheduler.allocation_of(self.case.job, attempt)['allocation_state'], 'released')
+        self.assertEqual(frozen_output_of(self.case.control, attempt), sealed)
+
+    def held_review(self, category):
+        original_engine = type(self.case.engine).__call__
+        def filtered(engine, argv, **kwargs):
+            if argv[1] == 'ps' and any(str(word).startswith('name=') for word in argv):
+                return engine.answer(stdout='')
+            return original_engine(engine, argv, **kwargs)
+        self.enterContext(mock.patch.object(type(self.case.engine), '__call__', filtered))
+        from baton_v12.job_manager import sweep, review_driver
+        from baton_v12.contracts import ContractRefusal
+        from tests.job_manager import fixtures
+        from tests.tools import test_native_handoffs as native
+        self.case.reconnect()
+        self.case.drive(self.case.job, self.case.ops, 'implementation', 'waiting')
+        producer = self.case.only_attempt(self.case.ops, 'implementation')
+        self.case.turn(self.case.control, 'implementation', producer,
+            self.case.mounted(self.case.ops, 'implementation', producer), edits={'harness.py': "print('candidate')\n"})
+        self.case.drive(self.case.job, self.case.ops, 'review', 'waiting')
+        attempt = self.case.only_attempt(self.case.ops, 'review')
+        report = (dict(schema='baton.review-uncertainty/1', findings='Owner must resolve this evidence') if category == 'uncertainty'
+                  else dict(native.composed.TheComposedJobTraversesReviewAndAcceptance.REPORT,
+                            verdict='rejected' if category == 'verdict' else 'accepted'))
+        self.case.turn(self.case.control, 'review', attempt, self.case.mounted(self.case.ops, 'review', attempt),
+            edits={'review-report.json': json.dumps(report)})
+        import contextlib
+        patch = (mock.patch.object(review_driver, 'authorize_cleanup', return_value={'state': 'present', 'cleanup': 'pending'})
+                 if category == 'cleanup' else mock.patch.object(review_driver, 'authorize_cleanup',
+                    side_effect=ContractRefusal('refused', 'precondition', 'simulated finishing step refused'))
+                 if category == 'refused' else contextlib.nullcontext())
+        with patch:
+            for _ in range(3):
+                sweep(self.case.job, self.case.ops, now=fixtures.NOW)
+        self.case.ops.close()
+        return attempt
+
+    def held_choice(self, category, choice):
+        from baton_v12.job_manager import successful_done, cancellation
+        attempt = self.held_review(category)
+        row = self.view()
+        self.assertEqual([a['choice'] for a in row['next_actions']], ['answer', 'success', 'failed'])
+        self.assertIn('cleanup/unsettled' if category == 'cleanup' else 'verdict/rejected', json.dumps(row['causes']))
+        for command in row['next_actions'][choice]['command'].split('; '):
+            result = self.command(command)
+        if choice == 0:
+            if category == 'cleanup':
+                from baton_v12.job_manager import ending
+                self.assertNotIn('start-phase', row['next_actions'][0]['command'])
+                self.assertEqual(ending.settlement_of(self.case.job, 'job-a/review', 1)['evidence']['outcome'], 'accepted')
+            else:
+                self.assertNotEqual(result['attempt_id'], attempt)
+        elif choice == 1:
+            self.assertIsNotNone(successful_done.receipt_of(self.case.job, self.case.JOB_ID))
+        else:
+            self.assertIsNotNone(cancellation.requests_of(self.case.job).get(self.case.JOB_ID))
+
+    def test_cleanup_hold_answer_choice(self):
+        """Base defect diagnostic, NOT a successful recovery acceptance test."""
+        self.blocked_cleanup('cleanup')
+
+    def test_cleanup_hold_success_choice(self):
+        self.held_choice('cleanup', 1)
+
+    def test_cleanup_hold_failed_choice(self):
+        self.held_choice('cleanup', 2)
+
+    def test_rejected_verdict_hold_answer_choice(self):
+        self.held_choice('verdict', 0)
+
+    def test_rejected_verdict_hold_success_choice(self):
+        self.held_choice('verdict', 1)
+
+    def test_rejected_verdict_hold_failed_choice(self):
+        self.held_choice('verdict', 2)
+
+    def blocked_cleanup(self, category):
+        from baton_v12.job_manager import ending, sweep, scheduler
+        from baton_v12.worker_manager import attempts
+        from baton_v12.contracts import ContractRefusal
+        from tests.job_manager import fixtures
+        attempt = self.held_review(category)
+        row = self.view()
+        action = row['next_actions'][0]
+        self.assertEqual(action['blocked_dependency'], '03Z')
+        self.assertIn('settle-attempt', action['command'])
+        if category == 'refused':
+            self.assertIn('simulated finishing step refused', json.dumps(row['causes']))
+        self.command(action['command'])
+        runtime = attempts.attempt_runtime_of(self.case.control, attempt)
+        self.assertEqual((runtime['execution_runtime'], runtime['cleanup']), ('destroyed', 'retained'))
+        self.assertEqual(scheduler.allocation_of(self.case.job, attempt)['allocation_state'], 'released')
+        self.assertIsNone(ending.settlement_of(self.case.job, 'job-a/review', 1))
+        self.case.reconnect()
+        for _ in range(3):
+            sweep(self.case.job, self.case.ops, now=fixtures.NOW)
+        self.assertIn('historical review has no committed positive cleanup', json.dumps(self.view()['causes']))
+        self.assertIsNone(ending.settlement_of(self.case.job, 'job-a/review', 1))
+        self.case.ops.close()
+        with self.assertRaisesRegex(ContractRefusal, 'runtime.destroy:.*committed no such operation'):
+            self.command('manager start-phase --instance <instance> --job job-a --phase review --operation <uuid> --body <answer>')
+        after = self.view()['next_actions']
+        self.assertEqual(after[0]['blocked_dependency'], '03Z')
+        self.command(after[0]['command'])
+        # The original verdict remains readable despite the blocked ending.
+        from baton_v12.worker_manager import review_cycles
+        from baton_v12.contracts import digest
+        attachment = review_cycles.review_for_attempt(self.case.control, attempt_id=attempt,
+            generation=attempts.assignment_of(self.case.control, attempt)['generation'])
+        verdict = review_cycles.verdict_of(self.case.control, 'verdict-' + digest(dict(
+            attachment_id=attachment['attachment_id'], disposition='accepted')).split(':', 1)[1])
+        self.assertEqual(verdict['disposition'], 'accepted')
+
+    def test_refused_finishing_step_settles_and_retains_verdict(self):
+        """Base defect diagnostic, NOT a successful recovery acceptance test."""
+        self.blocked_cleanup('refused')
+
+    def test_review_uncertainty_displays_admitted_inspection_without_acceptance(self):
+        from baton_v12.job_manager import review_uncertainty
+        self.held_review('uncertainty')
+        from tools import job_status
+        document = job_status.read(instance.settings(instance.read(self.case.places['instance'])))
+        run = next(one for one in document['jobs'] if one['job_id'] == self.case.JOB_ID)
+        items = review_uncertainty.items_of(self.case.job)
+        self.assertEqual(len(items), 1)
+        row = job_observation.shared_job_view(document, dict(job_word='ACTIVE', acting_run=run,
+            observation_state='available', review_uncertainty=items))
+        actions = [one for one in row['next_actions'] if 'review-uncertainty-items' in one['command']]
+        self.assertEqual(len(actions), 1)
+        self.operands = {'<job-store>': self.case.job_path, '<authority-uuid>': self.case.config['authority_uuid']}
+        self.assertEqual(self.command(actions[0]['command'])['items'], items)
+        self.assertIsNone(items[0]['verdict'])
+        self.assertIsNone(items[0]['automatic_retry'])
+
+    def test_answered_held_implementation_recovers_exact_registered_ending(self):
+        from baton_v12.job_manager import ending
+        from baton_v12.worker_manager import attempts, review_cycles
+        attempt = self.case.ended_answer('implementation')
+        writer = review_cycles.writer_for_attempt(self.case.control, attempt_id=attempt,
+            generation=attempts.assignment_of(self.case.control, attempt)['generation'])
+        line = review_cycles.line_of(self.case.control, writer['line_id'])
+        import subprocess
+        head = subprocess.check_output(['git', '-C', line['line_path'], 'rev-parse', 'HEAD'], text=True).strip()
+        self.operands = {'<retained-head>': head}
+        [action] = self.view()['next_actions']
+        self.assertIn('recover-answered', action['command'])
+        result = self.command(action['command'])
+        checkpoint = result['settlement']['evidence']['checkpoint_id']
+        self.assertEqual(review_cycles.checkpoint_of(self.case.control, checkpoint)['evidence']['head'], head)
+        self.assertIsNotNone(ending.settlement_of(self.case.job, 'job-a/implementation', 1))
+
+    def test_answered_held_review_answer_is_admitted(self):
+        attempt = self.case.ended_answer('review', collect_before_expiry=True)
+        for command in self.view()['next_actions'][0]['command'].split('; '):
+            result = self.command(command)
+        self.assertNotEqual(result['attempt_id'], attempt)
+
+    def test_answered_held_review_success_is_admitted(self):
+        self.case.ended_answer('review', collect_before_expiry=True)
+        for command in self.view()['next_actions'][1]['command'].split('; '):
+            self.command(command)
+
+    def test_answered_held_review_failed_is_admitted(self):
+        self.case.ended_answer('review', collect_before_expiry=True)
+        self.command(self.view()['next_actions'][2]['command'])
+
+    def test_failure_before_launch_can_be_cancelled_without_inventing_custody(self):
+        from tools import single_worker
+        from baton_v12.contracts import ContractRefusal
+        self.case.reconnect()
+        with mock.patch.object(single_worker, 'layout_delivery', side_effect=ContractRefusal('refused', 'precondition', 'simulated preparation failure')):
+            self.case.drive(self.case.job, self.case.ops, 'implementation', 'exceptional')
+        self.case.ops.close()
+        row = self.view()
+        # 030: one action, answer-resume or cancel; no duplicate cancel row.
+        [action] = row['next_actions']
+        resume, cancel = action['command'].split('; ')
+        self.assertTrue(resume.startswith('manager start-phase '), row)
+        self.assertTrue(cancel.startswith('manager cancel-job '), row)
+        self.assertIn('preparation failure', json.dumps(row['causes']))
+        self.command(cancel.replace('<reason>', '<text>'))
+
+    def test_destroyed_without_terminal_is_explicitly_blocked(self):
+        """Base defect diagnostic, NOT a successful recovery acceptance test."""
+        from baton_v12.job_manager import scheduler, submission
+        from baton_v12.worker_manager import attempts
+        from baton_v12.contracts import ContractRefusal
+        from tools import single_worker
+        self.case.reconnect()
+        self.case.drive(self.case.job, self.case.ops, 'implementation', 'waiting')
+        attempt = self.case.only_attempt(self.case.ops, 'implementation')
+        runtime = attempts.attempt_runtime_of(self.case.control, attempt)['runtime_id']
+        self.case.engine.__dict__.setdefault('gone', set()).add(runtime)
+        original = type(self.case.engine).__call__
+        with mock.patch.object(type(self.case.engine), '__call__', lambda engine, argv, **kw:
+                engine.answer(stdout='') if argv[1] == 'ps' else original(engine, argv, **kw)):
+            self.case.worker_of(self.case.ops, 'implementation').refresh_runtime(dict(next(stage for stage in
+                submission.stages_of(self.case.job, 'job-a') if stage['kind'] == 'implementation'), attempt_id=attempt))
+            scheduler.require_recovery(self.case.job, attempt)
+            self.case.ops.close()
+            [action] = self.view()['next_actions']
+            self.assertEqual(action['blocked_dependency'], 'reported pre-existing gap pending owner capture')
+            self.command(action['command'])
+            with mock.patch.object(single_worker, 'effective_engine_run', return_value=self.case.engine):
+                with self.assertRaisesRegex(ContractRefusal, 'exact validated faulted file exchange'):
+                    self.command('manager settlement-preview --instance <instance> --job job-a --attempt ' + attempt)
+        self.assertEqual(scheduler.allocation_of(self.case.job, attempt)['allocation_state'], 'recovery-required')
+
+    def runtime_loss(self, unavailable):
+        from baton_v12.job_manager import scheduler, submission
+        from baton_v12.worker_manager import attempts
+        from baton_v12.contracts import ContractRefusal
+        from tools import single_worker
+        self.case.reconnect()
+        self.case.drive(self.case.job, self.case.ops, 'implementation', 'waiting')
+        attempt = self.case.only_attempt(self.case.ops, 'implementation')
+        runtime = attempts.attempt_runtime_of(self.case.control, attempt)['runtime_id']
+        original = type(self.case.engine).__call__
+        def inspect(engine, argv, **kw):
+            if argv[1] == 'inspect' and runtime in argv:
+                return engine.answer(status=1, stderr='simulated engine unavailable')
+            return original(engine, argv, **kw)
+        with mock.patch.object(type(self.case.engine), '__call__', inspect):
+            self.case.worker_of(self.case.ops, 'implementation').refresh_runtime(dict(next(stage for stage in
+                submission.stages_of(self.case.job, 'job-a') if stage['kind'] == 'implementation'), attempt_id=attempt))
+        self.assertEqual(attempts.attempt_runtime_of(self.case.control, attempt)['execution_runtime'], 'uncertain')
+        scheduler.require_recovery(self.case.job, attempt)
+        self.case.ops.close()
+        [action] = self.view()['next_actions']
+        self.assertIn('settlement-preview', action['command'])
+        if unavailable:
+            with mock.patch.object(type(self.case.engine), '__call__', inspect), \
+                 mock.patch.object(single_worker, 'effective_engine_run', return_value=self.case.engine):
+                with self.assertRaisesRegex(ContractRefusal, 'engine cannot describe'):
+                    self.command(action['command'])
+            self.assertEqual(scheduler.allocation_of(self.case.job, attempt)['allocation_state'], 'recovery-required')
+        # A recovered engine now positively reports absence of this exact id.
+        self.case.engine.__dict__.setdefault('gone', set()).add(runtime)
+        with mock.patch.object(single_worker, 'effective_engine_run', return_value=self.case.engine):
+            preview = self.command(action['command'])
+            self.assertEqual(preview['plan']['action'], 'confirm-absent-then-discharge')
+            import shlex
+            self.command(shlex.join(['<text>' if word == '<why>' else word for word in preview['command']]))
+        self.assertEqual(scheduler.allocation_of(self.case.job, attempt)['allocation_state'], 'released')
+        self.assertIn(attempts.attempt_runtime_of(self.case.control, attempt)['cleanup'], ('complete', 'retained'))
+
+    def test_runtime_lost_preview_and_removal_settle_exact_attempt(self):
+        self.runtime_loss(False)
+
+    def test_engine_unavailable_holds_until_positive_cessation_then_removal(self):
+        self.runtime_loss(True)
+
+
+class ProviderRecoveryAdmission(unittest.TestCase):
+    """Real installed recovery with selected-provider terminal evidence."""
+    command = DecisionCommandAdmission.command
+    view = DecisionCommandAdmission.view
+
+    def setUp(self):
+        from tests.tools import test_provider_selection, test_native_handoffs
+        from baton_v12.authority import Authority
+        from tools import stage_execution, stopped_settlement
+        from tests.job_manager import fixtures
+        self.case = c = test_provider_selection.SelectedHandoffCase()
+        self.addCleanup(c.doCleanups)
+        c.setUp()
+        c.JOB_ID = 'job-a'
+        c.places = instance.layout(c.root)
+        Path(c.places['stores']).mkdir(mode=0o700)
+        os.rename(c.authority_path, c.places['authority_store'])
+        c.authority_path = c.config['authority_store'] = c.places['authority_store']
+        c.job_path, c.control_path = c.places['job_store'], c.places['control_store']
+        Path(c.places['distro']).mkdir()
+        Path(c.places['command']).write_text('fixture installed runtime\n')
+        instance.publish(c.places['instance'], instance.emit(c.root, authority_uuid=c.config['authority_uuid'],
+            identity={'fixture': True}, runtime=instance.manifest(c.places['distro']), now=1))
+        instance.publish(c.places['install_inputs'], {'owner_participant': test_native_handoffs.OWNER})
+        instance.publish(c.places['deployment'], c.composed_document(line_declared_base=c.base))
+        with Authority.open(c.authority_path) as authority:
+            authority.grant_capability(test_native_handoffs.OWNER, 'start-phase', scope=authority.project_work(c.work)['scope'])
+        self.enterContext(mock.patch.object(stopped_settlement, '_composed', side_effect=lambda config, jobs, control:
+            stage_execution.operations_from(config, jobs, control, engine_run=c.engine,
+                credential_provider=lambda *_: c.secret, clock=lambda: fixtures.NOW, checkout=c.checkout)))
+    def failure(self, message, kind):
+        from baton_v12.job_manager import sweep
+        from tests.job_manager import fixtures
+        c = self.case
+        c.reported = []
+        c.terminal_changes = {'is_error': True, 'result': message}
+        held = c.started()
+        c.job, c.control, c.ops, attempt = held.job, held.control, held.composed, held.attempt_id
+        original = type(c.engine).__call__
+        def filtered(engine, argv, **kwargs):
+            if argv[1] == 'ps' and (argv[-1] == '{{.ID}}' or any(str(word).startswith('name=') for word in argv)):
+                return engine.answer(stdout='')
+            return original(engine, argv, **kwargs)
+        self.enterContext(mock.patch.object(type(c.engine), '__call__', filtered))
+        c.turn(c.control, 'implementation', attempt, c.mounted(c.ops, 'implementation', attempt),
+               edits={'harness.py': "print('retained work')\n"})
+        for _ in range(4):
+            sweep(c.job, c.ops, now=fixtures.NOW)
+        c.ops.close()
+        row = self.view()
+        self.assertIn(kind, json.dumps(row['causes']))
+        commands = [one['command'] for one in row['next_actions'] if 'start-phase' in one['command']]
+        self.assertEqual(len(commands), 1, row)
+        for command in commands[0].split('; '):
+            result = self.command(command)
+        self.assertNotEqual(result['attempt_id'], attempt)
+
+    def test_authentication_failure_names_real_cause_and_retries(self):
+        # 038: an authentication fault is a provider failure of category
+        # 'credential'; the real provider cause is shown with it.
+        self.failure('Failed to authenticate: OAuth token revoked', 'Provider failure: credential (Failed to authenticate: OAuth token revoked)')
+
+    def test_limit_failure_names_real_cause_and_retries(self):
+        self.failure('Rate limit exceeded', 'Rate limit exceeded')

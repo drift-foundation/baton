@@ -5,6 +5,7 @@ control owners outside the transaction; no worker text enters the owner item.
 """
 import json
 from ..contracts import ContractRefusal
+from ..records import read_rows
 from ..worker_manager import attempts, boundaries, frozen_output_of, model_attribution
 from . import episodes, review_driver, submission
 from .store import job_signature
@@ -45,5 +46,5 @@ def deliver(store, control, *, stage, attachment_id, destination, recovery_diges
 
 def items_of(store):
     """Read the retained owner queue without any execution capability."""
-    rows = store._connection.execute("SELECT result FROM operations WHERE kind = ? AND state = 'committed' ORDER BY rowid", (KIND,)).fetchall()
+    rows = read_rows(store._connection, "operations", columns=("result",), equal=(("kind", KIND), ("state", "committed")), order=("rowid",))
     return [json.loads(row["result"]) for row in rows]

@@ -1342,6 +1342,8 @@ def status(store, operations, *, observed_at, job_ids=None):
             **_integration_of(store, job["job_id"])))
     from . import design_approval
     for job in jobs:
+        template = next(iter(read_rows(store._connection, 'template_jobs', columns=('template_version',), equal=(('job_id', job['job_id']),))), None)
+        job['activity_word'] = 'CODING' if template and template['template_version'].startswith('baton.v12.job-template.implementation-review/') else 'WORKING'
         takeover = snapshot["takeovers"].get(job["job_id"])
         job["control_mode"] = "MANUAL" if takeover else "AUTOMATIC"
         from . import work_dependencies
@@ -1591,6 +1593,7 @@ def _stage_status(entry, held):
                  **({"model_attribution_hold": runtime["model_attribution_hold"]} if "model_attribution_hold" in runtime else {}),
                  **{key: runtime[key] for key in ("model_attribution_acceptance", "provider_failure") if key in runtime},
                  "execution_runtime": runtime.get("execution_runtime"),
+                 "cleanup": runtime.get("cleanup"),
                  "assignment": runtime.get("assignment"),
                  # SAFE LOCATORS AND NOTHING ELSE. The activity projection is
                  # a count of observed bytes and the instant they were

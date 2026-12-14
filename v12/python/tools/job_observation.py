@@ -2040,3 +2040,225 @@ def verifier_detail_lines(stage):
             lines.append("  excerpt: " + json.dumps(stream.get("excerpt"), ensure_ascii=True)
                          + (" [excerpt truncated at 2048 bytes]" if stream.get("excerpt_truncated") else ""))
     return lines
+
+
+def pending_decision_settlement(stage):
+    """Recorded ended-attempt custody, not an inference from diagnostic prose.
+
+    Released never-started attempts have no runtime to settle. Missing runtime
+    evidence is not positive settlement evidence and stays visible in detail.
+    """
+    runtime = _mapping(stage.get('runtime'))
+    execution = runtime.get('execution_runtime')
+    return bool(stage.get('attempt_id')) and (
+        _mapping(stage.get('allocation')).get('allocation_state') == 'reserved'
+        or execution in ('uncertain', 'running')
+        or (execution not in (None, 'not-started') and runtime.get('cleanup') not in ('complete', 'retained')))
+
+
+
+def answered_recovery_pending(row, stage):
+    runtime = _mapping(stage.get('runtime'))
+    ending = _mapping(_mapping(row.get('recovery_endings')).get(stage.get('attempt_id')))
+    intent = _mapping(ending.get('intent'))
+    return (stage.get('kind') == 'implementation' and not ending.get('settlement')
+            and intent.get('attempt_id') == stage.get('attempt_id') and intent.get('disposition') == 'completed'
+            and runtime.get('execution_runtime') == 'destroyed' and runtime.get('cleanup') == 'pending'
+            and _mapping(stage.get('allocation')).get('allocation_state') == 'reserved')
+
+
+def historical_review_cleanup_blocked(row, stage):
+    """03Z: an interrupted review ending lacks committed positive cleanup.
+
+    Keep settled custody distinct from the still-uncommitted ending. The
+    recorded hold/refusal remains evidence after owner settlement releases it.
+    """
+    ending = _mapping(_mapping(row.get('recovery_endings')).get(stage.get('attempt_id')))
+    return (stage.get('kind') == 'review' and bool(ending.get('intent')) and not ending.get('settlement')
+            and (_held_code(stage).startswith('cleanup/') or any(
+                item.get('act') == 'conclude' and item.get('outstanding') is True
+                and item.get('attempt_id') == stage.get('attempt_id')
+                and (item.get('category') == 'refused' or (item.get('code') == 'refused/precondition'
+                    and 'historical review has no committed positive cleanup' in str(item.get('message', ''))))
+                for item in _rows(stage.get('deferral')))))
+
+
+def recovery_actions(row, run, phases):
+    """Recovery commands from typed current-attempt evidence only.
+
+    Inspection of uncertain runtime evidence is deliberately a separate step:
+    only the preview can supply the exact removal digest and eligibility.
+    """
+    actions = decision_actions(run, phases)
+    common = ' --instance <instance> --job ' + shlex.quote(str(run['job_id']))
+    for stage in _rows(run.get('stages')):
+        attempt = stage.get('attempt_id')
+        if not attempt:
+            continue
+        diagnostic = _diagnostic(stage, attempt)
+        declaration = _mapping(diagnostic.get(_DECLARATION_MEMBER))
+        ending = _declared_fact(declaration, 'declared_ending')
+        runtime = _mapping(stage.get('runtime'))
+        phase = shlex.quote(str(stage.get('kind', stage['stage_id'])))
+        target = common + ' --phase ' + phase
+        exact = target + ' --attempt ' + shlex.quote(attempt)
+        evidence = _mapping(_mapping(row.get('credential_recovery')).get(attempt))
+        if (answered_recovery_pending(row, stage) or evidence.get('state') == 'initializing' or runtime.get('execution_runtime') == 'uncertain'
+                or _mapping(stage.get('allocation')).get('allocation_state') == 'recovery-required'
+                or ending in ('verification-failed', 'provider-failed') or runtime.get('provider_failure')):
+            actions = [action for action in actions if action.get('phase') != stage['stage_id']]
+        if answered_recovery_pending(row, stage):
+            intent = row['recovery_endings'][attempt]['intent']
+            actions.append(dict(phase=stage['stage_id'], reason='Answered implementation ending pending after runtime loss; select the retained Git head',
+                command='manager recover-answered' + common + ' --episode ' + str(stage['episode'])
+                        + ' --attempt ' + shlex.quote(attempt) + ' --manifest ' + shlex.quote(intent['terminal_manifest_digest'])
+                        + ' --head <retained-head>'))
+        elif evidence.get('state') == 'initializing':
+            receipt = shlex.quote(str(evidence.get('receipt_id', '<receipt-unavailable>')))
+            actions.append(dict(phase=stage['stage_id'], reason='Failed credential initialization; explicit withdrawal, no automatic retry',
+                command='manager credential-recovery-withdraw --control <control-store> --attempt ' + shlex.quote(attempt)
+                        + ' --receipt ' + receipt + ' --decision <owner-decision-id>'))
+        elif (runtime.get('execution_runtime') == 'destroyed' and runtime.get('cleanup') == 'pending'
+                and ending is None and _mapping(stage.get('allocation')).get('allocation_state') == 'recovery-required'):
+            actions.append(dict(phase=stage['stage_id'], blocked_dependency='reported pre-existing gap pending owner capture',
+                reason='Admitted inspection only; destroyed runtime has no validated terminal exchange for settlement',
+                command='status --instance <instance> --json'))
+        elif runtime.get('execution_runtime') == 'uncertain' or _mapping(stage.get('allocation')).get('allocation_state') == 'recovery-required':
+            # 03Y (fixed): a stopped sealed review with pending cleanup is
+            # removed by the previewed settlement removal through its owner.
+            actions.append(dict(phase=stage['stage_id'], reason=('Stopped sealed review with pending cleanup; preview, then run the admitted settlement removal'
+                                        if stage.get('kind') == 'review' and _mapping(row.get('recovery_outputs')).get(attempt) == 'sealed' and runtime.get('cleanup') == 'pending'
+                                        else 'Runtime evidence uncertain; inspect exact attempt before choosing removal'),
+                                command='manager settlement-preview' + exact))
+        elif (runtime.get('execution_runtime') in ('quiescent', 'destroyed') and pending_decision_settlement(stage)
+                and any(item.get('act') == 'conclude' and item.get('outstanding') is True
+                        and item.get('attempt_id') == attempt and item.get('category') == 'refused' for item in _rows(stage.get('deferral')))):
+            actions = [action for action in actions if action.get('phase') != stage['stage_id']]
+            actions.append(dict(phase=stage['stage_id'], reason='Finishing step refused; settle stopped custody and re-evaluate the retained ending',
+                                command='manager settle-attempt' + exact + ' --operation <uuid>'))
+        elif (_declared_fact(diagnostic, 'preparation_failure_recorded') is True and runtime.get('execution_runtime') == 'not-started'
+                and not any(action.get('phase') == stage['stage_id'] for action in actions)):
+            # 030 owns this recovery (answer resumes from the line's
+            # checkpoint, cancel completes) when the stage already offers it;
+            # otherwise cancellation is supported on this admitted Run.
+            actions.append(dict(phase=stage['stage_id'], reason='Preparation failed before launch; owner may cancel',
+                                command='manager cancel-job' + common + ' --reason <text>'))
+        elif ending in ('verification-failed', 'provider-failed') or runtime.get('provider_failure'):
+            # The verification recovery owner requires an explicit settlement
+            # receipt even when the runtime was already retained by cleanup.
+            settle = ending == 'verification-failed' or pending_decision_settlement(stage)
+            command = ('manager settle-attempt' + exact + ' --operation <uuid>; ' if settle else '')
+            command += 'manager start-phase' + target + ' --operation <uuid> --body <answer>'
+            actions.append(dict(phase=stage['stage_id'], reason='Provider failure: ' + str(runtime['provider_failure']) if runtime.get('provider_failure') else ending or 'Failure before launch', command=command))
+    if row.get('review_uncertainty'):
+        actions.append(dict(phase='review', reason='Read the delivered review uncertainty item; no automatic acceptance or retry',
+            command='manager review-uncertainty-items --jobs <job-store> --authority-uuid <authority-uuid>'))
+    return actions
+
+
+def shared_job_view(document, row, *, now=None):
+    """Job index presentation over the shared join; old Run wire facts stay intact.
+
+    Commands are owner choices, never effects of observing. A read carries the
+    evidence timestamp so refresh and offline clients can apply the same age
+    rule without converting an old observation into current running evidence.
+    """
+    run = row.get('acting_run')
+    word = row.get('job_word')
+    result = dict(job_word=word, run_word=None, next_actions=[], causes=[],
+                  evidence_state=row.get('observation_state', 'unavailable'))
+    if word != 'ACTIVE':
+        return result
+    if not isinstance(run, dict):
+        return dict(result, run_word='UNCERTAIN', evidence_state='unavailable')
+    if now is not None and stale_ages(observation_age(document.get('observed_at'), now)):
+        result['evidence_state'] = 'stale'
+    stages = _rows(run.get('stages'))
+    observed = job_view(document, run)
+    phases = observed['phases']
+    actions = []
+    decisions = []
+    for stage, phase in zip(stages, phases):
+        attempt = stage.get('attempt_id')
+        if attempt:
+            result['causes'].append(dict(run_id=run['job_id'], stage_id=stage['stage_id'], attempt_id=attempt,
+                                        recorded=attempt_cause_lines(stage, attempt) + ([str(_declared_fact(_diagnostic(stage, attempt), 'preparation_failure_message'))]
+                                            if _declared_fact(_diagnostic(stage, attempt), 'preparation_failure_recorded') is True else []) + ([_mapping(stage.get('runtime'))['model_attribution']]
+                                            if _mapping(stage.get('runtime')).get('provider_failure') and _mapping(stage.get('runtime')).get('model_attribution') else []),
+                                        refusals=outstanding_refusals(stage)))
+        declaration = _mapping(_diagnostic(stage, attempt).get(_DECLARATION_MEMBER))
+        ending = _declared_fact(declaration, 'declared_ending')
+        provider = _mapping(stage.get('runtime')).get('provider_failure')
+        # Provider/verification faults have their own recovery, rather than
+        # silently becoming the worker's explicit unable decision.
+        unable = (_declared_fact(declaration, 'disposition') == 'unable'
+                  and ending != 'verification-failed' and not provider
+                  and (ending != 'provider-failed' or _declared_fact(declaration, 'failure_cause') is not None))
+        special_recovery = (answered_recovery_pending(row, stage) or provider or _mapping(stage.get('allocation')).get('allocation_state') == 'recovery-required'
+                            or _mapping(stage.get('runtime')).get('execution_runtime') == 'uncertain'
+                            or any(_mapping(item.get('evidence')).get('attempt_id') == attempt for item in _rows(row.get('review_uncertainty'))))
+        if not special_recovery and (unable or stage.get('state') == 'awaiting-answer' or held_ending(stage)):
+            decisions.append(stage)
+    common = ' --instance <instance> --job ' + shlex.quote(str(run['job_id']))
+    if decisions:
+        # Exactly the three owner choices. The original phase/Run identifiers
+        # occur only in detail and commands, never in the index words.
+        stage = decisions[0]
+        phase = str(stage.get('kind', stage['stage_id']))
+        prerequisite = ('manager settle-attempt' + common + ' --phase ' + shlex.quote(phase)
+                        + ' --attempt ' + shlex.quote(str(stage['attempt_id'])) + ' --operation <uuid>; '
+                        if pending_decision_settlement(stage) else '')
+        actions = [dict(choice='answer', command=(prerequisite.removesuffix('; ') if _held_code(stage).startswith('cleanup/') and prerequisite
+                        else prerequisite + 'manager start-phase' + common + ' --phase ' + shlex.quote(phase) + ' --operation <uuid> --body <answer>')),
+                   dict(choice='success', command=prerequisite + 'manager mark-done' + common + ' --request <uuid> --reason <text>'),
+                   dict(choice='failed', command='manager cancel-job' + common + ' --reason <text>')]
+    else:
+        actions = recovery_actions(row, run, phases)
+    for stage in stages:
+        attempt = stage.get('attempt_id')
+        recorded_ending = _mapping(_mapping(row.get('recovery_endings')).get(attempt)) if attempt else {}
+        if recorded_ending.get('availability') == 'unavailable':
+            # An unreadable ending is not "no ending": choices that would
+            # settle or act on this attempt are withdrawn; only inspection.
+            actions = [action for action in actions if action.get('phase') != stage['stage_id'] and attempt not in str(action.get('command', ''))]
+            actions.append(dict(phase=stage['stage_id'], choice='inspect',
+                                reason='Ending record unavailable (' + str(recorded_ending.get('reason', 'unreadable')) + '); inspect the exact attempt',
+                                command='status --instance <instance> --json'))
+    for stage in stages:
+        if historical_review_cleanup_blocked(row, stage):
+            for action in actions:
+                if action.get('choice') == 'answer' or action.get('phase') == stage['stage_id']:
+                    action.update(blocked_dependency='03Z', reason='Custody settlement only; ending commit blocked by 03Z (historical review lacks positive cleanup)')
+                    # Once custody is settled, only inspection is admitted.
+                    if not pending_decision_settlement(stage):
+                        action['command'] = 'status --instance <instance> --json'
+    result['next_actions'] = actions
+    if run.get('cancellation') and _mapping(run['cancellation']).get('shutdown') != 'complete':
+        run_word = 'STOPPING'
+    elif decisions:
+        run_word = 'DECISION'
+    elif result['evidence_state'] != 'available':
+        run_word = 'UNCERTAIN'
+    elif any(_mapping(stage.get('runtime')).get('execution_runtime') == 'uncertain' for stage in stages):
+        run_word = 'UNCERTAIN'
+    elif any(stage.get('state') == 'exceptional' for stage in stages):
+        run_word = 'FAILED'
+    elif actions:
+        run_word = 'DECISION'
+    elif any(confirmed_running(stage) and stage.get('state') not in TERMINAL_STATES for stage in stages):
+        running = [stage for stage in stages if confirmed_running(stage) and stage.get('state') not in TERMINAL_STATES]
+        run_word = 'REVIEW' if any(stage.get('kind') in ('review', 'design-review') for stage in running) else run.get('activity_word', 'WORKING')
+    elif observed['headline'] == READY_FOR_INTEGRATION or (stages and all(stage.get('state') == 'completed' for stage in stages)):
+        run_word = 'READY'
+    elif any(stage.get('state') in ('running', 'waiting', 'reviewing', 'integrating', 'starting', 'answering') for stage in stages):
+        run_word = 'UNCERTAIN'
+    else:
+        run_word = 'QUEUED'
+    result['run_word'] = run_word
+    return result
+
+
+def project_jobs(document, *, now=None):
+    """Annotate Job rows without mutating the original snapshot or Run records."""
+    return dict(document, job_rows=[dict(row, **shared_job_view(document, row, now=now))
+                                    for row in document.get('job_rows', [])])

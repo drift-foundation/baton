@@ -332,6 +332,28 @@ def _credential_receipt(record, path):
         raise HomeRefusal("credential recovery required: receipt is incomplete or unsupported")
 
 
+def recovery_evidence_of(root, bound, credential_path):
+    """Observe initialization metadata only, without locking or entering home/.
+
+    Atomic record replacement permits a complete, possibly stale observation.
+    This is neither a custody proof nor permission to withdraw or initialize.
+    """
+    try:
+        if not root or type(credential_path) is not str or not credential_path:
+            raise HomeRefusal("credential recovery selection unavailable")
+        with _directory(location(root, bound)) as fd:
+            _private(fd)
+            record = _read(fd, "credential.json")
+        _credential_receipt(record, credential_path)
+        identities = {key: record[key] for key in ("decision_id", "authorization", "previous_receipt") if key in record}
+        if any(type(value) is not str or not 1 <= len(value) <= 128 for value in identities.values()):
+            raise HomeRefusal("credential recovery identities unavailable")
+        return dict(availability="available", state=record["state"], receipt_id=record["receipt_id"],
+                    path=record["path"], **identities)
+    except (OSError, HomeRefusal, TypeError, KeyError, ValueError, RecursionError):
+        return dict(availability="unavailable", reason="credential recovery evidence absent, unreadable or mismatched")
+
+
 def _home_snapshot(home):
     """Metadata-only identity of a bounded private home, never credential reads.
 

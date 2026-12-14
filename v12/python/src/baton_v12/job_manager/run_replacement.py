@@ -156,7 +156,7 @@ def supersede_admitted(store):
 
 def final_disposition_in(connection, job_id):
     kinds = ('owner.mark-done', 'job.integration-recorded', 'job.integration-declined', 'owner.close-job')
-    for row in connection.execute("SELECT kind,result FROM operations WHERE state='committed' ORDER BY rowid"):
+    for row in read_rows(connection, "operations", columns=("kind", "result"), equal=(("state", "committed"),), order=("rowid",)):
         if row['kind'] not in kinds:
             continue
         value = json.loads(row['result'])
