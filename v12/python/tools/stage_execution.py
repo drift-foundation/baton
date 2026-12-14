@@ -1903,16 +1903,8 @@ class StageComposition:
             retention_policy_digest=deployment.retention_policy_digest)
 
     def cancelled_unable(self, stage, disposition):
-        if self.role not in ("implementation", "design") or disposition != "unable" or not stage.get("job_id"):
-            return None
         from baton_v12.job_manager import cancellation
-        from baton_v12.worker_manager import model_attribution
-        fence = cancellation.fence_of(self.deployment.jobs, stage["job_id"])
-        if cancellation.selected_attempt(fence, stage["stage_id"], stage["episode"], stage["attempt_id"]):
-            account = model_attribution.assessment_of(self.deployment.control, stage["attempt_id"])
-            if account and account["outcome"] == "held":
-                return account
-        return None
+        return cancellation.held_unable_selected(self.deployment.jobs, self.deployment.control, stage, self.role, disposition)
 
     def historical(self, stage, assignment):
         """The recorded obligation of an attempt whose runtime is already gone.
@@ -5891,6 +5883,21 @@ class StageExecution:
                     f"pre-attach fence capability", category="refused",
                     code="capability")
         return fence(stage, reason=reason)
+
+    def retire_ceased_writer(self, stage):
+        """Work 03U: routed by the recorded allocation, like the settlements."""
+        attempt_id = stage["attempt_id"]
+        recorded = allocation_of(self.pooled.store, attempt_id)
+        if recorded is None:
+            _refuse(f"attempt {attempt_id!r} has no recorded allocation, so "
+                    f"this deployment cannot say which worker holds its "
+                    f"claim", category="refused", code="precondition")
+        operations = {one["worker_id"]: one["operations"] for one in self.workers}.get(recorded["worker_id"])
+        retire = getattr(operations, "retire_ceased_writer", None)
+        if retire is None:
+            _refuse(f"worker {recorded['worker_id']!r} composes no ceased-writer "
+                    f"retirement capability", category="refused", code="capability")
+        return retire(stage)
 
     def settle_prelaunch_custody(self, stage, *, reason):
         """Work 03Q: settle a never-started attempt's custody through the

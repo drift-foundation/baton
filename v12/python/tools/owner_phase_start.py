@@ -187,7 +187,10 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
             if recovered is not None:
                 failed = frozen_output_of(control, recovered['attempt_id'])
                 if stage['kind'] != 'implementation' or failed is None or failed['disposition'] != 'unable':
-                    owner.refuse('the recovered input already belongs to its selected implementation successor')
+                    owner.refuse('the recovered input already belongs to its selected implementation successor, so no further Start '
+                                 'resumes this line: end the Run with `manager cancel-job --instance <instance> --job <job> --reason <why>` '
+                                 'and, once its shutdown is complete, `manager replace-run --instance <instance> --job <job> '
+                                 '--expect-run <run> --request-id <fresh-uuid> --reason <why>`')
             candidate, evidence = _inputs(candidate, evidence, line)
             profile = stage_execution._profile_of(configuration, None)
             if candidate is not None and stage['kind'] == 'design':

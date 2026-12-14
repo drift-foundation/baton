@@ -66,7 +66,8 @@ def live_reason(jobs, control, authority, *, work_id, run):
     barrier = scheduler.replacement_barrier(jobs, authority, control, dict(work_id=work_id, predecessor=run, job_id=run))
     if barrier["holds"]:
         hold = barrier["holds"][0]
-        reason = "Run " + run + " is live: " + hold["kind"] + " (" + hold["identity"] + ")"
+        reason = "Run " + run + " is live: " + hold["kind"] + " (" + hold["identity"] + (
+            " held by attempt " + hold["attempt_id"] if hold.get("attempt_id") else "") + ")"
         if hold["kind"] == "dispatch intent requires reconciliation":
             # 03P: an in-flight launch whose runtime may still act; no owner
             # command settles it, the serving manager does from positive evidence.
@@ -75,8 +76,9 @@ def live_reason(jobs, control, authority, *, work_id, run):
                        "replace-run with the same --request-id")
         elif hold["kind"] in ("offer requires settlement", "allocation requires settlement", "custody resource requires release",
                               "runtime custody requires positive cessation and returned resources"):
-            # 03Q: a cancelled Run's never-started attempts are settled by the
-            # serving manager through the worker that holds their claim.
+            # 03Q/03U: a cancelled Run's never-started attempts, and the writers
+            # of its ceased started attempts, are settled by the serving
+            # manager through the worker that holds their claim.
             reason += ("; the serving manager settles it through the worker that holds the attempt's claim once the Run is "
                        "cancelled -- if it is not, run `manager cancel-job`; follow it with `manager cancel-status` "
                        "and `manager attempt-diagnostics`, then rerun this replace-run with the same --request-id")

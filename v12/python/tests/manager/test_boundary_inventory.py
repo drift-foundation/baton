@@ -11267,6 +11267,9 @@ class EveryProbeProvesItArrived(BoundaryCase):
                   (lambda fn, extra: lambda: fn(store, attempt_id=SURROGATE, generation=1, **extra))(fn, extra))
             probe(f"review_cycles.py:{name}", "generation", "an assignment generation",
                   (lambda fn, extra: lambda: fn(store, attempt_id="attempt-1", generation=SURROGATE, **extra))(fn, extra))
+        # Work 03U: the ceased-writer retirement owns its attempt.
+        probe("review_cycles.py:retire_ceased_writer", "attempt_id", "a runtime attempt id",
+              lambda: review_cycles.retire_ceased_writer(store, attempt_id=SURROGATE))
         # provider_context: `_text` refuses before any store is touched.
         text = "provider context identity"
         probe("provider_context.py:admit_context_use", "attempt_id", text,

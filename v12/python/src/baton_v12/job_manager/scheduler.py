@@ -1679,8 +1679,9 @@ def replacement_barrier(store, authority, control, binding, *, integration_accou
             hold('offer requires settlement', offer['offer_id'])
     for line in control._connection.execute('SELECT line_id FROM review_lines WHERE authority_uuid=? AND work_id=?', (store.authority_uuid, work_id)):
         for table, key in (('line_writers', 'writer_id'), ('review_attachments', 'attachment_id')):
-            for active in control._connection.execute('SELECT ' + key + ' FROM ' + table + " WHERE line_id=? AND state='active'", (line['line_id'],)):
+            for active in control._connection.execute('SELECT ' + key + ', runtime_attempt_id FROM ' + table + " WHERE line_id=? AND state='active'", (line['line_id'],)):
                 hold('custody resource requires release', active[0])
+                holds[-1]['attempt_id'] = active[1]  # 03U: the attempt that holds it, for the refusal
     work = authority.project_work(work_id)
     if work['status'] != 'open' or work['phase'] != 'queued' or work['gate'] is not None or authority.assignment_of(work_id) is not None:
         hold('Authority assignment or closed Job', work_id)

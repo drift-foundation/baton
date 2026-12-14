@@ -462,6 +462,25 @@ def held_ending(entry):
                for one in entry.get("deferral") or ())
 
 
+def held_unable_selected(jobs, control, stage, role, disposition):
+    """The ONE held-unable cancellation predicate (03U reuses it, never copies it).
+
+    An implementation or design attempt that ended `unable`, that its Job's
+    cancellation fence selected by exact stage, episode and attempt, and whose
+    model attribution is `held`: its cancellation belongs to
+    `review_driver.retire_held_unable`. Answers that held assessment or None.
+    """
+    if role not in ("implementation", "design") or disposition != "unable" or not stage.get("job_id"):
+        return None
+    from ..worker_manager import model_attribution
+    fence = fence_of(jobs, stage["job_id"])
+    if selected_attempt(fence, stage["stage_id"], stage["episode"], stage["attempt_id"]):
+        account = model_attribution.assessment_of(control, stage["attempt_id"])
+        if account and account["outcome"] == "held":
+            return account
+    return None
+
+
 def selected_attempt(fence, stage_id, episode, attempt_id):
     return (fence is not None and fence.get("trigger") == "operator" and any(
         seen["stage_id"] == stage_id and seen["episode"] == episode and seen["attempt_id"] == attempt_id

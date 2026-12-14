@@ -252,6 +252,10 @@ def sweep(store, operations, *, now, recovered=None, attach=False):
         store, operations, getattr(getattr(operations, "deployment", None), "control", None),
         skip={one.get("attempt_id") for one in cancelled
               if isinstance(one, dict) and one.get("outcome") not in ("refused", "deferred")})
+    # Work 03U: and a cancelled Run's started attempts whose runtime positively
+    # ceased release their line writers through the worker owning each claim.
+    admission_drain.retire_ceased_writers(
+        store, operations, getattr(getattr(operations, "deployment", None), "control", None))
     # W119733: AND THE COMPOSED ENDINGS NO PROJECTION OF A LIVE EPISODE CAN
     # REACH, LAST AND FROM THE JOB JOURNAL RATHER THAN FROM `held`. A
     # correction round ends the episode that owed the ending and opens its

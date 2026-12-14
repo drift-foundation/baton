@@ -3283,6 +3283,17 @@ class _SingleWorker:
                                             attempt_id=attempt_id,
                                             reason=reason)
 
+    def retire_ceased_writer(self, stage):
+        """Work 03U: the runtime owner retires a ceased started attempt's writer."""
+        from baton_v12.worker_manager import review_cycles
+        boundaries.identity(stage["attempt_id"], "a runtime attempt id")
+        disposition = attempt_runtime_of(self.control, stage["attempt_id"]) and \
+            review_cycles._attempt(self.control, stage["attempt_id"])["worker_disposition"]
+        if self.stage.cancelled_unable(stage, disposition):
+            _refuse(f"attempt {stage['attempt_id']!r} is the cancellation's held unable attempt; "
+                    f"its writer is retired by the held-unable cancellation", category="refused", code="precondition")
+        return review_cycles.retire_ceased_writer(self.control, attempt_id=stage["attempt_id"])
+
     def _assignment_ended(self, expect):
         """Work 03Q: POSITIVE evidence that this exact assignment generation ended.
 
@@ -4231,6 +4242,10 @@ class _Operations(ManagerOperations):
     def fence_unstarted_attempt(self, stage, *, reason):
         """W383215: the composed worker's own pre-attach fence, likewise."""
         return self._worker.fence_unstarted_attempt(stage, reason=reason)
+
+    def retire_ceased_writer(self, stage):
+        """Work 03U: the composed worker's own ceased-writer retirement."""
+        return self._worker.retire_ceased_writer(stage)
 
     def settle_prelaunch_custody(self, stage, *, reason):
         """Work 03Q: the composed worker's own pre-launch custody settlement."""

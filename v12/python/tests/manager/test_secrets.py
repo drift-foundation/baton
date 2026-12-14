@@ -988,6 +988,15 @@ COVERED_ELSEWHERE = {
     ("review_cycles.py", "release_writer", "review_lines"):
         "the state the line returns to, decided from the row under the lock "
         "out of a two-word closed vocabulary",
+    # Work 03U: the ceased-writer retirement writes only closed constants,
+    # row-derived states and the manager clock, inside one journalled act whose
+    # signature walks the attempt and its generation first.
+    ("review_cycles.py", "retire_ceased_writer", "line_writers"):
+        "the constant state `revoked`, constant reason `released` and the "
+        "manager clock inside the journalled ceased-writer retirement",
+    ("review_cycles.py", "retire_ceased_writer", "review_lines"):
+        "the state derived from the line row under the lock, either `idle` or "
+        "`correction-ready`, inside the same journalled act",
     ("review_cycles.py", "retire_settled_unable_writer", "line_writers"):
         "the constant state `revoked`, constant reason `released` and manager "
         "clock inside a journalled act; the writer selector and generation "

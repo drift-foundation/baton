@@ -35,7 +35,7 @@ __all__ = ["ABANDONED_CORRECTION", "ABANDONED_CORRECTION_SCHEMA",
            "RESTORE_SETTLED_KIND", "settle_restoration_execution",
            "integration_checkpoint", "line_of", "line_status",
            "record_progress", "record_verdict",
-           "restore_abandoned_correction", "review_boundary",
+           "restore_abandoned_correction", "review_boundary", "retire_ceased_writer",
            "review_for_attempt", "review_of", "verdict_of", "writer_boundary",
            "writer_for_attempt", "writer_of"]
 
@@ -2403,6 +2403,73 @@ def release_writer(store, *, writer_id, generation, port, reason, managed_failur
     return store.transact(operation_id, kind,
                           signature, act)
 
+
+
+CEASED_RETIRE_KIND = "review-line.retire-ceased-writer"
+
+
+def retire_ceased_writer(store, *, attempt_id):
+    """Work 03U: release the line writer of a STARTED attempt whose runtime ceased.
+
+    For a CANCELLED Run only, and never for an attempt the held-unable
+    cancellation will retire (`cancellation.held_unable_selected`: fence-
+    selected, `unable`, held attribution) -- both are the caller's gate, since
+    the fence lives in the Run store. The owner settlement or the
+    cancellation ended the attempt and kept its workspace (`retained`), but no
+    owner Start will follow to take custody of the line, so the writer stayed
+    `active` and held the replacement barrier for ever.
+
+    THE PROOF IS THE RUNTIME OWNER'S POSITIVE CESSATION, re-read under the
+    lock: the attempt's exact runtime is `destroyed`, cleanup is `complete` or
+    `retained`, and its workspace token was returned (`owner_phase_start._ceased`).
+    A live, quiescent-but-unreturned, uncertain or failed-cleanup runtime
+    refuses. The writer must be this attempt's, of its exact assignment
+    generation, holding a `writing` line still at the checkpoint it was granted
+    on. It is revoked `released` and the line returns to that checkpoint
+    (`correction-ready` or `idle`); the retained workspace is untouched.
+    Replays by its own identity.
+    """
+    from . import owner_phase_start as custody
+    boundaries.identity(attempt_id, "a runtime attempt id")
+    attempt = _attempt(store, attempt_id)
+    generation = attempt["assignment_generation"]
+    operation = CEASED_RETIRE_KIND + ":" + attempt_id + ":" + str(generation)
+    signature = manager_signature(CEASED_RETIRE_KIND, dict(attempt_id=attempt_id, generation=generation))
+    found, result = store.replay(operation, signature, kind=CEASED_RETIRE_KIND)
+    if found:
+        return result
+
+    def ceased():
+        record = next((one for one in attempts.runtime_recovery_inventory(store) if one["attempt_id"] == attempt_id), None)
+        return (record is not None and record["runtime"]["runtime_id"] is not None
+                and record["runtime"]["execution_runtime"] == "destroyed" and custody._ceased(store, record))
+
+    if not ceased():
+        raise ContractRefusal("refused", "precondition",
+                              f"attempt {attempt_id!r} has no positive runtime cessation with settled cleanup and a "
+                              f"returned token; its writer stays with the runtime owner")
+
+    def act(connection):
+        if not ceased():
+            raise ContractRefusal("refused", "precondition", f"attempt {attempt_id!r} moved while its writer was being retired")
+        rows = connection.execute("SELECT writer_id, line_id, assignment_generation, based_checkpoint_id FROM line_writers "
+                                  "WHERE runtime_attempt_id=? AND state='active'", (attempt_id,)).fetchall()
+        released = []
+        now = store._now()
+        for writer in rows:
+            line = connection.execute("SELECT state, current_checkpoint_id FROM review_lines WHERE line_id=?",
+                                      (writer["line_id"],)).fetchone()
+            if (writer["assignment_generation"] != generation or line is None or line["state"] != "writing"
+                    or line["current_checkpoint_id"] != writer["based_checkpoint_id"]):
+                raise ContractRefusal("refused", "precondition",
+                                      f"writer {writer['writer_id']!r} no longer owns its original line at its generation")
+            state = "correction-ready" if line["current_checkpoint_id"] else "idle"
+            connection.execute("UPDATE line_writers SET state='revoked', revoked_at=?, revocation_reason='released' "
+                               "WHERE writer_id=? AND state='active'", (now, writer["writer_id"]))
+            connection.execute("UPDATE review_lines SET state=? WHERE line_id=? AND state='writing'", (state, writer["line_id"]))
+            released.append(dict(writer_id=writer["writer_id"], line_id=writer["line_id"], state=state))
+        return dict(attempt_id=attempt_id, generation=generation, released=released, released_at=now)
+    return store.transact(operation, CEASED_RETIRE_KIND, signature, act)
 
 
 def retire_settled_unable_writer(store, *, writer_id, generation):

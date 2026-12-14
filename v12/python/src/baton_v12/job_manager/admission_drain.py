@@ -660,6 +660,56 @@ def settle_prelaunch_custody(store, operations, control, *, skip=()):
     return dict(settled=settled, refused=refused)
 
 
+def retire_ceased_writers(store, operations, control):
+    """Work 03U: a CANCELLED Run's started-and-ceased attempts release their writers.
+
+    For every attempt of a Run whose cancellation is requested and whose
+    allocation is released, an active line writer of that attempt whose
+    runtime the runtime owner proves ceased (destroyed, cleanup settled,
+    token returned) is retired by the worker that holds its claim. A live or
+    uncertain runtime is skipped and keeps holding. Without the control store
+    or capability nothing is retired. Contained per attempt.
+    """
+    from . import cancellation, episodes, scheduler, submission
+    from ..authority import Refusal
+    from ..worker_manager import attempts
+    from ..worker_manager import owner_phase_start as custody
+    retired, refused = [], []
+    retire = getattr(operations, "retire_ceased_writer", None)
+    if control is None or retire is None:
+        return dict(retired=retired, refused=refused)
+    inventory = None
+    for job in submission.job_rows(store):
+        if cancellation.fence_of(store, job["job_id"]) is None:
+            continue
+        for stage in submission.stages_of(store, job["job_id"]):
+            for allocation in scheduler.allocation_rows(store, stage["stage_id"]):
+                attempt = allocation["assignment_id"]
+                try:
+                    if allocation["allocation_state"] != "released":
+                        continue
+                    if not control._connection.execute("SELECT 1 FROM line_writers WHERE runtime_attempt_id=? AND state='active'",
+                                                       (attempt,)).fetchone():
+                        continue
+                    if inventory is None:
+                        inventory = {one["attempt_id"]: one for one in attempts.runtime_recovery_inventory(control)}
+                    record = inventory.get(attempt)
+                    if (record is None or record["runtime"]["runtime_id"] is None
+                            or record["runtime"]["execution_runtime"] != "destroyed" or not custody._ceased(control, record)):
+                        continue
+                    episode = next((one for one in episodes.episodes_of(store, stage["stage_id"]) if one["attempt_id"] == attempt), None)
+                    if episode is None:
+                        continue
+                    attempting = episodes.attempting(stage, episode)
+                    if cancellation.held_unable_selected(store, control, attempting, stage["kind"],
+                                                         attempts._require_attempt(control, attempt)["worker_disposition"]):
+                        continue  # retire_held_unable verifies its proposal, then retires this writer
+                    retired.append(retire(attempting))
+                except (ContractRefusal, Refusal, OSError, KeyError, ValueError) as problem:
+                    refused.append(dict(attempt_id=attempt, message=type(problem).__name__ + ": " + str(problem)))
+    return dict(retired=retired, refused=refused)
+
+
 def pending_effects(store):
     ended = {row["operation_id"] for row in _records(store._connection, END_KIND)}
     return [row for row in _records(store._connection, EFFECT_KIND) if row["operation_id"] not in ended]

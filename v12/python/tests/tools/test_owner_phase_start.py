@@ -3,6 +3,7 @@
 All repositories, selectors and stores are disposable. The worker adapter,
 verification command, Git checkpoints, assignments and dispatch are real.
 """
+import contextlib
 import io
 import json
 import os
@@ -513,6 +514,69 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'released')
         self.assertEqual(episodes.episodes_of(self.job, 'job-a/implementation'), before)
         self.assertEqual(self.settle_exact(attempt, phase='implementation'), result)
+
+    def stopped_settled_cancelled(self, *, observe=None):
+        """Work 03U, the live shape of Run 97bc311e: a STARTED implementation
+        stops (fixture engine exit), the owner settles it (`settle-attempt`,
+        workspace retained), then cancels. Real owners; the provider and engine
+        are the fixture's deterministic simulations."""
+        from baton_v12.job_manager import cancellation
+        attempt = self.stopped_field('implementation')
+        self.settle_exact(attempt, phase='implementation')
+        self.reconnect()
+        cancellation.request(self.job, job_id=self.JOB_ID, reason='Owner cancels the stopped Run')
+        with (observe if observe is not None else contextlib.nullcontext()):
+            for _ in range(4):
+                manager_sweep(self.job, self.ops, now=fixtures.NOW)
+        return attempt
+
+    def custody_holds(self):
+        # This fixture's Authority never records a Run selection for job-a, so
+        # its standing `selection moved or Job satisfied` hold is excluded; every
+        # other hold of the whole barrier is asserted.
+        return [hold for hold in self.barrier_holds() if hold['kind'] != 'selection moved or Job satisfied']
+
+    def test_03U_stopped_settled_cancelled_run_releases_its_writer(self):
+        from baton_v12.worker_manager import review_cycles
+        attempt = self.stopped_settled_cancelled()
+        self.assertEqual(self.custody_holds(), [])
+        writer = self.control._connection.execute("SELECT state, revocation_reason FROM line_writers WHERE runtime_attempt_id=?", (attempt,)).fetchone()
+        self.assertEqual((writer['state'], writer['revocation_reason']), ('revoked', 'released'))
+        # Exact replay changes nothing.
+        self.assertEqual(review_cycles.retire_ceased_writer(self.control, attempt_id=attempt)['attempt_id'], attempt)
+
+    def live_axis_keeps_writer(self, axis):
+        """Negative, REAL retirement and tick: only the runtime inventory read
+        is simulated to report the stopped attempt's runtime as `axis`."""
+        from baton_v12.worker_manager import attempts, review_cycles
+        from baton_v12.job_manager import cancellation
+        real = attempts.runtime_recovery_inventory
+        attempt = self.stopped_field('implementation')
+        self.settle_exact(attempt, phase='implementation')
+        self.reconnect()
+        def read(store):
+            return [dict(one, runtime=dict(one['runtime'], execution_runtime=axis)) if one['attempt_id'] == attempt else one
+                    for one in real(store)]
+        with mock.patch.object(attempts, 'runtime_recovery_inventory', side_effect=read):
+            cancellation.request(self.job, job_id=self.JOB_ID, reason='Owner cancels')
+            for _ in range(3):
+                manager_sweep(self.job, self.ops, now=fixtures.NOW)
+            with self.assertRaises(ContractRefusal):
+                review_cycles.retire_ceased_writer(self.control, attempt_id=attempt)
+        self.assertEqual(self.control._connection.execute("SELECT state FROM line_writers WHERE runtime_attempt_id=?", (attempt,)).fetchone()['state'], 'active')
+        self.assertIn('custody resource requires release', [hold['kind'] for hold in self.custody_holds()])
+
+    def test_03U_an_uncertain_runtime_keeps_its_writer(self):
+        self.live_axis_keeps_writer('uncertain')
+
+    def test_03U_a_running_runtime_keeps_its_writer(self):
+        self.live_axis_keeps_writer('running')
+
+    def test_03U_recovered_input_refusal_names_cancel_then_replace(self):
+        source = Path(__file__).resolve().parents[2].joinpath('tools', 'owner_phase_start.py').read_text()
+        refusal = source.split("already belongs to its selected implementation successor")[1].split("')")[0]
+        self.assertIn('manager cancel-job', refusal)
+        self.assertIn('manager replace-run', refusal)
 
     def test_standalone_refusals_and_interrupted_token_return(self):
         from baton_v12.job_manager import scheduler

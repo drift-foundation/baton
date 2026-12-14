@@ -48,6 +48,53 @@ class RetainedProposalCancellation(unittest.TestCase):
         scenario(case, incomplete=True)
 
 
+class HeldUnableWriterOwnership(unittest.TestCase):
+    """Work 03U round 3: a writer is left to the held-unable cancellation ONLY
+    when that owner's precondition holds (`cancellation.held_unable_selected`)."""
+
+    def test_a_fence_selected_held_unable_writer_is_left_to_retire_held_unable(self):
+        # (a) The shared scenario runs the serving tick (with 03U's retirement)
+        # after cancellation and asserts the writer stays `active` until
+        # `retire_held_unable` -> `retire_settled_unable_writer` revokes it.
+        case = providers.CodexToClaude()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        scenario(case, owner_settled=True)
+
+    def test_an_unable_writer_the_fence_did_not_select_is_retired_by_the_tick(self):
+        """(b) The same ceased, owner-settled unable attempt, but the fence does
+        not select it (SIMULATED: `cancellation.selected_attempt` answers False,
+        the shape of 023's superseded attempt 2). No existing owner will retire
+        it, so the tick does, and the barrier's custody hold clears."""
+        from baton_v12.job_manager import admission_drain, cancellation
+        from baton_v12.worker_manager import review_cycles
+
+        class Done(Exception):
+            pass
+        seen = {}
+
+        def unselected(case, job, control, composed):
+            attempts = [row[0] for row in control._connection.execute("SELECT runtime_attempt_id FROM line_writers WHERE state='active'")]
+            self.assertEqual(len(attempts), 1)
+            with mock.patch.object(cancellation, 'selected_attempt', return_value=False):
+                report = admission_drain.retire_ceased_writers(job, composed, control)
+            seen['report'] = report
+            writer = control._connection.execute("SELECT state, revocation_reason FROM line_writers WHERE runtime_attempt_id=?", (attempts[0],)).fetchone()
+            seen['writer'] = (writer['state'], writer['revocation_reason'])
+            seen['active'] = control._connection.execute("SELECT COUNT(*) FROM line_writers WHERE state='active'").fetchone()[0]
+            raise Done()
+
+        case = providers.CodexToClaude()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        with self.assertRaises(Done):
+            scenario(case, owner_settled=True, after_settlement=unselected)
+        self.assertEqual(seen['report']['refused'], [])
+        self.assertEqual(len(seen['report']['retired']), 1)
+        self.assertEqual(seen['writer'], ('revoked', 'released'))
+        self.assertEqual(seen['active'], 0)
+
+
 def scenario(self, *, safety=False, incomplete=False, shallow=False, owner_settled=False, interrupted_settlement=False, after_settlement=None):
     from baton_v12.job_manager import cancellation, ending, scheduler, status, JobStore
     from baton_v12.worker_manager import frozen_output_of, intake, review_cycles, attempts, tokens, ControlStore
