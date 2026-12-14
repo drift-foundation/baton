@@ -1599,7 +1599,10 @@ def _defer(store, owed, reason, *, operation_id=None):
     W197661. UPSERT rather than insert: a deferral repeats on every tick, and a
     row per occurrence would be an unbounded durable write driven by a condition
     that is not changing. `first_seen_at` is when this started; `last_seen_at`
-    is how an operator tells "still" from "stale".
+    is when the recorded reason last CHANGED (or a new incarnation re-observed
+    it). An unchanged repeat writes nothing (IDLE-LEAK): "still" versus
+    "stale" is the projection's live `outstanding`, derived each read from the
+    owed acts, never a per-tick timestamp write.
 
     BEST EFFORT, DELIBERATELY. This is an observation ABOUT a failure to act,
     and a manager that failed its whole tick because it could not write one
@@ -1618,7 +1621,16 @@ def _defer(store, owed, reason, *, operation_id=None):
             "operation_id = excluded.operation_id, "
             "category = excluded.category, code = excluded.code, "
             "message = excluded.message, last_seen_at = excluded.last_seen_at, "
-            "incarnation = excluded.incarnation",
+            "incarnation = excluded.incarnation "
+            # IDLE-LEAK: an unchanged repeat writes NOTHING. Rewriting only
+            # last_seen_at each tick moved total_changes, so every tick missed
+            # the projection cache and re-derived the whole projection.
+            "WHERE deferrals.attempt_id IS NOT excluded.attempt_id "
+            "OR deferrals.operation_id IS NOT excluded.operation_id "
+            "OR deferrals.category IS NOT excluded.category "
+            "OR deferrals.code IS NOT excluded.code "
+            "OR deferrals.message IS NOT excluded.message "
+            "OR deferrals.incarnation IS NOT excluded.incarnation",
             (owed["stage_id"], owed["episode"], owed["act"],
              owed["attempt_id"], operation_id,
              str(reason.get("category")),

@@ -67,6 +67,12 @@ def load(store, job_ids=None):
             "SELECT worker_id, canonical_principal, allocation_state FROM stage_allocations WHERE allocation_state IN ('reserved', 'recovery-required')")]
     result = copy(store)
     result._connection = Records(tables, errors=errors)
+    # IDLE-LEAK: `copy` also copied the live store's retained projection
+    # snapshot (02T), whose detached store held the one before it: every cache
+    # miss chained another whole-store snapshot, an unbounded heap. A detached
+    # copy carries no cache of the store it was read from.
+    from .projection_cache import _SNAPSHOT
+    result.__dict__.pop(_SNAPSHOT, None)
     result._status_all_jobs = job_ids is None
     result._status_selected_jobs = None if job_ids is None else rendered
     return result

@@ -318,8 +318,10 @@ class ADeferredActSaysWHYAndForWHICHAttempt(SweepCase):
         found = self.held()
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0]["since"], first["since"])
-        self.assertEqual(found[0]["observed"], self.LATEST)
-        self.assertNotEqual(found[0]["observed"], found[0]["since"])
+        # IDLE-LEAK: an UNCHANGED repeat writes nothing, so `observed` is when
+        # the reason was last recorded; "still" is the live `outstanding`.
+        self.assertEqual(found[0]["observed"], first["observed"])
+        self.assertTrue(found[0]["outstanding"])
 
     def test_a_SETTLED_act_leaves_no_outstanding_reason(self):
         """A reason left behind after its act succeeded would be worse than
@@ -471,7 +473,60 @@ class ADeferredFINALIZATIONIsVisibleToo(SweepCase):
         found = self.held()
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0]["since"], first["since"])
-        self.assertEqual(found[0]["observed"], self.LATEST)
+        self.assertEqual(found[0]["observed"], first["observed"])
+        self.assertTrue(found[0]["outstanding"])
+
+    def test_IDLE_LEAK_an_unchanged_repeat_writes_nothing(self):
+        """A refused conclude repeating on every idle tick must not move the
+        store's change counter: that counter keys the projection cache, and a
+        per-tick write re-derived the whole projection every tick."""
+        stage_id = self.answering()
+        self.acts.refuse(stage_id, "conclude", self.REASON)
+        sweep(self.jobs, self.acts, now=LATER)
+        projection.status(self.jobs, self.acts, observed_at=LATER)
+        before = self.jobs._connection.total_changes
+        for _ in range(10):
+            self.acts.refuse(stage_id, "conclude", self.REASON)
+            sweep(self.jobs, self.acts, now=LATER)
+            projection.status(self.jobs, self.acts, observed_at=LATER)
+        self.assertEqual(self.jobs._connection.total_changes, before)
+        # A CHANGED reason is still recorded.
+        held = self.held()[0]
+        manager._defer(self.jobs, dict(stage_id=stage_id, episode=held["episode"], act="conclude", attempt_id=held["attempt_id"]),
+                       dict(category="refused", code="precondition", message="a different reason"))
+        self.assertEqual(self.held()[0]["message"], "a different reason")
+
+    def test_IDLE_LEAK_projection_memory_stays_bounded_across_rederivations(self):
+        """Every projection re-derivation must release the one before it. The
+        detached snapshot store was a `copy` of the live store, so it carried
+        the previously retained snapshot: a chain that grew on every miss."""
+        import gc
+        import tracemalloc
+        stage_id = self.answering()
+
+        def tick():
+            self.acts.refuse(stage_id, "conclude", self.REASON)
+            sweep(self.jobs, self.acts, now=LATER)
+            # Force a cache miss each tick, as any real store write does.
+            self.jobs._connection.execute("UPDATE deferrals SET message = message")
+            projection.status(self.jobs, self.acts, observed_at=LATER)
+
+        for _ in range(10):
+            tick()
+        detached = self.jobs._projection_snapshot_cache["snapshot"]["store"]
+        self.assertFalse("_projection_snapshot_cache" in vars(detached), "the detached snapshot store chains the previous snapshot")
+        gc.collect()
+        tracemalloc.start()
+        try:
+            start = tracemalloc.take_snapshot()
+            for _ in range(100):
+                tick()
+            gc.collect()
+            grown = sum(one.size_diff for one in tracemalloc.take_snapshot().compare_to(start, "filename"))
+        finally:
+            tracemalloc.stop()
+        # The fake's own call log grows ~0.4 KB a tick; the chain grew ~70 KB.
+        self.assertLess(grown, 1_000_000)
 
     def test_it_SURVIVES_a_restart(self):
         stage_id = self.answering()
