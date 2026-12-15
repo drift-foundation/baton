@@ -54,7 +54,10 @@ MAIN = "main"
 
 # THE FULL BATCH a release is certified by is every group in the certified
 # commit's own `tools/parallel_test.py` GROUPS (owner ruling 2026-12-15), read
-# from that commit, so a new group cannot be silently left out.
+# from that commit, so a new group cannot be silently left out -- except the
+# groups the same file declares in SELECTED_ONLY_GROUPS, which `test-all` does
+# not run either (owner ruling 2026-12-15, 04G: separately selected
+# qualification such as `verifier-qualification`).
 PARALLEL_TEST = "v12/python/tools/parallel_test.py"
 
 # What a release declares it serves, read from the BUILT commit's own source by
@@ -363,7 +366,8 @@ def verify_staged(directory):
 #
 # A release is certified by ONE full `just test-all` run (owner ruling
 # 2026-12-15): every group the tested commit's `tools/parallel_test.py`
-# declares in GROUPS, with no skip outside its OPTIONAL_SKIPS. `test-all`
+# declares in GROUPS and not in SELECTED_ONLY_GROUPS, with no skip outside its
+# OPTIONAL_SKIPS. `test-all`
 # writes LOG, LOG.summary.json (the accounted ledger) and the source identity
 # before (LOG.source.json) and after (LOG.source-after.json) the run, and
 # prints the before identity into the log header. The evidence binds all four
@@ -398,19 +402,35 @@ def _suite_module(checkout):
     return module
 
 
-def declared_groups(text):
-    """GROUPS as a commit's `tools/parallel_test.py` declares it (read by `ast`)."""
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
-        return None
+def _declared(tree, name):
     for node in tree.body:
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "GROUPS" for t in node.targets):
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
             try:
                 return tuple(ast.literal_eval(node.value))
             except ValueError:
                 return None
     return None
+
+
+def declared_groups(text):
+    """The REQUIRED groups a commit's `tools/parallel_test.py` declares (read by
+    `ast`): GROUPS without SELECTED_ONLY_GROUPS, which `test-all` does not run.
+    A commit that declares no selected-only set requires every group."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    groups = _declared(tree, "GROUPS")
+    if groups is None:
+        return None
+    selected_only = _declared(tree, "SELECTED_ONLY_GROUPS") or ()
+    return tuple(name for name in groups if name not in selected_only)
+
+
+def required_groups(module):
+    """The same REQUIRED groups, from an imported runner module."""
+    selected_only = tuple(getattr(module, "SELECTED_ONLY_GROUPS", ()))
+    return [name for name in module.GROUPS if name not in selected_only]
 
 
 def _module_of_id(module, test_id):
@@ -428,7 +448,7 @@ def _source(path):
 def _group_rows(module, ledger, optional):
     """Per group: collected/started/passed counts and every non-pass outcome, from the ledger's ids."""
     groups = {name: {"collected": 0, "started": 0, **{k: 0 for k in OUTCOMES}, "fixture_skips": 0,
-                     "fixture_errors": 0} for name in module.GROUPS}
+                     "fixture_errors": 0} for name in required_groups(module)}
 
     def bucket(one):
         name = module.group_of(_module_of_id(module, one), module.GROUP_MODULES, module.GROUP_PACKAGES)
@@ -500,7 +520,7 @@ def record_evidence(log, checkout, *, base, stream, output=None, run=_run, now=_
     groups = _group_rows(module, ledger, optional)
     outside = sorted(one for one, why in (ledger.get("optional_skipped") or {}).items()
                      if one not in optional and not str(why).startswith("not started: "))
-    required = list(module.GROUPS)
+    required = required_groups(module)
     green = (ledger.get("ok") is True and finished is not None and finished.group(1) == "0" and not outside
              and all(groups.get(g, {}).get("passed_group") for g in required))
     document = {"schema": EVIDENCE_SCHEMA, "tree": tree, "commit": ran, "checkout": str(checkout),

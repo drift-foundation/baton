@@ -729,9 +729,16 @@ class TheBuiltImageIsWhatTheRecipeSaid(ContainerCase):
         # the repository's -- an image validating against a drifted contract
         # would drift silently, because it validates against what it was
         # shipped.
+        # Later additions, each a standard-library worker module the reference
+        # Dockerfile copies: `fault_detail.py` (203c666ca, imported by
+        # `baton_worker` at its top level for masked fault diagnostics) and
+        # `worker_inbox.py` (b87ac0101, the native inbox channel
+        # `baton_worker` opens). Neither is part of `baton_v12`.
         self.assertEqual(seen["opt"],
-                         ["baton_worker.py", "scripted_agent.py",
-                          "worker-control-1.0.schema.json"])
+                         ["baton_worker.py", "fault_detail.py",
+                          "scripted_agent.py",
+                          "worker-control-1.0.schema.json",
+                          "worker_inbox.py"])
         self.assertIs(seen["manager"], False,
                       "the manager package is importable inside the worker")
         self.assertEqual((seen["uid"], seen["gid"]), (65532, 65532))

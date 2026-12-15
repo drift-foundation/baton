@@ -46,7 +46,8 @@ broker-accounts +ARGS:
 	set -euo pipefail
 	exec python3 "{{justfile_directory()}}/python/tools/broker_accounts.py" {{ARGS}}
 
-# Run every required test with accounting; LOG defaults to disk-backed work/scratch/test-all/.
+# Run every required test with accounting (all groups except selected-only ones such as
+# verifier-qualification); LOG defaults to disk-backed work/scratch/test-all/.
 test LOG='' JOBS='':
 	#!/usr/bin/env bash
 	set -euo pipefail

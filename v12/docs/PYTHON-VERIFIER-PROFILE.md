@@ -252,7 +252,7 @@ setting. Unknown cause stays unknown with evidence rather than a guessed diagnos
 ## Focused verification plan after approval
 
 Declare affected logical groups `job_manager`, `manager-pure` and `tools-pure`;
-add `manager-engine` only for the separately selected real sandbox qualification.
+add `verifier-qualification` only for the separately selected real sandbox qualification.
 Follow [python/TESTING.md](../python/TESTING.md). No test changes or suite runs are
 part of this design deliverable. Proposed tests stay in `python/tests`; register
 any new module exactly once in one execution registry and logical group during
@@ -367,13 +367,14 @@ original result, report that tests did not start and request repair under a new
 settled operation. They do not create managed test-failure/correction results.
 
 Real mount qualification is the separately selected module
-`tests.tools.test_python_verifier_engine`, registered once in `manager-engine`.
+`tests.tools.test_python_verifier_engine`, registered once in the selected-only
+`verifier-qualification` group, which `test-all` and the release gate exclude.
 It requires an already built immutable `BATON_PROFILE_VERIFIER_IMAGE`, explicit
 `BATON_PROFILE_DOCKER_SOCKET`, executable disk scratch via `BATON_V12_DISK_ROOT`,
 a provisioned writable noexec disk root via `BATON_PROFILE_NOEXEC_ROOT`, and a
 non-root caller. It creates only disposable labelled containers, builds no image,
 changes no mount flags and calls no model. Missing prerequisites fail rather than
-skip. Run `just test-one tests.tools.test_python_verifier_engine` only when these
+skip. Run `just test-group verifier-qualification` only when these
 capabilities are selected. Local helper timing and deterministic Docker API
 fixtures do not qualify the real Docker image, mounts or whole startup path.
 

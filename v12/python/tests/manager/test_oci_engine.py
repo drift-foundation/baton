@@ -226,7 +226,8 @@ class EngineCycle:
                                   attempt_id=attempt_id or self.attempt_id,
                                   session="session-1",
                                   contract="do the thing",
-                                  role="implementer")
+                                  role="implementer",
+                                  workspace_group=self.group)
 
     def take_launch_away(self, home):
         for current, directories, files in os.walk(home, topdown=False):

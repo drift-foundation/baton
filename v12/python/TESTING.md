@@ -66,7 +66,8 @@ just test-group manager-pure
 just test-group manager-pure 8          # lower the worker count to 8
 just test-group manager-pure 8 /absolute/evidence/manager-pure.summary.json
 
-# THE full supported run (normally an integration/nightly checkpoint)
+# THE full supported run (normally an integration/nightly checkpoint): every
+# REQUIRED group; selected-only groups run only through `test-group`
 just test
 # Optional absolute log path and worker limit:
 just test /abs/path/evidence/test-all.log 16
@@ -108,9 +109,12 @@ Discover group names without running tests:
 just list-test-groups
 ```
 
-The nine groups form an exact partition of the test modules, encoded once in
+The ten groups form an exact partition of the test modules, encoded once in
 `tools/parallel_test.py` (`GROUP_MODULES`, `GROUP_PACKAGES`, `GROUPS`) and
-checked mechanically before every run:
+checked mechanically before every run. Nine are REQUIRED; one is SELECTED-ONLY
+(`SELECTED_ONLY_GROUPS`): it stays registered, partitioned and accounted, but
+only `just test-group NAME` runs it. `test-all`, and therefore the release gate
+(which `tools/release.py` derives from `GROUPS` minus that set), excludes it:
 
 | group | contents |
 |---|---|
@@ -120,9 +124,10 @@ checked mechanically before every run:
 | `manager-pure` | `tests/manager` except the three carved groups below |
 | `manager-engine` | the serial Docker engine gates (builds images, starts containers) |
 | `scans` | the whole-universe inventories: boundary_inventory, dependencies, contracts_inventory, text_sweep, source_boundary |
-| `tools-pure` | `tests/tools` except `tools-packaged` and the two dogfood engine gates (which are in `manager-engine`) |
+| `tools-pure` | `tests/tools` except `tools-packaged`, the two dogfood engine gates (which are in `manager-engine`) and `verifier-qualification` |
 | `tools-packaged` | test_packaging, test_packaged_creation, test_packaged_conversion: examine a BUILT bundle |
 | `supervised` | test_runtime_deadline_engine, run only through its reviewed supervisor |
+| `verifier-qualification` | SELECTED-ONLY (owner ruling 2026-12-15): `tests.tools.test_python_verifier_engine`, the real Docker scratch qualification of an operator-built verifier image; needs `BATON_PROFILE_VERIFIER_IMAGE`, `BATON_PROFILE_DOCKER_SOCKET` and a noexec `BATON_PROFILE_NOEXEC_ROOT`, and fails rather than skips without them |
 
 Execution registries are separate and also complete: every module is in exactly
 one of PARALLEL_MODULES, SERIAL_MODULES or SUPERVISED_MODULES. A module in no

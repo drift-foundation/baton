@@ -42,7 +42,8 @@ import threading
 import unittest
 import uuid
 
-from baton_v12.worker_manager import launch, workspaces
+from baton_v12 import worker_response
+from baton_v12.worker_manager import attempt_logs, launch, workspaces
 from baton_v12.worker_manager.oci import EnginePort, OciAdapter
 from baton_v12.worker_manager.worker_entry import ChannelPort, converse
 
@@ -169,7 +170,8 @@ class OneRealContainerAnswersTheTransport(Lifecycle):
         delivery = launch.materialize(
             home, attempt_id=self.attempt,
             session=f"session-{self.attempt}",
-            contract="prove the worker-entry transport", role="implementer")
+            contract="prove the worker-entry transport", role="implementer",
+            workspace_group=self.group)
         self.addCleanup(launch.discard, delivery.root)
         adapter = OciAdapter(
             self.engine, EnginePort(self.spawn),
@@ -283,11 +285,19 @@ class OneRealContainerAnswersTheTransport(Lifecycle):
         self.assertFalse(container["HostConfig"]["Privileged"])
         self.assertTrue(container["HostConfig"]["ReadonlyRootfs"])
         mounts = {one["Destination"]: one for one in container["Mounts"]}
-        self.assertEqual(set(mounts), {"/input", "/output", "/run/baton/launch.json"})
+        # The launch delivery prepared for the configured group also brings
+        # the attempt log room and the private response room (fa0d95de5).
+        self.assertEqual(set(mounts), {"/input", "/output", "/run/baton/launch.json",
+                                       attempt_logs.LOG_TARGET, worker_response.ROOT})
         for target in ("/input", "/run/baton/launch.json"):
             self.assertFalse(mounts[target]["RW"], mounts[target])
-        self.assertTrue(mounts["/output"]["RW"])
+        for target in ("/output", attempt_logs.LOG_TARGET, worker_response.ROOT):
+            self.assertTrue(mounts[target]["RW"], mounts[target])
         self.assertEqual(mounts["/output"]["Source"], roots["workspace"])
+        self.assertEqual(os.path.realpath(mounts[attempt_logs.LOG_TARGET]["Source"]),
+                         os.path.realpath(delivery.logs.log_root))
+        self.assertEqual(os.path.realpath(mounts[worker_response.ROOT]["Source"]),
+                         os.path.realpath(os.path.join(os.path.dirname(delivery.root), "responses", self.attempt)))
 
     def test_stderr_stays_apart_from_the_answers(self):
         """Asked of the DAEMON, not of the absence of `--tty` in an argv.
@@ -353,7 +363,8 @@ class OneRealContainerAnswersTheTransport(Lifecycle):
         delivery = launch.materialize(
             home, attempt_id=self.attempt,
             session=f"session-{self.attempt}",
-            contract="prove the non-interactive default", role="implementer")
+            contract="prove the non-interactive default", role="implementer",
+            workspace_group=self.group)
         self.addCleanup(launch.discard, delivery.root)
         adapter = OciAdapter(
             self.engine, EnginePort(self.spawn),

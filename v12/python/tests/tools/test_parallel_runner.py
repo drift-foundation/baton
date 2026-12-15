@@ -36,6 +36,7 @@ import time
 import unittest
 from unittest import mock
 
+from tools.parallel_test import (REQUIRED_GROUPS, SELECTED_ONLY_GROUPS)
 from tools.parallel_test import (CONSUMED_INPUTS, GROUP_MODULES, GROUP_PACKAGES, GROUPS, METHOD_SPLIT,
                                  OPTIONAL_SKIPS, PARALLEL_MODULES, ROOT, Run, RunnerRefusal,
                                  SERIAL_MODULES, STATUS_EVIDENCE_MODULE, STATUS_EVIDENCE_VARIABLE,
@@ -1039,8 +1040,24 @@ class TheGroupsAreAnExactPartitionOfTheRealTree(unittest.TestCase):
 
     def test_the_engine_group_is_exactly_the_serial_engine_gates(self):
         serial_engines = tuple(m for m in SERIAL_MODULES if m.startswith(("tests.manager.", "tests.tools.")))
-        self.assertEqual(sorted(GROUP_MODULES["manager-engine"]), sorted(serial_engines))
+        self.assertEqual(sorted(GROUP_MODULES["manager-engine"] + GROUP_MODULES["verifier-qualification"]),
+                         sorted(serial_engines))
         self.assertEqual(GROUP_MODULES["supervised"], tuple(e["module"] for e in SUPERVISED_MODULES))
+
+    def test_the_verifier_qualification_is_selected_only(self):
+        """Owner ruling 2026-12-15 (04G class 3): registered, partitioned and
+        runnable by `--group`, never part of a run that names no group."""
+        self.assertEqual(SELECTED_ONLY_GROUPS, ("verifier-qualification",))
+        self.assertTrue(set(SELECTED_ONLY_GROUPS) <= set(GROUPS))
+        self.assertEqual(REQUIRED_GROUPS, tuple(g for g in GROUPS if g not in SELECTED_ONLY_GROUPS))
+        self.assertEqual(GROUP_MODULES["verifier-qualification"], ("tests.tools.test_python_verifier_engine",))
+        suite = Suite(ROOT, PARALLEL_MODULES, SERIAL_MODULES, supervised=SUPERVISED_MODULES)
+        suite.check_groups()
+        required = suite.required()
+        self.assertNotIn("tests.tools.test_python_verifier_engine", required.registered())
+        self.assertEqual(len(required.registered()), len(suite.registered()) - 1)
+        self.assertEqual(suite.restricted("verifier-qualification").registered(),
+                         ["tests.tools.test_python_verifier_engine"])
 
     def test_a_module_carved_twice_or_unmapped_is_refused(self):
         with self.assertRaises(RunnerRefusal):
@@ -1140,6 +1157,25 @@ class AnAccountedRunProvesEveryIdRan(FakeTreeCase):
         self.assertEqual(ledger["collected"], ledger["executed"])
         self.assertEqual(ledger["passed"], ["tests.test_one.One.test_a", "tests.test_one.One.test_b",
                                             "tests.test_two.Two.test_a"])
+
+    def test_a_run_without_a_group_excludes_selected_only_groups(self):
+        """04G: no `--group` runs and accounts everything except a selected-only
+        group, which `--group` still selects and accounts exactly."""
+        write_tree(self.root, {"test_one": case_source(self.marks, "One", ["test_a"]),
+                               "test_qual": case_source(self.marks, "Qual", ["test_a"])})
+        suite = Suite(self.root, ("tests.test_one",), ("tests.test_qual",), pythonpath=None,
+                      groups={"verifier-qualification": ("tests.test_qual",)}, packages=FAKE_PACKAGES,
+                      optional_skips={}, selected_only=("verifier-qualification",))
+        code, output = self.run_suite(suite, ["--jobs", "1", "--account", "--keep-going"])
+        self.assertEqual(code, 0, output)
+        self.assertIn("[scope] selected-only groups excluded: verifier-qualification", output)
+        self.assertIn("[accounting] 1 collected: 1 passed", output)
+        self.assertNotIn("tests.test_qual", output)
+        code, output = self.run_suite(suite, ["--jobs", "1", "--account", "--keep-going",
+                                              "--group", "verifier-qualification"])
+        self.assertEqual(code, 0, output)
+        self.assertIn("[accounting] 1 collected: 1 passed", output)
+        self.assertIn("verifier-qualification=1", output)
 
     def test_a_shard_that_dies_leaves_its_ids_unaccounted(self):
         source = case_source(self.marks, "Dies", ["test_a"]).replace(

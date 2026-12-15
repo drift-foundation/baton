@@ -70,7 +70,8 @@ from baton_v12.worker_manager import (AuthorityPort, ControlStore,
 from baton_v12.worker_manager.attempts import TRANSITIONS
 from baton_v12.worker_manager import attempts
 from baton_v12.worker_manager import documents as manager_documents
-from baton_v12.worker_manager import credentials, launch, oci
+from baton_v12 import worker_response
+from baton_v12.worker_manager import attempt_logs, credentials, launch, oci
 from baton_v12.worker_manager import retain_manifest
 from baton_v12.worker_manager.oci import (LABEL_PREFIX, EnginePort,
                                           OciAdapter)
@@ -625,11 +626,22 @@ class Lifecycle:
         body = {"attempt_id": self.attempt,
                 "session": f"session-{self.attempt}",
                 "contract": "compose the local OCI lifecycle",
-                "role": "implementer"}
+                "role": "implementer",
+                # The configured group, as the production launch passes it:
+                # `launch.materialize` then prepares the private response room
+                # an execution start mounts (fa0d95de5).
+                "workspace_group": self.group}
         body.update(overrides)
         delivery = launch.materialize(home, **body)
         self.addCleanup(launch.discard, delivery.root)
         return delivery
+
+    def response_room(self, adapter):
+        """The private response room `launch.materialize` prepared beside this
+        adapter's launch root, at the place the start mounts it from."""
+        root = adapter.launch_delivery.root
+        return os.path.join(os.path.dirname(root), "responses",
+                            os.path.basename(root))
 
     # -- what the engine says ------------------------------------------------
 
@@ -1460,11 +1472,13 @@ class Composition(Lifecycle):
         that composed the right flags and an engine that applied them are two
         facts, and only the second one protects anything.
 
-        FOUR MOUNTS AND NO OTHERS. The exact assignment source read-only at
-        `/input`, the one writable private workspace, and the two
-        manager-owned deliveries -- credential and launch -- each read-only at
-        its own fixed path. Anything else is material this assignment never
-        authorized.
+        SIX MOUNTS AND NO OTHERS. The exact assignment source read-only at
+        `/input`, the one writable private workspace, the two manager-owned
+        deliveries -- credential and launch -- each read-only at its own fixed
+        path, and the two attempt-private rooms the launch delivery prepares
+        for a configured workspace group: the attempt log room and the private
+        response room (fa0d95de5), each writable at its own fixed path.
+        Anything else is material this assignment never authorized.
         """
         roots = self.roots()
         given, assignment = self.activated()
@@ -1480,8 +1494,17 @@ class Composition(Lifecycle):
 
         self.assertEqual(sorted(binds), sorted([
             "/input", "/workspace", "/run/baton/credentials/registry",
-            launch.LAUNCH_TARGET]), sorted(binds))
+            launch.LAUNCH_TARGET, attempt_logs.LOG_TARGET,
+            worker_response.ROOT]), sorted(binds))
         self.assertFalse(binds["/input"]["RW"])
+        self.assertTrue(binds[attempt_logs.LOG_TARGET]["RW"])
+        self.assertTrue(binds[worker_response.ROOT]["RW"])
+        self.assertEqual(
+            os.path.realpath(binds[attempt_logs.LOG_TARGET]["Source"]),
+            os.path.realpath(adapter.launch_delivery.logs.log_root))
+        self.assertEqual(
+            os.path.realpath(binds[worker_response.ROOT]["Source"]),
+            os.path.realpath(self.response_room(adapter)))
         self.assertTrue(binds["/workspace"]["RW"])
         self.assertFalse(binds["/run/baton/credentials/registry"]["RW"])
         self.assertFalse(binds[launch.LAUNCH_TARGET]["RW"])
@@ -1517,7 +1540,9 @@ class Composition(Lifecycle):
         sources = [os.path.realpath(one["Source"]) for one in held["Mounts"]]
         allowed = [os.path.realpath(roots["inputs"]),
                    os.path.realpath(roots["workspace"]),
-                   os.path.realpath(adapter.launch_delivery.place)]
+                   os.path.realpath(adapter.launch_delivery.place),
+                   os.path.realpath(adapter.launch_delivery.logs.log_root),
+                   os.path.realpath(self.response_room(adapter))]
         self.assertEqual(sorted(sources), sorted(allowed), sources)
         # NAMED EXPLICITLY, because "the list is short" is not the same
         # statement as "these exact things are not in it".

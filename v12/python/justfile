@@ -244,6 +244,9 @@ test-one +IDS:
 # A fresh bundle is built first unless BATON_V12_STACK_DISTRO names one, and
 # the packaged cases are REQUIRED. The supervised deadline gate needs
 # BATON_W32577_IMAGE_DIGEST, the reviewed preloaded reference-worker image.
+# Every group runs except the runner's SELECTED_ONLY_GROUPS (currently
+# `verifier-qualification`), which only `just test-group NAME` runs; the
+# release gate requires the same set.
 test-all LOG JOBS='':
     #!/usr/bin/env bash
     set -euo pipefail

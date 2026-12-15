@@ -184,11 +184,19 @@ class TestAllEvidence(Fixture):
             release.check_evidence(path, self.tree, self.commit, ("alpha", "beta", "gamma"))
         self.assertIn("group gamma", str(refused.exception))
 
-    def test_the_real_groups_are_all_nine_and_are_derived(self):
+    def test_the_real_groups_are_the_nine_required_and_are_derived(self):
         from tools import parallel_test
         held = release.declared_groups((_DISTRIBUTION / "tools" / "parallel_test.py").read_text())
-        self.assertEqual(held, parallel_test.GROUPS)
+        self.assertEqual(held, parallel_test.REQUIRED_GROUPS)
+        self.assertEqual(len(parallel_test.GROUPS), 10)
         self.assertEqual(len(held), 9)
+        self.assertNotIn("verifier-qualification", held)
+        self.assertEqual(release.required_groups(parallel_test), list(held))
+
+    def test_selected_only_groups_are_not_required_and_older_commits_require_all(self):
+        both = 'GROUPS = ("alpha", "beta", "gamma")\nSELECTED_ONLY_GROUPS = ("gamma",)\n'
+        self.assertEqual(release.declared_groups(both), ("alpha", "beta"))
+        self.assertEqual(release.declared_groups('GROUPS = ("alpha", "beta")\n'), ("alpha", "beta"))
 
 
 class OneReleaseCommand(Fixture):

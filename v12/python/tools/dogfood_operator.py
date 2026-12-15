@@ -1304,8 +1304,13 @@ def run_dogfood_task(*, engine, run, open_channel, store, port, session,
     retain_manifest(store, given, "inputManifest")
 
     # -- the two manager roots, and the one container -----------------------
+    # THE CONFIGURED GROUP, as the production single-worker launch passes it:
+    # with it `materialize` prepares the attempt log room and the private
+    # response room the execution start mounts (fa0d95de5). Without it the
+    # adapter, which carries the same group, refuses every start.
     delivery = launch.materialize(launch_home,
-                                  **_launch_operands(attempt_id, task))
+                                  **_launch_operands(attempt_id, task),
+                                  workspace_group=group)
     declared = [dict(one) for one in given["outputs"]]
     # THE FACTORY IS GIVEN THE SAME GRANTS THIS RUN RECORDS. Review
     # 2026-08-30T06:35:56Z [P1]: it received neither the engine, the resolved

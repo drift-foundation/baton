@@ -114,7 +114,8 @@ class InitialPrivateLineEngine(unittest.TestCase):
         home.mkdir()
         delivery = launch.materialize(str(home), attempt_id=attempt_id,
                                       session="initial-access",
-                                      contract="fixture", role="implementer")
+                                      contract="fixture", role="implementer",
+                                      workspace_group=fixture.group)
 
         def engine(argv):
             if "run" in argv:
@@ -198,7 +199,8 @@ class InitialPrivateLineEngine(unittest.TestCase):
         home = Path(fixture.temporary.name, "launch")
         home.mkdir()
         delivery = launch.materialize(str(home), attempt_id="writer-attempt-1",
-                                      session="initial-access", contract="fixture", role="implementer")
+                                      session="initial-access", contract="fixture", role="implementer",
+                                      workspace_group=fixture.group)
         program = r"""
 import errno,json,os,pathlib,subprocess
 os.umask(0o002)

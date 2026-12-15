@@ -874,8 +874,7 @@ METHOD_SPLIT = ("tests.manager.test_boundary_inventory.EveryReceivingEntryHasOne
 # Four groups are carved out explicitly; the rest follow their package.
 GROUP_MODULES = {
     # The serial engine gates that own a daemon, built images or shared names.
-    "manager-engine": ("tests.tools.test_python_verifier_engine",
-                       "tests.manager.test_worker_container",
+    "manager-engine": ("tests.manager.test_worker_container",
                        "tests.manager.test_failed_start_destroy_engine",
                        "tests.manager.test_oci_engine",
                        "tests.manager.test_lifecycle_composition",
@@ -894,6 +893,12 @@ GROUP_MODULES = {
                        "tests.tools.test_dogfood_retry_engine"),
     # Run only through its reviewed supervisor.
     "supervised": ("tests.manager.test_runtime_deadline_engine",),
+    # SELECTED ONLY (owner ruling 2026-12-15, 04G class 3): the real Docker
+    # scratch qualification of the Python verifier image. It needs an
+    # operator-built immutable verifier image, an explicit Docker socket and a
+    # provisioned noexec disk root, so it is never part of `test-all` or the
+    # release gate; `just test-group verifier-qualification` runs it.
+    "verifier-qualification": ("tests.tools.test_python_verifier_engine",),
     # The whole-universe scans: long poles whose registries every new module
     # touches.
     "scans": ("tests.manager.test_boundary_inventory",
@@ -912,7 +917,15 @@ GROUP_PACKAGES = {"tests.authority": "authority",
                   "tests.manager": "manager-pure",
                   "tests.tools": "tools-pure"}
 GROUPS = ("authority", "job_manager", "manager-pure", "manager-engine", "integration",
-          "tools-pure", "tools-packaged", "supervised", "scans")
+          "tools-pure", "tools-packaged", "supervised", "scans", "verifier-qualification")
+# The groups that run ONLY when named with `--group` (`just test-group NAME`).
+# A run without `--group` -- `test-all`, and therefore the release gate, which
+# `tools/release.py` derives from GROUPS minus this set -- excludes them. They
+# stay in the exact partition and in the execution registries, so they remain
+# collected, accounted and runnable by explicit selection. A literal tuple, so
+# the release reads it from a commit's source by `ast` the way it reads GROUPS.
+SELECTED_ONLY_GROUPS = ("verifier-qualification",)
+REQUIRED_GROUPS = tuple(name for name in GROUPS if name not in SELECTED_ONLY_GROUPS)
 
 
 def group_of(module, explicit=GROUP_MODULES, packages=GROUP_PACKAGES):
@@ -1042,8 +1055,13 @@ class Suite:
     def __init__(self, root, parallel, serial, method_split=METHOD_SPLIT,
                  tests_dir="tests", pythonpath="src", supervised=(),
                  groups=GROUP_MODULES, packages=GROUP_PACKAGES, group_names=GROUPS,
-                 optional_skips=OPTIONAL_SKIPS):
+                 optional_skips=OPTIONAL_SKIPS, selected_only=None):
         self.root = pathlib.Path(root)
+        # The real selected-only set belongs to the real group names; a suite
+        # over other (fake-tree) groups names its own or has none.
+        if selected_only is None:
+            selected_only = SELECTED_ONLY_GROUPS if tuple(group_names) == GROUPS else ()
+        self.selected_only = tuple(selected_only)
         self.optional_skips = dict(optional_skips)
         self.parallel = tuple(parallel)
         self.serial = tuple(serial)
@@ -1076,6 +1094,9 @@ class Suite:
         for name in self.packages.values():
             if name not in self.group_names:
                 raise RunnerRefusal(f"package group {name!r} is not a known group")
+        for name in self.selected_only:
+            if name not in self.group_names:
+                raise RunnerRefusal(f"selected-only group {name!r} is not a known group")
         for module in sorted(registered):
             self.group_of(module)
 
@@ -1096,10 +1117,23 @@ class Suite:
                        pythonpath=self.pythonpath,
                        supervised=[e for e in self.supervised if self.group_of(e["module"]) == group],
                        groups=self.groups, packages=self.packages, group_names=self.group_names,
-                       optional_skips=self.optional_skips)
+                       optional_skips=self.optional_skips, selected_only=self.selected_only)
         if not chosen.registered():
             raise RunnerRefusal(f"group {group} selects no module")
         return chosen
+
+    def required(self):
+        """This suite without its selected-only groups: what a run that names
+        no group (`test-all`, the release gate) executes and accounts."""
+        keep = lambda module: self.group_of(module) not in self.selected_only
+        return Suite(self.root,
+                     [m for m in self.parallel if keep(m)],
+                     [m for m in self.serial if keep(m)],
+                     method_split=self.method_split, tests_dir=self.tests_dir,
+                     pythonpath=self.pythonpath,
+                     supervised=[e for e in self.supervised if keep(e["module"])],
+                     groups=self.groups, packages=self.packages, group_names=self.group_names,
+                     optional_skips=self.optional_skips, selected_only=self.selected_only)
 
     # -- registry completeness, checked against the filesystem ---------------
 
@@ -1813,7 +1847,8 @@ def main(argv=None, suite=None, out=sys.stdout, progress=sys.stderr):
                         help="print scoped collected IDs without running them; supervised entries require explicit --phase parallel")
     parser.add_argument("--root", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--group", default=None,
-                        help="W384870: run exactly one logical group (" + ", ".join(GROUPS) + ")")
+                        help="W384870: run exactly one logical group (" + ", ".join(GROUPS) + "); without it, "
+                             "every group except the selected-only " + ", ".join(SELECTED_ONLY_GROUPS))
     parser.add_argument("--account", action="store_true",
                         help="W384870: exact test-identity accounting; collected ids must equal executed ids, "
                              "and any skip outside the optional registry fails the run")
@@ -1844,6 +1879,12 @@ def main(argv=None, suite=None, out=sys.stdout, progress=sys.stderr):
             suite = run.suite = suite.restricted(options.group)
             print(f"[group] {options.group}: {len(suite.parallel)} parallel, {len(suite.serial)} serial, "
                   f"{len(suite.supervised)} supervised modules", file=out)
+        elif suite.selected_only:
+            required = suite.required()
+            if len(required.registered()) != len(suite.registered()) and not options.print_ids:
+                print(f"[scope] selected-only groups excluded: {', '.join(suite.selected_only)} "
+                      f"(run one with `just test-group NAME`)", file=out)
+            suite = run.suite = required
         suite.check_selection(options.phase, options.print_ids, options.with_supervised)
         if suite.supervised and not options.with_supervised:
             print(f"[scope] {options.phase} only; supervised not selected: {suite.supervised_description()}", file=out)

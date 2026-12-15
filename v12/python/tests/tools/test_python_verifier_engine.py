@@ -22,7 +22,9 @@ class PythonVerifierMounts(unittest.TestCase):
         cls.image = os.environ.get('BATON_PROFILE_VERIFIER_IMAGE', '')
         cls.socket = os.environ.get('BATON_PROFILE_DOCKER_SOCKET', '')
         if not cls.docker or not cls.image.startswith('sha256:') or len(cls.image) != 71 or not os.path.isabs(cls.socket):
-            raise AssertionError('select Docker executable, BATON_PROFILE_DOCKER_SOCKET and immutable BATON_PROFILE_VERIFIER_IMAGE; required qualification is not skipped')
+            raise AssertionError('select Docker executable, BATON_PROFILE_DOCKER_SOCKET, immutable BATON_PROFILE_VERIFIER_IMAGE '
+                                 'and a writable noexec disk BATON_PROFILE_NOEXEC_ROOT, then run '
+                                 '`just test-group verifier-qualification`; required qualification is not skipped')
         cls.uid, cls.gid = os.getuid(), os.getgid()
         if cls.uid == 0 or cls.gid == 0:
             raise AssertionError('run qualification as the selected non-root verifier user/group')
