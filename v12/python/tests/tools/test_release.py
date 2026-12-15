@@ -23,6 +23,7 @@ _DISTRIBUTION = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_DISTRIBUTION))
 sys.path.insert(1, str(_DISTRIBUTION / "src"))
 from tools import broker_contract, instance, release, release_label, stack_command  # noqa: E402
+from tools import worker_image_context, worker_image_install  # noqa: E402
 from tests.tools import release_fixture  # noqa: E402
 
 Fixture = release_fixture.Fixture
@@ -38,10 +39,10 @@ class ABuildLandsInStaged(Fixture):
         self.assertEqual(record["store_schema_versions"], release_fixture.SCHEMAS)
         self.assertEqual(record["broker_contract_version"], 2)
         self.assertEqual(sorted(record["worker_images"]), ["claude", "codex"])
-        self.assertTrue(record["worker_images"]["codex"]["image"].startswith("sha256:c"))
+        self.assertTrue(record["worker_images"]["codex"]["digest"].startswith("sha256:c"))
         self.assertEqual(release_label.stated(release_label.read(target / "distro")), "staged " + target.name)
         self.assertEqual(instance.manifest(target / "distro")["digest"], record["runtime"]["digest"])
-        self.assertEqual(release.verify_sums(target), ["BUILD.json", "build.log"])
+        self.assertEqual(release.verify_sums(target), ["BUILD.json", "INSTALL.md", "build.log"])
         # The clone was checked out in the disposable work area, and removed.
         clone = [c for c in self.run.calls if c[:2] == ["git", "clone"]][0]
         self.assertIn("--no-hardlinks", clone)
@@ -101,9 +102,129 @@ class ABuildLandsInStaged(Fixture):
                 self.assertFalse(place.stat().st_mode & 0o020, place)
 
     def test_images_can_be_skipped(self):
-        record = json.loads((self.build(images=False) / "BUILD.json").read_text())
+        target = self.build(images=False)
+        record = json.loads((target / "BUILD.json").read_text())
         self.assertIsNone(record["worker_images"])
         self.assertFalse([c for c in self.run.calls if c[0] == "docker"])
+        # 04T: the context still ships, and the runtime's record still states
+        # each recipe's CLI build and marker, with no reference or digest.
+        shipped = worker_image_install.read(target / "distro" / worker_image_install.RECORD)
+        self.assertEqual({p: (e["reference"], e["digest"], e["cli_build"]) for p, e in shipped["providers"].items()},
+                         {"claude": (None, None, "2.1.339"), "codex": (None, None, "0.174.0")})
+        self.assertEqual(shipped["context_sha256"], record["worker_context"]["context_sha256"])
+
+
+class TheBuildShipsWorkerImages(Fixture):
+    """04T: every build carries its worker-context and each provider's image record,
+    and its images are built by the one owner from that context."""
+
+    def test_the_build_records_reference_digest_cli_build_and_marker_per_provider(self):
+        target = self.build()
+        record = json.loads((target / "BUILD.json").read_text())
+        context = target / release.WORKER_CONTEXT
+        manifest = worker_image_context.verify(context)
+        identity = worker_image_context.digest(context / "CONTEXT.json")
+        self.assertEqual(record["worker_context"], {"context_sha256": identity})
+        shipped = worker_image_install.read(target / "distro" / worker_image_install.RECORD)
+        self.assertEqual(shipped, {"schema": worker_image_install.SCHEMA, "context_sha256": identity,
+                                   "providers": record["worker_images"]})
+        marker = json.loads((_DISTRIBUTION.parent / "worker" / "verifier-layout-marker.json").read_text())
+        expected = {"codex": ("c", "0.174.0"), "claude": ("d", "2.1.339")}
+        for provider, entry in shipped["providers"].items():
+            self.assertEqual(sorted(entry), ["cli_build", "digest", "marker", "reference"])
+            self.assertEqual(entry["reference"], "baton-v12-worker:" + provider + "-" + identity[:16])
+            self.assertEqual(entry["digest"], "sha256:" + expected[provider][0] * 64)
+            self.assertEqual(entry["cli_build"], expected[provider][1])
+            self.assertEqual(entry["marker"], marker)
+        # Built from the CONTEXT, through the one owner's argv, once per provider.
+        builds = [c for c in self.run.calls if c[0] == "docker"]
+        self.assertEqual(sorted(c[3] for c in builds), sorted(r["dockerfile"] for r in manifest["providers"].values()))
+        for argv in builds:
+            self.assertEqual(argv[:3] + argv[4:5] + argv[6:], ["docker", "build", "-f", "--iidfile", "-t",
+                                                               argv[7], "."])
+        self.assertEqual(self.run.contexts, 1)
+        self.assertEqual((target / release.INSTALL).read_text(), "# Installing the fixture release\n")
+        self.assertIn(release.INSTALL, release.verify_sums(target))
+
+    def test_the_staged_context_is_verified_against_the_build_record(self):
+        target = self.build()
+        release.verify_staged(target)
+        place = target / release.WORKER_CONTEXT / "worker" / "baton_worker.py"
+        place.write_text("changed")
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            release.verify_staged(target)
+        self.assertIn("worker/baton_worker.py", str(refused.exception))
+        self.assertIn("just build " + self.commit, str(refused.exception))
+
+    def test_a_failed_image_build_names_its_fix_and_stages_nothing(self):
+        self.run.fail["docker"] = "engine said no"
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.build()
+        said = str(refused.exception)
+        self.assertIn("worker image build failed", said)
+        self.assertIn("--no-images " + self.commit, said)
+        self.assertEqual(list((self.base / "staged" / "snapshots").iterdir()), [])
+
+    def test_a_failed_context_names_its_fix_and_stages_nothing(self):
+        self.run.fail["context"] = "no index"
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.build()
+        self.assertIn("worker-context of " + self.commit[:8], str(refused.exception))
+        self.assertIn("just build " + self.commit, str(refused.exception))
+        self.assertFalse([c for c in self.run.calls if c[0] == "docker"])
+        self.assertEqual(list((self.base / "staged" / "snapshots").iterdir()), [])
+
+    def predating(self):
+        """A commit made before 04T: its tree has no tools.worker_image_context."""
+        release_fixture.git(self.repository, "rm", "--quiet", "v12/python/tools/worker_image_context.py")
+        release_fixture.git(self.repository, "commit", "--quiet", "-m", "pre-04T")
+        self.commit = release_fixture.git(self.repository, "rev-parse", "HEAD")
+        return self.commit
+
+    def test_a_commit_before_the_worker_context_is_refused_by_name(self):
+        commit = self.predating()
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.build(commit)
+        said = str(refused.exception)
+        self.assertIn("commit " + commit[:8] + " predates the worker-context (04T)", said)
+        self.assertIn("build it with that commit's release tool", said)
+        self.assertIn("--no-images " + commit, said)
+        self.assertNotIn("network", said)
+        self.assertEqual(self.run.contexts, 0)
+        self.assertFalse([c for c in self.run.calls if c[0] == "docker"])
+        self.assertEqual(list((self.base / "staged" / "snapshots").iterdir()), [])
+
+    def test_a_commit_before_the_worker_context_builds_runtime_only_without_images(self):
+        commit = self.predating()
+        target = self.build(commit, images=False)
+        record = json.loads((target / "BUILD.json").read_text())
+        self.assertIsNone(record["worker_images"])
+        self.assertIsNone(record["worker_context"])
+        self.assertFalse((target / release.WORKER_CONTEXT).exists())
+        self.assertFalse((target / "distro" / worker_image_install.RECORD).exists())
+        self.assertEqual(self.run.contexts, 0)
+        self.assertEqual(release.verify_staged(target)["commit"], commit)
+
+    def test_a_commit_before_the_worker_context_is_not_released(self):
+        commit = self.predating()
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.release(images=False)
+        self.assertIn("commit " + commit[:8] + " predates the worker-context (04T)", str(refused.exception))
+        self.assertFalse((self.base / "releases" / "12.0.0-rc.1").exists())
+
+    def test_a_staged_build_without_a_context_is_rebuilt_before_a_release(self):
+        """A staged build from before 04T has no worker-context; a release cannot ship it."""
+        target = self.build()
+        record = json.loads((target / "BUILD.json").read_text())
+        del record["worker_context"]
+        (target / "BUILD.json").write_text(json.dumps(record))
+        # Its sums are rewritten as a pre-04T build's would be.
+        names = ["BUILD.json", "build.log", release.INSTALL]
+        (target / "SHA256SUMS").write_text("".join("%s  %s\n" % (release._sha256(target / n), n) for n in names))
+        import datetime
+        self.release(now=lambda: datetime.datetime(2026, 12, 16, tzinfo=datetime.timezone.utc))
+        self.assertEqual(len(release.staged_builds(self.base)), 2)
+        self.assertNotIn("reusing  staged build " + target.name, self.stream.getvalue())
 
 
 class TestAllEvidence(Fixture):
@@ -221,12 +342,19 @@ class OneReleaseCommand(Fixture):
         self.assertEqual(target.stat().st_mode & 0o777, 0o555)
         self.assertEqual((target / archive).stat().st_mode & 0o777, 0o444)
         self.assertEqual(os.readlink(self.base / "releases" / "current"), "12.0.0-rc.1")
-        # The archive: distro/ only, sorted, fixed mtimes, no owners, labelled.
+        # The archive: distro/, worker-context/ and INSTALL.md (04T), sorted, fixed
+        # mtimes, no owners, labelled.
         with tarfile.open(target / archive) as held:
             members = held.getmembers()
             names = [m.name for m in members]
-            self.assertEqual(names[0], "distro")
-            self.assertEqual(names, ["distro"] + sorted(names[1:]))
+            self.assertEqual({n.split("/")[0] for n in names}, {"distro", "worker-context", "INSTALL.md"})
+            self.assertEqual(names, sorted(names))
+            context = held.extractfile("worker-context/CONTEXT.json").read()
+            self.assertEqual(manifest["worker_context"], {"context_sha256": hashlib.sha256(context).hexdigest(),
+                                                          "directory": "worker-context"})
+            shipped = json.loads(held.extractfile("distro/worker-images.json").read())
+            self.assertEqual(shipped["context_sha256"], hashlib.sha256(context).hexdigest())
+            self.assertEqual(shipped["providers"], manifest["worker_images"])
             self.assertEqual({m.mtime for m in members}, {int(release_fixture.git(
                 self.repository, "show", "-s", "--format=%ct", self.commit))})
             self.assertEqual({(m.uid, m.gid, m.uname, m.gname) for m in members}, {(0, 0, "", "")})

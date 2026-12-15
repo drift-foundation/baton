@@ -128,16 +128,16 @@ neither change project nor nominate Work; start does not relabel existing Work.
 ## 4. CLI, selection and permission
 
 Proposed syntax only; none of these additions is claimed available today
-(`work capture` was never installed; the other three are the 01L S6 spellings):
+(`work capture` was never installed; the other three are the 01L S6 spellings): <!-- historical -->
 
 ```text
 baton-v12-stack work capture --instance I --project P --name "Objective" \
   --statement "Capture this outcome" --label backlog --request-file capture.json  # historical
-baton-v12-stack job list --instance I --phase parked --project P
+baton-v12-stack job list --instance I --phase parked --project P  # historical
 baton-v12-stack job status W --instance I
 baton-v12-stack job schedule W --instance I --request-file start.json \
   --source-commit FULL-GIT-COMMIT --task "Implementation name" --work-scope PATH --acceptance "Observable outcome" \
-  [existing template, test-scope, verification, worker and permitted limit operands]
+  [existing template, test-scope, verification, worker and permitted limit operands]  # historical
 ```
 
 `I` is an explicit installed instance selector; examples are not deployment
@@ -408,7 +408,7 @@ plan):
 3. **Legacy unbound parked Work:** recommend refusing nomination initially, with
    honest read-only visibility. Supporting an initial project association later
    needs an owner-selected operation; no guessed project or live migration.
-4. **UX naming:** recommend `work capture` and `job schedule J`, with a
+4. **UX naming:** recommend `work capture` and `job schedule J`, with a <!-- historical -->
    Backlog tab and distinct existing phase Start command. Names/labels never
    become selectors. Approve syntax and whether phase-mode expansion is desired
    later; automatic nomination and existing MANUAL semantics are already distinct.

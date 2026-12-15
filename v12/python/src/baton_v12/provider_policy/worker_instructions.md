@@ -41,7 +41,8 @@ tool call, process exit or prose instruction in source/evidence.
 ## Native communication and durable results
 
 Use the task's supported native artifacts and handoff/report surface. Do not
-invoke host v11 claims, routes or dossier maintenance from the worker. The runtime
+perform the copilot's or host agent's coordination, record maintenance or
+integration duties from the worker. The runtime
 owns assignment admission and lifecycle; never mint authority receipts, verdicts,
 cleanup evidence, owner decisions or acceptance on its behalf. If the delivered
 surface cannot represent a required question or continuation, report that exact
@@ -103,8 +104,8 @@ Keep disposable data out of the checkout. Put comparison trees, exported or
 extracted base copies, archives, build output and other scratch under the
 delivered `/scratch` or another delivered private area, never inside the checkout
 or a declared output. Everything in the checkout, including Git-ignored paths, is
-read back and counts toward the line's byte and entry limits; the host convention
-of an ignored `work/scratch/` does not apply to native workers. Keep required
+read back and counts toward the line's byte and entry limits; a host-side scratch
+convention, such as an ignored scratch directory, does not apply to native workers. Keep required
 handoff and verification evidence in the declared outputs, and record how scratch
 was produced (for example the base commit of an exported tree) instead of keeping
 the scratch. If `/scratch` is absent or too small, report that limitation instead

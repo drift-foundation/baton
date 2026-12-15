@@ -2323,9 +2323,13 @@ class LayoutNomination(unittest.TestCase):
             self.assertEqual(line[sep - project_width:sep], seen['project_name'].rjust(project_width))
             self.assertEqual(line[sep + 3:sep + 3 + team_width], seen['team_name'].rjust(team_width))
             self.assertEqual(line[sep + 3 + team_width:sep + 5 + team_width], '  ')
+            # 04N: the Run's counts are their own column between team and the
+            # status, which stays the row's last field.
+            counts = max(len(one.get('progress', '')) for _, one, _ in view.jobs)
+            self.assertEqual(line[sep + 5 + team_width:sep + 7 + team_width + counts], seen.get('progress', '').ljust(counts) + '  ')
             status = job_observation.index_status(next(record for key, _, record in view.jobs if key == job_id), seen)[0]
             self.assertTrue(line.endswith(status), line)
-            self.assertEqual(len(line), sep + 7 + team_width + len(status))
+            self.assertEqual(len(line), sep + 9 + team_width + counts + len(status))
 
     def test_selection_identity_filters_search_and_nomination_are_preserved(self):
         s = self.session

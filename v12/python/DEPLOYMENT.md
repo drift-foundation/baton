@@ -2492,22 +2492,22 @@ Authority and project. Retain a fresh UUIDv4 request and its operands before
 invoking a mutation; retry with exactly those operands after an interrupted reply.
 
 ```text
-baton-v12-stack job prerequisite add B --instance I --requires A --request-id UUID
-baton-v12-stack job prerequisites B --instance I
-baton-v12-stack job dependents A --instance I
-baton-v12-stack job prerequisite remove B --instance I --edge EDGE_UUID --request-id UUID
-baton-v12-stack job mark-done A --instance I --request-id UUID --reason "Successful owner disposition"
+baton-v12-stack job prerequisite add J2 --instance I --requires J1 --request-id UUID
+baton-v12-stack job prerequisites J2 --instance I
+baton-v12-stack job dependents J1 --instance I
+baton-v12-stack job prerequisite remove J2 --instance I --edge EDGE_UUID --request-id UUID
+baton-v12-stack job mark-done J1 --instance I --request-id UUID --reason "Successful owner disposition"
 ```
 
-Add edges before nominating B with `job schedule B`. Every remaining
+Add edges before nominating J2 with `job schedule J2`. Every remaining
 prerequisite must have a selected, fully admitted Run with canonical successful
 DONE. Accepted review, manual closure, cancellation, archive and failure alone
 are insufficient. A blocked nominated Run consumes no worker allocation. The
 manager discovers completion and removal on subsequent scans and resumes its
 normal scheduling. An unselected Job stays parked.
 
-Remove an edge while B is parked or nominated and waiting, before its first
-allocation. Removal preserves history and changes neither A nor A's other
+Remove an edge while J2 is parked or nominated and waiting, before its first
+allocation. Removal preserves history and changes neither J1 nor J1's other
 dependents. An interrupted nominated removal retains an admission fence and is
 resumed by the manager; an interrupted nomination must first resume its retained
 `start-work` request. Request identity collisions refuse without changing edges.

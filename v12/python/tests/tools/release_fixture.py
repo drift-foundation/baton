@@ -4,8 +4,12 @@ Not a test module. Everything is created under a temporary directory: a real
 disposable Git repository standing in for the protected checkout (it is created,
 committed and branched HERE, never the development repository), a release root,
 and stand-in runtimes of ordinary files. The one command that would need a real
-toolchain -- the bundle build, `just test-all`, `identity`, `docker build`, and
-an instance's stop/start/status -- goes through an injected runner; Git is real.
+toolchain -- the bundle build, `just test-all`, `identity`, the clone's
+worker-context writer (which fetches wheels), `docker build`, and an instance's
+stop/start/status -- goes through an injected runner; Git is real. 04T: the
+fixture commit carries the real worker recipes with a synthetic wheel lock
+(`worker_context_fixture`), so the context is written by the real
+`worker_image_context` from synthetic wheels and no package index is reached.
 `just test-all` is stubbed at its process boundary: it writes the log (with the
 source-identity header), the ledger and the before/after identities the real
 recipe writes, for a two-group stand-in runner module the fixture commits.
@@ -14,12 +18,14 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import tempfile
 import unittest
 
-from tools import instance, release, release_label, runtime_upgrade
+from tests.tools import worker_context_fixture
+from tools import instance, release, release_label, runtime_upgrade, worker_image_context
 
 SCHEMAS = {"authority_store": 10, "job_store": 19, "control_store": 20, "integration_store": 6}
 GIT_ENV = {"GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
@@ -64,6 +70,11 @@ def write_sources(checkout, schemas=SCHEMAS, broker=2):
     place.parent.mkdir(parents=True, exist_ok=True)
     place.write_text("BROKER_CONTRACT_VERSION = %d\n" % broker)
     (Path(checkout) / "v12" / "justfile").write_text("# fixture\n")
+    (Path(checkout) / "v12" / release.INSTALL).write_text("# Installing the fixture release\n")
+    worker_context_fixture.write_sources(Path(checkout) / "v12")
+    # The commit's own context writer: its presence marks a commit made after 04T.
+    place = Path(checkout) / release.CONTEXT_WRITER
+    shutil.copyfile(Path(worker_image_context.__file__), place)
     (Path(checkout) / release.PARALLEL_TEST).write_text(SUITE)
 
 
@@ -128,12 +139,26 @@ class Runner:
         # How the stubbed `just test-all` run turns out.
         self.suite = {"fail": None, "skip": None, "drift": False, "exit": 0}
         self.test_runs = 0
+        self.contexts = 0
 
     def __call__(self, argv, *, cwd=None, env=None, timeout=None, log=None):
         argv = [str(a) for a in argv]
         self.calls.append(argv)
         if argv[0] == "git":
             return release._run(argv, cwd=cwd, env=dict(os.environ, **GIT_ENV), log=log)
+        if argv[1:4] == ["-B", "-m", "tools.worker_image_context"]:
+            # The clone's own context writer, at its process boundary: the real
+            # writer of this tree, fed synthetic wheels for the clone's lock.
+            self.contexts += 1
+            if "context" in self.fail:
+                return subprocess.CompletedProcess(argv, 1, "", self.fail["context"])
+            clone, destination = Path(argv[4]), Path(argv[5])
+            if not (clone / release.CONTEXT_WRITER).is_file():     # as `python -m` would answer
+                return subprocess.CompletedProcess(argv, 1, "", "No module named tools.worker_image_context\n")
+            wheels = destination.parent / "fixture-wheels"
+            worker_context_fixture.write_wheels((clone / "v12/python/requirements.lock").read_text(), wheels)
+            worker_image_context.write_context(clone, destination, wheels=wheels)
+            return self.ok()
         verb = next((a for a in argv[1:] if not a.startswith("-") and not a.startswith("/")), "")
         # 01L S6e: A RUNTIME SERVES ONE SPELLING. A runtime this fixture built
         # (it carries release.json) serves the new nouns; an installed
@@ -166,6 +191,8 @@ class Runner:
             write_runtime(out, "built")
             return self.ok()
         if argv[0] == "docker":
+            if "docker" in self.fail:
+                return subprocess.CompletedProcess(argv, 1, "", self.fail["docker"])
             iid = argv[argv.index("--iidfile") + 1]
             Path(iid).write_text("sha256:" + ("c" if "codex" in " ".join(argv) else "d") * 64 + "\n")
             return self.ok()

@@ -908,6 +908,10 @@ class ManagerOperations:
                 setattr(result, name, getattr(prepare(snapshot['store'], result.control), observer.__name__))
         return result
 
+    def review_rounds(self, store, job_id, stages, *, gathered=None):
+        from .run_progress import review_rounds
+        return review_rounds(store, self.control, job_id, stages, gathered=gathered)
+
     def canonical_operation(self, act, offer_id):
         return canonical_operation(act, offer_id)
 

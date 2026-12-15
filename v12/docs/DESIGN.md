@@ -450,7 +450,7 @@ JR-2 separately permits later replacement runs.
 Same-intent interrupted starts resume; visible holds do not expire. Withdrawal,
 automatic repark and manual-mode expansion are deferred. Legacy unassigned Jobs
 remain readable and initially cannot be nominated. Planned host surfaces are
-`work capture`, `manager start-work` and a read-only Backlog tab. The first slice
+`work capture`, `manager start-work` and a read-only Backlog tab. The first slice <!-- historical -->
 selects only Authority capture, persistence, replay and public reads; nomination,
 CLI, scheduler, read model, TUI and field migration remain later slices. Existing
 ordinary creation and historical Job/project reads and receipts retain their
@@ -459,7 +459,7 @@ meaning and bytes.
 ### Parked Job nomination — owner selection 2026-11-30
 
 The selected nomination slice of [PARKED-WORK-PLAN](PARKED-WORK-PLAN.md)
-supersedes the capture-only deferral above for `manager start-work` (installed
+supersedes the capture-only deferral above for `manager start-work` (installed <!-- historical -->
 since 01L S6b as `job schedule J`). The
 installed authenticated owner MAY select one captured, project-bound parked
 Job by its full identity and supply ordinary automatic template operands.
@@ -2593,7 +2593,7 @@ entry is `baton-v12-stack`; omit that prefix in the table. Revalidated against
 `tests/fixtures/command-entry-points.json` at
 `58c2f95c089bc522f1090dce0dbf6733074dacf9`. The fixture omits top-level
 `identity`, help and version because they do not take mutation operands; include
-them here. Capture exists as an Authority API, not an installed `work capture`
+them here. Capture exists as an Authority API, not an installed `work capture` <!-- historical -->
 parser at this base. No new behavior may be inferred from a renamed parser.
 
 Notation: **J** = existing full Work ID or its exact stable display ID;
@@ -2635,7 +2635,7 @@ router takes it.
 
 | Former command(s), each leaf included (refused, naming the installed line) | Noun acted on; identity | Installed command and identity (01L S6) |
 | --- | --- | --- |
-| `work capture` (API only; no current CLI leaf) | Parked item; capture O and project UUID, returns J | Not installed (no CLI leaf); target `job create` without a Run, returning J with zero runs |
+| `work capture` (API only; no current CLI leaf) <!-- historical --> | Parked item; capture O and project UUID, returns J | Not installed (no CLI leaf); target `job create` without a Run, returning J with zero runs |
 | `manager create` (automatic and `--mode manual`) | New Run and item; request/Run UUID, project UUID | `job create --schedule` (automatic, or `--mode manual` for a MANUAL Run), returns J and initial R; optional manual control retained |
 | `manager submit` | Admission document; request O and document Run IDs | `job submit` with its admission document, explicitly identified batch Jobs/runs and replay O |
 | `manager start-work` (both forwarding paths) | Captured item; `--work` J, new R, exact commit | `job schedule J`, first selection only; exact replay always original R |
@@ -2691,6 +2691,7 @@ router takes it.
 | `bootstrap` | Installation inputs/destination, optional build | `instance bootstrap`; existing input contracts preserved |
 | `writer-preflight` | Configured writer proof; installed instance/configuration and proof inputs | `admin writer-preflight`; no inferred Job authorization |
 | `pool add-worker`, `pool compose-worker`, `pool upgrade-image` | Pool worker/profile/image; I, worker/profile IDs, image | Same names under `pool`; any historical Work binding remains a Job binding |
+| None: new (04E slice 1's standalone installer script was never shipped) | A release's worker images; O, worker-context and state directories | `pool install-images --request-id O --state DIR`; `--context DIR` defaults to the `worker-context/` unpacked beside the runtime. Builds each provider image once through the one build owner and writes `DIR/worker-images.json`; the same O and context replays, the same O with another context refuses (04T, owner-approved 04S design 2026-12-15) |
 | `pool transition-policy`, `pool policy-identity` | Pool policy generation; I, policy identity/O | Same names; no Job/Run reinterpretation |
 | `catalog list-projects`, `catalog list-teams`, `catalog show-project` | Project/team catalog; Authority, project UUID for show | Same names and IDs |
 | `catalog register-team`, `catalog register-project`, `catalog rename-project` | Team/project registration or rename; UUID and O | Same names and owner authorization |
@@ -2736,6 +2737,24 @@ versions. Image records include upstream base digest, architecture, OS/runtime,
 provider package and build provenance. Base-image changes are deliberate updates,
 not consequences of a moving tag. Current vendor/model versions are deployment
 selections rather than architectural constants in this specification.
+
+**Release worker images (04T, owner-approved 04S design 2026-12-15).** A release
+archive carries `distro/`, `worker-context/` (the worker image build inputs: the
+provider recipes, their COPY sources and the locked Python wheels, every file pinned
+by `CONTEXT.json`) and `INSTALL.md`; MANIFEST.json pins `CONTEXT.json`. One owner
+runs `docker build` for worker images, `tools/worker_image_install.py`: the release
+build (`just build`, `just release`) and the installed `pool install-images` both
+build each provider recipe of a verified context through it. Each writes one
+`worker-images.json` (`baton.v12.worker-images/1`): `context_sha256` and, per
+provider, `reference` (the local tag), `digest` (the image ID), `cli_build` (the
+provider CLI version the recipe pins) and `marker` (the verifier-layout marker
+document the recipe copies to `/opt/baton`, or null). A release's record sits in
+`distro/` beside the executable, bound by the runtime digest (built without images,
+its `reference` and `digest` are null); an installation's record is in the state
+directory it names, because image IDs are local build results and need not match the
+release's. `pool add-worker` (04S) reads these four fields as defaults. The command
+refuses a context whose `CONTEXT.json` differs from the one its own runtime's record
+names. The clean-install gate is not yet part of `just release`.
 
 A stopped, settled instance can upgrade its host runtime, selected provider images and
 adapter policies together. The installed build validates the prior pins and the

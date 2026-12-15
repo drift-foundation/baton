@@ -1281,8 +1281,11 @@ def check(place, *, stream=sys.stdout):
     return 0
 
 
-def main(argv=None, *, stream=sys.stdout):
+def main(argv=None, *, stream=None):
     import argparse
+    # Resolved per call, so a caller's redirected stdout (the installed
+    # dispatcher's receipt capture, 035) sees what a verb prints.
+    stream = sys.stdout if stream is None else stream
     from tools import cli_help, cli_renames
     parser = command_errors.ArgumentParser(
         prog="baton-v12-stack pool",
@@ -1308,9 +1311,11 @@ def main(argv=None, *, stream=sys.stdout):
                       "profile names already certified under another digest and removed workers still pinned "
                       "by a Job; safe while the stack is serving (W02W)")
     checking.add_argument("--inputs", required=True, help="the install-inputs document `bootstrap --inputs` would consume")
-    from tools import worker_image_upgrade, pool_policy
+    from tools import worker_image_upgrade, pool_policy, worker_image_install
     pool_policy.arguments(verbs)
     worker_image_upgrade.arguments(verbs)
+    # 04T: the worker images of the release this runtime came from.
+    worker_image_install.arguments(verbs)
     composing = verbs.add_parser(
         VERB_COMPOSE,
         help="compose one worker document for an installed instance from "
@@ -1420,6 +1425,8 @@ def main(argv=None, *, stream=sys.stdout):
             return pool_policy.run(taken, stream)
         if taken.verb == "upgrade-image":
             return worker_image_upgrade.run(taken, stream)
+        if taken.verb == worker_image_install.VERB:
+            return worker_image_install.run_command(taken, stream)
         if taken.verb == VERB_COMPOSE \
                 and taken.role != bootstrap.PUBLICATION_ROLE:
             absent = [flag for flag, value in (

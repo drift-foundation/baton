@@ -248,6 +248,10 @@ class _Observing:
         """W102482 (00A): each non-current attempt's retained cause records."""
         return self._operations.attempt_cause_history(stage)
 
+    def review_rounds(self, store, job_id, stages, *, gathered=None):
+        from .run_progress import review_rounds
+        return review_rounds(store, self._control, job_id, stages, gathered=gathered)
+
     def review_verdict(self, *, attempt_id, generation):
         """W385263: the verdict bound to this review attempt and its candidate."""
         return review_verdicts.matching(self._control, attempt_id=attempt_id, generation=generation)
@@ -339,6 +343,10 @@ class _ReadOnly:
     def attempt_cause_history(self, stage):
         """W102482 (00A): each non-current attempt's retained cause records."""
         return self._operations.attempt_cause_history(stage)
+
+    def review_rounds(self, store, job_id, stages, *, gathered=None):
+        from .run_progress import review_rounds
+        return review_rounds(store, self._control, job_id, stages, gathered=gathered)
 
     def review_verdict(self, *, attempt_id, generation):
         """W385263: the verdict bound to this review attempt and its candidate."""

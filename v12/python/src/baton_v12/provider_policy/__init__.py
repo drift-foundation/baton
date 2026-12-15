@@ -92,11 +92,11 @@ Applies to you:
 - Protected-main and task boundaries, wherever a repository is mounted.
 
 Does not apply to you:
-- The host-agent procedures in the source tree's AGENTS.md and
-  docs/HOST-INTEGRATION.md: v11 claims, routes and readiness, host
-  handoffs, dossier and review-journal maintenance, host integration and
-  human Git checkpoints. Do not perform them. The safety, scope and honest
-  evidence rules stated there still hold.
+- The copilot and owner guide (EFFECTIVE-BATON.md) and the project's own
+  host-agent procedures, such as those in its AGENTS.md: host coordination
+  and handoffs, record and review-journal maintenance, integration and
+  protected Git checkpoints. Do not perform them. The safety, scope and
+  honest evidence rules stated there still hold.
 
 This label states which instructions apply. It grants no permission and
 removes no restriction.

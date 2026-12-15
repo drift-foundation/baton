@@ -1,6 +1,6 @@
 # Using Baton v12 effectively
 
-Start with the task you want to accomplish.
+Start with the task you want to accomplish. For the working conventions behind these tasks (handoffs, rulings, review rounds, records and recovery), read the [copilot and owner guide](../EFFECTIVE-BATON.md).
 
 - [Queue work while the pool is busy](queue-work.md)
 - [Let the pool choose among qualified workers](choose-pool-capacity.md)

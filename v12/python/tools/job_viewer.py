@@ -318,8 +318,11 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
         observed = dict(observed, **job_observation.closed_marks(closing.get(held), job, observed))
         word = observed["closed_word"]
         lines.append("JOB " + front + observed["job_name"] + " | " + observed["project_name"] + " | " + observed["team_name"]
-                     + "   submission " + str(job.get("submission_id")
-                                              or UNKNOWN) + "   " + (word if observed["closed_settled"] else word + " · " + observed["labelled_headline"] if word else observed["labelled_headline"])
+                     + "   submission " + str(job.get("submission_id") or UNKNOWN)
+                     # 04N: the Run's counts are their own field BEFORE the
+                     # headline, which stays the row's last field.
+                     + "   " + observed["progress"]
+                     + "   " + (word if observed["closed_settled"] else word + " · " + observed["labelled_headline"] if word else observed["labelled_headline"])
                      + (" · " + job_observation.index_reason(observed) if job_observation.index_reason(observed) else ""))
         if observed["headline_reason"]:
             lines.append("  " + observed["headline_reason"])
@@ -442,6 +445,8 @@ def render_detail(snapshot, job_id, *, now, wall_now=None,
     observed_at = snapshot.observed_at
     lines.append("  Run age " + job_observation.job_age(job, observed_at))
     lines.append("  " + observed["summary"])
+    _, earlier = job_archive.current_runs(snapshot.document)
+    lines.extend("  " + line for line in job_observation.earlier_run_progress(earlier.get(job_id, [])))
     for stage, one in zip(job.get("stages") or [], observed["phases"]):
         lines.append("")
         lines.append("  STAGE " + one["stage_id"] + "  [" + one["position"] + "]")

@@ -1,8 +1,9 @@
 # Baton
 
-Baton coordinates engineering work across people and agents.
+Baton coordinates engineering work across people and agents: it schedules Jobs on a pool of provider-backed workers, has every change independently reviewed, and keeps each Job's history and evidence.
 
-- [v12](v12/README.md) is the active version.
-- [v11](v11/README.md) contains the frozen implementation, tools, configuration, and tests.
+**Start here: [v12/README.md](v12/README.md)** — install a release, set up an instance and run a first reviewed Job.
 
-See [development storage and recovery](docs/DEVELOPMENT-STORAGE.md) for the repository’s storage conventions.
+Teams adopting Baton: [Effective Baton](v12/docs/EFFECTIVE-BATON.md) explains how to work with Baton as owner or copilot, including a section to paste into your project's existing AGENTS.md.
+
+Contributors: see [development storage and recovery](docs/DEVELOPMENT-STORAGE.md) for the repository’s storage conventions.

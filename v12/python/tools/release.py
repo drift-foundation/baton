@@ -3,12 +3,15 @@
 v12/README.md, "Installation and releases", is the target this implements:
 
     <root>/staged/snapshots/<ts>-baton-<sha8>/   `just build <sha>`: every build
-        distro/            the frozen one-folder runtime (release.json: "staged <id>")
+        distro/            the frozen one-folder runtime (release.json: "staged <id>",
+                           worker-images.json: each provider's image record, 04T)
+        worker-context/    the worker image build inputs, pinned by CONTEXT.json (04T)
         BUILD.json         commit, tree, identity, runtime digest, store schema
-                           versions, broker contract version, worker image digests
-        build.log, SHA256SUMS
+                           versions, broker contract version, worker images and context
+        INSTALL.md, build.log, SHA256SUMS
     <root>/releases/<version>/                   `just release <version>`, read-only
-        baton-<version>-linux-x86_64.tar.gz      distro/, sorted entries, fixed mtimes
+        baton-<version>-linux-x86_64.tar.gz      distro/, worker-context/, INSTALL.md;
+                                                 sorted entries, fixed mtimes
         MANIFEST.json, evidence.json, SHA256SUMS
     <root>/releases/current -> <version>         the highest certified version
     <root>/evidence/<tree>.json                  one green `just test-all` of that tree
@@ -41,7 +44,7 @@ import sys
 import tarfile
 import tempfile
 
-from tools import instance, release_label
+from tools import instance, release_label, worker_image_context, worker_image_install
 
 BUILD_SCHEMA = "baton.v12.staged-build/1"
 MANIFEST_SCHEMA = "baton.v12.release-manifest/1"
@@ -75,6 +78,13 @@ BROKER_SOURCE = ("v12/python/tools/broker_contract.py", "BROKER_CONTRACT_VERSION
 CONVERTERS = {"authority_store": "tools.authority_conversion (authority-store)",
               "job_store": "tools.job_store_conversion (job-store)"}
 WORKER_IMAGES = (("codex", "worker/Dockerfile.codex"), ("claude", "worker/Dockerfile.claude"))
+# 04T: what a release archive carries beside the runtime. `pool install-images`
+# builds WORKER_CONTEXT; INSTALL.md is the commit's own installation guide.
+WORKER_CONTEXT = "worker-context"
+INSTALL = "INSTALL.md"
+ARCHIVED = ("distro", WORKER_CONTEXT, INSTALL)
+# A commit's own worker-context writer; a commit without it predates 04T.
+CONTEXT_WRITER = "v12/python/tools/worker_image_context.py"
 
 VERSION = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$")
 
@@ -298,30 +308,30 @@ def build(sha, *, base, repository, stream, run=_run, now=_now, images=True):
                                  "of that commit (build_stamp " + json.dumps(stamp, sort_keys=True)[:300]
                                  + "); see " + str(log) + " and rerun `just build " + commit + "`.")
         schemas, broker = declared(clone)
-        worker_images = {}
-        if images:
-            for provider, dockerfile in WORKER_IMAGES:
-                iid = work / (provider + ".iid")
-                tag = "baton-v12-worker:" + provider + "-" + commit[:8]
-                done = run(["docker", "build", "-f", dockerfile, "--iidfile", str(iid), "-t", tag, "."],
-                           cwd=str(clone / "v12"), log=log, timeout=3600)
-                if done.returncode != 0 or not iid.is_file():
-                    raise ReleaseRefusal("the " + provider + " worker image build failed; see " + str(log)
-                                         + ". Fix it and rerun `just build " + commit + "` (or build without "
-                                         "images: python3 -m tools.release build --no-images " + commit + ").")
-                worker_images[provider] = {"dockerfile": dockerfile, "tag": tag, "image": iid.read_text().strip()}
+        context, images_record = _worker_images(clone, commit, work, log, run=run, images=images)
+        # The runtime carries its worker-image record beside itself, bound by the runtime digest.
+        if images_record is not None:
+            _write_json(distro / worker_image_install.RECORD, images_record)
         release_label.write(distro, release_label.staged(build_id, commit))
         runtime = instance.manifest(distro)
         record = {"schema": BUILD_SCHEMA, "id": build_id, "commit": commit, "tree": tree,
                   "commit_time": commit_time, "built_at": now().isoformat(timespec="seconds"),
                   "identity": said, "runtime": {"files": runtime["files"], "digest": runtime["digest"]},
                   "store_schema_versions": schemas, "broker_contract_version": broker,
-                  "worker_images": worker_images if images else None}
+                  "worker_images": images_record["providers"] if images else None,
+                  "worker_context": None if images_record is None
+                  else {"context_sha256": images_record["context_sha256"]}}
         assembling = Path(tempfile.mkdtemp(prefix="." + build_id + ".partial-", dir=places["staged"]))
         os.rename(distro, assembling / "distro")
+        if context is not None:
+            os.rename(context, assembling / WORKER_CONTEXT)
+        sums = ["BUILD.json", "build.log"]
+        if (clone / "v12" / INSTALL).is_file():
+            shutil.copyfile(clone / "v12" / INSTALL, assembling / INSTALL)
+            sums.append(INSTALL)
         shutil.copyfile(log, assembling / "build.log")
         _write_json(assembling / "BUILD.json", record)
-        _sums(assembling, ["BUILD.json", "build.log"])
+        _sums(assembling, sums)
         os.chmod(assembling, 0o755)
         os.rename(assembling, target)
     finally:
@@ -332,6 +342,56 @@ def build(sha, *, base, repository, stream, run=_run, now=_now, images=True):
     print("next     just deploy <instance> " + build_id + "   (a release: just release <version> with main at "
           + commit[:12] + ")", file=stream)
     return target
+
+
+def _worker_images(clone, commit, work, log, *, run=_run, images=True):
+    """(context directory, worker-images record) of one build. 04T.
+
+    THE COMMIT WRITES ITS OWN CONTEXT: its `tools.worker_image_context` runs in
+    the disposable clone (fetching the locked wheels), so no code of the built
+    commit runs in this process. THE IMAGES ARE BUILT BY THE ONE OWNER,
+    `worker_image_install.install`, from that context -- exactly as an
+    installation's `pool install-images` builds them. Without images the record
+    still states each provider's CLI build and marker, with no reference or digest.
+
+    A COMMIT FROM BEFORE 04T has no context writer. Without images it builds
+    runtime-only, (None, None): no context and no record, and `release` will not
+    reuse such a build. With images it is refused by name, never as a network fault.
+    """
+    context = work / WORKER_CONTEXT
+    retry = ("rerun `just build " + commit + "` (or build without images: python3 -m tools.release build "
+             "--no-images " + commit + ")")
+    if not (clone / CONTEXT_WRITER).is_file():
+        if not images:
+            return None, None
+        raise ReleaseRefusal("commit " + commit[:8] + " predates the worker-context (04T): it has no "
+                             + CONTEXT_WRITER + ", so its worker images cannot be built here; build it with that "
+                             "commit's release tool, or build its runtime only: python3 -m tools.release build "
+                             "--no-images " + commit)
+    done = run([sys.executable, "-B", "-m", "tools.worker_image_context", str(clone), str(context)],
+               cwd=str(clone / "v12" / "python"), log=log, timeout=3600)
+    try:
+        if done.returncode != 0:
+            raise worker_image_context.ContextRefusal("exit " + str(done.returncode))
+        manifest = worker_image_context.verify(context)
+        identity = worker_image_context.digest(context / "CONTEXT.json")
+        declared = worker_image_install.facts(context, manifest)
+    except worker_image_context.ContextRefusal as failure:
+        raise ReleaseRefusal("writing the worker-context of " + commit[:8] + " failed (" + str(failure) + "); see "
+                             + str(log) + ". It fetches the locked wheels, so check the network and "
+                             "python/requirements.lock, then rerun `just build " + commit + "`.")
+    providers = {provider: dict(reference=None, digest=None, **facts) for provider, facts in declared.items()}
+    if images:
+        state = work / "image-state"
+        try:
+            providers = worker_image_install.install(context, state, run=run, rerun="just build " + commit)["providers"]
+        except (worker_image_install.InstallRefusal, worker_image_context.ContextRefusal) as failure:
+            raise ReleaseRefusal("the worker image build failed: " + str(failure) + ". Fix it and " + retry + ".")
+        finally:
+            for one in sorted(state.glob("*.log")) if state.is_dir() else ():
+                with open(log, "a") as writing:
+                    writing.write(one.read_text(errors="replace"))
+    return context, {"schema": worker_image_install.SCHEMA, "context_sha256": identity, "providers": providers}
 
 
 def _identity(command, run=_run):
@@ -359,6 +419,15 @@ def verify_staged(directory):
     if held["digest"] != record["runtime"]["digest"]:
         raise ReleaseRefusal(str(directory / "distro") + " no longer digests as BUILD.json records; it was "
                              "changed after the build. Rebuild with `just build " + record["commit"] + "`.")
+    if record.get("worker_context") is not None:
+        try:
+            worker_image_context.verify(directory / WORKER_CONTEXT)
+            context = worker_image_context.digest(directory / WORKER_CONTEXT / "CONTEXT.json")
+        except (worker_image_context.ContextRefusal, OSError) as failure:
+            context = str(failure)
+        if context != record["worker_context"]["context_sha256"]:
+            raise ReleaseRefusal(str(directory / WORKER_CONTEXT) + " is not the worker-context BUILD.json records ("
+                                 + context[:200] + "); rebuild with `just build " + record["commit"] + "`.")
     return record
 
 
@@ -579,14 +648,18 @@ def check_evidence(path, tree, commit=None, groups=None):
 # -- `just release <version>` ----------------------------------------------------
 
 
-def _deterministic_tar(distro, target, mtime):
-    """distro/ as a gzip tar: sorted entries, fixed mtimes, no owners."""
-    distro = Path(distro)
+def _deterministic_tar(members, target, mtime):
+    """`members` ({archive name: path}, each a tree or a file) as a gzip tar: entries
+    sorted by name, fixed mtimes, no owners."""
+    entries = []
+    for top, root in members.items():
+        root = Path(root)
+        entries.append((top, root))
+        if root.is_dir() and not root.is_symlink():
+            entries += [(top + "/" + p.relative_to(root).as_posix(), p) for p in root.rglob("*")]
     with open(target, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as packed, \
             tarfile.open(fileobj=packed, mode="w", format=tarfile.GNU_FORMAT) as archive:
-        entries = [distro] + sorted(distro.rglob("*"), key=lambda p: p.relative_to(distro).as_posix())
-        for place in entries:
-            name = "distro" if place == distro else "distro/" + place.relative_to(distro).as_posix()
+        for name, place in sorted(entries, key=lambda entry: entry[0]):
             info = tarfile.TarInfo(name)
             info.mtime, info.uid, info.gid, info.uname, info.gname = mtime, 0, 0, "", ""
             mode = os.lstat(place).st_mode
@@ -714,7 +787,9 @@ def release(version, *, base, repository, stream, run=_run, retest=False, images
         except ReleaseRefusal:
             continue
         stamp = (record.get("identity") or {}).get("build_stamp") or {}
-        if record.get("tree") == tree and stamp.get("commit") == commit and stamp.get("dirty") is False:
+        # A build from before 04T carries no worker-context, so a release cannot ship one: rebuild.
+        if record.get("tree") == tree and stamp.get("commit") == commit and stamp.get("dirty") is False \
+                and record.get("worker_context") is not None:
             build_id = candidate
             print("reusing  staged build " + build_id, file=stream)
             break
@@ -722,6 +797,10 @@ def release(version, *, base, repository, stream, run=_run, retest=False, images
         build_id = build(commit, base=base, repository=repository, stream=stream, run=run, now=now,
                          images=images).name
         record = verify_staged(places["staged"] / build_id)
+        if record.get("worker_context") is None:
+            raise ReleaseRefusal("commit " + commit[:8] + " predates the worker-context (04T), so a release of it "
+                                 "cannot ship worker images; release a commit that has " + CONTEXT_WRITER
+                                 + ", or build this one with that commit's release tool")
     stamp = (record.get("identity") or {}).get("build_stamp") or {}
     places["releases"].mkdir(parents=True, exist_ok=True)
     places["work"].mkdir(parents=True, exist_ok=True)
@@ -733,7 +812,11 @@ def release(version, *, base, repository, stream, run=_run, retest=False, images
         release_label.write(distro, release_label.released(version, commit))
         runtime = instance.manifest(distro)
         archive = "baton-" + version + "-" + PLATFORM + ".tar.gz"
-        _deterministic_tar(distro, assembling / archive, int(record.get("commit_time") or 0))
+        staged = places["staged"] / build_id
+        members = {"distro": distro, WORKER_CONTEXT: staged / WORKER_CONTEXT}
+        if (staged / INSTALL).is_file():
+            members[INSTALL] = staged / INSTALL
+        _deterministic_tar(members, assembling / archive, int(record.get("commit_time") or 0))
         shutil.copyfile(evidence_path, assembling / "evidence.json")
         manifest = {
             "schema": MANIFEST_SCHEMA, "version": version, "commit": commit, "tree": tree, "platform": PLATFORM,
@@ -751,6 +834,7 @@ def release(version, *, base, repository, stream, run=_run, retest=False, images
             "broker_contract_version": record.get("broker_contract_version"),
             "store_schema_versions": record.get("store_schema_versions"),
             "worker_images": record.get("worker_images"),
+            "worker_context": dict(record["worker_context"], directory=WORKER_CONTEXT),
         }
         _write_json(assembling / "MANIFEST.json", manifest)
         _sums(assembling, [archive, "MANIFEST.json", "evidence.json"])
@@ -894,8 +978,10 @@ def _unpack(target, into):
     if target["kind"] == "release":
         with tarfile.open(target["archive"], "r:gz") as archive:
             for member in archive.getmembers():
-                if member.name != "distro" and not member.name.startswith("distro/"):
-                    raise ReleaseRefusal(str(target["archive"]) + " carries " + member.name + " outside distro/; "
+                top = member.name.split("/")[0]
+                if top not in ARCHIVED or (top == INSTALL and not (member.name == INSTALL and member.isfile())):
+                    raise ReleaseRefusal(str(target["archive"]) + " carries " + member.name + " outside "
+                                         + ", ".join(ARCHIVED) + "; "
                                          "re-release it into a fresh root: BATON_RELEASE_ROOT=<fresh root> just "
                                          "release " + target["name"] + " with main at " + target["commit"])
             archive.extractall(into, filter="data")

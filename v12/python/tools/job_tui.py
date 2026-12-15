@@ -166,7 +166,7 @@ def view_of(snapshot, project=None, archive="visible"):
             seen = dict(seen, earlier_runs=[one.get("job_id") for one in earlier[job["job_id"]]])
             if seen["phases"]:
                 first, *rest = seen["phases"]
-                seen["phases"] = [dict(first, facts=[history] + first["facts"]), *rest]
+                seen["phases"] = [dict(first, facts=[history] + job_observation.earlier_run_progress(earlier[job["job_id"]]) + first["facts"]), *rest]
         jobs.append((job.get("job_id"), seen, job))
     for work in work_views.backlog(document):
         jobs.append((work_views.identity(work), work_views.view(document, work), work))
@@ -432,8 +432,22 @@ def _row_prefix(job_id, display):
     return display or ("" if isinstance(job_id, tuple) else str(job_id)[:3])
 
 
+def _row_name(seen, record):
+    """The name a list row shows: the Work's, the Job's display name, else its derived name."""
+    name = seen.get("work_name") or record.get("display_name")
+    return name if isinstance(name, str) and name.strip() else seen["job_name"]
+
+
 def _list_columns(view, columns, prefix_width):
-    """Size the name and attribution columns around the displayed IDs and statuses."""
+    """Size the name and attribution columns around the displayed IDs and statuses.
+
+    04N: the Run's counts are a column of their own just before the status,
+    which stays the row's last field. The name keeps what the existing rules
+    give it; the counts column is paid for by cutting project and team (to one
+    character each at the least), then by cutting the name. Only a row that
+    still does not fit wraps, keeping its state words whole. Returns (name,
+    project, team, counts).
+    """
     rows = [one[1] for one in view.jobs]
     status = max((len(job_observation.index_status(record, seen)[0]) + (3 + len(job_observation.index_reason(seen)) if job_observation.index_reason(seen) else 0) for _, seen, record in view.jobs), default=0)
     # Selection marker (2), gap after the IDs (1), and column separators (7).
@@ -441,7 +455,19 @@ def _list_columns(view, columns, prefix_width):
     portion = max(1, available // 4)
     project = max(1, min(max((len(one["project_name"]) for one in rows), default=1), portion))
     team = max(1, min(max((len(one["team_name"]) for one in rows), default=1), portion))
-    return max(1, available - project - team), project, team
+    name = max(1, available - project - team)
+    counts = max((len(one.get("progress", "")) for one in rows), default=0)
+    if not counts:
+        return name, project, team, 0
+    whole = min(name, max((len(_row_name(seen, record)) for _, seen, record in view.jobs), default=1))
+    room = max(3, columns - prefix_width - 12 - status - counts - 2)
+    while whole + project + team > room and (project > 1 or team > 1):
+        if project >= team and project > 1:
+            project -= 1
+        else:
+            team -= 1
+    # Then the name, down to one character: the status is never what is cut.
+    return max(1, room - project - team), project, team, counts
 
 
 def _list_blocks(state, view, columns):
@@ -450,7 +476,7 @@ def _list_blocks(state, view, columns):
     present = {one[0]: one for one in view.jobs}
     prefixes = {key: _row_prefix(key, seen.get("work_display")) for key, seen, _ in view.jobs}
     prefix_width = max(3, max(map(len, prefixes.values()), default=0))
-    name_width, project_width, team_width = _list_columns(view, columns, prefix_width)
+    name_width, project_width, team_width, progress_width = _list_columns(view, columns, prefix_width)
     for index, job_id in enumerate(_entries(view.ids(), state.job_id, state.job_at)):
         mark = "> " if job_id == state.job_id else "  "
         if job_id == state.job_id:
@@ -470,14 +496,19 @@ def _list_blocks(state, view, columns):
             short_reason = job_observation.index_reason(seen)
             if short_reason:
                 headline += " · " + short_reason
-        name = seen.get("work_name") or held[2].get("display_name")
-        if not isinstance(name, str) or not name.strip():
-            name = seen["job_name"]
+        name = _row_name(seen, held[2])
         shown_name = _cut(name, name_width)
         attribution = (_cut(seen["project_name"], project_width).rjust(project_width)
                        + " | " + _cut(seen["team_name"], team_width).rjust(team_width))
-        block = [_cut(mark + shown_name.ljust(name_width) + "  " + attribution + "  "
-                      + job_observation.control_indicator(held[2]) + " " + headline, columns)]
+        progress = seen.get("progress", "")
+        front = (mark + shown_name.ljust(name_width) + "  " + attribution + "  "
+                 + progress.ljust(progress_width) + ("  " if progress_width else "")
+                 + job_observation.control_indicator(held[2]) + " ")
+        # The status stays the row's last field. A row that fits is one line,
+        # exactly as laid out; one that does not wraps rather than cut its
+        # state words, as part of the same selectable row.
+        line = front + headline
+        block = [line] if len(line) <= columns else (textwrap.wrap(line, width=columns, subsequent_indent="    ", replace_whitespace=False, drop_whitespace=True, break_on_hyphens=False) or [""])
         highlights.extend((line_at, len(mark) + start, len(mark) + end)
                           for start, end in occurrences(shown_name, state.query))
         highlights.extend((line_at, 2 + start, 2 + end)

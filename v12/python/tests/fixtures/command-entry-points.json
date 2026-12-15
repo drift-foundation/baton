@@ -44,6 +44,7 @@
   {"module": "pool", "argv": ["pool", "transition-policy"]},
   {"module": "pool", "argv": ["pool", "policy-identity"]},
   {"module": "pool", "argv": ["pool", "upgrade-image"]},
+  {"module": "pool", "argv": ["pool", "install-images"]},
   {"module": "pool", "argv": ["pool", "compose-worker"]},
   {"module": "disposition_command", "argv": ["job", "decisions"]},
   {"module": "disposition_command", "argv": ["job", "approve"]},

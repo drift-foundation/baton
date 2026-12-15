@@ -1231,6 +1231,16 @@ def deferral_of(store, stage_id, settled=()):
             for one in sorted(held, key=lambda one: (one["episode"],
                                                        one["act"]))]
 
+def _review_rounds(store, operations, job_id, stages, gathered):
+    """04N: one Job's review rounds; corrections are gathered once per build."""
+    if not hasattr(operations, "review_rounds"):
+        return None
+    if "corrections" not in gathered:
+        from .run_progress import corrections
+        gathered["corrections"] = corrections(store)
+    return operations.review_rounds(store, job_id, stages, gathered=gathered["corrections"])
+
+
 def status(store, operations, *, observed_at, job_ids=None):
     """The read-only status document, versioned and whole.
 
@@ -1266,6 +1276,7 @@ def status(store, operations, *, observed_at, job_ids=None):
         operations = prepare(snapshot)
     held = stage_states(store, operations, snapshot=snapshot)
     jobs = []
+    gathered = {}  # 04N: this build's corrections, read once for every Job
     for job in snapshot["jobs"]:
         stages = []
         for row in snapshot["stages_by_job"][job["job_id"]]:
@@ -1321,6 +1332,7 @@ def status(store, operations, *, observed_at, job_ids=None):
             # alone is not evidence that a provider turn ever ran.
             execution_limits=_job_limits(snapshot, job["job_id"]),
             stages=stages,
+            review_rounds=_review_rounds(store, operations, job["job_id"], stages, gathered),
             # W383215: ADDITIVE, AND DERIVED. The request record and the
             # order records come from the same read view as the stages; the
             # runtime axes are the observations already acquired above.

@@ -36,7 +36,7 @@ __all__ = ["ABANDONED_CORRECTION", "ABANDONED_CORRECTION_SCHEMA",
            "integration_checkpoint", "line_of", "line_status",
            "record_progress", "record_verdict",
            "restore_abandoned_correction", "review_boundary", "retire_ceased_writer",
-           "review_for_attempt", "review_of", "verdict_of", "writer_boundary",
+           "review_for_attempt", "verdicts_for_attempt", "review_of", "verdict_of", "writer_boundary",
            "writer_for_attempt", "writer_of"]
 
 DISPOSITIONS = ("accepted", "changes-requested", "rejected")
@@ -1116,6 +1116,24 @@ def review_for_attempt(store, *, attempt_id, generation):
             f"{what} reads differently through its own identity than through "
             f"its attempt")
     return held
+
+
+
+def verdicts_for_attempt(store, attempt_id):
+    """Proved historical verdicts, including checkpoints no longer current.
+
+    This reader does not substitute current candidate eligibility for history.
+    Its attachment and verdict bindings are the same owners' proofs used by
+    the single-verdict readers. Absence is empty; refused evidence propagates.
+    The attempt id is typed before it selects, as `_requested_pair` types it.
+    """
+    attempt_id = boundaries.identity(attempt_id, "a runtime attempt id")
+    found = []
+    for row in read_rows(store._connection, "review_attachments", equal=(("runtime_attempt_id", attempt_id),)):
+        attachment = review_for_attempt(store, attempt_id=attempt_id, generation=row["assignment_generation"])
+        for record in read_rows(store._connection, "checkpoint_verdicts", columns=("verdict_id",), equal=(("attachment_id", attachment["attachment_id"]),)):
+            found.append(verdict_of(store, record["verdict_id"]))
+    return found
 
 
 def verdict_of(store, verdict_id):

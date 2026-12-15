@@ -469,7 +469,7 @@ class WorkerInstructionDelivery(unittest.TestCase):
         for rule in ("Keep disposable data out of the checkout.",
                      "under the delivered `/scratch` or another delivered private area, never inside the checkout or a declared output.",
                      "including Git-ignored paths",
-                     "the host convention of an ignored `work/scratch/` does not apply to native workers.",
+                     "a host-side scratch convention, such as an ignored scratch directory, does not apply to native workers.",
                      "Keep required handoff and verification evidence in the declared outputs",
                      "If `/scratch` is absent or too small, report that limitation instead of staging data in the checkout."):
             self.assertIn(rule, text)
@@ -544,7 +544,7 @@ class WorkerInstructionDelivery(unittest.TestCase):
             self.assertEqual(text.count("Assigned role: "), 1)
             for required in ("You are running as a Baton native v12 worker.", "Assigned role: " + role + ".",
                              "/run/baton/provider-home/.claude/CLAUDE.md", adapter["managed_entries"][0]["sha256"][7:],
-                             "Does not apply to you:", "AGENTS.md", "docs/HOST-INTEGRATION.md", "v11 claims",
+                             "Does not apply to you:", "EFFECTIVE-BATON.md", "AGENTS.md", "host-agent procedures",
                              "Protected-main and task boundaries", "It grants no permission"):
                 self.assertIn(required, text)
             for absent in ("resum", "conversation", "session", "attempt", "/output", "{", "}"):

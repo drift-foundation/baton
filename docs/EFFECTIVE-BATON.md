@@ -1,5 +1,7 @@
 # Using Baton effectively
 
+For Baton v12 (Jobs, Runs and native workers) see [the v12 edition](../v12/docs/EFFECTIVE-BATON.md).
+
 This book explores ways of working with Baton through representative situations.
 The examples illustrate strategies that teams can adapt; they do not prescribe
 an organization, a deployment, or one mandatory sequence for every project.

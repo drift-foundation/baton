@@ -331,6 +331,57 @@ def doc_argv(text, invoked=None):
     return argv
 
 
+def placeholders_whole(text):
+    """`<accepted head commit>` is one placeholder operand, not three words."""
+    return re.sub(r"<[^<>`]*>", lambda found: found.group(0).replace(" ", "_"), text)
+
+
+def doc_bare_refusals(path):
+    """(line number, quote, marked) of each bare backticked prose quote that
+    starts with a refused (renamed) spelling and lacks the command word.
+
+    04M: `manager take-manual-control` in prose misleads exactly like the same
+    words after `baton-v12-stack`. A quote counts when its first word is a
+    family the rename table moved verbs out of, and the router refuses it. A
+    line that also names the new spelling documents the rename itself (the
+    DESIGN and COMMAND-REFUSALS tables) and is not a stale quote: only a table
+    row (a line starting with `|`) whose own backticked quote is the whole new
+    command, so prose and a longer verb (`job cancel` in `job cancel-status`)
+    never exempt it; anything else needs an explicit marker."""
+    import shlex
+    from tools import cli_renames
+    families = {row.old[0] for row in cli_renames.RENAMES if len(row.old) >= 2}
+    invoked = doc_invocation(set())
+    fence = False
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        if line.lstrip().startswith("```"):
+            fence = not fence
+            continue
+        if fence:
+            continue
+        for quoted in re.findall(r"`([^`]+)`", line):
+            if invoked.search(quoted):
+                continue
+            try:
+                words = shlex.split(quoted)
+            except ValueError:
+                words = quoted.split()
+            if len(words) < 2 or words[0] not in families or cli_renames.refusal(words) is None:
+                continue
+            found = cli_renames.match(words)
+            if found is not None and line.lstrip().startswith("|") and renamed_to(found, line):
+                continue
+            yield number, quoted, bool(DOC_MARKER.search(line))
+
+
+def renamed_to(found, line):
+    """True when one backticked quote on `line` starts with the whole new
+    command of `found`, ending at a word boundary (`job schedule J`, never
+    `job cancel-status` for `job cancel`)."""
+    new = " ".join(found[0].new)
+    return any(quoted == new or quoted.startswith(new + " ") for quoted in re.findall(r"`([^`]+)`", line))
+
+
 def installed_leaves():
     """Each installed leaf's command words, from the entry-point inventory."""
     import json
@@ -411,7 +462,10 @@ class EveryDocumentedCommandIsInstalled(unittest.TestCase):
     unknown spelling, unless the quote is marked historical."""
 
     def documents(self):
-        return sorted((V12 / "docs").glob("*.md")) + sorted((V12 / "python").glob("*.md"))
+        """04M: every maintained page under v12/, recursively; development
+        records (work/) and build output are not maintained documentation."""
+        return sorted(path for path in V12.rglob("*.md")
+                      if not {"work", "build", "__pycache__"} & set(path.relative_to(V12).parts[:-1]))
 
     def test_every_quoted_command_parses_through_the_router(self):
         leaves = installed_leaves()
@@ -419,7 +473,7 @@ class EveryDocumentedCommandIsInstalled(unittest.TestCase):
         for document in self.documents():
             for number, text, marked in doc_quotes(document):
                 seen += 1
-                why = doc_problem(doc_argv(text), leaves)
+                why = "; ".join(invocation_problems(doc_argv(placeholders_whole(text)), leaves)) or None
                 if why is not None and not marked:
                     problems.append("%s:%d: %s :: %s" % (document.relative_to(V12), number, why, text.strip()))
                 elif why is None and marked:
@@ -433,6 +487,83 @@ class EveryDocumentedCommandIsInstalled(unittest.TestCase):
                                 "baton-v12-stack, so the command cannot be checked :: %s"
                                 % (document.relative_to(V12), number, name, name, text))
         self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_no_bare_quote_names_a_refused_spelling(self):
+        problems = ["%s:%d: %s" % (document.relative_to(V12), number, quoted)
+                    for document in self.documents() for number, quoted, marked in doc_bare_refusals(document)
+                    if not marked]
+        self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_the_scan_reaches_nested_and_top_level_pages(self):
+        found = {path.relative_to(V12).as_posix() for path in self.documents()}
+        for page in ("README.md", "docs/effective_baton/README.md", "docs/EFFECTIVE-BATON.md"):
+            self.assertIn(page, found)
+        self.assertFalse([one for one in found if one.startswith(("work/", "python/build/"))])
+
+    def test_the_bare_check_flags_old_spellings_and_honours_markers_and_rename_lines(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as held:
+            page = Path(held) / "page.md"
+            page.write_text("Use `manager take-manual-control` now.\n"
+                            "Formerly `manager mark-done` <!-- historical -->\n"
+                            "| `manager start-work` | `job schedule J` |\n"
+                            "Use `job take-manual-control J` and `manager archive-work`.\n"
+                            "```\n`manager mark-done`\n```\n"
+                            "Prose naming `manager cancel-job` beside `job cancel J` is still stale.\n"
+                            "| `manager cancel-job` | `job cancel-status J` |\n"
+                            "| `manager cancel-job` | see job cancel J |\n"
+                            "| `manager cancel-job` | `job cancel J` |\n")
+            self.assertEqual(list(doc_bare_refusals(page)),
+                             [(1, "manager take-manual-control", False), (2, "manager mark-done", True),
+                              (8, "manager cancel-job", False), (9, "manager cancel-job", False),
+                              (10, "manager cancel-job", False)])
+
+    def test_the_check_refuses_operands_the_installed_parser_does_not_take(self):
+        """04M round 2: each guide quote the review found fails as it stood,
+        and its J/R-first form with the required operands passes."""
+        leaves = installed_leaves()
+
+        def why(text):
+            return "; ".join(problem.split(":")[0] for problem in invocation_problems(doc_argv(placeholders_whole(text)), leaves))
+        stood = {
+            "baton-v12-stack job status --instance I J": "J must directly follow the verb",
+            "baton-v12-stack job prerequisite add --instance I --request-id K --requires J2 J": "J must directly follow the verb",
+            "baton-v12-stack run thread ruling --instance I --request-id K --body B R": "R must directly follow the verb",
+            "baton-v12-stack run settle-attempt --instance I --phase review --attempt A --request-id K R": "R must directly follow the verb",
+            "baton-v12-stack run start-phase --instance I --phase review --request-id K2 R": "R must directly follow the verb",
+            "baton-v12-stack job replace-run --instance I --expect-run R --request-id K3 --reason W J": "J must directly follow the verb",
+            "baton-v12-stack job open-host-run --instance I --request-id K --statement S J": "J must directly follow the verb",
+            "baton-v12-stack scheduler drain --instance I --reason upgrade": "missing required --request-id",
+            "baton-v12-stack scheduler resume --instance I": "missing required --request-id; missing required --epoch",
+            "baton-v12-stack scheduler resume --instance I --request-id K": "missing required --epoch",
+            "baton-v12-stack run thread ruling R --instance I --request-id K --standing --body B": "the handler refuses --standing",
+            "baton-v12-stack job status J": "missing required --instance",
+            "baton-v12-stack scheduler drain --instance I --operation-id K": "no option --operation-id; missing required --request-id",
+            "baton-v12-stack job status J --instance I --job J": "no option --job",
+            "baton-v12-stack job status J K --instance I": "takes no positional K",
+            "baton-v12-stack status --instance I --archive some": "--archive some is not {all,archived,visible}",
+            "baton-v12-stack attempt diagnostics A": "positional A is <status-document.json>",
+        }
+        fixed = [
+            "baton-v12-stack job status J --instance I",
+            "baton-v12-stack job prerequisite add J --instance I --request-id K --requires J2",
+            "baton-v12-stack run thread ruling R --instance I --request-id K --body 'Reject malformed input.'",
+            "baton-v12-stack run settle-attempt R --instance I --phase review --attempt A --request-id K",
+            "baton-v12-stack run start-phase R --instance I --phase review --request-id K2",
+            "baton-v12-stack job replace-run J --instance I --expect-run R --request-id K3 --reason 'base was wrong'",
+            "baton-v12-stack job open-host-run J --instance I --request-id K --statement 'Hand migration'",
+            "baton-v12-stack scheduler drain --instance I --request-id K --reason upgrade",
+            "baton-v12-stack scheduler resume --instance I --epoch E --request-id K2  # E from drain-status",
+            "baton-v12-stack job cancel J --run R --instance I",
+            "baton-v12-stack job record-integration <J> --run <R> --instance I --candidate <accepted head commit>",
+            "baton-v12-stack pool close-worker worker-id --instance I --request-id K",
+            "baton-v12-stack pool compose-worker",
+        ]
+        for text, expected in stood.items():
+            self.assertEqual(why(text), expected, text)
+        self.assertIn("--archive", "".join(usage_of(("status",))[1]))
+        for text in fixed:
+            self.assertEqual(why(text), "", text)
 
     def test_the_check_refuses_old_and_unknown_spellings_and_honours_markers(self):
         leaves = installed_leaves()
@@ -488,70 +619,263 @@ def design_installed_quotes():
     return found
 
 
-def usage_of(words):
-    """(positional names, option names) from the installed help of `words`."""
+def installed_help(words):
+    """The installed `--help` text of `words`."""
     out = io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
         try:
             stack_command.main(list(words) + ["--help"])
         except SystemExit:
             pass
-    said = out.getvalue()
-    usage = said[said.index("usage:"):].split("\n\n")[0].replace("\n", " ") if "usage:" in said else "usage:"
-    tokens = usage.split()[1:]
-    while tokens and (tokens[0] in ("baton-v12-stack", "stack") or tokens[0] in words):
-        tokens = tokens[1:]
-    tokens = [token for token in tokens if token != "|"]
-    positionals, at = [], 0
-    while at < len(tokens):
-        token = tokens[at].strip("[]")
-        if token.startswith("-"):
-            if at + 1 < len(tokens) and not tokens[at + 1].lstrip("[").startswith("-") \
-                    and (tokens[at + 1].strip("[]").isupper() or tokens[at + 1].startswith("{")) \
-                    and not tokens[at].endswith("]"):
-                at += 1
-        elif token and token != "...":
-            positionals.append(token)
-        at += 1
-    return positionals, set(re.findall(r"--[a-z][a-z0-9-]*", said))
+    return out.getvalue()
+
+
+def usage_blocks(words):
+    """(required option groups, positionals) of each `usage:` form `words`
+    prints: a leaf selected by an option shows one form per owning parser.
+    A group of mutually exclusive required options is one set."""
+    said = installed_help(words)
+    blocks = []
+    for chunk in said.split("usage:")[1:]:
+        tokens = chunk.split("\n\n")[0].replace("\n", " ").split()
+        while tokens and (tokens[0] in ("baton-v12-stack", "stack") or tokens[0] in words):
+            tokens = tokens[1:]
+        required, positionals, depth, group, at = [], [], 0, None, 0
+        while at < len(tokens):
+            raw = tokens[at]
+            if raw.startswith("(") and depth == 0:
+                group = set()
+            depth += raw.count("[") + raw.count("(")
+            token = raw.strip("[]()")
+            if token.startswith("--"):
+                if group is not None:
+                    if depth == 1:
+                        group.add(token)
+                elif depth == 0:
+                    required.append({token})
+                if not raw.endswith(("]", ")")) and at + 1 < len(tokens) and re.match(r"[\[(]?[A-Z{]", tokens[at + 1]):
+                    at += 1
+                    depth += tokens[at].count("[") + tokens[at].count("(") - tokens[at].count("]") - tokens[at].count(")")
+            elif token and token not in ("...", "|", "-h"):
+                positionals.append(token)
+            depth -= raw.count("]") + raw.count(")")
+            if group is not None and depth <= 0:
+                if group:
+                    required.append(group)
+                group, depth = None, 0
+            at += 1
+        blocks.append((required, positionals))
+    return blocks or [([], [])]
+
+
+def usage_of(words):
+    """(positional names, option names) from the installed help of `words`."""
+    return usage_blocks(words)[0][1], set(re.findall(r"--[a-z][a-z0-9-]*", installed_help(words)))
 
 
 PLACEHOLDER = {"J": ("J",), "R": ("R",), "A": ("A", "ATTEMPT")}
 
 
-def quote_problems(row, quote, leaves):
-    """Why DESIGN's installed `quote` is not what its parser takes ([] if it is)."""
-    argv = quote.split()
+def _admission_rows():
+    from tools import cli_renames
+    return {row.new: dict(row.extra)["command"] for row in cli_renames.RENAMES
+            if row.handler == "tools.admission_control:main" and row.extra}
+
+
+def handler_rules():
+    """04M: operands a leaf's parser shows as optional yet its handler requires
+    after parsing, and options its handler refuses on that leaf. Help alone
+    does not say these; ThePinnedHandlerRulesHold checks each one against the
+    handler, so the table cannot drift from what the command does."""
+    required, refused = {}, {}
+    for leaf, command in _admission_rows().items():
+        if command != "drain-status":
+            required[leaf] = [{"--request-id"}]
+    required[("scheduler", "resume")].append({"--epoch"})
+    for action in ("note", "ruling", "withdraw", "read"):
+        refused[("run", "thread", action)] = {"--standing"}
+    return required, refused
+
+
+def invocation_problems(argv, leaves, complete=True):
+    """Why `argv` (the operands after the command word) is not what the
+    installed parser serves ([] if it is): the router's spelling, then the
+    leaf's options, required options, positionals with their metavars and
+    choices, J or R directly after the verb, and the handler rules. DESIGN's
+    table quotes show a leaf's shape, not a whole invocation: `complete=False`
+    skips only the required-option check."""
+    from tools import cli_renames
     why = doc_problem(argv, leaves)
     if why is not None:
-        return [row + " :: " + quote + " :: " + why]
+        return [why]
+    if argv[:1] == ["--debug"]:
+        argv = argv[1:]
+    if any(word in ("-h", "--help", "...", "VERB") or "…" in word for word in argv):
+        return []
     leading = []
     for word in argv:
         if word.startswith("-") or not any(leaf[:len(leading) + 1] == tuple(leading + [word]) for leaf in leaves):
             break
         leading.append(word)
-    leaf = tuple(leading) or (argv[0],)
-    positionals, options = usage_of(leaf)
-    problems, given, at = [], [], len(leaf)
-    while at < len(argv):
-        word = argv[at]
+    leaf = tuple(leading)
+    # A bare leaf names the command in prose; manager rows are served by
+    # their own parsers behind one dispatch and are checked by doc_problem.
+    if leaf not in leaves or leaf[0] == "manager" or len(argv) == len(leaf):
+        return []
+    said = installed_help(leaf)
+    options = set(re.findall(r"--[a-z][a-z0-9-]*", said))
+    valued = set(re.findall(r"(--[a-z][a-z0-9-]*)[ =](?:[A-Z][A-Z0-9_]*|\{)", said))
+    choices = {name: set(held.split(",")) for name, held in re.findall(r"(--[a-z][a-z0-9-]*)[ =]\{([^{}\s]+)\}", said)}
+    rest, problems, given, have, at = argv[len(leaf):], [], [], set(), 0
+    while at < len(rest):
+        word = rest[at]
         if word.startswith("--"):
-            if word not in options:
-                problems.append(row + " :: " + quote + " :: no option " + word)
-            if at + 1 < len(argv) and not argv[at + 1].startswith("-") and argv[at + 1].isupper():
+            name, value = word.split("=")[0], word.partition("=")[2] or None
+            have.add(name)
+            if name in valued and value is None and at + 1 < len(rest):
                 at += 1
-        else:
-            given.append(word.strip("[]"))
+                value = rest[at]
+            if name not in options:
+                problems.append("no option " + name)
+                if value is None and at + 1 < len(rest) and not rest[at + 1].startswith("-"):
+                    at += 1  # an unknown option's operand is not a positional
+            elif name in choices and value is not None and value not in choices[name] and not value.startswith(("$", "<")):
+                problems.append(name + " " + value + " is not {" + ",".join(sorted(choices[name])) + "}")
+        elif not word.startswith("-"):
+            given.append(word)
         at += 1
-    for index, word in enumerate(given):
-        held = positionals[index] if index < len(positionals) else None
-        if held is None:
-            problems.append(row + " :: " + quote + " :: takes no positional " + word)
-        elif word in PLACEHOLDER and held not in PLACEHOLDER[word]:
-            problems.append(row + " :: " + quote + " :: positional " + word + " is " + held)
-        elif held.startswith("{") and not set(word.split("|")) <= set(held.strip("{}").split(",")):
-            problems.append(row + " :: " + quote + " :: " + word + " is not " + held)
+    row = next((row for row in cli_renames.RENAMES if row.new == leaf), None)
+    if row is not None and row.new[0] in ("job", "run") and row.slot is not None and given and rest[0].startswith("-"):
+        problems.append(("J" if row.new[0] == "job" else "R") + " must directly follow the verb: "
+                        + " ".join(leaf) + " " + ("J" if row.new[0] == "job" else "R") + " ...")
+    required, refused = handler_rules()
+    problems += ["the handler refuses " + name for name in sorted(refused.get(leaf, set()) & have)]
+    best = None
+    for groups, positionals in usage_blocks(leaf):
+        why, opaque = [], False
+        for index, word in enumerate(given):
+            held = positionals[index] if index < len(positionals) else None
+            if held is None and word.startswith("$"):
+                opaque = True  # an unquoted shell variable expands to operands
+            elif held is None:
+                why.append("takes no positional " + word)
+            elif word in PLACEHOLDER and held not in PLACEHOLDER[word]:
+                why.append("positional " + word + " is " + held)
+            elif held.startswith("{") and not set(word.split("|")) <= set(held.strip("{}").split(",")):
+                why.append(word + " is not " + held)
+        if complete and not opaque:
+            why += ["missing required " + "|".join(sorted(group))
+                    for group in groups + required.get(leaf, []) if not group & have]
+        if not why:
+            return problems
+        if best is None or len(why) < len(best):
+            best = why
+    return problems + best
+
+
+def quote_problems(row, quote, leaves):
+    """Why DESIGN's installed `quote` is not what its parser takes ([] if it is)."""
+    return [row + " :: " + quote + " :: " + why for why in invocation_problems(quote.split(), leaves, complete=False)]
+
+
+def just_recipes(justfile):
+    """{recipe: (required count, most or None when variadic)} from a justfile's headers."""
+    recipes = {}
+    for line in justfile.read_text().splitlines():
+        found = re.match(r"^([a-z][a-z0-9-]*)((?:\s+[$*+]?[A-Za-z_][A-Za-z0-9_]*(?:=(?:\"[^\"]*\"|'[^']*'|\S+))?)*)\s*:(?!=)", line)
+        if not found:
+            continue
+        params = found.group(2).split()
+        required = sum(1 for param in params if "=" not in param and not param.startswith("*"))
+        variadic = any(param.startswith(("*", "+")) for param in params)
+        recipes[found.group(1)] = (required, None if variadic else len(params))
+    return recipes
+
+
+def just_quotes(path):
+    """(line number, words after `just`) of each `just RECIPE ...` the page quotes."""
+    fence = False
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        if line.lstrip().startswith("```"):
+            fence = not fence
+            continue
+        texts = [line.split(" #")[0]] if fence else re.findall(r"`([^`]+)`", line)
+        for text in texts:
+            found = re.match(r"^\s*just\s+(.*)$", text.replace("\\|", "|"))
+            if found:
+                yield number, found.group(1).split()
+
+
+class TheReadmeQuotesJustRecipes(unittest.TestCase):
+    """04M: v12/README.md quotes the source checkout's recipes as v12/justfile
+    declares them: the recipe exists, and a quote with operands gives at least
+    the required ones and no more than the recipe takes. A bare `just NAME`
+    names the recipe in prose."""
+
+    def test_every_just_quote_names_a_recipe_with_its_operands(self):
+        recipes = just_recipes(V12 / "justfile")
+        self.assertEqual(recipes["bootstrap"], (1, 4))
+        self.assertEqual(recipes["release"], (1, None))
+        self.assertGreater(len(list(just_quotes(V12 / "README.md"))), 10)
+        problems = just_problems(V12 / "README.md", recipes)
+        self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_the_check_flags_an_unknown_recipe_and_extra_operands(self):
+        import tempfile
+        recipes = just_recipes(V12 / "justfile")
+        with tempfile.TemporaryDirectory() as held:
+            page = Path(held) / "README.md"
+            page.write_text("`just nonsense x`, `just bootstrap a b c d e`, `just deploy`, `just channel <i> dev\\|release`\n"
+                            "```sh\njust release 12.0.0 --retest   # ok\njust build a b\n```\n")
+            self.assertEqual(just_problems(page, recipes),
+                             ["README.md:1: no recipe nonsense", "README.md:1: just bootstrap takes 1..4 operands, not 5",
+                              "README.md:4: just build takes 0..1 operands, not 2"])
+
+
+def just_problems(path, recipes):
+    problems = []
+    for number, words in just_quotes(path):
+        if words[0] not in recipes:
+            problems.append("%s:%d: no recipe %s" % (path.name, number, words[0]))
+            continue
+        least, most = recipes[words[0]]
+        given = [word for word in words[1:] if not (word.startswith("[") and word.endswith("]"))]
+        if given and (len(given) < least or (most is not None and len(given) > most)):
+            problems.append("%s:%d: just %s takes %d..%s operands, not %d" % (path.name, number, words[0], least, most, len(given)))
     return problems
+
+
+class ThePinnedHandlerRulesHold(unittest.TestCase):
+    """04M round 2: each handler rule the docs check applies is what the
+    handler does, so the table cannot claim a rule the command lacks."""
+
+    def test_admission_controls_refuse_without_a_request_id(self):
+        from unittest import mock
+        from tools import admission_control
+        required, _ = handler_rules()
+        self.assertIn(("scheduler", "drain"), required)
+        self.assertNotIn(("scheduler", "drain-status"), required)
+        for leaf, command in _admission_rows().items():
+            if leaf not in required:
+                continue
+            out = io.StringIO()
+            with mock.patch.object(admission_control.instance, "read", return_value={"destination": "/nonexistent"}), \
+                    mock.patch.object(admission_control.instance, "verify"), \
+                    mock.patch.object(admission_control.instance, "layout", return_value={}):
+                code = admission_control.main(["--instance", "I"], stream=out, command=command)
+            self.assertEqual(code, 2, leaf)
+            self.assertIn("supply --request-id", out.getvalue(), leaf)
+        self.assertIn({"--epoch"}, required[("scheduler", "resume")])
+        self.assertIn('raise ValueError("resume requires the observed --epoch")', inspect.getsource(admission_control.main))
+
+    def test_thread_actions_other_than_answer_refuse_standing(self):
+        from tools import job_thread
+        _, refused = handler_rules()
+        for (_, _, action), names in refused.items():
+            self.assertEqual(names, {"--standing"})
+            with contextlib.redirect_stderr(io.StringIO()) as said, self.assertRaises(SystemExit):
+                job_thread.main([action, "--instance", "I", "--job", "R", "--request-id", "K", "--body", "B", "--standing"])
+            self.assertIn("--standing applies to a targeted answer", said.getvalue())
 
 
 class TheDesignTableNamesInstalledCommands(unittest.TestCase):

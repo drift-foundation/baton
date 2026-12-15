@@ -12593,6 +12593,9 @@ class EveryProbeProvesItArrived(BoundaryCase):
                 lambda: review_cycles.review_of(self.store, SURROGATE),
             (at("verdict_of", "verdict_id"), "a checkpoint verdict identity"):
                 lambda: review_cycles.verdict_of(self.store, SURROGATE),
+            # 04N: the historical verdict reader types its attempt before it selects.
+            (at("verdicts_for_attempt", "attempt_id"), "a runtime attempt id"):
+                lambda: review_cycles.verdicts_for_attempt(self.store, SURROGATE),
             (at("line_of", "line_id"), "a development line identity"):
                 lambda: review_cycles.line_of(self.store, SURROGATE),
             (at("writer_of", "writer_id"), "a line writer identity"):

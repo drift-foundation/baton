@@ -125,7 +125,7 @@ only `just test-group NAME` runs it. `test-all`, and therefore the release gate
 | `manager-engine` | the serial Docker engine gates (builds images, starts containers) |
 | `scans` | the whole-universe inventories: boundary_inventory, dependencies, contracts_inventory, text_sweep, source_boundary |
 | `tools-pure` | `tests/tools` except `tools-packaged`, the two dogfood engine gates (which are in `manager-engine`) and `verifier-qualification` |
-| `tools-packaged` | test_packaging, test_packaged_creation, test_packaged_conversion: examine a BUILT bundle |
+| `tools-packaged` | test_packaging, test_packaged_creation, test_packaged_conversion, test_packaged_worker_images: examine a BUILT bundle |
 | `supervised` | test_runtime_deadline_engine, run only through its reviewed supervisor |
 | `verifier-qualification` | SELECTED-ONLY (owner ruling 2026-12-15): `tests.tools.test_python_verifier_engine`, the real Docker scratch qualification of an operator-built verifier image; needs `BATON_PROFILE_VERIFIER_IMAGE`, `BATON_PROFILE_DOCKER_SOCKET` and a noexec `BATON_PROFILE_NOEXEC_ROOT`, and fails rather than skips without them |
 
@@ -1392,3 +1392,20 @@ printed receipt's `request_id` field. The help and docs suites
 (`test_cli_help`, `test_command_refusals`) skip a retired operand's hidden
 action rather than require it in help. A test that drives an owner command
 passes `--request-id`.
+
+### Release worker images (04T)
+
+`tests.tools.test_worker_image_delivery` (`tools-pure`, parallel registry) covers
+the worker-context writer, the one worker-image build owner
+(`tools/worker_image_install.py`), its `worker-images.json` record (`reference`,
+`digest`, `cli_build`, `marker` per provider) and the installed
+`pool install-images`, with an injected engine runner. `tests.tools.test_release`
+(`tools-pure`) proves a build writes `worker-context/` and the runtime's record and
+a release archives `distro/`, `worker-context/` and `INSTALL.md`; its fixture
+commit carries the real recipes with a synthetic wheel lock
+(`tests/tools/worker_context_fixture.py`), so no package index is reached.
+`tests.tools.test_packaged_worker_images` (`tools-packaged` only, parallel
+registry) unpacks a release-shaped tarball around the BUILT bundle and runs the
+unpacked `pool install-images` with a SIMULATED engine script on PATH, then reads
+the record back; `just test-packaging` runs it. None of these use Docker, a
+network or a provider; a real image build remains a host step.

@@ -57,6 +57,18 @@ runtime's own spelling, so a drain sent to an older runtime keeps its operand.
 Job archive/restore as described there is likewise target behavior until its
 slice ships; this page documents the commands installed today.
 
+The TUI counter column and status/viewer summary show the current Run's phase
+attempt and review rounds, for example `impl #3 · r2`. `?` means unknown, never
+zero. A review round is a recorded changes-requested verdict or finding request;
+its correction/continuation is not counted a second time. Acceptance resets the
+round count. A replacement Run starts its own counts; earlier Run counters remain
+in Job detail. Counts are observations, not an automatic escalation rule. The
+counter is its own column just before the status, which stays the row's last
+field (in `status` and the viewer list too). Narrow terminals pay for it by
+shortening project and team first, then the name; only a row that still does
+not fit wraps, and its state words are never cut. A store that cannot answer
+for a Job's rounds shows `?` for that Job; the status read itself goes on.
+
 **An installed deployment is standalone: its own directory is the interface.**
 Bootstrap takes two operands and builds the distribution itself; after that,
 nothing but the destination is needed.
@@ -99,7 +111,7 @@ diagnostics --help` describes its single status-document operand. `job --help`
 includes `status`, discussion (`thread open`, `thread post`, `discussion`),
 tags (`tag`, `untag`, `tags`), labels (`label`, `unlabel`, `labels`, `list`),
 prerequisites (`prerequisite add|remove`, `prerequisites`, `dependents`),
-records (`record bind|read|cite|verify`), owner decisions and closure, and
+records (`job record bind|read|cite|verify`), owner decisions and closure, and
 creation and scheduling. `manager --help` includes owner
 control, settlement, recovery, integration and admission commands, and names
 the new spelling of every verb that moved. Retired

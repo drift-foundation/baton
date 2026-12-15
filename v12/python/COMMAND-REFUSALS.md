@@ -77,7 +77,7 @@ rationale as its comment (an open host phase refuses, naming
 Run, else the selected Run); `--run R` names another Run of the same Job.
 A MANUAL research container belongs to no Job and closes with
 `run close R --instance I` (the old close-job operands and replay); the
-`manager close-job` refusal names `run close R` for such a Run and
+`manager close-job` refusal names `run close R` for such a Run and <!-- refused-example -->
 `job close J` otherwise, and `run close` refuses a Run that has a Job. `job create` requires `--schedule` in this release
 (creation with zero Runs is not installed yet).
 
@@ -89,7 +89,7 @@ naming that Job's current Run. `run settle-stopped` and `run settlement-status`
 take exactly one of R or `--document`; `run recovery-item`, `run recovery-decide`,
 `run credential-recovery-withdraw` and `run review-uncertainty-items` keep
 their existing selectors (`--failure`, `--attempt`, the Run store). Replacement
-is Job-level: `manager replace-run --job J` becomes `job replace-run J
+is Job-level: `manager replace-run --job J` becomes `job replace-run J <!-- refused-example -->
 --expect-run R`. `manager fresh-attempt --prior-job R` keeps every operand and
 its semantics as `run fresh-attempt R`. Owner ruling 2026-12-15: the host verbs
 are `job open-host-run J` and `run add-host-phase|start-host-phase|note-host-phase|finish-host-phase R`,

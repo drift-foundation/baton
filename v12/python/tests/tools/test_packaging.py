@@ -106,6 +106,9 @@ class TheSpecCarriesEveryPackagedResource(unittest.TestCase):
                 missing.append(str(path.relative_to(package)))
         self.assertEqual(missing, [], "package resources the bundle would not carry")
         self.assertIn('(INSTRUCTIONS, os.path.join("baton_v12", "provider_policy"))', spec)
+        # 04M: the copilot and owner guide ships with every release.
+        self.assertIn('(GUIDE, "docs")', spec)
+        self.assertTrue((_DISTRIBUTION.parent / "docs" / "EFFECTIVE-BATON.md").is_file())
 
 
 class EveryRenamedVerbAnswersFromTheBundle(Fixture):
@@ -161,6 +164,13 @@ class WhatTheBundleSaysItIs(Fixture):
                   / "worker_instructions.md")
         carried = (self.distro / "_internal" / "baton_v12" / "provider_policy"
                    / "worker_instructions.md")
+        self.assertTrue(carried.is_file(), str(carried))
+        self.assertEqual(carried.read_bytes(), source.read_bytes())
+
+    def test_the_copilot_guide_travelled(self):
+        """04M: a release carries docs/EFFECTIVE-BATON.md byte for byte."""
+        source = _DISTRIBUTION.parent / "docs" / "EFFECTIVE-BATON.md"
+        carried = self.distro / "_internal" / "docs" / "EFFECTIVE-BATON.md"
         self.assertTrue(carried.is_file(), str(carried))
         self.assertEqual(carried.read_bytes(), source.read_bytes())
 

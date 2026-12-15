@@ -34,6 +34,10 @@ SCHEMA = os.path.join(HERE, "src", "baton_v12", "contracts", "schema")
 INSTRUCTIONS = os.path.join(HERE, "src", "baton_v12", "provider_policy",
                             "worker_instructions.md")
 
+# 04M: the copilot and owner guide travels with every release, so a team
+# adopting Baton reads the guide that matches its installed commands.
+GUIDE = os.path.join(HERE, "..", "docs", "EFFECTIVE-BATON.md")
+
 # THE BUILD STAMP IS CAPTURED HERE, once, while the source is in front of us.
 # OWNER-VERSION-STAMP-20260916.md: the commit and the dirty flag are observed at
 # PACKAGING time and embedded, so an installed build's reported identity cannot
@@ -72,6 +76,7 @@ analysis = Analysis(
     binaries=[],
     datas=[(SCHEMA, os.path.join("baton_v12", "contracts", "schema")),
            (INSTRUCTIONS, os.path.join("baton_v12", "provider_policy")),
+           (GUIDE, "docs"),
            # Beside the bundle's own resources, which is where
            # `build_stamp.stamped()` reads it when frozen.
            (STAMP, ".")],

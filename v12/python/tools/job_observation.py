@@ -2290,6 +2290,40 @@ def index_status(record, observed):
     return " ".join(words), observed["headline_reason"]
 
 
+_PHASE_SHORT = {"implementation": "impl", "review": "review", "design": "design", "design-review": "d-review", "integration": "integ", "research": "research"}
+
+
+def run_progress(job):
+    """Compact counters; an ambiguous current phase or absent fact is unknown."""
+    stages = _rows(_mapping(job).get("stages"))
+    active = [stage for stage in stages if stage.get("state") not in TERMINAL_STATES + HELD_STATES + ("awaiting-answer", "answered")]
+    # A dependency-blocked successor is not the current phase. Keep an ended
+    # final phase visible after completion, but never choose among parallel ones.
+    if not active:
+        active = [stage for stage in stages if stage.get("state") in ("queued", "blocked", "awaiting-answer", "answered") and all(gate.get("open") is True for gate in _rows(stage.get("gates")))]
+    if not active:
+        active = [stage for stage in stages if stage.get("state") in ("changes-requested", "exceptional", "cancelled")]
+    if not active and stages and all(stage.get("state") in TERMINAL_STATES for stage in stages):
+        active = stages[-1:]
+    stage = active[0] if len(active) == 1 else {}
+    number = stage.get("episode")
+    attempt = stage.get("attempt_id")
+    if not (type(number) is int and number > 0 and isinstance(attempt, str) and attempt
+            and any(one.get("episode") == number and one.get("attempt_id") == attempt for one in _rows(stage.get("episodes")))):
+        number = "?"
+    rounds = _mapping(job).get("review_rounds")
+    if type(rounds) is not int or rounds < 0:
+        rounds = "?"
+    kind = stage.get("kind")
+    # A damaged field degrades to '?', never raises (a dict kind is unhashable).
+    phase = _PHASE_SHORT.get(kind, "?") if isinstance(kind, str) else "?"
+    return f"{phase} #{number} · r{rounds}"
+
+
+def earlier_run_progress(runs):
+    return ["Earlier Run " + str(run.get("job_id")) + ": " + run_progress(run) for run in runs]
+
+
 def job_view(document, job, *, labels=None, fault_sentence=None):
     """Interpret one Job without I/O; callers supply shared project display labels."""
     phases = [stage_view(stage, _mapping(document).get("observed_at"), job, fault_sentence=fault_sentence)
@@ -2312,7 +2346,8 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
     if headline == "WAITING" and not wait_reasons:
         wait_reasons.append("Waiting for worker capacity")
     label = ""
-    summary = str(count) + " admitted attempt(s) in nonterminal phases"
+    progress = run_progress(job)
+    summary = progress + (" (? = unknown)" if "?" in progress else "") + "; " + str(count) + " admitted attempt(s) in nonterminal phases"
     if job.get("mode") == "MANUAL":
         budget = _mapping(job.get("budget"))
         charged, limit = budget.get("charged_seconds"), budget.get("limit_seconds")
@@ -2335,7 +2370,7 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
             "review_verdict": review_verdict(job), "integration": integration_receipt(job),
             "integration_declined": integration_declined(job),
             "recorded_runtimes": sum(stage.get("runtime") is not None for stage in _rows(_mapping(job).get("stages"))),
-            "summary": summary}
+            "progress": progress, "summary": summary}
 
 
 def host_label(host):

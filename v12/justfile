@@ -337,7 +337,8 @@ test-packaging:
 		BATON_V12_STACK_PACKAGING_REQUIRED=1 \
 		timeout --kill-after=10s 900s \
 		"$PREPARED" -m unittest -v \
-		tests.tools.test_packaging tests.tools.test_packaged_creation
+		tests.tools.test_packaging tests.tools.test_packaged_creation \
+		tests.tools.test_packaged_worker_images
 
 # Start the persistent scheduler and its snapshot publisher. Repeatable.
 #

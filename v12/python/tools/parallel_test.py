@@ -71,6 +71,9 @@ ROOT = HERE.parents[1]
 # assumption. `tests/tools/test_parallel_runner.py` owns that check.
 
 PARALLEL_MODULES = ("tests.tools.test_failure_cause",
+                    # 04E: injected runners; no real Docker, engine, network or serial resource.
+                    "tests.tools.test_worker_image_delivery",
+                    "tests.tools.test_clean_install_gate",
                     "tests.tools.test_command_refusals",
                     "tests.tools.test_cli_help",
                     "tests.tools.test_request_id",            # 035: one --request-id
@@ -118,6 +121,10 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     # the exact build command when there is no bundle, because
                     # a check that cannot be answered must not answer.
                     "tests.tools.test_packaging",
+                    # 04T. The REAL bundle, unpacked from a release tarball, installs
+                    # its worker images through a SIMULATED engine script on PATH;
+                    # no Docker, network or serial resource. Packaged only.
+                    "tests.tools.test_packaged_worker_images",
                     # W183883. The application version and the captured build
                     # stamp: pure formatting and a substituted repository tool,
                     # so no Docker, engine, network or serial resource -- and
@@ -515,6 +522,7 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     # a pseudo-terminal this module allocates itself; case-owned temporary
     # files, no engine, provider, network or shared resource.
     "tests.tools.test_job_tui",
+    "tests.tools.test_run_progress",
     "tests.tools.test_wait_states",
     # 00P: the ported v11 row-change cue over deterministic clocks and fed
     # documents; pure screen functions, no terminal, engine, provider,
@@ -922,7 +930,8 @@ GROUP_MODULES = {
     # The cases that examine a BUILT bundle and refuse to stand in for one.
     "tools-packaged": ("tests.tools.test_packaging",
                        "tests.tools.test_packaged_creation",
-                       "tests.tools.test_packaged_conversion"),
+                       "tests.tools.test_packaged_conversion",
+                       "tests.tools.test_packaged_worker_images"),
 }
 GROUP_PACKAGES = {"tests.authority": "authority",
                   "tests.job_manager": "job_manager",
