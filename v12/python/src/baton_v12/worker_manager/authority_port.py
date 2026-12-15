@@ -332,7 +332,13 @@ class AuthorityPort:
         if answer is None:
             return None
         return self._assignment(answer, work_id, authority_uuid,
-                                "the live assignment")
+                                "the live assignment", bound_participant=False)
+
+    def require_ending_capabilities(self):
+        """Type the complete fence/discharge surface before an ending starts."""
+        for name in ("cancel", "satisfy_gate"):
+            if not callable(getattr(self._session, name, None)):
+                raise ContractRefusal("refused", "capability", "integration ending requires Authority " + name)
 
     def satisfy_gate(self, work_id, operation_id, gate, evidence):
         """W119548: discharge the one gate holding this Work, at the authority.
@@ -561,7 +567,7 @@ class AuthorityPort:
                 f"a claim authorized as another route is not this offer's")
         return taken
 
-    def _assignment(self, answer, work_id, authority_uuid, what):
+    def _assignment(self, answer, work_id, authority_uuid, what, *, bound_participant=True):
         """One assignment identity, owned part by part.
 
         NESTED, AT THE SAME CROSSING: the members of an injected document cross
@@ -612,7 +618,11 @@ class AuthorityPort:
                 f"{name_value(answer['work_ref']['work_id'])} and this manager "
                 f"asked about {name_value(work_id)}; an assignment recorded "
                 f"against another Work is not this offer's claim")
-        if answer["participant"] != self.participant:
+        # Claims/fences bind this session. A current-assignment READ may
+        # truthfully name the successor participant after our committed pass.
+        # Its whole identity still crosses validation, and activation compares
+        # the exact assignment before authorizing any writer.
+        if bound_participant and answer["participant"] != self.participant:
             raise ContractRefusal(
                 "integrity", "schema",
                 f"{what} names {name_value(answer['participant'])} and this "

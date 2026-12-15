@@ -4544,7 +4544,9 @@ class TheComposedOwnersSupplyAuthorizedTransitions(unittest.TestCase):
                 if one["act"] == "complete"
                 and (one["stage_id"] or "").endswith("/integration")}
         self.assertIsNotNone(done["job-a"]["runtime_id"])
-        self.assertEqual(done["job-a"]["execution_runtime"], "quiescent")
+        # 04I: A's runtime is retired once its pass committed (destroyed,
+        # evidence retained), so it no longer reports `quiescent`.
+        self.assertEqual(done["job-a"]["execution_runtime"], "destroyed")
         self.assertIsNone(done["job-a"]["result_id"])
         self.assertEqual(done["job-a"]["proposal_id"],
                          done["job-a"]["source_proposal_id"])

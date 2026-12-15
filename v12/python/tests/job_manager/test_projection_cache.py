@@ -243,6 +243,30 @@ class LiveAttemptsAreNeverCached(CacheCase):
         self.assertEqual(self.acts.observe_count, settled)
 
 
+class IntegrationObservationsAreNeverCached(unittest.TestCase):
+    """04I: an integration stage's observation also reads the integration
+    coordinator and the Authority, which the control-store watermark does not
+    cover. A model-free import completes there with no control-store write, so
+    a cached quiet answer would hide the completion; a worker stage's quiet
+    answer is still reused."""
+
+    def test_an_integration_stage_is_reobserved_on_an_unchanged_control_store(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            control = _Marked(os.path.join(root, "marks.db"))
+            self.addCleanup(control.close)
+            control.bump()
+            cache = projection_cache.ObservationCache(control)
+            quiet = {"runtime": None, "exchange": None, "integration": None}
+            for kind, expected in (("integration", 2), ("implementation", 1)):
+                acquired = []
+                stage = {"stage_id": "job-a/" + kind, "episode": 1, "attempt_id": "attempt-" + kind,
+                         "offer_id": "offer-" + kind, "kind": kind}
+                for _ in range(2):
+                    cache.observed(stage, lambda: acquired.append(1) or dict(quiet))
+                self.assertEqual(len(acquired), expected, kind)
+
+
 class AnEndedRuntimeReadsNoInbox(CacheCase):
     """02T: the serving inbox tick delivers only where a process can read.
 

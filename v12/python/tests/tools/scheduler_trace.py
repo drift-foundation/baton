@@ -211,6 +211,9 @@ COMPLETION_CONTEXT = ("proposal_id", "source_proposal_id", "result_id",
 # anything else is a context no owner wrote.
 ABSENT_RUNTIME = "absent"
 QUIESCENT_RUNTIME = "quiescent"
+# The two words a container that RAN and stopped earns; 04I retires a
+# completed direct import's runtime, so its completion reports `destroyed`.
+STOPPED_RUNTIMES = (QUIESCENT_RUNTIME, "destroyed")
 DIRECT = "direct"
 RECONCILED = "reconciled"
 
@@ -989,7 +992,8 @@ def _completion_branch(one, records, results):
     """WHICH BRANCH this completion reports, and whether the trace agrees.
 
     R6c. Two shapes exist and an owner can return no third one. A DIRECT import
-    ran a container: it names that runtime, reports it `quiescent`, carries no
+    ran a container: it names that runtime, reports it stopped (`quiescent`,
+    or `destroyed` once 04I retired it after the committed pass), carries no
     reconciliation result, and its proposal IS its source. A RECONCILED import
     ran none: it names no runtime, reports execution `absent`, carries the
     derived result, and its proposal differs from the source it was derived
@@ -1012,13 +1016,13 @@ def _completion_branch(one, records, results):
     reconciled = context.get("result_id") is not None
     if not reconciled:
         if context.get("runtime_id") is None \
-                or context.get("execution_runtime") != QUIESCENT_RUNTIME:
+                or context.get("execution_runtime") not in STOPPED_RUNTIMES:
             return None, (f"carries no reconciliation result, which is a "
                           f"direct import, and reports runtime "
                           f"{context.get('runtime_id')!r} execution "
                           f"{context.get('execution_runtime')!r}; a completed "
                           f"direct import names the runtime it ran on and "
-                          f"reports it {QUIESCENT_RUNTIME!r}")
+                          f"reports it stopped {STOPPED_RUNTIMES!r}")
         if context.get("proposal_id") != context.get("source_proposal_id"):
             return None, (f"is a direct import whose proposal "
                           f"{context.get('proposal_id')!r} is not its own "

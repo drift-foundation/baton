@@ -6493,6 +6493,24 @@ def owner_start_confirms_removal(store, *, attempt_id):
             and record.get("cleanup") == "retained")
 
 
+def retire_stopped_runtime(adapter, operands, operation, *, what):
+    """THE ONE OWNER of a positively stopped runtime's retirement (04I).
+
+    Owner settlement and direct integration retirement both end a stopped
+    runtime through this crossing: the adapter removes exactly
+    `operands["runtime_id"]` and answers its absence and each delivery
+    provider's ending, which are proved here before either caller settles.
+    """
+    observed = adapter.retire_stopped(dict(operands, operation=operation))
+    if observed.get("runtime_id") != operands["runtime_id"] or observed.get("state") != "absent":
+        raise ContractRefusal("refused", "precondition", what + " exact runtime absence is unproved")
+    for provider in ("credentials", "launch"):
+        _provider_ending(observed[provider], provider)
+    if _unsettled_providers(observed):
+        raise ContractRefusal("refused", "precondition", what + " delivery teardown unresolved: " + str(_unsettled_providers(observed)))
+    return observed
+
+
 def settle_ended_attempt(store, adapter, *, attempt_id, retire_stopped=False):
     """Retain exact ended execution, optionally retiring an owner-selected stopped runtime."""
     from . import tokens
@@ -6534,13 +6552,7 @@ def settle_ended_attempt(store, adapter, *, attempt_id, retire_stopped=False):
         raise ContractRefusal("refused", "precondition", "settlement cannot exclude custody writers: " + str(unknown or surviving))
     store.transact(operation["operation_id"] + ":intent", kind + ".intent", manager_signature(kind + ".intent", operands), lambda _: operands)
     if retire_stopped:
-        observed = adapter.retire_stopped(dict(operands, operation=operation))
-        if observed.get("runtime_id") != row["runtime_id"] or observed.get("state") != "absent":
-            raise ContractRefusal("refused", "precondition", "settlement exact runtime absence is unproved")
-        for provider in ("credentials", "launch"):
-            _provider_ending(observed[provider], provider)
-        if _unsettled_providers(observed):
-            raise ContractRefusal("refused", "precondition", "settlement delivery teardown unresolved: " + str(_unsettled_providers(observed)))
+        observed = retire_stopped_runtime(adapter, operands, operation, what="settlement")
     else:
         observed = adapter.observe(row["runtime_id"])
     root = os.path.dirname(adapter.assignment_roots["workspace"])

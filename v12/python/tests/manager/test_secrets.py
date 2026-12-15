@@ -1566,6 +1566,12 @@ RETURNS_NO_CONSTRUCTED_ARTEFACT = {
         "forwards a Work id, an identity, a gate token and an absence claim "
         "this manager derived, and answers with the session's own discharge "
         "document, owned as injected",
+    # 04I: a capability check before an integration ending starts. It reads
+    # whether the injected session carries `cancel` and `satisfy_gate`,
+    # returns nothing, and its refusal names only those two fixed words.
+    "AuthorityPort.require_ending_capabilities":
+        "types the session's fence and discharge surface; returns nothing and "
+        "composes no caller text",
     "AuthorityPort.settle_operation":
         "answers with the session's own settlement, owned member by member "
         "against a closed variant set; nothing is composed",

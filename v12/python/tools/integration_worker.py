@@ -135,7 +135,7 @@ class IntegrationRuntimePort:
                  capacity,
                  bundle_home, launch_home, launch_session, launch_contract,
                  network, credential_resolution, credential_home,
-                 credential_provider, execution_context=None):
+                 credential_provider, retention_policy_digest, execution_context=None):
         for owner, name in ((coordinator, "the integration coordinator store"),
                             (manager, "the Worker Manager store"),
                             (jobs, "the Job store")):
@@ -259,6 +259,7 @@ class IntegrationRuntimePort:
         self.credential_resolution = tuple(credential_resolution)
         self.credential_home = credential_home
         self.credential_provider = credential_provider
+        self.retention_policy_digest = boundaries.text(retention_policy_digest, "the integration retention policy")
         # THE LIVE MARKER, and it is deliberately in-memory only.
         self._live = {}
         # AND THE PREPARED CREDENTIAL DELIVERIES, one per attempt this
@@ -419,6 +420,9 @@ class IntegrationRuntimePort:
           previous incarnation's orphan -- which the axis is what proves stale
           -- and mint a new one.
         """
+        from baton_v12.worker_manager.integration_retirement import intent_id
+        if self.manager.operation_record(intent_id(attempt_id)) is not None:
+            _refuse("an ended integration attempt cannot mint credentials", category="refused", code="already-terminal")
         held = self._credentials.get(attempt_id)
         if held is not None:
             return held
@@ -443,6 +447,107 @@ class IntegrationRuntimePort:
             self.credential_resolution, attempt_id=attempt_id,
             workspace_group=self.workspace_group,
             credential_provider=self.credential_provider)
+
+    def retire(self, attempt_id, *, retention_policy_digest, job_id=None):
+        """Converge only an already ended direct grant; holds retain custody."""
+        from baton_v12.integration.queue import entries_of, lease_of
+        from baton_v12.worker_manager import integration_retirement
+        from tools import credential_sweep
+
+        delivery = runtime.adopt_delivery(self._delivery_home, attempt_id=attempt_id,
+                                          workspace_group=self.workspace_group)
+        assignment = runtime.published_assignment(delivery) if delivery is not None else None
+        if assignment is None:
+            _refuse("integration retirement requires its published grant", category="refused", code="precondition")
+        lease = lease_of(self.coordinator, assignment["lease_id"])
+        entries = [one for one in entries_of(self.coordinator, self._target_id)
+                   if one["entry_id"] == assignment["entry_id"]]
+        if lease is None or len(entries) != 1 or any(lease[key] != assignment[key] for key in
+                ("attempt_id", "canonical_target_id", "entry_id", "fence", "integrator_participant")):
+            _refuse("integration retirement has no exact grant", category="refused", code="precondition")
+        entry = entries[0]
+        if lease["state"] == "abandoned" and entry["state"] == "held":
+            reason = "operator-abandoned"
+        elif lease["state"] == "released" and entry["state"] == "refused":
+            reason = "refused"
+        elif lease["state"] == "released" and entry["state"] == "integrated":
+            passed = self.authority.operation_result("integration-pass:" + attempt_id)
+            from baton_v12.worker_manager.attempts import attempt_runtime_of
+            fixed = attempt_runtime_of(self.manager, attempt_id)["assignment"]
+            if passed is None or passed.get("assignment") != fixed or passed.get("cause") != "pass" or passed.get("fenced") is not False or passed.get("gate") is not None:
+                _refuse("integration retirement awaits committed handoff", category="refused", code="precondition")
+            reason = "integrated"
+        else:
+            _refuse("a live or held integration grant is not an ending", category="refused", code="precondition")
+        from baton_v12.worker_manager.attempts import attempt_runtime_of
+        row = attempt_runtime_of(self.manager, attempt_id)
+        if job_id is not None:
+            self._jobs_bound[attempt_id] = job_id
+        adapter = None if row["runtime_id"] is None or row["cleanup"] in ("complete", "retained") else self._retirement_adapter(attempt_id)
+        answer = integration_retirement.retire(self.manager, self.assignment_port, adapter, attempt_id=attempt_id,
+            reason=reason, retention_policy_digest=retention_policy_digest)
+        if credential_sweep.ended(self.manager, attempt_id)[0]:
+            self.credential_home.tear_down_orphan(attempt_id)
+            self._credentials.pop(attempt_id, None)
+            self.forget(attempt_id)
+        return answer
+
+    def abandon_held_lease(self, attempt_id, *, retention_policy_digest, job_id=None):
+        """Explicit operator ending; the coordinator leaf still releases only the grant."""
+        from baton_v12.integration import recovery
+        self.assignment_port.require_ending_capabilities()
+        delivery = runtime.adopt_delivery(self._delivery_home, attempt_id=attempt_id,
+                                          workspace_group=self.workspace_group)
+        assignment = runtime.published_assignment(delivery)
+        recovery.abandon_held_lease(self.coordinator, self.manager, delivery, assignment)
+        self.retire(attempt_id, retention_policy_digest=retention_policy_digest, job_id=job_id)
+        return recovery.held_status(self.coordinator, self.manager, delivery, assignment)
+
+    def _retirement_adapter(self, attempt_id):
+        # Observation adopts the exact persisted mount boundary even after a
+        # restart. Teardown is store-decided after retirement, not a new mint.
+        from baton_v12.worker_manager.credentials import OrphanTeardown
+        adapter = self._observing_adapter(attempt_id)
+        adapter.credential_orphan = OrphanTeardown(attempt_id, homes=[self.credential_home])
+        adapter.launch_delivery = launch_module.adopt(self._launch_home, attempt_id=attempt_id,
+            session=self.launch_session, contract=self.launch_contract, role=LAUNCH_ROLE,
+            job_execution=self._job_execution(attempt_id))
+        adapter.retain_integration_log = lambda runtime_id, policy: self._retain_runtime_log(attempt_id, runtime_id, policy)
+        return adapter
+
+    def _retain_runtime_log(self, attempt_id, runtime_id, policy):
+        """Private retained engine log, committed before any removal."""
+        import tempfile
+        from baton_v12.contracts import digest
+        from baton_v12.worker_manager.oci import logs_vector
+        place = os.path.join(self._bundle_home, "runtime-log-" + digest(runtime_id)[7:] + ".json")
+        identity = dict(attempt_id=attempt_id, runtime_id=runtime_id, retention_policy_digest=policy)
+        if os.path.lexists(place):
+            descriptor = os.open(place, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+                saved = json.load(handle)
+            if any(saved.get(key) != value for key, value in identity.items()):
+                _refuse("retained integration runtime log identity differs")
+            return
+        answer = self.engine_run(logs_vector(self.engine, runtime_id=runtime_id), seconds=30)
+        if answer["status"] != 0:
+            _refuse("integration runtime log retention failed; container retained", category="refused", code="precondition")
+        body = json.dumps(dict(identity, stdout=answer["stdout"], stderr=answer["stderr"])).encode("utf-8")
+        descriptor, temporary = tempfile.mkstemp(prefix=".runtime-log-", dir=self._bundle_home)
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(body)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, place)
+            directory = os.open(self._bundle_home, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
 
     def _assignment_manifest(self, row, attempt_id):
         """The attempt's own assignment manifest, minted from its claim.
@@ -488,7 +593,55 @@ class IntegrationRuntimePort:
 
     # -- the accepted port seam --------------------------------------------
 
+    def end_stopped(self, attempt_id, *, retention_policy_digest, job_id=None):
+        """Explicit cancellation of a never-started or positively stopped grant.
+
+        Held targets keep their coordinator evidence through the dedicated
+        abandonment leaf. Unknown or active runtimes are never ended here.
+        """
+        from baton_v12.integration.queue import entries_of, refuse_entry
+        from baton_v12.worker_manager import attempts
+        self.assignment_port.require_ending_capabilities()
+        row = attempts._require_attempt(self.manager, attempt_id)
+        if row["execution_runtime"] not in ("not-started", "quiescent", "destroyed") and not (row["execution_runtime"] == "cancel-requested" and row["runtime_id"] is None):
+            _refuse("integration ending requires positive cessation", category="refused", code="precondition")
+        if row["runtime_id"] is None and self.manager.operation_record(attempts._start_operation_id(row)) is not None:
+            _refuse("integration start is unresolved", category="refused", code="precondition")
+        delivery = runtime.adopt_delivery(self._delivery_home, attempt_id=attempt_id, workspace_group=self.workspace_group)
+        assignment = runtime.published_assignment(delivery) if delivery is not None else None
+        if assignment is None:
+            _refuse("integration ending requires a published grant", category="refused", code="precondition")
+        entry = next(one for one in entries_of(self.coordinator, self._target_id) if one["entry_id"] == assignment["entry_id"])
+        if entry["state"] == "held":
+            return self.abandon_held_lease(attempt_id, retention_policy_digest=retention_policy_digest, job_id=job_id)
+        if entry["state"] not in ("refused", "integrated"):
+            refuse_entry(self.coordinator, canonical_target_id=self._target_id,
+                entry_id=assignment["entry_id"], lease_id=assignment["lease_id"], fence=assignment["fence"],
+                settlement={"reason": "attempt-ended", "detail": {"attempt_id": attempt_id}})
+        return self.retire(attempt_id, retention_policy_digest=retention_policy_digest, job_id=job_id)
+
     def run(self, delivery, assignment):
+        try:
+            return self._run(delivery, assignment)
+        except Exception as refused:
+            # A published delivery that never submitted a start can safely end.
+            # An uncertain engine submission retains everything for recovery.
+            from baton_v12.worker_manager import attempts
+            row = attempts.attempt_runtime_of(self.manager, assignment.get("attempt_id"))
+            published = runtime.published_assignment(delivery) if delivery is not None else None
+            if published == assignment and row is not None and row["execution_runtime"] == "not-started" and row["runtime_id"] is None:
+                fixed = attempts._require_attempt(self.manager, assignment["attempt_id"])
+                if self.manager.operation_record(attempts._start_operation_id(fixed)) is None:
+                    try:
+                        self.end_stopped(assignment["attempt_id"], retention_policy_digest=self.retention_policy_digest)
+                    except Exception as unfinished:
+                        # THE START'S OWN REFUSAL IS THE ANSWER. An ending that
+                        # cannot finish now is idempotent and stays for restart
+                        # and the credential sweep; it never masks the cause.
+                        refused.add_note("integration ending deferred: " + str(unfinished))
+            raise
+
+    def _run(self, delivery, assignment):
         """Start the assigned integrator over its accepted delivery.
 
         THE ORDER IS THE CONTRACT, and every step is an accepted owner's:

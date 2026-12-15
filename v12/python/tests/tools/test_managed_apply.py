@@ -409,6 +409,23 @@ sys.exit(integration_entry.main(launch_place=launch, command_root=command, event
                 self.assertEqual(integration_capacity_of(held.job, result["managed_result_id"])["root"]["lifecycle"], "open")
                 self.assertEqual(deployment.reconciliation_profile.revision(deployment.given["integration_target"], "refs/heads/main"), world.base)
                 return
+            # 04I: managed preparation/apply use ordinary single-worker endings.
+            # Prove both the recorded runtime and the actual credential custody.
+            from baton_v12.worker_manager import attempts, credentials
+            from tools import credential_sweep
+            homes = [credentials.CredentialHome(place) for place in credential_sweep.configured_homes(deployment.given)]
+            self.assertTrue(homes)
+            for member in integration_capacity_of(held.job, result["managed_result_id"])["members"]:
+                if member["state"] != "ended":
+                    continue
+                attempt = member["execution_attempt_id"]
+                row = attempts.attempt_runtime_of(held.control, attempt)
+                self.assertEqual(row["execution_runtime"], "destroyed")
+                self.assertIn(row["cleanup"], ("complete", "retained"))
+                for home in homes:
+                    self.assertIsNone(home.read_state(attempt))
+                    self.assertFalse(os.path.lexists(home.volatile_root(attempt)))
+            self.assertEqual(credential_sweep.sweep(held.control, homes)["removed"], [])
             if failed:
                 from baton_v12.job_manager.integration_capacity import failed_integration_of
                 from baton_v12.integration import queue

@@ -1323,3 +1323,23 @@ Other failed-input custody refusals retain their category/code and gain the same
 cancel/shutdown/replace guidance. Existing rejection expectations are preserved.
 Set `BATON_03C_SUMMARY` to an external JSON path to retain accounting, environment,
 duration and before/after source identities; keep the console log beside them.
+
+### Direct integration credential endings (04I)
+
+`sh v12/python/verify-04I.sh` uses plain `python3 -B`, at most four workers,
+and individual test IDs. It covers the touched integration-port module,
+selected managed-apply success/failure/restart and direct stage handoff cases,
+and the store-decided sweep regressions. Affected groups: `tools-pure` and
+`manager-pure` (Authority port and retirement owner). No whole group, scans,
+live provider/engine or frozen build is selected. The real stores and owners
+run against deterministic Authority/engine boundaries; composed stage cases use
+the real Authority too. Runtime logs in these fixtures contain synthetic text.
+
+New expectations require fence-before-retirement for refused/abandoned direct
+attempts, committed pass before successful retirement, separate gate discharge,
+retained hold evidence, refusal of live/uncertain/unresolved writers, no remint
+after retirement intent, and removal of slots and lifecycle records on endings.
+Managed apply now explicitly checks credential absence for ended members.
+Set `BATON_04I_SUMMARY` to retain the ledger, environment, measured time and
+before/after content identities beside the console log. Run on the final
+candidate only; reuse its focused evidence during review.

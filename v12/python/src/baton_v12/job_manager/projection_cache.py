@@ -293,7 +293,12 @@ class ObservationCache:
         if held is not None:
             return held
         observed = acquire()
-        if quiescent(observed):
+        # 04I: AN INTEGRATION STAGE IS NEVER CACHED. Its observation also reads
+        # the integration coordinator and the Authority, which this control
+        # store watermark does not cover: a model-free import completes there
+        # with no control-store write, so a cached "nothing yet" would hide it
+        # for as long as no other attempt happened to write.
+        if stage.get("kind") != "integration" and quiescent(observed):
             self._observed[key] = observed
         return observed
 

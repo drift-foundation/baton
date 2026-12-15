@@ -3493,10 +3493,36 @@ class Integration:
         return delivery, runtime.published_assignment(delivery)
 
     def run(self, stage, job):
+        if not _prepares(self.deployment.given):
+            _, assignment = self._published(stage)
+            lease = None if assignment is None or assignment.get("lease_id") is None else lease_of(self.deployment.integration, assignment["lease_id"])
+            if lease is not None and lease["state"] == "released" and lease["ending"]["outcome"] == "integrated":
+                self.finish(stage)
+                return {"outcome": "integrated"}
+            if lease is not None and lease["state"] == "released" and lease["ending"]["outcome"] == "refused":
+                self._retire_direct(stage)
+                return {"outcome": "refused"}
         answered = self._run(stage, job)
-        if answered.get("outcome") == "integrated" and not _prepares(self.deployment.given):
-            self.finish(stage)
+        if not _prepares(self.deployment.given):
+            if answered.get("outcome") == "integrated":
+                self.finish(stage)
+            elif answered.get("outcome") == "refused":
+                self._retire_direct(stage)
         return answered
+
+    def _retire_direct(self, stage):
+        delivery, assignment = self._published(stage)
+        if assignment is None:
+            return
+        port = self.port_for(stage)
+        if port is None:
+            job_id = _bound_id(self.deployment, stage)
+            line = self.deployment.line() if job_id is None else self.deployment.line_for(job_id)
+            entries = entries_of(self.deployment.integration, assignment["canonical_target_id"])
+            entry = next(one for one in entries if one["entry_id"] == assignment["entry_id"])
+            port = self._constructed(stage, None, line_id=line["line_id"],
+                proposal_id=entry["proposal_id"], canonical_target_id=assignment["canonical_target_id"])
+        port.retire(stage["attempt_id"], retention_policy_digest=self.deployment.retention_policy_digest, job_id=stage.get("job_id"))
 
     def managed(self, stage, job):
         from . import integration_worker, integration_placement
@@ -4185,7 +4211,7 @@ class Integration:
                                   "integration_receipt_id": receipt["receipt_id"],
                                   "entry_id": entry["entry_id"], "lease_id": lease["lease_id"], "fence": lease["fence"],
                                   "handoff_operation_id": operation_id, "to_route": account["to_route"],
-                                  "runtime_id": row["runtime_id"], "execution_runtime": "quiescent"}
+                                  "runtime_id": row["runtime_id"], "execution_runtime": row["execution_runtime"]}
         return account
 
     def _reconciled_account(self, stage, row, result_id):
@@ -4345,6 +4371,10 @@ class Integration:
         if account is None:
             return None
         document = dict(account["document"])
+        row = account.get("runtime")
+        if document["state"] == "completed" and not account.get("model_free") and row is not None and (
+                row["execution_runtime"] != "destroyed" or row["cleanup"] not in ("complete", "retained")):
+            document["state"], document["completion"] = "answered", None
         from baton_v12.integration.queue import target_of
         _, _, target_id = _bound(self.deployment, stage)
         target = target_of(self.deployment.integration, target_id)
@@ -4412,7 +4442,9 @@ class Integration:
         if account is None or not account["committed"]:
             _refuse("terminal integration handoff requires owned committed integration and lease release", category="refused", code="precondition")
         if account["document"]["state"] == "completed":
-            return account["document"]
+            if not account.get("model_free"):
+                self._retire_direct(stage)
+            return self.account(stage)["document"]
         # W133129 review 2026-09-10T21:10:42Z [P1]: THE SECOND HALF OF THE SAME
         # MISMATCH. `QUIESCENT_STATES` is exactly `quiescent`/`destroyed` -- the
         # two words a container that RAN and stopped earns -- while the
@@ -4430,10 +4462,12 @@ class Integration:
         _authority_read("integration terminal pass", lambda: self.deployment.sessions["integrator"].pass_work({
             "expect": account["document"]["assignment"], "operation_id": account["operation_id"],
             "to_route": account["to_route"], "comment": "Accepted integration completed after worker exclusion."}))
-        observed = self.observe(stage)
+        observed = self.account(stage)["document"]
         if observed["state"] != "completed":
             _refuse("terminal integration pass has no committed readback", category="refused", code="precondition")
-        return observed
+        if not account.get("model_free"):
+            self._retire_direct(stage)
+        return self.account(stage)["document"]
 
 
 def _held_producer_sessions(deployment):
@@ -5362,6 +5396,7 @@ class StageDeployment:
             credential_home=credentials.CredentialHome(
                 given["credential_home"]),
             credential_provider=self._credential_provider,
+            retention_policy_digest=self.retention_policy_digest,
             # W156162: THE SAME NARROW READER THE POOLED WORKERS ARE COMPOSED
             # WITH, over the Job store this deployment already holds. It answers
             # one Job's execution context and carries no way back to the store,

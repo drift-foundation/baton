@@ -2245,6 +2245,18 @@ HANDOFF_OPERANDS = {
     "intake.py:owner_start_confirms_removal": ("attempt_id", "intake.py:owner_start_cleanup_of"),
     "intake.py:retain_removal_terminal": ("observation", "intake.py:retain_removal_terminal"),
     "intake.py:settle_ended_attempt": ("adapter attempt_id retire_stopped", "intake.py:settle_ended_attempt"),
+    # 04I: THE ONE stopped-runtime retirement owner, shared by owner settlement
+    # and direct integration retirement. Both callers hand it the adapter they
+    # already typed (`_ending_capable` / settlement's own checks), operands built
+    # from the attempt row they already required, an operation identity they
+    # composed, and `what`, this manager's own noun for the refusal prose.
+    "intake.py:retire_stopped_runtime": ("adapter operands operation what", "intake.py:retire_stopped_runtime"),
+    # 04I: the direct integration ending. `reason` is a closed vocabulary
+    # refused inline before any act; `adapter` is typed by `intake._ending_capable`
+    # before the engine is touched. `intent_id` only keys an operation from an
+    # attempt id its callers already required through `_require_attempt`.
+    "integration_retirement.py:retire": ("adapter reason", "integration_retirement.py:retire"),
+    "integration_retirement.py:intent_id": ("attempt_id", "attempts.py:_require_attempt"),
     "intake.py:settlement_intent_of": ("attempt_id", "intake.py:settlement_intent_of"),
     "launch.py:adopt": ("provider_selection read_only", "launch.py:launch_document"),
     "launch.py:launch_document": ("provider_selection job_execution", "launch.py:_job_execution"),
@@ -2287,7 +2299,10 @@ ADAPTER_HANDOFFS = {
     "implementation_recovery.py:prepare": ("adapter.prove_no_writable_mount", "oci.py:OciAdapter.prove_no_writable_mount"),
     "implementation_recovery.py:protocol_residue": ("adapter.assignment_roots adapter.declared_outputs", "oci.py:OciAdapter.__init__"),
     "intake.py:_destroyed": ("adapter.finish_removed_runtime", "oci.py:OciAdapter.finish_removed_runtime"),
-    "intake.py:settle_ended_attempt": ("adapter.assignment_roots adapter.observe adapter.prove_no_writable_mount adapter.retire_stopped", "oci.py:OciAdapter.retire_stopped"),
+    "intake.py:settle_ended_attempt": ("adapter.assignment_roots adapter.observe adapter.prove_no_writable_mount", "oci.py:OciAdapter.prove_no_writable_mount"),
+    # 04I: the retirement crossing moved into its one shared owner.
+    "intake.py:retire_stopped_runtime": ("adapter.retire_stopped", "oci.py:OciAdapter.retire_stopped"),
+    "integration_retirement.py:retire": ("adapter.retain_integration_log", "integration_retirement.py:retire"),  # answer is not consumed; its refusal propagates
     "intake.py:retain_removal_terminal": ("adapter.get", "intake.py:retain_removal_terminal"),  # local dict, not an injected engine
     "attempts.py:_observed": ("adapter.observe.image_observation", "image_receipts.py:_retain"),
     "owner_phase_start.py:discharge_review_gate": ("route_fenced", "owner_phase_start.py:discharge_review_gate"),  # answer is not consumed
@@ -5522,7 +5537,7 @@ def family_probe(pair):
     # These two internal adapter paths compose the same _provider_ending
     # parser as destroy; the original destroy probes still exercise it.
     return domain == "injected" and ((site == "intake.py:_destroyed" and subject.startswith("adapter.finish_removed_runtime"))
-        or (site == "intake.py:settle_ended_attempt" and subject.startswith("adapter.retire_stopped")))
+        or (site == "intake.py:retire_stopped_runtime" and subject.startswith("adapter.retire_stopped")))
 
 
 def _unprobed(wanted, declared):
@@ -11433,6 +11448,37 @@ class EveryProbeProvesItArrived(BoundaryCase):
         probe("intake.py:abandon_attempt", "adapter", "the runtime adapter's abandoned-attempt destroy",
               lambda: intake.abandon_attempt(store, port, object(), attempt_id="attempt-1", reason="why",
                                              retention_policy_digest=RETENTION_POLICY, seconds=1, reclaim=None, govern=None))
+        # 04I: the direct integration retirement owns its attempt, each Authority
+        # ending capability and its retention policy at its own door.
+        from baton_v12.worker_manager import integration_retirement
+
+        class EndingPort:
+            def assignment_of(self, *given):
+                return None
+
+            def cancel(self, *given):
+                return None
+
+            def satisfy_gate(self, *given):
+                return None
+
+            def require_ending_capabilities(self):
+                return None
+
+        def lacking(name):
+            held = EndingPort()
+            setattr(held, name, None)
+            return held
+
+        def retiring(port=None, attempt_id="attempt-1", retention_policy_digest=RETENTION_POLICY):
+            return lambda: integration_retirement.retire(
+                store, EndingPort() if port is None else port, None, attempt_id=attempt_id, reason="integrated",
+                retention_policy_digest=retention_policy_digest)
+        retire = "integration_retirement.py:retire"
+        probe(retire, "attempt_id", "an integration attempt", retiring(attempt_id=SURROGATE))
+        for name in ("assignment_of", "cancel", "satisfy_gate", "require_ending_capabilities"):
+            probe(retire, "port", "integration Authority " + name, retiring(port=lacking(name)))
+        probe(retire, "retention_policy_digest", "the retention policy", retiring(retention_policy_digest=SURROGATE))
         probe("intake.py:inaccessible_output", "attempt_id", "an assignment identity",
               lambda: intake.inaccessible_output(store, SURROGATE, None))
         probe("intake.py:reclaim_expired_resource", "adapter", "the runtime adapter's expiry stop",

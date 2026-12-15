@@ -1837,6 +1837,9 @@ def authorize_input_root(store, *, attempt_id, inputs):
 
 
 def _no_preparation_ending(store, attempt_id):
+    from .integration_retirement import intent_id
+    if store.operation_record(intent_id(attempt_id)) is not None:
+        raise ContractRefusal("refused", "already-terminal", "integration attempt retirement forbids another start")
     if attempt_preparation_failure_of(store, attempt_id) is not None:
         raise ContractRefusal("refused", "already-terminal", "attempt preparation already ended; runtime start is forbidden")
 

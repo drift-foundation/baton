@@ -5882,6 +5882,7 @@ class TheComposedJobTraversesReviewAndAcceptance(ComposedOneJobCase):
             network=given["network"],
             credential_resolution=given["credential_resolution"],
             credential_home=integrator.credential_home,
+            retention_policy_digest=deployment.retention_policy_digest,
             credential_provider=lambda provider, reference: self.secret)
 
     @staticmethod
@@ -6486,8 +6487,10 @@ class OrdinaryTerminalLifecycle(ComposedOneJobCase):
         later = authority.session("baton.reviewer").claim({"work_id": self.work, "operation_id": "later-review-claim"})
         with mock.patch.object(session, "pass_work", side_effect=AssertionError("a historical pass must not run again")), \
                 mock.patch.object(held.composed.integrator, "_run", side_effect=AssertionError("integration must not run again")):
-            self.assertEqual(self.states(held.job, held.composed)["integration"], "completed")
-            self.tick(held)
+            # The pass is committed, but retirement still has to converge.
+            self.assertEqual(self.states(held.job, held.composed)["integration"], "answering")
+            resumed = self.tick(held)
+            self.assertEqual(self.states(held.job, held.composed)["integration"], "completed", resumed)
         self.assertEqual(authority.operation_result(operation), committed)
         self.assertEqual(self.projected()["assignment"], later["assignment"])
 
@@ -10979,6 +10982,7 @@ class TwoBoundJobsTraverseServingAndCorrection(
             network=given["network"],
             credential_resolution=given["credential_resolution"],
             credential_home=integrator.credential_home,
+            retention_policy_digest=deployment.retention_policy_digest,
             credential_provider=lambda provider, reference: self.secret)
 
     object_runner = OrdinaryTerminalLifecycle.object_runner
@@ -11501,6 +11505,14 @@ class TwoBoundJobsTraverseServingAndCorrection(
         cleanup is still `pending`, so nothing here tells a reader the
         container, credential or workspace was destroyed.
 
+        SUPERSEDED IN PART BY 04I (acceptance: every integration attempt
+        ending destroys its credential slot). The completed direct import's
+        runtime is now retired after the committed pass -- destroyed, its log
+        and evidence retained -- so the cleanup axis IS terminal and the
+        allocation is released as `cleanup-retained`, which now tells the
+        truth. `INTEGRATION_COMPLETED` stays the word for a completion whose
+        cleanup is not terminal.
+
         AND WHAT IS NOT CLAIMED. Job B acquires the worker; it does not
         integrate. This deployment composes no runtime port for it, and whether
         its already published proposal is still current against the canonical
@@ -11520,13 +11532,13 @@ class TwoBoundJobsTraverseServingAndCorrection(
         allocation = allocation_of(held.job, held.integrated)
         self.assertEqual(allocation["worker_id"], "integration-worker")
         self.assertEqual(allocation["allocation_state"], "released")
-        self.assertEqual(allocation["release_reason"],
-                         scheduler.INTEGRATION_COMPLETED)
-        # CLEANUP SEMANTICS PRESERVED: this returned capacity, not resources.
+        self.assertEqual(allocation["release_reason"], "cleanup-retained")
+        # 04I: the retired runtime's resources really ended, and the release
+        # reason says so.
         observed = held.composed.observe(
             self.attempted(held.job, "job-a/integration"))
-        self.assertEqual(observed["runtime"]["execution_runtime"], "quiescent")
-        self.assertEqual(observed["runtime"]["cleanup"], "pending")
+        self.assertEqual(observed["runtime"]["execution_runtime"], "destroyed")
+        self.assertEqual(observed["runtime"]["cleanup"], "retained")
         # AND THE ELIGIBLE SECOND JOB TAKES THE SAME WORKER, on ordinary ticks
         # and with no manual release anywhere.
         for _ in range(6):
@@ -11858,7 +11870,9 @@ class TwoBoundJobsTraverseServingAndCorrection(
         direct = self.completion_of(
             held, self.attempted(held.job, "job-a/integration"))
         self.assertIsNone(direct["result_id"])
-        self.assertEqual(direct["execution_runtime"], "quiescent")
+        # 04I: a completed direct import's runtime is retired (destroyed,
+        # evidence retained) once its pass committed.
+        self.assertEqual(direct["execution_runtime"], "destroyed")
 
         # THE CONFIGURED REQUIRED TEST REALLY RAN AGAINST THE IMPORTED BYTES,
         # inside the dedicated target itself, and it is B's own test.

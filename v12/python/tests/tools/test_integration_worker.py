@@ -210,7 +210,8 @@ class PortCase(unittest.TestCase):
             "network": "none",
             "credential_resolution": self.credential_resolution,
             "credential_home": self.credential_home,
-            "credential_provider": self.credential_provider}
+            "credential_provider": self.credential_provider,
+            "retention_policy_digest": self.policy_digest}
         operands.update(changed)
         return IntegrationRuntimePort(**operands)
 
@@ -1153,3 +1154,282 @@ class TheWholeIntegrationRunsThroughThisPort(PortCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DirectCredentialEndings(unittest.TestCase):
+    """Real stores and port, with deterministic engine I/O only."""
+
+    def setUp(self):
+        self.case = TheWholeIntegrationRunsThroughThisPort("run")
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+        self.removed = False
+        self.order = []
+        session = self.case.assignment_port._session
+        session.fence_answer["assignment"] = self.case.claimed_assignment
+        session.discharge_answer["kind"] = "runtime-absent"
+        self.fences = {}
+        def cancel(operands):
+            self.order.append("fence")
+            session.calls.append(("cancel", dict(operands)))
+            identity = operands["operation_id"]
+            if identity in self.fences:
+                self.assertEqual(self.fences[identity], operands)
+                return dict(session.fence_answer)
+            self.assertEqual(session.live_assignment, operands["expect"])
+            self.fences[identity] = dict(operands)
+            session.live_assignment = None
+            session._work["gate"] = "runtime-quiescence:1"
+            return dict(session.fence_answer)
+        session.cancel = cancel
+        real_engine = self.case.engine_run
+        def engine(argv, **options):
+            if argv[1] == "rm":
+                self.order.append("destroy")
+                self.assertIsNone(session.live_assignment)
+                self.removed = True
+                return {"status": 0, "stdout": "", "stderr": ""}
+            if argv[1] == "inspect" and self.removed:
+                return {"status": 1, "stdout": "", "stderr": "Error: No such object: " + argv[-1]}
+            if argv[1] == "logs":
+                return {"status": 0, "stdout": "synthetic integrator log", "stderr": ""}
+            return real_engine(argv, **options)
+        self.case.engine_run = engine
+
+    def sweep(self):
+        from tools import credential_sweep
+        return credential_sweep.sweep(self.case.world.manager, [self.case.credential_home])
+
+    def stopped(self):
+        port, started = self.case.started()
+        self.case.running = False
+        port.refresh(ATTEMPT)
+        return port, started
+
+    def ended(self):
+        state = attempt_runtime_of(self.case.world.manager, ATTEMPT)
+        self.assertEqual(state["execution_runtime"], "destroyed")
+        self.assertEqual(state["cleanup"], "retained")
+        self.assertIsNone(self.case.credential_home.read_state(ATTEMPT))
+        self.assertFalse(os.path.lexists(self.case.credential_home.volatile_root(ATTEMPT)))
+        self.assertEqual(self.sweep()["removed"], [])
+        self.assertIsNone(self.case.assignment_port._session.live_assignment)
+        self.assertIsNone(self.case.assignment_port._session._work["gate"])
+
+    def test_running_and_restart_keep_slot(self):
+        self.case.started()
+        before = self.case.credential_home.read_state(ATTEMPT)
+        self.assertTrue(self.sweep()["kept"])
+        self.assertTrue(self.sweep()["kept"])
+        self.case.port()
+        self.assertEqual(before, self.case.credential_home.read_state(ATTEMPT))
+
+    def test_hold_and_explicit_abandonment_preserve_target_evidence(self):
+        from baton_v12.integration import target_of, entries_of
+        port, started = self.stopped()
+        fresh = self.case.port()
+        self.assertEqual(self.case.admit(fresh)["outcome"], "held")
+        self.assertTrue(self.sweep()["kept"])
+        before = self.case.target_state()
+        fresh.abandon_held_lease(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.ended()
+        self.assertEqual(target_of(self.case.world.coordinator, self.case.world.target)["state"], "blocked")
+        self.assertEqual(entries_of(self.case.world.coordinator, self.case.world.target)[0]["state"], "held")
+        self.assertEqual(before, self.case.target_state())
+        self.case.port().abandon_held_lease(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.ended()
+
+    def test_terminal_refusal_and_restart_retire(self):
+        from baton_v12.integration.queue import refuse_entry
+        port, started = self.stopped()
+        assignment = started["assignment"]
+        refuse_entry(self.case.world.coordinator, canonical_target_id=self.case.world.target,
+            entry_id=assignment["entry_id"], lease_id=assignment["lease_id"], fence=assignment["fence"],
+            settlement={"reason": "test-refusal", "detail": {}})
+        port.retire(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.ended()
+        self.case.port().retire(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.ended()
+
+    def test_refresh_capable_login_refuses_through_port(self):
+        import json
+        self.case.credential_provider = lambda *args: json.dumps({"claudeAiOauth": {
+            "accessToken": "synthetic", "refreshToken": "synthetic-refresh"}})
+        with self.assertRaises(ContractRefusal):
+            self.case.port().prepare(self.case.stage(), None)
+        self.assertIsNotNone(attempt_runtime_of(self.case.world.manager, ATTEMPT))
+        self.assertIsNone(self.case.credential_home.read_state(ATTEMPT))
+        self.assertFalse(os.path.lexists(self.case.credential_home.volatile_root(ATTEMPT)))
+
+    def test_refusal_fences_before_destroy_and_discharges_once(self):
+        port, started = self.stopped()
+        port.end_stopped(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.ended()
+        self.assertEqual(self.order, ["fence", "destroy"])
+        self.assertEqual(len(self.fences), 1)
+        self.case.port().end_stopped(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.assertEqual(self.order, ["fence", "destroy"])
+
+    def test_success_requires_pass_and_never_fences(self):
+        port, started = self.case.started()
+        self.assertEqual(self.case.worker_turn(), 0)
+        self.case.running = False
+        port.refresh(ATTEMPT)
+        self.assertEqual(self.case.keep_going()["outcome"], "integrated")
+        with mock.patch.object(port.authority, "operation_result", return_value=None, create=True):
+            with self.assertRaisesRegex(ContractRefusal, "committed handoff"):
+                port.retire(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        passed = dict(assignment=self.case.claimed_assignment, cause="pass", fenced=False, gate=None)
+        with mock.patch.object(port.authority, "operation_result", return_value=passed, create=True):
+            with self.assertRaisesRegex(ContractRefusal, "live Authority"):
+                port.retire(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+            self.assertFalse(self.removed)
+            self.case.assignment_port._session.live_assignment = None
+            port.retire(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+            self.ended()
+            self.case.port().retire(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.assertEqual(self.order, ["destroy"])
+        self.assertEqual(self.fences, {})
+
+    def test_start_failure_after_delivery_ends_never_started(self):
+        port = self.case.port()
+        port.prepare(self.case.stage(), None)
+        with mock.patch.object(integration_worker.integration_bundle, "compose_bundle", side_effect=ContractRefusal("refused", "precondition", "simulated bundle refusal")):
+            with self.assertRaisesRegex(ContractRefusal, "simulated bundle refusal"):
+                self.case.admit(port)
+        state = attempt_runtime_of(self.case.world.manager, ATTEMPT)
+        self.assertEqual((state["execution_runtime"], state["cleanup"]), ("not-started", "retained"))
+        self.assertIsNone(self.case.credential_home.read_state(ATTEMPT))
+        self.assertFalse(os.path.lexists(self.case.credential_home.volatile_root(ATTEMPT)))
+        self.assertEqual(self.order, ["fence"])
+        self.assertIsNone(self.case.assignment_port._session._work["gate"])
+        self.case.port().end_stopped(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.assertEqual(self.sweep()["removed"], [])
+
+    def test_live_assignment_is_never_destroyed_even_after_bad_fence(self):
+        from baton_v12.worker_manager import integration_retirement
+        port, started = self.stopped()
+        session = self.case.assignment_port._session
+        session.cancel = lambda operands: dict(session.fence_answer)
+        with self.assertRaisesRegex(ContractRefusal, "live Authority"):
+            integration_retirement.retire(self.case.world.manager, self.case.assignment_port,
+                port._retirement_adapter(ATTEMPT), attempt_id=ATTEMPT, reason="refused",
+                retention_policy_digest=self.case.policy_digest)
+        self.assertFalse(self.removed)
+        self.assertIsNotNone(self.case.credential_home.read_state(ATTEMPT))
+
+    def test_missing_discharge_capability_refuses_before_fence(self):
+        port, started = self.stopped()
+        self.case.assignment_port._session.satisfy_gate = None
+        with self.assertRaisesRegex(ContractRefusal, "satisfy_gate"):
+            port.end_stopped(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.assertEqual(self.order, [])
+        self.assertFalse(self.removed)
+
+    def test_crash_before_destroy_keeps_slot_and_restart_converges(self):
+        port, started = self.stopped()
+        with mock.patch.object(port, "_retain_runtime_log", side_effect=OSError("simulated retention interruption")):
+            with self.assertRaises(OSError):
+                port.end_stopped(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.assertFalse(self.removed)
+        self.assertTrue(self.sweep()["kept"])
+        self.assertTrue(self.sweep()["kept"])
+        self.case.port().retire(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.ended()
+        self.assertEqual(len(self.fences), 1)
+
+    def test_crash_after_never_started_settlement_sweep_removes_slot(self):
+        port = self.case.port()
+        port.prepare(self.case.stage(), None)
+        # Crash at the boundary before run, after the real coordinator delivers.
+        with mock.patch.object(port, "run", side_effect=RuntimeError("simulated host loss")):
+            with self.assertRaises(RuntimeError):
+                self.case.admit(port)
+        with mock.patch.object(type(self.case.credential_home), "tear_down_orphan", side_effect=OSError("simulated cleanup crash")):
+            with self.assertRaises(OSError):
+                port.end_stopped(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.assertTrue(os.path.lexists(self.case.credential_home.volatile_root(ATTEMPT)))
+        self.assertTrue(self.sweep()["removed"])
+        self.assertEqual(self.sweep()["removed"], [])
+        self.case.port().end_stopped(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.assertEqual(self.sweep()["removed"], [])
+        self.assertIsNone(self.case.credential_home.read_state(ATTEMPT))
+        with self.assertRaises(ContractRefusal):
+            port.run(self.case.delivery(), runtime.published_assignment(self.case.delivery()))
+
+    def test_committed_cancellation_is_adopted_with_its_own_reason(self):
+        from baton_v12.worker_manager import attempts
+        from types import SimpleNamespace
+        port, started = self.stopped()
+        attempts.request_cancellation(self.case.world.manager, self.case.assignment_port,
+            SimpleNamespace(cancel=lambda _: {"acknowledged": True}),
+            SimpleNamespace(stop=lambda _: {"stopped": True}),
+            attempt_id=ATTEMPT, reason="operator cancellation")
+        port.refresh(ATTEMPT)
+        port.end_stopped(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.ended()
+        self.assertEqual(len(self.fences), 1)
+        self.assertEqual(next(iter(self.fences.values()))["reason"], "operator cancellation")
+
+    def test_gate_stays_blocked_until_committed_discharge_then_replays(self):
+        port, started = self.stopped()
+        session = self.case.assignment_port._session
+        def claim(operands):
+            if session._work["gate"] is not None:
+                raise ContractRefusal("refused", "precondition", "blocked work cannot be claimed")
+            return dict(session.claim_answer, assignment=dict(self.case.claimed_assignment, generation=2))
+        session.claim = claim
+        with mock.patch.object(session, "satisfy_gate", side_effect=OSError("simulated discharge loss")):
+            with self.assertRaises(OSError):
+                port.end_stopped(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        with self.assertRaisesRegex(ContractRefusal, "blocked work"):
+            session.claim({})
+        self.case.port().retire(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.ended()
+        self.assertEqual(session.claim({})["assignment"]["generation"], 2)
+        self.case.port().retire(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.assertEqual(self.order, ["fence", "destroy"])
+
+    def test_reconciliation_during_fence_prevents_destroy(self):
+        from baton_v12.worker_manager import attempts
+        port, started = self.stopped()
+        session = self.case.assignment_port._session
+        cancel = session.cancel
+        def raced(operands):
+            answer = cancel(operands)
+            attempts.observe(self.case.world.manager, attempt_id=ATTEMPT, axis="execution_runtime", value="uncertain")
+            return answer
+        session.cancel = raced
+        with self.assertRaises(ContractRefusal):
+            port.end_stopped(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.assertFalse(self.removed)
+        self.assertTrue(self.sweep()["kept"])
+
+    def test_cancelled_never_started_attempt_adopts_fence_and_ends(self):
+        from baton_v12.worker_manager import attempts
+        from types import SimpleNamespace
+        port = self.case.port()
+        port.prepare(self.case.stage(), None)
+        with mock.patch.object(port, "run", side_effect=RuntimeError("simulated pre-start crash")):
+            with self.assertRaises(RuntimeError):
+                self.case.admit(port)
+        attempts.request_cancellation(self.case.world.manager, self.case.assignment_port,
+            SimpleNamespace(cancel=lambda _: {"acknowledged": True}),
+            SimpleNamespace(stop=lambda _: {"stopped": True}),
+            attempt_id=ATTEMPT, reason="cancel unstarted")
+        port.end_stopped(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.ended()
+        self.assertEqual(len(self.fences), 1)
+        self.assertFalse(self.removed)
+        self.assertEqual(self.sweep()["removed"], [])
+
+    def test_held_abandonment_refuses_a_still_live_authority(self):
+        port, started = self.stopped()
+        fresh = self.case.port()
+        self.assertEqual(self.case.admit(fresh)["outcome"], "held")
+        session = self.case.assignment_port._session
+        session.cancel = lambda operands: dict(session.fence_answer)
+        with self.assertRaisesRegex(ContractRefusal, "live Authority"):
+            fresh.abandon_held_lease(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.assertFalse(self.removed)
+        self.assertTrue(self.sweep()["kept"])
