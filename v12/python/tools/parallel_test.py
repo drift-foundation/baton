@@ -92,6 +92,13 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     "tests.tools.test_instance",
                     "tests.tools.test_runtime_upgrade",
                     "tests.tools.test_instance_maintenance",
+                    # Job 04A. Builds, batch evidence, releases and deploys:
+                    # a disposable fixture Git repository, stand-in runtimes
+                    # and instances under temporary roots, an injected runner
+                    # for every non-Git command; no Docker, engine, network
+                    # or serial resource.
+                    "tests.tools.test_release",
+                    "tests.tools.test_deploy",
                     # The one-time Job store conversion (16 -> 17): a stand-in
                     # runtime of ordinary files and real SQLite stores; no
                     # Docker, engine, network or serial resource.

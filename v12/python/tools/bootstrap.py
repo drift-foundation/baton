@@ -3629,7 +3629,7 @@ def initialize_control_store(places, *, incarnation, clock):
 
 
 def install(destination, distro, document, *, stream=sys.stdout, now=None,
-            admitted=None, wait=120.0):
+            admitted=None, wait=120.0, channel="dev"):
     """Prepare an external destination and emit the one selector for it.
 
     W183883, OWNER-INSTANCE-DESTINATION-20260916.md. The deployment this
@@ -3713,7 +3713,7 @@ def install(destination, distro, document, *, stream=sys.stdout, now=None,
                     + "; nothing here installs a runtime it did not verify.")
             selector = instance.emit(
                 destination, authority_uuid=document["authority_uuid"],
-                identity=identity, runtime=runtime, now=now)
+                identity=identity, runtime=runtime, now=now, channel=channel)
             # NOT `publish`. A selector that appeared since `custody` looked
             # would be REPLACED by an atomic rewrite; `create` refuses the name
             # it cannot have, and leaves whatever is there exactly as it is.
@@ -3974,6 +3974,10 @@ def main(argv=None, *, stream=sys.stdout, runner=None):
                         help="the checkout this deployment's repositories are "
                              "cloned from; the default is the one containing "
                              "this distribution's own v12/justfile")
+    parser.add_argument("--channel", choices=("dev", "release"), default="dev",
+                        help="Job 04A: the release channel recorded in the "
+                             "emitted instance.json; `release` instances deploy "
+                             "certified releases only")
     parser.add_argument("--no-repositories", action="store_true",
                         help="install without preparing any repository, which "
                              "leaves a deployment that schedules and never "
@@ -4087,7 +4091,7 @@ def main(argv=None, *, stream=sys.stdout, runner=None):
             # has to select the Authority that was actually composed.
             install(taken.destination, taken.distro,
                     dict(document, authority_uuid=prepared["authority_uuid"]),
-                    stream=stream, admitted=admitted)
+                    stream=stream, admitted=admitted, channel=taken.channel)
         else:
             # W321608: THE REPEAT KEEPS THE DOCUMENT IT CONSUMED, as the
             # destination install does. `creation_ports` binds a Job from

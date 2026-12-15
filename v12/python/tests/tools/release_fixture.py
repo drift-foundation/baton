@@ -1,0 +1,227 @@
+"""Job 04A: shared disposable fixtures for `tests.tools.test_release` and `test_deploy`.
+
+Not a test module. Everything is created under a temporary directory: a real
+disposable Git repository standing in for the protected checkout (it is created,
+committed and branched HERE, never the development repository), a release root,
+and stand-in runtimes of ordinary files. The one command that would need a real
+toolchain -- the bundle build, `just test-all`, `identity`, `docker build`, and
+an instance's stop/start/status -- goes through an injected runner; Git is real.
+`just test-all` is stubbed at its process boundary: it writes the log (with the
+source-identity header), the ledger and the before/after identities the real
+recipe writes, for a two-group stand-in runner module the fixture commits.
+"""
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+
+from tools import instance, release, release_label, runtime_upgrade
+
+SCHEMAS = {"authority_store": 10, "job_store": 19, "control_store": 20, "integration_store": 6}
+GIT_ENV = {"GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+           "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+           "GIT_AUTHOR_DATE": "2026-12-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-12-01T00:00:00Z",
+           "GIT_CONFIG_NOSYSTEM": "1", "HOME": "/nonexistent"}
+
+
+def git(repository, *operands):
+    done = subprocess.run(["git", "-C", str(repository), *operands], capture_output=True, text=True,
+                          env=dict(os.environ, **GIT_ENV), check=True)
+    return done.stdout.strip()
+
+
+# The tested commit's runner module, as far as a release reads it.
+SUITE = '''GROUPS = ("alpha", "beta")
+OPTIONAL_SKIPS = {"tests.alpha.test_a.C.test_optional": "owner ruling: needs a host feature"}
+GROUP_MODULES = {}
+GROUP_PACKAGES = {"alpha": ("tests.alpha",), "beta": ("tests.beta",)}
+
+
+def module_of(test_id):
+    parts = test_id.split(" (")[0].split(".")
+    return ".".join(parts[:-2]) if parts[-2][:1].isupper() else ".".join(parts[:-1])
+
+
+def group_of(module, explicit=GROUP_MODULES, packages=GROUP_PACKAGES):
+    return next(name for name, held in packages.items() if module.startswith(held[0] + "."))
+'''
+IDS = {"alpha": ["tests.alpha.test_a.C.test_one", "tests.alpha.test_a.C.test_optional"],
+       "beta": ["tests.beta.test_b.C.test_two"]}
+DIGEST = "ab" * 32
+
+
+def write_sources(checkout, schemas=SCHEMAS, broker=2):
+    """The constants a release reads from a commit's source."""
+    for store, (path, name) in release.STORE_SOURCES.items():
+        place = Path(checkout) / path
+        place.parent.mkdir(parents=True, exist_ok=True)
+        place.write_text("%s = %d\n" % (name, schemas[store]))
+    place = Path(checkout) / release.BROKER_SOURCE[0]
+    place.parent.mkdir(parents=True, exist_ok=True)
+    place.write_text("BROKER_CONTRACT_VERSION = %d\n" % broker)
+    (Path(checkout) / "v12" / "justfile").write_text("# fixture\n")
+    (Path(checkout) / release.PARALLEL_TEST).write_text(SUITE)
+
+
+def write_runtime(distro, which):
+    """A stand-in one-folder runtime: a launcher, a library and an inner link."""
+    distro = Path(distro)
+    (distro / "_internal").mkdir(parents=True, exist_ok=True)
+    (distro / release.COMMAND).write_text("#!/bin/sh\n# runtime " + which + "\n")
+    os.chmod(distro / release.COMMAND, 0o755)
+    (distro / "_internal" / "lib.so").write_text("library of " + which)
+    os.symlink("lib.so", distro / "_internal" / "lib-link.so")
+
+
+def unlock(directory):
+    for place in [Path(directory)] + list(Path(directory).rglob("*")):
+        if place.exists() and not place.is_symlink():
+            os.chmod(place, 0o755 if place.is_dir() else 0o644)
+
+
+def write_test_all(log, head, *, fail=None, skip=None, drift=False, exit=0):
+    """What `just test-all LOG` leaves: the log with its identity header, the ledger, both identities."""
+    stem = str(log)[:-4]
+    collected = sorted(i for ids in IDS.values() for i in ids)
+    optional = {"tests.alpha.test_a.C.test_optional": "needs a host feature"}
+    required, failed = {}, []
+    if skip:
+        required[skip] = "skipped outside OPTIONAL_SKIPS"
+    if fail:
+        failed = [IDS[fail][0]]
+    passed = sorted(set(collected) - set(optional) - set(required) - set(failed))
+    ok = not (required or failed)
+    ledger = {"collected": collected, "executed": collected, "passed": passed, "optional_skipped": optional,
+              "required_skipped": required, "fixture_skipped": {}, "fixture_errors": {}, "failed": failed,
+              "errors": [], "stray_errors": [], "expected_failures": [], "unexpected_successes": [],
+              "duplicates": [], "unaccounted": [], "uncollected": [], "ok": ok, "groups": {"alpha": 2, "beta": 1}}
+    after = ("cd" * 32) if drift else DIGEST
+    Path(log).parent.mkdir(parents=True, exist_ok=True)
+    Path(stem + ".summary.json").write_text(json.dumps(ledger))
+    for name, digest in ((".source.json", DIGEST), (".source-after.json", after)):
+        Path(stem + name).write_text(json.dumps({"head": head, "changed_count": 0, "content_digest": digest}))
+    Path(log).write_text(
+        "[test-all] started 2026-12-15T00:00:00Z\n"
+        "[test-all] source HEAD %s changed-files 0 consumed-input-files 2 content-digest %s scope v12\n"
+        "[accounting] 3 collected -> %s\n%s"
+        "[test-all] finished 2026-12-15T01:00:00Z exit %d\n" % (
+            head, DIGEST, "OK" if ok else "FAILED",
+            "[test-all] SOURCE DRIFT during the run\n" if drift
+            else "[test-all] source unchanged during the run (content-digest %s)\n" % DIGEST,
+            1 if not ok else exit))
+
+
+class Runner:
+    """Real Git; everything else answered here, and every call recorded."""
+
+    def __init__(self, test):
+        self.test = test
+        self.calls = []
+        self.fail = {}
+        self.status = {"schema": "baton.v12.job-status/9", "canonical": True, "jobs": []}
+        # How the stubbed `just test-all` run turns out.
+        self.suite = {"fail": None, "skip": None, "drift": False, "exit": 0}
+        self.test_runs = 0
+
+    def __call__(self, argv, *, cwd=None, env=None, timeout=None, log=None):
+        argv = [str(a) for a in argv]
+        self.calls.append(argv)
+        if argv[0] == "git":
+            return release._run(argv, cwd=cwd, env=dict(os.environ, **GIT_ENV), log=log)
+        verb = next((a for a in argv[1:] if not a.startswith("-") and not a.startswith("/")), "")
+        if argv[0] == "just" and "test-all" in argv:
+            self.test_runs += 1
+            write_test_all(Path(argv[-1]), git(Path(argv[2]).parent.parent, "rev-parse", "HEAD"), **self.suite)
+            return self.ok() if self.suite["exit"] == 0 and not self.suite["fail"] else \
+                subprocess.CompletedProcess(argv, 1, "", "")
+        if argv[0] == "just":
+            out = Path(argv[-1]) / "out" / "distro"
+            write_runtime(out, "built")
+            return self.ok()
+        if argv[0] == "docker":
+            iid = argv[argv.index("--iidfile") + 1]
+            Path(iid).write_text("sha256:" + ("c" if "codex" in " ".join(argv) else "d") * 64 + "\n")
+            return self.ok()
+        if verb in self.fail:
+            return subprocess.CompletedProcess(argv, 1, "", self.fail[verb])
+        if verb == "identity":
+            label = release_label.read(Path(argv[0]).parent)
+            commit = (label or {}).get("commit") or getattr(self.test, "commit", None)
+            return self.ok(json.dumps({"frozen": True, "version": "12.0.0", "release": release_label.stated(label),
+                                       "build_stamp": {"commit": commit, "dirty": False}}))
+        if verb == "status":
+            return self.ok(json.dumps(self.status))
+        if verb in ("stop", "start"):
+            return self.ok(verb + "ped\n")
+        if verb == "upgrade-runtime":
+            place = argv[argv.index("--instance") + 1]
+            distro = argv[argv.index("--distro") + 1]
+            label = release_label.read(distro)
+
+            def said(command, runtime, where):
+                return {"frozen": True, "release": release_label.stated(label),
+                        "build_stamp": {"commit": label["commit"], "dirty": False}}
+            stream = io.StringIO()
+            runtime_upgrade.upgrade(place, distro, stream=stream, reader=lambda _s: self.status, identity_of=said)
+            return self.ok(stream.getvalue())
+        raise AssertionError("unexpected command " + repr(argv))
+
+    @staticmethod
+    def ok(stdout=""):
+        return subprocess.CompletedProcess([], 0, stdout, "")
+
+
+class Fixture(unittest.TestCase):
+    """A disposable repository on `main`, a release root and a gates directory."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="v12-release-")
+        self.addCleanup(self.temp.cleanup)
+        self.addCleanup(unlock, self.temp.name)
+        self.top = Path(self.temp.name)
+        self.repository = self.top / "repo"
+        self.repository.mkdir()
+        git(self.repository, "init", "--quiet", "-b", "main")
+        write_sources(self.repository)
+        git(self.repository, "add", "-A")
+        git(self.repository, "commit", "--quiet", "-m", "first")
+        self.commit = git(self.repository, "rev-parse", "HEAD")
+        self.tree = git(self.repository, "rev-parse", "HEAD^{tree}")
+        self.base = self.top / "opt-baton"
+        self.run = Runner(self)
+        self.stream = io.StringIO()
+
+    def build(self, sha=None, **operands):
+        return release.build(sha or self.commit, base=self.base, repository=self.repository, stream=self.stream,
+                             run=self.run, **operands)
+
+    def release(self, version="12.0.0-rc.1", **operands):
+        return release.release(version, base=self.base, repository=self.repository, stream=self.stream,
+                               run=self.run, **operands)
+
+    def instance(self, name="20261201T000000Z", *, channel=None, schemas=SCHEMAS, homes=None):
+        """A stopped stand-in instance with real SQLite stores carrying schema versions."""
+        homes = homes or self.top / "instances"
+        destination = homes / name / "instance"
+        places = instance.layout(str(destination))
+        write_runtime(places["distro"], "installed " + name)
+        for key in ("stores", "repository", "logs", "state"):
+            Path(places[key]).mkdir(parents=True, exist_ok=True)
+        for store, version in schemas.items():
+            with sqlite3.connect(places[store]) as connection:
+                connection.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+                connection.execute("INSERT INTO meta VALUES ('schema_version', ?)", (str(version),))
+            connection.close()
+        document = instance.emit(str(destination), authority_uuid="0" * 31 + "a",
+                                 identity={"frozen": True, "build_stamp": {"commit": "a" * 40}},
+                                 runtime=instance.manifest(places["distro"]), now=1.0)
+        if channel is None:
+            del document["channel"]          # a selector written before Job 04A
+        else:
+            document["channel"] = channel
+        instance.publish(places["instance"], document)
+        return Path(places["instance"])

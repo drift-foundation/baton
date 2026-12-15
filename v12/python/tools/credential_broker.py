@@ -36,6 +36,11 @@ import stat
 import time
 import urllib.request
 
+try:
+    from tools.broker_contract import BROKER_CONTRACT_VERSION
+except ImportError:                                        # run as a script
+    from broker_contract import BROKER_CONTRACT_VERSION
+
 __all__ = ["BROKER_CONTRACT_COMPATIBLE", "BROKER_CONTRACT_VERSION", "BROKER_FORMATS", "BrokerRefusal",
            "ContractRefusal", "HttpRefresher", "RELOGIN", "RefreshUncertain", "MIN_REFRESH_MARGIN_SECONDS",
            "access_only", "check_contract", "read_contract", "root_of_source", "stamp_contract"]
@@ -64,7 +69,8 @@ CODEX_REFRESH_AGE_SECONDS = 8 * 24 * 3600
 #      `.broker-relogin`, refresh semantics below.
 #   2  049: adds the root file and an instance registry's named `broker_root`.
 #      Nothing an implementation of 1 reads or writes changed: compatible with 1.
-BROKER_CONTRACT_VERSION = 2
+# BROKER_CONTRACT_VERSION (2) is imported from `tools.broker_contract`, its one
+# literal (Job 04A), which a release build reads to record in MANIFEST.json.
 # The oldest contract this release's writes stay correct for.
 BROKER_CONTRACT_COMPATIBLE = 1
 CONTRACT_FILE = "broker-contract.json"

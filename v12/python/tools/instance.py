@@ -38,6 +38,13 @@ import tempfile
 SCHEMA = "baton.v12.stack-instance/1"
 FILENAME = "instance.json"
 
+# Job 04A: which builds this instance accepts. `dev` deploys any staged build;
+# `release` only certified releases. A selector written before the field existed
+# has no `channel` member and is read as `dev` by `channel()` below; nothing
+# rewrites it (`just channel <instance> release` records the choice).
+CHANNELS = ("dev", "release")
+DEFAULT_CHANNEL = "dev"
+
 # The one-folder runtime, and the four directories an instance owns beside it.
 DISTRO = "distro"
 STORES = "db"
@@ -176,10 +183,17 @@ def manifest(distro):
             "entries": files}
 
 
-def emit(destination, *, authority_uuid, identity, runtime, now=None):
+def channel(document):
+    """The instance's release channel; an absent member is `dev` (Job 04A)."""
+    return document.get("channel") or DEFAULT_CHANNEL
+
+
+def emit(destination, *, authority_uuid, identity, runtime, now=None,
+         channel=DEFAULT_CHANNEL):
     """The document every lifecycle command will be given."""
     places = layout(destination)
     return {
+        "channel": channel,
         "schema": SCHEMA,
         "destination": places["destination"],
         "command": places["command"],
@@ -227,6 +241,10 @@ def malformed(document, place):
             return (str(place) + " names a relative " + name + "; an instance "
                     "is addressed absolutely or it is addressed differently "
                     "from wherever a command happened to run")
+    if "channel" in document and document["channel"] not in CHANNELS:
+        return (str(place) + " names channel " + repr(document["channel"])
+                + "; a channel is one of " + ", ".join(CHANNELS)
+                + " (`just channel <instance> dev|release` records one)")
     runtime = document["runtime"]
     if type(runtime) is not dict or type(runtime.get("digest")) is not str \
             or type(runtime.get("files")) is not int or runtime["files"] < 1:

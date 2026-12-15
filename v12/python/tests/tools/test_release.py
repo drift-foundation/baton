@@ -1,0 +1,364 @@
+"""Job 04A: `just build <sha>`, batch evidence, `just release`, `just releases` and the identity label.
+
+DETERMINISTIC AND OFFLINE. A disposable Git repository made here stands in for
+the protected checkout; the bundle build, `identity` and `docker build` are
+answered by an injected runner (`tests/tools/release_fixture.py`). What is proved
+is the contract in v12/README.md "Installation and releases": where a build
+lands, what a release refuses and names as the fix, that the archive is
+deterministic and read-only, what MANIFEST.json and SHA256SUMS hold, that the
+tag command is printed and never run, and what `identity` reports.
+"""
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tarfile
+import unittest
+from unittest import mock
+
+_DISTRIBUTION = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_DISTRIBUTION))
+sys.path.insert(1, str(_DISTRIBUTION / "src"))
+from tools import broker_contract, instance, release, release_label, stack_command  # noqa: E402
+from tests.tools import release_fixture  # noqa: E402
+
+Fixture = release_fixture.Fixture
+
+
+class ABuildLandsInStaged(Fixture):
+    def test_the_exact_commit_is_built_in_a_disposable_clone_into_staged(self):
+        target = self.build()
+        self.assertEqual(target.parent, self.base / "staged" / "snapshots")
+        self.assertRegex(target.name, r"^\d{8}T\d{6}Z-baton-" + self.commit[:8] + "$")
+        record = json.loads((target / "BUILD.json").read_text())
+        self.assertEqual((record["commit"], record["tree"]), (self.commit, self.tree))
+        self.assertEqual(record["store_schema_versions"], release_fixture.SCHEMAS)
+        self.assertEqual(record["broker_contract_version"], 2)
+        self.assertEqual(sorted(record["worker_images"]), ["claude", "codex"])
+        self.assertTrue(record["worker_images"]["codex"]["image"].startswith("sha256:c"))
+        self.assertEqual(release_label.stated(release_label.read(target / "distro")), "staged " + target.name)
+        self.assertEqual(instance.manifest(target / "distro")["digest"], record["runtime"]["digest"])
+        self.assertEqual(release.verify_sums(target), ["BUILD.json", "build.log"])
+        # The clone was checked out in the disposable work area, and removed.
+        clone = [c for c in self.run.calls if c[:2] == ["git", "clone"]][0]
+        self.assertIn("--no-hardlinks", clone)
+        self.assertEqual(list((self.base / "work").iterdir()), [])
+        self.assertIn("just deploy <instance> " + target.name, self.stream.getvalue())
+
+    def test_the_protected_repository_is_only_read(self):
+        before = release_fixture.git(self.repository, "status", "--porcelain")
+        refs = release_fixture.git(self.repository, "show-ref")
+        self.build()
+        for argv in self.run.calls:
+            if argv[0] == "git" and argv[1] == "-C" and argv[2] == str(self.repository):
+                self.assertIn(argv[3], ("rev-parse", "show", "status", "symbolic-ref", "merge-base"), argv)
+        self.assertEqual(release_fixture.git(self.repository, "status", "--porcelain"), before)
+        self.assertEqual(release_fixture.git(self.repository, "show-ref"), refs)
+
+    def test_an_unknown_commit_is_refused_with_how_to_list_commits(self):
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.build("deadbeef")
+        self.assertIn("log --oneline", str(refused.exception))
+
+    def test_a_dirty_or_foreign_build_stamp_is_refused(self):
+        original = self.run
+
+        def dirty(argv, **kw):
+            done = original(argv, **kw)
+            if argv[-1] == "identity":
+                said = json.loads(done.stdout)
+                said["build_stamp"]["dirty"] = True
+                done.stdout = json.dumps(said)
+            return done
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            release.build(self.commit, base=self.base, repository=self.repository, stream=self.stream, run=dirty)
+        self.assertIn("just build " + self.commit, str(refused.exception))
+        self.assertEqual(list((self.base / "staged" / "snapshots").iterdir()), [])
+
+    def test_images_can_be_skipped(self):
+        record = json.loads((self.build(images=False) / "BUILD.json").read_text())
+        self.assertIsNone(record["worker_images"])
+        self.assertFalse([c for c in self.run.calls if c[0] == "docker"])
+
+
+class TestAllEvidence(Fixture):
+    """`batch-evidence` from one `just test-all` run's own log, ledger and source identity."""
+
+    def run_suite(self, **suite):
+        log = self.top / "runs" / "test-all.log"
+        release_fixture.write_test_all(log, self.commit, **suite)
+        return log
+
+    def record(self, log, checkout=None):
+        return release.record_evidence(log, checkout or self.repository, base=self.base, stream=self.stream,
+                                       run=self.run)
+
+    def test_a_green_run_is_recorded_for_the_tree_it_tested(self):
+        path = self.record(self.run_suite())
+        self.assertEqual(path, self.base / "evidence" / (self.tree + ".json"))
+        held = json.loads(path.read_text())
+        self.assertEqual(held["schema"], release.EVIDENCE_SCHEMA)
+        self.assertEqual((held["tree"], held["commit"], held["green"]), (self.tree, self.commit, True))
+        # The required groups are the TESTED commit's GROUPS, not a list kept here.
+        self.assertEqual(held["required_groups"], ["alpha", "beta"])
+        alpha = held["groups"]["alpha"]
+        self.assertEqual((alpha["collected"], alpha["started"], alpha["passed"], alpha["optional_skipped"]),
+                         (2, 2, 1, 1))
+        self.assertEqual(held["optional_skips"], {"tests.alpha.test_a.C.test_optional":
+                                                  "owner ruling: needs a host feature"})
+        self.assertEqual(held["source_before"]["head"], self.commit)
+        self.assertEqual(release.check_evidence(path, self.tree, self.commit, ("alpha", "beta"))["tree"], self.tree)
+
+    def test_a_run_on_X_recorded_with_the_checkout_on_Y_is_refused(self):
+        log = self.run_suite()                       # tested X = self.commit
+        (self.repository / "y.txt").write_text("y")
+        release_fixture.git(self.repository, "add", "-A")
+        release_fixture.git(self.repository, "commit", "--quiet", "-m", "y")
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.record(log)
+        said = str(refused.exception)
+        self.assertIn("ran on " + self.commit, said)
+        self.assertIn("checkout --detach " + self.commit, said)
+        self.assertFalse((self.base / "evidence").exists())
+
+    def test_a_dirty_run_is_refused(self):
+        log = self.run_suite()
+        source = Path(str(log)[:-4] + ".source.json")
+        source.write_text(json.dumps(dict(json.loads(source.read_text()), changed_count=3)))
+        log.write_text(log.read_text().replace("changed-files 0", "changed-files 3"))
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.record(log)
+        self.assertIn("3 changed files", str(refused.exception))
+
+    def test_source_drift_during_the_run_is_refused(self):
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.record(self.run_suite(drift=True))
+        self.assertIn("source changed during the run", str(refused.exception))
+        self.assertIn("just release <version> --retest", str(refused.exception))
+
+    def test_a_failed_group_or_a_skip_outside_optional_skips_is_not_green(self):
+        self.assertIsNone(self.record(self.run_suite(fail="beta")))
+        with self.assertRaises(release.ReleaseRefusal):
+            release.check_evidence(self.base / "evidence" / (self.tree + ".json"), self.tree, self.commit)
+        self.assertIsNone(self.record(self.run_suite(skip="tests.beta.test_b.C.test_two")))
+        held = json.loads((self.base / "evidence" / (self.tree + ".json")).read_text())
+        self.assertFalse(held["groups"]["beta"]["passed_group"])
+        self.assertEqual(held["groups"]["beta"]["required_skipped"], 1)
+
+    def test_a_changed_log_voids_the_evidence(self):
+        log = self.run_suite()
+        path = self.record(log)
+        log.write_text(log.read_text() + "edited\n")
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            release.check_evidence(path, self.tree, self.commit)
+        self.assertIn("changed since it was recorded", str(refused.exception))
+
+    def test_a_missing_group_is_refused(self):
+        path = self.record(self.run_suite())
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            release.check_evidence(path, self.tree, self.commit, ("alpha", "beta", "gamma"))
+        self.assertIn("group gamma", str(refused.exception))
+
+    def test_the_real_groups_are_all_nine_and_are_derived(self):
+        from tools import parallel_test
+        held = release.declared_groups((_DISTRIBUTION / "tools" / "parallel_test.py").read_text())
+        self.assertEqual(held, parallel_test.GROUPS)
+        self.assertEqual(len(held), 9)
+
+
+class OneReleaseCommand(Fixture):
+    """`just release <version>`: refuse unless clean main, test-all (or reuse), build, certify, print the tag."""
+
+    def test_the_release_directory_holds_archive_manifest_evidence_and_sums(self):
+        target = self.release()
+        archive = "baton-12.0.0-rc.1-linux-x86_64.tar.gz"
+        self.assertEqual(sorted(p.name for p in target.iterdir()),
+                         sorted([archive, "MANIFEST.json", "SHA256SUMS", "evidence.json"]))
+        self.assertEqual(sorted(release.verify_sums(target)), sorted([archive, "MANIFEST.json", "evidence.json"]))
+        manifest = json.loads((target / "MANIFEST.json").read_text())
+        self.assertEqual((manifest["version"], manifest["commit"], manifest["tree"]),
+                         ("12.0.0-rc.1", self.commit, self.tree))
+        self.assertEqual(manifest["broker_contract_version"], 2)
+        self.assertEqual(manifest["store_schema_versions"], release_fixture.SCHEMAS)
+        self.assertEqual(sorted(manifest["worker_images"]), ["claude", "codex"])
+        self.assertEqual(manifest["certifying_evidence"]["tree"], self.tree)
+        self.assertEqual(sorted(manifest["certifying_evidence"]["groups"]), ["alpha", "beta"])
+        self.assertEqual(manifest["identity"]["release"], "12.0.0-rc.1")
+        # Read-only on disk.
+        self.assertEqual(target.stat().st_mode & 0o777, 0o555)
+        self.assertEqual((target / archive).stat().st_mode & 0o777, 0o444)
+        self.assertEqual(os.readlink(self.base / "releases" / "current"), "12.0.0-rc.1")
+        # The archive: distro/ only, sorted, fixed mtimes, no owners, labelled.
+        with tarfile.open(target / archive) as held:
+            members = held.getmembers()
+            names = [m.name for m in members]
+            self.assertEqual(names[0], "distro")
+            self.assertEqual(names, ["distro"] + sorted(names[1:]))
+            self.assertEqual({m.mtime for m in members}, {int(release_fixture.git(
+                self.repository, "show", "-s", "--format=%ct", self.commit))})
+            self.assertEqual({(m.uid, m.gid, m.uname, m.gname) for m in members}, {(0, 0, "", "")})
+            self.assertTrue(held.getmember("distro/_internal/lib-link.so").issym())
+            label = json.loads(held.extractfile("distro/release.json").read())
+        self.assertEqual(release_label.stated(label), "12.0.0-rc.1")
+        out = self.stream.getvalue()
+        self.assertIn("tag it (owner): git -C " + str(self.repository) + " tag -a v12.0.0-rc.1 " + self.commit, out)
+        # Printed, never run.
+        self.assertFalse([c for c in self.run.calls if "tag" in c])
+        self.assertEqual(release_fixture.git(self.repository, "tag"), "")
+
+    def test_green_is_released_after_one_test_all_in_a_disposable_clone(self):
+        self.release()
+        self.assertEqual(self.run.test_runs, 1)
+        suite = [c for c in self.run.calls if "test-all" in c][0]
+        self.assertNotIn(str(self.repository), suite[2])           # never the protected checkout
+        self.assertTrue((self.base / "evidence" / (self.tree + ".json")).is_file())
+        self.assertEqual(list((self.base / "work").iterdir()), [])
+
+    def test_a_failed_group_is_not_released(self):
+        self.run.suite["fail"] = "beta"
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.release()
+        self.assertIn("not green", str(refused.exception))
+        self.assertFalse((self.base / "releases" / "12.0.0-rc.1").exists())
+        self.assertFalse([c for c in self.run.calls if c[0] == "just" and "build" in c])
+
+    def test_a_skip_outside_optional_skips_is_not_released(self):
+        self.run.suite["skip"] = "tests.beta.test_b.C.test_two"
+        with self.assertRaises(release.ReleaseRefusal):
+            self.release()
+        self.assertFalse((self.base / "releases" / "12.0.0-rc.1").exists())
+
+    def test_existing_green_evidence_is_reused_and_retest_reruns(self):
+        self.release("12.0.0-rc.1")
+        self.release("12.0.0-rc.2")
+        self.assertEqual(self.run.test_runs, 1)
+        self.assertIn("reusing  green test-all evidence", self.stream.getvalue())
+        self.assertIn("reusing  staged build", self.stream.getvalue())
+        self.release("12.0.0-rc.3", retest=True)
+        self.assertEqual(self.run.test_runs, 2)
+
+    def test_changed_evidence_logs_force_a_rerun(self):
+        self.release("12.0.0-rc.1")
+        held = json.loads((self.base / "evidence" / (self.tree + ".json")).read_text())
+        Path(held["log"]["file"]).chmod(0o644)
+        Path(held["log"]["file"]).write_text("edited")
+        self.release("12.0.0-rc.2")
+        self.assertEqual(self.run.test_runs, 2)
+
+    def test_a_dirty_tree_is_refused_before_tests_start(self):
+        (self.repository / "scratch.txt").write_text("x")
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.release()
+        self.assertIn("git -C " + str(self.repository) + " status", str(refused.exception))
+        self.assertEqual(self.run.test_runs, 0)
+
+    def test_another_branch_is_refused_naming_the_switch(self):
+        release_fixture.git(self.repository, "checkout", "--quiet", "-b", "topic")
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.release()
+        self.assertIn("switch main", str(refused.exception))
+        self.assertEqual(self.run.test_runs, 0)
+
+    def test_identical_inputs_give_identical_archives(self):
+        first = self.release("12.0.0-rc.1")
+        second = self.release("12.0.0-rc.2")
+        archive = "baton-%s-linux-x86_64.tar.gz"
+        self.assertNotEqual((first / (archive % "12.0.0-rc.1")).read_bytes(),
+                            (second / (archive % "12.0.0-rc.2")).read_bytes())          # the label differs
+        third_root = self.top / "other-root"
+        shutil.copytree(self.base / "staged", third_root / "staged", symlinks=True)
+        shutil.copytree(self.base / "evidence", third_root / "evidence", symlinks=True)
+        again = release.release("12.0.0-rc.1", base=third_root, repository=self.repository,
+                                stream=io.StringIO(), run=self.run)
+        self.assertEqual((again / (archive % "12.0.0-rc.1")).read_bytes(),
+                         (first / (archive % "12.0.0-rc.1")).read_bytes())
+        self.assertEqual((again / "MANIFEST.json").read_bytes(), (first / "MANIFEST.json").read_bytes())
+
+    def test_a_malformed_version_is_refused_with_an_example(self):
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.release("v12")
+        self.assertIn("just release 12.0.0-rc.1", str(refused.exception))
+
+    def test_a_version_is_cut_once(self):
+        self.release()
+        self.assertEqual(self.release(), self.base / "releases" / "12.0.0-rc.1")      # same commit: a repeat
+        (self.repository / "next.txt").write_text("x")
+        release_fixture.git(self.repository, "add", "-A")
+        release_fixture.git(self.repository, "commit", "--quiet", "-m", "next")
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.release()
+        self.assertIn("just release <next-version>", str(refused.exception))
+
+    def test_current_points_at_the_highest_version(self):
+        self.release("12.0.0")
+        self.release("12.0.0-rc.1")
+        self.assertEqual(os.readlink(self.base / "releases" / "current"), "12.0.0")
+        self.assertLess(release.version_key("12.0.0-rc.9"), release.version_key("12.0.0"))
+        self.assertLess(release.version_key("12.0.0-rc.2"), release.version_key("12.0.0-rc.10"))
+
+    def test_the_command_line_takes_one_version(self):
+        stream = io.StringIO()
+        code = release.main(["--root", str(self.base), "release", "12.0.0-rc.1", "--repository",
+                             str(self.repository)], stream=stream, run=self.run)
+        self.assertEqual(code, 0)
+        self.assertIn("tag -a v12.0.0-rc.1 " + self.commit, stream.getvalue())
+
+
+class TheListing(Fixture):
+    def test_releases_lists_versions_instances_and_compatibility(self):
+        self.release()
+        homes = self.top / "instances"
+        self.instance("20261201T000000Z", homes=homes)
+        self.instance("team-20261202T000000Z", channel="release", homes=homes,
+                      schemas=dict(release_fixture.SCHEMAS, job_store=99))
+        os.symlink("20261201T000000Z", homes / "current")
+        found = release.listing(base=self.base, environ={release.INSTANCES_ENV: str(homes)})
+        self.assertEqual([r["version"] for r in found["releases"]], ["12.0.0-rc.1"])
+        self.assertEqual(len(found["staged"]), 1)
+        rows = {r["name"]: r for r in found["instances"]}
+        self.assertEqual(rows["20261201T000000Z"]["channel"], "dev")
+        self.assertTrue(rows["20261201T000000Z"]["current"])
+        self.assertEqual(rows["20261201T000000Z"]["compatibility"], {"12.0.0-rc.1": "ok"})
+        self.assertEqual(rows["team-20261202T000000Z"]["channel"], "release")
+        self.assertEqual(rows["team-20261202T000000Z"]["compatibility"], {"12.0.0-rc.1": "too-old"})
+        self.assertTrue(rows["20261201T000000Z"]["runs"].startswith("dev build"))
+        stream = io.StringIO()
+        self.assertEqual(release.main(["--root", str(self.base), "releases"], stream=stream, run=self.run,
+                                      environ={release.INSTANCES_ENV: str(homes)}), 0)
+        self.assertIn("older than its stores", stream.getvalue())
+        self.assertIn("broker contract 2", stream.getvalue())
+
+
+class TheIdentityLabel(unittest.TestCase):
+    def test_release_staged_and_dev_answers(self):
+        self.assertEqual(release_label.stated(release_label.released("12.0.0-rc.1", "a" * 40)), "12.0.0-rc.1")
+        self.assertEqual(release_label.stated(release_label.staged("20261214T000000Z-baton-aaaaaaaa", "a" * 40)),
+                         "staged 20261214T000000Z-baton-aaaaaaaa")
+        self.assertEqual(release_label.stated(None), "dev build")
+
+    def test_identity_from_source_says_dev_build(self):
+        stream = io.StringIO()
+        with mock.patch("sys.stdout", stream):
+            stack_command.main(["identity"])
+        self.assertEqual(json.loads(stream.getvalue())["release"], "dev build")
+
+    def test_a_frozen_runtime_reads_the_label_beside_itself(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temporary:
+            release_label.write(temporary, release_label.released("12.0.0", "b" * 40))
+            with mock.patch.object(stack_command, "frozen", return_value=True), \
+                    mock.patch.object(stack_command, "executable",
+                                      return_value=os.path.join(temporary, release.COMMAND)):
+                self.assertEqual(release_label.stated(release_label.running()), "12.0.0")
+
+    def test_the_broker_contract_is_one_constant(self):
+        self.assertEqual(broker_contract.BROKER_CONTRACT_VERSION, 2)
+        checkout = Path(__file__).resolve().parents[4]
+        self.assertEqual(release.declared(checkout)[1], broker_contract.BROKER_CONTRACT_VERSION)
+
+
+if __name__ == "__main__":                                  # pragma: no cover
+    unittest.main()

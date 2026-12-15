@@ -1,0 +1,1114 @@
+"""Builds, certified releases and deploys of the v12 runtime. Job 04A.
+
+v12/README.md, "Installation and releases", is the target this implements:
+
+    <root>/staged/snapshots/<ts>-baton-<sha8>/   `just build <sha>`: every build
+        distro/            the frozen one-folder runtime (release.json: "staged <id>")
+        BUILD.json         commit, tree, identity, runtime digest, store schema
+                           versions, broker contract version, worker image digests
+        build.log, SHA256SUMS
+    <root>/releases/<version>/                   `just release <version>`, read-only
+        baton-<version>-linux-x86_64.tar.gz      distro/, sorted entries, fixed mtimes
+        MANIFEST.json, evidence.json, SHA256SUMS
+    <root>/releases/current -> <version>         the highest certified version
+    <root>/evidence/<tree>.json                  one green `just test-all` of that tree
+    <root>/evidence/runs/<tree>-<ts>/            that run's log, ledger and source identity
+
+<root> is BATON_RELEASE_ROOT, or --root, or ~/opt/baton.
+
+THE PROTECTED REPOSITORY IS ONLY READ. Every Git command against it is a read
+(`rev-parse`, `status`, `merge-base`, `show`, `clone` FROM it). A build clones it
+into a disposable directory under <root>/work and checks the commit out THERE.
+`release` never tags: it prints the `git tag` command for the owner to run.
+
+EVERY REFUSAL NAMES ITS FIX: the exact command that clears it.
+"""
+import argparse
+import ast
+import datetime
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+from tools import instance, release_label
+
+BUILD_SCHEMA = "baton.v12.staged-build/1"
+MANIFEST_SCHEMA = "baton.v12.release-manifest/1"
+EVIDENCE_SCHEMA = "baton.v12.batch-evidence/2"
+ROOT_ENV = "BATON_RELEASE_ROOT"
+INSTANCES_ENV = "BATON_INSTANCES_ROOT"
+PLATFORM = "linux-x86_64"
+COMMAND = "baton-v12-stack"
+MAIN = "main"
+
+# THE FULL BATCH a release is certified by is every group in the certified
+# commit's own `tools/parallel_test.py` GROUPS (owner ruling 2026-12-15), read
+# from that commit, so a new group cannot be silently left out.
+PARALLEL_TEST = "v12/python/tools/parallel_test.py"
+
+# What a release declares it serves, read from the BUILT commit's own source by
+# `ast` (never imported, so a build of another commit cannot run code here).
+STORE_SOURCES = {
+    "authority_store": ("v12/python/src/baton_v12/authority/schema.py", "SCHEMA_VERSION"),
+    "job_store": ("v12/python/src/baton_v12/job_manager/schema.py", "SCHEMA_VERSION"),
+    "control_store": ("v12/python/src/baton_v12/worker_manager/schema.py", "SCHEMA_VERSION"),
+    "integration_store": ("v12/python/src/baton_v12/integration/schema.py", "SCHEMA_VERSION"),
+}
+BROKER_SOURCE = ("v12/python/tools/broker_contract.py", "BROKER_CONTRACT_VERSION")
+# The stores whose format changes need a one-time converter run by the NEW
+# runtime's `upgrade` (drain, stop, snapshot, convert, cutover); the other two
+# are migrated in place when the new runtime opens them.
+CONVERTERS = {"authority_store": "tools.authority_conversion (authority-store)",
+              "job_store": "tools.job_store_conversion (job-store)"}
+WORKER_IMAGES = (("codex", "worker/Dockerfile.codex"), ("claude", "worker/Dockerfile.claude"))
+
+VERSION = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$")
+
+
+class ReleaseRefusal(Exception):
+    """An operator-facing refusal; its text names the fix."""
+
+
+# -- small helpers ---------------------------------------------------------
+
+
+def _now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _stamp(now):
+    return now.strftime("%Y%m%dT%H%M%SZ")
+
+
+def _sha256(path):
+    with open(path, "rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def _write_json(path, value):
+    Path(path).write_text(json.dumps(value, indent=1, sort_keys=True) + "\n")
+
+
+def _read_json(path, what):
+    try:
+        held = json.loads(Path(path).read_bytes())
+    except (OSError, ValueError) as failure:
+        raise ReleaseRefusal(what + " " + str(path) + " cannot be read (" + type(failure).__name__ + ")")
+    if type(held) is not dict:
+        raise ReleaseRefusal(what + " " + str(path) + " is not one JSON object")
+    return held
+
+
+def root(chosen=None, environ=None):
+    environ = os.environ if environ is None else environ
+    place = chosen or environ.get(ROOT_ENV) or os.path.join(os.path.expanduser("~"), "opt", "baton")
+    return Path(os.path.abspath(place))
+
+
+def layout(base):
+    base = Path(base)
+    return {"root": base, "staged": base / "staged" / "snapshots", "releases": base / "releases",
+            "evidence": base / "evidence", "work": base / "work"}
+
+
+def version_key(version):
+    """Semantic ordering: 12.0.0-rc.1 < 12.0.0-rc.2 < 12.0.0 < 12.0.1."""
+    found = VERSION.match(version)
+    if not found:
+        return None
+    major, minor, patch = (int(found.group(n)) for n in (1, 2, 3))
+    if found.group(4):
+        return (major, minor, patch, 0, ("alpha", "beta", "rc").index(found.group(5)), int(found.group(6)))
+    return (major, minor, patch, 1, 0, 0)
+
+
+def _run(argv, *, cwd=None, env=None, timeout=3600, log=None):
+    """One command; its output is returned (and appended to `log`)."""
+    try:
+        done = subprocess.run([str(a) for a in argv], cwd=cwd, env=env, capture_output=True,
+                              text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as failure:
+        return subprocess.CompletedProcess(argv, 127, "", type(failure).__name__ + ": " + str(failure))
+    if log is not None:
+        with open(log, "a") as writing:
+            writing.write("$ " + shlex.join([str(a) for a in argv]) + "\n" + done.stdout + done.stderr)
+    return done
+
+
+def _distro_env():
+    """A frozen runtime's child environment, as `instance_maintenance._command` builds it."""
+    environment = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+    if "LD_LIBRARY_PATH_ORIG" in environment:
+        environment["LD_LIBRARY_PATH"] = environment["LD_LIBRARY_PATH_ORIG"]
+    return environment
+
+
+def _git(repository, *operands, run=_run):
+    """A READ of a repository; None when it cannot be answered."""
+    done = run(["git", "-C", str(repository), *operands], timeout=120)
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def _commit(repository, sha, run=_run):
+    commit = _git(repository, "rev-parse", "--verify", "--quiet", sha + "^{commit}", run=run)
+    if not commit:
+        raise ReleaseRefusal(
+            repr(sha) + " is not a commit in " + str(repository) + ". Name one that exists; "
+            "list recent ones with: git -C " + shlex.quote(str(repository)) + " log --oneline -10 " + MAIN)
+    return commit
+
+
+def _constant(path, name):
+    """A literal module-level constant read from source by `ast`; None when absent."""
+    try:
+        tree = ast.parse(Path(path).read_text())
+    except (OSError, SyntaxError):
+        return None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+            try:
+                return ast.literal_eval(node.value)
+            except ValueError:
+                return None
+    return None
+
+
+def declared(checkout):
+    """Store schema versions and broker contract version a source tree declares."""
+    checkout = Path(checkout)
+    schemas = {store: _constant(checkout / source, name) for store, (source, name) in STORE_SOURCES.items()}
+    return schemas, _constant(checkout / BROKER_SOURCE[0], BROKER_SOURCE[1])
+
+
+def _sums(directory, names):
+    lines = ["%s  %s\n" % (_sha256(Path(directory) / name), name) for name in sorted(names)]
+    (Path(directory) / "SHA256SUMS").write_text("".join(lines))
+
+
+def verify_sums(directory):
+    """Every line of SHA256SUMS holds; the names it covers are returned."""
+    directory = Path(directory)
+    try:
+        lines = (directory / "SHA256SUMS").read_text().splitlines()
+    except OSError:
+        raise ReleaseRefusal(str(directory) + " has no SHA256SUMS")
+    covered = []
+    for line in lines:
+        digest, _, name = line.partition("  ")
+        if not name or "/" in name or name.startswith("."):
+            raise ReleaseRefusal(str(directory / "SHA256SUMS") + " has a malformed line " + repr(line))
+        place = directory / name
+        if not place.is_file() or _sha256(place) != digest:
+            raise ReleaseRefusal(
+                str(place) + " does not match its SHA256SUMS entry; the copy is damaged. Rebuild it with "
+                "the command that made it (`just build <sha>`, or `just release <version>` into a "
+                "fresh root) and deploy that.")
+        covered.append(name)
+    return covered
+
+
+def _make_readonly(directory):
+    for place in sorted(Path(directory).rglob("*"), reverse=True):
+        if not place.is_symlink():
+            os.chmod(place, 0o555 if place.is_dir() else 0o444)
+    os.chmod(directory, 0o555)
+
+
+# -- `just build <sha>` ----------------------------------------------------
+
+
+def staged_builds(base):
+    """Every staged build under the root, newest first, as (id, BUILD.json)."""
+    staged = layout(base)["staged"]
+    found = []
+    if staged.is_dir():
+        for place in sorted(staged.iterdir(), reverse=True):
+            if place.name.startswith(".") or not (place / "BUILD.json").is_file():
+                continue
+            try:
+                found.append((place.name, _read_json(place / "BUILD.json", "build record")))
+            except ReleaseRefusal:
+                continue
+    return found
+
+
+def build(sha, *, base, repository, stream, run=_run, now=_now, images=True):
+    """Build exactly `sha` into <root>/staged/snapshots/<ts>-baton-<sha8>/."""
+    repository = Path(repository)
+    commit = _commit(repository, sha, run=run)
+    tree = _git(repository, "rev-parse", commit + "^{tree}", run=run)
+    commit_time = int(_git(repository, "show", "-s", "--format=%ct", commit, run=run) or 0)
+    places = layout(base)
+    build_id = _stamp(now()) + "-baton-" + commit[:8]
+    target = places["staged"] / build_id
+    if os.path.lexists(target):
+        raise ReleaseRefusal(str(target) + " already exists; rerun `just build " + commit + "` in a second")
+    places["work"].mkdir(parents=True, exist_ok=True)
+    places["staged"].mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="build-" + commit[:8] + "-", dir=places["work"]))
+    log = work / "build.log"
+    try:
+        # A DISPOSABLE CLONE, checked out there. The protected repository is
+        # only read; `--no-hardlinks` shares no object file with it.
+        clone = _clone(repository, commit, work, log, run=run)
+        out = work / "out"
+        done = run(["just", "--justfile", str(clone / "v12" / "justfile"), "build", str(out)], log=log, timeout=3600)
+        distro = out / "out" / "distro"
+        if done.returncode != 0 or not (distro / COMMAND).is_file():
+            raise ReleaseRefusal("the bundle build of " + commit[:8] + " failed; see " + str(log)
+                                 + ". `just setup` prepares the build environment; then rerun `just build "
+                                 + commit + "`.")
+        said = _identity(distro / COMMAND, run=run)
+        stamp = said.get("build_stamp") or {}
+        if said.get("frozen") is not True or stamp.get("commit") != commit or stamp.get("dirty") is not False:
+            raise ReleaseRefusal("the bundle built from " + commit[:8] + " does not say it is a clean frozen build "
+                                 "of that commit (build_stamp " + json.dumps(stamp, sort_keys=True)[:300]
+                                 + "); see " + str(log) + " and rerun `just build " + commit + "`.")
+        schemas, broker = declared(clone)
+        worker_images = {}
+        if images:
+            for provider, dockerfile in WORKER_IMAGES:
+                iid = work / (provider + ".iid")
+                tag = "baton-v12-worker:" + provider + "-" + commit[:8]
+                done = run(["docker", "build", "-f", dockerfile, "--iidfile", str(iid), "-t", tag, "."],
+                           cwd=str(clone / "v12"), log=log, timeout=3600)
+                if done.returncode != 0 or not iid.is_file():
+                    raise ReleaseRefusal("the " + provider + " worker image build failed; see " + str(log)
+                                         + ". Fix it and rerun `just build " + commit + "` (or build without "
+                                         "images: python3 -m tools.release build --no-images " + commit + ").")
+                worker_images[provider] = {"dockerfile": dockerfile, "tag": tag, "image": iid.read_text().strip()}
+        release_label.write(distro, release_label.staged(build_id, commit))
+        runtime = instance.manifest(distro)
+        record = {"schema": BUILD_SCHEMA, "id": build_id, "commit": commit, "tree": tree,
+                  "commit_time": commit_time, "built_at": now().isoformat(timespec="seconds"),
+                  "identity": said, "runtime": {"files": runtime["files"], "digest": runtime["digest"]},
+                  "store_schema_versions": schemas, "broker_contract_version": broker,
+                  "worker_images": worker_images if images else None}
+        assembling = Path(tempfile.mkdtemp(prefix="." + build_id + ".partial-", dir=places["staged"]))
+        os.rename(distro, assembling / "distro")
+        shutil.copyfile(log, assembling / "build.log")
+        _write_json(assembling / "BUILD.json", record)
+        _sums(assembling, ["BUILD.json", "build.log"])
+        os.chmod(assembling, 0o755)
+        os.rename(assembling, target)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print("staged   " + build_id + " at " + str(target), file=stream)
+    print("runtime  " + record["runtime"]["digest"][:16] + "; store schemas "
+          + json.dumps(schemas, sort_keys=True) + "; broker contract " + str(broker), file=stream)
+    print("next     just deploy <instance> " + build_id + "   (a release: just release <version> with main at "
+          + commit[:12] + ")", file=stream)
+    return target
+
+
+def _identity(command, run=_run):
+    done = run([str(command), "identity"], env=_distro_env(), timeout=120)
+    try:
+        said = json.loads(done.stdout) if done.returncode == 0 else None
+    except ValueError:
+        said = None
+    if type(said) is not dict:
+        raise ReleaseRefusal(str(command) + " identity did not answer with one document: "
+                             + (done.stderr or done.stdout)[-400:]
+                             + ". Rebuild the runtime with `just build <sha>`.")
+    return said
+
+
+def verify_staged(directory):
+    """A staged build's record, its checksums and its runtime digest, verified."""
+    directory = Path(directory)
+    verify_sums(directory)
+    record = _read_json(directory / "BUILD.json", "build record")
+    if record.get("schema") != BUILD_SCHEMA:
+        raise ReleaseRefusal(str(directory / "BUILD.json") + " is not a " + BUILD_SCHEMA + " record; rebuild it "
+                             "with `just build <sha>`")
+    held = instance.manifest(directory / "distro")
+    if held["digest"] != record["runtime"]["digest"]:
+        raise ReleaseRefusal(str(directory / "distro") + " no longer digests as BUILD.json records; it was "
+                             "changed after the build. Rebuild with `just build " + record["commit"] + "`.")
+    return record
+
+
+# -- batch evidence ----------------------------------------------------------
+#
+# A release is certified by ONE full `just test-all` run (owner ruling
+# 2026-12-15): every group the tested commit's `tools/parallel_test.py`
+# declares in GROUPS, with no skip outside its OPTIONAL_SKIPS. `test-all`
+# writes LOG, LOG.summary.json (the accounted ledger) and the source identity
+# before (LOG.source.json) and after (LOG.source-after.json) the run, and
+# prints the before identity into the log header. The evidence binds all four
+# by SHA-256, and binds the run to the HEAD that identity names -- never to
+# wherever the checkout happens to be when the evidence is recorded.
+
+HEADER = re.compile(r"^\[test-all\] source HEAD ([0-9a-f]{40}) changed-files (\d+) consumed-input-files (\d+) "
+                    r"content-digest ([0-9a-f]+)\b")
+UNCHANGED = re.compile(r"^\[test-all\] source unchanged during the run \(content-digest ([0-9a-f]+)\)$")
+FINISHED = re.compile(r"^\[test-all\] finished \S+ exit (\d+)$")
+OUTCOMES = ("passed", "optional_skipped", "required_skipped", "failed", "errors", "unaccounted", "duplicates")
+
+
+def _fix_batch(commit):
+    return ("rerun the full suite on exactly " + (commit or "<commit>") + ": with main checked out clean at it, "
+            "just release <version> --retest (it runs `just test-all` in a disposable clone and records the "
+            "evidence)")
+
+
+def _suite_module(checkout):
+    """The TESTED commit's own runner module: its GROUPS, OPTIONAL_SKIPS and group map."""
+    import importlib.util
+
+    place = Path(checkout) / "v12" / "python" / "tools" / "parallel_test.py"
+    spec = importlib.util.spec_from_file_location("baton_release_tested_parallel_test", place)
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except (OSError, SyntaxError) as failure:
+        raise ReleaseRefusal(str(place) + " cannot be read (" + type(failure).__name__ + "); name the checkout "
+                             "the suite ran in: just batch-evidence <log> <checkout>")
+    return module
+
+
+def declared_groups(text):
+    """GROUPS as a commit's `tools/parallel_test.py` declares it (read by `ast`)."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "GROUPS" for t in node.targets):
+            try:
+                return tuple(ast.literal_eval(node.value))
+            except ValueError:
+                return None
+    return None
+
+
+def _module_of_id(module, test_id):
+    if "(" in test_id and test_id.endswith(")"):
+        test_id = test_id[test_id.index("(") + 1:-1] + ".x"
+    return module.module_of(test_id)
+
+
+def _source(path):
+    held = _read_json(path, "source identity")
+    return {"head": held.get("head"), "changed_count": held.get("changed_count"),
+            "content_digest": held.get("content_digest"), "file": str(path), "sha256": _sha256(path)}
+
+
+def _group_rows(module, ledger, optional):
+    """Per group: collected/started/passed counts and every non-pass outcome, from the ledger's ids."""
+    groups = {name: {"collected": 0, "started": 0, **{k: 0 for k in OUTCOMES}, "fixture_skips": 0,
+                     "fixture_errors": 0} for name in module.GROUPS}
+
+    def bucket(one):
+        name = module.group_of(_module_of_id(module, one), module.GROUP_MODULES, module.GROUP_PACKAGES)
+        return groups.setdefault(name, {"collected": 0, "started": 0, **{k: 0 for k in OUTCOMES},
+                                        "fixture_skips": 0, "fixture_errors": 0})
+    for one in ledger.get("collected", []):
+        bucket(one)["collected"] += 1
+    for one in ledger.get("executed", []):
+        bucket(one)["started"] += 1
+    for key in OUTCOMES:
+        for one in ledger.get(key, []):
+            bucket(one)[key] += 1
+    for one in ledger.get("fixture_skipped", {}):
+        if one not in optional:
+            bucket(one)["fixture_skips"] += 1
+    for one in ledger.get("fixture_errors", {}):
+        bucket(one)["fixture_errors"] += 1
+    for row in groups.values():
+        row["passed_group"] = (row["collected"] > 0 and row["passed"] + row["optional_skipped"] == row["collected"]
+                               and all(row[k] == 0 for k in ("required_skipped", "failed", "errors", "unaccounted",
+                                                             "duplicates", "fixture_skips", "fixture_errors")))
+    return groups
+
+
+def record_evidence(log, checkout, *, base, stream, output=None, run=_run, now=_now):
+    """Write <root>/evidence/<tree>.json from one `just test-all` run's log, ledger and source identity."""
+    log, checkout = Path(log).resolve(), Path(checkout).resolve()
+    stem = str(log)[:-4] if str(log).endswith(".log") else str(log)
+    summary, before, after = Path(stem + ".summary.json"), Path(stem + ".source.json"), Path(stem + ".source-after.json")
+    head = _git(checkout, "rev-parse", "HEAD", run=run)
+    if not head:
+        raise ReleaseRefusal(str(checkout) + " is not a Git checkout; name the checkout the suite ran in: "
+                             "just batch-evidence " + str(log) + " <checkout>")
+    for place in (log, summary, before, after):
+        if not place.is_file():
+            raise ReleaseRefusal(str(place) + " is missing; it is written by a complete `just test-all LOG` run. "
+                                 + _fix_batch(head))
+    text = log.read_text(errors="replace").splitlines()
+    header = next((HEADER.match(line) for line in text if HEADER.match(line)), None)
+    unchanged = next((UNCHANGED.match(line) for line in text if UNCHANGED.match(line)), None)
+    finished = next((FINISHED.match(line) for line in reversed(text) if FINISHED.match(line)), None)
+    if header is None:
+        raise ReleaseRefusal(str(log) + " carries no `[test-all] source HEAD` identity header, so what it tested is "
+                             "unknown; " + _fix_batch(head))
+    ran = header.group(1)
+    identity_before, identity_after = _source(before), _source(after)
+    if (identity_before["head"], identity_before["changed_count"], identity_before["content_digest"]) \
+            != (ran, int(header.group(2)), header.group(4)):
+        raise ReleaseRefusal(str(before) + " does not agree with the identity header of " + str(log)
+                             + "; they are not one run. " + _fix_batch(ran))
+    if ran != head:
+        raise ReleaseRefusal("the suite in " + str(log) + " ran on " + ran + " and " + str(checkout) + " is now at "
+                             + head + "; evidence certifies what was tested, not where the checkout moved. Record "
+                             "it with the checkout at " + ran + " (git -C " + shlex.quote(str(checkout))
+                             + " checkout --detach " + ran + "), or " + _fix_batch(head))
+    if identity_before["changed_count"] != 0:
+        raise ReleaseRefusal(str(log) + " ran with " + str(identity_before["changed_count"]) + " changed files under "
+                             "v12, so it tested no commit's tree; commit them in that disposable checkout and "
+                             + _fix_batch(ran))
+    if identity_after["head"] != ran or identity_after["content_digest"] != identity_before["content_digest"] \
+            or unchanged is None or unchanged.group(1) != identity_before["content_digest"]:
+        raise ReleaseRefusal("the source changed during the run in " + str(log) + " (before " + str(
+            identity_before["content_digest"])[:16] + ", after " + str(identity_after["content_digest"])[:16]
+                             + "); " + _fix_batch(ran))
+    tree = _git(checkout, "rev-parse", ran + "^{tree}", run=run)
+    ledger = _read_json(summary, "test-all ledger")
+    module = _suite_module(checkout)
+    optional = dict(module.OPTIONAL_SKIPS)
+    groups = _group_rows(module, ledger, optional)
+    outside = sorted(one for one, why in (ledger.get("optional_skipped") or {}).items()
+                     if one not in optional and not str(why).startswith("not started: "))
+    required = list(module.GROUPS)
+    green = (ledger.get("ok") is True and finished is not None and finished.group(1) == "0" and not outside
+             and all(groups.get(g, {}).get("passed_group") for g in required))
+    document = {"schema": EVIDENCE_SCHEMA, "tree": tree, "commit": ran, "checkout": str(checkout),
+                "recorded_at": now().isoformat(timespec="seconds"),
+                "log": {"file": str(log), "sha256": _sha256(log)},
+                "summary": {"file": str(summary), "sha256": _sha256(summary)},
+                "source_before": identity_before, "source_after": identity_after,
+                "exit": int(finished.group(1)) if finished else None, "ledger_ok": ledger.get("ok") is True,
+                "required_groups": required, "groups": groups,
+                "optional_skips": {one: optional.get(one, why) for one, why
+                                   in sorted((ledger.get("optional_skipped") or {}).items())},
+                "skips_outside_optional": outside, "green": green}
+    target = Path(output) if output else layout(base)["evidence"] / (tree + ".json")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _write_json(target, document)
+    for group in required:
+        row = groups.get(group) or {}
+        print("%-15s %s collected %s started %s passed %s optional %s" % (
+            group, "OK  " if row.get("passed_group") else "FAIL", row.get("collected"), row.get("started"),
+            row.get("passed"), row.get("optional_skipped")), file=stream)
+    print(("green" if green else "NOT green") + " test-all of " + ran[:12] + " (tree " + tree + ") recorded at "
+          + str(target), file=stream)
+    return target if green else None
+
+
+def check_evidence(path, tree, commit=None, groups=None):
+    """The evidence certifies exactly `tree`: a whole green test-all whose files are unchanged."""
+    fix = _fix_batch(commit)
+    if not Path(path).is_file():
+        raise ReleaseRefusal("no test-all evidence is recorded for tree " + tree + " (" + str(path) + "); " + fix)
+    held = _read_json(path, "batch evidence")
+    if held.get("schema") != EVIDENCE_SCHEMA or held.get("tree") != tree:
+        raise ReleaseRefusal(str(path) + " is not " + EVIDENCE_SCHEMA + " evidence for tree " + tree + "; " + fix)
+    before, after = held.get("source_before") or {}, held.get("source_after") or {}
+    if before.get("changed_count") != 0 or before.get("content_digest") != after.get("content_digest") \
+            or before.get("head") != held.get("commit") or after.get("head") != held.get("commit"):
+        raise ReleaseRefusal(str(path) + " does not record one clean, unchanged run of " + str(held.get("commit"))
+                             + "; " + fix)
+    if not held.get("green") or held.get("exit") != 0 or not held.get("ledger_ok") \
+            or held.get("skips_outside_optional"):
+        raise ReleaseRefusal(str(path) + " records a test-all that is not green (a failure, an error or a skip "
+                             "outside OPTIONAL_SKIPS); " + fix)
+    rows = held.get("groups") if type(held.get("groups")) is dict else {}
+    for group in groups or held.get("required_groups") or ():
+        if not (rows.get(group) or {}).get("passed_group"):
+            raise ReleaseRefusal(str(path) + " does not record group " + group + " green; " + fix)
+    for name in ("log", "summary", "source_before", "source_after"):
+        entry = held.get(name) or {}
+        place = entry.get("file")
+        if not place or not Path(place).is_file() or _sha256(place) != entry.get("sha256"):
+            raise ReleaseRefusal(str(path) + " names the " + name + " file " + str(place) + ", which is missing or "
+                                 "changed since it was recorded; " + fix)
+    return held
+
+
+# -- `just release <version>` ----------------------------------------------------
+
+
+def _deterministic_tar(distro, target, mtime):
+    """distro/ as a gzip tar: sorted entries, fixed mtimes, no owners."""
+    distro = Path(distro)
+    with open(target, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as packed, \
+            tarfile.open(fileobj=packed, mode="w", format=tarfile.GNU_FORMAT) as archive:
+        entries = [distro] + sorted(distro.rglob("*"), key=lambda p: p.relative_to(distro).as_posix())
+        for place in entries:
+            name = "distro" if place == distro else "distro/" + place.relative_to(distro).as_posix()
+            info = tarfile.TarInfo(name)
+            info.mtime, info.uid, info.gid, info.uname, info.gname = mtime, 0, 0, "", ""
+            mode = os.lstat(place).st_mode
+            if place.is_symlink():
+                info.type, info.linkname, info.mode = tarfile.SYMTYPE, os.readlink(place), 0o777
+                archive.addfile(info)
+            elif place.is_dir():
+                info.type, info.mode = tarfile.DIRTYPE, 0o755
+                archive.addfile(info)
+            else:
+                info.mode = 0o755 if mode & 0o111 else 0o644
+                info.size = place.stat().st_size
+                with open(place, "rb") as reading:
+                    archive.addfile(info, reading)
+
+
+def _main_checks(repository, commit, run=_run):
+    quoted = shlex.quote(str(repository))
+    branch = _git(repository, "symbolic-ref", "--quiet", "--short", "HEAD", run=run)
+    if branch != MAIN:
+        raise ReleaseRefusal(str(repository) + " is on " + repr(branch) + ", not " + MAIN + "; a release is cut "
+                             "from a clean " + MAIN + ": git -C " + quoted + " switch " + MAIN)
+    changed = _git(repository, "status", "--porcelain", "--untracked-files=normal", run=run)
+    if changed is None or changed:
+        raise ReleaseRefusal(str(repository) + " has uncommitted or untracked changes on " + MAIN + "; commit or "
+                             "remove them (git -C " + quoted + " status) and rerun the release")
+    if run(["git", "-C", str(repository), "merge-base", "--is-ancestor", commit, MAIN], timeout=120).returncode != 0:
+        raise ReleaseRefusal(commit + " is not on " + MAIN + "; merge it to " + MAIN + " first (git -C " + quoted
+                             + " merge --ff-only " + commit + "), then rerun `just release <version>`")
+
+
+def _tag_command(repository, version, commit):
+    return ("git -C " + shlex.quote(str(repository)) + " tag -a v" + version + " " + commit
+            + " -m " + shlex.quote("Baton " + version))
+
+
+def _clone(repository, commit, into, log, run=_run):
+    """A disposable clone of the repository with `commit` checked out THERE; the source is only read."""
+    clone = Path(into) / "repo"
+    for argv in (["git", "clone", "--quiet", "--no-hardlinks", "--no-checkout", str(repository), str(clone)],
+                 ["git", "-C", str(clone), "checkout", "--quiet", "--detach", commit]):
+        done = run(argv, log=log, timeout=1800)
+        if done.returncode != 0:
+            raise ReleaseRefusal("preparing a disposable clone failed (" + shlex.join(argv) + "): "
+                                 + (done.stderr or done.stdout)[-800:] + "; see " + str(log)
+                                 + ". Fix the cause and rerun the same command.")
+    return clone
+
+
+def certify(commit, tree, *, base, repository, stream, run=_run, retest=False, now=_now):
+    """Green test-all evidence for exactly `tree`: reused when valid, else run in a disposable clone."""
+    places = layout(base)
+    groups = declared_groups(_git(repository, "show", commit + ":" + PARALLEL_TEST, run=run) or "")
+    if not groups:
+        raise ReleaseRefusal(commit[:8] + " declares no test GROUPS in " + PARALLEL_TEST + "; a release needs the "
+                             "full suite. Release a commit that has it.")
+    path = places["evidence"] / (tree + ".json")
+    if path.is_file() and not retest:
+        try:
+            proof = check_evidence(path, tree, commit, groups)
+            print("reusing  green test-all evidence " + str(path) + " for tree " + tree[:12]
+                  + " (logs unchanged; `--retest` reruns it)", file=stream)
+            return path, proof
+        except ReleaseRefusal as stale:
+            print("rerun    the recorded evidence does not certify this tree: " + str(stale)[:300], file=stream)
+    runs = places["evidence"] / "runs" / (tree + "-" + _stamp(now()))
+    runs.mkdir(parents=True, exist_ok=True)
+    places["work"].mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="test-all-" + commit[:8] + "-", dir=places["work"]))
+    try:
+        clone = _clone(repository, commit, work, runs / "clone.log", run=run)
+        log = runs / "test-all.log"
+        print("testing  just test-all on " + commit[:12] + " in a disposable clone; log " + str(log), file=stream)
+        done = run(["just", "--justfile", str(clone / "v12" / "justfile"), "test-all", str(log)],
+                   cwd=str(clone / "v12"), timeout=24 * 3600)
+        if not log.is_file():
+            raise ReleaseRefusal("test-all wrote no log (" + (done.stderr or done.stdout)[-600:].strip() + "); its "
+                                 "prerequisites are in v12/python/TESTING.md section 2. Fix them and rerun the same "
+                                 "`just release` command.")
+        recorded = record_evidence(log, clone, base=base, stream=stream, output=path, run=run, now=now)
+        if recorded is None:
+            raise ReleaseRefusal("the full test-all of " + commit[:12] + " is not green (see " + str(log) + " and "
+                                 + str(path) + "); nothing was released. Fix it on main, commit, and rerun "
+                                 "`just release <version>`.")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return path, check_evidence(path, tree, commit, groups)
+
+
+def release(version, *, base, repository, stream, run=_run, retest=False, images=True, now=_now):
+    """`just release <version>`: the clean main HEAD, tested in full, built, certified read-only.
+
+    In order: refuse unless `main` is checked out clean and committed; reuse or
+    run a full `just test-all` of exactly that tree and record its evidence;
+    build it (or reuse its staged build); package and checksum it into
+    releases/<version>/; print the `git tag` command. Never tags or pushes.
+    """
+    if version_key(version) is None:
+        raise ReleaseRefusal(repr(version) + " is not a release version; use MAJOR.MINOR.PATCH or "
+                             "MAJOR.MINOR.PATCH-rc.N, e.g. just release 12.0.0-rc.1")
+    repository = Path(repository)
+    commit = _commit(repository, "HEAD", run=run)
+    _main_checks(repository, commit, run=run)
+    tree = _git(repository, "rev-parse", commit + "^{tree}", run=run)
+    places = layout(base)
+    target = places["releases"] / version
+    if os.path.lexists(target):
+        held = _read_json(target / "MANIFEST.json", "release manifest")
+        if held.get("commit") == commit:
+            verify_sums(target)
+            print("released " + version + " already, from " + commit + " at " + str(target), file=stream)
+            print("tag it (owner): " + _tag_command(repository, version, commit), file=stream)
+            return target
+        raise ReleaseRefusal(version + " is already released from " + str(held.get("commit")) + "; a version is "
+                             "cut once. Choose the next version: just release <next-version>")
+    evidence_path, proof = certify(commit, tree, base=base, repository=repository, stream=stream, run=run,
+                                   retest=retest, now=now)
+    candidates = [i for i, r in staged_builds(base) if r.get("commit") == commit]
+    build_id = None
+    for candidate in candidates:
+        try:
+            record = verify_staged(places["staged"] / candidate)
+        except ReleaseRefusal:
+            continue
+        stamp = (record.get("identity") or {}).get("build_stamp") or {}
+        if record.get("tree") == tree and stamp.get("commit") == commit and stamp.get("dirty") is False:
+            build_id = candidate
+            print("reusing  staged build " + build_id, file=stream)
+            break
+    if build_id is None:
+        build_id = build(commit, base=base, repository=repository, stream=stream, run=run, now=now,
+                         images=images).name
+        record = verify_staged(places["staged"] / build_id)
+    stamp = (record.get("identity") or {}).get("build_stamp") or {}
+    places["releases"].mkdir(parents=True, exist_ok=True)
+    places["work"].mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="release-" + version + "-", dir=places["work"]))
+    assembling = Path(tempfile.mkdtemp(prefix="." + version + ".partial-", dir=places["releases"]))
+    try:
+        distro = work / "distro"
+        shutil.copytree(places["staged"] / build_id / "distro", distro, symlinks=True)
+        release_label.write(distro, release_label.released(version, commit))
+        runtime = instance.manifest(distro)
+        archive = "baton-" + version + "-" + PLATFORM + ".tar.gz"
+        _deterministic_tar(distro, assembling / archive, int(record.get("commit_time") or 0))
+        shutil.copyfile(evidence_path, assembling / "evidence.json")
+        manifest = {
+            "schema": MANIFEST_SCHEMA, "version": version, "commit": commit, "tree": tree, "platform": PLATFORM,
+            "archive": archive, "archive_sha256": _sha256(assembling / archive),
+            "staged_build": build_id,
+            "runtime": {"files": runtime["files"], "digest": runtime["digest"]},
+            "identity": {"release": version, "version": (record.get("identity") or {}).get("version"),
+                         "build_stamp": stamp},
+            "certifying_evidence": {
+                "file": "evidence.json", "sha256": _sha256(assembling / "evidence.json"), "tree": proof["tree"],
+                "recorded_at": proof.get("recorded_at"), "groups": {
+                    g: proof["groups"][g] for g in proof["required_groups"]},
+                "log": proof["log"], "summary": proof["summary"], "source_before": proof["source_before"],
+                "source_after": proof["source_after"], "optional_skips": proof["optional_skips"]},
+            "broker_contract_version": record.get("broker_contract_version"),
+            "store_schema_versions": record.get("store_schema_versions"),
+            "worker_images": record.get("worker_images"),
+        }
+        _write_json(assembling / "MANIFEST.json", manifest)
+        _sums(assembling, [archive, "MANIFEST.json", "evidence.json"])
+        _make_readonly(assembling)
+        os.rename(assembling, target)
+    except BaseException:
+        if assembling.exists():
+            for place in [assembling] + list(assembling.rglob("*")):
+                if not place.is_symlink():
+                    os.chmod(place, 0o755 if place.is_dir() else 0o644)
+            shutil.rmtree(assembling, ignore_errors=True)
+        raise
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    _point_current(places["releases"])
+    print("released " + version + " from " + commit + " (staged " + build_id + ") at " + str(target), file=stream)
+    print("runtime  " + manifest["runtime"]["digest"][:16] + "; archive sha256 " + manifest["archive_sha256"][:16],
+          file=stream)
+    print("tag it (owner): " + _tag_command(repository, version, commit), file=stream)
+    return target
+
+
+def releases_in(base):
+    """Certified versions, ascending, as (version, MANIFEST.json)."""
+    found = []
+    directory = layout(base)["releases"]
+    if directory.is_dir():
+        for place in directory.iterdir():
+            if place.is_symlink() or version_key(place.name) is None:
+                continue
+            try:
+                found.append((place.name, _read_json(place / "MANIFEST.json", "release manifest")))
+            except ReleaseRefusal:
+                continue
+    return sorted(found, key=lambda item: version_key(item[0]))
+
+
+def _point_current(directory):
+    versions = [v for v, _ in releases_in(directory.parent)]
+    if not versions:
+        return
+    link = directory / "current"
+    if os.path.lexists(link) and not link.is_symlink():
+        return
+    temporary = directory / (".current-" + str(os.getpid()))
+    if os.path.lexists(temporary):
+        os.unlink(temporary)
+    os.symlink(versions[-1], temporary)
+    os.replace(temporary, link)
+
+
+# -- `just deploy <instance> <version|staged-id>` -------------------------------
+
+
+def store_versions(document):
+    """Each store's recorded schema_version, read-only; None when it cannot be read."""
+    places = instance.layout(document["destination"])
+    held = {}
+    for store in STORE_SOURCES:
+        path = Path(places[store])
+        value = None
+        if path.is_file():
+            try:
+                connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
+                try:
+                    row = connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+                finally:
+                    connection.close()
+                value = int(row[0]) if row else None
+            except (sqlite3.Error, ValueError, TypeError):
+                value = None
+        held[store] = value
+    return held
+
+
+def compatibility(stores, serves):
+    """How a build serving `serves` relates to stores at `stores`.
+
+    ("ok" | "converts" | "too-old", detail): "converts" needs the new runtime's
+    `upgrade` (a one-time converter); "too-old" cannot open the stores at all.
+    """
+    older, converts = [], []
+    for store, version in sorted(stores.items()):
+        wanted = (serves or {}).get(store)
+        if version is None or wanted is None:
+            continue
+        if version > wanted:
+            older.append("%s is at schema %d, written by a newer runtime's %s, and this build serves %d" % (
+                store, version, CONVERTERS.get(store, "in-place migration"), wanted))
+        elif version < wanted and store in CONVERTERS:
+            converts.append("%s %d -> %d by %s" % (store, version, wanted, CONVERTERS[store]))
+    if older:
+        return "too-old", "; ".join(older)
+    if converts:
+        return "converts", "; ".join(converts)
+    return "ok", ""
+
+
+def resolve_instance(chosen, environ=None):
+    """An instance.json from a path to it, its directory, or a name under ~/baton-instances."""
+    environ = os.environ if environ is None else environ
+    candidates = [Path(chosen)]
+    homes = Path(environ.get(INSTANCES_ENV) or os.path.join(os.path.expanduser("~"), "baton-instances"))
+    candidates.append(homes / chosen / "instance")
+    for place in candidates:
+        if place.is_dir() and (place / instance.FILENAME).is_file():
+            return Path(os.path.abspath(place / instance.FILENAME))
+        if place.name == instance.FILENAME and place.is_file():
+            return Path(os.path.abspath(place))
+    raise ReleaseRefusal("there is no instance at " + repr(chosen) + "; name its instance.json, its directory, or "
+                         "its name under " + str(homes) + " (list them with: just releases)")
+
+
+def _target(base, chosen):
+    places = layout(base)
+    if version_key(chosen) is not None and (places["releases"] / chosen / "MANIFEST.json").is_file():
+        directory = places["releases"] / chosen
+        verify_sums(directory)
+        held = _read_json(directory / "MANIFEST.json", "release manifest")
+        if held.get("schema") != MANIFEST_SCHEMA or held.get("version") != chosen \
+                or _sha256(directory / held["archive"]) != held.get("archive_sha256"):
+            raise ReleaseRefusal(str(directory) + " is not a consistent release; re-release it into a fresh root: "
+                                 "BATON_RELEASE_ROOT=<fresh root> just release " + chosen + " with main at "
+                                 + str(held.get("commit")))
+        return {"kind": "release", "name": chosen, "directory": directory, "commit": held["commit"],
+                "runtime": held["runtime"], "label": chosen, "serves": held.get("store_schema_versions"),
+                "archive": directory / held["archive"]}
+    directory = places["staged"] / chosen
+    if not chosen.startswith(".") and "/" not in chosen and (directory / "BUILD.json").is_file():
+        held = verify_staged(directory)
+        return {"kind": "staged", "name": chosen, "directory": directory, "commit": held["commit"],
+                "runtime": held["runtime"], "label": "staged " + chosen,
+                "serves": held.get("store_schema_versions"), "distro": directory / "distro"}
+    raise ReleaseRefusal("there is no release or staged build named " + repr(chosen) + " under " + str(base)
+                         + "; list what exists with: just releases")
+
+
+def _unpack(target, into):
+    """The target's runtime under `into`/distro, verified against its record."""
+    distro = Path(into) / "distro"
+    if target["kind"] == "release":
+        with tarfile.open(target["archive"], "r:gz") as archive:
+            for member in archive.getmembers():
+                if member.name != "distro" and not member.name.startswith("distro/"):
+                    raise ReleaseRefusal(str(target["archive"]) + " carries " + member.name + " outside distro/; "
+                                         "re-release it into a fresh root: BATON_RELEASE_ROOT=<fresh root> just "
+                                         "release " + target["name"] + " with main at " + target["commit"])
+            archive.extractall(into, filter="data")
+    else:
+        shutil.copytree(target["distro"], distro, symlinks=True)
+    held = instance.manifest(distro)
+    if held["digest"] != target["runtime"]["digest"]:
+        raise ReleaseRefusal("the unpacked runtime does not digest as " + target["name"] + " records; nothing was "
+                             "stopped. Rebuild it (`just build " + target["commit"] + "`) and deploy again.")
+    return distro
+
+
+def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
+    """Replace one instance's runtime with a release or staged build."""
+    place = resolve_instance(chosen_instance, environ)
+    document = instance.read(place)
+    retry = "just deploy " + shlex.quote(str(place.parent)) + " " + shlex.quote(chosen)
+    target = _target(base, chosen)
+    channel = instance.channel(document)
+    if target["kind"] == "staged" and channel == "release":
+        raise ReleaseRefusal(str(place) + " is a release-channel instance and " + chosen + " is a staged build. "
+                             "Certify it first and deploy the version: with main at " + target["commit"]
+                             + ", just release <version> && just deploy " + shlex.quote(str(place.parent)) + " <version>")
+    if document["runtime"]["digest"] == target["runtime"]["digest"]:
+        print("unchanged " + str(place.parent) + " already runs " + target["label"], file=stream)
+        return 0
+    stores = store_versions(document)
+    verdict, detail = compatibility(stores, target["serves"])
+    if verdict == "too-old":
+        newer = [v for v, m in releases_in(base) if compatibility(stores, m.get("store_schema_versions"))[0] != "too-old"]
+        fix = ("deploy a version that serves them: just deploy " + shlex.quote(str(place.parent)) + " " + newer[-1]
+               if newer else "deploy a build of a newer commit: just build <sha> && just deploy "
+               + shlex.quote(str(place.parent)) + " <staged-id>")
+        raise ReleaseRefusal(chosen + " is older than this instance's stores (" + detail + "); no converter "
+                             "goes back. Nothing was stopped; " + fix)
+    if verdict == "converts":
+        archive = target.get("archive") or target.get("distro")
+        unpack = ("tar -xzf " + shlex.quote(str(archive)) + " -C <dir>" if target["kind"] == "release"
+                  else "cp -a " + shlex.quote(str(archive)) + " <dir>/distro")
+        raise ReleaseRefusal(chosen + " needs a one-time store conversion first (" + detail + "). Nothing was "
+                             "stopped. Run the converting upgrade from that runtime: " + unpack + " && <dir>/distro/"
+                             + COMMAND + " upgrade --instance " + shlex.quote(str(place)) + " --distro <dir>/distro")
+    old_command = document["command"]
+    common = ["--instance", str(place)]
+    done = run([old_command, "status", *common, "--json"], env=_distro_env(), timeout=600)
+    try:
+        status = json.loads(done.stdout) if done.returncode == 0 else None
+    except ValueError:
+        status = None
+    if status is None:
+        raise ReleaseRefusal("this instance's own status read failed, so whether anything is executing is unknown; "
+                             "nothing was stopped. See: " + shlex.join([old_command, "status", *common])
+                             + " ; then " + retry + ". " + (done.stderr or "")[-400:])
+    from tools import runtime_upgrade
+
+    executing = runtime_upgrade.unresolved(status)
+    if executing:
+        raise ReleaseRefusal("not settled: " + "; ".join(executing[:8]) + ". A runtime is replaced only while "
+                             "nothing is executing; nothing was stopped. Drain admissions and let the attempts "
+                             "end: " + shlex.join([old_command, "manager", "drain-admissions", *common,
+                                                   "--operation-id", "deploy-" + chosen, "--reason",
+                                                   "deploy " + chosen]) + " ; then " + retry)
+    layout(base)["work"].mkdir(parents=True, exist_ok=True)
+    unpacked = Path(tempfile.mkdtemp(prefix="deploy-", dir=layout(base)["work"]))
+    try:
+        distro = _unpack(target, unpacked)
+        print("verified " + target["name"] + " runtime " + target["runtime"]["digest"][:16], file=stream)
+        steps = (("stop", [old_command, "stop", *common]),
+                 ("upgrade-runtime", [str(distro / COMMAND), "upgrade-runtime", *common, "--distro", str(distro)]),
+                 ("start", [old_command, "start", *common]))
+        for name, argv in steps:
+            done = run(argv, env=_distro_env(), timeout=1800)
+            if done.stdout:
+                stream.write(done.stdout)
+            if done.returncode != 0:
+                after = retry + " after the stop succeeds"
+                if name == "upgrade-runtime":
+                    # The old runtime is still the installed one unless the
+                    # upgrade got past its swap; start whatever is installed.
+                    restarted = run([old_command, "start", *common], env=_distro_env(), timeout=1800)
+                    after = ("the installed runtime was started again; fix the cause and rerun " + retry
+                             if restarted.returncode == 0 else
+                             "restarting the installed runtime also failed (" + (restarted.stderr or "")[-300:].strip()
+                             + "); the stack is stopped. " + retry + " resumes a recorded upgrade, or start it: "
+                             "just start " + shlex.quote(str(place.parent)))
+                elif name == "start":
+                    after = ("the new runtime is installed and the stack is stopped; start it with just start "
+                             + shlex.quote(str(place.parent)) + " or rerun " + retry)
+                raise ReleaseRefusal(name + " failed (" + (done.stderr or done.stdout)[-600:].strip() + "); " + after)
+            print(name + " done", file=stream)
+    finally:
+        shutil.rmtree(unpacked, ignore_errors=True)
+    installed = instance.read(place)
+    said = _identity(installed["command"], run=run)
+    stamp = said.get("build_stamp") or {}
+    if installed["runtime"]["digest"] != target["runtime"]["digest"] or said.get("release") != target["label"] \
+            or stamp.get("commit") != target["commit"]:
+        raise ReleaseRefusal("after deploy the instance reports release " + repr(said.get("release")) + ", commit "
+                             + str(stamp.get("commit")) + " and runtime " + installed["runtime"]["digest"][:16]
+                             + "; expected " + target["label"] + ", " + target["commit"] + ", "
+                             + target["runtime"]["digest"][:16] + ". Deploy again (" + retry + ") or roll back: "
+                             "just deploy " + shlex.quote(str(place.parent)) + " <previous version>")
+    print("deployed " + target["label"] + " (" + target["commit"][:8] + ") to " + str(place.parent), file=stream)
+    return 0
+
+
+def set_channel(chosen_instance, channel, *, stream, environ=None):
+    if channel not in instance.CHANNELS:
+        raise ReleaseRefusal(repr(channel) + " is not a channel; use one of: just channel <instance> "
+                             + "|".join(instance.CHANNELS))
+    place = resolve_instance(chosen_instance, environ)
+    document = instance.read(place)
+    if document.get("channel") != channel:
+        instance.publish(place, dict(document, channel=channel))
+    print(str(place) + " channel " + channel, file=stream)
+    return 0
+
+
+# -- `just releases` -------------------------------------------------------------
+
+
+def instances_in(environ=None):
+    environ = os.environ if environ is None else environ
+    homes = Path(environ.get(INSTANCES_ENV) or os.path.join(os.path.expanduser("~"), "baton-instances"))
+    found = []
+    current = os.path.realpath(homes / "current") if (homes / "current").is_symlink() else None
+    if homes.is_dir():
+        for home in sorted(homes.iterdir()):
+            if home.is_symlink():
+                continue
+            place = home / "instance" / instance.FILENAME
+            if place.is_file():
+                found.append((home.name, place, os.path.realpath(home) == current))
+    return found
+
+
+def listing(*, base, environ=None):
+    versions = releases_in(base)
+    staged = staged_builds(base)
+    runtimes = {m["runtime"]["digest"]: v for v, m in versions}
+    runtimes.update({r["runtime"]["digest"]: "staged " + i for i, r in staged if type(r.get("runtime")) is dict})
+    instances = []
+    for name, place, current in instances_in(environ):
+        try:
+            document = instance.read(place)
+        except instance.InstanceRefusal as refusal:
+            instances.append({"name": name, "instance": str(place), "error": str(refusal)})
+            continue
+        stores = store_versions(document)
+        stamp = (document.get("identity") or {}).get("build_stamp") or {}
+        instances.append({
+            "name": name, "instance": str(place), "current": current, "channel": instance.channel(document),
+            "runs": runtimes.get(document["runtime"]["digest"]) or "dev build " + str(stamp.get("commit"))[:8],
+            "stores": stores,
+            "compatibility": {v: compatibility(stores, m.get("store_schema_versions"))[0] for v, m in versions}})
+    return {"root": str(base),
+            "releases": [{"version": v, "commit": m.get("commit"), "tree": m.get("tree"),
+                          "broker_contract_version": m.get("broker_contract_version"),
+                          "store_schema_versions": m.get("store_schema_versions")} for v, m in versions],
+            "staged": [{"id": i, "commit": r.get("commit"), "store_schema_versions": r.get("store_schema_versions")}
+                       for i, r in staged],
+            "current": os.readlink(layout(base)["releases"] / "current")
+            if (layout(base)["releases"] / "current").is_symlink() else None,
+            "instances": instances}
+
+
+def show(found, stream):
+    print("release root " + found["root"] + (" (current -> " + found["current"] + ")" if found["current"] else ""),
+          file=stream)
+    print("RELEASES", file=stream)
+    for row in found["releases"] or [{"version": "(none)"}]:
+        print("  %-16s %s  broker contract %s  stores %s" % (
+            row["version"], str(row.get("commit"))[:8], row.get("broker_contract_version"),
+            json.dumps(row.get("store_schema_versions"), sort_keys=True)), file=stream)
+    print("STAGED", file=stream)
+    for row in found["staged"][:10] or [{"id": "(none)"}]:
+        print("  " + row["id"], file=stream)
+    print("INSTANCES", file=stream)
+    for row in found["instances"] or [{"name": "(none)"}]:
+        if "error" in row:
+            print("  %s  unreadable: %s" % (row["name"], row["error"][:200]), file=stream)
+            continue
+        if "runs" not in row:
+            print("  " + row["name"], file=stream)
+            continue
+        print("  %s%s  channel %s  runs %s  stores %s" % (
+            row["name"], " (current)" if row["current"] else "", row["channel"], row["runs"],
+            json.dumps(row["stores"], sort_keys=True)), file=stream)
+        for version, verdict in row["compatibility"].items():
+            print("      %-16s %s" % (version, {"ok": "deployable", "converts": "needs store conversion (upgrade)",
+                                               "too-old": "older than its stores"}[verdict]), file=stream)
+
+
+# -- command line ----------------------------------------------------------------
+
+
+def main(argv=None, *, stream=sys.stdout, run=_run, environ=None):
+    parser = argparse.ArgumentParser(prog="release", description=__doc__.splitlines()[0])
+    parser.add_argument("--root", default=None, help="release root; default $" + ROOT_ENV + " or ~/opt/baton")
+    verbs = parser.add_subparsers(dest="verb", required=True)
+    making = verbs.add_parser("build")
+    making.add_argument("sha")
+    making.add_argument("--repository", default=None)
+    making.add_argument("--no-images", action="store_true", help="skip the worker image builds")
+    certifying = verbs.add_parser("release")
+    certifying.add_argument("version")
+    certifying.add_argument("--repository", default=None)
+    certifying.add_argument("--retest", action="store_true", help="rerun test-all even if green evidence exists")
+    certifying.add_argument("--no-images", action="store_true", help="skip the worker image builds")
+    deploying = verbs.add_parser("deploy")
+    deploying.add_argument("instance")
+    deploying.add_argument("target")
+    recording = verbs.add_parser("evidence")
+    recording.add_argument("log", help="a `just test-all LOG` log; its ledger and source identity sit beside it")
+    recording.add_argument("checkout")
+    recording.add_argument("--output", default=None)
+    listing_ = verbs.add_parser("releases")
+    listing_.add_argument("--json", action="store_true")
+    channelling = verbs.add_parser("channel")
+    channelling.add_argument("instance")
+    channelling.add_argument("channel")
+    taken = parser.parse_args(argv)
+    base = root(taken.root, environ)
+    from tools import build_stamp
+
+    def repository():
+        found = taken.repository or build_stamp.checkout()
+        if not found:
+            raise ReleaseRefusal("no repository containing v12/justfile was found; name it with --repository")
+        return Path(found)
+    try:
+        if taken.verb == "build":
+            build(taken.sha, base=base, repository=repository(), stream=stream, run=run, images=not taken.no_images)
+        elif taken.verb == "release":
+            release(taken.version, base=base, repository=repository(), stream=stream, run=run,
+                    retest=taken.retest, images=not taken.no_images)
+        elif taken.verb == "deploy":
+            deploy(taken.instance, taken.target, base=base, stream=stream, run=run, environ=environ)
+        elif taken.verb == "evidence":
+            if record_evidence(taken.log, taken.checkout, base=base, stream=stream, output=taken.output,
+                               run=run) is None:
+                return 1
+        elif taken.verb == "releases":
+            found = listing(base=base, environ=environ)
+            if taken.json:
+                print(json.dumps(found, indent=1, sort_keys=True), file=stream)
+            else:
+                show(found, stream)
+        elif taken.verb == "channel":
+            set_channel(taken.instance, taken.channel, stream=stream, environ=environ)
+    except (ReleaseRefusal, instance.InstanceRefusal) as refusal:
+        print("refused: " + str(refusal), file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":                                  # pragma: no cover
+    raise SystemExit(main())

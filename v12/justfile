@@ -134,15 +134,76 @@ setup PY="python3":
 #
 # The result is HOST-SPECIFIC: a one-folder bundle is built for the platform it
 # was built on. `<distro>/baton-v12-stack identity` records what that was.
+#
+# Job 04A: given a COMMIT (7-40 hex digits, not an existing path) instead of
+# OUT, this builds exactly that commit in a disposable clone into the release
+# root's staged/snapshots/<ts>-baton-<sha8>/, with its worker images
+# (BATON_RELEASE_ROOT moves the root; v12/README.md "Installation and releases").
+# Build the bundle into OUT, or `just build <sha>`: that exact commit into staged/.
 build OUT="build":
 	#!/usr/bin/env bash
 	set -euo pipefail
+	if [[ "{{OUT}}" =~ ^[0-9a-f]{7,40}$ && ! -e "{{OUT}}" ]]; then
+		cd "$(dirname "{{justfile()}}")/python"
+		PREPARED="$(python3 -m tools.environment interpreter)"
+		exec env PYTHONPATH=src:. "$PREPARED" -m tools.release build "{{OUT}}"
+	fi
 	cd "$(dirname "{{justfile()}}")/python"
 	PREPARED="$(python3 -m tools.environment interpreter)"
 	"$PREPARED" -m pip install --no-cache-dir --disable-pip-version-check \
 		--require-hashes --ignore-installed -r requirements.build.lock
 	exec "$(dirname "$PREPARED")/pyinstaller" --noconfirm --clean \
 		--distpath "{{OUT}}/out" --workpath "{{OUT}}/work" packaging/stack.spec
+
+# Job 04A releases (v12/README.md "Installation and releases"). The release
+# root is BATON_RELEASE_ROOT or ~/opt/baton; instances are found under
+# BATON_INSTANCES_ROOT or ~/baton-instances. Every refusal names its fix.
+
+# Release main's clean HEAD as VERSION: full test-all (or reuse its green evidence), build, certify, print the tag command.
+release VERSION *FLAGS:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	cd "$(dirname "{{justfile()}}")/python"
+	PREPARED="$(python3 -m tools.environment interpreter)"
+	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release release "{{VERSION}}" {{FLAGS}}
+
+# Replace INSTANCE's runtime with a release VERSION or a staged build ID: stop, upgrade-runtime, start.
+deploy INSTANCE TARGET:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	INSTANCE_HERE="{{INSTANCE}}"
+	if [[ -e "$INSTANCE_HERE" ]]; then INSTANCE_HERE="$(realpath -m "$INSTANCE_HERE")"; fi
+	cd "$(dirname "{{justfile()}}")/python"
+	PREPARED="$(python3 -m tools.environment interpreter)"
+	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release deploy "$INSTANCE_HERE" "{{TARGET}}"
+
+# List certified versions, staged builds, which instance runs which, and compatibility.
+releases:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	cd "$(dirname "{{justfile()}}")/python"
+	PREPARED="$(python3 -m tools.environment interpreter)"
+	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release releases
+
+# Debug: record a `just test-all LOG` run as release evidence for CHECKOUT (`just release` does this itself).
+batch-evidence LOG CHECKOUT:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	LOG_HERE="$(realpath -m "{{LOG}}")"
+	CHECKOUT_HERE="$(realpath -m "{{CHECKOUT}}")"
+	cd "$(dirname "{{justfile()}}")/python"
+	PREPARED="$(python3 -m tools.environment interpreter)"
+	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release evidence "$LOG_HERE" "$CHECKOUT_HERE"
+
+# Record INSTANCE's release channel: dev (any staged build) or release (certified releases only).
+channel INSTANCE CHANNEL:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	INSTANCE_HERE="{{INSTANCE}}"
+	if [[ -e "$INSTANCE_HERE" ]]; then INSTANCE_HERE="$(realpath -m "$INSTANCE_HERE")"; fi
+	cd "$(dirname "{{justfile()}}")/python"
+	PREPARED="$(python3 -m tools.environment interpreter)"
+	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release channel "$INSTANCE_HERE" "{{CHANNEL}}"
 
 # Prepare the DEPLOYMENT this stack serves. ONE TIME, after `just setup`.
 #

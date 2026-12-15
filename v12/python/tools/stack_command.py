@@ -216,10 +216,13 @@ def _identity(operands):
     import platform
 
     from baton_v12 import version as application
-    from tools import build_stamp
+    from tools import build_stamp, release_label
 
     said = {"command": COMMAND, "frozen": frozen(),
             "version": application.VERSION,
+            # Job 04A: the release version, "staged <id>" or "dev build",
+            # read from the `release.json` beside this executable.
+            "release": release_label.stated(release_label.running()),
             "build_stamp": build_stamp.stamped(),
             "python": platform.python_version(),
             "platform": platform.platform(),

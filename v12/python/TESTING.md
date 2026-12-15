@@ -292,6 +292,15 @@ owning Work explicitly selects one, its log is retained in that Work's
 evidence, and a retry after a fix is a NEW selected checkpoint, not an
 automatic rerun. Declare the affected groups in the handoff and run only those.
 
+**A release needs a full `test-all`** (owner ruling 2026-12-15, Job 04A).
+`just release <version>` runs `just test-all` on the clean `main` commit in a
+disposable clone (or reuses green evidence already recorded for that exact
+tree) and certifies only when every group in `GROUPS` is green, the ledger is
+OK, no skip falls outside `OPTIONAL_SKIPS` (the required engine cases
+included), and the log's source-identity header names that commit with zero
+changed files and an unchanged content digest. The five-group integration
+batch is not release evidence. See `v12/README.md`, "Installation and releases".
+
 ### Disk syncs are disabled for test runs
 
 Owner ruling 2026-12-10 (Work 020). `just test-one`, `test-group` and
