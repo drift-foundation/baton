@@ -29,6 +29,16 @@ READS = ("list-projects", "list-teams", "show-project")
 WRITES = ("register-team", "register-project", "rename-project")
 
 
+HELP = {
+    "list-projects": "List registered projects.",
+    "list-teams": "List registered teams.",
+    "show-project": "Show one registered project.",
+    "register-team": "Register an owner-selected team.",
+    "register-project": "Register a project and its nominated source.",
+    "rename-project": "Rename a registered project.",
+}
+
+
 def _authenticate(selector, selector_path):
     actor = _owner_actor(selector, selector_path)
     places = instance.layout(selector["destination"])
@@ -55,7 +65,7 @@ def main(argv=None, *, stream=None):
     parser = command_errors.ArgumentParser(prog="catalog", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     for verb in READS + WRITES:
-        sub = commands.add_parser(verb)
+        sub = commands.add_parser(verb, help=HELP[verb])
         sub.add_argument("--instance", required=True)
         if verb in WRITES:
             sub.add_argument("--operation-id", required=True)

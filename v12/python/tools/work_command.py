@@ -311,6 +311,21 @@ VERBS = {"label-work": lambda taken: _mutate(taken, adding=True),
          "list": _list}
 
 
+DELEGATED_HELP = {
+    "show": "Show one Work and its current Job selection.",
+    "prerequisite": "Add or remove a prerequisite edge.",
+    "prerequisites": "Read the prerequisites of a Work.",
+    "dependents": "Read Works that depend on this Work.",
+    "open-thread": "Open a named Work discussion thread.",
+    "post": "Post to a Work discussion thread.",
+    "discussion": "Read Work threads and posts in order.",
+    "tag-work": "Set key=value tags on a Work.",
+    "untag-work": "Remove tag keys from a Work.",
+    "tags": "Read current Work tags.",
+    "upgrade-display-ids": "Assign stable display references to existing Works.",
+}
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] in ("prerequisite", "prerequisites", "dependents"):
@@ -323,9 +338,13 @@ def main(argv=None):
                             "tag-work", "untag-work", "tags", "upgrade-display-ids"):
         from tools import work_annotations
         return work_annotations.main(argv)
+    from tools import cli_help
+    import argparse
     parser = command_errors.ArgumentParser(
         prog="baton-v12-stack work",
-        description="This deployment's Work labels: plain cross-cutting "
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Other Work commands:\n" + cli_help.listing(DELEGATED_HELP),
+        description="Inspect Works, discuss them, manage prerequisites, tags and labels. Labels are plain cross-cutting "
                     "values carried by a Work. A label is one opaque key, "
                     "never a name=value tag; these verbs are not v11's "
                     "thread label/unlabel and not the Worker Manager's OCI "

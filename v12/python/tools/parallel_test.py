@@ -72,6 +72,7 @@ ROOT = HERE.parents[1]
 
 PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     "tests.tools.test_command_refusals",
+                    "tests.tools.test_cli_help",
                     "tests.job_manager.test_status_snapshot",
                     # 02T: the change-keyed projection caches; deterministic
                     # fake provider/engine, no daemon or shared resource.

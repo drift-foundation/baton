@@ -17,9 +17,9 @@ def main(argv, *, stream=None):
     from tools.job_manager import _utc_clock
     parser = command_errors.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    prerequisite = commands.add_parser('prerequisite').add_subparsers(dest='action', required=True)
-    add = prerequisite.add_parser('add')
-    remove = prerequisite.add_parser('remove')
+    prerequisite = commands.add_parser('prerequisite', help='Add or remove a Work prerequisite').add_subparsers(dest='action', required=True)
+    add = prerequisite.add_parser('add', help='Add a prerequisite edge')
+    remove = prerequisite.add_parser('remove', help='Remove a prerequisite edge')
     read = commands.add_parser('prerequisites')
     inverse = commands.add_parser('dependents')
     done = commands.add_parser('mark-done')

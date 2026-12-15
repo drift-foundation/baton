@@ -922,6 +922,9 @@ def main(argv=None, *, stream=sys.stdout):
     can be pointed at something other than a document.
     """
     operands = list(sys.argv[1:] if argv is None else argv)
+    if operands in (["--help"], ["-h"]):
+        print("usage: baton-v12-stack attempt-diagnostics <status-document.json>\n\nReport attempt diagnostics from one retained status document; no stores or services are opened.", file=stream)
+        return 0
     if len(operands) != 1:
         if command_errors.active():
             raise command_errors.CommandRefusal("expected attempt-diagnostics <status-document.json>")

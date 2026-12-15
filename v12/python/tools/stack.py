@@ -2209,17 +2209,21 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
         help="convert a STOPPED instance's Job store forward, once, from "
              "schema 17 to 18: convert, verify, cutover, show")
     steps = converting.add_subparsers(dest="step", required=True)
-    step = steps.add_parser("convert")
+    conversion_help = {"convert": "Create a converted store beside the original.",
+                       "verify": "Verify the retained converted store.",
+                       "cutover": "Select the verified converted store.",
+                       "show": "Show the conversion record."}
+    step = steps.add_parser("convert", help=conversion_help["convert"])
     step.add_argument("--settled-status", required=True,
                       help="`status --json` written by the instance's current "
                            "build after `stop`")
     for name in ("verify", "cutover", "show"):
-        steps.add_parser(name)
+        steps.add_parser(name, help=conversion_help[name])
     authority_converting = commands.add_parser("authority-store", help="stopped Authority schema 7 to 9 conversion")
     authority_steps = authority_converting.add_subparsers(dest="step", required=True)
-    authority_steps.add_parser("convert").add_argument("--settled-status", required=True)
+    authority_steps.add_parser("convert", help=conversion_help["convert"]).add_argument("--settled-status", required=True)
     for name in ("verify", "cutover", "show"):
-        authority_steps.add_parser(name)
+        authority_steps.add_parser(name, help=conversion_help[name])
     watching = commands.add_parser("monitor")
     watching.add_argument("--todo", action="store_true", help="show open MANUAL Jobs")
     watching.add_argument("--snapshot", action="store_true", help="explicitly replay the publisher file instead of the durable read")
@@ -2236,6 +2240,8 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
     for surface in (reading, watching, terminal):
         project_views.arguments(surface)
         job_archive.arguments(surface)
+    from tools import cli_help
+    cli_help.inherited_options(parser)
     taken = parser.parse_args(argv)
     environ = os.environ if environ is None else environ
     if taken.command in ("snapshot", "upgrade"):

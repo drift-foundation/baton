@@ -1785,8 +1785,69 @@ def _producers_of(configuration, *, worker_id=None):
     return tuple(found)
 
 
+DELEGATED_HELP = {
+    "start-work": "Start a captured Work as an ordinary Job.",
+    "reassign-worker": "Reassign a Job to an eligible configured worker.",
+    "replace-run": "Request a replacement Run for a Job.",
+    "withdraw-replacement": "Withdraw an unadmitted replacement request.",
+    "take-manual-control": "Put an ordinary Job under owner phase control.",
+    "open-host-run": "Open a MANUAL host Run for an existing Work; dispatches no worker.",
+    "add-host-phase": "Declare a planned host phase on a MANUAL Run.",
+    "start-host-phase": "Start a host phase on a MANUAL Run; reserves no allocation.",
+    "note-host-phase": "Append an attributed note or finding to an open host phase.",
+    "finish-host-phase": "Finish a host phase with outcome, evidence locators and a note.",
+    "settle-attempt": "Settle an ended attempt through its original owners.",
+    "start-phase": "Start an ordinary phase (--operation) or a research-container phase.",
+    "withdraw-start": "Withdraw an unadmitted owner Start.",
+    "add-phase": "Add a phase to a manual research container.",
+    "finish-phase": "Record a manual phase outcome.",
+    "close-job": "Close a Job with the selected owner disposition.",
+    "thread": "Read or post to the Job conversation, live or stopped.",
+    "design-proposal": "Read the retained design proposal.",
+    "approve-design": "Approve the exact retained design.",
+    "mark-done": "Record qualifying Job completion for prerequisites.",
+    "recover-answered": "Recover the exact retained answered attempt.",
+    "record-integration": "Record owner integration of reviewed bytes.",
+    "decline-integration": "Record the owner decision not to integrate.",
+    "archive-work": "Hide a closed Job and all its ended Runs.",
+    "restore-work": "Restore visibility of an archived Job.",
+    "archive-job": "Retired Run verb; use archive-work for Job visibility.",
+    "restore-job": "Retired Run verb; use restore-work for Job visibility.",
+    "drain-admissions": "Hold first dispatch of newly submitted Runs.",
+    "resume-admissions": "Resume admissions for the selected drain epoch.",
+    "drain-status": "Read the current admission drain.",
+    "prepare-stop": "Prepare lossless execution stop.",
+    "lossless-stop": "Stop execution with retained recovery evidence.",
+    "resume-execution": "Resume execution after a lossless stop.",
+    "close-worker": "Close a worker to new allocations.",
+    "reopen-worker": "Reopen a worker for allocations.",
+    "retire-worker": "Retire a closed worker after its allocations end.",
+    "credential-recovery-withdraw": "Withdraw a failed credential initialization.",
+    "review-uncertainty-items": "Read delivered review uncertainty decisions.",
+    "settlement-preview": "Preview settlement evidence for a stopped attempt.",
+    "settle-stopped": "Record settlement of a proved stopped attempt.",
+    "settlement-status": "Read stopped-attempt settlement status.",
+    "settlement-remove": "Remove a settled runtime through its owner.",
+    "cancel-job": "Request cancellation of a Job.",
+    "cancel-status": "Read Job cancellation progress.",
+    "recovery-item": "Read the retained recovery decision item.",
+    "recovery-decide": "Record the owner retained-recovery decision.",
+    "publication-inspect": "Inspect held output publication.",
+    "publication-decide": "Record the owner publication recovery decision.",
+    "publication-status": "Read publication recovery status.",
+}
+
+
 def main(argv, *, clock=None, stream=None):
-    from tools import admission_control
+    from tools import admission_control, cli_help
+    if argv and any(word in ("-h", "--help") for word in argv):
+        if argv[0] == "start-phase":
+            from tools import owner_phase_start, manual_job
+            print(cli_help.form("Ordinary owner Start (selected by --operation):", owner_phase_start.main, ["--help"]))
+            print(cli_help.form("Research-container Start (without --operation):", manual_job.main, ["start-phase", "--help"]))
+            return 0
+        if argv[0] == "create" and any(word == "--mode" or word.startswith("--mode=") for word in argv):
+            return main(["create", "--help"], clock=clock, stream=stream)
     if argv and argv[0] in admission_control.COMMANDS:
         return admission_control.main(argv, clock=clock, stream=stream)
     import argparse
@@ -1867,15 +1928,9 @@ def main(argv, *, clock=None, stream=None):
 
     parser = command_errors.ArgumentParser(
         prog="job_manager",
-        description="Submit Jobs to the v12 Job manager, read its status, or "
-                    "run its control loop. Instance-addressed commands: "
-                    "reassign-worker, replace-run, withdraw-replacement, settle-attempt, settlement-preview, settle-stopped, settlement-status, settlement-remove, "
-                    "create --mode manual, add-phase, start-phase, withdraw-start, finish-phase, close-job, archive-work, restore-work, "
-                    "design-proposal, approve-design, "
-                    "cancel-job, cancel-status, recovery-item, "
-                    "recovery-decide, publication-inspect, "
-                    "publication-decide, publication-status "
-                    "(invoke the command first, then --help).")
+        description="Submit Jobs, inspect status, or run the control loop.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Delegated commands (put the verb first, then --help):\n" + cli_help.listing(DELEGATED_HELP))
     parser.add_argument("--store", required=True,
                         help="the Job store's path; there is no default, and "
                              "one inside the checkout is what the external "
@@ -2152,6 +2207,10 @@ def main(argv, *, clock=None, stream=None):
 
     from tools.creation_ports import ImplementationWorkerRequired
 
+    if argv and any(word in ("-h", "--help") for word in argv):
+        from tools import manual_job
+        creating.epilog = cli_help.form("Manual research-container create (selected by --mode manual):", manual_job.main, ["create", "--help"])
+    cli_help.inherited_options(parser)
     taken = parser.parse_args(argv)
     try:
         return taken.run(taken, clock or _utc_clock(), stream if stream is not None else sys.stdout)

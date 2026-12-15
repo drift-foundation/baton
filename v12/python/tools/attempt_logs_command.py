@@ -202,6 +202,8 @@ def main(argv=None, *, stream=None):
                                   "from, instead of following")
         one.set_defaults(run=run)
 
+    from tools import cli_help
+    cli_help.inherited_options(parser)
     taken = parser.parse_args(argv)
     try:
         return taken.run(taken, stream)

@@ -23,6 +23,35 @@ just repository     # what its repositories actually are, read-only
 just identity       # what this build IS, in full
 ```
 
+The installed `--help` lists every command with its purpose. Each family's
+`--help` also lists delegated verbs, and `VERB --help` shows its operands,
+including parent options that must precede the verb. Use:
+
+```sh
+baton-v12-stack --help
+baton-v12-stack manager --help
+baton-v12-stack work --help
+baton-v12-stack manager start-phase --help
+baton-v12-stack manager create --help
+```
+
+`manager start-phase --help` shows both ordinary owner Start (selected by
+`--operation`, with `--body`, `--candidate`, `--evidence`, `--provider` and
+`--verification`) and the research-container form. `manager create --help`
+shows ordinary creation and `--mode manual`; help with either selector gives
+the same complete forms. No store, instance or running service is needed for help.
+
+The other command families are `disposition`, `pool`, `catalog`, `record`,
+`logs`, `job-store` and `authority-store`. `attempt-diagnostics --help` describes
+its single status-document operand. `work --help` includes `show`, discussion
+(`open-thread`, `post`, `discussion`), tags (`tag-work`, `untag-work`, `tags`),
+labels (`label-work`, `unlabel-work`, `labels`, `list`), prerequisites
+(`prerequisite add|remove`, `prerequisites`, `dependents`) and
+`upgrade-display-ids`. `manager --help` includes owner control, settlement,
+recovery, integration, admission and worker lifecycle commands. Retired
+`archive-job` and `restore-job` are identified as such and point to Job-wide
+`archive-work` and `restore-work`.
+
 Ask any installed command what it is, with nothing else available at all:
 
 ```sh

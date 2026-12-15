@@ -211,6 +211,9 @@ def _identity(operands):
     the identity is what an instance keeps so a later start can tell whether it
     is looking at the same distro.
     """
+    if any(word in ("-h", "--help") for word in operands):
+        print("usage: baton-v12-stack identity\n\nReport this runtime build and its resources; no operands.")
+        return 0
     import hashlib
     import json
     import platform
@@ -330,6 +333,34 @@ COMMANDS = {
 }
 
 
+COMMAND_HELP = {
+    "writer-preflight": "Qualify a selected writer-trust manifest.",
+    "catalog": "Inspect and maintain registered projects and teams.",
+    "bootstrap": "Install or validate an instance from explicit inputs.",
+    "start": "Start instance services.",
+    "stop": "Stop instance services.",
+    "status": "Read durable Job status and service health.",
+    "publish": "Publish status snapshots.",
+    "monitor": "Watch Job status in text.",
+    "tui": "Browse Job status in the read-only terminal UI.",
+    "repository": "Show the instance repository.",
+    "upgrade-runtime": "Replace a stopped instance runtime.",
+    "snapshot": "Capture or verify an instance backup.",
+    "upgrade": "Drain, stop and upgrade an instance forward.",
+    "job-store": "Convert, verify or inspect the Job store.",
+    "authority-store": "Convert, verify or inspect the Authority store.",
+    "manager": "Submit and control Jobs, Runs and phases.",
+    "view": "Render a retained status document.",
+    "logs": "Read retained attempt logs.",
+    "record": "Bind and inspect Work records and recovery evidence.",
+    "disposition": "Record owner acceptance, integration and closure.",
+    "work": "Inspect Works, discussions, prerequisites, labels and tags.",
+    "identity": "Report this runtime build and its resources.",
+    "pool": "Compose, check and admit configured workers.",
+    "attempt-diagnostics": "Report diagnostics from a retained status document.",
+}
+
+
 def _version():
     """What this build IS, in one line, before anything else can fail.
 
@@ -352,8 +383,11 @@ def main(argv=None):
     # correctly.
     if argv and argv[0] in ("-V", "--version"):
         return _version()
+    from tools import cli_help
     parser = command_errors.ArgumentParser(
         prog=COMMAND, add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Commands:\n" + cli_help.listing(COMMAND_HELP),
         description="The deployed v12 stack: one command, several subcommands.")
     parser.add_argument("subcommand", nargs="?", choices=sorted(COMMANDS))
     if not argv or argv[0] in ("-h", "--help"):

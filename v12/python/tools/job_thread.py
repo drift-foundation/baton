@@ -13,7 +13,8 @@ def main(argv=None, *, clock=None, stream=None):
     from tools.job_manager import _utc_clock
     from tools.manual_job import _owner_actor
 
-    parser = command_errors.ArgumentParser(description=__doc__)
+    parser = command_errors.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Actions:\n  read  Read the main conversation (default).\n  note  Post an owner note.\n  ruling  Post a standing owner ruling.\n  withdraw  Withdraw a standing ruling.\n  answer  Answer a phase request.")
     parser.add_argument("action", nargs="?", default="read", choices=("read", "note", "ruling", "withdraw", "answer"))
     parser.add_argument("--instance", required=True)
     parser.add_argument("--job", required=True)

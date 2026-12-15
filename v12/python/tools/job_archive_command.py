@@ -29,6 +29,9 @@ def main(argv, *, clock=None, stream=None):
     from tools.job_manager import _utc_clock
     from tools.manual_job import _owner_actor
     if argv and argv[0] in RETIRED:
+        if any(word in ("-h", "--help") for word in argv):
+            print("manager " + argv[0] + " is retired; use manager " + RETIRED[argv[0]] + " --help for Job visibility options.", file=stream or sys.stdout)
+            return 0
         retired(argv[0])
     parser = command_errors.ArgumentParser(prog="manager", description=__doc__)
     parser.add_argument("command", choices=COMMANDS)

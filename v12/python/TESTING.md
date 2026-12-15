@@ -1280,3 +1280,21 @@ supersession (including finished successors), unrelated-phase isolation, and
 status/TUI list, detail and thread history. Set `BATON_03R_SUMMARY` to retain
 the JSON accounting ledger and before/after source identities alongside the
 console log. Run on the final candidate only and reuse this evidence in review.
+
+### Installed CLI help (01F)
+
+`sh v12/python/verify-01F-cli-help.sh` selects the six exact IDs in
+`tests.tools.test_cli_help` (logical group `tools-pure`, parallel registry).
+It uses plain worker `python3 -B` and one worker, with no prepared-interpreter
+lookup, frozen build, live instance, provider or engine. The gate covers the
+entire new test module; do not duplicate it on the same final candidate.
+Set `BATON_01F_SUMMARY` to an external JSON path and retain stdout/stderr beside
+it; the gate writes collected/executed accounting, environment, duration and
+before/after source identities. Run only on the final candidate.
+
+The drift test obtains verbs from real parser trees, the installed dispatch
+table and the manager/work early dispatch branches (including imported command
+collections), independently of the help descriptions. It checks purpose lines,
+nested verbs, accepted leaf operands and both option-selected Start/create
+forms. A deliberately undocumented dispatch entry proves the guard fails.
+The installed source entry is exercised without building a distribution.
