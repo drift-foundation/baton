@@ -603,14 +603,29 @@ class Publication(Fixture):
         self.assertEqual(json.loads(stack.snapshot_path(self.root).read_bytes()),
                          {"jobs": ["previous"]})
 
+    def test_a_status_answer_that_is_not_a_document_leaves_the_previous_snapshot(self):
+        stack.snapshot_path(self.root).write_text(json.dumps({"jobs": ["previous"]}))
+        for answer in ("not json", "[]", ""):
+            garbled = subprocess.CompletedProcess([], 0, stdout=answer, stderr="")
+            with mock.patch("sys.stderr", io.StringIO()):
+                self.assertFalse(stack.publish_once(self.root, self.environ, runner=lambda *a, **k: garbled))
+            self.assertEqual(json.loads(stack.snapshot_path(self.root).read_bytes()), {"jobs": ["previous"]})
+
     def test_the_publisher_refreshes_until_it_is_asked_to_stop(self):
-        ticks = []
+        slept, started = [], []
         done = subprocess.CompletedProcess([], 0, stdout=json.dumps({"jobs": []}), stderr="")
+
+        def start(command, **_):
+            started.append(_FakeRead(done, finished=True))
+            return started[-1]
         stack.publish(self.root, environ=self.environ, interval=0,
-                      should_continue=lambda: len(ticks) < 3,
-                      sleep=lambda _: None,
-                      runner=lambda *a, **k: ticks.append(1) or done)
-        self.assertEqual(len(ticks), 3)
+                      should_continue=lambda: len(slept) < 3,
+                      sleep=slept.append, start=start)
+        # Three cycles: start a read, land it, start the next (a landed read
+        # waits a cycle); the one held at the end is stopped.
+        self.assertEqual(len(started), 2)
+        self.assertEqual([one.stopped for one in started], [False, True])
+        self.assertEqual(json.loads(stack.snapshot_path(self.root).read_bytes()), {"jobs": []})
 
     def test_the_publisher_observes_read_only(self):
         """It reads with the OBSERVING factory, never the serving one."""
@@ -2672,3 +2687,225 @@ class TheReRenderEqualsAFullReadAtTheSameInstant(_PublisherStores):
             document.pop("data_version", None)
         self.assertIsNotNone(rendered["jobs"][0]["control"], "the fixture Job is controlled")
         self.assertEqual(rendered, expected)
+
+
+class _FakeRead:
+    """048: a background status read the test finishes when it chooses."""
+
+    def __init__(self, result, *, finished=False):
+        self._result, self.finished, self.stopped = result, finished, False
+
+    def done(self):
+        return self.finished
+
+    def result(self):
+        return self._result
+
+    def stop(self):
+        self.stopped = True
+
+
+class TheFullReadRunsBesideTheCycle(_PublisherStores):
+    """048: the full status read is a background child; the 5 s cycle keeps
+    the document fresh while it runs, unless a real change is pending.
+
+    SIMULATION LABEL: the status child is a fake read the test finishes at
+    will (`_FakeRead`, answering the fixed document `child` builds at its
+    start); the stores, held connections, `PRAGMA data_version`, the
+    re-render and a second process committing are real. The shutdown case
+    runs a real child process.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.started = []
+        self.publisher = stack.Publisher(self.root, self.settings, gate=self.gate, start=self.start)
+        self.addCleanup(self.publisher.close)
+
+    manual = False
+
+    def start(self, command, **_kwargs):
+        self.assertTrue(all(one.finished or one.stopped for one in self.started), "one read at a time")
+        done = self.child()
+        if self.manual:
+            document = json.loads(done.stdout)
+            document["jobs"][0]["control_mode"] = "MANUAL"
+            done = subprocess.CompletedProcess([], 0, stdout=json.dumps(document), stderr="")
+        self.started.append(_FakeRead(done))
+        return self.started[-1]
+
+    def now(self):
+        return (datetime.datetime(2026, 12, 14, 18, 0, tzinfo=datetime.timezone.utc)
+                + datetime.timedelta(seconds=self.ticks[-1])).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    def step(self):
+        """One 5 s cycle; the published document, or None when there is none."""
+        self.ticks.append(self.ticks[-1] + stack.PUBLISH_SECONDS)
+        self.instants.append(self.now())
+        self.assertTrue(self.publisher.cycle())
+        place = stack.snapshot_path(self.root)
+        return json.loads(place.read_bytes()) if place.exists() else None
+
+    def age(self, document):
+        stamp = lambda text: datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return (stamp(self.instants[-1]) - stamp(document["observed_at"])).total_seconds()
+
+    def first_document(self):
+        self.assertIsNone(self.step(), "nothing is published before the first read lands")
+        self.assertIsNone(self.step(), "nor re-rendered while it runs")
+        self.started[-1].finished = True
+        document = self.step()
+        self.assertEqual(self.age(document), 0.0, "unchanged while it ran: stamped now")
+        return document
+
+    def test_a_slow_read_on_unchanged_marks_never_ages_the_document_past_one_cycle(self):
+        first = self.first_document()
+        cycles = int(stack.FULL_READ_SECONDS / stack.PUBLISH_SECONDS) + 12
+        for _ in range(cycles):          # across the backstop, whose read never finishes here
+            document = self.step()
+            self.assertLessEqual(self.age(document), stack.PUBLISH_SECONDS)
+            self.assertEqual(document["data_version"], first["data_version"])
+        self.assertEqual(len(self.started), 2, "the backstop read started, once, and is still running")
+        self.assertFalse(self.started[-1].finished)
+        self.started[-1].finished = True
+        landed = self.step()
+        self.assertEqual(self.age(landed), 0.0)
+        self.assertEqual(self.gate.full_reads, 2)
+        self.assertEqual(len(self.started), 2)
+
+    def test_a_pending_change_writes_nothing_until_the_new_read_lands(self):
+        first = self.first_document()
+        self.commit_from_another_process()
+        place = stack.snapshot_path(self.root)
+        written = place.read_bytes(), place.stat().st_mtime_ns
+        for _ in range(4):
+            held = self.step()
+            self.assertEqual((place.read_bytes(), place.stat().st_mtime_ns), written, "no restamp")
+        self.assertEqual(len(self.started), 2)
+        self.assertEqual(self.age(held), 4 * stack.PUBLISH_SECONDS, "its age honestly grows")
+        self.started[-1].finished = True
+        landed = self.step()
+        self.assertNotEqual(landed["data_version"], first["data_version"])
+        self.assertEqual(self.age(landed), 0.0)
+        self.assertEqual(len(self.started), 2)
+
+    def test_a_change_during_a_read_starts_another_read_after_it_lands(self):
+        self.assertIsNone(self.step())
+        self.commit_from_another_process()
+        self.started[0].finished = True
+        landed = self.step()
+        # Published at the marks its read began at, stamped at its own start,
+        # and a follow-up read started in the same cycle.
+        self.assertEqual(self.age(landed), stack.PUBLISH_SECONDS)
+        self.assertEqual(len(self.started), 2)
+        self.step()
+        self.assertEqual(len(self.started), 2, "still one read at a time")
+        self.started[1].finished = True
+        after = self.step()
+        self.assertNotEqual(after["data_version"], landed["data_version"])
+        self.assertEqual(self.age(after), 0.0)
+        self.step()
+        self.assertEqual(len(self.started), 2, "and quiet again")
+
+    def test_a_read_that_never_finishes_is_stopped_and_its_document_goes_stale(self):
+        self.first_document()
+        stuck = int(stack.FULL_READ_SECONDS / stack.PUBLISH_SECONDS)
+        with mock.patch("sys.stderr", io.StringIO()) as said:
+            for _ in range(2 * stuck + 2):
+                document = self.step()
+        self.assertIn("exceeded", said.getvalue())
+        self.assertTrue(self.started[1].stopped)
+        self.assertGreater(len(self.started), 2, "started again")
+        self.assertGreater(self.age(document), stack.PUBLISH_SECONDS, "no longer re-rendered")
+
+
+    def written(self):
+        place = stack.snapshot_path(self.root)
+        return place.read_bytes(), place.stat().st_mtime_ns
+
+    def test_a_live_runtime_blocks_the_restamp_at_landing_and_during_a_read(self):
+        import sqlite3
+        self.first_document()
+        held = sqlite3.connect(self.control_path)
+        self.addCleanup(held.close)
+        held.execute("INSERT INTO attempts (runtime_attempt_id, adapter_name, adapter_digest, profile_digest, created_at, "
+                     "execution_runtime) VALUES ('attempt-live', 'a', 'sha256:' || hex(zeroblob(32)), "
+                     "'sha256:' || hex(zeroblob(32)), '2026-12-14T18:00:00.000Z', 'running')")
+        held.commit()
+        self.step()                                   # the change starts a read
+        self.started[-1].finished = True
+        renders = self.gate.renders
+        landed = self.step()
+        self.assertEqual(self.age(landed), stack.PUBLISH_SECONDS, "landed at its own start, not now")
+        self.assertEqual(self.gate.renders, renders)
+        written = self.written()
+        for _ in range(3):
+            self.step()
+            self.assertEqual(self.written(), written, "no restamp while the next read runs")
+        self.assertEqual(len(self.started), 3)
+        self.assertEqual(self.gate.renders, renders)
+
+    def test_a_manual_job_blocks_the_restamp_at_landing_and_during_a_read(self):
+        self.manual = True
+        self.assertIsNone(self.step())
+        self.step()
+        self.started[-1].finished = True
+        landed = self.step()
+        self.assertEqual(landed["jobs"][0]["control_mode"], "MANUAL")
+        self.assertEqual(self.age(landed), 2 * stack.PUBLISH_SECONDS, "landed at its own start, not now")
+        written = self.written()
+        for _ in range(3):
+            self.step()
+            self.assertEqual(self.written(), written, "no restamp while the next read runs")
+        self.assertEqual(len(self.started), 2)
+        self.assertEqual(self.gate.renders, 0)
+
+    def test_a_read_that_is_not_a_document_keeps_the_last_one_and_is_retried(self):
+        self.first_document()
+        self.commit_from_another_process()
+        self.step()
+        written = self.written()
+        for answer in ("not json", "[]"):
+            self.started[-1]._result = subprocess.CompletedProcess([], 0, stdout=answer, stderr="")
+            self.started[-1].finished = True
+            with mock.patch("sys.stderr", io.StringIO()) as said:
+                self.step()
+            self.assertIn("the last one stays", said.getvalue())
+            self.assertEqual(self.written(), written)
+            self.assertFalse(self.started[-1].finished, "retried in the same cycle")
+        self.assertEqual(len(self.started), 4)
+        self.started[-1].finished = True
+        self.assertEqual(self.age(self.step()), 0.0)
+
+
+class TheFullReadChildStopsWithThePublisher(unittest.TestCase):
+    """048: a real background child, stopped and reaped on shutdown."""
+
+    def test_shutdown_mid_read_stops_and_reaps_the_child(self):
+        with tempfile.TemporaryDirectory(prefix="v12-048-") as room:
+            base = Path(room)
+            environ = {"BATON_V12_JOB_STORE": str(base / "jobs.sqlite3"),
+                       "BATON_V12_CONTROL_STORE": str(base / "control.sqlite3"),
+                       "BATON_V12_AUTHORITY_UUID": "00000000-0000-4000-8000-000000000000"}
+            started, slept = [], []
+
+            def start(command, **named):
+                started.append(stack.StatusRead([sys.executable, "-c", "import time; time.sleep(60)"], **named))
+                return started[-1]
+            with mock.patch.object(stack, "configured", lambda _environ: environ):
+                stack.publish(base / "state", environ=environ, should_continue=lambda: len(slept) < 2,
+                              sleep=slept.append, start=start)
+            self.assertEqual(len(started), 1)
+            process = started[0].process
+            self.assertIsNotNone(process.returncode, "reaped")
+            with self.assertRaises(ProcessLookupError):
+                os.kill(process.pid, 0)
+            self.assertFalse(stack.snapshot_path(base / "state").exists(), "nothing before the first document")
+
+    def test_a_finished_child_answers_as_run_does(self):
+        read = stack.StatusRead([sys.executable, "-c", "import sys; print('{}'); print('said', file=sys.stderr)"],
+                                cwd=None, env=None)
+        read.process.wait()
+        self.assertTrue(read.done())
+        done = read.result()
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "{}\n", "said\n"))

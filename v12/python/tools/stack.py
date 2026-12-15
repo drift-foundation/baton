@@ -1372,15 +1372,25 @@ class PublisherGate:
         except (OSError, sqlite3.Error):
             return True
 
-    def reusable(self, marks, settings):
+    def current(self, marks, settings):
+        """The cached document is still the stores' as far as a re-render can
+        tell: every mark equal, no Job under MANUAL control (its budgets are
+        `manual.snapshot_in(now)`, which `render` does not recompute) and no
+        live runtime (its exchange and activity files move without a store
+        write). No age bound: `reusable` and `Publisher` each add their own."""
         held = self._cached
         if held is None or marks is None or marks != held["marks"]:
             return False
-        if self._monotonic() - held["at"] >= self._full_read_seconds:
-            return False
-        if any(job.get("control_mode") == "MANUAL" for job in held["live"].get("jobs") or ()):
+        if any(job.get("control_mode") == "MANUAL" for job in held["live"].get("jobs") or ()
+               if isinstance(job, dict)):
             return False
         return not self._live(settings["BATON_V12_CONTROL_STORE"])
+
+    def reusable(self, marks, settings):
+        held = self._cached
+        if held is None or self._monotonic() - held["at"] >= self._full_read_seconds:
+            return False
+        return self.current(marks, settings)
 
     def remember(self, marks, live):
         self.full_reads += 1
@@ -1463,16 +1473,39 @@ def _rejudge_tokens(value, now):
 
 
 def publish_once(root, settings, *, runner=subprocess.run, environ=None, gate=None):
-    """One status document, written atomically.
+    """One status document, written atomically, by a read in THIS call.
 
     ATOMIC because `JOB-VIEWER.md` requires it: a viewer that reads a partially
     written document reports a torn snapshot as the pipeline's state. The
     temporary file is in the same directory so `os.replace` is a rename rather
     than a copy.
+
+    048: the publisher's loop does not call this (`Publisher` runs the read
+    as a background child); this is the one synchronous cycle a caller that
+    wants the document now uses.
     """
     root = Path(root)
+    command = _status_command(settings)
+    if command is None:
+        return False
+    from baton_v12.job_manager import job_archive
+    marks = None
+    if gate is not None:
+        # 047c: READ BEFORE THE READ, so a commit landing during it moves the
+        # live mark past this one and the next cycle reads again.
+        marks = gate.marks(_gated_stores(settings, settings.get(CONFIG_ENV)))
+        if gate.reusable(marks, settings):
+            job_archive.write_live(snapshot_path(root), gate.render(settings))
+            return True
+    done = runner(command, cwd=str(DISTRIBUTION), env=child_environment(environ),
+                  capture_output=True, text=True)
+    return _land(root, done, gate, marks)
+
+
+def _status_command(settings):
+    """The observing status read's argv, or None (said) when the configuration is unreadable."""
     catalog_args = []
-    config_path = settings.get("BATON_V12_STAGE_EXECUTION_CONFIG")
+    config_path = settings.get(CONFIG_ENV)
     if config_path:
         try:
             authority_path = json.loads(Path(config_path).read_text()).get("authority_store")
@@ -1480,25 +1513,19 @@ def publish_once(root, settings, *, runner=subprocess.run, environ=None, gate=No
                 catalog_args = ["--authority-store", authority_path]
         except (OSError, ValueError, KeyError) as exc:
             print("status catalog configuration unreadable: " + str(exc), file=sys.stderr)
-            return False
+            return None
+    return _child("manager", [
+        "--store", settings["BATON_V12_JOB_STORE"],
+        "--incarnation", "v12-stack-publisher",
+        "--authority-uuid", settings["BATON_V12_AUTHORITY_UUID"],
+        "status",
+        "--control", settings["BATON_V12_CONTROL_STORE"],
+        "--observe", "tools.stage_execution:observing_factory"] + catalog_args)
+
+
+def _land(root, done, gate, marks):
+    """Publish one finished full read, derived at `marks` (read before it began)."""
     from baton_v12.job_manager import job_archive
-    marks = None
-    if gate is not None:
-        # 047c: READ BEFORE THE READ, so a commit landing during it moves the
-        # live mark past this one and the next cycle reads again.
-        marks = gate.marks(_gated_stores(settings, config_path))
-        if gate.reusable(marks, settings):
-            job_archive.write_live(snapshot_path(root), gate.render(settings))
-            return True
-    done = runner(_child("manager", [
-                   "--store", settings["BATON_V12_JOB_STORE"],
-                   "--incarnation", "v12-stack-publisher",
-                   "--authority-uuid", settings["BATON_V12_AUTHORITY_UUID"],
-                   "status",
-                   "--control", settings["BATON_V12_CONTROL_STORE"],
-                   "--observe", "tools.stage_execution:observing_factory"] + catalog_args),
-                  cwd=str(DISTRIBUTION), env=child_environment(environ),
-                  capture_output=True, text=True)
     if done.returncode != 0:
         # [R3]: the publisher is where a configuration that does not compose
         # becomes visible, so its reason is written where `start` can read it.
@@ -1509,21 +1536,174 @@ def publish_once(root, settings, *, runner=subprocess.run, environ=None, gate=No
     # go to the archive document beside it (`job_archive.publish`), so the
     # live document stays within the TUI's view bound however much history
     # accumulates. A reader that needs them reads that file explicitly.
+    # 048 review: a read that did not answer one JSON object is a FAILED read:
+    # the last good document stays, and the read is retried.
     try:
         document = json.loads(done.stdout)
-    except ValueError:
-        if gate is not None:
-            gate.remember(None, None)
-        temporary = snapshot_path(root).with_suffix(".json.tmp")
-        temporary.write_text(done.stdout)
-        os.replace(temporary, snapshot_path(root))
-        return True
-    if gate is not None and isinstance(document, dict) and marks is not None:
+    except ValueError as exc:
+        document = exc
+    if not isinstance(document, dict):
+        print("status read answered no document (%s); the last one stays"
+              % (document if isinstance(document, ValueError) else type(document).__name__),
+              file=sys.stderr)
+        return False
+    if gate is not None and marks is not None:
         document["data_version"] = _published_mark(marks)
     live, _archived = job_archive.publish(snapshot_path(root), document)
     if gate is not None:
         gate.remember(marks, live)
     return True
+
+
+def _die_with_parent():                                      # pragma: no cover - runs in the child
+    """Best effort (Linux): a publisher killed outright takes its read with it."""
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)   # PR_SET_PDEATHSIG
+    except (OSError, AttributeError):
+        pass
+
+
+class StatusRead:
+    """048: one full status read running as a background child.
+
+    Its output goes to unlinked temporary files, not pipes, so a document of
+    any size never blocks the child while the publisher is between polls.
+    """
+
+    STOP_SECONDS = 2.0
+
+    def __init__(self, command, *, cwd, env):
+        import tempfile
+        self._out, self._err = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+        try:
+            self.process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                            stdout=self._out, stderr=self._err,
+                                            preexec_fn=_die_with_parent if sys.platform.startswith("linux") else None)
+        except BaseException:
+            self._close()
+            raise
+        self.args = command
+
+    def done(self):
+        return self.process.poll() is not None
+
+    def result(self):
+        """The finished read, as `subprocess.run(..., capture_output=True, text=True)` answers it."""
+        returncode = self.process.wait()
+        try:
+            self._out.seek(0)
+            self._err.seek(0)
+            stdout = self._out.read().decode("utf-8", "replace")
+            stderr = self._err.read().decode("utf-8", "replace")
+        finally:
+            self._close()
+        return subprocess.CompletedProcess(self.args, returncode, stdout=stdout, stderr=stderr)
+
+    def stop(self):
+        """Terminate and REAP the child (killed if it outlives the grace): no orphan, no zombie."""
+        try:
+            if self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(self.STOP_SECONDS)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
+        finally:
+            self._close()
+
+    def _close(self):
+        self._out.close()
+        self._err.close()
+
+
+class Publisher:
+    """048: the publisher's cycle, which never waits on a full read.
+
+    The full read (~8 s on a copy, ~20 s observed live) used to run inside
+    the cycle, so no document was written for longer than the viewer's stale
+    rule (`job_observation.STALE_SECONDS`). Now it runs as a background child
+    (`StatusRead`) and every cycle returns at once:
+
+    - AT MOST ONE READ AT A TIME. A cycle that needs a read (the gate refuses
+      reuse) starts one only when none is running; its marks are read BEFORE
+      it starts, and its document lands carrying them.
+    - WHILE IT RUNS the cached document is re-rendered (`PublisherGate.render`)
+      ONLY when `PublisherGate.current` holds -- every store's mark still
+      equals the cached document's, no live runtime, no MANUAL Job: the
+      backstop's case. A real change pending writes NOTHING, so the published
+      age honestly grows until the document that includes the change lands.
+    - A CHANGE DURING A READ (marks now differ from those the read began at)
+      starts another read as soon as it lands.
+    - NOTHING IS RE-RENDERED BEFORE THE FIRST DOCUMENT: a restarted publisher
+      has no cached document, so it only starts its first read.
+    - A READ THAT NEVER FINISHES is stopped after `FULL_READ_SECONDS` and
+      started again, and a cached document whose content is older than two
+      such periods is not re-rendered: a stuck reader shows as stale.
+    - `close` stops a running read and reaps it.
+    """
+
+    def __init__(self, root, settings, *, environ=None, gate=None, start=StatusRead):
+        self.root, self.settings, self.environ = Path(root), settings, environ
+        self.gate = PublisherGate() if gate is None else gate
+        self._start = start
+        self.read = None
+        self._read_marks = self._read_at = None
+
+    def cycle(self):
+        from baton_v12.job_manager import job_archive
+        gate = self.gate
+        marks = gate.marks(_gated_stores(self.settings, self.settings.get(CONFIG_ENV)))
+        if self.read is not None and not self.read.done() \
+                and gate._monotonic() - self._read_at >= gate._full_read_seconds:
+            # A read that never finishes must not be hidden behind re-renders.
+            print("status read exceeded %.0f s; stopped and started again" % gate._full_read_seconds,
+                  file=sys.stderr)
+            self.read.stop()
+            self.read = None
+        retry = False
+        if self.read is not None and self.read.done():
+            finished, read_marks, self.read = self.read, self._read_marks, None
+            landed = _land(self.root, finished.result(), gate, read_marks)
+            if landed and marks == read_marks:
+                # Nothing changed while it ran, so its document is the store
+                # now: stamped at this instant rather than at the read's
+                # start (its age would otherwise be the read's duration).
+                # The next read waits for the next cycle.
+                if self._restampable(marks):
+                    job_archive.write_live(snapshot_path(self.root), gate.render(self.settings))
+                return True
+            # A change during the read, or a read that failed: read again now.
+            retry = not landed
+        if self.read is None:
+            if not retry and gate.reusable(marks, self.settings):
+                job_archive.write_live(snapshot_path(self.root), gate.render(self.settings))
+                return True
+            command = _status_command(self.settings)
+            if command is None:
+                return False
+            self._read_marks, self._read_at = marks, gate._monotonic()
+            self.read = self._start(command, cwd=str(DISTRIBUTION), env=child_environment(self.environ))
+        if self._restampable(marks):
+            job_archive.write_live(snapshot_path(self.root), gate.render(self.settings))
+        return True
+
+    def _restampable(self, marks):
+        """`PublisherGate.current` (the same exclusions as a skipped read),
+        and its content was read within two backstop periods."""
+        gate, held = self.gate, self.gate._cached
+        if held is None or gate._monotonic() - held["at"] >= 2 * gate._full_read_seconds:
+            return False
+        return gate.current(marks, self.settings)
+
+    def close(self):
+        try:
+            if self.read is not None:
+                self.read.stop()
+                self.read = None
+        finally:
+            self.gate.close()
 
 
 def _gated_stores(settings, config_path):
@@ -1554,7 +1734,7 @@ def _published_mark(marks):
 
 
 def publish(root, *, environ=None, interval=PUBLISH_SECONDS, should_continue=None,
-            sleep=time.sleep, runner=subprocess.run, gate=None):
+            sleep=time.sleep, gate=None, start=StatusRead):
     settings = configured(environ)
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
@@ -1570,15 +1750,16 @@ def publish(root, *, environ=None, interval=PUBLISH_SECONDS, should_continue=Non
             except ValueError:                              # pragma: no cover
                 pass
         should_continue = lambda: running[0]
-    gate = PublisherGate() if gate is None else gate
+    publisher = Publisher(root, settings, environ=environ, gate=gate, start=start)
     try:
         while should_continue():
-            publish_once(root, settings, runner=runner, environ=environ, gate=gate)
+            publisher.cycle()
             if not should_continue():
                 break
             sleep(interval)
     finally:
-        gate.close()
+        # 048: a running read is stopped and reaped before the publisher exits.
+        publisher.close()
     return 0
 
 
