@@ -62,9 +62,9 @@ LIST, DETAIL, THREAD, WORKERS = "list", "detail", "thread", "workers"
 # opens its page; `:help` (and an unknown word) list what can be opened.
 PAGES = {"jobs": LIST, "workers": WORKERS}
 
-LIST_KEYS = " : cmd   / search   L labels    ↑↓ select   Enter open   p project   a archive filter   r read now   q quit   M manual; blank automatic/no Job"
+LIST_KEYS = " : cmd   / search   L labels    ↑↓ select   Enter open   p project   a archive filter   r read now   q quit   M manual; blank automatic/no Run"
 WORKERS_KEYS = " ↑↓ PgUp/PgDn Home/End | :jobs list | Esc back | r read | q quit"
-DETAIL_KEYS = " i inbox | M manual; blank automatic/no Job | ↑↓ phase Esc back r read q quit"
+DETAIL_KEYS = " i inbox | M manual; blank automatic/no Run | ↑↓ phase Esc back r read q quit"
 # When the selected phase has more lines than the screen: ↑↓ move through its
 # lines first and reach the neighbouring phase only at its first or last line.
 SCROLL_KEYS = " i inbox | ↑↓ lines (%d above, %d below)   Esc back   r read   q quit"
@@ -102,7 +102,7 @@ class View:
     thread: object = None
     thread_failure: object = None
     failure: object = None
-    transitions: tuple = ()    # (full Work identity, linked Job identity)
+    transitions: tuple = ()    # (former row key, the same Job's row key now)
     jobs: tuple = ()            # ((job_id, job_view dict, job document), ...)
 
     def ids(self):
@@ -149,13 +149,15 @@ def view_of(snapshot, project=None, archive="visible"):
         seen = job_observation.job_view(document, job, fault_sentence=fault_sentence, labels=project_views.labels(document, job))
         held = next((stage.get("work_id") for stage in (job.get("stages") or ())
                      if isinstance(stage, dict)), None) or (job.get("host") or {}).get("work_id")
+        if held in works:
+            seen = dict(seen, **job_observation.closed_marks(works[held], job, seen))  # S5: one word once the Job closes and its Run settles
         if displays.get(held):
             if works[held].get("status") == "open" and work_views.run_cancelled(job):
                 seen = dict(seen, headline="PARKED", headline_reason=work_views.PARKED_HINT)  # 03W
             seen = dict(seen, work_display=displays[held], work_id=held, work_name=works[held].get("display_name"), work_alias=(works[held].get("capture") or {}).get("display_id"))
             if seen["phases"]:
                 first, *rest = seen["phases"]
-                facts = ["Work: " + held, "Job UUID: " + str(job.get("job_id")), "Name: " + str(seen.get("work_name") or job.get("display_name"))]
+                facts = ["Full Job ID: " + held, "Run UUID: " + str(job.get("job_id")), "Name: " + str(seen.get("work_name") or job.get("display_name"))]
                 if seen["headline_reason"]:
                     facts.append("Reason: " + seen["headline_reason"])
                 seen["phases"] = [dict(first, facts=facts + first["facts"]), *rest]
@@ -168,7 +170,12 @@ def view_of(snapshot, project=None, archive="visible"):
         jobs.append((job.get("job_id"), seen, job))
     for work in work_views.backlog(document):
         jobs.append((work_views.identity(work), work_views.view(document, work), work))
-    transitions = tuple((work_views.identity(work), work['job_id']) for work in document.get('works', []) if work.get('job_id'))
+    # S5: a selection follows its Job, never a Run: an earlier Run's key moves
+    # to the Job's current row, and a Run now absent to its Job's backlog row.
+    current = {old: job.get("job_id") for job in rows for old in (one.get("job_id") for one in earlier.get(job.get("job_id")) or ())}
+    current.update((work['job_id'], work_views.identity(work)) for work in work_views.backlog(document) if work.get('job_id'))
+    transitions = tuple((work_views.identity(work), current.get(work['job_id'], work['job_id'])) for work in document.get('works', []) if work.get('job_id')) \
+        + tuple(current.items())
     return View(jobs=tuple(jobs), transitions=transitions)
 
 
@@ -682,13 +689,14 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
         at, keys = None, WORKERS_KEYS
     elif state.screen == LIST:
         waiting = sum(1 for one in view.jobs if one[1]["headline"] == DECISION_NEEDED)
-        count = sum(not isinstance(one[0], tuple) for one in view.jobs)
-        work_count = len(view.jobs) - count
+        # S5: every row is one Job; backlog rows have no Run in this snapshot.
+        count = len(view.jobs)
+        work_count = sum(isinstance(one[0], tuple) for one in view.jobs)
         head = [_cut("Baton v12 Jobs   %d Job%s · %d need%s a decision"
                      % (count, "" if count == 1 else "s", waiting, "s" if waiting == 1 else ""), columns),
                 _cut(said, columns), _cut(project_views.filter_label(snapshot.document or {}, state.project) + "; Jobs: " + state.archive, columns)]
         if work_count or 'work_read' in (snapshot.document or {}):
-            head[0] = _cut(head[0] + ' · %d Works' % work_count, columns)
+            head[0] = _cut(head[0] + ' · %d without a Run' % work_count, columns)
         head[2] = _cut(head[2] + '; ' + work_views.availability(snapshot.document or {}), columns)
         from baton_v12.job_manager.admission_drain import summary
         admission = job_observation.admission_header(snapshot.document or {}, summary(snapshot.document or {}))
@@ -736,7 +744,7 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
                     _cut(said, columns)]
             if seen["headline_reason"]:
                 head.append(_cut("  " + seen["headline_reason"], columns))
-            head.append(_cut("  " + seen["summary"] + " · Job age "
+            head.append(_cut("  " + seen["summary"] + " · Run age "
                              + job_observation.job_age(job, snapshot.observed_at), columns))
             head.append("")
             phases = {phase["stage_id"]: phase for phase in seen["phases"]}
@@ -753,7 +761,7 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
                 else:
                     blocks.append([_cut("> " + str(stage_id) + ABSENT, columns)])
             if not blocks:
-                blocks = [["  this Job publishes no phases"]]
+                blocks = [["  this Run publishes no phases"]]
             # 04H: the Job's identity and full objective lead the Run detail.
             identity = [part for line in job_observation.job_identity_lines(snapshot.document or {}, job)
                         for part in textwrap.wrap("  " + line, width=max(1, columns), subsequent_indent="    ",
@@ -845,7 +853,7 @@ def _refresh(viewer, previous, results, thread_source=None, thread_job=None):
                 raise ValueError("this status source has no thread reader; open the TUI with --instance")
             thread = copy.deepcopy(thread_source(thread_job))
             if thread["job_id"] != thread_job:
-                raise ValueError("thread reader returned a different Job")
+                raise ValueError("thread reader returned a different Run")
             display = dataclasses.replace(display, thread_job=thread_job, thread=thread)
         except Exception as exc:
             display = dataclasses.replace(display, thread_job=thread_job, thread_failure=type(exc).__name__ + ": " + str(exc))
@@ -1149,7 +1157,7 @@ def main(argv=None, *, stream=None, source=None):
         prog="job_tui",
         description="Read-only terminal interface over a v12 status snapshot. "
                     "It reads the published document and performs no act; "
-                    "leaving it does not affect any Job.")
+                    "leaving it does not affect any Job or Run.")
     parser.add_argument("--status", required=False,
                         help="path to the published status document, as `monitor` reads it")
     parser.add_argument("--interval", type=float, default=INTERVAL_SECONDS,

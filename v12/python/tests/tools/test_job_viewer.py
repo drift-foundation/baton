@@ -140,7 +140,7 @@ class TheViewShowsTheJobsThatAreThere(ViewerCase):
         a Job that is here and idle."""
         with self.assertRaises(ViewerRefusal) as caught:
             render_detail(self.snapshot(), "job-zzz", now=self.now)
-        self.assertIn("holds no Job", str(caught.exception))
+        self.assertIn("holds no Run", str(caught.exception))
 
 
 class NothingIsInvented(ViewerCase):
@@ -1705,3 +1705,82 @@ class RecordedPhaseFailureReason(ViewerCase):
         printed = io.StringIO()
         stack._print_job_outcomes(dict(state='fresh', canonical=True, document=document), printed)
         self.assertIn(reason, printed.getvalue())
+
+
+class JobsAndRunsAreNamedApart(ViewerCase):
+    """S5 (01L, owner 2026-12-15): rows are Jobs by stable display ID, a
+    closed Job's row is one word, and Run identities live in detail."""
+
+    def with_works(self, document, outcome="rejected"):
+        from baton_v12.job_manager import work_views
+        document["works"] = [
+            dict(authority_uuid=UUID, work_id="0000000a-W1", display_id="00H", display_name="Ship it",
+                 status="closed", outcome=outcome, phase=None, job_id="job-a"),
+            dict(authority_uuid=UUID, work_id="0000000a-W9", display_id="00J", display_name="Later",
+                 status="open", phase="parked")]
+        document["work_read"] = dict(schema=work_views.SCHEMA, state="available", observed_at=NOW)
+        return document
+
+    CLOSED = {"satisfying": "DONE", "satisfied-elsewhere": "SATISFIED", "cancelled": "CANCELLED",
+              "rejected": "REJECTED", "non-satisfying": "UNSATISFIED", "unheard-of": "CLOSED"}
+
+    def shaped(self, shape):
+        """job-a as a settled, queued, running or uncertain Run."""
+        document = self.document()
+        job = next(one for one in document["jobs"] if one["job_id"] == "job-a")
+        if shape in ("settled", "uncertain"):
+            job["cancellation"] = {"shutdown": "complete"}
+            for stage in job["stages"]:
+                # Cancelled before admission: no attempt, so no ending is owed.
+                stage.update(state="cancelled", attempt_id=None, episode=None, episodes=[], allocation=None)
+        if shape in ("running", "uncertain"):
+            stage = job["stages"][0]
+            stage.update(state="running" if shape == "running" else "cancelled", attempt_id="attempt-a", episode=1,
+                         episodes=[{"episode": 1, "attempt_id": "attempt-a"}], allocation={"episode": 1, "assignment_id": "attempt-a"},
+                         runtime={"execution_runtime": "running"})
+        return document
+
+    def closed_row(self, document, outcome):
+        listed = self.listed(self.snapshot(self.with_works(document, outcome))).splitlines()
+        closed = [line for line in listed if line.startswith("JOB 00H ")]
+        self.assertEqual(len(closed), 1, listed)
+        return closed[0], listed
+
+    def test_rows_are_jobs_and_a_closed_job_with_a_settled_run_says_one_word(self):
+        for outcome, word in self.CLOSED.items():
+            with self.subTest(outcome=outcome):
+                closed, listed = self.closed_row(self.shaped("settled"), outcome)
+                self.assertTrue(closed.endswith("   " + word), closed)
+                self.assertEqual(len([line for line in listed if line.startswith("JOB 00J ")]), 1, listed)
+                self.assertFalse(any(line.startswith("WORK ") for line in listed), listed)
+                self.assertIn("Jobs observed " + NOW, listed)
+                self.assertFalse(any("Job age" in line for line in listed), listed)
+
+    def test_a_closed_job_whose_run_is_not_settled_never_shows_the_bare_word(self):
+        # Review R1: queued, running or uncertain-runtime Runs keep their own
+        # headline after the Job's word.
+        for outcome, word in self.CLOSED.items():
+            for shape in ("queued", "running", "uncertain"):
+                with self.subTest(outcome=outcome, shape=shape):
+                    closed, _ = self.closed_row(self.shaped(shape), outcome)
+                    self.assertIn("   " + word + " · ", closed)
+                    self.assertFalse(closed.endswith("   " + word), closed)
+
+    def test_detail_names_the_job_and_its_run_apart(self):
+        detail = render_detail(self.snapshot(self.with_works(self.document())), "job-a", now=self.now)
+        self.assertIn("  Job ID       00H", detail)
+        self.assertIn("  Run UUID     job-a", detail)
+        self.assertIn("  Full Job ID: 0000000a-W1", detail)
+        self.assertTrue(any(line.startswith("  Run age ") for line in detail), detail)
+        joined = "\n".join(detail)
+        self.assertNotIn("Work ID", joined)
+        self.assertNotIn("Job UUID", joined)
+        # The Run's own headline is the detail's evidence, not the Job's outcome word.
+        self.assertNotIn("REJECTED", detail[1])
+
+    def test_an_empty_run_list_beside_backlog_jobs_says_runs(self):
+        document = self.with_works(dict(self.document(), jobs=[]))
+        listed = self.listed(self.snapshot(document))
+        self.assertIn("(this snapshot reports no Runs", listed)
+        self.assertNotIn("reports no Jobs", listed)
+        self.assertIn("(this snapshot reports no Jobs", self.listed(self.snapshot(dict(self.document(), jobs=[]))))

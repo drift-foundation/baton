@@ -330,7 +330,7 @@ class HostPhases(unittest.TestCase):
         # The JOB header and its headline reason, then the Job identity before every Run fact.
         identity = next(index for index, line in enumerate(detail) if line.startswith('  Job '))
         self.assertLessEqual(identity, at + 2, detail[at:at + 4])
-        self.assertLess(identity, next(index for index, line in enumerate(detail) if line.startswith('  Job UUID')))
+        self.assertLess(identity, next(index for index, line in enumerate(detail) if line.startswith('  Run UUID')))
         flat = lambda text: ' '.join(text.split())
         self.assertIn(flat('Objective (revision 1): ' + objective), flat('\n'.join(detail)))
         frame = job_tui.frame(job_tui.State(screen=job_tui.DETAIL, job_id=run, archive=archive), snapshot, 0.0, None, 80, 60)
@@ -366,7 +366,7 @@ class HostPhases(unittest.TestCase):
         self.assertTrue(any(line.startswith('  Job ') for line in detail))
         # The fixture's ordinary Job was created without a capture, so it says so ...
         self.assertIsNone(ordinary_objective)
-        self.assertIn('  Objective unavailable (not recorded on this Work)', detail)
+        self.assertIn('  Objective unavailable (not recorded on this Job)', detail)
         # ... and with a recorded objective (joined by the Run's stage Work id) it leads the detail.
         recorded = copy.deepcopy(document)
         work = next(one for one in recorded['works'] if one['work_id'] == c.work)
@@ -379,7 +379,7 @@ class HostPhases(unittest.TestCase):
         # A Work absent from the snapshot is said, never silently omitted.
         absent = dict(copy.deepcopy(document), works=[])
         lines = job_viewer.render_detail(job_viewer.Snapshot(absent, received_at=0.0), run, now=0.0)
-        self.assertIn('  Objective unavailable (Work not in this snapshot)', lines)
+        self.assertIn('  Objective unavailable (Job not in this snapshot)', lines)
         # Closed for real: finish, close, read again.
         self.manager('finish-host-phase', '--job', run, '--phase', 'implementation', '--outcome', 'success',
                      '--evidence', 'x.diff', '--note', 'done')

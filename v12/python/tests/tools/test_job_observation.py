@@ -30,6 +30,11 @@ def document():
                                   "exchange": {"states": [{"operation": "work", "state": "dispatched"}]}}]}]}
 
 
+# S5: the TUI and viewer say "Run age"; `stack status` (tools/stack.py, owned
+# by the CLI slice S6) still says "Job age" until that slice renames it.
+AGE_LABELS = ("Job age", "Run age", "Run age")
+
+
 def views(doc):
     output = io.StringIO()
     stack._print_job_outcomes({"state": "fresh", "canonical": True, "document": doc}, output)
@@ -321,8 +326,8 @@ class Timing(unittest.TestCase):
         stage = job["stages"][0]; stage["episode"] = 0
         stage["episodes"] = [{"episode": 0, "opened_at": "2026-11-19T17:50:00Z"}]
         before = copy.deepcopy(doc)
-        for rendered in views(doc):
-            self.assertIn("Job age 1h00m", rendered)
+        for rendered, age in zip(views(doc), AGE_LABELS):
+            self.assertIn(age + " 1h00m", rendered)
             self.assertRegex(rendered, r"duration\s+unknown")
             self.assertIn("stage timeout in 1m00s", rendered)
             self.assertNotIn("provider", rendered)
@@ -333,7 +338,7 @@ class Timing(unittest.TestCase):
                  "episodes": [{"episode": 0, "opened_at": "2026-11-19T17:00:00Z", "ended_at": None}]}
         view = model.stage_timing(stage, self.job(), NOW)
         self.assertEqual(view["running"], "unknown")
-        self.assertEqual(view["timeout"], "Job timeout in 5m00s")
+        self.assertEqual(view["timeout"], "Run timeout in 5m00s")
         stage["episodes"][0]["ended_at"] = NOW
         self.assertEqual(model.stage_timing(stage, self.job(), NOW)["running"], "unknown")
 
@@ -344,7 +349,7 @@ class Timing(unittest.TestCase):
             observed = datetime.datetime.fromtimestamp(EPOCH+seconds, datetime.timezone.utc).isoformat()
             job["control"]["observed_at"] = observed
             view = model.stage_timing(stage, job, observed)
-            self.assertEqual(view["limiting"], ["Job", "stage"])
+            self.assertEqual(view["limiting"], ["Run", "stage"])
             self.assertEqual(view["remaining_seconds"], max(0,60-seconds))
             if seconds >= 60:self.assertIn("cessation unconfirmed", view["timeout"])
 
@@ -393,7 +398,7 @@ class InvocationClocks(unittest.TestCase):
     def test_expired_provider_is_not_termination_and_partial_control_stays_qualified(self):
         stage=self.stage();stage["exchange"]["invocation"]["deadline_at"]=NOW
         view=model.stage_timing(stage,self.job(),NOW);self.assertEqual(view["remaining_seconds"],0);self.assertIn("cessation unconfirmed",view["timeout"])
-        view=model.stage_timing(self.stage(),{},NOW);self.assertEqual(view["limiting"],["provider"]);self.assertFalse(view["complete"]);self.assertIn("Job/stage timing unknown",view["timeout"])
+        view=model.stage_timing(self.stage(),{},NOW);self.assertEqual(view["limiting"],["provider"]);self.assertFalse(view["complete"]);self.assertIn("Run/stage timing unknown",view["timeout"])
 
 
 class TheFailureCauseAndTimingShareOneStageLine(unittest.TestCase):
@@ -417,7 +422,7 @@ class TheFailureCauseAndTimingShareOneStageLine(unittest.TestCase):
         stage.setdefault("exchange", {}).update(fact["exchange"])
         stage["exchange"]["invocation"]["ended_at"] = "2026-11-19T17:59:45Z"
         before = copy.deepcopy(doc)
-        for rendered in views(doc):
+        for rendered, age in zip(views(doc), AGE_LABELS):
             self.assertIn("worker declared unable: the provider did not finish (provider timed out)", rendered)
             self.assertIn("verification not attempted", rendered)
             self.assertNotIn("cause unknown", rendered)
@@ -426,7 +431,7 @@ class TheFailureCauseAndTimingShareOneStageLine(unittest.TestCase):
             self.assertIn("provider ran 15s", rendered)
             self.assertNotRegex(rendered, r"running\s+15s")
             self.assertIn("timeout not applicable (stage ended)", rendered)
-            self.assertIn("Job age 1h00m", rendered)
+            self.assertIn(age + " 1h00m", rendered)
         self.assertEqual(doc, before)
 
     def test_an_unknown_declaration_and_unknown_timing_stay_two_unknowns(self):
@@ -503,13 +508,13 @@ class AnEndedInvocationIsNotARunningOne(unittest.TestCase):
         self.assertEqual(view["duration"], "running 30s")
         self.assertIsNone(view["duration_note"])
         before = copy.deepcopy(doc)
-        for rendered in views(doc):
+        for rendered, age in zip(views(doc), AGE_LABELS):
             self.assertRegex(rendered, r"running\s+30s")
             self.assertNotIn("provider ran", rendered)
             self.assertNotIn("has not ended", rendered)
             # THE PROVIDER'S OWN DEADLINE STILL LIMITS A LIVE PROCESS.
             self.assertIn("provider timeout in 30s", rendered)
-            self.assertIn("Job age 1h00m", rendered)
+            self.assertIn(age + " 1h00m", rendered)
         self.assertEqual(doc, before)
         # AND IT MOVES, because nothing has frozen it: ten seconds later on the
         # manager's own clock the figure is ten seconds larger. That is the
@@ -2151,7 +2156,7 @@ class AllPhasesCompleteShowsOnlyItsOwnVerdict(unittest.TestCase):
                 doc = self.snapshot(dict(self.VERDICT, importable=importable))
                 view = model.job_view(doc, doc["jobs"][0])
                 self.assertEqual(view["headline"], "ALL PHASES COMPLETE · REVIEW ACCEPTED")
-                self.assertIn("Job closure has not been recorded", view["headline_reason"])
+                self.assertIn("Run closure has not been recorded", view["headline_reason"])
                 status, listed, detail, tui_list, tui_detail = self.surfaces(doc)
                 for text in (status, listed, detail, tui_list, tui_detail):
                     self.assertNotIn("READY FOR INTEGRATION", text)

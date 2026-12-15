@@ -45,9 +45,9 @@ def lifecycle_problem(job):
     if "mode" not in job and "lifecycle" not in job:
         return None
     if job.get("mode") != "MANUAL" or job.get("lifecycle") not in ("open", "closed"):
-        return "the published Job mode or owner lifecycle is unknown"
+        return "the published Run mode or owner lifecycle is unknown"
     if not isinstance(job.get("stages"), list):
-        return "a MANUAL Job must publish its planned phases"
+        return "a MANUAL Run must publish its planned phases"
     return None
 
 
@@ -175,7 +175,7 @@ def decision_actions(job, phases):
                 and not stage.get("owner_start_pending") and type(job.get("cancellation")) is not dict):
             # Work 030: nothing ran, so the owner either answers (the same line
             # retries from its last frozen checkpoint) or cancels the Job.
-            add(identity, refused + "; correct the cause, then answer to retry from the line's checkpoint, or cancel the Job",
+            add(identity, refused + "; correct the cause, then answer to retry from the line's checkpoint, or cancel the Run",
                 "manager start-phase" + common + " --phase " + kind + " --operation <stable-operation-id> --body <answer>"
                 + "; manager cancel-job" + common + " --reason <reason>")
         if phase["state"] in TERMINAL_STATES:
@@ -325,7 +325,7 @@ def _job_headline(job, phases):
             return "Awaiting design approval", "Approval epoch " + str(approval['epoch']) + "; reviewed revision " + str((receipt or approval).get('design', {}).get('head', (receipt or approval).get('design', {}).get('head_object', 'unknown')))
         return "Design approved", "Pending code continuation at epoch " + str(approval['epoch'])
     if manual_open and _mapping(job.get("budget")).get("expired") is True:
-        return "BUDGET EXHAUSTED", "The Job wall budget has expired; further phase starts are refused."
+        return "BUDGET EXHAUSTED", "The Run wall budget has expired; further phase starts are refused."
     if any(phase["execution_position"] == "in progress" for phase in phases):
         return "IN PROGRESS", ""
     if any(phase["execution_position"] == "admitted" for phase in phases):
@@ -386,8 +386,8 @@ def _job_headline(job, phases):
                                            + _status_text(verdict["checkpoint_id"]) + "; record the target commit once it is integrated.")
         if verdict is not None:
             return (ALL_PHASES_COMPLETE + " · REVIEW " + verdict["disposition"].upper().replace("-", " "),
-                    "Review verdict recorded for this Job's review attempt on its candidate " + _status_text(verdict["checkpoint_id"]) + "; Job closure has not been recorded.")
-        return ALL_PHASES_COMPLETE, "No review verdict is recorded for this Job's review attempt and candidate checkpoint; Job closure has not been recorded."
+                    "Review verdict recorded for this Run's review attempt on its candidate " + _status_text(verdict["checkpoint_id"]) + "; Run closure has not been recorded.")
+        return ALL_PHASES_COMPLETE, "No review verdict is recorded for this Run's review attempt and candidate checkpoint; Run closure has not been recorded."
     if "changes-requested" in states:
         return "CHANGES REQUESTED", ""
     if "awaiting-answer" in states:
@@ -739,7 +739,7 @@ def stage_timing(stage, job, observed_at):
     stages = control.get("stages") if type(control.get("stages")) is list else []
     stage_control = next((one for one in stages if type(one) is dict and one.get("stage_id") == stage.get("stage_id")), {})
     missing = []
-    limits = [("Job", control.get("job"))]
+    limits = [("Run", control.get("job"))]
     if not held_without_timing:
         limits.append(("stage", stage_control))
         if provider != {} and invocation is not None:
@@ -878,10 +878,10 @@ def _stage_line(stage, observed_at, job=None, *, fault_sentence=None):
     held["verifier_details"] = verifier_detail_lines(stage)
     if job and job.get("mode") == "MANUAL":
         if job.get("lifecycle") == "closed" and not stage.get("selected_at"):
-            held["position"] = held["row_position"] = "never selected; Job closed"
+            held["position"] = held["row_position"] = "never selected; Run closed"
         elif state == "queued":
             if _mapping(job.get("budget")).get("expired") is True:
-                held["position"] = held["row_position"] = "admission fenced; Job wall budget exhausted"
+                held["position"] = held["row_position"] = "admission fenced; Run wall budget exhausted"
             else:
                 held["facts"].append("Selection recorded; waiting for admission" if stage.get("selected_at") else "Ready for explicit start")
         phase_cancellation = _mapping(stage.get("execution_cancellation"))
@@ -1474,9 +1474,9 @@ def _held_ending_action(stage):
         return "owner settle-attempt settles the runtime; the ending then completes with its verdict"
     if code.startswith("verdict/"):
         return ("reviewer verdict " + code.split("/", 1)[1] + " is recorded; owner decides: settle-attempt then start-phase "
-                "re-runs the phase, or cancel-job closes the Job")
+                "re-runs the phase, or cancel-job closes the Run")
     return ("owner investigates; the ending is retried each tick; settle-attempt then start-phase re-runs the phase "
-            "(admission gates still apply), or cancel-job closes the Job")
+            "(admission gates still apply), or cancel-job closes the Run")
 
 
 def held_ending(stage):
@@ -1536,7 +1536,7 @@ def deferral_lines(stage):
 def index_reason(observed):
     """A bounded one-line reason; full messages and commands stay in detail."""
     reasons = observed.get("wait_reasons", [])
-    if not reasons:
+    if not reasons or observed.get("closed_settled"):
         return ""
     text = reasons[0]
     return text if len(text) <= 48 else text[:47] + "…"
@@ -2114,7 +2114,7 @@ def job_identity_lines(document, job):
         return ["Job: none (this Run belongs to no Job); objective unavailable"]
     work = next((one for one in _rows(_mapping(document).get("works")) if one.get("work_id") == work_id), None)
     if work is None:
-        return ["Job " + _status_text(work_id), "Objective unavailable (Work not in this snapshot)"]
+        return ["Job " + _status_text(work_id), "Objective unavailable (Job not in this snapshot)"]
     head = "Job " + (_status_text(work["display_id"]) + " · " if work.get("display_id") else "") + _status_text(work.get("display_name"))
     captured = _mapping(_mapping(work.get("project_binding")).get("receipt"))
     objective = work.get("objective")
@@ -2124,9 +2124,9 @@ def job_identity_lines(document, job):
     if revision is None:
         revision = captured.get("objective_revision", work.get("revision"))
     if not isinstance(objective, str) or not objective.strip():
-        return [head, "Work: " + _status_text(work_id), "Objective unavailable (not recorded on this Work)"]
+        return [head, "Full Job ID: " + _status_text(work_id), "Objective unavailable (not recorded on this Job)"]
     first, *rest = visible_paragraphs(objective)
-    return [head, "Work: " + _status_text(work_id),
+    return [head, "Full Job ID: " + _status_text(work_id),
             "Objective (revision " + (str(revision) if type(revision) is int else "unknown") + "): " + first, *rest]
 
 
@@ -2173,8 +2173,58 @@ CLOSED_WORK_WORDS = {"satisfying": "DONE", "satisfied-elsewhere": "SATISFIED",
                      "non-satisfying": "UNSATISFIED"}
 
 
+def closed_job_word(work):
+    """S5 (OBS-J1): a closed Job's one index word from its closing outcome,
+    or None while the Job is open. Run-level history stays in detail."""
+    work = _mapping(work)
+    if work.get("status") != "closed":
+        return None
+    return CLOSED_WORK_WORDS.get(work.get("outcome"), "CLOSED")
+
+
+# Run headlines that end the Run; anything else is still moving, held or unknown.
+_ENDED_RUN_HEADLINES = (DONE, "CANCELLED", "CLOSED", NOT_INTEGRATED, "SUPERSEDED", "FAILED")
+
+
+def run_settled(job, observed):
+    """S5 review R1: True only when the Run's own headline is terminal and it
+    has no live runtime, outstanding owner decision or uncertain ending, so a
+    closed Job's bare outcome word cannot hide a Run that is still live."""
+    job, observed = _mapping(job), _mapping(observed)
+    if observed.get("headline") not in _ENDED_RUN_HEADLINES and not job.get("owner_closure"):
+        return False
+    cancellation = job.get("cancellation")
+    if cancellation is not None and _mapping(cancellation).get("shutdown") != "complete":
+        return False
+    phases = [phase for phase in _rows(observed.get("phases")) if phase.get("kind") != "host"]
+    for phase in _rows(observed.get("phases")):
+        if phase.get("kind") == "host" and phase.get("state") == "open":
+            return False
+    for phase in phases:
+        if phase.get("state") not in TERMINAL_STATES + HELD_STATES:
+            return False
+        if _mapping(phase.get("live_attempt")).get("live") or phase.get("execution_position") in ("in progress", "admitted"):
+            return False
+    return not decision_actions(job, phases)
+
+
+def closed_marks(work, job, observed):
+    """The closed-Job members a list row carries: its one word, and whether the
+    Run is settled enough for that word to stand alone."""
+    word = closed_job_word(work)
+    return {"closed_word": word, "closed_settled": bool(word) and run_settled(job, observed)}
+
+
 def index_status(record, observed):
     """Index words only; preserve full observations and explanations for detail."""
+    if observed.get("kind") != "work" and observed.get("closed_word"):
+        # S5: a closed Job's row says its outcome in one word once its Run has
+        # settled; a Run still live, held or uncertain keeps its own headline
+        # and reason after the Job's word (review R1).
+        if observed.get("closed_settled"):
+            return observed["closed_word"] + (" ARCHIVED" if record.get("archived") else ""), ""
+        words, reason = index_status(record, dict(observed, closed_word=None))
+        return observed["closed_word"] + " · " + words, reason
     if observed.get("kind") == "work" and record.get("archived"):
         # 03H: an archived Job says so, like its Runs.
         words, reason = index_status(dict(record, archived=False), observed)
@@ -2183,7 +2233,7 @@ def index_status(record, observed):
         return "PARKED", ""
     if observed.get("kind") == "work" and record.get("status") == "closed":
         # One word per closing outcome (owner, 2026-12-11), never the absent phase.
-        return CLOSED_WORK_WORDS.get(record.get("outcome"), "CLOSED"), ""
+        return closed_job_word(record), ""
     if observed.get("kind") == "work":
         return "NOMINATED" if record.get("job_id") else str(record.get("phase", "unknown")).upper(), ""
     headline = observed["headline"]
@@ -2225,7 +2275,7 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
         budget = _mapping(job.get("budget"))
         charged, limit = budget.get("charged_seconds"), budget.get("limit_seconds")
         if type(charged) is int and type(limit) is int:
-            summary += f"; Job wall budget {charged}/{limit}s charged"
+            summary += f"; Run wall budget {charged}/{limit}s charged"
         if job.get("closed_at"):
             summary += "; closed at " + _status_text(job["closed_at"])
         label = "MANUAL OPEN   " if job.get("lifecycle") == "open" else "MANUAL · "
@@ -2298,7 +2348,7 @@ def _host_phase_view(job, phase):
             + [one["kind"] + " " + one["recorded_at"] + " " + one["author"] + ": " + one["body"] for one in notes]
             + (["Finished " + finish["outcome"] + " by " + finish["actor"] + " at " + finish["recorded_at"] + ": " + finish["note"]]
                + ["Evidence: " + one for one in finish["evidence"]] if finish else [])
-            + ["Work thread " + one["thread"] + " through post " + str(one["through"]) for one in phase.get("threads", [])],
+            + ["Job thread " + one["thread"] + " through post " + str(one["through"]) for one in phase.get("threads", [])],
             "attempt_count": 0, "attempt_id": "none (host)", "episode": "none (host)", "admission": "none (host)", "live_attempt": None,
             "duration": "started " + (phase["started_at"] or "not yet"), "timeout": "no worker limit", "activity": "host",
             "operation": "host phase", "model_attribution": None, "verifier_details": [], "attempts": [],

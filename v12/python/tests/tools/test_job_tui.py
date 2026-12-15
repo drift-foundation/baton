@@ -70,6 +70,14 @@ def running_job(job_id):
          "exchange": {"states": [{"operation": "work", "state": "dispatched"}]}}]}
 
 
+def settled_run(job_id):
+    """A Run that has ended: cancellation shutdown complete, no live runtime."""
+    job = queued_job(job_id)
+    job["stages"][0]["state"] = "cancelled"
+    job["cancellation"] = {"shutdown": "complete"}
+    return job
+
+
 def document(*jobs, observed_at=NOW, schema=None):
     return {"schema": schema or stack.STATUS_SCHEMA, "canonical": True, "observed_at": observed_at,
             "incarnation": "publisher", "jobs": [copy.deepcopy(job) for job in jobs]}
@@ -520,7 +528,7 @@ class TheList(Case):
         detail = self.painted(session, rows=30, columns=160).lines
         self.assertEqual(detail[0], "job-w385263-a1 | Binding unavailable   " + view["labelled_headline"])
         self.assertEqual(detail[2].strip(), view["headline_reason"])
-        self.assertTrue(detail[3].strip().startswith(view["summary"] + " · Job age "), detail[3])
+        self.assertTrue(detail[3].strip().startswith(view["summary"] + " · Run age "), detail[3])
         body = [line.strip() for line in detail]
         implementation, review = view["phases"]
         self.assertIn("> " + implementation["role"].ljust(15) + " " + implementation["row_position"], detail)
@@ -1457,7 +1465,7 @@ class ParkedVisibility(test_connected_creation.ConnectedCreationCase):
         text = '\n'.join(session.frame(24, 200).lines)
         self.assertIn(self.captures[1]['objective'], text)
         self.assertIn(target[1], text)
-        self.assertNotIn('Job age', text)
+        self.assertNotIn('Run age', text)
         # A partial selection stays visible until the matching Job is observed.
         bind = ProjectAdmission.bind
         def interrupt(port, operands):
@@ -1666,7 +1674,7 @@ class LargeSnapshots(unittest.TestCase):
         previous = session.snapshot.document
         previous_view = session.view
         for bad, message in ((self.body + b' ', 'refusing'), (b'{', 'not readable'),
-                             (json.dumps(dict(self.doc, jobs=[None])).encode(), 'every Job')):
+                             (json.dumps(dict(self.doc, jobs=[None])).encode(), 'every Run')):
             self.path.write_bytes(bad)
             read(session)
             self.assertFalse(session.snapshot.connected)
@@ -3416,3 +3424,117 @@ class MainThreadInbox(Case):
         self.assertTrue(session.due())
         read(session)
         self.assertIn('No messages', self.text(session))
+
+
+class JobRunWording(Case):
+    """S5 (01L, owner 2026-12-15): the list names Jobs once by stable display
+    ID, a closed Job says its outcome in one word, Runs appear only in detail,
+    and a selection follows its Job across Run replacement and refresh."""
+
+    def doc(self, *runs, outcome=None, selection=None, shape=running_job):
+        from baton_v12.job_manager import project_views, work_views
+        unassigned = dict(schema=project_views.SCHEMA, state='unassigned', project_id=None)
+        done = dict(authority_uuid='authority', work_id='0000000a-W1', display_id='00H', display_name='Ship the thing',
+                    status='closed' if outcome else 'open', outcome=outcome, phase=None if outcome else 'active',
+                    job_id='run-1', project_binding=dict(unassigned),
+                    **({'run_selection': {'selected_job_id': selection}} if selection else {}))
+        parked = dict(authority_uuid='authority', work_id='0000000a-W2', display_id='00J', display_name='Later thing',
+                      status='open', phase='parked', project_binding=dict(unassigned))
+        jobs = []
+        for run_id, created in runs:
+            job = dict(shape(run_id), created_at=created)
+            job['stages'][0]['work_id'] = '0000000a-W1'
+            jobs.append(job)
+        return dict(document(*jobs), works=[done, parked],
+                    work_read=dict(schema=work_views.SCHEMA, state='available', observed_at=NOW))
+
+    def test_each_job_is_listed_once_and_runs_only_in_detail(self):
+        session = self.session(self.doc(('run-1', NOW)))
+        self.addCleanup(session.close)
+        read(session)
+        for columns in (60, 200):
+            with self.subTest(columns=columns):
+                lines = self.painted(session, columns=columns).lines
+                self.assertEqual(lines[0][:min(columns, 50)],
+                                 'Baton v12 Jobs   2 Jobs · 0 need a decision · 1 without a Run'[:min(columns, 50)])
+                body = '\n'.join(lines[3:])
+                self.assertEqual(body.count('00H'), 1, lines)
+                self.assertEqual(body.count('00J'), 1, lines)
+                self.assertNotIn('run-1', body)
+                self.assertNotIn('Work', '\n'.join(lines))
+        session.key('open')
+        detail = self.text(session, rows=40, columns=160)
+        self.assertIn('Full Job ID: 0000000a-W1', detail)
+        self.assertIn('Run UUID: run-1', detail)
+        self.assertIn('Run age ', detail)
+        self.assertNotIn('Work', detail)
+        self.assertNotIn('Job UUID', detail)
+
+    CLOSED = {"satisfying": "DONE", "satisfied-elsewhere": "SATISFIED", "cancelled": "CANCELLED",
+              "rejected": "REJECTED", "non-satisfying": "UNSATISFIED", "unheard-of": "CLOSED"}
+
+    def test_a_closed_job_with_a_settled_run_is_one_word_and_its_run_wording_stays_in_detail(self):
+        for outcome, word in self.CLOSED.items():
+            for columns in (60, 200):
+                with self.subTest(outcome=outcome, columns=columns):
+                    session = self.session(self.doc(('run-1', NOW), outcome=outcome, shape=settled_run))
+                    self.addCleanup(session.close)
+                    read(session)
+                    line = self.selected_line(session, columns=columns)
+                    self.assertTrue(line.endswith('  ' + word), line)
+                    session.key('open')
+                    # The Run's own headline remains the detail's evidence.
+                    self.assertTrue(self.painted(session, columns=200).lines[0].endswith('   CANCELLED'))
+
+    def test_a_closed_job_whose_run_is_not_settled_never_shows_the_bare_word(self):
+        # Review R1: a live, uncertain or decision-holding Run keeps its own
+        # headline after the Job's word; the decision count is unchanged.
+        def uncertain(run_id):
+            job = settled_run(run_id)
+            job['stages'] = running_job(run_id)['stages']
+            job['stages'][0]['state'] = 'cancelled'
+            return job
+        shapes = {'running': (running_job, 'PROGRESS', 0), 'uncertain runtime': (uncertain, 'CANCELLED', 0),
+                  'decision': (lambda run_id: held_job(run_id), 'DECISION', 1)}
+        for outcome, word in self.CLOSED.items():
+            for name, (shape, headline, waiting) in shapes.items():
+                for columns in (60, 200):
+                    with self.subTest(outcome=outcome, shape=name, columns=columns):
+                        session = self.session(self.doc(('run-1', NOW), outcome=outcome, shape=shape))
+                        self.addCleanup(session.close)
+                        read(session)
+                        painted = self.painted(session, columns=columns)
+                        line = painted.lines[painted.selected]
+                        self.assertIn(word + ' · ' + headline, line)
+                        self.assertFalse(line.rstrip().endswith('  ' + word), line)
+                        self.assertIn('%d need' % waiting, painted.lines[0])
+
+    def test_selection_and_search_follow_the_job_across_run_replacement(self):
+        session = self.session(self.doc(('run-1', '2026-11-26T11:00:00.000Z')))
+        self.addCleanup(session.close)
+        read(session)
+        self.assertEqual(session.state.job_id, 'run-1')
+        session.key('open')
+        # A replacement Run becomes the Job's current Run: still one row, the
+        # same Job selected, the earlier Run named only in detail.
+        self.fed.next = self.doc(('run-1', '2026-11-26T11:00:00.000Z'), ('run-2', NOW), selection='run-2')
+        read(session)
+        self.assertEqual(session.state.job_id, 'run-2')
+        self.assertIn('Run UUID: run-2', self.text(session, rows=40, columns=160))
+        self.assertIn('Earlier Runs: run-1', self.text(session, rows=40, columns=160))
+        session.key('back')
+        body = '\n'.join(self.painted(session, columns=200).lines[3:])
+        self.assertEqual(body.count('00H'), 1, body)
+        self.assertNotIn('run-', body)
+        session.key('search')
+        session.key('text:00H')
+        session.key('open')
+        self.assertEqual(job_tui.search_hits(session.view, '00H'), ['run-2'])
+        session.key('back')
+        session.key('down')
+        self.assertEqual(session.state.job_id, ('authority', '0000000a-W2'))
+        session.key('up')
+        self.assertEqual(session.state.job_id, 'run-2')
+        # Refreshing the same snapshot keeps the selection where it is.
+        read(session)
+        self.assertEqual(session.state.job_id, 'run-2')

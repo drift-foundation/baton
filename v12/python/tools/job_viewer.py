@@ -172,7 +172,7 @@ def read_snapshot(source, *, received_at, max_snapshot_bytes=MAX_SNAPSHOT_BYTES)
             _refuse("this status document is " + str(len(source)) + " bytes "
                     "and this view holds " + str(limit) + "; "
                     "refusing rather than showing an unknown subset of the "
-                    "Jobs")
+                    "Jobs and Runs")
         try:
             held = json.loads(bytes(source).decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
@@ -235,11 +235,11 @@ def _shaped(held):
     if jobs is None:
         return held
     if not isinstance(jobs, list):
-        _refuse("this document's jobs are a list; this is "
+        _refuse("this document's Runs (`jobs`) are a list; this is "
                 + type(jobs).__name__)
     for job in jobs:
         if not isinstance(job, dict):
-            _refuse("every Job in this document is a document; one is "
+            _refuse("every Run in this document is a document; one is "
                     + type(job).__name__)
         problem = job_observation.lifecycle_problem(job)
         if problem:
@@ -248,7 +248,7 @@ def _shaped(held):
         if stages is None:
             continue
         if not isinstance(stages, list):
-            _refuse("a Job's stages are a list; " + repr(job.get("job_id"))
+            _refuse("a Run's stages are a list; " + repr(job.get("job_id"))
                     + " carries " + type(stages).__name__)
         for stage in stages:
             if not isinstance(stage, dict):
@@ -283,19 +283,22 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
     if todo:
         jobs = [job for job in jobs if job.get("mode") == "MANUAL" and job.get("lifecycle") == "open"]
         if not jobs:
-            return lines + ["  No open MANUAL Jobs in this snapshot."]
+            return lines + ["  No open MANUAL Runs in this snapshot."]
     lines.append("Jobs: " + (snapshot.document or {}).get("archive_filter", "visible"))
     lines.append(work_views.availability(snapshot.document or {}))
     # The compact Work ID leads every row whose Work has one; the full
     # identities stay in the detail view. Display only, never a selector here.
     displays = {work.get('work_id'): work.get('display_id')
                 for work in (snapshot.document or {}).get('works', []) if isinstance(work, dict)}
-    for work in work_views.backlog(snapshot.document or {}):
+    backlog = work_views.backlog(snapshot.document or {})
+    for work in backlog:
         seen = work_views.view(snapshot.document, work)
         front = (seen.get('work_display') + ' ') if seen.get('work_display') else ''
-        lines.append('WORK ' + front + seen['job_name'] + ' | ' + seen['project_name'] + ' | ' + seen['team_name'] + '   ' + seen['headline'])
+        lines.append('JOB ' + front + seen['job_name'] + ' | ' + seen['project_name'] + ' | ' + seen['team_name'] + '   ' + seen['headline'])
     if not jobs:
-        lines.append(("  (no Jobs in this filter" if (snapshot.document or {}).get("project_filter") else "  (this snapshot reports no Jobs")
+        # S5: backlog rows above are Jobs too; then what is absent is any Run.
+        noun = "Runs" if backlog else "Jobs"
+        lines.append(("  (no " + noun + " in this filter" if (snapshot.document or {}).get("project_filter") else "  (this snapshot reports no " + noun)
                      + ("" if snapshot.canonical
                         else "; the manager was not read, so this is "
                              "'nobody looked' rather than 'nothing is "
@@ -303,21 +306,26 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
                      + ")")
         return lines
     observed_at = snapshot.observed_at
+    closing = {work.get('work_id'): work for work in (snapshot.document or {}).get('works', []) if isinstance(work, dict)}
     for job in jobs:
         lines.append("")
         observed = job_observation.job_view(snapshot.document, job, fault_sentence=fault_sentence, labels=project_views.labels(snapshot.document, job))
         held = next((stage.get("work_id") for stage in (job.get("stages") or ())
                      if isinstance(stage, dict)), None) or (job.get("host") or {}).get("work_id")
         front = (displays[held] + " ") if displays.get(held) else ""
+        # S5: a closed Job's row says its outcome in one word; its Run's own
+        # headline and reason stay in this row's detail lines and in --job.
+        observed = dict(observed, **job_observation.closed_marks(closing.get(held), job, observed))
+        word = observed["closed_word"]
         lines.append("JOB " + front + observed["job_name"] + " | " + observed["project_name"] + " | " + observed["team_name"]
                      + "   submission " + str(job.get("submission_id")
-                                              or UNKNOWN) + "   " + observed["labelled_headline"]
+                                              or UNKNOWN) + "   " + (word if observed["closed_settled"] else word + " · " + observed["labelled_headline"] if word else observed["labelled_headline"])
                      + (" · " + job_observation.index_reason(observed) if job_observation.index_reason(observed) else ""))
         if observed["headline_reason"]:
             lines.append("  " + observed["headline_reason"])
         if earlier.get(job.get("job_id")):
-            lines.append("  " + job_archive.earlier_line(earlier[job["job_id"]]) + " (detail: view --job RUN_UUID)")
-        lines.append("  Job age " + job_observation.job_age(job, observed_at))
+            lines.append("  " + job_archive.earlier_line(earlier[job["job_id"]]) + " (Run detail: view --job RUN_UUID)")
+        lines.append("  Run age " + job_observation.job_age(job, observed_at))
         lines.append("  " + observed["summary"])
         if job.get("control_mode"):
             lines.append("  Control: " + job["control_mode"])
@@ -409,7 +417,7 @@ def render_detail(snapshot, job_id, *, now, wall_now=None,
         # A CONNECTED SNAPSHOT THAT GENUINELY LACKS THE JOB STILL REFUSES. An
         # empty detail view for a Job that is not here reads exactly like a Job
         # that is here and idle.
-        _refuse("this snapshot holds no Job named " + repr(job_id)
+        _refuse("this snapshot holds no Run named " + repr(job_id)
                 + "; it holds "
                 + (", ".join(repr(one.get("job_id"))
                              for one in snapshot.jobs()) or "nothing"))
@@ -424,28 +432,28 @@ def render_detail(snapshot, job_id, *, now, wall_now=None,
              # 04H: the Job's identity and full objective lead the Run facts.
              *(part for line in job_observation.job_identity_lines(snapshot.document, job)
                for part in job_observation.wrapped("  " + line, 100, "    ")),
-             *(["  Work ID      " + display] if display else []),
-             "  Job UUID     " + str(job.get("job_id")),
+             *(["  Job ID       " + display] if display else []),
+             "  Run UUID     " + str(job.get("job_id")),
              "  binding      " + json.dumps(job.get("project_binding"), sort_keys=True),
              "  submission   " + str(job.get("submission_id") or UNKNOWN),
              "  input        " + str(job.get("input_digest") or UNKNOWN),
              "  policy       " + str(job.get("policy_digest") or UNKNOWN),
              "  terminal     " + str(job.get("terminal_policy") or UNKNOWN)]
     observed_at = snapshot.observed_at
-    lines.append("  Job age " + job_observation.job_age(job, observed_at))
+    lines.append("  Run age " + job_observation.job_age(job, observed_at))
     lines.append("  " + observed["summary"])
     for stage, one in zip(job.get("stages") or [], observed["phases"]):
         lines.append("")
         lines.append("  STAGE " + one["stage_id"] + "  [" + one["position"] + "]")
         lines.extend("    " + line for line in job_observation.attempt_lines(one, detail=True))
         lines.extend("    " + line for line in one["facts"])
-        rows = [("work", one["work_id"]), ("role", one["role"]),
+        rows = [("job", one["work_id"]), ("role", one["role"]),
                 ("dependencies", ", ".join(one["dependencies"]) or "none published"),
                 ("operation", one["operation"]), ("duration" if one["invocation"] else "", one["duration"])]
         if one["admission"] == "admitted":
             rows.extend([(label, one[key]) for label, key in (
                 ("episode", "episode"), ("offer", "offer_id"),
-                ("assigned to", "assignment_participant"), ("assigned work", "assignment_work"),
+                ("assigned to", "assignment_participant"), ("assigned job", "assignment_work"),
                 ("assigned gen", "assignment_generation"), ("reserved worker", "allocation_worker"),
                 ("reserved as", "allocation_participant"), ("reservation", "allocation_assignment"),
                 ("reservation state", "allocation_state"), ("lane", "allocation_lane"),
@@ -513,8 +521,8 @@ def select_artifact(snapshot, job_id, stage_id, output_name):
                     + (", ".join(repr(one.get("output_name"))
                                  for one in (stage.get("artifacts") or []))
                        or "none"))
-        _refuse("Job " + repr(job_id) + " has no stage " + repr(stage_id))
-    _refuse("this snapshot holds no Job named " + repr(job_id))
+        _refuse("Run " + repr(job_id) + " has no stage " + repr(stage_id))
+    _refuse("this snapshot holds no Run named " + repr(job_id))
 
 
 def locator_path(locator):
@@ -719,14 +727,14 @@ def main(argv=None, *, stream=sys.stdout, source=None):
     """
     parser = command_errors.ArgumentParser(
         prog="job_viewer",
-        description="Read-only view of submitted Jobs. Performs no act.")
+        description="Read-only view of Jobs and their Runs. Performs no act.")
     parser.add_argument("--status", required=source is None,
                         help="path to a status document written by "
                              "`job_manager ... status`; replayed as a file")
     view = parser.add_mutually_exclusive_group()
-    view.add_argument("--todo", action="store_true", help="list open MANUAL Jobs")
+    view.add_argument("--todo", action="store_true", help="list open MANUAL Runs")
     view.add_argument("--job", default=None,
-                        help="show one Job in detail")
+                        help="show one Run in detail, by its Run UUID")
     parser.add_argument("--interval", type=float, default=POLL_SECONDS,
                         help="seconds between bounded refreshes; finite and "
                              "greater than zero")

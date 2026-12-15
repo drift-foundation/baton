@@ -46,11 +46,11 @@ def backlog(document):
 def availability(document):
     envelope = document.get('work_read') or {}
     if envelope.get('state') != 'available':
-        return 'Backlog unavailable: ' + envelope.get('reason', 'producer supplies no Work snapshot')
-    return 'Works observed ' + str(envelope.get('observed_at', 'unknown'))
+        return 'Backlog unavailable: ' + envelope.get('reason', 'producer supplies no Job snapshot')
+    return 'Jobs observed ' + str(envelope.get('observed_at', 'unknown'))
 
 
-PARKED_HINT = 'Run cancelled; Work open: resume with `manager replace-run --job <job> --expect-run <run>` (or `start-work`), or close it with `baton-v12-stack disposition close`'
+PARKED_HINT = 'Run cancelled; Job open: resume with `manager replace-run --job <job> --expect-run <run>` (or `start-work`), or close it with `baton-v12-stack disposition close`'
 
 
 def run_cancelled(run):
@@ -74,16 +74,16 @@ def view(document, work):
     # The compact operator-facing Work ID leads the detail, before every other
     # fact; the full canonical identity stays beside it on its own line.
     display = work.get('display_id')
-    details = ['Work ID: ' + str(display or 'none (written by an earlier producer)'),
+    details = ['Job ID: ' + str(display or 'none (written by an earlier producer)'),
                'Name: ' + str(work.get('display_name')), 'Reason: ' + state,
-               'Prerequisites: ' + str(dependencies or work.get('prerequisites')), 'Authority: ' + work['authority_uuid'], 'Work: ' + work['work_id'],
+               'Prerequisites: ' + str(dependencies or work.get('prerequisites')), 'Authority: ' + work['authority_uuid'], 'Full Job ID: ' + work['work_id'],
                'Project: ' + str((work.get('project_binding') or {}).get('project_id')),
                'Team: ' + str((work.get('project_binding') or {}).get('team_id')),
                'Objective: ' + str(work.get('objective') or 'unknown'),
                'Objective revision: ' + str(work.get('objective_revision')),
                'Status: ' + str(work.get('status')), 'Phase: ' + str(work.get('phase')),
                'Association: ' + str(work.get('project_binding')), 'Nomination: ' + str(work.get('nomination')),
-               'Job: ' + str(work.get('job_id') or 'none'), 'Gate: ' + str(work.get('gate'))]
+               'Run: ' + str(work.get('job_id') or 'none'), 'Gate: ' + str(work.get('gate'))]
     if elsewhere:
         details += ["Outcome: satisfied-elsewhere", "Delivery evidence: " + str(work.get("delivery_evidence")),
                     "Rationale: " + str(work.get("rationale"))]
@@ -95,23 +95,23 @@ def validate(document):
         return
     envelope = document.get('work_read')
     if not isinstance(envelope, dict) or envelope.get('schema') != SCHEMA or envelope.get('state') not in ('available', 'unavailable'):
-        raise ValueError('unreadable Work availability')
+        raise ValueError('unreadable Job availability')
     works = document.get('works')
     if not isinstance(works, list):
-        raise ValueError('unreadable Works')
+        raise ValueError('unreadable Jobs')
     identities = set()
     for work in works:
         if not isinstance(work, dict) or any(not isinstance(work.get(key), str) for key in ('authority_uuid', 'work_id')):
-            raise ValueError('unreadable Work identity')
+            raise ValueError('unreadable Job identity')
         if identity(work) in identities:
-            raise ValueError('duplicate Work identity')
+            raise ValueError('duplicate Job identity')
         identities.add(identity(work))
         if work.get('job_id') is not None and not isinstance(work['job_id'], str):
-            raise ValueError('unreadable Work Job link')
+            raise ValueError('unreadable Job Run link')
         # Absent in snapshots an earlier producer published; when present it
         # is the compact Work ID and nothing else.
         if work.get('display_id') is not None and not isinstance(work['display_id'], str):
-            raise ValueError('unreadable Work display ID')
+            raise ValueError('unreadable Job display ID')
     project_views.validate(dict(jobs=works))
 
 

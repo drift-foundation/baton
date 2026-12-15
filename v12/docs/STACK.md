@@ -2,8 +2,21 @@
 
 W183883. Four recipes in `v12/justfile` start, stop, inspect and watch a
 persistent v12 scheduler that runs **alongside** a running v11. They share no
-service, store, configuration or port with v11, and none of them submits a Job,
+service, store, configuration or port with v11, and none of them submits a Run,
 calls a provider or touches version control.
+
+**Jobs, Runs and attempts** (01L, owner 2026-12-15). A **Job** is one durable
+backlog item with a stable display ID such as `00H`; code and stored records
+call it Work (`work_id`). A **Run** is one bounded execution of a Job, with its
+own Run UUID; code and stored records call it a Job (`job_id`, the Job store).
+An **attempt** is one admitted phase execution inside a Run. "Instance" means
+this deployment. Lists show each Job once; its Runs and attempts appear in
+detail. Commands, flags, schema names and paths below keep their current
+spelling: most `--job` operands take a Run UUID and `--work` takes a Job,
+until the CLI realignment (01L slice S6) ships the target `job …`/`run …`
+verbs of [DESIGN section 15](DESIGN.md#15-operator-surfaces-and-durable-records).
+Job archive/restore as described there is likewise target behavior until its
+slice ships; this page documents the commands installed today.
 
 **An installed deployment is standalone: its own directory is the interface.**
 Bootstrap takes two operands and builds the distribution itself; after that,
@@ -128,7 +141,7 @@ There are two, and they never meet:
   the interpreter, the dependency libraries and the frozen package resources,
   all copied there by `just bootstrap`. That is what a started deployment runs,
   which is why work can continue in this checkout — and in that virtual
-  environment — while Jobs run.
+  environment — while job runs execute.
 
 Deleting or rebuilding the virtual environment does not touch a running
 deployment; rebuilding the bundle does not change an installed one either,
@@ -211,8 +224,8 @@ can be run wherever the artifacts are available:
 ## `just bootstrap` — the deployment itself
 
 `just setup` prepares the interpreter. **This prepares the deployment**: the
-Authority this stack serves under, the Works its Jobs are bound to, the routes
-and capability grants those Works need, the external state layout, and the
+Authority this stack serves under, the Jobs its Runs are bound to, the routes
+and capability grants those Jobs need, the external state layout, and the
 stage-execution configuration document the manager composes from.
 
 ```sh
@@ -252,7 +265,7 @@ A destination is **prepared once**. An existing runtime or selector there is
 refused, never replaced; an owned path that is a link out of the destination is
 refused before anything is created; a destination inside this checkout is
 refused outright, because the whole point is that work can continue here while
-Jobs run.
+job runs execute.
 
 Two bootstraps preparing the same destination serialize on
 `<destination>/.bootstrap.lock`. **That lock coordinates bootstraps that both
@@ -346,11 +359,11 @@ clone with its own object store:
 | --- | --- | --- |
 | `integration_target` | `<destination>/repo/target.git` | where a reconciled result is imported |
 | `integration_workspace` | `<destination>/repo/workspace` | integration's own preparation area |
-| each worker's `nominated_source` | `<destination>/repo/source-<worker_id>` | what that worker's Jobs work in |
+| each worker's `nominated_source` | `<destination>/repo/source-<worker_id>` | what that worker's Runs work in |
 
 Then it **proves** them before the deployment is composed: each must identify
 itself as a repository, no two may be one repository or one directory, none may
-borrow objects from elsewhere, and the target must already hold every Job's
+borrow objects from elsewhere, and the target must already hold every Run's
 `line_declared_base` and the configured `integration_target_reference`.
 
 The source is the **installer's** business: it never appears in the
@@ -393,7 +406,7 @@ says explicitly when a workspace is not a repository yet and what that costs.
 A deployment reconciles only when `integration_target`,
 `integration_workspace` and `integration_observer` are **all three**
 configured. Those first two the bootstrap can prepare; the observer
-participant, the import reference and each Job's immutable base are yours to
+participant, the import reference and each Run's immutable base are yours to
 choose.
 
 The selector is validated before anything is derived from it: it must be read
@@ -417,7 +430,7 @@ describes it.
 It selects **nothing**. You supply one `baton.v12.stack-bootstrap/1` document
 naming this deployment's production selections; everything derivable is derived,
 and a selection that is missing is refused **by name** rather than filled in
-with a fixture. It submits no Job and executes nothing.
+with a fixture. It submits no Run and executes nothing.
 
 **Nothing durable happens until every check has passed** — the input document,
 the derived identities, the emitted configuration under the *manager's own*
@@ -443,21 +456,21 @@ that is a different thing from an explicit `false`.
 ### What it derives, so you do not name it
 
 Principals (`Authority.principal_of` — never spelled twice), this instance's
-Authority identity, each Job's Work,
+Authority identity, each Run's Job,
 the `impl`/`rview`/`integration` route handlers, the `verify`/`review`/
-`approve`/`integrate` grants in each Work's own scope, the whole layout under
+`approve`/`integrate` grants in each Job's own scope, the whole layout under
 one `state_root`, the configuration document, and the four exports below.
 
-It writes `baton.v12.stage-execution-deployment/1` only when there is one Job
+It writes `baton.v12.stage-execution-deployment/1` only when there is one Run
 **and** one worker per role, because `/1` permits exactly one worker per role;
-anything larger is `/2` with `job_bindings`. Within a binding the implementation and review Work
-IDs are **the same Work** — the review-cycle provider keys one line by one
-`(authority, work)` pair, so a deployment with two Works there could never
+anything larger is `/2` with `job_bindings`. Within a binding the implementation and review Job
+IDs are **the same Job** — the review-cycle provider keys one line by one
+`(authority, work)` pair, so a deployment with two Jobs there could never
 attach its review — which is why the input names `work_id` once.
 
-**An installation with no Jobs is `/2` with an empty `job_bindings`**, and it
-carries no global Work, declared base or canonical target at all: those are
-facts about a Job, and a document that named them beside an empty binding list
+**An installation with no Runs is `/2` with an empty `job_bindings`**, and it
+carries no global Job, declared base or canonical target at all: those are
+facts about a Run, and a document that named them beside an empty binding list
 would be two answers to "what does this serve".
 
 ### A fresh installation has zero Jobs
@@ -465,9 +478,9 @@ would be two answers to "what does this serve".
 OWNER-FRESH-INSTALL-20260916.md. Installing prepares an **instance** — the
 runtime, the empty stores, the profiles, the routes and this instance's own
 Authority identity. It does not prepare a workload. So the input document names
-**no Job**, **no Work**, **no declared base**, **no canonical target** and **no
-producer assignment**, and nothing here invents one: no placeholder Work, no
-seed Job and no grant is composed to satisfy a validator.
+**no Run**, **no Job**, **no declared base**, **no canonical target** and **no
+producer assignment**, and nothing here invents one: no placeholder Job, no
+seed Run and no grant is composed to satisfy a validator.
 
 **The Authority identity is generated, never named.** It is minted once, at
 install, and persisted at `<state_root>/authority-identity.json`; every later
@@ -501,7 +514,7 @@ two drift apart.
 
 Everything above this line is an **instance** selection: which profiles this
 deployment runs under and which participants its receipts are written as.
-Nothing above this line is about a Job.
+Nothing above this line is about a Run.
 
 **That is the whole document.** It parses, it is every required selection and
 nothing else, and a focused check reads it out of this file, installs it and
@@ -510,35 +523,35 @@ stops the checks too. Substitute your own participants, your own retention
 policy digest and your own integration instructions digest; those two digests
 are yours to choose rather than members you may omit.
 
-**No `workers`.** A worker is configured with the Job it serves: its
+**No `workers`.** A worker is configured with the Run it serves: its
 `deployment` carries a digest-sealed input manifest naming an Authority and a
-Work, so it is neither writable before the instance exists nor an instance
+Job, so it is neither writable before the instance exists nor an instance
 selection. An installation configures no execution capacity, and `just start`
 runs the real scheduler and publisher over empty stores — honest zeros from
 actual store reads, not a dummy success branch.
 
-### The Job boundary, and what it still costs
+### The Run boundary, and what it still costs
 
-A Job arrives later, as a `jobs` entry in a repeated bootstrap, and **every rule
+A Run arrives later, as a `jobs` entry in a repeated bootstrap, and **every rule
 that ever applied to one still applies**: distinct `job_id`s, a `work_id` that
-is one Work on both axes, a `source_worker_id` naming a configured
+is one Job on both axes, a `source_worker_id` naming a configured
 implementation worker, a declared base that is a commit in the target, and a
 binding that may not silently change once it is made.
 
-**A worker arrives WITH its Job, and that is not a limitation to work
+**A worker arrives WITH its Run, and that is not a limitation to work
 around.** Each worker's `deployment` is the single-worker launch document
 `v12/python/DEPLOYMENT.md` specifies, and that document carries an
 `input_manifest` which is **digest-sealed** over a `work_ref` naming an
-Authority and a **Work**. So a worker document is written against an identity
+Authority and a **Job**. So a worker document is written against an identity
 that already exists — the one this destination persisted at install — and it
-names the Work it will serve. Supplying `workers` and `jobs` together in the
+names the Job it will serve. Supplying `workers` and `jobs` together in the
 same repeated bootstrap is therefore the ordinary path, not a workaround.
 
 **An empty pool serves.** An earlier draft of this section said a manager
 cannot serve without a pool, and that is **superseded**: an instance that
 configures no execution capacity attaches no worker and runs the real
 scheduler and publisher over its own stores. What it refuses to do is pretend.
-If that instance's stores hold a Job, an active pool generation, a live stage
+If that instance's stores hold a Run, an active pool generation, a live stage
 allocation or a live control offer — work it configures nobody to serve — it
 **refuses by name, at startup and on every resume**, and expires, abandons,
 repairs and executes exactly nothing:
@@ -595,7 +608,7 @@ document … Nothing was changed.
 It then recomposes the deployment **in place**: same layout, same Authority
 identity read back from `authority-identity.json`, same `instance.json`, same
 destination `justfile`, same runtime bytes, and the same effective paths. The
-Authority, the Works and the grants it already holds are preserved, and a
+Authority, the Jobs and the grants it already holds are preserved, and a
 binding that would CHANGE is refused rather than moved.
 
 **This is a copy step, not a merge.** Nothing here reads your previous
@@ -632,18 +645,18 @@ this build, and none is implied.
 ```
 
 `native_handoff_routing` is **optional** (W385331): when a deployment will
-admit Jobs under the handoff-capable `/3` template, it names the configured
+admit Runs under the handoff-capable `/3` template, it names the configured
 review worker's participant that an implementer's question may be addressed to
 and the human owner an unresolved question escalates to — never one address for
 both, never an implementation participant. The bootstrap composes the Authority
 routing policy from it and grants that reviewer `answer-handoff` in each bound
-Work's own scope; it never travels into the execution document. Omitted, no
-routing is configured and a handoff-capable Job is refused at preparation. See
+Job's own scope; it never travels into the execution document. Omitted, no
+routing is configured and a handoff-capable Run is refused at preparation. See
 "Native handoffs" below.
 
 `jobs` is **optional** and `authority_uuid` is **refused**; the rest is the
 instance. See "A fresh installation has zero Jobs" above for the form that
-names no Job at all.
+names no Run at all.
 
 Each worker's `deployment` is the single-worker launch document
 `v12/python/DEPLOYMENT.md` specifies — its image digest, adapter identity,
@@ -658,23 +671,23 @@ never produce one is refused before anything is opened.
 
 ### Repeating it
 
-Safe, and idempotent. An Authority that already exists is reused; a Work already
+Safe, and idempotent. An Authority that already exists is reused; a Job already
 bound as the document binds it is left alone.
 
 It keeps its own record, `bootstrap.json`, beside the configuration, written in
 one shape whichever variant is emitted — so a deployment prepared as `/2` and
-repeated as `/1` is still comparable Job by Job. A binding that **changed** — a
-different Work, declared base, canonical target, producer or Authority — is
-refused, and so is a Job that simply **stops being named**: a Job that is no
-longer mentioned is not thereby unconfigured, since its Work, its grants and
+repeated as `/1` is still comparable Run by Run. A binding that **changed** — a
+different Job, declared base, canonical target, producer or Authority — is
+refused, and so is a Run that simply **stops being named**: a Run that is no
+longer mentioned is not thereby unconfigured, since its Job, its grants and
 whatever it has already produced are all still there.
 
 That record has to be **evidence**, not just a recognizable file. Its whole
 shape is validated — the Authority it names, a bindings **mapping**, and every
-binding in it carrying its Work, declared base, canonical target and producer —
+binding in it carrying its Job, declared base, canonical target and producer —
 because a record that does not say what is bound cannot say that something
 changed. An **empty** mapping is an answer, not a malformed record: an
-installation binds no Job, and "this root holds no bindings" is a thing the
+installation binds no Run, and "this root holds no bindings" is a thing the
 record has to be able to say. And the configuration beside it is read and **related to it**: a
 `deployment.json` that is missing, corrupt, or that binds anything the record
 does not, means the state here is unknown.
@@ -718,18 +731,18 @@ missing it says `just setup`, like every other recipe here.
 
 `bootstrap` refuses, by name, anything it cannot derive. The full list — image
 digest, adapter identity, profile and policy digests, credential slots and
-profile, per-Job workload material, target repository and line, workspace gid,
+profile, per-Run workload material, target repository and line, workspace gid,
 retention policy — is in
 `work/records/2026/09/finding-v12-stack-launcher/DEPLOYMENT-INPUTS-185653.md`,
 with what the accepted code actually requires for each.
 
 ### Capacity, stated rather than implied
 
-`bootstrap` reports what is **configured**: workers by role, the Jobs, each
-Job's producer, and the distinct canonical targets. Each Job binds one producer,
-one Work, one declared base and one target, and Jobs sharing a target are
+`bootstrap` reports what is **configured**: workers by role, the Runs, each
+Run's producer, and the distinct canonical targets. Each Run binds one producer,
+one Job, one declared base and one target, and Runs sharing a target are
 serialized at integration. A producer count is not a promise that arbitrary
-Jobs traverse review and integration at once.
+Runs traverse review and integration at once.
 
 ## The four operands `just start` reads, when it is run from this checkout
 
@@ -774,21 +787,21 @@ correction below, in the output of `just start` itself.
 
 Stated here so the gap is visible rather than deferred to a manual. The closed
 member list is `stage_execution`'s own (`_MEMBERS`), and **which members are
-required depends on whether this deployment binds a Job**. An installation
+required depends on whether this deployment binds a Run**. An installation
 binds none; the two shapes are named in the last column.
 
-| Member | What produces it | Instance with no Job |
+| Member | What produces it | Instance with no Run |
 | --- | --- | --- |
-| `authority_store`, `authority_uuid` | a v12 Authority store holding every configured participant, with `verify` / `review` / `approve` / `integrate` granted in the bound Work's scope, and a route handler for each worker's outgoing route | required; the grants come with the Works, so an instance that binds none holds no grant |
+| `authority_store`, `authority_uuid` | a v12 Authority store holding every configured participant, with `verify` / `review` / `approve` / `integrate` granted in the bound Job's scope, and a route handler for each worker's outgoing route | required; the grants come with the Jobs, so an instance that binds none holds no grant |
 | `integration_store`, `state_root` | created by the composition on first start; both must be absolute and **outside the checkout** | required |
 | `checkpoint_profile`, `integration_profile`, `retention_policy_digest`, `retention_disposition`, `receipt_participants`, `pool_generation`, `policy_generation` | deployment policy, digest-bound | required |
 | `workers` | one per `implementation` / `review` / `integration` role — `/1` permits exactly one each — and each a complete single-worker launch document (image, profile, participant, principal, credential slots) | **the empty list**; no execution capacity is configured |
-| `job_bindings` | one entry per bound Job, on the `/2` document | **the empty list**, which is what says "this binds nothing" |
-| `job_work_id`, `review_work_id`, `canonical_target_id`, `line_declared_base` | the Work, target and line this deployment is bound to | **absent**, and refused if present: they are facts about a Job |
+| `job_bindings` | one entry per bound Run, on the `/2` document | **the empty list**, which is what says "this binds nothing" |
+| `job_work_id`, `review_work_id`, `canonical_target_id`, `line_declared_base` | the Job, target and line this deployment is bound to | **absent**, and refused if present: they are facts about a Run |
 
 **Superseded:** an earlier version of this table said every member above was
 required of every document. It is not, and the closed schema now refuses the
-mixture — a global Work beside an empty `job_bindings` is two answers to "what
+mixture — a global Job beside an empty `job_bindings` is two answers to "what
 does this serve".
 
 Two things are worth knowing before you build one:
@@ -813,12 +826,12 @@ the selected instance, run `just --justfile ~/baton-instances/current/instance/j
 
 The promotion recipe changes only the symlink. An unattended migration also
 needs a source-side drain that survives restart. From the moment the drain is
-acknowledged, the source must keep accepting valid Work captures and Job
-requests. New Jobs stay queued until admissions resume. Jobs already admitted
+acknowledged, the source must keep accepting valid Job captures and Run
+requests. New Runs stay queued until admissions resume. Runs already admitted
 can finish their remaining phases. The
-manager must report any Job that needs an owner decision and keep the source
+manager must report any Run that needs an owner decision and keep the source
 selected while it waits. An empty worker pool between phases is insufficient
-evidence that the Jobs have finished.
+evidence that the Runs have finished.
 
 After draining, the migration can stop the source, verify that its workers
 have exited, transfer and verify the parked backlog, prerequisites, and accepted
@@ -867,7 +880,7 @@ The publisher exists because the viewer reads a **document**, and
 `start` rather than to `monitor` so that **quitting the monitor cannot stop
 scheduling** — the monitor only ever reads a file.
 
-**Starting selects no work.** No Job is submitted, and an empty configured stack
+**Starting selects no work.** No Run is submitted, and an empty configured stack
 is a valid idle state.
 
 `start` is repeatable: a second `just start` reports the processes already
@@ -997,7 +1010,7 @@ stopped.
 
 ### What counts as a readable snapshot
 
-Before anything reads Jobs or episodes out of the published document, it is
+Before anything reads Runs or episodes out of the published document, it is
 validated the way the viewer validates one: the status schema, a canonical
 observation, a readable `observed_at`, and the nested shape of jobs, stages and
 episodes. Anything else is reported `unreadable` — never walked, and never
@@ -1020,22 +1033,22 @@ signalled.
 
 ## Reading `just status`
 
-Default `status` and `tui` query the durable Job read API, including when the
+Default `status` and `tui` query the durable Job and Run read API, including when the
 manager and publisher are stopped and `status.json` is absent. They display
-recorded Jobs, retained results and decisions without starting any service or
+recorded Runs, retained results and decisions without starting any service or
 refreshing a runtime. The read time does not replace worker activity timestamps.
 An old exported snapshot never overrides newer durable facts.
 
-`status --json` exports the same Job read as JSON on demand. For an instance,
+`status --json` exports the same Job and Run read as JSON on demand. For an instance,
 `monitor` uses the same shared durable read as `status` and `tui` (W385263,
 M386429). It needs no publisher file and never shows a retained export over a
-newer durable fact; `--todo` still filters to open MANUAL Jobs. `status --snapshot`
+newer durable fact; `--todo` still filters to open MANUAL Runs. `status --snapshot`
 and `monitor --snapshot` explicitly select the periodic publisher's file for
 diagnostics/replay. A `--root` monitor and the standalone
 `job_viewer --status FILE` or `job_tui --status FILE` replay their files.
 The periodic publisher, its atomic writes, and start/readiness checks are
 unchanged. The snapshot freshness line below describes that file separately
-from the default durable Job read.
+from the default durable Job and Run read.
 
 
 ```
@@ -1062,7 +1075,7 @@ Each line distinguishes states that are easy to conflate:
 - **snapshot `absent`** vs **`stale`** — nobody has published yet, versus the
   publisher has stopped refreshing.
 - **jobs `absent` / `unreadable`** — "nobody looked" and "we looked and could
-  not tell". **Neither is reported as an empty pipeline**, because zero Jobs is
+  not tell". **Neither is reported as an empty pipeline**, because zero Runs is
   a fact and these two are not.
 
 ## Logs
@@ -1072,9 +1085,9 @@ quotes the tail of the relevant log in its own refusal; the file is the rest of
 the evidence. The publisher also writes the reason a `status` read was refused
 to its log, which is where a deployment that does not compose becomes visible.
 
-## `work` — the Work labels of this deployment's Authority
+## `work` — the Job labels of this deployment's Authority
 
-A **Work label** is one plain cross-cutting value carried by a Work: an opaque
+A **Job label** is one plain cross-cutting value carried by a Job: an opaque
 lower-case key, not a `name=value` tag, inheriting nowhere, and read by nothing
 in the scheduler. The bundled `work` subcommand is the supported surface over
 it (W29401, over W29400's authority behaviour). Every verb takes
@@ -1095,15 +1108,15 @@ A="--authority-store /srv/baton-v12/db/authority.sqlite3 --authority-uuid $UUID"
 "$S" work unlabel-work $A --participant baton.slaw --work 19b4f145-W1 \
                           --operation-id labels-2 --label release-foo
 
-# read one Work's live set and the journal that produced it
+# read one Job's live set and the journal that produced it
 "$S" work labels $A --work 19b4f145-W1
 
-# which Work carries all of one set and none of another
+# which Job carries all of one set and none of another
 "$S" work list $A --label v12
 "$S" work list $A --label v12 --without-label archived
 ```
 
-### Work prerequisite edges
+### Job prerequisite edges
 
 The instance-selected owner commands use the existing Authority prerequisite API:
 
@@ -1119,26 +1132,26 @@ Use your installed instance selector path. Generate and retain a UUIDv4 for each
 mutation before dispatch (`python3 -c 'import uuid; print(uuid.uuid4())'`).
 `--request` remains an alias for `--operation-id`. Exact retries return the
 committed receipt; changed operands under that identity refuse. Mutations
-require installed owner authentication. Cycles, unknown Works and unknown edges
-return the Authority's refusal. Additions follow the existing parked-Work rule;
+require installed owner authentication. Cycles, unknown Jobs and unknown edges
+return the Authority's refusal. Additions follow the existing parked-Job rule;
 a nominated dependent can lose an edge only through the manager's allocation fence.
 
-The read shows canonical and display Work IDs, active edge IDs, prerequisite
-phase (`state`), nominated Job and readiness `reason`, including “has no
-nominated Job”. Its `graph` also retains removed edges and their receipts.
+The read shows canonical and display Job IDs, active edge IDs, prerequisite
+phase (`state`), nominated Run and readiness `reason`, including “has no
+nominated Run”. Its `graph` also retains removed edges and their receipts.
 To release a migrated dependency such as 00P waiting on 00R, read 00P, then remove
 the returned edge ID. Removal invokes the scheduler's dependency refresh, so
 admission and status see the released gate without restarting services. Other
 unsatisfied prerequisites and admission gates still apply. This operation neither
-nominates nor launches a Job, and requires no direct store access.
+nominates nor launches a Run, and requires no direct store access.
 
-Every `--work` operand above also accepts the **compact operator-facing Work
-ID** the Work was assigned at capture (shown first in the TUI and in `work
+Every `--work` operand above also accepts the **compact operator-facing Job
+ID** the Job was assigned at capture (shown first in the TUI and in `work
 list`'s `display` member), e.g. `--work W1846`. It resolves by exact match to
 the one full canonical identity; receipts and journals always carry the full
 identity, so retries converge whichever spelling they used.
 
-The Work's own discussion and tags use the same reference through the
+The Job's own discussion and tags use the same reference through the
 instance-selected verbs (`--instance`, installed owner authentication for
 mutations; no verb here nominates or schedules anything):
 
@@ -1153,8 +1166,8 @@ mutations; no verb here nominates or schedules anything):
 ```
 
 A tag is `key=value` -- the one place that spelling is taken apart; a label
-stays one opaque key. Threads, posts, tags and labels belong to the Work from
-capture and stay readable under the same Work ID through nomination,
+stays one opaque key. Threads, posts, tags and labels belong to the Job from
+capture and stay readable under the same Job ID through nomination,
 execution, completion and archive, without being copied or reattached.
 
 **What the operands mean, and what they refuse.**
@@ -1169,18 +1182,18 @@ execution, completion and archive, without being copied or reattached.
   two things meant two things.
 - On `list`, repeated `--label` is **all-of** and repeated `--without-label`
   is **none-of**, and the two compose. Repeated operands never mean OR. An
-  empty filter is every Work. Requiring and excluding one label is refused.
+  empty filter is every Job. Requiring and excluding one label is refused.
 - `--participant` and **no `--actor`**: the session is minted for that
   participant and the authority takes the decision's principal from the
-  binding. The act needs the `manage-work-labels` capability **in the Work's
-  own scope**; holding the Work, handling its route or being its claimant
+  binding. The act needs the `manage-work-labels` capability **in the Job's
+  own scope**; holding the Job, handling its route or being its claimant
   authorizes nothing.
 - `--operation-id` is the operator's one handle on the whole request. An exact
   retry replays and prints the same bytes — after an intervening change or a
   revoked grant too, because the answer is the committed result of the
   request's own acts: its `labels` member is the set the request's last act
-  left, as committed, never a fresh read. What the Work carries *now* is
-  `work labels`'s answer. The same identity with a different verb, Work,
+  left, as committed, never a fresh read. What the Job carries *now* is
+  `work labels`'s answer. The same identity with a different verb, Job,
   participant or label set is refused, and nothing is done.
 - Repeated labels are **separate authority acts** under identities derived
   from that one, performed in sorted order. A request refused part-way — at
@@ -1189,15 +1202,15 @@ execution, completion and archive, without being copied or reattached.
   labels` shows what landed. An exact retry under the same identity replays
   the completed acts and performs the rest, so repairing what the refusal
   names and repeating the request finishes it with no second effect.
-- A label a Work already carries (or a removal of one it does not) **succeeds**
+- A label a Job already carries (or a removal of one it does not) **succeeds**
   and reports `changed: false`. That is agreement, not a conflict, and it
   writes no event.
-- Labels are permitted **whatever the Work's phase, and after it is closed**:
+- Labels are permitted **whatever the Job's phase, and after it is closed**:
   a label change is archive metadata and reopens, reschedules and
   re-authorizes nothing.
 
 **Not these labels.** v11's `baton label` / `baton unlabel` bind a *thread* to
-a Work — a relation between two records — which is why the verbs here are
+a Job — a relation between two records — which is why the verbs here are
 spelled `label-work` and `unlabel-work`. The Worker Manager's own `labels` are
 OCI runtime labels, the container execution identity a runtime is discovered
 and fenced by. Neither is reachable from this subcommand.
@@ -1205,12 +1218,12 @@ and fenced by. Neither is reachable from this subcommand.
 ### `manager create` on a running instance
 
 The same `manager create` command works whether the instance's manager is
-stopped or serving. Do not stop the stack to submit a Job.
+stopped or serving. Do not stop the stack to submit a Run.
 
 While a manager serves, it is the instance's only owner, so the command does not
-create the Job itself. It records the request in the Job Store and the serving
+create the Run itself. It records the request in the Run Store and the serving
 manager performs the creation, normally within a second or two, and then serves
-the Job without restarting. The command prints the same creation answer either
+the Run without restarting. The command prints the same creation answer either
 way.
 
 - By default the command waits up to 30 seconds for the manager's answer
@@ -1221,29 +1234,29 @@ way.
   command again to read the status.
 - `--no-wait` returns as soon as the request is recorded, with the same pending
   document and exit 0.
-- Repeating a request never creates a second Job or Work. Once the Job exists,
+- Repeating a request never creates a second Run or Job. Once the Run exists,
   the repeat prints the recorded creation answer.
 - If the manager refuses the request (for example no configured worker can serve
   it), the command reports the manager's reason and exits non-zero. Fix what is
   named and run the same command again; the request is queued again.
-- A request reserves its Job identity the moment it is recorded, whether the
+- A request reserves its Run identity the moment it is recorded, whether the
   manager is serving or stopped. The same task name with a different statement,
   scope, acceptance or template is then refused as a different creation, even if
   the first request is still pending or a manager stopped before answering it.
-  Running the first request's command again creates that one Job. Use another
+  Running the first request's command again creates that one Run. Use another
   `--task` or `--job-id` for the different one.
 - `--no-wait` always reports the recorded request as pending (exit 0) when a
   manager is serving; it does not check whether the manager has answered yet.
 
-Every ordinary Job is created under **its own Work**, named from the instance's
-Authority and the Job identity. Two Jobs on one instance never share a Work.
+Every ordinary Run is created under **its own Job**, named from the instance's
+Authority and the Run identity. Two Runs on one instance never share a Job.
 `binding.job_work_id` in the answer names it.
 
-### `manager create --label` — a Work's create-time labels
+### `manager create --label` — a Job's create-time labels
 
 `manager create` takes the same repeatable `--label`, and it applies **only
-when that creation makes the Work**, in the act that makes it — so a reader
-never sees the Work for an instant without the labels it was created with.
+when that creation makes the Job**, in the act that makes it — so a reader
+never sees the Job for an instant without the labels it was created with.
 
 ```sh
 "$S" manager --store … --incarnation … --authority-uuid $UUID create … \
@@ -1251,61 +1264,61 @@ never sees the Work for an instant without the labels it was created with.
 ```
 
 The labels are part of the caller's intent, so an exact retry replays the
-creation and a second request under the same Job identity naming other labels
+creation and a second request under the same Run identity naming other labels
 is refused as the different creation it is.
 
-Every ordinary Job now has its own Work, so a first creation always makes it and
-its labels apply. The rule below still governs a Job identity whose Work exists
-already, such as one created before per-Job Works.
+Every ordinary Run now has its own Job, so a first creation always makes it and
+its labels apply. The rule below still governs a Run identity whose Job exists
+already, such as one created before per-Run Jobs.
 
-If the Job's Work **already exists**, a creation that states
-labels is **refused by name** — whether the Work carries none of them, some,
+If the Run's Job **already exists**, a creation that states
+labels is **refused by name** — whether the Job carries none of them, some,
 all of them or more — and the refusal says to use `work label-work` instead
-and then to repeat the creation without `--label`: that Work is shared by
-every Job bound to it, and a creation neither relabels Work it did not make
+and then to repeat the creation without `--label`: that Job is shared by
+every Run bound to it, and a creation neither relabels Job it did not make
 nor reports labels it did not apply. The refusal reserves nothing, so the same
-Job identity stays free for the creation the guidance names. The one creation
-that reuses an existing Work *with* labels is the creation that minted it: the
-Work's creation record names the minting act, so a creation interrupted after
-it made the Work (at its binding, say) is finished by running the same request
+Run identity stays free for the creation the guidance names. The one creation
+that reuses an existing Job *with* labels is the creation that minted it: the
+Job's creation record names the minting act, so a creation interrupted after
+it made the Job (at its binding, say) is finished by running the same request
 again, exactly as its refusal promises. A creation that states no `--label`
 behaves exactly as it did before this option existed.
 
 The minting act's operation identity is `template_job.create.work:` followed
 by the canonical digest of `{"job_id": …, "work_id": …}` — 96 characters of
-the Authority's opaque grammar for *every* Job id, so a Job id of any length
+the Authority's opaque grammar for *every* Run id, so a Run id of any length
 or spelling mints exactly as it did before labels existed, and a reader holding
-the Job id can recompute which creation made the Work.
+the Run id can recompute which creation made the Job.
 
 Past the reservation there are three distinct answers, and each refusal says
 which it is and what actually works next:
 
-- the creation's own minted Work still carrying exactly what it minted: the
+- the creation's own minted Job still carrying exactly what it minted: the
   interrupted creation finishes;
-- the creation's own minted Work relabelled since by an authorized act: the
+- the creation's own minted Job relabelled since by an authorized act: the
   refusal says so, names the minted and the carried sets and the exact acts
   that restore the minted set — the `work unlabel-work` of the extra labels
   first, then the `work label-work` of the missing ones, in that order
-  because a Work holds at most 32 labels and the Authority refuses an
+  because a Job holds at most 32 labels and the Authority refuses an
   addition at that limit until a label is removed — after which the same
-  request finishes; or create under a new Job identity without `--label`.
+  request finishes; or create under a new Run identity without `--label`.
   Repeating without `--label` under the *reserved* identity is a different
   intent and collides, as it must;
-- Work another act made, found only after this creation reserved (it appeared
+- Job another act made, found only after this creation reserved (it appeared
   between the pre-reservation check and the authorization): the reservation
-  exists and cannot complete, the refusal names the Work's recorded minting
-  operation, and a **new Job identity** without `--label` is required. It never
+  exists and cannot complete, the refusal names the Job's recorded minting
+  operation, and a **new Run identity** without `--label` is required. It never
   claims that nothing was reserved.
 
 ## Native handoffs — a question is not a candidate
 
-W385331, first slice. A Job admitted under the handoff-capable template
+W385331, first slice. A Run admitted under the handoff-capable template
 `baton.v12.job-template.implementation-review/3` (bound to the descriptor
 `baton.v12.development-role-contract.native-handoff/1`) lets an implementer
 stop at a **clarification request** or a within-scope **finding request**
 instead of submitting, and lets the configured reviewer answer it in its own
 invocation, after which the SAME admitted task resumes on the exact retained
-checkpoint with no human relay. Nothing about `/1` or `/2` changes: a Job
+checkpoint with no human relay. Nothing about `/1` or `/2` changes: a Run
 resolved against either has no handoff branch at all, its workers are delivered
 nothing new, and every ending reads exactly as it did.
 
@@ -1327,7 +1340,7 @@ publication. A request is committed to the Authority under the live producer
 assignment (`request_handoff`; author, generation and claim event are the
 binding's, never the worker's), addressed only to the configured reviewer; the
 checkpoint is then frozen and the claimed head is cross-bound against it; the
-Job store journals the yield (`native.yield`); the route moves to the reviewer
+Run store journals the yield (`native.yield`); the route moves to the reviewer
 while the gate still holds. The implementation stage projects `awaiting-answer`
 — not `completed`, not `exceptional`, not a verdict — and its dependent review
 stage's gate opens for a RESPONSE only. Undeclared, mixed, missing or foreign
@@ -1336,7 +1349,7 @@ to legacy success.
 
 **What an attempt is told.** The deployment publishes one read-only
 `handoff.json` beside `task.json` (`baton.native-handoff-context/1`) whenever
-the Job's template has a handoff branch: a fresh implementer learns the
+the Run's template has a handoff branch: a fresh implementer learns the
 configured recipient; a reviewer over a yielded checkpoint learns the pending
 request and the checkpoint it is about; a resumed implementer learns the exact
 question it stopped at, the exact reply, and **the exact continuation note its
@@ -1356,14 +1369,14 @@ verification, review, approval or integration receipt, and the review stage
 projects `answered` rather than `completed`, so the integration's gate stays
 shut. Before any reply commits, the host binds it to the review attempt's fixed
 assignment and to the exact pending request that attempt was delivered — same
-Work, same Job, same addressee, same request identity, digest and checkpoint —
-and the Authority binds the Work and Job again under its own rules; a response
-from an invocation that was asked nothing, or citing another Work's or Job's
+Job, same Run, same addressee, same request identity, digest and checkpoint —
+and the Authority binds the Job and Run again under its own rules; a response
+from an invocation that was asked nothing, or citing another Job's or Run's
 request however the same reviewer is granted there, is refused with nothing
 committed. An `answer` is committed as the one reply to the exact pending
 request (by identity and by digest), earns a recorded `continuation` effect,
 holds the line for one continuation writer, and `advance_continuation` opens
-fresh episodes for both stages under the Job's own continuation allowance —
+fresh episodes for both stages under the Run's own continuation allowance —
 spending no correction round and moving no deadline. An exact retry of a
 committed continuation — a crashed ending's re-entry, a deferred conclude — is
 answered with the same receipt from the original yield, spends nothing and
@@ -1380,11 +1393,11 @@ manifest declares exactly the `/3` role contract's own output descriptors —
 type, media and limits, none required — and whose role-instructions identity
 names `/3`. A worker composed without the selection (the default, `/1`, byte
 for byte what the verb has always written: `proposal` alone) cannot be given a
-`/3` Job: `manager create --template …/3` holds every configured lane's
-declarations to the selected contract BEFORE the reservation, the Work and the
+`/3` Run: `manager create --template …/3` holds every configured lane's
+declarations to the selected contract BEFORE the reservation, the Job and the
 binding, and refuses with nothing durable left behind; the deployment holds the
 same compatibility again when it selects a worker for a `/3` stage. `/1` and
-`/2` Jobs ask nothing new. A template this build does not carry is refused by
+`/2` Runs ask nothing new. A template this build does not carry is refused by
 name before anything is written.
 
 **100 MiB proposals.** Select `baton.v12.job-template.implementation-review/4`
@@ -1395,9 +1408,9 @@ It preserves `/3`'s workflow and increases only the proposal output's total byte
 limit to 104857600. Other outputs retain their 1048576-byte limits; the
 100-entry ceiling, allowed media types and forbidden-link policy are unchanged.
 Both worker publication and manager custody enforce the declared limit. A `/3`
-worker cannot serve a `/4` Job; compose both implementation and review workers
-for the selected revision. Defaults and previously admitted Jobs do not change.
-This selection does not retry or repair publication of an already failed Job.
+worker cannot serve a `/4` Run; compose both implementation and review workers
+for the selected revision. Defaults and previously admitted Runs do not change.
+This selection does not retry or repair publication of an already failed Run.
 
 **Configuration.** The bootstrap input selects the routing once, as the
 optional object `native_handoff_routing` with `reviewer` (a configured review
@@ -1410,11 +1423,11 @@ address is refused with no effect and a refused repeat leaves the installed
 selection unchanged; `just
 bootstrap` composes the Authority policy `native_handoff_routing`
 (`baton.native-handoff-routing/1`) from it and grants the reviewer
-`answer-handoff` in each bound Work's own scope, exactly as it grants the
+`answer-handoff` in each bound Job's own scope, exactly as it grants the
 receipt actors theirs — and grants it no `review`. The selection never travels
 into the execution document. The control profile `native-handoff/1` carries
 every ceiling of `documentation/1`, zero correction rounds and ONE resolved
-continuation. A handoff-capable Job in a deployment with no routing is refused
+continuation. A handoff-capable Run in a deployment with no routing is refused
 at preparation, before a provider turn is spent. The worker image must carry
 this revision's adapter; an older image refuses a declared `handoff` output
 by name. Authority schema version 7 adds `work_message` and
@@ -1434,7 +1447,7 @@ does not touch v11 services, stores or configuration.
 
 ### Upgrade a configured worker image
 
-Stop the instance and wait for its attempts to settle. An open Job can stay on
+Stop the instance and wait for its attempts to settle. An open Run can stay on
 the instance. Select the existing implementation or review worker by its pool
 ID, the immutable engine IDs of its current and replacement images, the exact
 CLI version, and the replacement image's matching v12 source directory.
@@ -1548,7 +1561,7 @@ The command records `upgrade.json`, drains new admissions (or retains an existin
 drain), waits for positive cessation of all attempts, stops the stack, takes a
 snapshot, prepares and verifies required forward store conversions, cuts them
 over, runs `upgrade-runtime` with the worker image selection, starts the stack,
-and verifies unchanged Job/Work/Run identity sets and counts and the new runtime
+and verifies unchanged Job and Run identity sets (wire `work_id` and `job_id`) and counts and the new runtime
 identity. The existing runtime/image owner publishes the pool generation once;
 the wrapper never bumps it a second time. Credential registry permissions remain
 unchanged. Image qualification uses the existing engine
@@ -1604,13 +1617,13 @@ whose profiles differ therefore never share a name, and two identical ones
 share one name and one digest.
 
 **Remove.** Drop the worker from the copy of `install-inputs.json` and raise
-`pool_generation`. To stop new Jobs reaching it first, `manager close-worker
-<worker-id> --instance … --operation-id … --reason …`. W02X: only LIVE Jobs
-pin a worker. A Job that is done, closed or declined (as its Job store records
+`pool_generation`. To stop new Runs reaching it first, `manager close-worker
+<worker-id> --instance … --operation-id … --reason …`. W02X: only LIVE Runs
+pin a worker. A Run that is done, closed or declined (as its Run store records
 it) keeps its binding and history, still naming the removed worker as its
 `source_worker_id`, and status, the viewer and archive/restore still render it;
-it no longer blocks the removal. An implementation worker that a live Job names
-as its producer stays configured until that Job is terminal.
+it no longer blocks the removal. An implementation worker that a live Run names
+as its producer stays configured until that Run is terminal.
 
 **Recompose.** Replacing a worker's document under the same `worker_id` with a
 different runtime profile (for example new resource bounds) is a pool change
@@ -1627,7 +1640,7 @@ just stop                                     # from the destination
 just start                                    # from the destination
 ```
 
-`pool check` is read-only and opens the control and Job stores with read-only
+`pool check` is read-only and opens the control and Run stores with read-only
 handles. It refuses, naming the worker, when:
 
 - a worker's runtime profile name is already certified in this instance under
@@ -1635,12 +1648,12 @@ handles. It refuses, naming the worker, when:
   `profile.certify:runtime:<name> is already recorded with a different kind or
   signature`). Recompose that worker with this build's `pool compose-worker`;
 - two configured workers name one profile name with two digests;
-- a removed worker is still pinned: it holds a Job role binding of a Job that is
+- a removed worker is still pinned: it holds a Run role binding of a Run that is
   not done, closed or declined, or an unreleased stage allocation. The refusal
-  lists `<job-id>/<role>` and `stage <id>`. Wait for those Jobs to settle, or
+  lists `<job-id>/<role>` and `stage <id>`. Wait for those Runs to settle, or
   reassign the role, and check again;
-- a removed implementation worker is the producer of a Job that is not
-  terminal (`job '<id>' names the producer '<worker>' … and the Job is not
+- a removed implementation worker is the producer of a Run that is not
+  terminal (`job '<id>' names the producer '<worker>' … and the Run is not
   terminal`);
 - a recomposed worker's live role binding or unreleased allocation still needs
   its old runtime profile (`worker '<id>' cannot be recomposed …`), the rule the
@@ -1648,7 +1661,7 @@ handles. It refuses, naming the worker, when:
 
 The repeat `bootstrap` runs the same check before it creates a root, clones a
 source or writes a configuration, so a refused change changes nothing. The
-manager also refuses at start a configuration in which a live Job's producer is
+manager also refuses at start a configuration in which a live Run's producer is
 not configured.
 
 ### Recover an answered implementation whose runtime is gone
@@ -1676,10 +1689,20 @@ Repeat `--supersedes` for multiple earlier rulings. The thread read lists their 
 
 An answered `unable` attempt can retain an attribution hold after its provider
 failed. This is failed evidence, not a candidate or review verdict. Inspect the
-exact Job, phase and attempt in status before choosing either path below. Use
+exact Run, phase and attempt in status before choosing either path below. Use
 the installed executable and instance selector for that deployment.
 
-To abandon the Job, the existing owner cancellation is sufficient:
+Recovery happens at three levels. Retrying an **attempt** (settle it, then
+start the phase again) stays inside the same Run. Ending a **Run** (owner
+cancellation, below) leaves its Job open, listed as PARKED; it
+neither closes the Job nor marks it done. A **replacement Run** for the same
+Job, with the same objective and acceptance, is requested with
+`manager replace-run --instance … --job <Job ID> --expect-run <Run UUID>
+--request-id <fresh UUID> --reason …` (here `--job` names the Job);
+the Job keeps its display ID, name and history, and the earlier Run stays
+listed in the Job's detail. Closing the Job is a separate owner disposition.
+
+To abandon the Run, the existing owner cancellation is sufficient:
 
 ```sh
 baton-v12-stack manager cancel-job --instance /absolute/instance.json --job JOB --reason 'abandon failed attempt'
@@ -1695,7 +1718,7 @@ to resolve the historical unable attribution hold. Dependent admission cannot
 mistake this cancellation for a successful implementation or accepted review.
 
 To retry a failed review, first settle its exact stopped execution, then explicitly
-start the review again on the same Job:
+start the review again on the same Run:
 
 ```sh
 baton-v12-stack manager settle-attempt --instance /absolute/instance.json --job JOB --phase review --attempt ATTEMPT --operation settle-review-1
@@ -1706,7 +1729,7 @@ Settlement requires an exited or absent exact runtime; it does not stop a runnin
 provider. It preserves the unable result and attribution failure and releases
 execution capacity. It does not retry or accept the review. `start-phase` creates
 one fresh attempt on the retained candidate with the configured independent
-reviewer. It preserves prior rounds, verdicts and the Job's clocks. Existing
+reviewer. It preserves prior rounds, verdicts and the Run's clocks. Existing
 cancellation, deadline, final-disposition, provider and writer-safety gates still
 apply. Reuse the same operation and operands after a lost reply: both owner
 operations replay safely. No new recovery verb or field deployment is required.

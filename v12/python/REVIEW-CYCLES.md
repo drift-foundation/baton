@@ -58,7 +58,7 @@ After the owning driver finishes, the original participant calls the Authority
 session's `route_fenced` with `expect`, `operation_id`, `fence_operation_id`,
 `from_route` and `to_route`. The source route must match that generation's
 committed claim authorization. The named cancellation must have committed for
-the exact original v12 assignment, and the Work must remain open and unclaimed
+the exact original v12 assignment, and the Job must remain open and unclaimed
 at that generation, on its original route, with its original runtime-quiescence
 gate and `block` phase intact. The act changes only the route and atomically
 records the assignment, cancellation operation, routes, phase and gate.
@@ -70,7 +70,7 @@ local ending acknowledgement. Neither role can claim through the gate; after
 discharge, the next claim must be authorized for the new route. Cancellation
 and ordinary live-assignment `pass_work` retain their existing behavior.
 
-An exact retry replays the committed receipt before checking current Work
+An exact retry replays the committed receipt before checking current Job
 eligibility, including after later movement; changing operands under the same
 operation identity refuses. A fresh operation cannot route a later generation
 or treat an already moved route as the original claim route. On a lost answer,
@@ -84,7 +84,7 @@ The consumer uses existing route operands: `review_route` selects the configured
 next role, while a changes-requested handoff uses the producer attempt's unique
 correlated committed `work_route` from `claimed_offers_for`. This introduces no
 configuration schema or generalized historical routing capability. Consumer
-wiring and the ordinary one-Job lifecycle proof require separate acceptance.
+wiring and the ordinary one-Run lifecycle proof require separate acceptance.
 
 ## Deployment wiring
 
@@ -97,13 +97,13 @@ account name. Use a distinct participant/principal, worker identity and credenti
 reference from the producer. Composition derives the `codex-fresh-review`
 runtime profile and uses `codex_entry.py`, the shared worker instructions and
 the ordinary review-report protocol. Fresh review does not support provider
-context reuse. No existing deployment or Job selection is changed by enabling
+context reuse. No existing deployment or Run selection is changed by enabling
 this capability in source.
 
-The admitted Job's exact review profile remains mandatory. A Job explicitly bound
+The admitted Run's exact review profile remains mandatory. A Run explicitly bound
 to Claude review waits for compatible Claude capacity; a free Codex subscription
 does not supply provider diversity for a Codex producer. The pool's derived
-`separation_class` describes its membership, not a per-Job permission to reroute.
+`separation_class` describes its membership, not a per-Run permission to reroute.
 Select the appropriate reviewer before admission. Existing admitted bindings
 cannot be silently changed to gain capacity.
 
@@ -121,7 +121,7 @@ with synthetic engine observations and provider output. It reserves Claude
 capacity through the scheduler, then demonstrates two Codex launches/turns and
 one exact-checkpoint verdict, or a waiting Claude-bound review. This is not an
 observed running Claude provider. `InstalledCodexReviewer` in
-`test_creation_while_serving` exercises installer/composer selection with no Job
+`test_creation_while_serving` exercises installer/composer selection with no Run
 launch. The Codex selection and attribution tests cover capability and evidence
 refusals. These simulations do not qualify credentials, authentication, a deployed
 image, Docker confinement or live model behavior. Deployment must separately

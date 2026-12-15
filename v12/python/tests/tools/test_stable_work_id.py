@@ -230,7 +230,7 @@ class TheCompactIdLeadsEveryPresentation(StableWorkIdCase):
             session.key("down")
         self.assert_detail_header(session, title)
         session.key("open")
-        self.assertIn("Work ID: " + self.compact, "\n".join(session.frame(24, 200).lines))
+        self.assertIn("Job ID: " + self.compact, "\n".join(session.frame(24, 200).lines))
         session.key("back")
 
         # Real nomination keeps the existing Work reference when opening its
@@ -259,12 +259,13 @@ class TheCompactIdLeadsEveryPresentation(StableWorkIdCase):
             self.assert_detail_header(archived_session, title)
         snapshot = job_viewer.read_snapshot(dict(archived, archive_filter="all"), received_at=1000.0)
         lines = job_viewer.render_list(snapshot, now=1000.0)
-        said = next(one for one in lines if one.startswith("JOB "))
+        # S5: backlog rows are Jobs too ("JOB "), so find this Job's own row.
+        said = next((one for one in lines if one.startswith("JOB " + self.compact + " ")), "\n".join(lines))
         self.assertTrue(said.startswith("JOB " + self.compact + " "), said)
         self.assertIn("ARCHIVED", said)
         detail = "\n".join(job_viewer.render_detail(snapshot, self.job, now=1000.0))
-        self.assertIn("Work ID      " + self.compact, detail)
-        self.assertIn("Job UUID     " + self.job, detail)
+        self.assertIn("Job ID       " + self.compact, detail)
+        self.assertIn("Run UUID     " + self.job, detail)
 
     def test_filters_duplicates_and_an_earlier_producers_snapshot(self):
         doc = self.snapshot_document()
@@ -289,7 +290,7 @@ class TheCompactIdLeadsEveryPresentation(StableWorkIdCase):
         painted = session.frame(24, 160)
         self.assertTrue(painted.lines[painted.selected].startswith("> " + "".ljust(3) + " " + self.captures[1]["display_name"]))
         session.key("open")
-        self.assertIn("Work ID: none (written by an earlier producer)",
+        self.assertIn("Job ID: none (written by an earlier producer)",
                       "\n".join(session.frame(24, 200).lines))
 
 

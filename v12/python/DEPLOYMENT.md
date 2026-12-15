@@ -1,11 +1,18 @@
 # Deploying the v12 Worker Manager
 
+Terminology (01L, owner 2026-12-15): a **Job** is the durable backlog item
+(code and wire: Work, `work_id`); a **Run** is one execution of a Job (code and
+wire: Job, `job_id`, the Job store and the Job Manager); an **attempt** is one
+admitted phase execution inside a Run. "Instance" means the deployment.
+Commands, flags, schema names and file paths below keep their current spelling
+until the CLI slice (S6) renames them.
+
 ## Running the persistent manager with one implementation worker
 
 W76207 supplies the first production operations factory for the persistent Job
 Manager: `tools.single_worker:factory`. It is intentionally one worker, one
-implementation Work, one profile and one image. Worker selection, capacity,
-review and integration belong to later Work and are not hidden defaults here.
+implementation Job, one profile and one image. Worker selection, capacity,
+review and integration belong to later Jobs and are not hidden defaults here.
 
 ## Attaching a concurrent worker pool
 
@@ -94,7 +101,7 @@ The configuration is one JSON object with schema
 | `authority_store`, `authority_uuid` | Absolute Authority store path and its exact 32-character UUID |
 | `participant`, `principal` | The one endpoint and the principal Authority resolves it to |
 | `profile_name`, `profile_digest` | The one certified implementation runtime profile |
-| `policy_digest` | The Job and input manifest's exact policy digest |
+| `policy_digest` | The Run and input manifest's exact policy digest |
 | `adapter_name`, `adapter_digest` | The deployment's fixed OCI adapter identity |
 | `engine`, `image_digest`, `network` | `docker`, an immutable image digest, and the approved network name |
 | `workspace_storage`, `workspace_group` | Absolute persistent storage and the provisioned non-authority gid described below |
@@ -114,7 +121,7 @@ member to a closed, version-named document is a new contract rather than a
 compatible reading of the old one. `/2` added the frozen task, without which
 the certified worker refuses its input root before doing any provider work.
 `/3` adds the three members the ending needs — a deployment that could freeze,
-collect and retain a result without saying where the Work goes would be
+collect and retain a result without saying where the Job goes would be
 choosing a destination nobody named. `/4` (W71917) replaces `input_source`
 with `nominated_source` and adds `workspace_capacity`.
 
@@ -133,7 +140,7 @@ the complete input manifest, relates its Authority, assignment contract,
 policy, profile and image to the configured values, validates the nominated
 source and the declared workspace capacity, validates the credential mapping and
 OCI posture, opens Authority against the expected UUID, and proves the
-configured participant resolves to the configured principal and Work.
+configured participant resolves to the configured principal and Job.
 
 It no longer measures the source. `/3` walked the whole nominated tree here
 with `workspaces.directory_manifest` and compared the result against the
@@ -289,7 +296,7 @@ test or embedding may inject a credential-provider capability through the
 Python construction seam; that seam is why the schema accepts `null`, but the
 public `module:factory` deployment does not.
 
-Submit a Job document once, then start the service. The Job and control stores,
+Submit a Run document once, then start the service. The Job and control stores,
 all three homes, source, config and Authority store are outside the checkout.
 Use a fresh incarnation value for every manager process start:
 
@@ -425,7 +432,7 @@ a fail-closed deployment error with no partial control-store configuration.
 
 Existing episodes are never renamed. Migration preserves every recorded offer,
 attempt, receipt and operation byte, because Worker Manager journal keys and
-Job receipts already reference those strings; the namespace decides what a
+Run receipts already reference those strings; the namespace decides what a
 *new* episode is called. An already-recorded unnamespaced episode can still
 meet a retained container from another Authority and will still fail closed, so
 production acceptance of this correction uses fresh Job and control stores
@@ -461,7 +468,7 @@ engine which runtime carries this attempt's whole label set and attaches the
 one it identifies, so what is left running is named in its own records for an
 operator to end. Nothing is stopped from here: every operation that stops a
 runtime is fenced at the Authority first, and this deployment holds no
-authority to fence the Work it is executing.
+authority to fence the Job it is executing.
 
 **The naming and the ending are one act.** The engine is asked before anything
 is written, and the attachment its answer implies is committed inside the same
@@ -557,15 +564,15 @@ the upgrade; rerun that step. A partial or unverified file is never at the
 store's path, and cutover refuses it. If the store changed after conversion,
 verify and cutover refuse, and the conversion starts again from step 2.
 
-## Per-Job execution and verification ceilings (W156162)
+## Per-Run execution and verification ceilings (W156162)
 
-A Job may state how many **seconds** one provider turn and one verification
+A Run may state how many **seconds** one provider turn and one verification
 command are given. Both are **per-invocation ceilings**. Neither is a cumulative
-allowance, a remaining balance, a budget a Job spends down, or a limit on how
+allowance, a remaining balance, a budget a Run spends down, or a limit on how
 long an agent may work in total — that distinction is why this exists at all.
 
 Submit with `baton.v12.job-submission/2` and add an optional `execution_limits`
-object to any Job:
+object to any Run:
 
 ```json
 {
@@ -608,27 +615,27 @@ Each boundary keeps **its own existing default**, not one shared number:
 | `host_verification` | 300 s | legacy host or managed preparation/apply verification |
 
 One explicit `verification_command_seconds` reaches **all three** verification
-boundaries. A Job that wants them to differ is asking for the per-role pools
+boundaries. A Run that wants them to differ is asking for the per-role pools
 that are deliberately deferred. WHICH setting moves a boundary is fixed by the
 build and is not something a delivery can restate.
 
 `host_verification` bounds the required test run directly on the host by the
 legacy composition, or in the managed preparation/apply execution when that path
-is selected. Relocation preserves the original Job's boundary: 300 s by default,
+is selected. Relocation preserves the original Run's boundary: 300 s by default,
 or its explicit `verification_command_seconds`. This deployment's **Git** deadline
-stays at its own 300 s and is never moved by a Job: archiving a revision is this
+stays at its own 300 s and is never moved by a Run: archiving a revision is this
 deployment's tooling over its own repository, and only what runs afterwards is
-the Job's to bound.
+the Run's to bound.
 
-### Effective values, and why a later default cannot move an old Job
+### Effective values, and why a later default cannot move an old Run
 
-A Job records the settings it asked for and the **compatibility generation** it
+A Run records the settings it asked for and the **compatibility generation** it
 was admitted under. Every read resolves through that generation's frozen table,
-so changing a default is a **new generation** for new Jobs and reinterprets
-nothing already admitted. Jobs admitted before this feature resolve through
+so changing a default is a **new generation** for new Runs and reinterprets
+nothing already admitted. Runs admitted before this feature resolve through
 generation 0 — the four numbers above, which is what they actually ran under.
 
-`baton.v12.job-status/5` reports both halves for each Job:
+`baton.v12.job-status/5` reports both halves for each Run:
 
 ```json
 "execution_limits": {
@@ -645,7 +652,7 @@ generation 0 — the four numbers above, which is what they actually ran under.
 }
 ```
 
-`origin` is `job` where the Job set it and `compatibility` where the default was
+`origin` is `job` where the Run set it and `compatibility` where the default was
 preserved, so you can see what was moved rather than only where it landed.
 
 **Status reports what is CONFIGURED, not what a command observed.** A value
@@ -654,13 +661,13 @@ appearing here is not evidence that any provider turn ran.
 ### How it reaches the container
 
 The delivery at `/run/baton/launch.json` gains
-`baton.worker-launch/3`, which carries the Job and attempt, the identities the
-Job was submitted with, the identities the runtime was actually given, and the
+`baton.worker-launch/3`, which carries the Run and attempt, the identities the
+Run was submitted with, the identities the runtime was actually given, and the
 effective configuration with its own seal. `/1` and `/2` are unchanged and are
-still authored for launches with no Job behind them.
+still authored for launches with no Run behind them.
 
-A Job-bound delivery is adopted by its **exact bytes**, so a restart reconstructs
-the same document or refuses; a Job that configured a ceiling cannot fall back
+A Run-bound delivery is adopted by its **exact bytes**, so a restart reconstructs
+the same document or refuses; a Run that configured a ceiling cannot fall back
 silently to a launch that does not carry it. The container proves the seal and
 the range for itself before handing a number to any command.
 
@@ -670,35 +677,35 @@ the range for itself before handing a number to any command.
   both out of its `/3` delivery and applies them to the provider invocation and
   to the task's verification command.
 - **`integration_verification`** — the direct integration path composes the `/3`,
-  materializes it, and the integrator container reads its Job's bound from that
-  exact document. A launch carrying no Job context keeps 1800 s.
+  materializes it, and the integrator container reads its Run's bound from that
+  exact document. A launch carrying no Run context keeps 1800 s.
 - **`provider_turn` in an integrator** — the integration entry passes the launch
   it has already proved to the provider turn, so an integrator's provider runs
-  under its Job's ceiling and not only the ordinary worker's does.
+  under its Run's ceiling and not only the ordinary worker's does.
 - **`host_verification`** — the legacy host-side causal observer and imported
-  verifier run the required test under the Job's number. Managed preparation
-  and private apply carry that same Job-owned boundary to their worker commands:
+  verifier run the required test under the Run's number. Managed preparation
+  and private apply carry that same Run-owned boundary to their worker commands:
   300 s by default, with an explicit `verification_command_seconds` override
-  resolved through the Job owner. A legacy stage with no Job keeps 300 s.
+  resolved through the Run owner. A legacy stage with no Run keeps 300 s.
 - **A derived judgment** — the judges that run over a reconciled result are not
   ordinary stages: they have no stage row and no pool allocation. Each one
-  carries the Job that owns the **result it is judging**, read from the owner's
+  carries the Run that owns the **result it is judging**, read from the owner's
   own published subject, with its own configured manifest and policy as the
   runtime half.
 
-### Which Job a launch may carry
+### Which Run a launch may carry
 
-A launch states a Job; the evidence bundle **proves** one, resolved from the
+A launch states a Run; the evidence bundle **proves** one, resolved from the
 account admission accepted. Those are two different questions, and both sides now
-compare them: the host refuses to start a runtime whose carrier names a Job other
+compare them: the host refuses to start a runtime whose carrier names a Run other
 than the bundle's accepted owner, and the container refuses to act on the pair
 before it invokes a provider, imports anything or runs a verification. A launch
 digest sealed into a bundle proves the bytes travelled together — it says nothing
-about which Job owns the work.
+about which Run owns the work.
 
-A Job named on a host path must **exist**. `boundary_seconds` asks the Job owner
-for the Job before resolving its ceilings, so a misspelled or foreign id is
-refused rather than answered with the preserved defaults. A Job this store really
+A Run named on a host path must **exist**. `boundary_seconds` asks the Run owner
+for the Run before resolving its ceilings, so a misspelled or foreign id is
+refused rather than answered with the preserved defaults. A Run this store really
 holds with no row in the table this feature added still resolves through
 generation 0 exactly as it did.
 
@@ -750,11 +757,11 @@ command count, the materialization count and the hold count all stay at one.
 
 Successful integer observations are untouched and read back exactly as before.
 
-### What an execution with no Job is, and is not
+### What an execution with no Run is, and is not
 
-A deployment with no Job owner composes exactly the `/1` launch it always did and
+A deployment with no Run owner composes exactly the `/1` launch it always did and
 takes every image default. That is the only thing an absent context means. Where
-a Job owner **is** configured, an execution that names no Job is **refused**
+a Run owner **is** configured, an execution that names no Run is **refused**
 rather than given the defaults — a fallback there would run somebody's work under
 ceilings nobody chose.
 
@@ -797,7 +804,7 @@ The reconciled branch answers `held` with no runtime, and the scheduler settles
 capacity from episode endings and completions rather than from anything on this
 path — so the stage stays `exceptional` and goes on holding the integration
 capacity it was allocated. In a deployment with one configured integrator that is
-visible to an operator as the next Job's integration being deferred, tick after
+visible to an operator as the next Run's integration being deferred, tick after
 tick, with the capacity owner's own words: *every effective worker/principal
 capacity is reserved or recovery-required*. The public `recover` operation is
 offer-restart recovery and reports nothing abandoned and nothing recoverable,
@@ -805,7 +812,7 @@ because there is no interrupted runtime to recover — there was never a runtime
 all.
 
 Both are written down in `stage_execution.HOST_OBSERVATION_CONTRACT` rather than
-worked around, and neither is closed by this Work.
+worked around, and neither is closed by this Job.
 
 ## The source/workspace boundary (W71917)
 
@@ -819,7 +826,7 @@ outside the manager's own workspace storage in both directions — and pins the
 device and inode that validation saw. It then establishes an empty mountpoint
 for it inside the assignment's input root and binds the nominated directory
 over that mountpoint, read-only. Read-only is not a parameter: a worker that
-could rewrite the Work it was given could answer about the rewrite.
+could rewrite the work it was given could answer about the rewrite.
 
 **One manager-created, manager-custodied, disk-backed workspace, mounted
 writable at `/output`.** This is the same assignment-private workspace the
@@ -1069,7 +1076,7 @@ remove. That is the whole of it. The worker chooses its own modes, and a worker
 that writes mode `0600` content — or a directory it alone can enter — leaves
 material that the group alone cannot make inspectable, collectable or
 removable, because the manager is not the owner and the group bit is not set
-for it. This Work's own
+for it. This Job's own
 `test_an_owner_only_output_fails_closed_rather_than_widening` drives exactly
 that case and requires the manager to fail closed rather than widen the mode.
 
@@ -1354,7 +1361,7 @@ Docker is the product and the acceptance target. Podman-specific support
 engine test matrix and this document's Podman certification notes) was removed
 on 2026-10-30 by owner decision under W384870 (T384870 M384888). The shared
 OCI abstractions the Docker adapter uses are unchanged. The historical Podman
-evidence remains in the Work records it was written to, including the
+evidence remains in the Job records it was written to, including the
 rootless-Podman workspace-group observation of 2026-08-29; it describes a
 configuration this product no longer offers.
 
@@ -1398,14 +1405,14 @@ credential. Install it once per instance:
    one-operand bootstrap repeat. The repeat prepares the worker's private
    staging root (`<instance>/publication-staging`, mode 0700) with its other
    roots and registers the participant on the implementation route, where a
-   recovery makes its fresh claim on the failed Job's Work. Naming the worker
-   in the install document matters: a recovery's Job binding is prepared from
+   recovery makes its fresh claim on the failed Run's Job. Naming the worker
+   in the install document matters: a recovery's Run binding is prepared from
    that document, and a worker admitted only with `pool add-worker` is not
    carried across that preparation.
 
 A deployment configures at most one publication worker, under a participant no
-other worker uses. The installed worker names the Work it was installed
-against; each recovery is served under its own Work and the original Job's
+other worker uses. The installed worker names the Job it was installed
+against; each recovery is served under its own Job and the original Run's
 task, derived per recovery and never written back to the configuration.
 
 `v12/worker/Dockerfile.publication` is the recipe: the reference image's pinned
@@ -1414,10 +1421,10 @@ schema, UID/GID 65532, exec-form entry, no provider runtime. No image digest is
 supplied or certified here; building and selecting one is a separate
 deployment act.
 
-A recovery Job is submitted under the ORIGINAL Job's input identity, which is
-what the Work's ordinarily configured reviewer serves; no reviewer is
+A recovery Run is submitted under the ORIGINAL Run's input identity, which is
+what the Job's ordinarily configured reviewer serves; no reviewer is
 reconfigured for a recovery. The publication stage alone is held to its own
-identity (the installed publisher's declarations bound to this recovery's Work
+identity (the installed publisher's declarations bound to this recovery's Job
 and original task), recorded on the admission. An instance with no servable
 reviewer stops the admission, reserved and incomplete, naming the review stage.
 
@@ -1426,15 +1433,15 @@ the bindings it started with; there is no hot reload.
 
 1. `manager publication-inspect`, then `manager publication-decide --approve`
    with the exact values the inspection returned. The approval records the
-   decision, admits one linked recovery Job and amends the installed
-   configuration with that Job's binding.
+   decision, admits one linked recovery Run and amends the installed
+   configuration with that Run's binding.
 2. Restart the manager (`just start`). The new incarnation serves the amended
    configuration. Nothing is lost by the restart: every act below is derived
    from committed records.
-3. The publisher claims the reused Work, adopts the approved original and
+3. The publisher claims the reused Job, adopts the approved original and
    answers. The manager measures and records the adoption, freezes and takes
-   custody, and ends the publication by PASSING the Work to the review route.
-4. The hand-off commits and the review gate opens. The Work's ordinary
+   custody, and ends the publication by PASSING the Job to the review route.
+4. The hand-off commits and the review gate opens. The Job's ordinary
    reviewer is offered the review stage and claims it on the review route.
 5. Before the reviewer is started, the development-line owner freezes the
    approved candidate as a review checkpoint under its recovery fence (DESIGN
@@ -1543,7 +1550,7 @@ refuses while any runtime is uncertain. Use supervisor control:
 `baton-v12-stack stop` (or the host's service stop) sends SIGTERM, the tick in
 flight finishes, and serving exits.
 
-The command is safe to repeat. The identical command (same Job, attempt and
+The command is safe to repeat. The identical command (same Run, attempt and
 digest) after success answers the committed result with no new effect,
 whatever `--reason` it carries; one interrupted after its intent finishes the
 act. The ending is also declared in the control store before anything is
@@ -1568,7 +1575,7 @@ decision.
 
 The scheduler reserves one integration actor. The composition registers one root
 and planned prepare/apply memberships, commits immutable preparation intent and
-creates the child Work with its replay identity. That child receives an ordinary
+creates the child Job with its replay identity. That child receives an ordinary
 offer, claim, attempt, fixed assignment and committed admission before runtime
 start. The parent's apply remains planned and unclaimed during preparation.
 
@@ -1590,13 +1597,13 @@ receipts. Preparation success does not substitute for these judgments.
 
 After approval and grant-bound admission, managed apply runs the pinned harness
 against the approved candidate in a private checkout. The worker receives the
-original Job's inputs and limits, with neither a target mount nor Authority
+original Run's inputs and limits, with neither a target mount nor Authority
 sessions. After the command, the worker checks the same revision, tree and index,
 then compares actual file bytes, types and executable modes with the approved
 Git objects, including extra or missing files. A clean checkout of another
 revision or a change hidden from Git status fails this proof.
 
-Both preparation and private apply preserve the original Job's per-command
+Both preparation and private apply preserve the original Run's per-command
 `host_verification` default of 300 s and explicit `verification_command_seconds`
 override. Relocation does not substitute the distinct `integration_verification`
 default of 1800 s or `provider_turn` default of 3600 s. Git tooling retains its
@@ -1623,11 +1630,11 @@ stage allocation. The Job store therefore holds two additive relations:
   foreign key to the stage allocation the scheduler actually wrote. A root for
   a reservation nobody made cannot exist.
 - `integration_capacity_members` — one row per phase. `prepare` is the
-  configured integration actor's own separate Work, offer and attempt; `apply`
+  configured integration actor's own separate Job, offer and attempt; `apply`
   IS the parent episode's attempt, and registration refuses a plan whose apply
   names anything else.
 
-The scheduler's occupancy is untouched. Other Jobs go on seeing one occupied
+The scheduler's occupancy is untouched. Other Runs go on seeing one occupied
 integrator, and no new lane, principal or pool worker is introduced. At most
 one member is admitted or `recovery-required` at a time, enforced by a partial
 unique index rather than by a reader that remembers to look.
@@ -1669,7 +1676,7 @@ other.
 `baton_v12.integration.managed_execution` decides three documents and performs
 nothing:
 
-- the **task** — the phase's execution identity and assignment, the Job's own
+- the **task** — the phase's execution identity and assignment, the Run's own
   resolved execution limits (from the Job Manager's own resolver, compared
   against its rebuild rather than re-derived here), immutable content and
   harness digests, the declared command sequence, and for an apply the real
@@ -1847,7 +1854,7 @@ substitutes for the other.
 
 **The entry this settles is bound to the submission.** A live grant says this
 node may write the target; it does not say which queued work the bytes answer.
-The entry's own admitted identities — authority, Work, line, checkpoint,
+The entry's own admitted identities — authority, Job, line, checkpoint,
 verdict, proposal, result and their digests — are compared by name with the
 managed result's. Content prepared for one submission cannot settle another
 entry that happens to hold a valid lease.
@@ -1955,7 +1962,7 @@ Forged or non-owned failure reports cannot authorize that settlement.
 **Unknown runtime means human inspection is required.** When the initial failed
 start identified no runtime, the ordinary sweep reports that a worker may still
 exist and that human inspection and cleanup are required. Its action detail names
-the exact Job, Work, attempt and start-operation identities, and the current
+the exact Run, Job, attempt and start-operation identities, and the current
 runtime identity or an explicit unknown. Inspect those identities through the
 deployment's authorized owner/runtime surfaces and preserve the report. Unknown
 does not mean absent. Restart preserves the report and capacity/apply holds.
@@ -1980,7 +1987,7 @@ remote-backend qualification. Other bounded OCI evidence in this manual retains
 its own scope; it does not certify this combined managed flow.
 
 General partial-delivery recovery remains unproved. Expanded adversarial
-identity/artifact/custody cases, causal/timeout/limit permutations, two-Job
+identity/artifact/custody cases, causal/timeout/limit permutations, two-Run
 combinations and uncertain-ending/leader-first/TERM-resistant shutdown coverage
 are deferred to v13 and unproved. Existing integrity and cleanup checks remain;
 deferral neither passes an omitted case nor fixes a known defect. The selected
@@ -1993,7 +2000,7 @@ attempt. For this path, implementation worker configuration uses
 `baton.v12.single-worker-deployment/4`, with no `provider_context` member and no
 reserved `provider-context-receipt` output declaration. The ordinary staged
 deployment supports these worker configurations, including multiple configured
-workers and per-Job bindings. The worker creates a private provider home and
+workers and per-Run bindings. The worker creates a private provider home and
 does not pass session-resume arguments. The repository's retained checkpoint
 and attempt lineage are separate from the provider conversation.
 
@@ -2001,12 +2008,12 @@ This is a configuration for new context-free work, not permission to downgrade
 an already context-bound attempt. Its existing context binding cannot be removed
 to bypass admission or finalization checks. Unknown previous execution remains
 held until positively excluded through the applicable runtime and authority
-owners. Recovery is explicit; failed Jobs are not automatically relaunched.
+owners. Recovery is explicit; failed Runs are not automatically relaunched.
 
 Accepted deterministic abandonment evidence stops and fences an unfinished
 correction, restores its retained checkpoint, revokes its writer, ends its
 abandoned episode, and lets ordinary serving allocate a fresh assignment. The
-same recovered Job proceeds through independent review and integration, with
+same recovered Run proceeds through independent review and integration, with
 its retained result still bound to the corrected publication. Uncommitted
 scratch from the explicitly abandoned attempt may be discarded; the retained
 checkpoint and earlier accepted effects remain attributable. The managed
@@ -2061,7 +2068,7 @@ enabling.
 The Worker Manager exposes a deadline API for deployment orchestration. The
 caller selects a policy before runtime start, decides when to observe expiry,
 and explicitly advances its action and any unfinished cleanup. These calls do
-not install a background timer or enable a deadline by default. Per-Job
+not install a background timer or enable a deadline by default. Per-Run
 provider-turn and verification-command ceilings keep their existing meanings;
 an interrogation timeout still records only that the manager stopped waiting.
 
@@ -2204,11 +2211,11 @@ retained candidate. Changed lines refuse instead of reviewing different bytes.
 ## Retained output publication recovery (W385695 checkpoint 1, REC-9)
 
 `manager publication-inspect` and `manager publication-decide` are the owner's
-surface for a Job whose implementation COMPLETED and whose output publication
+surface for a Run whose implementation COMPLETED and whose output publication
 then failed — provider exit 0, the producer's own required verifier exit 0, and
 no frozen result, no custody and no owner item, because the proposal exceeded
 its declared byte ceiling and the producer refused it before signalling
-completion. Both verbs name the failed Job, its implementation stage and the
+completion. Both verbs name the failed Run, its implementation stage and the
 episode; the attempt, the original bytes and every digest are resolved FROM
 those selectors. There is no `--actor`, no `--scope` and no path operand.
 
@@ -2238,24 +2245,24 @@ acceptance; the substantive reviewer still owes its own verification and tests
 under 3600 s per invocation and 900 s per command.
 
 Decide records one attributable approval, hold or denial, authorized by the
-`approve` capability in the Work's OWN effective scope, bound to the exact
+`approve` capability in the Job's OWN effective scope, bound to the exact
 selection digest. The same decision id with the same operands replays; with
 different operands it collides. One failed publication has one approved
 recovery.
 
-**An approval admits one linked recovery Job when the instance can serve it.**
+**An approval admits one linked recovery Run when the instance can serve it.**
 The boundary composes the real owner ports, re-establishes the trust root and
-reuses the original open Work. With a deterministic publication worker
+reuses the original open Job. With a deterministic publication worker
 installed and a servable reviewer it reserves, submits and binds one recovery
-Job (see "Deterministic publication worker" above for what follows). Without
-them it returns a HELD PREREQUISITE naming what is missing: no Job identity is
+Run (see "Deterministic publication worker" above for what follows). Without
+them it returns a HELD PREREQUISITE naming what is missing: no Run identity is
 reserved, no binding is published and no offer is issued, and `reserved` is
-`false` — do not read a returned Job id as a Job. Ordinary `create`, `submit` and `fresh-attempt` cannot
+`false` — do not read a returned Run id as a Run. Ordinary `create`, `submit` and `fresh-attempt` cannot
 name the recovery profile, template or stage vocabulary; each is refused by
 name by the owner that holds it.
 
 
-## Offline Job status
+## Offline Job and Run status
 
 An installed instance needs no running service to answer `status` or `tui`:
 
@@ -2272,7 +2279,7 @@ its source observation time. Missing or unreadable stores are not replaced by
 an old export. `status.json` remains the periodic publisher's atomic export,
 with its existing readiness checks. Use `status --snapshot`, `monitor`, or
 `python3 -m tools.job_tui --status export.json` for explicit file diagnostics
-and replay. Ordinary `manager create` can queue a Job while the manager is
+and replay. Ordinary `manager create` can queue a Run while the manager is
 stopped; submitting and reading do not start it.
 
 ### Settle an exact ended attempt without starting another phase
@@ -2288,7 +2295,7 @@ Use the installing owner's OS account and the canonical installed selector:
 This action works while the manager serves. It requests settlement through that
 manager and waits up to 30 seconds; a pending response names the durable request.
 Repeat **all the same operands** after a pending response, lost reply or restart.
-The receipt identifies the authenticated owner, Job, Work, phase, episode,
+The receipt identifies the authenticated owner, Run, Job, phase, episode,
 attempt, exact runtime/token cleanup and released allocation. Reusing an operation
 with changed operands refuses. A retry after a concrete safety refusal rechecks
 that same selection; it does not select a later attempt.
@@ -2321,16 +2328,16 @@ mid-write — after `take-manual-control` has fenced automatic continuation —
 and then settle the exited runtime; the stop never depends on cleanup having
 succeeded, and nothing is fabricated for the interrupted turn.
 
-Settlement neither cancels the Job nor starts/reopens a phase. If another attempt
+Settlement neither cancels the Run nor starts/reopens a phase. If another attempt
 is wanted, issue a separate deliberate `manager start-phase` after settlement;
 that operation retains its own admission, custody and authority checks. For a
 superseded phase (for example an interrupted design the owner will not retry),
 use `take-manual-control` and `close-job` with an explicit comment; the released
-worker is ordinary capacity the next eligible Job claims. The older
+worker is ordinary capacity the next eligible Run claims. The older
 `settle-stopped` command retains its existing contract; `settlement-remove` takes
-the Job, attempt and preview digest (02U, above).
+the Run, attempt and preview digest (02U, above).
 
-### Job role assignment (SCH-3a)
+### Run role assignment (SCH-3a)
 
 Ordinary `manager create` and `manager start-work` accept repeated
 `--implementation-profile NAME` and `--review-profile NAME` operands. Names must
@@ -2342,7 +2349,7 @@ ranks available cross-provider reviewers first, then permits same-provider
 independent reviewers. Exact profile, principal and context restrictions still
 apply. Pool separation labels never grant a fallback.
 
-The first allocation binds a worker to the Job and role. Corrections and manager
+The first allocation binds a worker to the Run and role. Corrections and manager
 restarts keep that binding and wait when its worker is occupied or unavailable.
 New assignments choose the least recently assigned eligible available worker,
 with never-assigned workers first and stable worker ID breaking timestamp ties.
@@ -2362,28 +2369,28 @@ Retain these operands before dispatch. Exact retries authenticate again and
 return the original receipt; changed operands refuse. The expected old worker
 fences stale decisions. Live or recovery-required reservations refuse the act.
 The target must satisfy the frozen profile and hard independence requirements.
-Reassignment changes no source, Work, other role, prior attempt or retained
+Reassignment changes no source, Job, other role, prior attempt or retained
 context. Context restoration still validates producer, principal, profile and
 exclusive use through the existing context owner.
 
-New ordinary Jobs and parked-Work nominations retain the registered project's
+New ordinary Runs and parked-Job nominations retain the registered project's
 source and the installed starting revision in their admission snapshot. The
 starting revision comes from explicit `line_declared_base`, or the single
-unambiguous installed Job base when that default is absent. It is frozen before
-Work creation/selection and reused on interrupted admission. Moving the source's
+unambiguous installed Run base when that default is absent. It is frozen before
+Job creation/selection and reused on interrupted admission. Moving the source's
 HEAD or expanding the worker pool does not change that revision.
 
 `--implementation-worker` selects execution capacity and sticky assignment; its
 folder need not be registered as another project source. Additional workers still
 need qualified profiles, distinct principals and the applicable Authority route.
-Job creation preserves capacity added through `pool admit`. Each Work receives its
+Run creation preserves capacity added through `pool admit`. Each Job receives its
 own persistent workspace from the frozen project source. A reused Git checkout
 must have that exact source as its origin, even when another project contains the
-same commit. Existing Jobs and historical receipts retain their original source
+same commit. Existing Runs and historical receipts retain their original source
 semantics; pool expansion does not reassign them or move their contexts.
 
 
-## Take manual control of an ordinary Job
+## Take manual control of an ordinary Run
 
 Use the installed owner account and its canonical instance selector:
 
@@ -2394,7 +2401,7 @@ baton-v12-stack manager start-phase --instance /path/to/instance.json --job JOB_
 ```
 
 Retain each operation ID for retries. The command authenticates the installing
-account and requires its configured owner's `start-phase` capability in the Work
+account and requires its configured owner's `start-phase` capability in the Job
 scope. When a manager serves, it processes the request between sweeps. A pending
 response is not acknowledgment: retry the same operands for the durable receipt.
 After acknowledgment, automatic phase admission is fenced. The receipt's
@@ -2406,8 +2413,8 @@ manager stopped, and the text viewer displays the control mode.
 Explicit Start selects only the named phase, using the existing custody,
 independence, dependency and execution-limit checks. Starting implementation does
 not automatically start its downstream review after takeover. Takeover preserves
-the ordinary Job UUID, Work, history, failure evidence and all review requirements.
-It is also available for an ended failed Job, but does not erase cancellation,
+the ordinary Run UUID, Job, history, failure evidence and all review requirements.
+It is also available for an ended failed Run, but does not erase cancellation,
 expiry, final integration disposition or unsafe runtime holds. Start can recover
 an ended phase without replacing its historical ending.
 
@@ -2424,25 +2431,25 @@ until owner approval. No draft means reuse the original inputs. Progress is
 retained with its attempt provenance and does not count as acceptance.
 
 Takeover is not closure. After execution and runtime cleanup have ended, the
-installed owner can explicitly close an ordinary Job under manual control:
+installed owner can explicitly close an ordinary Run under manual control:
 
 ```sh
 baton-v12-stack manager close-job --instance /path/to/instance.json --job JOB_UUID --operation CLOSE_ID --comment "Candidate landed via independent offline review."
 ```
 
-The owner needs `close` capability in the Work scope. Direct early closure on an
-automatic Job refuses without taking control implicitly. Running attempts,
+The owner needs `close` capability in the Job scope. Direct early closure on an
+automatic Run refuses without taking control implicitly. Running attempts,
 outstanding allocations, pending phase starts and unresolved runtime cleanup
 refuse closure. A failed implementation with an unstarted review can be closed
 once these obligations have settled. Closure adds an owner, timestamp and exact
 nonblank comment; it does not replace phase results, evidence or receipts.
 Retain the operation ID and exact comment for replay, including after restart;
 changed operands or a second closure request refuse. Future dispatch and phase
-starts remain fenced after restart. Job details show closure alongside the
+starts remain fenced after restart. Run details show closure alongside the
 original execution outcome (including FAILED), rather than reporting success.
 
 Archive and restore remain separate visibility actions, and they apply to
-Jobs (Works), never to Runs: an archived Job and all of its Runs leave the
+Jobs (code: Works), never to Runs: an archived Job and all of its Runs leave the
 default view together and appear with `--archive archived` or `--archive all`.
 
 ```sh
@@ -2450,7 +2457,7 @@ baton-v12-stack manager archive-work --instance /path/to/instance.json --job JOB
 baton-v12-stack manager restore-work --instance /path/to/instance.json --job JOB --operation RESTORE_ID
 ```
 
-`JOB` is the display id (e.g. `037`) or the full Work id. A Job is archivable
+`JOB` is the display id (e.g. `037`) or the full Job id. A Job is archivable
 once it has a terminal outcome (closed, satisfied elsewhere, integrated or
 owner-marked DONE) and every one of its Runs has ended (completed, cancelled
 and settled, failed or superseded); a refusal names the failing condition and
@@ -2463,9 +2470,9 @@ Restore makes the Job visible again; it does not reopen execution. Existing
 research-only MANUAL containers keep their `close-job --instance ... --job ...`
 command without the ordinary closure operands.
 
-### Prerequisites between captured Works
+### Prerequisites between captured Jobs
 
-Ordering and nomination are separate. Use full Work identities in the same
+Ordering and nomination are separate. Use full Job identities in the same
 Authority and project. Retain a fresh UUIDv4 request and its operands before
 invoking a mutation; retry with exactly those operands after an interrupted reply.
 
@@ -2478,11 +2485,11 @@ baton-v12-stack manager mark-done --instance I --job JOB_UUID --request UUID --r
 ```
 
 Add edges before nominating B with `manager start-work`. Every remaining
-prerequisite must have a selected, fully admitted Job with canonical successful
+prerequisite must have a selected, fully admitted Run with canonical successful
 DONE. Accepted review, manual closure, cancellation, archive and failure alone
-are insufficient. A blocked nominated Job consumes no worker allocation. The
+are insufficient. A blocked nominated Run consumes no worker allocation. The
 manager discovers completion and removal on subsequent scans and resumes its
-normal scheduling. An unselected Work stays parked.
+normal scheduling. An unselected Job stays parked.
 
 Remove an edge while B is parked or nominated and waiting, before its first
 allocation. Removal preserves history and changes neither A nor A's other
@@ -2490,10 +2497,10 @@ dependents. An interrupted nominated removal retains an admission fence and is
 resumed by the manager; an interrupted nomination must first resume its retained
 `start-work` request. Request identity collisions refuse without changing edges.
 
-`mark-done` is an explicit successful owner disposition of an existing Job,
-including a MANUAL Job. It requires settled execution, cleanup and selections;
-it cannot mark an unselected Work or manufacture a Job. It preserves unsuccessful
-execution and disposition history and fences future Start/allocation on that Job.
+`mark-done` is an explicit successful owner disposition of an existing Run,
+including a MANUAL Run. It requires settled execution, cleanup and selections;
+it cannot mark an unselected Job or manufacture a Run. It preserves unsuccessful
+execution and disposition history and fences future Start/allocation on that Run.
 It does not assert integration or independent review occurred. Existing canonical
 integration DONE remains authoritative. Status reads show prerequisite evidence,
 removal history and observation time; reading status never nominates or schedules.
@@ -2504,7 +2511,7 @@ failed preparation, has no runtime or start intent, and cannot launch later, and
 its exact allocation was released as `launch-failed-before-runtime`. No producer
 or reviewer rerun is needed. Missing or ambiguous evidence, live attempts,
 `blocked-on-intake` or failed cleanup, and unsettled other episodes still refuse.
-This records only the owner's successful Job disposition; it does not change the
+This records only the owner's successful Run disposition; it does not change the
 attempt's failure, cleanup axis, retained custody or independent review evidence.
 Use the existing `manager mark-done --instance I --job JOB_UUID --request UUID
 --reason "Owner disposition"` with a retained UUIDv4 request; exact retries return
@@ -2515,12 +2522,12 @@ the original receipt.
 
 For a settled verification-failed implementation, `start-phase --phase review`
 can take manual control, retain one owner message and external verification,
-and admit independent review on the **same Job**. It starts no implementation,
+and admit independent review on the **same Run**. It starts no implementation,
 analysis or repeated producer verification. It does not turn the failed attempt
-into a success. An open ordinary Job under manual control shows **MANUAL**;
+into a success. An open ordinary Run under manual control shows **MANUAL**;
 its failed phase remains visible. Use the existing `settle-attempt` command when
 status identifies an outstanding ended runtime, and `take-manual-control` to
-inspect/fence a still-running Job before selecting its next phase. Unknown or
+inspect/fence a still-running Run before selecting its next phase. Unknown or
 live writers continue to block admission.
 
 The candidate file has exactly these fields (use full retained Git object IDs):
@@ -2541,7 +2548,7 @@ command and its status remain in the adoption custody receipt.
 ```
 
 Exact operator invocation, with `INSTANCE` and `JOB` set to the selected installed
-instance path and full Job UUID, and the two files prepared above:
+instance path and full Run UUID, and the two files prepared above:
 
 ```sh
 baton-v12-stack manager start-phase --instance "$INSTANCE" --job "$JOB" --phase review --operation manual-review-20261205 --provider claude --body "Adopt the retained candidate and supplied verification; review independently against the original acceptance criteria." --candidate /srv/baton/manual/candidate.json --verification /srv/baton/manual/verification.json
@@ -2580,11 +2587,11 @@ sh v12/python/verify-manual-direction.sh
 The two field-labelled integration tests model reply-size `df82b7b5` and TUI-prefix
 `249e09c6` as distinct small candidates with failed original verification and an
 externally run syntax check. They are deterministic simulations, not a replay of
-private field bytes or evidence of modifying either live Job. Both reach substantive
+private field bytes or evidence of modifying either live Run. Both reach substantive
 independent rejection when the supplied syntax check cannot justify the still-failing
 required verifier. A lost reply after custody/routing replays the same review.
 
-### Transition a mixed pool to two-hour Job admissions
+### Transition a mixed pool to two-hour Run admissions
 
 Use this procedure on a disposable installed copy first. The installing owner's
 OS account must control the canonical `instance.json` and installation paths.
@@ -2593,10 +2600,10 @@ Finish or safely settle running attempts, then stop the stack with its normal
 transition requires the canonical status to show no running or uncertain work.
 It also holds the manager-instance and configuration-publication locks.
 
-A pool may contain workers composed against different historical Works and
+A pool may contain workers composed against different historical Jobs and
 one-hour/two-hour policies. Ordinary creation now compares their shared input
-on the newly generated Job Work, rather than requiring their bootstrap Work
-names to agree. Installed manifests and historical Work bindings stay intact.
+on the newly generated Run's Job, rather than requiring their bootstrap Job
+names to agree. Installed manifests and historical Job bindings stay intact.
 Other input, task, output, profile and independence checks still apply.
 
 From the installed command (or the prepared interpreter's `tools.pool` module):
@@ -2615,14 +2622,14 @@ their existing configured identities. It
 supports only the standard 3600/7200-second provider policies with the existing
 900-second ordinary-verification policy. Unknown policies and mismatched
 installation inputs refuse. It changes no worker ID, participant, principal,
-profile, image, credential reference, installed manifest, Job, attempt, role
+profile, image, credential reference, installed manifest, Run, attempt, role
 assignment or pool generation. This policy selection is deployment authority;
-Job data alone cannot authorize an unconfigured policy.
+Run data alone cannot authorize an unconfigured policy.
 
 New admissions select the two-hour policy. Dispatch and reconciliation use each
-Job's recorded policy and effective limits, including existing one-hour Jobs and
-historical attempts. This command never extends an existing Job or token. After
-success, start the stack normally. Create a new Job with a fresh retained UUIDv4
+Run's recorded policy and effective limits, including existing one-hour Runs and
+historical attempts. This command never extends an existing Run or token. After
+success, start the stack normally. Create a new Run with a fresh retained UUIDv4
 and request file, selecting `baton.v12.job-template.design-code/2`, installed
 Codex design/implementation profiles and an independent Claude review profile:
 
@@ -2636,7 +2643,7 @@ Codex design/implementation profiles and an independent Claude review profile:
 
 Repeat profile flags to select additional eligible profiles. Profile names are
 installation-specific; subscription names do not identify workers or establish
-independence. The Job freezes its eligible profiles and the scheduler retains
+independence. The Run freezes its eligible profiles and the scheduler retains
 individual worker/principal identities. Design approval and code review remain
 separate ordinary workflow gates.
 
@@ -2648,7 +2655,7 @@ also replays. Do not hand-edit a policy digest, remove the pending journal, run
 bootstrap over the instance, or substitute a new operation to bypass a pending
 one. Dispatch, stack startup and competing configuration publication are fenced
 until retry completes. Repeating a completed transition does not reapply it.
-An existing Job's creation retry uses its original UUID, request file and
+An existing Run's creation retry uses its original UUID, request file and
 operands; it returns its original receipt and does not adopt the new policy.
 ### Abandon an unadmitted ordinary Start
 
@@ -2673,13 +2680,13 @@ no attempt. Once its receipt is complete and other guards are settled, use the
 existing `close-job --operation ... --comment '...'`, then `archive-work` on its Job once the Job has a terminal outcome.
 Closure remains a separate delivery statement and does not assert execution
 success. Status and monitor detail expose pending/withdrawn selections and reasons
-without retrying them. This procedure does not authorize operations on a field Job.
+without retrying them. This procedure does not authorize operations on a field Run.
 
 For a retained-candidate review Start, withdrawal also checks the producing
 attempt, the exact adoption record and any checkpoint frozen from its writer.
 If Start changed the reviewer, use the ordinary owner reassignment to restore
 the worker named by the original binding, then retry the identical withdrawal.
-The Job stays in MANUAL control. Withdrawal of a review Start leaves its
+The Run stays in MANUAL control. Withdrawal of a review Start leaves its
 verification evidence in custody. An outstanding implementation-successor input
 requires separate custody settlement. When the delivery has already succeeded
 independently, the owner's existing mark-done command and evidence determine
@@ -2784,7 +2791,7 @@ between observations; this is outside the trust-scoped guarantee.
 
 ## Execution worker resource caps
 
-New Jobs default to 2 CPUs and 4 GiB RAM. See
+New Runs default to 2 CPUs and 4 GiB RAM. See
 [WORKER-RESOURCE-CAPS.md](WORKER-RESOURCE-CAPS.md) for per-phase/template requests,
 profile ceilings, inspection, historical retry pins and the matched host/image
 rollout. Pool composition supports `--cpu-millis` and `--memory-bytes`; neither
