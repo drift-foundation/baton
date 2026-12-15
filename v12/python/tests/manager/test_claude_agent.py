@@ -2418,7 +2418,10 @@ class TheRecipeIsInspectableWithoutADaemon(unittest.TestCase):
         noticing.
         """
         for _sources, destination in self.copies():
-            self.assertTrue(destination.startswith("/opt/baton/"), destination)
+            # Job 03A: `/opt/baton-image/` holds the build-time dependency
+            # check and the lock it compares with, outside the worker's path.
+            self.assertTrue(destination.startswith("/opt/baton/")
+                            or destination == "/opt/baton-image/", destination)
         self.assertIn(
             (["worker/worker-control-1.0.schema.json"],
              "/opt/baton/worker-control-1.0.schema.json"),

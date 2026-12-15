@@ -39,6 +39,15 @@ COPY publication_entry.py /opt/baton/publication_entry.py
 # `/input/` documents from it rather than from a hand-typed copy.
 COPY worker-control-1.0.schema.json /opt/baton/worker-control-1.0.schema.json
 
+# Job 03A: THIS IMAGE NEEDS NO THIRD-PARTY PYTHON PACKAGE, so its locked set is
+# empty. The base's own pip is removed (no package manager state) and the build
+# fails naming any distribution still installed. The build context is
+# `v12/worker`, which cannot reach the lock; `check --none` needs none.
+COPY dependency_lock.py /opt/baton-image/dependency_lock.py
+RUN python3 -m pip uninstall --yes --disable-pip-version-check \
+       --root-user-action=ignore pip
+RUN ["python3", "/opt/baton-image/dependency_lock.py", "check", "--none"]
+
 # THE SAME FIXED NON-ROOT PAIR as every other image and as the adapter's
 # `--user` restriction. This worker writes only its own declared outputs under
 # the writable workspace mount and reads the staged original through a

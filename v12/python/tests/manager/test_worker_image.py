@@ -1968,7 +1968,10 @@ class TheRecipeIsInspectableWithoutADaemon(unittest.TestCase):
              "COPY worker_inbox.py /opt/baton/worker_inbox.py",
              "COPY scripted_agent.py /opt/baton/scripted_agent.py",
              "COPY worker-control-1.0.schema.json "
-             "/opt/baton/worker-control-1.0.schema.json"])
+             "/opt/baton/worker-control-1.0.schema.json",
+             # Job 03A: the build-time dependency check, outside the
+             # worker's import path; it carries no assignment material.
+             "COPY dependency_lock.py /opt/baton-image/dependency_lock.py"])
 
     def test_the_shipped_contract_is_data_and_not_a_second_program(self):
         """The one thing that would make the third COPY a mistake: if it were

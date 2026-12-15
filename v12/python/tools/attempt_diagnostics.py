@@ -119,6 +119,16 @@ CAUSE_MEMBERS = (
     ("superseded", (int,)),
     ("intent_recorded", (bool,)),
 )
+# Job 031: A RECORDED PREPARATION FAILURE is the cause when no component
+# recorded a cessation, and it carries its own typed kind and bounded message.
+# Its cessation-only members (`correlation_id`, and a `runtime_id` the record
+# need not name) are forwarded as the producer's unknowns and do not make the
+# cause incomplete.
+PREPARATION_CAUSE_MEMBERS = CAUSE_MEMBERS + (
+    ("kind", (str,)),
+    ("message", (str,)),
+)
+PREPARATION_NOT_REQUIRED = ("correlation_id", "runtime_id")
 EXECUTION_MEMBERS = (
     ("execution_runtime", (str,)),
     ("cleanup", (str,)),
@@ -601,6 +611,18 @@ def _unrecognised_names(held, owned):
         if any(one not in owned for one in held) else ()
 
 
+def _cause_members(held):
+    """The allowlist for one composed cause: a preparation cause carries two more."""
+    component = held.get("component") if isinstance(held, dict) else None
+    return (PREPARATION_CAUSE_MEMBERS if isinstance(component, dict) and component.get("known") is True
+            and component.get("value") == "preparation" else CAUSE_MEMBERS)
+
+
+def _is_preparation(cause):
+    component = (cause or {}).get("component")
+    return isinstance(component, dict) and component.get("known") is True and component.get("value") == "preparation"
+
+
 def _completeness(cause, diagnostic, refused):
     """`complete`, `incomplete`, `absent` or `unavailable` -- FOUR facts.
 
@@ -632,8 +654,9 @@ def _completeness(cause, diagnostic, refused):
                        "it, if any did, is unknown, and an absent record is "
                        "not proof that nothing happened",
                 "is_acceptance": False, "proves_cessation": False}
+    optional = PREPARATION_NOT_REQUIRED if _is_preparation(cause) else ()
     missing = tuple(sorted(name for name, member in cause.items()
-                           if isinstance(member, dict)
+                           if isinstance(member, dict) and name not in optional
                            and not member.get("known")))
     if missing:
         return {"state": "incomplete", "missing": missing,
@@ -792,7 +815,7 @@ def _row(stage, job=None):
     if diagnostic is not None:
         got = diagnostic.get("cause")
         if isinstance(got, dict):
-            cause = _facts(got, CAUSE_MEMBERS, "diagnostics.cause")
+            cause = _facts(got, _cause_members(got), "diagnostics.cause")
         # THE EXPLICIT UNKNOWN, FORWARDED WITH THE RECORDS IT NAMES. A
         # historical attempt that predates these records reaches exactly this
         # branch, and that is the correct answer rather than a shortfall: the
@@ -840,7 +863,7 @@ def _row(stage, job=None):
         # Job is threaded in so a row can never answer with a sibling Job's.
         "execution_limits": _execution_limits(job),
         "unrecognised": tuple(dict.fromkeys(
-            _unrecognised((diagnostic or {}).get("cause"), CAUSE_MEMBERS)
+            _unrecognised((diagnostic or {}).get("cause"), _cause_members((diagnostic or {}).get("cause")))
             + _unrecognised((diagnostic or {}).get("worker_declaration"),
                             WORKER_DECLARATION_MEMBERS))),
         "locators": _locators(stage if isinstance(stage, dict) else {},

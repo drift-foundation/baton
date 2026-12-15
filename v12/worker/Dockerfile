@@ -40,6 +40,15 @@ COPY scripted_agent.py /opt/baton/scripted_agent.py
 # contracts. The image gains no library and no import path it did not have.
 COPY worker-control-1.0.schema.json /opt/baton/worker-control-1.0.schema.json
 
+# Job 03A: THIS IMAGE NEEDS NO THIRD-PARTY PYTHON PACKAGE, so its locked set is
+# empty. The base's own pip is removed (no package manager state) and the build
+# fails naming any distribution still installed. The build context is
+# `v12/worker`, which cannot reach the lock; `check --none` needs none.
+COPY dependency_lock.py /opt/baton-image/dependency_lock.py
+RUN python3 -m pip uninstall --yes --disable-pip-version-check \
+       --root-user-action=ignore pip
+RUN ["python3", "/opt/baton-image/dependency_lock.py", "check", "--none"]
+
 # A FIXED NON-ROOT USER, by numeric id so it does not depend on a passwd entry
 # the base image might change. 65532 is the conventional "nonroot" id and is
 # the same one the adapter's `--user` restriction names -- two places agreeing

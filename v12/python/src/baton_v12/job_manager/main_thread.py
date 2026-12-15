@@ -94,13 +94,11 @@ def read(store, authority, job_id, *, thread=None):
             reply = authority.work_message_reply(message["message_id"])
             decision = decision_of(store, job_id, message["message_id"])
             if reply is None or reply["kind"] == "escalation":
-                from . import native_handoffs
-                delivered = None if yielded is None else native_handoffs.continuation_of(store, phase, yielded["episode"])
                 questions.append({"request_id": message["message_id"], "job_id": job_id,
                                   "phase": phase, "question": message["body"].get("body", ""),
                                   "checkpoint_ref": message["checkpoint_ref"],
                                   "checkpoint_id": None if yielded is None else yielded["checkpoint_id"],
-                                  "state": "delivered" if delivered else "answer-recorded" if decision else "open",
+                                  "state": _request_state(store, job_id, message["message_id"], yielded),
                                   "decision": decision})
     for kind in (NOTE, DECISION, RULING, "owner.start-phase"):
         for record in _records(store, kind, job_id):
@@ -214,18 +212,37 @@ def answer(store, authority, job_id, request_id, body, *, phase, checkpoint_id, 
                        body=_text(body), **designation), len(messages))
 
 
+def _request_state(store, job_id, request_id, yielded):
+    """A retained request belongs to its episode, never to its successor.
+
+    Owner Start opens fresh episodes without a native continuation receipt.
+    Compare the latest episode, including ended ones: live_of alone loses the
+    supersession evidence once that successor finishes. Unbound historical
+    messages stay open unless explicitly answered; do not guess their attempt.
+    """
+    from . import episodes, native_handoffs
+    if yielded is not None:
+        phase, number = yielded["stage_id"], yielded["episode"]
+        if native_handoffs.continuation_of(store, phase, number) is not None:
+            return "delivered"
+        history = episodes.episodes_of(store, phase)
+        if history and history[-1]["episode"] > number:
+            return "superseded"
+    return "answer-recorded" if decision_of(store, job_id, request_id) else "open"
+
+
 def outstanding(store, job_id):
     """Status reads the question retained by the manager with its hold."""
     from . import native_handoffs
     found = []
     for hold in _records(store, native_handoffs.HOLD_KIND, job_id):
-        if native_handoffs.continuation_of(store, hold["stage_id"], hold["episode"]) is not None:
+        state = _request_state(store, job_id, hold["request_id"], hold)
+        if state not in ("open", "answer-recorded"):
             continue
-        decision = decision_of(store, job_id, hold["request_id"])
         found.append(dict(request_id=hold["request_id"], phase=hold["stage_id"],
                           question=hold.get("question", "Owner decision requested"),
                           kind="escalation", destination=hold["destination"], checkpoint_id=hold["checkpoint_id"],
-                          state="answer-recorded" if decision else "open"))
+                          state=state))
     return found
 
 

@@ -16,6 +16,9 @@ of their own files backs which exact (provider, reference) pair:
     {"schema": "baton.user-credential-sources/1",
      "sources": [{"provider": "...", "reference": "...", "path": "/abs/..."}]}
 
+A registry with brokered sources may also name its `"broker_root": "/abs/..."`
+(Job 049); see docs/BROKER-ACCOUNTS.md.
+
     python3 tools/dogfood_operator.py --grants G.json --evidence O.json \
         --credential-sources /home/<user>/.baton/credential-sources.json
 
@@ -122,6 +125,8 @@ _SOURCE_MEMBERS = ("path", "provider", "reference")
 # Job 03B: a brokered source names the account's own OAuth refresh endpoint.
 _BROKER_MEMBERS = ("token_endpoint", "client_id")
 WORKER_OAUTH_FORMAT = "claude-worker-oauth"
+# Job 049: the provider file of a brokered source, by broker format.
+BROKER_SOURCE_FILES = {credential_broker.CLAUDE_FORMAT: ".credentials.json", credential_broker.CODEX_FORMAT: "auth.json"}
 # A dedicated source must outlive the selected worker invocation. Operators
 # select a larger margin when their provider limit exceeds this minimum.
 MIN_WORKER_VALIDITY_SECONDS = 7200
@@ -377,7 +382,16 @@ def held_registry(document):
     reaches back into a caller's document for.
     """
     _document(document, "a user credential source registry",
-              _REGISTRY_MEMBERS)
+              (*_REGISTRY_MEMBERS, "broker_root") if type(document) is dict and "broker_root" in document
+              else _REGISTRY_MEMBERS)
+    # Job 049: THE INSTANCE NAMES ITS BROKER ROOT. Optional for registries
+    # written before it; when named, every brokered source must be exactly
+    # <broker_root>/<claude-*|codex-*>/<provider file>, and either way one
+    # registry's brokered sources share ONE root, so an instance can never
+    # hold a second copy of an account in another root.
+    broker_root = None
+    if type(document) is dict and "broker_root" in document:
+        broker_root = _held_path(document["broker_root"], "a registry broker root").rstrip("/") or "/"
     if document["schema"] != SCHEMA:
         _refuse(f"a user credential source registry says it is "
                 f"{document['schema']!r} and this reader reads {SCHEMA!r}")
@@ -398,6 +412,7 @@ def held_registry(document):
                 f"{MAX_SOURCES} sources; this one names {len(sources)}")
     held = []
     seen = []
+    roots = set()
     for entry in sources:
         brokered = type(entry) is dict and entry.get("format") in credential_broker.BROKER_FORMATS
         members = (*_SOURCE_MEMBERS, "format", *_BROKER_MEMBERS) if brokered else (*_SOURCE_MEMBERS, "format") if type(entry) is dict and "format" in entry else _SOURCE_MEMBERS
@@ -434,6 +449,19 @@ def held_registry(document):
             held[-1]["format"] = entry["format"]
         if brokered:
             held[-1].update(token_endpoint=entry["token_endpoint"], client_id=entry["client_id"])
+            account = os.path.dirname(path)
+            if broker_root is not None:
+                expected = (BROKER_SOURCE_FILES[entry["format"]], entry["format"].split("-", 1)[0] + "-")
+                if (os.path.dirname(account) != broker_root or os.path.basename(path) != expected[0]
+                        or not os.path.basename(account).startswith(expected[1])):
+                    _refuse(f"a brokered credential source for {_selection(provider, reference)} lies outside "
+                            f"the registry's broker_root; each source is <broker_root>/{expected[1]}<name>/"
+                            f"{expected[0]}, so the instance holds no second copy of an account in another root")
+                held[-1]["broker_root"] = broker_root
+            roots.add(credential_broker.root_of_source(path) or account)
+    if len(roots) > 1:
+        _refuse("a user credential source registry's brokered sources lie in more than one broker root; one "
+                "instance uses one root: name it as broker_root and move every brokered source under it")
     return tuple(held)
 
 
@@ -682,7 +710,8 @@ class UserCredentialSources:
             try:
                 delivered = credential_broker.access_only(
                     chosen[0]["path"], format=chosen[0]["format"], min_validity_seconds=MIN_WORKER_VALIDITY_SECONDS,
-                    refresher=self.refresher, token_endpoint=chosen[0]["token_endpoint"], client_id=chosen[0]["client_id"])
+                    refresher=self.refresher, token_endpoint=chosen[0]["token_endpoint"], client_id=chosen[0]["client_id"],
+                    root=chosen[0].get("broker_root"))
                 return delivered.decode("utf-8") if claude_text else delivered
             except credential_broker.BrokerRefusal as refusal:
                 raise SourceRefusal(f"the brokered credential for {named} is unavailable: {refusal}") from None

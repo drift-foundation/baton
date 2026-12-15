@@ -47,6 +47,7 @@ Collectors may import inert fixture definitions, but cannot select their tests.
 """
 
 import argparse
+import importlib.util
 import io
 import json
 import os
@@ -320,6 +321,9 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     "tests.tools.test_native_handoffs",
                     "tests.tools.test_review_response",
                     "tests.tools.test_owner_phase_start",
+                    # Job 031: the preparation-refusal cause and manager log over
+                    # `test_owner_phase_start`'s disposable composed fixture.
+                    "tests.tools.test_preparation_refusal_cause",
                     # 00K owner attempt control: the design-lane settlement
                     # regression over the same disposable composed fixture.
                     # PARALLEL for `test_owner_phase_start`'s reason: one
@@ -356,6 +360,9 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     # -- building or selecting an artefact is a deployment act and this suite
     # deliberately performs neither.
     "tests.manager.test_integration_image",
+    # Job 03A: requirements.lock against simulated inventories and every
+    # worker recipe's build-time check step. Reads files only; no engine.
+    "tests.manager.test_dependency_lock",
     # W112630: the immutable integration evidence bundle. PARALLEL, and it
     # starts nothing: the version control is a deterministic read-only runner
     # over real temporary files, the bundle is published into one disposable
@@ -511,6 +518,11 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     # no engine, provider, network or shared resource. The tests.tools
     # package assigns this module to tools-pure.
     "tests.tools.test_broker_accounts",
+    # 049 a second instance on one broker root: fixture roots, registries and
+    # instance trees in case-owned temporary directories, a fake token
+    # endpoint; no engine, provider, network or shared resource. The
+    # tests.tools package assigns this module to tools-pure.
+    "tests.tools.test_broker_root",
     "tests.tools.test_terminal_job_archive",
     "tests.tools.test_live_ab",
     "tests.tools.test_managed_integration",
@@ -1664,8 +1676,39 @@ def account(collected, reports, optional=OPTIONAL_SKIPS):
             "duplicates": duplicates, "unaccounted": unaccounted, "uncollected": uncollected, "ok": ok}
 
 
+def dependency_mismatch(root, installed=None):
+    """Job 03A: this interpreter's locked distributions against `root`'s lock.
+
+    The children run on `sys.executable`, so what this process can see is what
+    they import. Run 162ffca4's worker image carried apt's jsonschema while the
+    lock pins another, and the only symptom was a required skip in `scans`.
+    Answers the one-line diagnosis, or None when the lock's runtime set is
+    installed at exactly its versions (or the checkout carries no lock or no
+    `worker/dependency_lock.py` to compare with). Build tools and distributions
+    the lock does not name are left to the image build check: a prepared
+    development environment carries the build lock's tools too, and they change
+    no test's result.
+    """
+    module = pathlib.Path(root).resolve().parent / "worker" / "dependency_lock.py"
+    lock = pathlib.Path(root) / "requirements.lock"
+    if not (module.is_file() and lock.is_file()):
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("baton_dependency_lock", module)
+        checker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checker)
+        text = lock.read_text(encoding="utf-8")
+        runtime = {name for name, one in checker.parse_lock(text).items() if one["section"] == "runtime"}
+        found = [one for one in checker.check(text, installed) if one[0] in runtime]
+    except (OSError, ValueError, SyntaxError, ImportError) as failure:
+        return f"worker image dependencies could not be compared with requirements.lock: {failure}"
+    return checker.message(found) if found else None
+
+
 def present_accounting(ledger, out):
     print("--- accounting ---", file=out)
+    if ledger.get("dependencies"):
+        print(f"[DEPENDENCIES] {ledger['dependencies']}", file=out)
     for one, why in ledger["optional_skipped"].items():
         print(f"[optional skip] {one}: {why}", file=out)
     for one, why in ledger["required_skipped"].items():
@@ -1862,6 +1905,7 @@ def main(argv=None, suite=None, out=sys.stdout, progress=sys.stderr):
         if options.account:
             ledger = account(expected, reports, suite.optional_skips)
             ledger["groups"] = suite.group_counts(expected)
+            ledger["dependencies"] = dependency_mismatch(suite.root)
             ledger["phases"] = summaries
             ledger["ok"] = ledger["ok"] and ok
             print("[groups] " + ", ".join(f"{name}={count}" for name, count in ledger["groups"].items()), file=out)

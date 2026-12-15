@@ -811,10 +811,12 @@ def _launch(store, operations, held):
         except ContractRefusal as refusal:
             detail = {"category": refusal.category, "code": refusal.code,
                       "message": refusal.message}
-            if _recorded_failure(operations, attempt, job):
+            observed = _recorded_failure(operations, attempt, job)
+            if observed:
                 # THE CANONICAL ENDING EXISTS, so this stage is over and the
                 # next projection reads it as `exceptional`. Containing it here
                 # is what keeps one failed stage from ending the sweep.
+                _log_preparation_refusal(stage_id, attempt, observed["preparation_failure"])
                 started.append(documents.stage_launch(
                     stage_id=stage_id, episode=attempt["episode"],
                     attempt_id=attempt["attempt_id"], outcome="refused",
@@ -857,8 +859,10 @@ def _launch(store, operations, held):
             # ONLY A FAULT THE MANAGER PROVED IT RECORDED IS CONTAINED. A
             # programming error has no such record, and turning one into a
             # per-stage outcome would bury it as a transient condition.
-            if not _recorded_failure(operations, attempt, job):
+            observed = _recorded_failure(operations, attempt, job)
+            if not observed:
                 raise
+            _log_preparation_refusal(stage_id, attempt, observed["preparation_failure"])
             started.append(documents.stage_launch(
                 stage_id=stage_id, episode=attempt["episode"],
                 attempt_id=attempt["attempt_id"], outcome="refused",
@@ -1277,6 +1281,8 @@ def _order_evidence(answer):
 def _recorded_failure(operations, attempt, job):
     """Did the Worker Manager durably record that THIS attempt will not run?
 
+    Answers the bound observation that proved it (truthy), or None.
+
     The one question that decides whether a launch failure is this stage's
     ending or this control plane's problem. It is asked through the same bound
     observation everything else here goes through, so a foreign attempt under
@@ -1289,8 +1295,35 @@ def _recorded_failure(operations, attempt, job):
     conclude that nothing was recorded.
     """
     observed = delegation.observation_of(operations, attempt, job)
-    return (observed["start_failure"] is not None
-            or observed["preparation_failure"] is not None)
+    return (observed if observed["start_failure"] is not None
+            or observed["preparation_failure"] is not None else None)
+
+
+def _log_preparation_refusal(stage_id, attempt, record):
+    """Job 031: ONE line in the manager's log stream when a preparation refusal is recorded.
+
+    Written where the refusal happens: only a `claimed` stage reaches the
+    launch pass and the recorded ending makes it `exceptional`, so each
+    attempt's refusal is logged once and an idle tick does no work for it. The
+    owner's typed record is what is logged, never the raised exception; the
+    message is re-checked against the secret boundary and withheld if it fails.
+    """
+    import sys
+    from ..contracts.secrets import check_no_durable_secret
+
+    failure = (record or {}).get("failure")
+    if not isinstance(failure, dict):
+        return
+    message = failure.get("message")
+    try:
+        check_no_durable_secret(message, what="a logged preparation refusal")
+    except ContractRefusal:
+        message = "(message withheld by the secret boundary)"
+    message = " ".join(str(message).split())
+    print(f"preparation refused: job={attempt['job_id']} stage={stage_id} "
+          f"attempt={attempt['attempt_id']} kind={failure.get('kind')} "
+          f"reason={failure.get('category')}/{failure.get('code')} message={message}",
+          file=sys.stderr, flush=True)
 
 
 def apply_offer_state(store, event):

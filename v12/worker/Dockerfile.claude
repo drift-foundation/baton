@@ -99,13 +99,37 @@ RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_VERSION}" \
 # forbidden). An image that carries the verifier and not the verified code's
 # one dependency composes a gate it cannot execute: measured, not assumed --
 # the frozen `unittest` argv died `ModuleNotFoundError: jsonschema` at
-# collection inside this artefact before any test ran. The Debian package
-# brings its own closure (attrs, referencing, rpds); no pip and no build
-# toolchain appear.
+# collection inside this artefact before any test ran.
+#
+# SUPERSEDED (Job 03A, 2026-12-14): the Debian package is NOT the locked
+# closure. It is whatever the mirror serves (jsonschema 4.19.x on trixie) while
+# `v12/python/requirements.lock` pins 4.26.0, so Run 162ffca4's worker could
+# not account the required `scans` group on base or candidate. Apt now
+# installs only system packages; the Python dependencies come from the lock.
 RUN apt-get update \
     && apt-get install --no-install-recommends -y ca-certificates git python3 \
-       python3-jsonschema python3-venv just=1.40.0-1+b1 \
+       python3-venv just=1.40.0-1+b1 \
     && rm -rf /var/lib/apt/lists/*
+
+# THE LOCKED PYTHON SET, by hash, and then THE CHECK THAT FAILS THE BUILD.
+#
+# The lock's runtime section is installed with `--require-hashes` into the
+# system interpreter's own site directory by a throwaway installer
+# environment, which is removed: the image keeps no pip. The next step compares
+# every distribution the interpreter can see with the lock and fails the build
+# naming each package with its expected and installed version.
+# `test_dependency_lock` requires that step in every `Dockerfile*`. The rpds-py
+# hash is the cp313 x86_64 wheel's, so another architecture fails here loudly.
+COPY worker/dependency_lock.py python/requirements.lock /opt/baton-image/
+RUN python3 /opt/baton-image/dependency_lock.py runtime \
+       /opt/baton-image/requirements.lock > /tmp/runtime.lock \
+    && python3 -m venv /tmp/installer \
+    && /tmp/installer/bin/pip install --no-cache-dir --no-compile --no-deps \
+       --disable-pip-version-check --only-binary=:all: --require-hashes \
+       --target "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+       -r /tmp/runtime.lock \
+    && rm -rf /tmp/installer /tmp/runtime.lock
+RUN ["python3", "/opt/baton-image/dependency_lock.py", "check", "/opt/baton-image/requirements.lock"]
 
 # THE WORKER, UNMODIFIED, AND ITS FROZEN CONTRACT AS DATA.
 #

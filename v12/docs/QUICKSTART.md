@@ -399,8 +399,9 @@ to a durable JSON file before dispatch. Choose a recoverable path with
 your operands; you do not author a manifest or launch packet.
 
 If `--request-file` is omitted, the client reports a file under
-`$XDG_STATE_HOME/baton-v12/creation-requests/` (default
-`~/.local/state/baton-v12/creation-requests/`) on stderr before dispatch.
+`$XDG_STATE_HOME/baton-v12/creation-requests/instance-<digest>/` (default
+`~/.local/state/baton-v12/creation-requests/instance-<digest>/`, one directory
+per instance) on stderr before dispatch.
 Preserve that file. After a lost reply or manager restart, repeat the original
 command with `--request-file` naming that file. It supplies the same UUID and
 compares all original request and instance operands. You can inspect the file

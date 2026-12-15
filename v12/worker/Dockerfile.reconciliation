@@ -48,6 +48,13 @@ COPY worker/worker-control-1.0.schema.json \
 # absent because there is nothing here for it to adapt, and an image carrying a
 # provider it never calls is an image whose credential surface nobody needed.
 
+# Job 03A: THE SELECTED BASE'S PYTHON SET IS CHECKED AGAINST THE LOCK. Nothing
+# is installed or copied over the base: the provider recipes (`Dockerfile.claude`,
+# `Dockerfile.codex`) carry the checker and their lock in `/opt/baton-image/`,
+# and re-running it here fails this build naming each package that differs. A
+# base without them is not a checked provider image and fails here too.
+RUN ["python3", "/opt/baton-image/dependency_lock.py", "check", "/opt/baton-image/requirements.lock"]
+
 # THE SAME FIXED NON-ROOT PAIR as every other image in this campaign and as the
 # adapter's `--user` restriction. Restated rather than inherited: the identity
 # this container runs as is a property a reviewer should read in the recipe

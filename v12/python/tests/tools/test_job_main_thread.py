@@ -337,6 +337,63 @@ raise SystemExit(job_manager.main(sys.argv[1:]))
             terminal = dict(doc['jobs'][0], mode='MANUAL', lifecycle='closed')
             self.assertEqual(job_observation.job_view(doc, terminal)['headline'], 'CLOSED')
 
+    def assert_question_history(self, held, expected):
+        from types import SimpleNamespace
+        from baton_v12.job_manager import projection
+        thread = self.conversation()
+        self.assertEqual(thread['requests'][0]['state'], expected)
+        self.assertEqual(thread['open_requests'], [])
+        self.assertIn(held['message'], [dict((key, value) for key, value in entry.items()
+                                          if key not in ('phase', 'thread_id')) for entry in thread['entries']])
+        self.assertEqual(main_thread.outstanding(self.jobs, 'job-a'), [])
+        doc = projection.status(self.jobs, self.acting(), observed_at=self.clock())
+        seen = job_observation.job_view(doc, doc['jobs'][0])
+        self.assertNotIn(seen['headline'], ('DECISION', 'ANSWER RECORDED'))
+        self.assertEqual(job_observation.decision_actions(doc['jobs'][0], seen['phases']), [])
+        snap = job_viewer.Snapshot(doc, received_at=0)
+        listing = job_tui.frame(job_tui.State(), snap, 0, 0, 40, 300)
+        opened = job_tui.step(listing.state, 'open', job_tui.view_of(snap))
+        detail = job_tui.frame(opened, snap, 0, 0, 40, 300)
+        for view in (listing, detail):
+            self.assertNotIn('Pending action:', str(view))
+            self.assertNotIn('DECISION', str(view))
+        history = '\n'.join(job_tui._thread_lines(SimpleNamespace(thread=thread, thread_failure=None), 300))
+        self.assertIn(QUESTION, history)
+        self.assertIn(expected, history)
+        self.assertNotIn('OWNER DECISION REQUIRED', history)
+
+    def test_03R_answered_continuation_remains_history_after_successor_finishes(self):
+        held, _ = self.escalation()
+        self.answer(held)
+        main_thread.reconcile(self.jobs, self.control, self.authority)
+        current = episodes.live_of(self.jobs, 'job-a/implementation')
+        episodes.end_episode(self.jobs, current, 'completed', 10)
+        self.restart()
+        self.assert_question_history(held, 'delivered')
+
+    def test_03R_superseded_question_stays_history_after_later_attempt_finishes(self):
+        held, _ = self.escalation()
+        stage = 'job-a/implementation'
+        ended = episodes.end_episode(self.jobs, episodes.live_of(self.jobs, stage), 'exceptional', 10)
+        current = episodes.open_next(self.jobs, stage, ended)
+        self.assert_question_history(held, 'superseded')
+        episodes.end_episode(self.jobs, current, 'completed', 11)
+        self.restart()
+        self.assert_question_history(held, 'superseded')
+        # Reading status and history never rewrites the hold or adds an answer.
+        self.assertIsNotNone(native_handoffs.hold_of(self.jobs, stage, 1))
+        self.assertIsNone(main_thread.decision_of(self.jobs, 'job-a', held['message']['message_id']))
+
+    def test_03R_another_stages_successor_does_not_answer_current_question(self):
+        held, _ = self.escalation()
+        stage = 'job-a/review'
+        ended = episodes.end_episode(self.jobs, episodes.live_of(self.jobs, stage), 'completed', 10)
+        current = episodes.open_next(self.jobs, stage, ended)
+        episodes.end_episode(self.jobs, current, 'completed', 11)
+        self.assertEqual(self.conversation()['requests'][0]['state'], 'open')
+        self.assertEqual(main_thread.outstanding(self.jobs, 'job-a')[0]['state'], 'open')
+        self.assertEqual(self.conversation()['open_requests'][0]['request_id'], held['message']['message_id'])
+
     def test_cases_6_7_restart_same_job_exactly_once_and_conflict(self):
         held, answered = self.escalation()
         original = copy.deepcopy(self.conversation()['entries'])

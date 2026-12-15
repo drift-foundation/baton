@@ -601,7 +601,17 @@ class TheComposedCause(AttemptCase):
                             ("code", "path"), ("message", "the input root is partial")):
             self.assertEqual(failure_cause.decode(composed["preparation_failure_" + name]),
                              (True, value))
-        self.assertIsNone(composed["cause"])
+        # Job 031: the recorded preparation failure IS the cause, typed and
+        # sourced, and it still claims no cessation.
+        cause = composed["cause"]
+        self.assertEqual(sorted(cause), sorted(failure_cause.PREPARATION_CAUSE_MEMBERS))
+        for name, value in (("component", "preparation"), ("outcome", "preparation-failed"),
+                            ("kind", "refusal"), ("category", "integrity"), ("code", "path"),
+                            ("message", "the input root is partial"), ("cessation", "unknown"),
+                            ("effects", ())):
+            self.assertEqual(failure_cause.decode(cause[name]), (True, value), name)
+        self.assertEqual(failure_cause.answer_of(composed), "known-typed-outcome")
+        self.assertIsNone(composed["unknown"])
         self.assertEqual(before, self.store._connection.total_changes)
 
     def test_preparation_text_is_rechecked_against_live_secrets(self):

@@ -104,7 +104,11 @@ class TheRecipeSaysWhatItWasReviewedToSay(unittest.TestCase):
         """A second `npm install` or `apt-get` here would mint a second
         unreviewed provider installation for one deployment, and make "which
         runtime answered" a question with two answers."""
-        self.assertNotIn("RUN", self.verbs)
+        # Job 03A: the ONE run is the base's own dependency check, which
+        # installs nothing; `test_dependency_lock` holds its exact form.
+        runs = [operand for one, operand in self.instructions if one == "RUN"]
+        self.assertEqual(runs, ['["python3", "/opt/baton-image/dependency_lock.py", "check", '
+                                '"/opt/baton-image/requirements.lock"]'])
         # OVER THE INSTRUCTIONS AND NOT THE PROSE. This recipe explains why it
         # does not install anything, and a check that read the comments would
         # fail on its own explanation.

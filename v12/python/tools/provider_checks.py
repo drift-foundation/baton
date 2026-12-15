@@ -23,6 +23,10 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools import broker_custody, credential_broker, user_credentials  # noqa: E402
+
 LIMIT = 1024 * 1024
 PROMPT = 'Reply with pong. Do not use tools, inspect files, or perform any other action.'
 # Selection must not accidentally become a check of an ambient API key/backend.
@@ -127,11 +131,40 @@ def discovered(root=None):
     return accounts, skipped
 
 
-def in_broker(home):
+INSTANCE_ENV = 'BATON_INSTANCE'
+REGISTRY_ENV = 'BATON_CREDENTIAL_SOURCES'
+
+
+def selected_root(instance=None, registry=None):
+    """Job 049: (broker root, where it came from). An instance's registry names it explicitly."""
+    registries = [registry] if registry else broker_custody.instance_registries(instance) if instance else []
+    if instance and not registries:
+        raise ValueError(f'instance {instance} names no credential-sources registry')
+    roots = {}
+    for place in registries:
+        held = user_credentials._registry(user_credentials._proved_read(
+            place, limit=user_credentials.MAX_REGISTRY_BYTES, what=f'credential source registry {place!r}'))
+        brokered = [one for one in held if one.get('format') in credential_broker.BROKER_FORMATS]
+        if brokered and 'broker_root' in brokered[0]:
+            roots.setdefault(brokered[0]['broker_root'], []).append(f'named by {shown(place)}')
+        elif brokered:
+            derived = credential_broker.root_of_source(brokered[0]['path']) or os.path.dirname(brokered[0]['path'])
+            roots.setdefault(derived, []).append(f'derived from {shown(place)}; name it there as "broker_root"')
+    if len(roots) > 1:
+        raise ValueError('the instance registries name more than one broker root: ' + ', '.join(sorted(roots)))
+    if roots:
+        (root, origins), = roots.items()
+        return Path(root), '; '.join(origins)
+    if os.environ.get(BROKER_ROOT_ENV):
+        return broker_root(), f'${BROKER_ROOT_ENV}'
+    return broker_root(), 'default; name an instance with --instance to use its registry'
+
+
+def in_broker(home, root=None):
     """A broker source: under the broker root, or -- whatever its root -- a
     home holding the broker's own lock or in-flight marker."""
     try:
-        Path(home).resolve().relative_to(broker_root().resolve())
+        Path(home).resolve().relative_to((broker_root() if root is None else Path(root)).resolve())
         return True
     except ValueError:
         pass
@@ -529,9 +562,31 @@ def main(argv=None):
     parser.add_argument('--timeout', type=float, default=45, help='seconds per check (default 45, max 300)')
     parser.add_argument('--live', action='store_true',
                         help='opt in: live CLI checks of configured interactive homes whose entry names no mode')
+    parser.add_argument('--instance', help=f'instance.json whose credential registry names the broker root (default ${INSTANCE_ENV})')
+    parser.add_argument('--credential-sources', help=f'a credential-sources registry naming the broker root (default ${REGISTRY_ENV})')
     args = parser.parse_args(argv)
     if not math.isfinite(args.timeout) or not 0 < args.timeout <= 300:
         parser.error('--timeout must be greater than zero and at most 300')
+    # Job 049: the broker root this instance uses, where it came from, its
+    # contract, and every second copy of its accounts in the known locations.
+    instance = args.instance or os.environ.get(INSTANCE_ENV) or None
+    try:
+        root, origin = selected_root(instance, args.credential_sources or os.environ.get(REGISTRY_ENV) or None)
+    except (OSError, ValueError, user_credentials.SourceRefusal) as refusal:
+        print(f'broker root unavailable: {refusal}', file=sys.stderr)
+        return 2
+    print(f'broker root: {shown(root)} ({origin})', flush=True)
+    attention = 0
+    try:
+        version, compatible = credential_broker.check_contract(str(root))
+        print(f'broker contract: root {version} (compatible with {compatible}); '
+              f'this release {credential_broker.BROKER_CONTRACT_VERSION}', flush=True)
+    except credential_broker.ContractRefusal as refusal:
+        print(f'broker contract: REFUSED: {refusal}', flush=True)
+        attention += 1
+    for fault in broker_custody.custody_faults(root, extra_instances=[str(Path(instance).resolve().parents[1])] if instance else ()):
+        print(f'CUSTODY {fault}', flush=True)
+        attention += 1
     selected = args.config or os.environ.get('PROVIDER_CHECKS_CONFIG')
     path = Path(selected).expanduser() if selected else config_root() / 'provider-checks.json'
     if selected or path.exists():
@@ -543,17 +598,17 @@ def main(argv=None):
             return 2
         print(f'config: {shown(path)}', flush=True)
     else:
-        accounts, skipped = discovered()
+        accounts, skipped = discovered(root)
         for name in skipped:
             print(f'skipped broker source {name!r}: provider not inferable (name it codex-<x> or claude-<x>)', flush=True)
         if not accounts:
-            print(f'No config ({shown(path)}) and no broker sources under {shown(broker_root())}. '
+            print(f'No config ({shown(path)}) and no broker sources under {shown(root)}. '
                   f'See docs/PROVIDER-CHECKS.md.', file=sys.stderr)
             return 2
-        print(f'no config: discovered {len(accounts)} broker sources under {shown(broker_root())}', flush=True)
+        print(f'no config: discovered {len(accounts)} broker sources under {shown(root)}', flush=True)
     # Job 043: a broker source is never checked live; an entry without a mode is
     # live only under `--live`; everything else reads token timing only.
-    accounts = [(provider, label, home, 'timing' if in_broker(home) else mode if mode is not None else ('live' if args.live else 'timing'))
+    accounts = [(provider, label, home, 'timing' if in_broker(home, root) else mode if mode is not None else ('live' if args.live else 'timing'))
                 for provider, label, home, mode in accounts]
     failed = 0
     checks = 0
@@ -563,7 +618,7 @@ def main(argv=None):
     try:
         with tempfile.TemporaryDirectory(prefix='baton-provider-checks-') as cwd:
             for provider, label, home, mode in accounts:
-                kind = ('broker, timing only' if in_broker(home) else
+                kind = ('broker, timing only' if in_broker(home, root) else
                         'interactive home, timing only' if mode == 'timing' else 'interactive home, live check')
                 print(f'[{provider}/{label}] source {shown(home)} ({kind})', flush=True)
                 if mode == 'timing':
@@ -597,9 +652,10 @@ def main(argv=None):
         return 130
     finally:
         signal.signal(signal.SIGTERM, previous)
-    print(f'{len(accounts)} accounts, {checks} checks, {failed} failed/inconclusive')
+    print(f'{len(accounts)} accounts, {checks} checks, {failed} failed/inconclusive'
+          + (f', {attention} broker custody/contract findings' if attention else ''))
     print('Report completed: ' + readable_time(utc_time(time.time())))
-    return 1 if failed else 0
+    return 1 if failed or attention else 0
 
 
 if __name__ == '__main__':

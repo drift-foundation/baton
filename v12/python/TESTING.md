@@ -1245,3 +1245,29 @@ source refuses the entire capture; retry obtains a common consistent cut once
 the sources stay stable. This replaces the earlier test's expectation that a
 capture spanning concurrent commits succeeds by retaining cross-store read
 transactions. Successful snapshots still preserve all four stores consistently.
+
+Job 03A adds `tests.manager.test_dependency_lock` (parallel registry,
+`manager-pure`): `worker/dependency_lock.py` against simulated inventories and
+every `worker/Dockerfile*`'s build-time check step. An accounted run whose
+interpreter lacks the lock's runtime set at its versions prints
+`[DEPENDENCIES] worker image dependencies differ from requirements.lock: …`
+first in its accounting block. Affected groups: `manager-pure` (also
+`test_claude_agent`, `test_codex_draft`, `test_integration_image`,
+`test_worker_image`) and `tools-pure` (`test_installed_worker`,
+`test_parallel_runner`, `test_environment`).
+
+### Current-attempt pending owner questions (03R)
+
+`sh v12/python/verify-03R-pending-action.sh` uses plain `python3 -B` and at
+most four runner workers. It selects individual IDs from MainConversation and
+the owner-Start regression in `test_owner_phase_start` (group `tools-pure`).
+It runs no whole groups, slow classes, live providers/engines or frozen builds,
+and needs no host-prepared interpreter. Real stores and owner operations are
+exercised with deterministic provider/engine boundaries. Existing expectations
+and test registries are unchanged.
+
+The gate checks current open questions, delivered answers, same-phase
+supersession (including finished successors), unrelated-phase isolation, and
+status/TUI list, detail and thread history. Set `BATON_03R_SUMMARY` to retain
+the JSON accounting ledger and before/after source identities alongside the
+console log. Run on the final candidate only and reuse this evidence in review.

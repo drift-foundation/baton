@@ -14,6 +14,20 @@ verifier_probe = importlib.util.module_from_spec(_probe_spec)
 _probe_spec.loader.exec_module(verifier_probe)
 
 
+def report_dependencies(expected, actual, err=sys.stderr, locator='/opt/baton-image/dependency_lock.py'):
+    """Job 03A: name each package that differs from requirements.lock."""
+    try:
+        spec = importlib.util.spec_from_file_location('dependency_lock', locator)
+        lock = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lock)
+        found = lock.compare(expected, actual, list(expected))
+        if found:
+            print(lock.message(found, lock.VERIFIER_RECIPE), file=err)
+    except (OSError, ImportError, AttributeError):
+        print('worker image dependencies differ from requirements.lock: expected '
+              + json.dumps(expected, sort_keys=True) + ', installed ' + json.dumps(actual, sort_keys=True), file=err)
+
+
 def prepare():
     began = time.monotonic()
     request = json.loads(Path('/input/request.json').read_text())
@@ -78,6 +92,8 @@ def prepare():
             inventory = environment.exact_setup('/scratch/venv', chosen=sys.executable)
         except environment.SetupRefusal as failure:
             cause = str(failure)
+            if cause == 'dependency-invalid' and getattr(failure, 'expected', None):
+                report_dependencies(failure.expected, failure.actual)
             raise verifier_probe.Refusal(cause if cause in verifier_probe.CAUSES else 'dependency-invalid') from None
         evidence = verifier_probe.probe(environment, distribution, just_version=request['profile']['profile']['just_version'])
         evidence.update(inventory=inventory, preparation_millis=int((time.monotonic() - began) * 1000))

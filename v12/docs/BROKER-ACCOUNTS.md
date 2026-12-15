@@ -16,8 +16,32 @@ Optional account names narrow the set. Instances on different roots share
 nothing; instances on one root serialize per account through the broker's own
 `<source>.broker-lock`.
 
+Every run first prints the root, its contract (below) and any second copy of an
+account the custody guard finds. A root written by a newer, incompatible
+contract is refused (exit 2) and nothing in it is touched; `refresh` and `login`
+also refuse (exit 1) while a second copy exists.
+
+An instance names its root in its credential-source registry
+(`<instance>/config/credential-sources.json`, `baton.user-credential-sources/1`):
+
+```json
+{"schema": "baton.user-credential-sources/1",
+ "broker_root": "/home/<user>/.config/baton/broker",
+ "sources": [{"provider": "operator-file", "reference": "claude-main",
+              "path": "/home/<user>/.config/baton/broker/claude-main/.credentials.json",
+              "format": "claude-oauth-broker", "token_endpoint": "https://...", "client_id": "..."}]}
+```
+
+With `broker_root` named, every brokered source must be exactly
+`<broker_root>/<claude-*|codex-*>/<provider file>`; otherwise delivery and
+`bootstrap` preflight refuse. A registry written before 049 may omit it, but its
+brokered sources must still share one root. `just provider-checks` prints the
+root and where it came from ([Provider checks](PROVIDER-CHECKS.md)).
+
 ## Subcommands
 
+- `check`: the root's contract and the custody guard only. Exit 1 when a second
+  copy is found (each `CUSTODY` line names its path and fix), 0 otherwise.
 - `status`: per account, the token age, access expiry (Claude) or last refresh
   (Codex), whether `<source>.broker-inflight` is present, and whether modes are
   private (directory 0700, source 0600, owned by you). Timing only: no CLI is
@@ -64,3 +88,136 @@ just broker-accounts refresh
 just broker-accounts login claude-main
 just broker-accounts login --force codex-team
 ```
+
+## The broker root contract
+
+Several instances, possibly running different releases, share one root, so the
+root is a versioned contract: `credential_broker.BROKER_CONTRACT_VERSION`
+(`v12/python/tools/credential_broker.py`), currently **2**. A release's
+`MANIFEST.json` records it as its broker contract.
+
+What the contract covers:
+
+- **Layout and source shapes.** `<root>/<claude-*|codex-*>/<file>`: Claude
+  `.credentials.json` (`claudeAiOauth` with `accessToken`, `refreshToken`,
+  integer `expiresAt` in ms, non-empty `scopes`); Codex `auth.json` (`tokens`
+  with `access_token` a JWT carrying `exp`, `refresh_token`, `id_token`;
+  `last_refresh` an RFC 3339 instant). Directory 0700; source an ordinary file
+  owned by the user, no group or other bits, at most 1 MiB, written only by
+  atomic, fsynced same-directory replacement at 0600.
+- **Lock and markers.** Every read for delivery and every refresh holds an
+  exclusive `flock` on `<source>.broker-lock` and re-reads the source under it.
+  `<source>.broker-inflight` exists from before a refresh grant until the newest
+  refresh token is durable; a marker that survives its lock holder means a grant
+  may have been spent, and every delivery refuses until a new login.
+  `<source>.broker-relogin` records a definite `invalid_grant`.
+- **Refresh semantics.** Refresh only when the access token would not outlive
+  `MIN_WORKER_VALIDITY_SECONDS` (7200) + `MIN_REFRESH_MARGIN_SECONDS` (1800), or
+  a Codex `last_refresh` is near eight days old; store the rotated refresh token
+  before anything else in the answer is validated; deliver to workers only the
+  access-only derivative (Claude without `refreshToken`; Codex with
+  `refresh_token` empty). Nothing outside the broker holds a refresh token.
+- **The contract file.** `<root>/broker-contract.json`:
+  `{"schema": "baton.broker-root-contract/1", "version": V, "compatible_with": C}`,
+  written atomically at 0600 under `<root>/broker-contract.json.lock`. `V` is the
+  newest contract that has written the root, `C` the oldest contract whose
+  implementations may still share it. A root without the file is contract 1.
+
+| Version | Release | Change | Compatible with |
+| --- | --- | --- | --- |
+| 1 | 03B/03D | Layout, shapes, lock, markers and refresh semantics above; no contract file. | 1 |
+| 2 | 049 | The contract file; an instance registry names its `broker_root`; the custody guard. Nothing an implementation of 1 reads or writes changed. | 1 |
+
+Rules every release follows:
+
+1. A release implementing contract `N` uses a root whose `compatible_with` ≤ `N`,
+   whatever its `version`; so releases with contracts 1 and 2 share one root.
+2. A root whose `compatible_with` > `N` is a **newer, incompatible contract**:
+   delivery, `broker-accounts` and `provider-checks` refuse, before the source is
+   opened, with the fix: upgrade that instance to a release whose broker contract
+   is at least `compatible_with` (`just releases`, then
+   `just deploy <instance> <version>`). The refusing release never writes the
+   source, the markers or the contract file.
+3. Before it writes a source (a refresh or a login), a release stamps the
+   contract file, only ever raising `version` to its own and `compatible_with`
+   to its own floor (`BROKER_CONTRACT_COMPATIBLE`, currently 1). A delivery that
+   needs no refresh writes nothing.
+4. A change that an older implementation would misread (a new source shape, a
+   different lock, different refresh semantics) is a new version with
+   `compatible_with` equal to it, and ships with an explicit migration run while
+   every instance on the root is stopped. Additive changes keep
+   `compatible_with`.
+
+## One copy per account: the custody guard
+
+Subscription refresh tokens rotate on every refresh, so a second copy of an
+account's login is a second refresher, and either side's first refresh logs the
+other out. `broker-accounts` (every subcommand) and `provider-checks` run the
+guard (`v12/python/tools/broker_custody.py`) and name each copy with its path and
+fix. It reads only these **known locations** and never crawls a home directory:
+
+- The instances root `~/baton-instances` (`BATON_INSTANCES_ROOT` overrides it):
+  its immediate, non-symlink subdirectories `I`, plus an instance named with
+  `--instance`.
+- Registries: every `credential_sources` named by a worker of
+  `I/instance/deployment.json`, and `I/config/credential-sources.json`.
+- Loose copies: `I/config/{auth.json,.credentials.json}` and
+  `I/config/*/{auth.json,.credentials.json}`.
+- Worker homes named by those workers: `<credential_home>/credentials/*/*` and
+  `<provider_home_root>/*/*/{auth.json,.credentials.json}`.
+
+Faults:
+
+- **second root**: a registry names a brokered source outside the shared root
+  for an account the root also holds (same account directory name, same Codex
+  `account_id`, or the same refresh token). Fix:
+  `in <registry> set "broker_root": "<root>" and "path": "<root>/<account>/<file>", then rm -- <copy>`.
+  A registry naming a refresh-capable login as a plain (unbrokered) source is
+  also a second refresher. Fix:
+  `just broker-accounts --root <root> login <account>`, make the entry brokered
+  at that path, then `rm -- <copy>`.
+- **copy**: a file in a loose-copy or worker-home location that carries a
+  non-empty refresh token. Fix: `rm -- <copy>`; for a worker-home copy,
+  `after the attempt has ended, rm -- <copy>`. A credential slot copy also says
+  whether its attempt is STILL LIVE or has ended, read from the manager's
+  `<credential_home>/credential-state/<attempt>.json` lifecycle record (that one
+  JSON file, read-only; no store is opened); for a provider home it says this
+  is not recorded there. Access-only derivatives carry no refresh token and are
+  never faults.
+
+Interactive homes (`~/.claude`, `~/.codex`) are outside the known locations:
+never log in to a broker account there.
+
+## Adding a second instance on this box
+
+For another team's instance beside ours, same Unix user, same broker root and
+accounts (see also the v12 README, "A second instance on the same machine").
+
+1. **Check the root first.** From our instance:
+   `just broker-accounts check` and `just broker-accounts status`. Both must
+   show `broker contract: ...` (not REFUSED), no `CUSTODY` line and no account
+   needing login.
+2. **Install.** Unpack the release and run its `bootstrap` with
+   `--destination ~/baton-instances/<team>-<ts>`. Cap the worker pool so both
+   instances' combined concurrency fits the four accounts.
+3. **Point it at the shared root.** Write
+   `~/baton-instances/<team>-<ts>/config/credential-sources.json` (0600) with
+   `"broker_root": "<our root, absolute>"` and brokered entries whose `path` is
+   `<root>/<account>/<file>` of the existing accounts, with the same `format`,
+   `token_endpoint` and `client_id` as ours. Do not copy any `auth.json` or
+   `.credentials.json` anywhere, and do not create a second root.
+4. **Check it.**
+   `BATON_INSTANCE=~/baton-instances/<team>-<ts>/instance/instance.json just provider-checks`
+   must print `broker root: <our root> (named by ...)`, the same sources as ours,
+   a non-refused contract and no `CUSTODY` line. Run `just broker-accounts check`
+   again; it now also scans the new instance.
+5. **Operate.** The team names its instance explicitly on every command
+   (`--instance .../instance.json`); `current` stays ours. Neither instance ever
+   runs `claude auth login` or `codex login` outside `just broker-accounts login`.
+6. **Upgrades.** Either instance may run any release whose broker contract is
+   compatible with the root. A release that refuses the root's contract names the
+   release to deploy instead; never edit or delete `broker-contract.json` to get
+   past it.
+7. **Removing it.** Stop the team's stack, then delete its instance directory.
+   The broker root and its accounts stay with us.
+

@@ -569,6 +569,26 @@ def check_text(value, what):
     return value
 
 
+def default_request_path(named, place, environ=None):
+    """Where an operand file is retained when no `--request-file` is named.
+
+    Job 049: namespaced per instance (a digest of the instance path), so two
+    instances run by one user never share the directory. A file retained under
+    the old, shared directory is still found there, so a retry after an upgrade
+    names the same request.
+    """
+    import hashlib
+    import os
+
+    environ = os.environ if environ is None else environ
+    base = Path(environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")) / "baton-v12/creation-requests"
+    legacy = base / (named + ".json")
+    instance = place.get("instance") if isinstance(place, dict) else None
+    if not isinstance(instance, str) or legacy.exists():
+        return legacy
+    return base / ("instance-" + hashlib.sha256(instance.encode("utf-8")).hexdigest()[:16]) / (named + ".json")
+
+
 def retain_request(request, *, path=None, place=None):
     """Persist client operands before dispatch; an existing file is immutable.
 
@@ -586,8 +606,7 @@ def retain_request(request, *, path=None, place=None):
     if path is None:
         named = explicit or str(uuid.uuid4())
         creation.ordinary_uuid(named)
-        base = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state")))
-        path = base / "baton-v12/creation-requests" / (named + ".json")
+        path = default_request_path(named, place)
     path = Path(path).absolute()
 
     def sync_directory(directory):

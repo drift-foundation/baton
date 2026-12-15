@@ -78,8 +78,11 @@ account must have exactly one refresher. Instances on one broker root serialize 
 account through the broker's lock and give workers access tokens only
 ([Broker accounts](docs/BROKER-ACCOUNTS.md)). Run both instances as the same user on the same
 broker root, and never log in to those accounts anywhere else. The broker root is a versioned
-contract: releases on either side must keep working with it, and a release that finds a newer
-contract refuses rather than rewriting it (Job 049).
+contract (`BROKER_CONTRACT_VERSION`, currently 2): releases on either side must keep working with
+it, and a release that finds a newer, incompatible contract refuses rather than rewriting it. Each
+instance's credential-source registry names the root as `broker_root`, `just provider-checks` prints
+it, and a second copy of an account's login in a known instance location is refused with its path
+and fix ([runbook: adding a second instance on this box](docs/BROKER-ACCOUNTS.md#adding-a-second-instance-on-this-box)).
 
 **Kept separate per instance:** stores, state, logs, worker container names and networks,
 workspace and scratch roots. Worker images are shared by digest.

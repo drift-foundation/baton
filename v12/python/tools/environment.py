@@ -414,6 +414,7 @@ def exact_setup(root, *, chosen='python3', runner=subprocess.run):
     if inventory.returncode:
         raise SetupRefusal('dependency-invalid')
     normalize = lambda name: re.sub(r'[-_.]+', '-', name).lower()
+    actual = expected = None
     try:
         actual = {normalize(k): v for k, v in json.loads(inventory.stdout).items()}
         expected = {}
@@ -428,7 +429,12 @@ def exact_setup(root, *, chosen='python3', runner=subprocess.run):
         if not expected or actual != expected:
             raise ValueError('inventory differs')
     except (ValueError, TypeError, AttributeError):
-        raise SetupRefusal('dependency-invalid') from None
+        refusal = SetupRefusal('dependency-invalid')
+        # Job 03A: keep both sides, so the caller names each package rather
+        # than reporting a bare cause.
+        refusal.expected = expected if isinstance(expected, dict) else {}
+        refusal.actual = actual if isinstance(actual, dict) else {}
+        raise refusal from None
     checked = runner([executable, '-I', '-m', 'pip', 'check'], capture_output=True, text=True)
     smoke = runner([executable, '-I', '-c', 'import jsonschema,referencing,rpds,attrs'], capture_output=True, text=True)
     if checked.returncode or smoke.returncode:

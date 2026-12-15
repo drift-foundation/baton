@@ -109,7 +109,7 @@ __all__ = ["COMPONENTS", "OUTCOMES", "CESSATION", "EFFECTS",
            # a second decoder would be a second answer to "is this member
            # known", which is the mistake the wrapper rule exists to stop.
            "READ_SCHEMAS", "ANSWERS", "ANSWER_OF_OUTCOME",
-           "CAUSE_MEMBERS", "FIELD_BOUND",
+           "CAUSE_MEMBERS", "PREPARATION_CAUSE_MEMBERS", "FIELD_BOUND",
            "decode", "answer_of", "absent_of",
            # W385424: THE WORKER'S OWN DECLARED ENDING, which is a DIFFERENT
            # AXIS from the cessation the four answers are about. Exported for
@@ -184,6 +184,10 @@ ANSWERS = (
 CAUSE_MEMBERS = ("component", "operation_id", "outcome", "cessation",
                  "correlation_id", "runtime_id", "effects", "category",
                  "code", "superseded", "intent_recorded")
+# Job 031: A PREPARATION CAUSE carries the cessation members (so every reader
+# of a cause reads one shape) plus the refusal's own typed kind and bounded,
+# secret-checked message.
+PREPARATION_CAUSE_MEMBERS = CAUSE_MEMBERS + ("kind", "message")
 
 # EVERY EMITTED STRING IS BOUNDED. Nothing here composes a value out of
 # somebody else's text, so this is a backstop rather than a truncation point:
@@ -343,6 +347,12 @@ ANSWER_OF_OUTCOME = {
 # outcome. It is not in `OUTCOMES` because no acting path can record it: it is
 # what the ABSENCE of an outcome record beside a present intent means.
 ANSWER_OF_OUTCOME["ordered-without-outcome"] = "intent-only"
+# Job 031: AND THE ONE A RECORDED PREPARATION FAILURE REACHES when no component
+# recorded a cessation. The deployment refused to carry the attempt further and
+# says so with a typed kind, category, code and message; it is no account of
+# whether a runtime ever existed, so its cessation stays `unknown` and it reads
+# as a known typed outcome, never as `ceased`.
+ANSWER_OF_OUTCOME["preparation-failed"] = "known-typed-outcome"
 
 
 def _component(component):
@@ -1161,6 +1171,36 @@ def _known(value, source):
             f"one this manager can own, and it is reported unknown rather "
             f"than shortened into a different identity")
     return {"known": True, "value": value, "source": source}
+def _preparation_cause(attempt, record):
+    """Job 031: a recorded preparation failure IS the attempt's cause when no
+    component recorded ordering a cessation.
+
+    Composed only from the owner's typed record (`attempt_preparation_failure_of`)
+    and nothing derived. A cessation record, when one exists, stays the cause:
+    it establishes facts about the runtime this record cannot, and the
+    preparation facts remain on their own axes beside it. Cessation is a KNOWN
+    `unknown`: the record says no further launch will be attempted, not what
+    exists on the engine, and it orders no effect.
+    """
+    source = "attempts.attempt_preparation_failure_of"
+    return {
+        "component": _known("preparation", source),
+        "operation_id": _known(_attempts._preparation_failure_operation_id(attempt), source),
+        "outcome": _known("preparation-failed", source),
+        "cessation": _known("unknown", "failure_cause"),
+        "correlation_id": _unknown("a preparation failure orders no cessation, so no cessation correlation exists"),
+        "runtime_id": (_known(record["runtime_id"], source) if record.get("runtime_id") is not None
+                       else _unknown("this manager recorded no failed preparation naming a runtime for this attempt")),
+        "effects": _known((), source),
+        "category": _preparation_fact(record, "category"),
+        "code": _preparation_fact(record, "code"),
+        "superseded": _known(0, source),
+        "intent_recorded": _known(False, "attempt.cessation-intent"),
+        "kind": _preparation_fact(record, "kind"),
+        "message": _preparation_fact(record, "message"),
+    }
+
+
 def _preparation_fact(record, member):
     # Read only the owner's typed failure, never the whole journal document.
     value = (record or {}).get("failure", {}).get(member)
@@ -1939,6 +1979,8 @@ def _attempt_failure_cause_of(store, attempt_id):
         absent.append("runtime.start-failed")
     if preparation is None:
         absent.append("runtime.preparation-failed")
+    if cause is None and preparation is not None:
+        cause = _preparation_cause(found, preparation)
     unknown = None
     if cause is None and start_failure is None and preparation is None:
         # AND THE ABSENCE OF A START-FAILURE OR PREPARATION-FAILURE RECORD IS

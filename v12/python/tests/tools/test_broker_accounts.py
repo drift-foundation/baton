@@ -86,7 +86,9 @@ class BrokerAccountsTest(unittest.TestCase):
 
     def run_tool(self, *argv, env=None, **kwargs):
         out = io.StringIO()
-        environment = {"BATON_BROKER_ROOT": str(self.root), "PATH": f"{self.bin}:/usr/bin:/bin", "LOG": str(self.log)}
+        # Job 049: the custody guard scans only this case's own (empty) instances root.
+        environment = {"BATON_BROKER_ROOT": str(self.root), "PATH": f"{self.bin}:/usr/bin:/bin", "LOG": str(self.log),
+                       "BATON_INSTANCES_ROOT": str(self.tmp / "instances")}
         environment.update(env or {})
         with mock.patch.dict(os.environ, environment), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             code = broker_accounts.main(list(argv), clock=self.clock, **kwargs)

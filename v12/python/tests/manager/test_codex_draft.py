@@ -248,8 +248,9 @@ class InventoryAndRecipe(unittest.TestCase):
         prior_copies = [shlex.split(line)[1:] for line in prior if line.startswith("COPY ")]
         for item in prior_copies:
             self.assertIn(item, copies)
-        for source, target in copies:
-            self.assertTrue((WORKER.parent / source).exists(), source)
+        for *sources, target in copies:
+            for source in sources:
+                self.assertTrue((WORKER.parent / source).exists(), source)
         self.assertIn(["worker/codex_agent.py", "/opt/baton/codex_agent.py"], copies)
         self.assertIn(["worker/codex_entry.py", "/opt/baton/codex_entry.py"], copies)
         for line in prior:

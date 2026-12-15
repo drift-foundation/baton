@@ -1139,6 +1139,62 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.assertEqual(job_control.rounds_used_in(self.job._connection, 'job-a'), 0)
         self.assertEqual(len(self.engine.starts), 1)
 
+    def test_03R_owner_start_retires_question_and_completed_attempts_do_not_revive_it(self):
+        from types import SimpleNamespace
+        from baton_v12 import native_handoff
+        from baton_v12.job_manager import native_handoffs, projection
+        from tools import job_observation, job_tui, job_viewer
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        attempt = self.only_attempt(self.ops, 'implementation')
+        question = 'Please supply the owner-required main commit 06a4b27b.'
+        self.assertEqual(self.turn(self.control, 'implementation', attempt,
+            self.mounted(self.ops, 'implementation', attempt), edits={
+                'harness.py': "print('retained question')\n",
+                'handoff/request.json': json.dumps(dict(native.REQUEST, kind=native_handoff.FINDING_KIND, body=question))}), 0)
+        self.drive(self.job, self.ops, 'implementation', native_handoffs.AWAITING_STATE)
+        self.drive(self.job, self.ops, 'review', 'waiting')
+        review = self.only_attempt(self.ops, 'review')
+        self.assertEqual(self.turn(self.control, 'review', review,
+            self.mounted(self.ops, 'review', review), response=native.ESCALATION), 0)
+        self.drive(self.job, self.ops, 'review', native_handoffs.ANSWERED_STATE, ticks=12)
+        before = projection.status(self.job, self.ops, observed_at=fixtures.NOW)
+        view = job_observation.job_view(before, before['jobs'][0])
+        self.assertEqual(view['headline'], 'DECISION')
+        self.assertIn(question, str(job_observation.decision_actions(before['jobs'][0], view['phases'])))
+        self.ops.close()
+        selected = self.select(operation='answer-question', body='The required commit is supplied; continue.')
+        self.assertEqual(main_thread.outstanding(self.job, 'job-a'), [])
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        self.assertEqual(self.turn(self.control, 'implementation', selected['attempt_id'],
+            self.mounted(self.ops, 'implementation', selected['attempt_id']),
+            edits={'harness.py': "print('finished')\n"}), 0)
+        self.drive(self.job, self.ops, 'implementation', 'completed')
+        self.drive(self.job, self.ops, 'review', 'waiting')
+        review = episodes.live_of(self.job, 'job-a/review')['attempt_id']
+        self.finish_review(review, 'accepted')
+        self.drive(self.job, self.ops, 'review', 'completed')
+        doc = projection.status(self.job, self.ops, observed_at=fixtures.NOW)
+        view = job_observation.job_view(doc, doc['jobs'][0])
+        self.assertEqual([phase['state'] for phase in view['phases']], ['completed', 'completed'])
+        self.assertEqual(job_observation.decision_actions(doc['jobs'][0], view['phases']), [])
+        self.assertNotIn(view['headline'], ('DECISION', 'ANSWER RECORDED'))
+        snap = job_viewer.Snapshot(doc, received_at=0)
+        listing = job_tui.frame(job_tui.State(), snap, 0, 0, 40, 300)
+        detail = job_tui.frame(job_tui.step(listing.state, 'open', job_tui.view_of(snap)), snap, 0, 0, 40, 300)
+        for rendered in (listing, detail):
+            self.assertNotIn('Pending action:', str(rendered))
+            self.assertNotIn('DECISION', str(rendered))
+        with Authority.open_readonly(self.authority_path, expected_authority_uuid=self.config['authority_uuid']) as authority:
+            thread = main_thread.read(self.job, authority, 'job-a')
+        self.assertEqual(thread['requests'][0]['state'], 'superseded')
+        self.assertEqual(thread['open_requests'], [])
+        history = '\n'.join(job_tui._thread_lines(SimpleNamespace(thread=thread, thread_failure=None), 300))
+        self.assertIn(question, history)
+        self.assertIn('superseded', history)
+        self.assertNotIn('OWNER DECISION REQUIRED', history)
+
     def test_instruction_is_bound_before_provider_and_notes_do_not_start(self):
         selected = self.select(body='Use the narrower correction and retain concise evidence.')
         with Authority.open_readonly(self.authority_path, expected_authority_uuid=self.config['authority_uuid']) as authority:

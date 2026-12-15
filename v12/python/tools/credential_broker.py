@@ -36,8 +36,9 @@ import stat
 import time
 import urllib.request
 
-__all__ = ["BROKER_FORMATS", "BrokerRefusal", "HttpRefresher", "RELOGIN", "RefreshUncertain",
-           "MIN_REFRESH_MARGIN_SECONDS", "access_only"]
+__all__ = ["BROKER_CONTRACT_COMPATIBLE", "BROKER_CONTRACT_VERSION", "BROKER_FORMATS", "BrokerRefusal",
+           "ContractRefusal", "HttpRefresher", "RELOGIN", "RefreshUncertain", "MIN_REFRESH_MARGIN_SECONDS",
+           "access_only", "check_contract", "read_contract", "root_of_source", "stamp_contract"]
 
 CLAUDE_FORMAT = "claude-oauth-broker"
 CODEX_FORMAT = "codex-oauth-broker"
@@ -52,6 +53,24 @@ MIN_REFRESH_MARGIN_SECONDS = 1800
 # age while a worker holds it, or the worker would try to refresh.
 CODEX_REFRESH_AGE_SECONDS = 8 * 24 * 3600
 
+# THE BROKER ROOT IS A VERSIONED CONTRACT (Job 049; docs/BROKER-ACCOUNTS.md,
+# "The broker root contract"). Several instances, possibly of different
+# releases, share one root, so its source shapes, lock and in-flight protocol
+# and refresh semantics are versioned. The root's `broker-contract.json`
+# records the newest contract that wrote it (`version`) and the oldest contract
+# whose implementations may still share it (`compatible_with`). A root without
+# the file is contract 1 (03B/03D, before the file existed).
+#   1  03B/03D: <account>/<source>, `.broker-lock` flock, `.broker-inflight`,
+#      `.broker-relogin`, refresh semantics below.
+#   2  049: adds the root file and an instance registry's named `broker_root`.
+#      Nothing an implementation of 1 reads or writes changed: compatible with 1.
+BROKER_CONTRACT_VERSION = 2
+# The oldest contract this release's writes stay correct for.
+BROKER_CONTRACT_COMPATIBLE = 1
+CONTRACT_FILE = "broker-contract.json"
+CONTRACT_SCHEMA = "baton.broker-root-contract/1"
+ACCOUNT_PREFIXES = ("claude-", "codex-")
+
 MAX_SOURCE_BYTES = 1048576
 MAX_RESPONSE_BYTES = 65536
 _PRIVATE = 0o077
@@ -59,6 +78,10 @@ _PRIVATE = 0o077
 
 class BrokerRefusal(Exception):
     """A broker outcome; its text names no path, token or response body."""
+
+
+class ContractRefusal(BrokerRefusal):
+    """The broker root follows a contract this release does not implement; nothing was written."""
 
 
 class RefreshUncertain(BrokerRefusal):
@@ -202,6 +225,78 @@ def _instant(text):
 
 def _rfc3339(seconds):
     return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+# -- the root contract -----------------------------------------------------------
+
+
+def root_of_source(place):
+    """The broker root of a source at <root>/<claude-*|codex-*>/<file>; None for any other layout."""
+    account = os.path.dirname(place)
+    if not os.path.basename(account).startswith(ACCOUNT_PREFIXES):
+        return None
+    return os.path.dirname(account)
+
+
+def read_contract(root):
+    """(version, compatible_with) of a root; (1, 1) when it has no contract file. Never writes."""
+    try:
+        handle = os.open(os.path.join(root, CONTRACT_FILE), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return 1, 1
+    except OSError as failure:
+        raise ContractRefusal(f"the broker root contract file could not be opened ({type(failure).__name__})") from None
+    try:
+        raw = os.read(handle, 4097)
+    finally:
+        os.close(handle)
+    try:
+        document = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique) if len(raw) <= 4096 else None
+    except (UnicodeError, ValueError, RecursionError):
+        document = None
+    version = document.get("version") if type(document) is dict else None
+    compatible = document.get("compatible_with") if type(document) is dict else None
+    if (type(document) is not dict or document.get("schema") != CONTRACT_SCHEMA or type(version) is not int
+            or type(compatible) is not int or not 1 <= compatible <= version):
+        raise ContractRefusal("the broker root contract file is not a baton.broker-root-contract/1 document; "
+                              "restore it from another instance's root or remove it only if every instance on "
+                              "this root runs broker contract 1")
+    return version, compatible
+
+
+def _contract_fix(compatible):
+    return (f"the broker root requires broker contract {compatible} or newer and this release implements "
+            f"{BROKER_CONTRACT_VERSION}; nothing was read or written. Upgrade this instance to a release whose "
+            f"broker contract is at least {compatible}: `just releases` lists each release's contract, then "
+            f"`just deploy <instance> <version>`")
+
+
+def check_contract(root):
+    """Refuse a root written by a newer, incompatible contract; answer (version, compatible_with)."""
+    version, compatible = read_contract(root)
+    if compatible > BROKER_CONTRACT_VERSION:
+        raise ContractRefusal(_contract_fix(compatible))
+    return version, compatible
+
+
+def stamp_contract(root):
+    """Record this release's contract in the root before it writes a source there.
+
+    Only ever raises `version` (and `compatible_with` to at least this release's
+    floor); an incompatible root is refused and left untouched. Atomic 0600
+    replacement under the root's own lock, so concurrent stampers serialize.
+    """
+    place = os.path.join(root, CONTRACT_FILE)
+    lock = os.open(place + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        version, compatible = check_contract(root)
+        absent = not os.path.lexists(place)
+        if absent or version < BROKER_CONTRACT_VERSION or compatible < BROKER_CONTRACT_COMPATIBLE:
+            _write_source(place, {"schema": CONTRACT_SCHEMA, "version": max(version, BROKER_CONTRACT_VERSION),
+                                  "compatible_with": max(compatible, BROKER_CONTRACT_COMPATIBLE)})
+    finally:
+        os.close(lock)
 
 
 # -- provider shapes -----------------------------------------------------------
@@ -378,7 +473,7 @@ class HttpRefresher:
 # -- the broker -------------------------------------------------------------------
 
 
-def access_only(place, *, format, min_validity_seconds, refresher, token_endpoint, client_id, clock=None):
+def access_only(place, *, format, min_validity_seconds, refresher, token_endpoint, client_id, clock=None, root=None):
     """The access-only derivative of ONE account's source, refreshing it first if needed.
 
     Under an exclusive lock on the source's sibling lock file: re-read the
@@ -394,8 +489,16 @@ def access_only(place, *, format, min_validity_seconds, refresher, token_endpoin
     a grant whose answer could not be stored (crash, timeout, unreadable or
     unusable answer) leaves the marker, and every later delivery refuses with
     RELOGIN until the operator replaces the source and removes the marker.
+
+    THE ROOT CONTRACT (Job 049). `root` is the instance registry's named
+    broker root, else the root of a <root>/<account>/<file> source. A root
+    whose contract this release does not implement is refused before the
+    source is opened; a refresh stamps this release's contract first.
     """
     clock = (lambda: time.time()) if clock is None else clock
+    root = root_of_source(place) if root is None else root
+    if root is not None:
+        check_contract(root)
     shape = _SHAPES.get(format)
     if shape is None:
         _refuse("unsupported broker credential format")
@@ -414,6 +517,12 @@ def access_only(place, *, format, min_validity_seconds, refresher, token_endpoin
             # before the request and cleared only once the newest refresh token
             # is durable (or the provider definitely refused), so a crash in
             # between ends in RELOGIN instead of a reuse revocation.
+            if root is not None:
+                try:
+                    stamp_contract(root)
+                except OSError as failure:
+                    raise BrokerRefusal(f"the broker root contract could not be recorded ({type(failure).__name__}); "
+                                        f"nothing was refreshed") from None
             _mark_inflight(place)
             try:
                 answer = refresher(token_endpoint=token_endpoint, client_id=client_id,

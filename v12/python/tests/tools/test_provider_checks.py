@@ -124,7 +124,10 @@ class ProviderChecks(unittest.TestCase):
                         OPENAI_API_KEY='DO-NOT-PRINT', ANTHROPIC_API_KEY='DO-NOT-PRINT',
                         CLAUDE_CODE_OAUTH_TOKEN='DO-NOT-PRINT', OPENAI_BASE_URL='https://wrong.invalid')
         self.env.pop('PROVIDER_CHECKS_CONFIG', None)
-        self.env.pop('BATON_BROKER_ROOT', None)
+        # Job 049: a developer shell's selectors must never point a case at a
+        # real broker root, instance registry or instances tree.
+        for name in ('BATON_BROKER_ROOT', 'BATON_INSTANCES_ROOT', 'BATON_INSTANCE', 'BATON_CREDENTIAL_SOURCES'):
+            self.env.pop(name, None)
 
     def config(self, entries):
         accounts=[]

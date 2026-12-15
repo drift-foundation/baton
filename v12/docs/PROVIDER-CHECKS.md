@@ -5,11 +5,33 @@ from the repository root) checks the **non-interactive Baton broker credentials*
 the workers use (Job 043, owner ruling). By default it reads token timing only
 and launches no provider CLI; live checks of interactive homes are opt-in.
 
+## Which broker root (Job 049)
+
+The first lines always name the broker root, where it came from, and its
+contract ([Broker accounts](BROKER-ACCOUNTS.md#the-broker-root-contract)):
+
+```text
+broker root: ~/.config/baton/broker (named by ~/baton-instances/<ts>/config/credential-sources.json)
+broker contract: root 2 (compatible with 1); this release 2
+```
+
+Name the instance with `--instance <destination>/instance.json` (or
+`BATON_INSTANCE=...`), or its registry with `--credential-sources PATH` (or
+`BATON_CREDENTIAL_SOURCES=...`): the root is then the registry's `broker_root`
+(or, for a registry written before 049, the one root its brokered sources share,
+labelled `derived`). Without either, it is `$BATON_BROKER_ROOT` or the default,
+labelled as such. Every `CUSTODY` line is a second copy of an account's login
+found by the guard ([Broker accounts](BROKER-ACCOUNTS.md#one-copy-per-account-the-custody-guard)),
+with its path and fix; a refused contract or any `CUSTODY` line exits 1.
+
+```sh
+BATON_INSTANCE=~/baton-instances/<team>-<ts>/instance/instance.json just provider-checks
+```
+
 ## Default: broker sources, timing only
 
 With no configuration file the helper discovers the broker sources under the
-broker root, resolved as `tools/broker_accounts.py` resolves it:
-`$BATON_BROKER_ROOT`, else `~/.config/baton/broker` (one `<label>` per source). The provider is inferred
+broker root above (one `<label>` per source). The provider is inferred
 from a `codex-` / `claude-` label prefix, otherwise from the credential file
 inside (`auth.json` for Codex, `.credentials.json` for Claude); a source whose
 provider cannot be inferred is reported by name and skipped. Interactive homes

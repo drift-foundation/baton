@@ -74,6 +74,8 @@ def assemble(dockerfile, into):
     """What a build of THIS tree installs at /opt/baton, laid out under `into`."""
     copies, entrypoint = recipe(dockerfile)
     for sources, destination in copies:
+        if destination.startswith("/opt/baton-image/"):
+            continue  # Job 03A: the build-time dependency check, not the worker
         assert destination.startswith("/opt/baton/"), destination
         target = into / destination[len("/opt/baton/"):]
         [source] = sources

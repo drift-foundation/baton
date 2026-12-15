@@ -99,6 +99,13 @@ COPY python/src/baton_v12/provider_policy /opt/baton/provider_policy
 COPY python/src/baton_v12/verification_context.py \
      /opt/baton/verification_context.py
 
+# Job 03A: THE SELECTED BASE'S PYTHON SET IS CHECKED AGAINST THE LOCK. Nothing
+# is installed or copied over the base: the provider recipes (`Dockerfile.claude`,
+# `Dockerfile.codex`) carry the checker and their lock in `/opt/baton-image/`,
+# and re-running it here fails this build naming each package that differs. A
+# base without them is not a checked provider image and fails here too.
+RUN ["python3", "/opt/baton-image/dependency_lock.py", "check", "/opt/baton-image/requirements.lock"]
+
 # THE SAME FIXED NON-ROOT PAIR as every other image in this campaign and as the
 # adapter's `--user` restriction. Restated rather than inherited: the identity
 # this container runs as is a property a reviewer should be able to read in the

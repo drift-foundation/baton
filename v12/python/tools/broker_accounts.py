@@ -12,6 +12,9 @@ several instances on different roots never share anything.
            broker's delivery threshold, through `credential_broker.access_only`
            itself: the same lock, in-flight marker and atomic 0600 write-back.
            Fresh accounts are not opened for writing.
+  check    the root's broker contract and the custody guard (Job 049): any
+           second copy of an account's login in the known instance locations
+           is named with its path and the command that removes it.
   login    runs the provider's interactive login ONLY for accounts that need
            it (source missing, in-flight marker present, or a recorded
            invalid_grant refusal), or for one `--force` account. The marker is
@@ -35,7 +38,7 @@ import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools import credential_broker  # noqa: E402
+from tools import broker_custody, credential_broker  # noqa: E402
 from tools.provider_checks import render_token, token_times  # noqa: E402
 from tools.user_credentials import MIN_WORKER_VALIDITY_SECONDS  # noqa: E402
 
@@ -184,7 +187,8 @@ def cmd_refresh(accounts, args, now, refresher=None, opener=None, clock=None):
             # the lock, so a concurrent instance that refreshed first leaves nothing to do.
             credential_broker.access_only(account.source, format=account.spec["format"],
                                           min_validity_seconds=MIN_WORKER_VALIDITY_SECONDS, refresher=chosen,
-                                          token_endpoint=endpoint, client_id=client, clock=clock)
+                                          token_endpoint=endpoint, client_id=client, clock=clock,
+                                          root=str(account.dir.parent))
         except credential_broker.BrokerRefusal as refusal:
             print(f"[{account.name}] refresh failed: {refusal}")
             failed += 1
@@ -238,6 +242,11 @@ def login_one(account):
             if new_token == old_refresh_token(account, shape):
                 print(f"[{account.name}] the login carries the old refresh token; markers kept")
                 return False
+            try:
+                credential_broker.stamp_contract(str(account.dir.parent))
+            except (credential_broker.BrokerRefusal, OSError) as refusal:
+                print(f"[{account.name}] the broker root contract could not be recorded ({refusal or type(refusal).__name__}); markers kept")
+                return False
             credential_broker._write_source(account.source, document)  # atomic, 0600, fsynced
             for leftover in (account.marker, account.relogin):
                 if os.path.lexists(leftover):
@@ -270,11 +279,26 @@ def cmd_login(accounts, args, now):
     return 1 if failed else 0
 
 
+def contract_line(root):
+    """The root's contract, or the refusal (with its fix) when this release must not touch it."""
+    try:
+        version, compatible = credential_broker.check_contract(str(root))
+    except credential_broker.ContractRefusal as refusal:
+        return False, f"broker contract: REFUSED at {root}: {refusal}"
+    return True, (f"broker contract: root {version} (compatible with {compatible}); "
+                  f"this release {credential_broker.BROKER_CONTRACT_VERSION}")
+
+
+def custody_lines(root):
+    return [f"CUSTODY {fault}" for fault in broker_custody.custody_faults(root)]
+
+
 def main(argv=None, *, refresher=None, opener=None, clock=None):
     parser = argparse.ArgumentParser(prog="broker-accounts", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", help=f"broker root (default ${ROOT_ENV} or {DEFAULT_ROOT})")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status").add_argument("accounts", nargs="*")
+    sub.add_parser("check").add_argument("accounts", nargs="*")
     refresh = sub.add_parser("refresh")
     refresh.add_argument("accounts", nargs="*")
     for provider in PROVIDERS:
@@ -294,9 +318,25 @@ def main(argv=None, *, refresher=None, opener=None, clock=None):
         print(f"broker root unavailable: {root}", file=sys.stderr)
         return 2
     print(f"broker root: {root} ({len(accounts)} accounts)", flush=True)
+    # Job 049: a root written by a newer, incompatible contract is never touched.
+    usable, line = contract_line(root)
+    print(line, flush=True)
+    if not usable:
+        return 2
+    # Job 049: one refresh-capable login per account. A second copy is a second
+    # refresher, so refresh and login refuse while one exists.
+    faults = custody_lines(root)
+    for fault in faults:
+        print(fault, flush=True)
+    if args.command == "check":
+        print(f"{len(faults)} second copies found" + ("" if faults else "; nothing to do"))
+        return 1 if faults else 0
+    if faults and args.command in ("refresh", "login"):
+        print(f"{args.command} refused: remove every second copy above first (each line names its fix)", file=sys.stderr)
+        return 1
     now = (clock or time.time)()
     if args.command == "status":
-        return cmd_status(accounts, args, now)
+        return cmd_status(accounts, args, now) or (1 if faults else 0)
     if args.command == "refresh":
         return cmd_refresh(accounts, args, now, refresher, opener, clock)
     return cmd_login(accounts, args, now)
