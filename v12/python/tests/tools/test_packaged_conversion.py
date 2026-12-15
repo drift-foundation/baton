@@ -24,7 +24,7 @@ class FrozenConversion(source.Fixture):
         self.command = self.distro / stack_command.COMMAND
 
     def ran(self, step):
-        return subprocess.run([str(self.command), "job-store", "--instance", self.places["instance"], step]
+        return subprocess.run([str(self.command), "admin", "run-store", "--instance", self.places["instance"], step]
                               + (["--settled-status", self.settled] if step == "convert" else []),
                               cwd="/", env={"HOME": str(self.root), "PATH": "/usr/bin:/bin"},
                               text=True, capture_output=True, timeout=120)
