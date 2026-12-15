@@ -92,7 +92,15 @@ def provider_failure(control, attempt):
     (Codex, Work 038) did not do the work; holding it as an attribution
     question hides the real cause. Read-only and derived: the frozen
     assessment is never rewritten.
+
+    047b: an ENDED runtime's answer is derived once per control-store change
+    (`attempts._ended_memo`); a live one's log still moves and is read fresh.
     """
+    from .attempts import _ended_memo
+    return _ended_memo(control, attempt, "model_attribution.provider_failure", lambda store: _provider_failure(store, attempt))
+
+
+def _provider_failure(control, attempt):
     selected = selection_of(control, attempt)
     if selected is None:
         return None

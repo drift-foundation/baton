@@ -74,6 +74,7 @@ from baton_v12.job_manager.scheduler import allocation_of
 from baton_v12.job_manager.submission import job_of
 from baton_v12.source_profiles.checkout import clone_vector
 from baton_v12.job_manager.scheduler import PooledManagerOperations
+from baton_v12.worker_manager.attempts import inbox_readable_attempts, runtime_axes_of
 from baton_v12.worker_manager import (assignment_of,
                                       attempt_runtime_of, claimed_offers_for,
                                       configured_workspace_group,
@@ -5795,7 +5796,18 @@ class StageExecution:
         from baton_v12.job_manager import episodes, worker_inbox
         from baton_v12.worker_manager import exchange
         jobs = self.deployment.jobs
+        # 047b: ONLY ATTEMPTS WITH POSSIBLE INBOX WORK. One control read names
+        # the started, not-ended runtimes; only stages whose live episode is
+        # one of them are visited, so an idle tick does not grow with history.
+        readable = inbox_readable_attempts(self.deployment.control)
+        if not readable:
+            return
+        ordered = sorted(readable)
+        held = {one["stage_id"] for one in jobs._connection.execute(
+            "SELECT stage_id FROM episodes WHERE ended_state IS NULL AND attempt_id IN (%s)" % ", ".join("?" for _ in ordered), ordered)}
         for row in jobs._connection.execute("SELECT stage_id, job_id, kind FROM stages WHERE kind IN ('design', 'design-review', 'implementation', 'review')").fetchall():
+            if row["stage_id"] not in held:
+                continue
             live = episodes.live_of(jobs, row["stage_id"])
             if live is None:
                 continue
@@ -5807,7 +5819,9 @@ class StageExecution:
             worker = getattr(operations, "_worker", None)
             if worker is None:
                 continue
-            runtime_state = attempt_runtime_of(self.deployment.control, stage["attempt_id"])
+            # 047b: only the runtime AXES decide whether a process can read an
+            # inbox; the composed attribution diagnostic is not needed here.
+            runtime_state = runtime_axes_of(self.deployment.control, stage["attempt_id"])
             if runtime_state is None or runtime_state["runtime_id"] is None:
                 continue
             # 02T: AN ENDED RUNTIME READS NO INBOX. Delivery writes into the

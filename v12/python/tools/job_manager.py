@@ -1292,6 +1292,16 @@ STACK_SAMPLES = "BATON_V12_STACK_SAMPLES"
 STACK_SAMPLE_SECONDS = "BATON_V12_STACK_SAMPLE_SECONDS"
 
 
+def _serving_marks(store, control):
+    """047b: both stores' change marks (the Job store's less its benign clock
+    delta), or `None` when either is unreadable or inside a transaction."""
+    from baton_v12.job_manager import projection_cache
+    if getattr(store._connection, "in_transaction", False) or getattr(control._connection, "in_transaction", False):
+        return None
+    jobs, held = projection_cache.store_watermark(store), projection_cache.connection_watermark(control._connection)
+    return None if jobs is None or held is None else (jobs, held)
+
+
 class _QuietPoll:
     """047: the serving wait's request poll, gated on the store's watermark.
 
@@ -1493,17 +1503,19 @@ def _serve(taken, clock, stream):
                 # may know more about its adapters than this tool does; otherwise
                 # this tool's own lean pass is used.
                 report = {"observed_at": clock(), "acts": []}
+                left = [None]  # 047b: both stores' marks when the loop last left
+                reconcile_first = True
                 while True:
                     try:
                         report = serve(
-                            store, operations, clock=clock, sleep=wait,
+                            store, operations, clock=clock, sleep=wait, reconcile_first=reconcile_first,
                             should_continue=lambda: running[0], interval=taken.interval,
                             reclaim=getattr(operations, "reclaim", None)
                             or _reclaiming(control, taken.engine,
                                            _engine_runner,
                                            taken.custodian_image))
                     except Asked:
-                        pass
+                        left[0] = _serving_marks(store, control)
                     if not running[0]:
                         return _emit(report, stream)
                     # W386365: THE SOLE MANAGER PERFORMS WHAT WAS ASKED OF
@@ -1527,6 +1539,12 @@ def _serve(taken, clock, stream):
                     ownership = _answer_requests(taken, store, control, instance_id=root)
                     admission_seen[0] = admission_signal()
                     asked.forget()  # 047: the remembered quiet answer compared the previous signal
+                    # 047b: RECONCILE ON RE-ENTRY ONLY WHEN SOMETHING MOVED. An
+                    # early wake whose answers wrote nothing (a request still
+                    # pending, unanswerable yet) re-entered with a full
+                    # recovery pass on every tick.
+                    marks = _serving_marks(store, control)
+                    reconcile_first = ownership is not None or marks is None or marks != left[0]
                     if ownership is None:
                         continue
                     # A CREATED JOB IS ADOPTED WITHOUT THE PROCESS ENDING. A

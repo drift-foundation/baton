@@ -2971,6 +2971,132 @@ class ProviderFailureRetry(unittest.TestCase):
         new_writer = case.control._connection.execute("SELECT state FROM line_writers WHERE runtime_attempt_id=?", (live,)).fetchone()
         self.assertEqual(new_writer['state'], 'active')
 
+    def test_047b_an_ended_attempts_diagnostics_are_derived_once_per_control_change(self):
+        """SIMULATION (this module's provider/engine). An ENDED runtime's
+        provider failure and failure cause are derived once per control-store
+        change; a new control event is seen on the next read; a live runtime
+        is always derived fresh (its logs move without a store write)."""
+        from baton_v12.worker_manager import attempts, failure_cause
+        case, attempt = self.held_failure("Failed to authenticate: OAuth token revoked")
+        case.reconnect()
+        self.addCleanup(case.ops.close)
+        control = case.control
+        def touch():
+            control._connection.execute("UPDATE attempts SET cleanup = cleanup WHERE runtime_attempt_id = ?", (attempt,))
+            control._connection.commit()
+        touch()  # whatever the fixture's own reads memoized is now stale
+        derived = []
+        cause, failure = failure_cause._attempt_failure_cause_of, model_attribution._provider_failure
+        with mock.patch.object(failure_cause, '_attempt_failure_cause_of', side_effect=lambda *a: derived.append('cause') or cause(*a)), \
+             mock.patch.object(model_attribution, '_provider_failure', side_effect=lambda *a: derived.append('failure') or failure(*a)):
+            first = [attempts.attempt_runtime_of(control, attempt) for _ in range(5)]
+            failure_cause.attempt_failure_cause_of(control, attempt)
+            self.assertEqual(sorted(derived), ['cause', 'failure'])  # once each
+            settled = len(derived)
+            for _ in range(20):
+                self.assertEqual(attempts.attempt_runtime_of(control, attempt), first[0])
+                failure_cause.attempt_failure_cause_of(control, attempt)
+            self.assertEqual(len(derived), settled)  # nothing re-derived on an unchanged store
+            # A NEW EVENT on the control store is seen on the very next read.
+            touch()
+            attempts.attempt_runtime_of(control, attempt)
+            self.assertGreater(len(derived), settled)
+            # An answer is the caller's own copy.
+            mine = failure_cause.attempt_failure_cause_of(control, attempt)
+            mine.clear()
+            self.assertTrue(failure_cause.attempt_failure_cause_of(control, attempt))
+            # A LIVE runtime is never memoized.
+            live = dict(attempts.runtime_axes_of(control, attempt), execution_runtime='running')
+            with mock.patch.object(attempts, 'runtime_axes_of', return_value=live):
+                before = len(derived)
+                model_attribution.provider_failure(control, attempt)
+                model_attribution.provider_failure(control, attempt)
+                self.assertEqual(derived[before:].count('failure'), 2)
+
+    def test_047b_a_log_finished_after_quiescence_is_seen_without_a_store_write(self):
+        """SIMULATION (this module's provider/engine). QUIESCENT IS NOT FINAL
+        LOGS: the runtime is ended and read while `provider.stdout` has no
+        `finished` declaration (no failure shown); the declaration then lands
+        with NO control-store write, and the very next read shows the provider
+        failure. The same for the composed failure cause's raw-log account."""
+        import os
+        from baton_v12.worker_manager import attempts, failure_cause
+        case, attempt = self.held_failure("Failed to authenticate: OAuth token revoked")
+        case.reconnect()
+        self.addCleanup(case.ops.close)
+        control = case.control
+        self.assertIn(attempts.runtime_axes_of(control, attempt)['execution_runtime'], attempts.ENDED_RUNTIMES)
+        room = os.path.join(model_attribution.selection_of(control, attempt)['logs_root'], attempt)
+        declared = os.path.join(room, 'provider.stdout.status.json')
+        from pathlib import Path
+        finished = Path(declared).read_bytes()
+        os.rename(declared, declared + '.aside')
+        mark = (control._connection.execute("PRAGMA data_version").fetchone()[0], control._connection.total_changes)
+
+        def raw_logs():
+            return failure_cause.attempt_failure_cause_of(control, attempt)['worker_declaration']['raw_logs']['value']
+
+        # Read after quiescence, before the declaration: no failure yet.
+        self.assertIsNone(model_attribution.provider_failure(control, attempt))
+        self.assertIsNone(model_attribution.provider_failure(control, attempt))
+        before = raw_logs()
+        self.assertEqual(raw_logs(), before)
+        self.assertIn('worker.stdout: absent', before)
+        # The writer's `finished` declaration lands and a late stream file
+        # appears; the store does not move.
+        os.rename(declared + '.aside', declared)
+        self.assertEqual(Path(declared).read_bytes(), finished)
+        Path(room, 'worker.stdout.log').write_bytes(b'')
+        self.assertEqual(model_attribution.provider_failure(control, attempt)['kind'], 'credential')
+        self.assertNotEqual(raw_logs(), before)
+        self.assertNotIn('worker.stdout: absent', raw_logs())
+        self.assertEqual((control._connection.execute("PRAGMA data_version").fetchone()[0], control._connection.total_changes), mark)
+
+    def test_047b_idle_cost_is_flat_as_settled_attempts_grow(self):
+        """SIMULATION (this module's provider/engine). 50 and then 500 settled
+        attempts (copies of one ended attempt row): an unchanged control store
+        re-derives NO diagnostic or failure cause on a later tick, and the
+        serving inbox tick names no attempt to visit; one new control event is
+        seen on the very next tick."""
+        from baton_v12.worker_manager import attempts, failure_cause
+        case, attempt = self.held_failure("Failed to authenticate: OAuth token revoked")
+        case.reconnect()
+        self.addCleanup(case.ops.close)
+        control = case.control
+        connection = control._connection
+        self.assertIn(attempts.runtime_axes_of(control, attempt)['execution_runtime'], attempts.ENDED_RUNTIMES)
+        columns = [row[1] for row in connection.execute("PRAGMA table_info(attempts)")]
+        picked = ", ".join("?" if name == "runtime_attempt_id" else name for name in columns)
+        derived = []
+        cause, failure = failure_cause._attempt_failure_cause_of, model_attribution._provider_failure
+
+        def tick(ids):
+            for one in ids:
+                attempts.attempt_runtime_of(control, one)
+                failure_cause.attempt_failure_cause_of(control, one)
+                model_attribution.provider_failure(control, one)
+            return attempts.inbox_readable_attempts(control)
+
+        settled = [attempt]
+        with mock.patch.object(failure_cause, '_attempt_failure_cause_of', side_effect=lambda *a: derived.append(a[1]) or cause(*a)), \
+             mock.patch.object(model_attribution, '_provider_failure', side_effect=lambda *a: derived.append(a[1]) or failure(*a)):
+            for count in (50, 500):
+                for index in range(len(settled), count):
+                    connection.execute(f"INSERT INTO attempts ({', '.join(columns)}) SELECT {picked} FROM attempts WHERE runtime_attempt_id = ?",
+                                       (f"{attempt}-copy-{index}", attempt))
+                    settled.append(f"{attempt}-copy-{index}")
+                connection.commit()
+                with self.subTest(settled=count):
+                    tick(settled)  # the store moved: derived once
+                    del derived[:]
+                    self.assertEqual(tick(settled), set())  # nothing to deliver to
+                    self.assertEqual(derived, [])  # an idle tick re-derives nothing
+                    connection.execute("UPDATE attempts SET cleanup = cleanup WHERE runtime_attempt_id = ?", (settled[-1],))
+                    connection.commit()
+                    tick(settled[-1:])
+                    self.assertIn(settled[-1], derived)  # a new event is seen on the next tick
+                    del derived[:]
+
     def test_authentication_failure_retries_with_start_phase(self):
         self.retried("Failed to authenticate: OAuth token revoked", 'credential')
 

@@ -4013,6 +4013,9 @@ DELEGATED = {
         ("review_cycles.py:_verdict_row", "caller:verdict_id"),
     ("caller", "lanes.py:runtime_lane", "attempt_id"):
         ("attempts.py:_attempt_row", "caller:attempt_id"),
+    # 047b: one attempt row's runtime axes, read through the row owner.
+    ("caller", "attempts.py:runtime_axes_of", "attempt_id"):
+        ("attempts.py:_attempt_row", "caller:attempt_id"),
     ("caller", "workspaces.py:AllocatedRoots.__init__", "_line_proof"):
         ("workspaces.py:_granted_roots", "caller:line_proof"),
     # -- W71918: public lifecycle operations share their exact private owners.
@@ -9825,6 +9828,9 @@ class EveryProbeProvesItArrived(BoundaryCase):
         found = {
             (("caller", "lanes.py:runtime_lane", "attempt_id"), "a runtime attempt id"):
                 ("a runtime attempt id", lambda: lanes.runtime_lane(self.store, SURROGATE)),
+            # 047b: the inbox tick's runtime-axes read refuses the same way.
+            (("caller", "attempts.py:runtime_axes_of", "attempt_id"), "a runtime attempt id"):
+                ("a runtime attempt id", lambda: attempts.runtime_axes_of(self.store, SURROGATE)),
             (("caller", "lanes.py:lane_reference", "attempt"), "a runtime lane attempt"):
                 ("a runtime lane attempt", lambda: lanes.lane_reference([])),
         }

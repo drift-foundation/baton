@@ -274,12 +274,22 @@ class AnEndedRuntimeReadsNoInbox(CacheCase):
                                        publication=None,
                                        integration_profile=None))
 
-        def adoptions(runtime):
+        live = {row[0] for row in self.jobs._connection.execute(
+            "SELECT attempt_id FROM episodes WHERE ended_state IS NULL")}
+        self.assertTrue(live)
+
+        visited = []
+
+        def adoptions(runtime, readable=live):
             worker._adopted.reset_mock()
-            with mock.patch.object(stage_execution, "allocation_of",
+            with mock.patch.object(stage_execution, "inbox_readable_attempts",
+                                   return_value=set(readable)), \
+                 mock.patch.object(stage_execution, "allocation_of",
                                    return_value={"worker_id": "worker-1"}), \
+                 mock.patch.object(stage_execution, "runtime_axes_of",
+                                   side_effect=lambda *_: visited.append(1) or runtime), \
                  mock.patch.object(stage_execution, "attempt_runtime_of",
-                                   return_value=runtime):
+                                   side_effect=AssertionError("047b: the inbox tick composes no attribution diagnostic")):
                 composed._inbox_tick()
             return worker._adopted.call_count
 
@@ -296,6 +306,12 @@ class AnEndedRuntimeReadsNoInbox(CacheCase):
         self.assertEqual(adoptions(None), 0)
         self.assertEqual(adoptions(dict(runtime("running"),
                                         runtime_id=None)), 0)
+        # 047b: ONLY ATTEMPTS WITH POSSIBLE INBOX WORK ARE VISITED. When the
+        # control store names no readable runtime, no stage is visited at all.
+        visited.clear()
+        self.assertEqual(adoptions(runtime("running"), readable=()), 0)
+        self.assertEqual(adoptions(runtime("running"), readable={"attempt-elsewhere"}), 0)
+        self.assertEqual(visited, [])
 
 
 class IdleCostIsProportionalToChange(CacheCase):
@@ -562,6 +578,36 @@ class AnOpenTransactionIsNeverCached(JobManagerCase):
         self.jobs._connection.rollback()
         remembered()
         self.assertEqual(len(quiet), 2)
+
+
+class ReEntryReconcilesOnlyWhenSomethingMoved(CacheCase):
+    """047b: the serving loop re-entered after an early wake recovers again
+    only when a store moved; otherwise it sweeps once and keeps serving."""
+
+    def test_serve_sweeps_instead_of_reconciling_on_a_quiet_reentry(self):
+        from unittest import mock
+        from baton_v12.job_manager import manager
+        called = []
+        with mock.patch.object(manager, "reconcile", side_effect=lambda *a, **k: called.append("reconcile") or {}), \
+             mock.patch.object(manager, "sweep", side_effect=lambda *a, **k: called.append("sweep") or {}):
+            manager.serve(self.jobs, self.acts, clock=lambda: NOW, sleep=lambda _: None,
+                          should_continue=lambda: False)
+            manager.serve(self.jobs, self.acts, clock=lambda: NOW, sleep=lambda _: None,
+                          should_continue=lambda: False, reconcile_first=False)
+        self.assertEqual(called, ["reconcile", "sweep"])
+
+    def test_the_serving_marks_move_with_either_store_and_not_inside_a_transaction(self):
+        from tools.job_manager import _serving_marks
+        control = self.control()
+        quiet = _serving_marks(self.jobs, control)
+        self.assertIsNotNone(quiet)
+        self.assertEqual(_serving_marks(self.jobs, control), quiet)
+        submit(self.jobs, submission(jobs=[job("job-moved")]))
+        moved = _serving_marks(self.jobs, control)
+        self.assertNotEqual(moved, quiet)
+        self.jobs._connection.execute("BEGIN")
+        self.assertIsNone(_serving_marks(self.jobs, control))
+        self.jobs._connection.rollback()
 
 
 class TheStackSamplerIsOptIn(unittest.TestCase):

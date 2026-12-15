@@ -124,7 +124,7 @@ def note_benign_changes(store, delta):
         setattr(store, _BENIGN, getattr(store, _BENIGN, 0) + delta)
 
 
-_JOURNAL = "_journal_memo"
+from ..records import MEMO_ATTRIBUTE as _JOURNAL  # 047b: one attribute for every watermark memo
 
 
 def journal_memo(store, key, compute, *, copy=True):
@@ -141,28 +141,9 @@ def journal_memo(store, key, compute, *, copy=True):
     never kept. Callers receive a deep copy unless `copy=False`, where they
     promise to copy what they hand on.
     """
-    import copy as copying
-    from ..records import Records
-    connection = getattr(store, "_connection", None)
-    if isinstance(connection, Records):
-        held = connection.indexes.get(("journal", key))
-        if held is None:
-            held = connection.indexes[("journal", key)] = compute(store)
-        return copying.deepcopy(held) if copy else held
-    # 047 review: INSIDE A TRANSACTION THE WATERMARK IS NOT A FACT. Its
-    # `total_changes` counts this connection's uncommitted writes, so an
-    # answer cached here could hold rows a rollback removes while the mark
-    # never moves again. Compute, and neither read nor fill the memo.
-    if getattr(connection, "in_transaction", False):
-        return compute(store)
-    mark = store_watermark(store)
-    if mark is None or not hasattr(store, "__dict__"):
-        return compute(store)
-    memo = store.__dict__.setdefault(_JOURNAL, {})
-    held = memo.get(key)
-    if held is None or held[0] != mark:
-        held = memo[key] = (mark, compute(store))
-    return copying.deepcopy(held[1]) if copy else held[1]
+    # 047b: ONE implementation, shared with the control store's derivations.
+    from ..records import watermark_memo
+    return watermark_memo(store, key, compute, copy=copy)
 
 
 def cached_snapshot(store, stages, job_ids):

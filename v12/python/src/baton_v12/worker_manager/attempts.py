@@ -198,6 +198,126 @@ def _attempt_row(store, attempt_id):
     return found[0] if found else None
 
 
+ENDED_RUNTIMES = ("quiescent", "destroyed")
+
+
+def runtime_axes_of(store, attempt_id):
+    """047b: ONE attempt row's runtime axes, and nothing derived.
+
+    `{"runtime_id", "execution_runtime", "cleanup"}`, or `None` for an absent
+    attempt. The serving inbox tick asks only whether a live process can read
+    an inbox; `attempt_runtime_of` also composes the model-attribution
+    diagnostic, which re-read every attempt's journal and logs on every tick.
+    """
+    found = _attempt_row(store, attempt_id)
+    if found is None:
+        return None
+    return {key: found[key] for key in ("runtime_id", "execution_runtime", "cleanup")}
+
+
+def inbox_readable_attempts(store):
+    """047b: the attempt ids whose started runtime a process may still read.
+
+    A runtime is started (`runtime_id` set) and not ENDED (`quiescent` or
+    `destroyed`); `uncertain` stays readable. One read of the attempts table,
+    so the serving inbox tick visits only these attempts, not all history.
+    """
+    marks = ", ".join("?" for _ in ENDED_RUNTIMES)
+    return {row["runtime_attempt_id"] for row in _attempts(
+        store, f"WHERE runtime_id IS NOT NULL AND execution_runtime NOT IN ({marks})", ENDED_RUNTIMES)}
+
+
+def _log_room_identity(store, attempt_id):
+    """047b review: the identity of every log-room file the ended memos read.
+
+    `(dev, ino, size, mtime_ns, ctime_ns)` of the room, of each entry in it (stream logs
+    and their `<stream>.status.json` declarations, `attempt_log_format`) and of
+    each entry in its `native` corner, all read no-follow. `None` when the
+    room cannot be named or listed: the caller then derives fresh. The room is
+    named by the persisted provider selection (a store row, memoized here on
+    the store watermark alone).
+    """
+    import os
+    from ..records import watermark_memo
+    from . import attempt_logs, model_attribution
+
+    def rooted(one):
+        selected = model_attribution.selection_of(one, attempt_id)
+        root = selected.get("logs_root") if isinstance(selected, dict) else None
+        return attempt_logs.AttemptLogs(root=root, attempt_id=attempt_id).log_root if isinstance(root, str) else None
+    try:
+        room = watermark_memo(store, ("attempts.log_room", attempt_id), rooted, copy=False)
+    except (ContractRefusal, ValueError, TypeError):
+        return None
+    if room is None:
+        return ("no-room",)
+
+    def stamp(held):
+        return (held.st_dev, held.st_ino, held.st_size, held.st_mtime_ns, held.st_ctime_ns)
+    try:
+        found = [("", stamp(os.lstat(room)))]
+        with os.scandir(room) as listing:
+            for entry in listing:
+                found.append((entry.name, stamp(entry.stat(follow_symlinks=False))))
+                if entry.name == "native" and entry.is_dir(follow_symlinks=False):
+                    with os.scandir(entry.path) as native:
+                        found.extend(("native/" + one.name, stamp(one.stat(follow_symlinks=False))) for one in native)
+    except FileNotFoundError:
+        return ("absent",)
+    except OSError:
+        return None
+    return tuple(sorted(found))
+
+
+def _ended_memo(store, attempt_id, key, compute):
+    """047b: an ENDED runtime's derivation, once per store change AND file move.
+
+    A LIVE (or absent) runtime is always derived fresh.
+
+    THE RULE (047b review, second round): every file the memoized derivation
+    reads, directly or transitively, contributes `(dev, ino, size, mtime_ns, ctime_ns)`
+    to the key, read BEFORE the derivation; a row naming a digest is not a
+    substitute, and a file that cannot be stat'ed means "derive fresh". The
+    integrity checks therefore run again whenever the bytes they verify could
+    differ -- `ctime` is moved by every write and by `utime` and cannot be set
+    back, so an in-place same-size rewrite with its mtime restored still moves
+    the key -- and a refusal is raised, never kept (`records.watermark_memo`).
+
+    EVERY FILE READ under `model_attribution._provider_failure` and
+    `failure_cause._attempt_failure_cause_of`, and how it is keyed:
+
+    * the attempt's LOG ROOM (`attempt_logs._room`, opened no-follow): every
+      stream log `<stream>.log` (`_measured` lstat, `complete_record` read of
+      `provider.stdout.log`), every `<stream>.status.json` declaration
+      (`attempt_log_format.read_declaration`, via `capture_state` and
+      `locators` from `failure_cause.raw_logs_of`), and the `native` corner's
+      listing (`attempt_logs._native`) -- keyed by `_log_room_identity`: the
+      room itself, each entry and each `native/` entry.
+    * the sealed CUSTODY files `result.json` and `review.json`
+      (`failure_cause._bound_bytes`, via `_retained_declaration` for the
+      worker declaration and `review_report_of`) -- keyed by
+      `failure_cause._custody_identity`, which stats exactly the paths
+      `_retained_binding` would open.
+    * `_provider_failure` -> `_declared_timeout` -> `attempt_failure_cause_of`
+      reads the same files, so both memos carry both identities.
+
+    Everything else either reads is a control-store row (provider selection
+    and assessment, cessation intent/outcome, token journal, start and
+    preparation failure, removal terminal, frozen output, artifacts,
+    retained manifest), covered by the store watermark.
+    """
+    from ..records import watermark_memo
+    from .failure_cause import _custody_identity
+    axes = runtime_axes_of(store, attempt_id)
+    if axes is None or axes["execution_runtime"] not in ENDED_RUNTIMES:
+        return compute(store)
+    logs = _log_room_identity(store, attempt_id)
+    custody = _custody_identity(store, attempt_id) if logs is not None else None
+    if logs is None or custody is None:
+        return compute(store)
+    return watermark_memo(store, (key, attempt_id), compute, also=(logs, custody))
+
+
 def attempt_runtime_of(store, attempt_id):
     """W55758: the durable runtime facts a RECOVERY may branch on.
 

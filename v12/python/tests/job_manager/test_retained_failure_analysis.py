@@ -807,6 +807,127 @@ class TheTriggerIsRefusedExplicitlyAndNeverSilentlyUsed(AnalysisCase):
 # -- 3. the declared analysis authority --------------------------------------
 
 
+class AnEndedAttemptsCustodyIsReMeasuredOnEveryRead(AnalysisCase):
+    """047b: the ended-runtime memo of the composed cause never serves a
+    cached verification. Every sealed custody file it opens (`result.json`,
+    `review.json`) keys the memo by `(dev, ino, size, mtime_ns, ctime_ns)`; a store
+    row naming a digest is not a substitute. Real stores and real custody
+    files; no provider or engine is involved."""
+
+    def declared(self, attempt_id):
+        return failure_cause.declaration_of(
+            failure_cause.attempt_failure_cause_of(self.control, attempt_id))["declared_ending"]
+
+    def counted(self):
+        from unittest import mock
+        derived = []
+        real = failure_cause._attempt_failure_cause_of
+        return derived, mock.patch.object(
+            failure_cause, "_attempt_failure_cause_of",
+            side_effect=lambda *a: derived.append(a[1]) or real(*a))
+
+    def test_result_json_substitution_is_measured_and_a_restore_is_believed(self):
+        failed = self.failed_attempt()
+        attempt = failed["attempt_id"]
+        place = os.path.join(failed["custody"], "result.json")
+        original = pathlib.Path(place).read_bytes()
+        derived, patched = self.counted()
+        with patched:
+            # POSITIVE: an unchanged store and unchanged custody derive once.
+            self.assertTrue(self.declared(attempt)["known"])
+            self.assertTrue(self.declared(attempt)["known"])
+            self.assertEqual(derived, [attempt])
+            # NEGATIVE, IN PLACE: same inode, other bytes, no store write.
+            with open(place, "wb") as handle:
+                handle.write(worker_result(status=9))
+            self.assertFalse(self.declared(attempt)["known"])
+            self.assertIn("does not recompute", self.declared(attempt)["why"])
+            # POSITIVE: the sealed bytes restored are measured and believed.
+            with open(place, "wb") as handle:
+                handle.write(original)
+            self.assertTrue(self.declared(attempt)["known"])
+            # NEGATIVE, SWAPPED: same size and mtime, another inode.
+            held = os.stat(place)
+            swapped = place + ".swap"
+            with open(swapped, "wb") as handle:
+                handle.write(original.replace(b"verification-failed", b"verification-faiLed"))
+            os.utime(swapped, ns=(held.st_atime_ns, held.st_mtime_ns))
+            os.replace(swapped, place)
+            self.assertEqual(os.stat(place).st_size, held.st_size)
+            self.assertFalse(self.declared(attempt)["known"])
+
+    def test_a_same_size_rewrite_with_its_mtime_restored_is_still_measured(self):
+        """047b review: size and mtime can be put back; ctime cannot."""
+        failed = self.failed_attempt()
+        attempt = failed["attempt_id"]
+        place = os.path.join(failed["custody"], "result.json")
+        original = pathlib.Path(place).read_bytes()
+        self.assertTrue(self.declared(attempt)["known"])
+        held = os.stat(place)
+        tampered = original.replace(b"verification-failed", b"verification-faiLed")
+        self.assertEqual(len(tampered), len(original))
+        with open(place, "r+b") as handle:
+            handle.write(tampered)
+        os.utime(place, ns=(held.st_atime_ns, held.st_mtime_ns))
+        after = os.stat(place)
+        self.assertEqual((after.st_ino, after.st_size, after.st_mtime_ns), (held.st_ino, held.st_size, held.st_mtime_ns))
+        self.assertFalse(self.declared(attempt)["known"])
+        self.assertIn("does not recompute", self.declared(attempt)["why"])
+
+    def test_review_json_substitution_is_measured_and_a_restore_is_believed(self):
+        attempt = "writer-attempt-1"
+        raw = worker_result()
+        proposal_place, proposal = self._custody_tree(attempt, "proposal", raw)
+        review = json.dumps({"schema": "baton.review-log/1", "provider": {"status": 0},
+                             "report_state": "usable"}, sort_keys=True).encode("utf-8")
+        logs_place = os.path.join(self.custody, f"{attempt}--logs")
+        os.makedirs(logs_place, exist_ok=True)
+        place = os.path.join(logs_place, "review.json")
+        pathlib.Path(place).write_bytes(review)
+        entries = [{"path": "review.json", "bytes": len(review), "content_digest": digest_of_bytes(review)}]
+        logs = {"entries": entries, "entry_count": 1, "total_bytes": len(review), "tree_digest": digest(entries)}
+        self.failed_attempt(attempt_id=attempt, payload=raw, outputs=[
+            self._output(attempt, "proposal", kind="git-change-proposal", content=proposal,
+                         metadata={}, locator="file://" + proposal_place),
+            self._output(attempt, "logs", kind="directory-result", content=logs,
+                         metadata={}, locator="file://" + logs_place)])
+
+        def report():
+            return failure_cause.attempt_failure_cause_of(self.control, attempt)["worker_declaration"]["review_report"]
+        derived, patched = self.counted()
+        with patched:
+            self.assertEqual(report(), {"known": True, "value": "usable", "source": "sealed review log: report_state"})
+            report()
+            self.assertEqual(derived, [attempt])
+            # NEGATIVE: same-size in-place rewrite, mtime restored, no store
+            # write -> re-measured, refused (ctime moved).
+            held = os.stat(place)
+            with open(place, "r+b") as handle:
+                handle.write(review.replace(b"usable", b"usabLe"))
+            os.utime(place, ns=(held.st_atime_ns, held.st_mtime_ns))
+            self.assertFalse(report()["known"])
+            pathlib.Path(place).write_bytes(review)
+            self.assertTrue(report()["known"])
+            # NEGATIVE: substituted, no store write -> re-measured, refused.
+            pathlib.Path(place).write_bytes(review.replace(b"usable", b"unable"))
+            self.assertFalse(report()["known"])
+            self.assertIn("does not recompute", report()["why"])
+            # POSITIVE: restored -> believed again.
+            pathlib.Path(place).write_bytes(review)
+            self.assertTrue(report()["known"])
+
+    def test_a_refusal_is_raised_every_time_and_never_kept(self):
+        from unittest import mock
+        failed = self.failed_attempt()
+        attempt = failed["attempt_id"]
+        with mock.patch.object(failure_cause, "_attempt_failure_cause_of",
+                               side_effect=ContractRefusal("integrity", "schema", "047b probe")):
+            for _ in range(3):
+                with self.assertRaises(ContractRefusal):
+                    failure_cause.attempt_failure_cause_of(self.control, attempt)
+        self.assertTrue(self.declared(attempt)["known"])
+
+
 class TheAnalysisRoleIsDeclaredConfigurationAndNotAProvider(AnalysisCase):
     """REC-8: the role is bound through declared worker/profile configuration,
     without binding it to a provider or model."""

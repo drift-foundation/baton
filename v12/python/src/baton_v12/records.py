@@ -134,6 +134,54 @@ def read_documents(connection, table, **selection):
     return Rows(dict(row) for row in read_rows(connection, table, **selection))
 
 
+MEMO_ATTRIBUTE = "_journal_memo"
+_BENIGN_ATTRIBUTE = "_projection_benign_changes"  # projection_cache.note_benign_changes
+
+
+def watermark_memo(store, key, compute, *, copy=True, also=None):
+    """047/047b: one derivation per store CHANGE, not per call.
+
+    Keyed on the live connection's `(data_version, total_changes)` (less the
+    benign clock delta `projection_cache` accounts), read BEFORE the
+    derivation, so a commit landing meanwhile can only over-invalidate. Any
+    write by this connection or a commit by another moves the key. A detached
+    `Records` snapshot cannot change, so its answer is kept on the snapshot.
+    INSIDE A TRANSACTION the mark counts uncommitted writes a rollback can
+    remove, so nothing is read from or kept in the memo. A store without a
+    readable watermark is never memoized; a refusal is never kept. Callers
+    receive a deep copy unless `copy=False`, where they copy what they hand on.
+
+    ONLY FOR DERIVATIONS OF THIS STORE'S ROWS (and files the rows pin by
+    digest): anything read from a file that moves without a store write must
+    not be keyed here UNLESS its identity is in `also`, a hashable value the
+    caller read BEFORE calling (so a file moving mid-derivation can only
+    over-invalidate). `also=None` from a caller means "no identity needed".
+    A Records snapshot with `also` is not memoized: files move under it.
+    """
+    import copy as copying
+    import sqlite3
+    connection = getattr(store, "_connection", None)
+    if isinstance(connection, Records):
+        if also is not None:
+            return compute(store)
+        held = connection.indexes.get(("journal", key))
+        if held is None:
+            held = connection.indexes[("journal", key)] = compute(store)
+        return copying.deepcopy(held) if copy else held
+    if connection is None or getattr(connection, "in_transaction", False) or not hasattr(store, "__dict__"):
+        return compute(store)
+    try:
+        version = connection.execute("PRAGMA data_version").fetchone()
+        mark = (version[0], connection.total_changes - getattr(store, _BENIGN_ATTRIBUTE, 0), also)
+    except (sqlite3.Error, RuntimeError, TypeError, AttributeError):
+        return compute(store)
+    memo = store.__dict__.setdefault(MEMO_ATTRIBUTE, {})
+    held = memo.get(key)
+    if held is None or held[0] != mark:
+        held = memo[key] = (mark, compute(store))
+    return copying.deepcopy(held[1]) if copy else held[1]
+
+
 def snapshot_memo(store, key, compute):
     """One derivation per detached snapshot, or a fresh one on a live store.
 

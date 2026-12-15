@@ -1437,27 +1437,16 @@ def _bound_bytes(place, size, expected):
     return raw
 
 
-def _retained_declaration(store, attempt_id, frozen, *, review=False):
-    """The worker's typed result document, or `(None, why)`.
+def _retained_binding(store, attempt_id, frozen, *, review=False):
+    """047b: WHICH custody file binds this attempt's retained declaration.
 
-    EVERY STEP IS A BINDING AND NOT A LOOKUP. The retained manifest is the one
-    this attempt's frozen row names; the candidate output is the one the
-    manifest declares at the owned output type; the entry is the one the
-    manager MEASURED at `result.json`; the artifact is the one named for this
-    exact attempt, and this manager's own indexed artifact row must agree with
-    the manifest about its identity, its digest and where it is. Only then are
-    the bytes opened, and only the measured digest decides whether they are
-    the ones that were sealed.
-
-    A FOREIGN ATTEMPT'S EVIDENCE CANNOT ARRIVE HERE. The artifact identity
-    `sealing` composes is `<attempt-id>:<output-name>`, so a tree staged for
-    another attempt fails the identity test before anything is opened, and a
-    substituted file fails the digest after.
+    `((place, measured bytes, measured digest), None)`, or `(None, why)`.
+    Store rows and the retained manifest only: nothing here opens the file,
+    so the measurement `_retained_declaration` makes stays on every read.
     """
     # Review logs use the same custody and remeasurement proof as results.
     path = "review.json" if review else RETAINED_RESULT_PATH
     output_type = "directory-result" if review else schema.OUTPUT_TYPES[0]
-    schemas = ("baton.review-log/1",) if review else RETAINED_RESULT_SCHEMAS
     try:
         manifest = manifests.load_manifest(store, frozen["manifest_digest"],
                                            "resultManifest")
@@ -1512,8 +1501,72 @@ def _retained_declaration(store, attempt_id, frozen, *, review=False):
     if place is None:
         return None, ("this attempt's frozen candidate is not in local "
                       "custody this manager can open")
-    raw = _bound_bytes(place, entries[0].get("bytes"),
-                       entries[0].get("content_digest"))
+    return (place, entries[0].get("bytes"), entries[0].get("content_digest")), None
+
+
+def _custody_identity(store, attempt_id):
+    """047b: `(dev, ino, size, mtime_ns, ctime_ns)` of every sealed custody file the
+    composed cause opens (`result.json`, `review.json`), or `None` (derive
+    fresh). WHICH files is a store-only answer (`_retained_binding`), kept per
+    store change; the files themselves are stat'ed no-follow on EVERY call,
+    so a substituted file moves the key and is re-measured (`_bound_bytes`).
+    """
+    from ..records import watermark_memo
+
+    def places(one):
+        frozen = output.frozen_output_of(one, attempt_id)
+        if frozen is None:
+            return ()
+        found = []
+        for review in (False, True):
+            binding, _why = _retained_binding(one, attempt_id, frozen, review=review)
+            if binding is not None:
+                found.append(binding[0])
+        return tuple(found)
+    try:
+        held = watermark_memo(store, ("failure_cause.custody_places", attempt_id), places, copy=False)
+    except (ContractRefusal, ValueError, TypeError, KeyError):
+        return None
+    stamps = []
+    for place in held:
+        try:
+            found = os.stat(place, follow_symlinks=False)
+        except FileNotFoundError:
+            stamps.append((place, "absent"))
+            continue
+        except (OSError, ValueError):
+            return None
+        stamps.append((place, found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns))
+    return tuple(stamps)
+
+
+def _retained_declaration(store, attempt_id, frozen, *, review=False):
+    """The worker's typed result document, or `(None, why)`.
+
+    EVERY STEP IS A BINDING AND NOT A LOOKUP. The retained manifest is the one
+    this attempt's frozen row names; the candidate output is the one the
+    manifest declares at the owned output type; the entry is the one the
+    manager MEASURED at `result.json`; the artifact is the one named for this
+    exact attempt, and this manager's own indexed artifact row must agree with
+    the manifest about its identity, its digest and where it is. Only then are
+    the bytes opened, and only the measured digest decides whether they are
+    the ones that were sealed.
+
+    A FOREIGN ATTEMPT'S EVIDENCE CANNOT ARRIVE HERE. The artifact identity
+    `sealing` composes is `<attempt-id>:<output-name>`, so a tree staged for
+    another attempt fails the identity test before anything is opened, and a
+    substituted file fails the digest after.
+    """
+    # 047b: the STORE half (which custody file, and the size and digest the
+    # seal measured) is `_retained_binding`; the bytes are opened and
+    # re-measured here, on every read.
+    path = "review.json" if review else RETAINED_RESULT_PATH
+    schemas = ("baton.review-log/1",) if review else RETAINED_RESULT_SCHEMAS
+    binding, why = _retained_binding(store, attempt_id, frozen, review=review)
+    if binding is None:
+        return None, why
+    place, size, expected = binding
+    raw = _bound_bytes(place, size, expected)
     if raw is None:
         return None, ("the retained " + path + " is absent, "
                       "unreadable or does not recompute to the digest this "
@@ -1783,7 +1836,15 @@ def attempt_failure_cause_of(store, attempt_id):
     SNAPSHOT STATE IS EVIDENCE, NEVER A REPLACEMENT FOR CURRENT AUTHORITY.
     What is reported is what was recorded; nothing here lets a stale record
     outrank a current axis read, and nothing here decides a stage.
+
+    047b: an ENDED runtime's composition is derived once per control-store
+    change (`attempts._ended_memo`); a live one is composed fresh.
     """
+    return _attempts._ended_memo(store, attempt_id, "failure_cause.attempt_failure_cause_of",
+                                lambda one: _attempt_failure_cause_of(one, attempt_id))
+
+
+def _attempt_failure_cause_of(store, attempt_id):
     found = _attempts._attempt_row(store, attempt_id)
     if found is None:
         return None

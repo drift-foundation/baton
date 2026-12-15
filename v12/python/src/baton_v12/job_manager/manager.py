@@ -1423,7 +1423,7 @@ def _adopt(store, operations, held):
 
 
 def serve(store, operations, *, clock, sleep, should_continue,
-          interval=TICK_SECONDS, reclaim=None):
+          interval=TICK_SECONDS, reclaim=None, reconcile_first=True):
     """The long-lived process, with its waiting and its stopping INJECTED.
 
     A loop that reached for `time.sleep` and a module-level flag would be a
@@ -1451,7 +1451,12 @@ def serve(store, operations, *, clock, sleep, should_continue,
     # learned its expiry pass was unusable. A run that cannot reclaim must not begin.
     if reclaim is not None:
         boundaries.capability(reclaim, "a resource reclaim pass")
-    report = reconcile(store, operations, now=clock())
+    # 047b: a RE-ENTRY whose stores did not move since the loop left (the
+    # serving tool decides) owes no recovery pass: `reconcile` resynchronizes
+    # after downtime, and nothing happened in between. It still sweeps once,
+    # so a wait that keeps ending early can never starve the sweep.
+    report = (reconcile(store, operations, now=clock()) if reconcile_first
+              else sweep(store, operations, now=clock()))
     while should_continue():
         sleep(interval)
         report = sweep(store, operations, now=clock())
