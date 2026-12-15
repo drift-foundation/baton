@@ -1719,7 +1719,9 @@ class LargeSnapshots(unittest.TestCase):
         with mock.patch.object(stack, 'configured', return_value='settings'), mock.patch.object(job_status, 'source', return_value=source) as reader, mock.patch.object(job_tui, 'run', side_effect=run), mock.patch.object(sys.stdin, 'isatty', return_value=True), mock.patch.object(sys.stdout, 'isatty', return_value=True):
             self.assertEqual(stack.tui(self.root, interval=5, environ={stack.REQUIRED[0]: 'configured'}, max_snapshot_bytes=len(self.body)), 0)
             reader.assert_called_once_with('settings', published=stack.snapshot_path(self.root),
-                                           max_snapshot_bytes=len(self.body))
+                                           publisher=mock.ANY, max_snapshot_bytes=len(self.body))
+            # 04B: the fallback is judged by this root's publisher record.
+            self.assertFalse(reader.call_args.kwargs['publisher']())
 
     def terminal(self, arguments, actions):
         import fcntl

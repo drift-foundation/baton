@@ -308,10 +308,13 @@ def _ended_memo(store, attempt_id, key, compute):
     """
     from ..records import Records, watermark_memo
     from .failure_cause import _custody_identity
-    if isinstance(getattr(store, "_connection", None), Records):
+    connection = getattr(store, "_connection", None)
+    if isinstance(connection, Records) and connection.warm is None:
         # 047c: a DETACHED snapshot never memoizes a file-keyed answer
         # (`watermark_memo`, `also`), so its file identities would be stat'ed
         # and thrown away: 26% of the publisher's status read. Derive.
+        # 04B: unless a WARM reader proved its version (`Records.warm`): then
+        # the answer is kept across reads, keyed exactly as on a live store.
         return compute(store)
     axes = runtime_axes_of(store, attempt_id)
     if axes is None or axes["execution_runtime"] not in ENDED_RUNTIMES:

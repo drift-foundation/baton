@@ -101,6 +101,12 @@ SERVING_ACKNOWLEDGEMENT = "serving initialization complete: incarnation="
 
 STOP_GRACE_SECONDS = 10.0
 PUBLISH_SECONDS = 5
+# 04B: while a read is in flight, or a live runtime (or MANUAL Job, or a
+# pending change) makes every document need a read, the publisher cycles at
+# this floor instead of `PUBLISH_SECONDS`: a read that lands is published at
+# once and the next one starts a floor later, so the published age stays
+# about one read time rather than a read time plus a whole interval.
+PUBLISH_FLOOR_SECONDS = 0.5
 # How long `start` waits for POSITIVE acknowledgement that the stack came up.
 # It has to cover a real composition: the manager opens the Job, control,
 # Authority and integration stores, mints and authorizes five sessions,
@@ -249,6 +255,14 @@ def ownership(record):
 def alive(record):
     """Is the process this record names still running, and still the same one?"""
     return ownership(record) == LIVE
+
+
+def publisher_may_run(root):
+    """04B: is a publisher possibly running for this root? Only a record
+    positively ABSENT or GONE says no; an unverifiable one (`UNKNOWN`) is
+    not proof of absence, so a viewer then reads the file (and shows it
+    STALE if nobody is writing it) rather than reading the stores itself."""
+    return ownership(read_record(root, "publisher")) not in (ABSENT, GONE)
 
 
 def read_record(root, name):
@@ -1618,6 +1632,141 @@ class StatusRead:
         self._err.close()
 
 
+class _WarmRead:
+    """04B: one request to the warm reader, answered when its line arrives."""
+
+    def __init__(self, reader, place):
+        self._reader, self._place = reader, place
+        self.args = reader.args
+        self._answer = None
+
+    def done(self):
+        if self._answer is None:
+            self._answer = self._reader.answer()
+        return self._answer is not None
+
+    def result(self):
+        answer = self._answer or "failed the reader gave no answer"
+        if answer != "done":
+            return subprocess.CompletedProcess(self.args, 1, stdout="", stderr=answer + "\n")
+        try:
+            text = Path(self._place).read_text(encoding="utf-8")
+        except OSError as exc:
+            return subprocess.CompletedProcess(self.args, 1, stdout="", stderr="the read's document is unreadable: %s\n" % exc)
+        return subprocess.CompletedProcess(self.args, 0, stdout=text, stderr="")
+
+    def stop(self):
+        """A read stopped unanswered (hung, or the publisher is leaving) takes
+        the reader down with it; the next request starts a new one."""
+        if self._answer is None:
+            self._reader.stop()
+
+
+class WarmReader:
+    """04B: the publisher's LONG-LIVED status reader, reused across cycles.
+
+    A cold `status` child re-derives every ended attempt on every read (5-8 s
+    on a copy of the live stores, 10-20 s observed live), so with a Run live
+    -- when every cycle needs a read -- the document landed already old and
+    aged past the stale rule before the next. One `job_manager status
+    --serve-reads` process answers every read instead, keeping the
+    version-proven memos `reading.WarmReads` describes, so an unchanged ended
+    attempt is derived once and only live attempts are re-derived (~2 s).
+
+    Each request names a file in this reader's own temporary room; the
+    answer is one line on the reader's stdout (`done` or `failed ...`). A
+    reader that EXITS (crash) answers its request as failed and the next
+    request starts a new one; a reader that HANGS is stopped by the
+    publisher's read bound (`Publisher`) and likewise replaced. `close`
+    ends it (end of input, then terminate, then kill) and reaps it: no orphan.
+    """
+
+    STOP_SECONDS = 2.0
+
+    def __init__(self, *, popen=subprocess.Popen):
+        import tempfile
+        self._popen = popen
+        self._room = tempfile.mkdtemp(prefix="v12-status-reader-")
+        self.process = None
+        self.args = None
+        self.started = 0
+
+    def __call__(self, command, *, cwd, env):
+        command = list(command) + ["--serve-reads"]
+        if self.process is not None and (self.process.poll() is not None or self.args != command):
+            self.stop()
+        place = os.path.join(self._room, "read.json")
+        try:
+            os.unlink(place)
+        except FileNotFoundError:
+            pass
+        for _attempt in (1, 2):
+            if self.process is None:
+                self.process = self._popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           text=True, bufsize=1,
+                                           preexec_fn=_die_with_parent if sys.platform.startswith("linux") else None)
+                self.args = command
+                self.started += 1
+            try:
+                self.process.stdin.write("read " + place + "\n")
+                self.process.stdin.flush()
+                break
+            except (BrokenPipeError, OSError, ValueError):
+                self.stop()
+        return _WarmRead(self, place)
+
+    def answer(self):
+        """The reader's answer line if one is ready, `failed ...` if it exited, else None."""
+        import select
+        process = self.process
+        if process is None:
+            return "failed the reader was stopped"
+        ready, _, _ = select.select([process.stdout], [], [], 0)
+        if ready:
+            line = process.stdout.readline()
+            if line:
+                return line.strip()
+        if process.poll() is not None:
+            code = process.returncode
+            self.stop()
+            return "failed the reader exited (%s)" % code
+        return None
+
+    def stop(self):
+        process, self.process = self.process, None
+        if process is None:
+            return
+        try:
+            if process.poll() is None:
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    process.wait(self.STOP_SECONDS)
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                    try:
+                        process.wait(self.STOP_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+        finally:
+            for stream in (process.stdin, process.stdout):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except OSError:
+                    pass
+
+    def close(self):
+        import shutil
+        try:
+            self.stop()
+        finally:
+            shutil.rmtree(self._room, ignore_errors=True)
+
+
 class Publisher:
     """048: the publisher's cycle, which never waits on a full read.
 
@@ -1642,19 +1791,55 @@ class Publisher:
       started again, and a cached document whose content is older than two
       such periods is not re-rendered: a stuck reader shows as stale.
     - `close` stops a running read and reaps it.
+    - 04B: reads go to ONE warm reader (`WarmReader`) by default. While a
+      read is in flight or every document needs one (`eager`), the loop
+      cycles at `PUBLISH_FLOOR_SECONDS`; a re-render is still written at
+      most once per interval.
     """
 
-    def __init__(self, root, settings, *, environ=None, gate=None, start=StatusRead):
+    def __init__(self, root, settings, *, environ=None, gate=None, start=None,
+                 interval=PUBLISH_SECONDS, floor=PUBLISH_FLOOR_SECONDS):
         self.root, self.settings, self.environ = Path(root), settings, environ
         self.gate = PublisherGate() if gate is None else gate
-        self._start = start
+        self._reader = WarmReader() if start is None else None
+        self._start = self._reader if start is None else start
+        self.interval, self.floor = interval, floor
+        self.eager = False
+        self._written = None
+        # 04B review: a failed read may be retried ONCE after the floor; every
+        # other read starts no sooner than `interval` after the previous one.
+        self._retry_failed = False
+        self._was_retry = False
         self.read = None
         self._read_marks = self._read_at = None
 
-    def cycle(self):
+    def _due(self):
+        return (self._read_at is None or self._retry_failed
+                or self.gate._monotonic() - self._read_at >= self.interval - 1e-9)
+
+    def pause(self):
+        """How long the loop sleeps before the next cycle."""
+        return self.floor if self.read is not None or self.eager else self.interval
+
+    def _rerender(self):
+        """Write the cached document re-rendered now, at most once per interval."""
         from baton_v12.job_manager import job_archive
+        now = self.gate._monotonic()
+        if self._written is not None and now - self._written < self.interval - self.floor / 2:
+            return
+        job_archive.write_live(snapshot_path(self.root), self.gate.render(self.settings))
+        self._written = now
+
+    def cycle(self):
         gate = self.gate
         marks = gate.marks(_gated_stores(self.settings, self.settings.get(CONFIG_ENV)))
+        answer = self._cycle(gate, marks)
+        # Every document needs a read (a live runtime, a MANUAL Job, a
+        # pending change): cycle at the floor so the next read starts soon.
+        self.eager = gate._cached is None or not gate.current(marks, self.settings)
+        return answer
+
+    def _cycle(self, gate, marks):
         if self.read is not None and not self.read.done() \
                 and gate._monotonic() - self._read_at >= gate._full_read_seconds:
             # A read that never finishes must not be hidden behind re-renders.
@@ -1666,27 +1851,45 @@ class Publisher:
         if self.read is not None and self.read.done():
             finished, read_marks, self.read = self.read, self._read_marks, None
             landed = _land(self.root, finished.result(), gate, read_marks)
+            if landed:
+                self._written = gate._monotonic()
             if landed and marks == read_marks:
                 # Nothing changed while it ran, so its document is the store
                 # now: stamped at this instant rather than at the read's
                 # start (its age would otherwise be the read's duration).
                 # The next read waits for the next cycle.
                 if self._restampable(marks):
-                    job_archive.write_live(snapshot_path(self.root), gate.render(self.settings))
+                    self._written = None
+                    self._rerender()
                 return True
-            # A change during the read, or a read that failed: read again now.
+            # A change during the read, or a read that failed: read again --
+            # a change when the next read is due, a failure once after the floor.
             retry = not landed
+            if retry:
+                self._retry_failed = not self._was_retry
+                if self._restampable(marks):
+                    self._rerender()
+                return True
         if self.read is None:
-            if not retry and gate.reusable(marks, self.settings):
-                job_archive.write_live(snapshot_path(self.root), gate.render(self.settings))
+            if not self._retry_failed and gate.reusable(marks, self.settings):
+                self._rerender()
+                return True
+            if not self._due():
+                # 04B review: live stores commit constantly, so "read again
+                # now" would read back to back (a core). The next read starts
+                # at the LATER of the previous read's start + `interval` and
+                # its landing; the published age stays about one interval.
+                if self._restampable(marks):
+                    self._rerender()
                 return True
             command = _status_command(self.settings)
             if command is None:
                 return False
+            self._was_retry, self._retry_failed = self._retry_failed, False
             self._read_marks, self._read_at = marks, gate._monotonic()
             self.read = self._start(command, cwd=str(DISTRIBUTION), env=child_environment(self.environ))
         if self._restampable(marks):
-            job_archive.write_live(snapshot_path(self.root), gate.render(self.settings))
+            self._rerender()
         return True
 
     def _restampable(self, marks):
@@ -1703,7 +1906,11 @@ class Publisher:
                 self.read.stop()
                 self.read = None
         finally:
-            self.gate.close()
+            try:
+                if self._reader is not None:
+                    self._reader.close()
+            finally:
+                self.gate.close()
 
 
 def _gated_stores(settings, config_path):
@@ -1734,7 +1941,7 @@ def _published_mark(marks):
 
 
 def publish(root, *, environ=None, interval=PUBLISH_SECONDS, should_continue=None,
-            sleep=time.sleep, gate=None, start=StatusRead):
+            sleep=time.sleep, gate=None, start=None, floor=PUBLISH_FLOOR_SECONDS):
     settings = configured(environ)
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
@@ -1750,13 +1957,13 @@ def publish(root, *, environ=None, interval=PUBLISH_SECONDS, should_continue=Non
             except ValueError:                              # pragma: no cover
                 pass
         should_continue = lambda: running[0]
-    publisher = Publisher(root, settings, environ=environ, gate=gate, start=start)
+    publisher = Publisher(root, settings, environ=environ, gate=gate, start=start, interval=interval, floor=floor)
     try:
         while should_continue():
             publisher.cycle()
             if not should_continue():
                 break
-            sleep(interval)
+            sleep(publisher.pause())
     finally:
         # 048: a running read is stopped and reaped before the publisher exits.
         publisher.close()
@@ -1809,10 +2016,11 @@ def monitor(root, *, interval, ticks, stream=sys.stdout, todo=False, environ=Non
     fact (an owner receipt read as DONE stays DONE here too). Without an
     instance configuration it replays the snapshot file, as before.
 
-    048: an instance read takes the publisher's document while it is FRESH
-    (`job_status.source`, the shared stale rule), and falls back to the
-    in-process read, labelled, only when none is: that read costs 10-20 s
-    and a core per interval.
+    048/04B: an instance read takes the publisher's document whenever a
+    publisher may be running (its process record, `publisher_may_run`), and
+    shows it STALE honestly if it ages; it falls back to the in-process read,
+    labelled, only when no publisher is running: that read costs 10-20 s and
+    a core per interval.
     """
     from tools import job_viewer
     from baton_v12.job_manager import project_views, job_archive
@@ -1820,7 +2028,7 @@ def monitor(root, *, interval, ticks, stream=sys.stdout, todo=False, environ=Non
     if environ is not None and any(environ.get(name) for name in REQUIRED):
         from tools import job_status
         return job_viewer.main(["--interval", str(interval), "--ticks", str(ticks)] + (["--todo"] if todo else []) + project_views.argv(project) + job_archive.argv(archive),
-                               stream=stream, source=job_status.source(configured(environ), published=snapshot_path(root)))
+                               stream=stream, source=job_status.source(configured(environ), published=snapshot_path(root), publisher=lambda: publisher_may_run(root)))
     place = snapshot_path(root)
     if not place.exists():
         raise StackRefusal(
@@ -1845,7 +2053,7 @@ def tui(root, *, interval, environ=None, project=None, archive="visible", max_sn
     if environ is None or not any(environ.get(name) for name in REQUIRED):
         return job_tui.main(["--status", str(snapshot_path(root)), "--interval", str(interval)] + project_views.argv(project) + job_archive.argv(archive) + limit_args)
     from tools import job_status
-    return job_tui.main(["--interval", str(interval)] + project_views.argv(project) + job_archive.argv(archive) + limit_args, source=job_status.source(configured(environ), published=snapshot_path(root), **({} if max_snapshot_bytes is None else {"max_snapshot_bytes": max_snapshot_bytes})))
+    return job_tui.main(["--interval", str(interval)] + project_views.argv(project) + job_archive.argv(archive) + limit_args, source=job_status.source(configured(environ), published=snapshot_path(root), publisher=lambda: publisher_may_run(root), **({} if max_snapshot_bytes is None else {"max_snapshot_bytes": max_snapshot_bytes})))
 
 
 def repository(document, *, stream=sys.stdout):

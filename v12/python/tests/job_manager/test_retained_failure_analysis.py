@@ -941,6 +941,143 @@ class AnEndedAttemptsCustodyIsReMeasuredOnEveryRead(AnalysisCase):
         self.assertTrue(self.declared(attempt)["known"])
 
 
+class AWarmReaderKeepsEndedDerivationsAcrossReads(AnalysisCase):
+    """04B: the publisher's WARM status reader (`reading.WarmReads`) keeps an
+    ended attempt's derivations across reads of DETACHED snapshots, keyed on
+    the committed store version the snapshot is proven to be AND every file
+    identity the derivation reads -- exactly the 047b rules on a live store.
+    Real control store, real custody files; each "read" loads a full detached
+    snapshot as `read_status` does."""
+
+    def setUp(self):
+        super().setUp()
+        from baton_v12.job_manager.reading import WarmReads
+        self.warm = WarmReads()
+        self.addCleanup(self.warm.close)
+        self.commits = 0
+
+    def snapshot(self, *, warm=True):
+        from types import SimpleNamespace
+        from baton_v12.worker_manager.read_snapshot import load
+        before = self.warm.mark(self.control.database) if warm else None
+        held = load(self.control, SimpleNamespace(), all_records=True)
+        if warm:
+            self.warm.bind(held, self.control.database, before)
+        return held
+
+    def read(self, attempt, *, warm=True):
+        """One status read's derivations for `attempt`, then the read's sweep."""
+        from baton_v12.worker_manager import model_attribution
+        held = self.snapshot(warm=warm)
+        cause = failure_cause.attempt_failure_cause_of(held, attempt)
+        model_attribution.provider_failure(held, attempt)
+        if warm:
+            self.warm.sweep()
+        return failure_cause.declaration_of(cause)["declared_ending"]
+
+    def counted(self):
+        from unittest import mock
+        from baton_v12.worker_manager import model_attribution
+        derived = []
+        cause, failure = failure_cause._attempt_failure_cause_of, model_attribution._provider_failure
+        return derived, contextlib.ExitStack(), [
+            mock.patch.object(failure_cause, "_attempt_failure_cause_of", side_effect=lambda *a: derived.append(("cause", a[1])) or cause(*a)),
+            mock.patch.object(model_attribution, "_provider_failure", side_effect=lambda *a: derived.append(("failure", a[1])) or failure(*a))]
+
+    def commit(self):
+        """A REAL commit by another connection (a no-op UPDATE moves no
+        `data_version`): a probe row in `meta`, changed each time."""
+        self.commits += 1
+        self.control._connection.execute("INSERT INTO meta (key, value) VALUES ('04b-probe', ?) "
+                                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (str(self.commits),))
+        self.control._connection.commit()
+
+    def test_an_ended_attempt_is_derived_once_across_reads_and_again_after_a_commit(self):
+        attempt = self.failed_attempt()["attempt_id"]
+        derived, stack, patches = self.counted()
+        with stack:
+            for one in patches:
+                stack.enter_context(one)
+            # COLD (no proven version): every read derives again.
+            for _ in range(3):
+                self.assertTrue(self.read(attempt, warm=False)["known"])
+            self.assertEqual(len(derived), 6)
+            del derived[:]
+            # WARM: once, then nothing on an unchanged store.
+            for _ in range(5):
+                self.assertTrue(self.read(attempt)["known"])
+            self.assertEqual(sorted(derived), [("cause", attempt), ("failure", attempt)])
+            # A commit by another connection is seen on the very next read.
+            self.commit()
+            self.read(attempt)
+            self.assertEqual(len(derived), 4)
+
+    def test_a_live_runtime_is_derived_on_every_read(self):
+        from unittest import mock
+        from baton_v12.worker_manager import attempts
+        attempt = self.failed_attempt()["attempt_id"]
+        derived, stack, patches = self.counted()
+        live = dict(attempts.runtime_axes_of(self.control, attempt), execution_runtime="running")
+        with stack:
+            for one in patches:
+                stack.enter_context(one)
+            stack.enter_context(mock.patch.object(attempts, "runtime_axes_of", return_value=live))
+            for _ in range(3):
+                self.read(attempt)
+        self.assertEqual(len(derived), 6)
+
+    def test_a_custody_file_moved_without_a_commit_is_re_measured(self):
+        attempt = self.failed_attempt()
+        place = os.path.join(attempt["custody"], "result.json")
+        attempt = attempt["attempt_id"]
+        original = pathlib.Path(place).read_bytes()
+        self.assertTrue(self.read(attempt)["known"])
+        held = os.stat(place)
+        with open(place, "r+b") as handle:
+            handle.write(original.replace(b"verification-failed", b"verification-faiLed"))
+        os.utime(place, ns=(held.st_atime_ns, held.st_mtime_ns))
+        self.assertFalse(self.read(attempt)["known"])
+        pathlib.Path(place).write_bytes(original)
+        self.assertTrue(self.read(attempt)["known"])
+
+    def test_a_refusal_is_raised_on_every_read_and_never_kept(self):
+        from unittest import mock
+        attempt = self.failed_attempt()["attempt_id"]
+        with mock.patch.object(failure_cause, "_attempt_failure_cause_of",
+                               side_effect=ContractRefusal("integrity", "schema", "04B probe")):
+            for _ in range(3):
+                with self.assertRaises(ContractRefusal):
+                    self.read(attempt)
+        self.assertTrue(self.read(attempt)["known"])
+
+    def test_an_unproven_snapshot_binds_nothing(self):
+        """A commit between the mark before the load and the mark after it:
+        the snapshot is not proven to be one version, so nothing is kept."""
+        from types import SimpleNamespace
+        from baton_v12.worker_manager.read_snapshot import load
+        attempt = self.failed_attempt()["attempt_id"]
+        before = self.warm.mark(self.control.database)
+        held = load(self.control, SimpleNamespace(), all_records=True)
+        self.commit()
+        self.warm.bind(held, self.control.database, before)
+        self.assertIsNone(held._connection.warm)
+
+    def test_the_memo_holds_only_what_the_last_read_used(self):
+        """Bounded (044): the sweep after each complete read drops what that
+        read did not use, however many attempts earlier reads touched."""
+        first = self.failed_attempt(1)["attempt_id"]
+        second = self.failed_attempt(2)["attempt_id"]
+        self.read(first)
+        self.read(second)
+        scope = self.warm.scopes[self.control.database]
+        self.assertTrue(scope.entries)
+        self.assertTrue(all(second in json.dumps(key, default=str) for key in scope.entries), list(scope.entries))
+        held = self.snapshot()
+        self.warm.sweep()
+        self.assertEqual(scope.entries, {})
+        self.assertIsNotNone(held._connection.warm)
+
+
 class TheAnalysisRoleIsDeclaredConfigurationAndNotAProvider(AnalysisCase):
     """REC-8: the role is bound through declared worker/profile configuration,
     without binding it to a provider or model."""

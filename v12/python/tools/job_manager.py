@@ -1221,18 +1221,63 @@ def _status(taken, clock, stream):
 
     from baton_v12.job_manager import project_views
     factory = None if taken.observe is None else lambda jobs, control: _observation_from(taken.observe, jobs, control)
-    # 047c: ONE INSTANT FOR THE WHOLE READ. Every stamp the document carries
-    # (its own `observed_at`, the catalog's, the admission report's, each
-    # store's `_now()`) is this one, so the publisher's re-render of an
-    # unchanged store can move them all to its new instant together.
-    instant = clock()
-    document = read_status(taken.store, authority_uuid=taken.authority_uuid,
-                            incarnation=taken.incarnation, clock=lambda: instant,
-                            control_store=taken.control, observation_factory=factory, authority_store=taken.authority_store)
+
+    def read(warm=None):
+        # 047c: ONE INSTANT FOR THE WHOLE READ. Every stamp the document carries
+        # (its own `observed_at`, the catalog's, the admission report's, each
+        # store's `_now()`) is this one, so the publisher's re-render of an
+        # unchanged store can move them all to its new instant together.
+        instant = clock()
+        document = read_status(taken.store, authority_uuid=taken.authority_uuid,
+                                incarnation=taken.incarnation, clock=lambda: instant,
+                                control_store=taken.control, observation_factory=factory, authority_store=taken.authority_store,
+                                warm=warm)
+        try:
+            return project_views.select(document, taken.project)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+    if not taken.serve_reads:
+        return _emit(read(), stream)
+    return _serve_reads(read, stream)
+
+
+def _serve_reads(read, stream, requests=None):
+    """04B: the publisher's WARM status reader -- one process, many reads.
+
+    One request per line on stdin, `read <path>`: the document is written
+    compact to `<path>` (a file the publisher owns) and `done` is answered on
+    its own line; a read that fails answers `failed <reason>` and the reader
+    goes on (the publisher retries; a refusal is never kept). End of input
+    ends the reader. Between reads it keeps `reading.WarmReads` -- held
+    read-only connections proving each snapshot's store version, and the
+    memos keyed on it -- so an unchanged ended attempt is derived once, not
+    on every read, while a live one is derived on every read.
+    """
+    import gc
+    from baton_v12.job_manager.reading import WarmReads
+    warm = WarmReads()
+    requests = sys.stdin if requests is None else requests
     try:
-        return _emit(project_views.select(document, taken.project), stream)
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
+        for line in requests:
+            verb, _, place = line.strip().partition(" ")
+            if verb != "read" or not place:
+                stream.write("failed unknown request\n")
+                stream.flush()
+                continue
+            try:
+                document = read(warm)
+                with open(place, "w", encoding="utf-8") as handle:
+                    json.dump(document, handle, separators=(",", ":"), ensure_ascii=False)
+                answer = "done"
+            except (Exception, SystemExit) as exc:          # noqa: BLE001 -- answered, never kept
+                answer = "failed " + (type(exc).__name__ + ": " + str(exc)).replace("\n", " ")
+            document = None
+            gc.collect()
+            stream.write(answer + "\n")
+            stream.flush()
+    finally:
+        warm.close()
+    return 0
 
 
 def _observation_from(name, store, control):
@@ -2075,6 +2120,10 @@ def main(argv, *, clock=None, stream=None):
     from baton_v12.job_manager import project_views
     project_views.arguments(reading)
     reading.add_argument("--authority-store", help="read-only project catalog, including empty projects")
+    reading.add_argument("--serve-reads", action="store_true",
+                         help="04B: stay up and answer `read <path>` requests on stdin, one compact "
+                              "document per request, keeping version-proven memos between reads "
+                              "(the publisher's warm reader)")
     reading.set_defaults(run=_status)
 
     serving = commands.add_parser(

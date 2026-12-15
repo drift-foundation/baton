@@ -35,6 +35,11 @@ class Rows:
 class Records:
     """Detached rows. Any accidental SQL or write in derivation fails closed."""
     in_transaction = False
+    # 04B: a warm reader's memo for THIS store across reads (`WarmScope`), and
+    # the committed store version these rows are proven to be
+    # (`reading.WarmReads.bind`). None: memos live on this snapshot only.
+    warm = None
+    warm_mark = None
 
     def __init__(self, tables, *, errors=None):
         self.tables = tables
@@ -162,6 +167,10 @@ def watermark_memo(store, key, compute, *, copy=True, also=None):
     import sqlite3
     connection = getattr(store, "_connection", None)
     if isinstance(connection, Records):
+        if connection.warm is not None:
+            # 04B: rows PROVEN to be one committed store version are keyed on
+            # that version (and the caller's file identities) across reads.
+            return connection.warm.memo(key, (connection.warm_mark, also), compute, store, copy=copy)
         if also is not None:
             return compute(store)
         held = connection.indexes.get(("journal", key))
@@ -180,6 +189,36 @@ def watermark_memo(store, key, compute, *, copy=True, also=None):
     if held is None or held[0] != mark:
         held = memo[key] = (mark, compute(store))
     return copying.deepcopy(held[1]) if copy else held[1]
+
+
+class WarmScope:
+    """04B: one store's memo in a WARM status reader, kept across reads.
+
+    An entry is `key -> (mark, value)`; the mark is the store version the
+    detached rows were proven to be plus the caller's file identities, so
+    the entry is used only for the same version and the same files. A
+    refusal raises and is never kept. BOUNDED: `sweep` after each complete
+    read drops every entry that read did not use, so the memo never holds
+    more than one read's derivations (044: a long-lived reader must not grow).
+    """
+
+    def __init__(self):
+        self.entries = {}
+        self.used = set()
+        self.derived = 0
+
+    def memo(self, key, mark, compute, store, *, copy=True):
+        import copy as copying
+        self.used.add(key)
+        held = self.entries.get(key)
+        if held is None or held[0] != mark:
+            self.derived += 1
+            held = self.entries[key] = (mark, compute(store))
+        return copying.deepcopy(held[1]) if copy else held[1]
+
+    def sweep(self):
+        self.entries = {key: held for key, held in self.entries.items() if key in self.used}
+        self.used = set()
 
 
 def snapshot_memo(store, key, compute):

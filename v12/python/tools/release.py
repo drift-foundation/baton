@@ -26,6 +26,7 @@ EVERY REFUSAL NAMES ITS FIX: the exact command that clears it.
 import argparse
 import ast
 import datetime
+import functools
 import gzip
 import hashlib
 import json
@@ -242,6 +243,25 @@ def staged_builds(base):
     return found
 
 
+def _owner_umask(function):
+    """Run `function` (and every child it starts) under umask 022, then restore.
+
+    The clone, the build and the full `test-all` create directories that
+    Baton's own path checks require to be owner-controlled; under a caller's
+    umask 0002 they come out group-writable and hundreds of tests refuse
+    (owner's first `just release`, 2026-12-15). Setting it beats refusing.
+    """
+    @functools.wraps(function)
+    def guarded(*args, **kwargs):
+        previous = os.umask(0o022)
+        try:
+            return function(*args, **kwargs)
+        finally:
+            os.umask(previous)
+    return guarded
+
+
+@_owner_umask
 def build(sha, *, base, repository, stream, run=_run, now=_now, images=True):
     """Build exactly `sha` into <root>/staged/snapshots/<ts>-baton-<sha8>/."""
     repository = Path(repository)
@@ -596,6 +616,7 @@ def _clone(repository, commit, into, log, run=_run):
     return clone
 
 
+@_owner_umask
 def certify(commit, tree, *, base, repository, stream, run=_run, retest=False, now=_now):
     """Green test-all evidence for exactly `tree`: reused when valid, else run in a disposable clone."""
     places = layout(base)
@@ -636,6 +657,7 @@ def certify(commit, tree, *, base, repository, stream, run=_run, retest=False, n
     return path, check_evidence(path, tree, commit, groups)
 
 
+@_owner_umask
 def release(version, *, base, repository, stream, run=_run, retest=False, images=True, now=_now):
     """`just release <version>`: the clean main HEAD, tested in full, built, certified read-only.
 

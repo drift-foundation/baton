@@ -78,6 +78,28 @@ class ABuildLandsInStaged(Fixture):
         self.assertIn("just build " + self.commit, str(refused.exception))
         self.assertEqual(list((self.base / "staged" / "snapshots").iterdir()), [])
 
+    def test_a_group_writable_caller_umask_does_not_reach_the_build_or_the_suite(self):
+        """The owner's shell had umask 0002; the clone and test-all must still run under 022."""
+        seen = []
+        original = self.run
+
+        def observing(argv, **kw):
+            current = os.umask(0)
+            os.umask(current)
+            seen.append(current)
+            return original(argv, **kw)
+        previous = os.umask(0o002)
+        try:
+            release.release("12.0.0-rc.1", base=self.base, repository=self.repository, stream=self.stream,
+                            run=observing)
+            self.assertEqual(os.umask(0o002), 0o002)             # restored afterwards
+        finally:
+            os.umask(previous)
+        self.assertEqual(set(seen), {0o022})
+        for place in (self.base / "staged" / "snapshots").rglob("*"):
+            if place.is_dir() and not place.is_symlink():
+                self.assertFalse(place.stat().st_mode & 0o020, place)
+
     def test_images_can_be_skipped(self):
         record = json.loads((self.build(images=False) / "BUILD.json").read_text())
         self.assertIsNone(record["worker_images"])

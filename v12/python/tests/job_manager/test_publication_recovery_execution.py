@@ -4090,7 +4090,6 @@ class OneInstalledPublisherServesRecoveriesOnTwoWorks(_InstalledFixture):
         from baton_v12.authority import Authority
         from baton_v12.job_manager import JobStore
         from baton_v12.worker_manager import ControlStore, workspaces as owner
-        from tests.manager import input_roots
         from tools import bootstrap, instance, pool
 
         super().setUp()
@@ -4146,7 +4145,15 @@ class OneInstalledPublisherServesRecoveriesOnTwoWorks(_InstalledFixture):
                                          incarnation="pooled-1",
                                          clock=self.clock)
         self.addCleanup(self.control.close)
-        self.group = input_roots.configured_group(self.control)
+        # THIS FIXTURE'S OWN GROUP, the one its composed workers carry
+        # (`config["workspace_group"]`). `input_roots.configured_group` takes
+        # BATON_V12_WORKSPACE_GROUP, which a full run exports for the
+        # private-line engine cases; configuring that here while the workers
+        # are composed with another gid was refused as a changed group.
+        from baton_v12.worker_manager import (configure_workspace_group,
+                                              configured_workspace_group)
+        configure_workspace_group(self.control, self.config["workspace_group"])
+        self.group = configured_workspace_group(self.control)
         self.storage = self.paths["workspace_storage"]
         for place in self.paths.values():
             os.makedirs(place, exist_ok=True)

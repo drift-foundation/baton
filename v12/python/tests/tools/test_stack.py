@@ -2411,9 +2411,9 @@ class AnInstanceIsWatchedThroughTheSharedDurableReader(unittest.TestCase):
         return mock.patch.object(job_status, "read", lambda settings: json.loads(json.dumps(self.done)))
 
     def retain_ready_export(self):
-        # RETAINED: written by a publisher no longer running, so it is older
-        # than the stale rule (048: a FRESH published document is read in
-        # place of the in-process read, `AnInstanceViewReadsAFreshPublishedDocument`).
+        # RETAINED: written by a publisher no longer running (no publisher
+        # record here), so the durable read is taken over it (04B: while a
+        # publisher runs its file is read instead, `AnInstanceViewReadsThePublishersFile`).
         retained = self.document(integrated=False)
         retained["observed_at"] = "2026-11-26T18:00:00.000Z"
         place = stack.snapshot_path(self.root)
@@ -2499,12 +2499,15 @@ class AnInstanceIsWatchedThroughTheSharedDurableReader(unittest.TestCase):
         self.assertIsNotNone(seen["source"])
 
 
-class AnInstanceViewReadsAFreshPublishedDocument(unittest.TestCase):
-    """048: `monitor --instance` and `tui --instance` read the publisher's
-    document while it is fresh, as `--root` does, and fall back to the
-    in-process durable read -- labelled, because it costs 10-20 s and a core
-    per interval -- only when there is no fresh published document. The
-    in-process read is `job_status.read`, stood in and COUNTED here."""
+class AnInstanceViewReadsThePublishersFile(unittest.TestCase):
+    """048, 04B: `monitor --instance` and `tui --instance` read the
+    publisher's document whenever a publisher may be running -- judged by its
+    PROCESS RECORD (`stack.publisher_may_run`), not by the document's age --
+    and show it STALE honestly when it ages. Only with no publisher running
+    do they fall back to the in-process durable read, labelled, because it
+    costs 10-20 s and a core per interval. The in-process read is
+    `job_status.read`, stood in and COUNTED; the publisher is a real process
+    with a real record."""
 
     JOB = AnInstanceIsWatchedThroughTheSharedDurableReader.JOB
     ENVIRON = AnInstanceIsWatchedThroughTheSharedDurableReader.ENVIRON
@@ -2515,6 +2518,18 @@ class AnInstanceViewReadsAFreshPublishedDocument(unittest.TestCase):
     def setUp(self):
         AnInstanceIsWatchedThroughTheSharedDurableReader.setUp(self)
         self.reads = []
+
+    def publisher(self, *, gone=False):
+        """A real process recorded as this root's publisher, exactly as
+        `_spawn` records one; `gone` records it after it has exited."""
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: (child.kill(), child.wait()))
+        record = {"schema": stack.SCHEMA, "name": "publisher", "pid": child.pid,
+                  "started_at": stack.started_at(child.pid), "argv": ["publish"]}
+        if gone:
+            child.kill()
+            child.wait()
+        stack.write_record(self.root, "publisher", record)
 
     def durable(self):
         from tools import job_status
@@ -2557,33 +2572,59 @@ class AnInstanceViewReadsAFreshPublishedDocument(unittest.TestCase):
             self.assertTrue(session.poll(), "TUI refresh did not complete")
             return "\n".join(session.frame(24, 200).lines)
 
-    def test_a_fresh_published_document_is_read_and_nothing_in_process(self):
+    def test_publisher_liveness_is_read_from_its_record(self):
+        self.assertFalse(stack.publisher_may_run(self.root), "no record: no publisher")
+        stack.write_record(self.root, "publisher", {"schema": "something else"})
+        self.assertTrue(stack.publisher_may_run(self.root), "an unreadable record is not proof of absence")
+        self.publisher(gone=True)
+        self.assertFalse(stack.publisher_may_run(self.root), "its process has exited")
+        self.publisher()
+        self.assertTrue(stack.publisher_may_run(self.root))
+
+    def test_with_a_publisher_a_fresh_file_is_read_and_nothing_in_process(self):
+        self.publisher()
         self.publish()
         text = self.monitor()
         frame = self.tui_frame()
-        self.assertEqual(self.reads, [], "no in-process read while a fresh published document exists")
+        self.assertEqual(self.reads, [], "no in-process read while a publisher runs")
         for said in (text, frame):
             self.assertIn("READY FOR INTEGRATION", said)
             self.assertNotIn("in-process read", said)
+            self.assertNotIn("STALE", said)
         # 046: the archive beside it is merged back in file mode.
         self.assertIn(self.ARCHIVED, text)
 
-    def test_no_published_document_falls_back_and_says_why(self):
-        text = self.monitor()
-        self.assertEqual(len(self.reads), 2, "one in-process read per tick")
-        self.assertIn("DONE", text)
-        self.assertIn("in-process read (slow): no published status", text)
-        self.assertIn("in-process read (slow): no published status", self.tui_frame())
-
-    def test_a_stale_published_document_falls_back_and_says_why(self):
+    def test_with_a_publisher_a_stale_file_is_shown_STALE_and_not_replaced(self):
         from tools import job_observation
-        self.publish(age=job_observation.STALE_SECONDS + 5)
+        self.publisher()
+        self.publish(age=job_observation.STALE_SECONDS + 10)
         text = self.monitor()
-        self.assertEqual(len(self.reads), 2)
-        self.assertIn("DONE", text)
-        self.assertNotIn("READY FOR INTEGRATION", text)
-        self.assertIn("the published status is stale", text)
-        self.assertIn("the published status is stale", self.tui_frame())
+        frame = self.tui_frame()
+        self.assertEqual(self.reads, [])
+        for said in (text, frame):
+            self.assertIn("STALE", said)
+            self.assertIn("READY FOR INTEGRATION", said)
+            self.assertNotIn("in-process read", said)
+
+    def test_with_a_publisher_and_no_file_yet_nothing_is_read_in_process(self):
+        self.publisher()
+        code, text = self.run_stack("monitor", "--ticks", "2", "--interval", "0.01")
+        self.assertEqual(self.reads, [])
+        self.assertNotIn("in-process read", text)
+        self.assertNotIn("DONE", text)
+
+    def test_without_a_publisher_even_a_fresh_file_falls_back_and_says_why(self):
+        self.publish()
+        for gone in (False, True):
+            with self.subTest(publisher_record_of_an_exited_process=gone):
+                if gone:
+                    self.publisher(gone=True)
+                del self.reads[:]
+                text = self.monitor()
+                self.assertEqual(len(self.reads), 2, "one in-process read per tick")
+                self.assertIn("DONE", text)
+                self.assertIn("in-process read (slow): no publisher is running", text)
+                self.assertIn("in-process read (slow): no publisher is running", self.tui_frame())
 
     def test_the_fallback_read_stamps_one_instant(self):
         """047c's pin, on the instance read path: `read_status` is handed a
@@ -2983,7 +3024,11 @@ class TheFullReadRunsBesideTheCycle(_PublisherStores):
                 self.step()
             self.assertIn("the last one stays", said.getvalue())
             self.assertEqual(self.written(), written)
-            self.assertFalse(self.started[-1].finished, "retried in the same cycle")
+            # 04B review: retried on the next cycle (a failure once after the floor).
+            self.assertTrue(self.started[-1].finished)
+            self.step()
+            self.assertFalse(self.started[-1].finished, "retried")
+            self.assertEqual(self.written(), written)
         self.assertEqual(len(self.started), 4)
         self.started[-1].finished = True
         self.assertEqual(self.age(self.step()), 0.0)
@@ -3020,3 +3065,223 @@ class TheFullReadChildStopsWithThePublisher(unittest.TestCase):
         self.assertTrue(read.done())
         done = read.result()
         self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "{}\n", "said\n"))
+
+
+class TheWarmReaderIsOneProcessForManyReads(_PublisherStores):
+    """04B: the publisher's reads go to ONE long-lived `job_manager status
+    --serve-reads` process. Real child processes over the real Job and
+    control stores (no observation factory: this fixture has no deployment).
+    It is reused across reads; a crash, before or during a read, is answered
+    as a failed read and the next request starts a new reader; a hung reader
+    is stopped (and reaped) by the read's `stop`; `close` leaves no process."""
+
+    def setUp(self):
+        super().setUp()
+        self.reader = stack.WarmReader()
+        self.addCleanup(self.reader.close)
+        self.command = stack._child("manager", ["--store", self.jobs_path, "--incarnation", "v12-04b",
+                                                "--authority-uuid", self.settings["BATON_V12_AUTHORITY_UUID"],
+                                                "status", "--control", self.control_path])
+
+    def request(self, command=None):
+        return self.reader(command or self.command, cwd=str(stack.DISTRIBUTION), env=stack.child_environment(None))
+
+    def answered(self, read, seconds=120):
+        deadline = time.monotonic() + seconds
+        while not read.done():
+            self.assertLess(time.monotonic(), deadline, "the reader never answered")
+            time.sleep(0.02)
+        return read.result()
+
+    def gone(self, process):
+        self.assertIsNotNone(process.returncode, "reaped")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(process.pid, 0)
+
+    def test_one_reader_answers_every_read(self):
+        documents = [self.answered(self.request()) for _ in range(3)]
+        self.assertEqual([one.returncode for one in documents], [0, 0, 0], documents[-1].stderr)
+        self.assertEqual({json.loads(one.stdout)["jobs"][0]["job_id"] for one in documents}, {self.job_id})
+        self.assertEqual(self.reader.started, 1, "reused, not restarted")
+        process = self.reader.process
+        self.reader.close()
+        self.gone(process)
+
+    def test_a_crashed_reader_is_restarted_by_the_next_read(self):
+        self.answered(self.request())
+        first = self.reader.process
+        first.kill()
+        first.wait()
+        again = self.answered(self.request())
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(self.reader.started, 2)
+        # A crash DURING a read answers that read as failed.
+        pending = self.request()
+        self.reader.process.kill()
+        failed = self.answered(pending)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("exited", failed.stderr)
+        self.assertEqual(self.answered(self.request()).returncode, 0)
+        self.assertEqual(self.reader.started, 3)
+
+    def test_a_hung_reader_is_stopped_and_replaced(self):
+        hung = self.request([sys.executable, "-c", "import time; time.sleep(60)"])
+        process = self.reader.process
+        time.sleep(0.2)
+        self.assertFalse(hung.done())
+        hung.stop()
+        self.gone(process)
+        self.assertEqual(self.answered(self.request()).returncode, 0)
+        self.assertEqual(self.reader.started, 2)
+
+    def test_the_publisher_loop_uses_one_reader_and_leaves_none(self):
+        cycles, processes = [], set()
+        real = stack.WarmReader.__call__
+
+        def watched(reader, *args, **named):
+            answer = real(reader, *args, **named)
+            processes.add(reader.process)
+            return answer
+
+        def go_on():
+            cycles.append(1)
+            return len(cycles) < 400 and len(self.reads_landed()) < 3
+        settings = dict(self.settings)
+        with mock.patch.object(stack, "_status_command", lambda _settings: list(self.command)), \
+                mock.patch.object(stack.WarmReader, "__call__", watched), \
+                mock.patch.object(stack, "configured", lambda _environ: settings):
+            stack.publish(self.root, environ=settings, interval=0.05, floor=0.02, should_continue=go_on)
+        self.assertGreaterEqual(len(self.reads_landed()), 1)
+        self.assertEqual(len(processes), 1, "one reader for every read")
+        for process in processes:
+            self.gone(process)
+
+    def reads_landed(self):
+        place = stack.snapshot_path(self.root)
+        if not place.exists():
+            return []
+        self.landings = getattr(self, "landings", set())
+        self.landings.add(place.stat().st_mtime_ns)
+        return self.landings
+
+
+class WhileRunsAreLiveTheCycleRunsAtTheFloor(_PublisherStores):
+    """04B: with a live runtime every document needs a read, so the loop
+    does not sleep a whole interval after one lands: it cycles at
+    `PUBLISH_FLOOR_SECONDS`, the next read starts a floor later, and the
+    published age stays about one read time (here a fake read taking
+    four floors). Idle, the cycle is the ordinary interval and re-renders
+    are written at most once per interval. Real stores and gate; the read
+    is a fake finished when the test says."""
+
+    READ_FLOORS = 4
+
+    def setUp(self):
+        super().setUp()
+        self.started = []
+        self.publisher = stack.Publisher(self.root, self.settings, gate=self.gate, start=self.start)
+        self.addCleanup(self.publisher.close)
+        self.read_ticks = []
+
+    def start(self, command, **_kwargs):
+        self.started.append(_FakeRead(self.child()))
+        self.read_ticks.append(self.ticks[-1])
+        return self.started[-1]
+
+    def now(self):
+        return (datetime.datetime(2026, 12, 14, 18, 0, tzinfo=datetime.timezone.utc)
+                + datetime.timedelta(seconds=self.ticks[-1])).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    def run_for(self, seconds):
+        """Cycle as `publish` does (sleeping `pause()`); a read finishes
+        READ_FLOORS floors after it starts. Answers each cycle's (pause, age)."""
+        seen, end = [], self.ticks[-1] + seconds
+        while self.ticks[-1] < end:
+            for read, began in zip(self.started, self.read_ticks):
+                if self.ticks[-1] - began >= self.READ_FLOORS * stack.PUBLISH_FLOOR_SECONDS - 1e-9:
+                    read.finished = True
+            self.instants.append(self.now())
+            self.assertTrue(self.publisher.cycle())
+            place = stack.snapshot_path(self.root)
+            age = None
+            if place.exists():
+                observed = json.loads(place.read_bytes())["observed_at"]
+                age = (datetime.datetime.fromisoformat(self.instants[-1].replace("Z", "+00:00"))
+                       - datetime.datetime.fromisoformat(observed.replace("Z", "+00:00"))).total_seconds()
+            pause = self.publisher.pause()
+            seen.append((pause, age))
+            self.ticks.append(self.ticks[-1] + pause)
+        return seen
+
+    def go_live(self):
+        import sqlite3
+        held = sqlite3.connect(self.control_path)
+        self.addCleanup(held.close)
+        held.execute("INSERT INTO attempts (runtime_attempt_id, adapter_name, adapter_digest, profile_digest, created_at, "
+                     "execution_runtime) VALUES ('attempt-live', 'a', 'sha256:' || hex(zeroblob(32)), "
+                     "'sha256:' || hex(zeroblob(32)), '2026-12-14T18:00:00.000Z', 'running')")
+        held.commit()
+
+    def test_live_runs_keep_the_published_age_about_one_interval(self):
+        self.go_live()
+        seen = self.run_for(120)
+        read = self.READ_FLOORS * stack.PUBLISH_FLOOR_SECONDS
+        ages = [age for _pause, age in seen[len(seen) // 4:] if age is not None]
+        self.assertTrue(ages)
+        # A document is stamped at its read's start; the next read starts an
+        # interval after this one did and lands one read later.
+        self.assertLessEqual(max(ages), stack.PUBLISH_SECONDS + read + stack.PUBLISH_FLOOR_SECONDS + 1e-6)
+        self.assertLess(max(ages), job_observation_stale(), "well inside the stale rule")
+        self.assertEqual({pause for pause, _age in seen}, {stack.PUBLISH_FLOOR_SECONDS})
+        self.assertTrue(all(b - a >= stack.PUBLISH_SECONDS - 1e-6 for a, b in zip(self.read_ticks, self.read_ticks[1:])))
+        self.assertEqual(self.gate.renders, 0, "never restamped while a runtime is live")
+
+    def test_constant_commits_do_not_read_back_to_back(self):
+        """04B review: live stores commit constantly. A 2 s read with the
+        marks moving on EVERY cycle: reads start at least an interval apart
+        (the later of the previous start + interval and its landing), never
+        "again now", and the published age stays under 8 s."""
+        import sqlite3
+        self.go_live()
+        held = sqlite3.connect(self.jobs_path)
+        self.addCleanup(held.close)
+        real = self.publisher.cycle
+        was = held.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchall()[0][0]
+        commits = []
+
+        def committed():
+            # A REAL commit by another connection before every cycle (the
+            # value alternates, so every commit changes a page).
+            commits.append(1)
+            held.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                         ("moved" if len(commits) % 2 else was,))
+            held.commit()
+            return real()
+        self.publisher.cycle = committed
+        seen = self.run_for(120)
+        self.assertEqual(self.READ_FLOORS * stack.PUBLISH_FLOOR_SECONDS, 2.0)
+        gaps = [b - a for a, b in zip(self.read_ticks, self.read_ticks[1:])]
+        self.assertTrue(gaps)
+        self.assertGreaterEqual(min(gaps), stack.PUBLISH_SECONDS - 1e-6, gaps)
+        ages = [age for _pause, age in seen[len(seen) // 4:] if age is not None]
+        self.assertLess(max(ages), 8.0)
+
+    def test_idle_cycles_at_the_interval_and_writes_at_most_once_per_interval(self):
+        seen = self.run_for(60)
+        self.assertEqual(len(self.started), 1)
+        self.assertEqual(seen[-1][0], stack.PUBLISH_SECONDS)
+        renders = self.gate.renders
+        # A read in flight (the backstop) polls at the floor but re-renders
+        # at most once per interval.
+        self.ticks.append(self.ticks[-1] + stack.FULL_READ_SECONDS)
+        self.READ_FLOORS = 20
+        seen = self.run_for(10)
+        self.assertEqual(len(self.started), 2)
+        self.assertEqual({pause for pause, _age in seen}, {stack.PUBLISH_FLOOR_SECONDS})
+        self.assertLessEqual(self.gate.renders - renders, 3)
+        self.assertTrue(all(age is not None and age <= stack.PUBLISH_SECONDS for _pause, age in seen))
+
+
+def job_observation_stale():
+    from tools import job_observation
+    return job_observation.STALE_SECONDS

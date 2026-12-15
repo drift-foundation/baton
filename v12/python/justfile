@@ -164,6 +164,9 @@ build:
 parallel-test JOBS='':
     #!/usr/bin/env bash
     set -euo pipefail
+    # Owner-controlled paths refuse group-writable directories: a caller's
+    # umask 0002 must not turn a full run into hundreds of path refusals.
+    umask 022
     cd "$(dirname "{{justfile()}}")"
     # An empty JOBS means "every available CPU". The override may only LOWER
     # that, and the runner refuses anything that is not a whole number within
@@ -210,6 +213,9 @@ parallel-gate JOBS='': version
 test-group GROUP JOBS='' SUMMARY='':
     #!/usr/bin/env bash
     set -euo pipefail
+    # Owner-controlled paths refuse group-writable directories: a caller's
+    # umask 0002 must not turn a full run into hundreds of path refusals.
+    umask 022
     cd "$(dirname "{{justfile()}}")"
     PREPARED="$(python3 -m tools.environment interpreter)"
     ARGS=(--group "{{GROUP}}" --account --keep-going)
@@ -228,7 +234,7 @@ test-group GROUP JOBS='' SUMMARY='':
 
 # Run named unittest ids (package.module[.Class[.method]]) on the prepared interpreter.
 test-one +IDS:
-    cd "{{justfile_directory()}}" && PREPARED="$(python3 -m tools.environment interpreter)" && NOSYNC="$([ -z "${BATON_V12_TEST_SYNC:-}" ] && command -v eatmydata || true)" && PYTHONPATH=src exec $NOSYNC "$PREPARED" -m unittest -v {{IDS}}
+    umask 022 && cd "{{justfile_directory()}}" && PREPARED="$(python3 -m tools.environment interpreter)" && NOSYNC="$([ -z "${BATON_V12_TEST_SYNC:-}" ] && command -v eatmydata || true)" && PYTHONPATH=src exec $NOSYNC "$PREPARED" -m unittest -v {{IDS}}
 
 # THE full supported run, with a retained log. LOG is an absolute path outside
 # /tmp; the JSON ledger lands beside it as LOG-with-.summary.json and the
@@ -241,6 +247,9 @@ test-one +IDS:
 test-all LOG JOBS='':
     #!/usr/bin/env bash
     set -euo pipefail
+    # Owner-controlled paths refuse group-writable directories: a caller's
+    # umask 0002 must not turn a full run into hundreds of path refusals.
+    umask 022
     cd "$(dirname "{{justfile()}}")"
     LOG="{{LOG}}"
     case "$LOG" in

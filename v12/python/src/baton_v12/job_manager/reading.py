@@ -7,8 +7,94 @@ from .projection import status
 from . import review_verdicts
 
 
-def read_status(job_store, *, authority_uuid, incarnation, clock, control_store=None, observation_factory=None, authority_store=None, instance_id=None, job_ids=None):
-    """Load each owner's records once, release its boundary, then derive views."""
+class WarmReads:
+    """04B: what a WARM status reader keeps between reads of the same stores.
+
+    PROOF OF VERSION. One long-lived read-only connection per store answers
+    `PRAGMA data_version` (it moves only when another connection commits); a
+    replaced file (another device or inode) is reopened and the generation
+    bumps. The mark is read just before a read's detached snapshot is loaded
+    and again just after: equal marks prove no commit landed in between, so
+    the snapshot IS that committed version, and its memos (`records.WarmScope`)
+    are keyed on it across reads. Unequal or unreadable marks bind nothing:
+    that read derives everything fresh. A snapshot with a table read error,
+    or of a scoped (`job_ids`) read, is never bound.
+
+    WHAT IS KEPT is exactly what a long-lived serving store keeps (047b): the
+    ended-runtime derivations keyed on the version AND every file identity
+    they read, and whole-journal derivations of the store's own rows. Live
+    runtimes are derived fresh on every read; refusals are never kept.
+    """
+
+    def __init__(self):
+        self._held = {}
+        self._generation = 0
+        self.scopes = {}
+
+    def mark(self, path):
+        import os
+        import sqlite3
+        from urllib.parse import quote
+        try:
+            held = os.stat(path)
+            identity = (held.st_dev, held.st_ino)
+            found = self._held.get(path)
+            if found is None or found[0] != identity:
+                if found is not None:
+                    found[1].close()
+                    self.scopes.pop(path, None)
+                connection = sqlite3.connect("file:" + quote(str(path)) + "?mode=ro", uri=True,
+                                             isolation_level=None, check_same_thread=False)
+                self._generation += 1
+                found = self._held[path] = (identity, connection, self._generation)
+            # `fetchall`: never leave a read transaction open on the held connection.
+            return (found[0], found[2], found[1].execute("PRAGMA data_version").fetchall()[0][0])
+        except (OSError, sqlite3.Error):
+            self._drop(path)
+            return None
+
+    def _drop(self, path):
+        found = self._held.pop(path, None)
+        if found is not None:
+            found[1].close()
+        self.scopes.pop(path, None)
+
+    def bind(self, store, path, before):
+        """Mark `store`'s detached rows as the version `before` names, if proven."""
+        from ..records import Records, WarmScope
+        records = getattr(store, "_connection", None)
+        if before is None or not isinstance(records, Records) or records.errors:
+            return
+        if self.mark(path) != before:
+            return
+        records.warm = self.scopes.setdefault(path, WarmScope())
+        records.warm_mark = before
+
+    def sweep(self):
+        for scope in self.scopes.values():
+            scope.sweep()
+
+    def close(self):
+        for path in list(self._held):
+            self._drop(path)
+
+
+def read_status(job_store, *, authority_uuid, incarnation, clock, control_store=None, observation_factory=None, authority_store=None, instance_id=None, job_ids=None, warm=None):
+    """Load each owner's records once, release its boundary, then derive views.
+
+    04B: `warm` (`WarmReads`) keeps proven-version memos across reads.
+    """
+    if warm is None:
+        return _read(job_store, authority_uuid=authority_uuid, incarnation=incarnation, clock=clock, control_store=control_store,
+                     observation_factory=observation_factory, authority_store=authority_store, instance_id=instance_id, job_ids=job_ids, warm=None)
+    document = _read(job_store, authority_uuid=authority_uuid, incarnation=incarnation, clock=clock, control_store=control_store,
+                     observation_factory=observation_factory, authority_store=authority_store, instance_id=instance_id, job_ids=job_ids, warm=warm)
+    # Only after a COMPLETE read: what it did not use is dropped (bounded).
+    warm.sweep()
+    return document
+
+
+def _read(job_store, *, authority_uuid, incarnation, clock, control_store, observation_factory, authority_store, instance_id, job_ids, warm):
     from contextlib import ExitStack
     from . import project_views, admission_drain
     from .read_snapshot import load as load_jobs
@@ -19,12 +105,18 @@ def read_status(job_store, *, authority_uuid, incarnation, clock, control_store=
         raise ValueError('an observation factory requires a control store')
     with ExitStack() as stack:
         jobs = stack.enter_context(JobStore.open_readonly(job_store, authority_uuid=authority_uuid, incarnation=incarnation, clock=clock))
+        before = warm.mark(job_store) if warm is not None and job_ids is None else None
         jobs = load_jobs(jobs, job_ids)
+        if before is not None:
+            warm.bind(jobs, job_store, before)
         control = live_control = None
         if control_store is not None:
             control = stack.enter_context(ControlStore.open_readonly(control_store, incarnation=incarnation, clock=clock))
             live_control = control
+            before = warm.mark(control_store) if warm is not None and job_ids is None else None
             control = load_control(control, jobs, all_records=job_ids is None)
+            if before is not None:
+                warm.bind(control, control_store, before)
         observed = observation_factory(jobs, control) if observation_factory is not None else None
         if observed is not None and getattr(observed, 'close', None) is not None:
             stack.callback(observed.close)

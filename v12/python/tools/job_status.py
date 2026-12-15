@@ -34,17 +34,19 @@ def read(settings, *, clock=None):
 
 
 
-def source(settings, *, published=None, wall=time.time, max_snapshot_bytes=None):
+def source(settings, *, published=None, publisher=None, max_snapshot_bytes=None):
     """The bounded viewers accept serialized documents from any read source.
 
-    048: `published` names the instance's published status document (the
-    publisher's `status.json`, its archive beside it). Each read takes THAT
-    document when it is fresh by the shared stale rule (observed and written
-    within `job_observation.STALE_SECONDS`), exactly as `--status` replays
-    it: a full in-process read takes 10-20 s and a core, every interval.
-    Only when there is no fresh published document (no publisher running)
-    does a read fall back to the in-process durable read, and that reading
-    carries an `origin` the views show, so the owner knows why it is slow.
+    `published` names the instance's published status document (the
+    publisher's `status.json`, its archive beside it) and `publisher` answers
+    whether its publisher may be running (04B: judged from the publisher's
+    PROCESS RECORD, not from the document's age). While it may be, every read
+    is that file, exactly as `--status` replays it -- a document that has
+    aged is shown STALE, honestly, rather than replaced by a second reader
+    competing for the same stores. Only when no publisher is running does a
+    read fall back to the in-process durable read (10-20 s and a core per
+    interval), and that reading carries an `origin` the views show, so the
+    owner knows why it is slow.
     """
     from baton_v12.job_manager import job_archive
     from tools import job_viewer
@@ -53,41 +55,22 @@ def source(settings, *, published=None, wall=time.time, max_snapshot_bytes=None)
     class Read(bytes):
         pass
 
-    def fresh_published():
-        """The published bytes when fresh, else (None, why not)."""
-        try:
-            with open(published, "rb") as handle:
-                raw = handle.read(limit + 1)
-                written = os.fstat(handle.fileno()).st_mtime
-        except OSError as exc:
-            return None, "no published status (" + type(exc).__name__ + ")"
-        if len(raw) > limit:
-            return None, "the published status is larger than this view's bound"
-        try:
-            observed = json.loads(raw.decode("utf-8")).get("observed_at")
-        except (ValueError, UnicodeDecodeError, AttributeError):
-            return None, "the published status is not a document"
-        now = wall()
-        age = job_observation.observation_age(observed, now)
-        if job_observation.stale_ages(age, now - written):
-            return None, "the published status is stale (observed " + str(observed) + ")"
-        taken = Read(raw)
-        taken.published_at = written
+    def from_file():
+        with open(published, "rb") as handle:
+            taken = Read(handle.read(limit + 1))
+            taken.published_at = os.fstat(handle.fileno()).st_mtime
         taken.archive = lambda marker: job_archive.read_archive(published, marker)
-        return taken, None
+        return taken
 
     def snapshot():
-        why = "no published status was named"
-        if published is not None:
-            taken, why = fresh_published()
-            if taken is not None:
-                return taken
+        if published is not None and publisher is not None and publisher():
+            return from_file()
         # 046: the view's bound applies to the live document; archived Jobs and
         # their Runs travel beside it and are merged back by the reader.
         live, archived = job_archive.split(read(settings))
         taken = Read(job_archive.compact(live))
         taken.archive = lambda marker: archived
-        taken.origin = "in-process read (slow): " + why + "; is the publisher running?"
+        taken.origin = "in-process read (slow): no publisher is running"
         return taken
     snapshot.read_thread = lambda job_id: read_thread(settings, job_id)
     return snapshot
