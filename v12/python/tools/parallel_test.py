@@ -347,6 +347,8 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     # no daemon and no shared name.
                     "tests.tools.test_same_job_retry",
                     "tests.tools.test_manual_takeover",
+                    # SCH-2h host phases: same composed fixture and reason.
+                    "tests.tools.test_host_phases",
                     "tests.tools.test_absolute_instance",
                     "tests.job_manager.test_manual_direction",
                     "tests.tools.test_owner_commented_closure",

@@ -38,7 +38,8 @@ def join(document, snapshot, projects, teams):
 
 def backlog(document):
     jobs = set(document.get('known_job_ids', [])) | {job['job_id'] for job in document.get('jobs', [])}
-    return [work for work in document.get('works', []) if work.get('job_id') not in jobs
+    hosted = {(job.get('host') or {}).get('work_id') for job in document.get('jobs', []) if (job.get('host') or {}).get('run')}
+    return [work for work in document.get('works', []) if work.get('job_id') not in jobs and work.get('work_id') not in hosted
             and (work.get('phase') == 'parked' or work.get('job_id') or work.get('outcome') == 'satisfied-elsewhere')]
 
 
@@ -213,4 +214,4 @@ def job_projection(document, store, authority, control=None, recovery=None):
                          observed_at=document.get('observed_at')))
     return dict(job_projection=dict(state='available', schema='baton.v12.job-projection/1',
                                     observed_at=document.get('observed_at'), meaning='recorded evidence; no runtime refresh'),
-                job_rows=rows, recovery_endings=recovery_endings, recovery_outputs=recovery_outputs, unbound_runs=[dict(run_summary(run), diagnostic='unbound historical Run') for key, run in runs.items() if key not in bound])
+                job_rows=rows, recovery_endings=recovery_endings, recovery_outputs=recovery_outputs, unbound_runs=[dict(run_summary(run), diagnostic='unbound historical Run') for key, run in runs.items() if key not in bound and not (run.get('host') or {}).get('run')])

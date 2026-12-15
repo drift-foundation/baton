@@ -62,6 +62,8 @@ def close(store, authority, control, job_id, *, operation_id, comment, actor):
     def perform(connection):
         if receipt_in(connection, job_id) is not None:
             refuse('the owner already closed this Job; a different request is refused')
+        from . import host_phases
+        host_phases.require_no_open_phase(connection, job_id)
         job_integration._recheck_current(store, job_id, identity)
         for row in rows:
             if any(one['allocation_state'] != 'released' for one in scheduler.allocation_rows(store, row['stage_id'])):

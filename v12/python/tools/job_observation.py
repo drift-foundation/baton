@@ -87,7 +87,9 @@ def decision_actions(job, phases):
                     "manager cancel-job" + common + " --reason <reason>; " + replace)
             elif _mapping(job.get("cancellation")).get("shutdown") == "complete":
                 add(failed_review["stage_id"], "Review failed and the Run is cancelled; replace the Run", replace)
-        return actions
+        # SCH-2h: a host-managed Run is progressed by host phases; its worker
+        # phases' Start is no owner decision.
+        return [one for one in actions if not (_mapping(job.get("host")).get("managed") and one["reason"] == "Owner Start required")]
 
     if _mapping(job.get("cancellation")).get("shutdown") == "complete":
         # Settled cancellation retires old phase actions. A recorded review
@@ -217,6 +219,10 @@ def _job_headline(job, phases):
     stages = _rows(job.get("stages"))
     states = [phase["state"] for phase in phases]
     manual_open = job.get("mode") == "MANUAL" and job.get("lifecycle") == "open"
+    host = _mapping(job.get("host"))
+    if host.get("closure"):
+        return "CLOSED", ("Host Run closed by " + _status_text(host["closure"]["recorded_by"]) + " at "
+                          + _status_text(host["closure"]["recorded_at"]) + "; comment: " + json.dumps(host["closure"]["comment"], ensure_ascii=True))
     if job.get("mode") == "MANUAL" and job.get("lifecycle") == "closed":
         finished = states.count("completed")
         failed = states.count("exceptional")
@@ -307,6 +313,11 @@ def _job_headline(job, phases):
         return "CANCELLATION REQUESTED", ""
     if moving:
         return ("IN PROGRESS", "") if any(phase["execution_position"] == "in progress" for phase in phases) else ("ADMITTED", "")
+    if host.get("managed") and not job.get("owner_closure") and job.get("lifecycle") != "closed":
+        # SCH-2h: host-managed removes ONLY "Owner Start required". HOST is the
+        # headline only once no failure, other owner decision or cancellation
+        # remains and nothing is running; those keep priority above and stay counted.
+        return HOST, host_label(host)[0]
     approval = job.get('design_approval')
     if isinstance(approval, dict) and approval.get('launched') is None:
         receipt = approval.get('receipt')
@@ -407,6 +418,7 @@ def integration_receipt(job):
         return None
     return receipt
 NOT_INTEGRATED = "NOT INTEGRATED"
+HOST = "HOST"  # SCH-2h: a MANUAL Run progressed by host phases
 
 
 def integration_declined(job):
@@ -2131,6 +2143,9 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
     if phases:
         phases[0]["facts"].extend("Pending action: " + action["phase"] + ": " + action["reason"] + "; " + action["command"] for action in actions)
     wait_reasons = [action["reason"] for action in actions if action["reason"] == "Owner Start required"]
+    host = _mapping(job.get("host"))
+    if headline == HOST:
+        wait_reasons = [host_label(host)[1]]
     for stage in _rows(job.get("stages")):
         for row in _rows(stage.get("deferral")):
             if row.get("outstanding") is True:
@@ -2149,6 +2164,8 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
         label = "MANUAL OPEN   " if job.get("lifecycle") == "open" else "MANUAL · "
     if not label and job.get("control_mode") == "MANUAL":
         label = "MANUAL · "
+    if host.get("managed"):
+        phases.extend(_host_phase_view(job, one) for one in host["phases"])
     closure = job.get("owner_closure")
     if closure:
         label = "MANUAL · CLOSED · "
@@ -2160,6 +2177,66 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
             "integration_declined": integration_declined(job),
             "recorded_runtimes": sum(stage.get("runtime") is not None for stage in _rows(_mapping(job).get("stages"))),
             "summary": summary}
+
+
+def host_label(host):
+    """(headline reason, short reason) for a host-managed Run; never DECISION."""
+    phases = {one['phase']: one for one in host['phases']}
+    latest = host.get('latest_note')
+    said = '' if latest is None else ('; latest ' + latest['kind'] + ' (' + latest['author'] + ', ' + latest['recorded_at'] + '): ' + latest['body'])
+    current = phases.get(host.get('current'))
+    if current is None:
+        planned = [one['phase'] for one in host['phases']]
+        statement = (host.get('run') or {}).get('statement')
+        short = 'host-managed; no phase started' if not planned else 'planned: ' + ', '.join(one + ' (host)' for one in planned)
+        reason = short + ('; Run: ' + statement if statement else '') + said
+        return reason, short
+    name = current['phase'] + ' (host)'
+    if current['state'] == 'open':
+        short = name
+        reason = name + ' open since ' + current['started_at'] + ' by ' + current['started_by'] + ': ' + current['statement']
+    else:
+        done = current['finish']
+        short = name + ' finished ' + done['outcome']
+        reason = (short + ' at ' + done['recorded_at'] + ' by ' + done['actor'] + '; evidence: ' + ', '.join(done['evidence']))
+    others = [one for one in host['phases'] if one is not current]
+    if others:
+        reason += '; other host phases: ' + '; '.join(_host_brief(one) for one in others)
+    if latest is not None:
+        short += ' · ' + latest['body'].splitlines()[0] if latest['body'].strip() else ''
+    return reason + said, short
+
+
+def _host_brief(phase):
+    text = phase['phase'] + ' (host) ' + phase['state']
+    if phase['started_by']:
+        text += ' by ' + phase['started_by']
+    if phase['finish']:
+        text += ' ' + phase['finish']['outcome'] + ', evidence ' + ', '.join(phase['finish']['evidence'])
+    return text
+
+
+def _host_phase_view(job, phase):
+    """SCH-2h: one host phase as a phase row; no attempt, allocation or worker."""
+    finish = _mapping(phase.get("finish"))
+    state = {"planned": "planned", "open": "in progress on host", "finished": "finished " + _status_text(finish.get("outcome"))}[phase["state"]]
+    notes = phase.get("notes") or []
+    reason = (notes[-1]["kind"] + ": " + notes[-1]["body"]) if notes else phase["statement"]
+    if finish:
+        reason = "finished: " + finish["note"] + "; evidence: " + ", ".join(finish["evidence"])
+    return {"stage_id": str(job.get("job_id")) + "/" + phase["phase"], "kind": "host", "role": "host", "state": phase["state"],
+            "position": state, "row_position": state, "execution_position": "host", "reason": reason,
+            "facts": ["Host phase: " + phase["statement"], "Declared by " + phase["declared_by"] + " at " + phase["declared_at"]]
+            + (["Started by " + phase["started_by"] + " at " + phase["started_at"]] if phase["started_at"] else [])
+            + [one["kind"] + " " + one["recorded_at"] + " " + one["author"] + ": " + one["body"] for one in notes]
+            + (["Finished " + finish["outcome"] + " by " + finish["actor"] + " at " + finish["recorded_at"] + ": " + finish["note"]]
+               + ["Evidence: " + one for one in finish["evidence"]] if finish else [])
+            + ["Work thread " + one["thread"] + " through post " + str(one["through"]) for one in phase.get("threads", [])],
+            "attempt_count": 0, "attempt_id": "none (host)", "episode": "none (host)", "admission": "none (host)", "live_attempt": None,
+            "duration": "started " + (phase["started_at"] or "not yet"), "timeout": "no worker limit", "activity": "host",
+            "operation": "host phase", "model_attribution": None, "verifier_details": [], "attempts": [],
+            "duration_note": None, "activity_when": None, "invocation": None, "corrections": 0, "dependencies": [],
+            "work_id": _mapping(job.get("host")).get("work_id") or UNKNOWN}
 
 
 def verifier_detail_lines(stage):
@@ -2401,6 +2478,8 @@ def shared_job_view(document, row, *, now=None):
     elif any(confirmed_running(stage) and stage.get('state') not in TERMINAL_STATES for stage in stages):
         running = [stage for stage in stages if confirmed_running(stage) and stage.get('state') not in TERMINAL_STATES]
         run_word = 'REVIEW' if any(stage.get('kind') in ('review', 'design-review') for stage in running) else run.get('activity_word', 'WORKING')
+    elif observed['headline'] == HOST:
+        run_word = 'HOST'  # SCH-2h: only once nothing runs and no decision, failure or cancellation remains
     elif observed['headline'] == READY_FOR_INTEGRATION or (stages and all(stage.get('state') == 'completed' for stage in stages)):
         run_word = 'READY'
     elif any(stage.get('state') in ('running', 'waiting', 'reviewing', 'integrating', 'starting', 'answering') for stage in stages):

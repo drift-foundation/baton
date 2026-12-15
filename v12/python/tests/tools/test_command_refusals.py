@@ -29,6 +29,7 @@ MODULES = {
  'start_work': (['manager','start-work'], []),
  'worker_assignment': (['manager','reassign-worker'], []),
  'manual_takeover': (['manager','take-manual-control'], []),
+ 'host_phase': (['manager'], []),
  'start_withdrawal': (['manager','withdraw-start'], []),
  'replace_run': (['manager','replace-run'], []),
  'replacement_withdrawal': (['manager','withdraw-replacement'], []),

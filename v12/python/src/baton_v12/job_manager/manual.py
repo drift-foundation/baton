@@ -163,7 +163,8 @@ def add_phase(store, job_id, phase, document):
     if "source_commit" in doc and (type(doc["source_commit"]) is not str or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", doc["source_commit"])):
         _refuse("research source_commit must be a full Git object identity")
     if doc["kind"] != "research":
-        _refuse("a MANUAL phase requires the research result contract")
+        _refuse("a MANUAL add-phase requires the research result contract; declare a host phase with "
+                "manager add-host-phase --instance <instance> --job " + job_id + " --phase " + phase + " --statement <text>")
     for key in ("statement", "work_id", "profile_name"):
         boundaries.text(doc[key], "research " + key)
     for key in ("input_digest", "policy_digest", "profile_digest"):
@@ -300,6 +301,8 @@ def close_job(store, job_id):
         _open(connection, job_id)
         if connection.execute("SELECT 1 FROM manual_phases WHERE job_id=? AND selected_at IS NOT NULL AND settled_at IS NULL LIMIT 1", (job_id,)).fetchone():
             _refuse("MANUAL Job has selected unsettled phases")
+        from . import host_phases
+        host_phases.require_no_open_phase(connection, job_id)
         connection.execute("UPDATE manual_jobs SET closed_at=? WHERE job_id=?", (now, job_id))
 
     return _act(store, "close-job", job_id, None, {}, apply)

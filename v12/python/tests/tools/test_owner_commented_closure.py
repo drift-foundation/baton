@@ -57,6 +57,21 @@ class OwnerCommentedClosure(unittest.TestCase):
         c.ops.close()
         return attempt
 
+    def test_host_phase_open_refuses_closure_and_failure_keeps_priority(self):
+        """045: every closure path refuses an open host phase; a failed phase stays FAILED."""
+        self.failed()
+        self.take()
+        self.command('start-host-phase', '--phase', 'review', '--statement', 'Review the retained candidate on the host')
+        self.assertEqual(job_observation.job_view(self.status(), self.status()['jobs'][0])['headline'], 'FAILED')
+        with self.assertRaisesRegex(ContractRefusal, 'host phase review of Run ' + JOB + ' is still open.*manager finish-host-phase'):
+            self.close()
+        self.assertIsNone(owner_closure.receipt_in(self.c.job._connection, JOB))
+        self.command('finish-host-phase', '--phase', 'review', '--outcome', 'success', '--evidence', 'review-2026-12-14.md',
+                     '--note', 'Accepted on the host')
+        self.assertEqual(self.close()['comment'], COMMENT)
+        view = job_observation.job_view(self.status(), self.status()['jobs'][0])
+        self.assertNotEqual(view['headline'], 'HOST')
+
     def test_field_failure_replay_restart_archive_restore_and_detail(self):
         c = self.c
         attempt = self.failed()

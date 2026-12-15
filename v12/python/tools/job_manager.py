@@ -1755,6 +1755,9 @@ def main(argv, *, clock=None, stream=None):
     if argv and argv[0] == "reassign-worker":
         from tools import worker_assignment
         return worker_assignment.main(argv[1:], clock=clock, stream=stream)
+    if argv and argv[0] in ("open-host-run", "add-host-phase", "start-host-phase", "note-host-phase", "finish-host-phase"):
+        from tools import host_phase
+        return host_phase.main(argv, clock=clock, stream=stream)
     if argv and argv[0] == "take-manual-control":
         from tools import manual_takeover
         return manual_takeover.main(argv[1:], clock=clock, stream=stream)

@@ -159,6 +159,8 @@ def mark(store, authority, control, job_id, *, operation_id, reason, actor):
             return integrated
         if owner_receipt(connection, job_id):
             main_thread._refuse('Job already owner-marked DONE; replay its original request')
+        from . import host_phases
+        host_phases.require_no_open_phase(connection, job_id)
         for execution, held_identity in identity.items():
             job_integration._recheck_current(store, execution, held_identity)
         if manual_job and (manual_phases() != phases or any(phase['selected_at'] and not phase['settled_at'] for phase in phases)):

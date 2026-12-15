@@ -129,6 +129,10 @@ def main(argv, *, clock=None, stream=None):
             raise ContractRefusal("refused", "precondition", "unreadable MANUAL document: " + type(exc).__name__) from exc
         if type(document) is not dict:
             parser.error("--document must contain a JSON object")
+    if args.command == "add-phase" and document.get("kind") == "host":
+        raise ContractRefusal("refused", "precondition", "a host phase is declared with manager add-host-phase --instance "
+                              + args.instance + " --job " + args.job + " --phase " + args.phase + " --statement <text>"
+                              " (or started directly with manager start-host-phase ... --statement <text>)")
     if args.command == "create" and not document.get("job_id"):
         parser.error("the MANUAL Job document requires job_id")
     with JobStore.open(selector["job_store"], authority_uuid=selector["authority_uuid"],
@@ -160,7 +164,13 @@ def main(argv, *, clock=None, stream=None):
             from baton_v12.job_manager import manual_decision
             answer = manual_decision.finish(store, args.job, args.phase, args.outcome, actor=actor)
         else:
-            if store._connection.execute("SELECT 1 FROM manual_jobs WHERE job_id=?", (args.job,)).fetchone():
+            from baton_v12.job_manager import host_phases
+            if host_phases.host_run_of(store, args.job) is not None:
+                from baton_v12.authority import Authority
+                actor = _owner_actor(selector, args.instance)
+                with Authority.open_readonly(instance.layout(selector["destination"])["authority_store"], expected_authority_uuid=selector["authority_uuid"]) as authority:
+                    answer = host_phases.close_run(store, authority, args.job, comment=args.comment, actor=actor)
+            elif store._connection.execute("SELECT 1 FROM manual_jobs WHERE job_id=?", (args.job,)).fetchone():
                 if args.comment is not None or args.operation is not None:
                     raise ContractRefusal("refused", "precondition", "MANUAL container closure does not take ordinary closure operands")
                 answer = manual.close_job(store, args.job)

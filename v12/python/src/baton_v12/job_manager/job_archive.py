@@ -63,6 +63,8 @@ def run_work(job):
         return receipt["work_id"]
     if (job.get("superseded") or {}).get("work_id"):
         return job["superseded"]["work_id"]
+    if (job.get("host") or {}).get("work_id"):
+        return job["host"]["work_id"]  # SCH-2h: a host Run has no stages
     for stage in job.get("stages") or []:
         if stage.get("work_id"):
             return stage["work_id"]
@@ -268,7 +270,9 @@ def current_runs(document):
     current, earlier = {}, {}
     for work, members in groups.items():
         latest = sorted(members, key=lambda job: str(job.get("created_at") or ""))
-        chosen = (next((job for job in members if job.get("job_id") == selected.get(work)), None)
+        # SCH-2h: an open host Run opened for the Job is its current Run.
+        hosted = [job for job in latest if (job.get("host") or {}).get("run") and job.get("lifecycle") == "open"]
+        chosen = (hosted[-1] if hosted else None) or (next((job for job in members if job.get("job_id") == selected.get(work)), None)
                   or next((job for job in reversed(latest) if not job.get("superseded")), None) or latest[-1])
         current[work] = chosen["job_id"]
         earlier[chosen["job_id"]] = [job for job in reversed(latest) if job is not chosen]

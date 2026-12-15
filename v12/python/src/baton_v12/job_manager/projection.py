@@ -1381,6 +1381,11 @@ def status(store, operations, *, observed_at, job_ids=None):
         from . import manual_status
         jobs = manual_status.combine(jobs, snapshot["manual_jobs"])
         version = documents.MANUAL_STATUS_SCHEMA
+    # SCH-2h: host phases from their own journalled records; host Runs have no stages.
+    from . import host_phases
+    jobs = host_phases.attach(store, jobs)
+    if any(job.get("host") for job in jobs):
+        version = documents.MANUAL_STATUS_SCHEMA
     # 023: completed shutdown ends unfinished phases for readers, without
     # rewriting the stage/episode journals or feeding display state into the
     # cancellation reconciler. Keep recorded outcomes and all runtime evidence.

@@ -148,7 +148,7 @@ def view_of(snapshot, project=None, archive="visible"):
     for job in rows:
         seen = job_observation.job_view(document, job, fault_sentence=fault_sentence, labels=project_views.labels(document, job))
         held = next((stage.get("work_id") for stage in (job.get("stages") or ())
-                     if isinstance(stage, dict)), None)
+                     if isinstance(stage, dict)), None) or (job.get("host") or {}).get("work_id")
         if displays.get(held):
             if works[held].get("status") == "open" and work_views.run_cancelled(job):
                 seen = dict(seen, headline="PARKED", headline_reason=work_views.PARKED_HINT)  # 03W
