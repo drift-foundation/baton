@@ -459,8 +459,9 @@ class HttpRefresher:
                 # A provider-authored rejection (invalid_grant/invalid_client,
                 # 429, ...): the grant was not spent.
                 raise BrokerRefusal(f"the account refresh was rejected ({type(failure).__name__}, status {status}); "
-                                    f"the stored login was kept: re-check with `broker-accounts refresh <account>`, "
-                                    f"and if it is refused again, `broker-accounts login <account>`") from None
+                                    f"the stored login was kept: re-check with `baton-v12-stack account refresh <account> "
+                                    f"--instance <instance.json> --request-id <new-uuid>`, and if it is refused again, "
+                                    f"`baton-v12-stack account login <account> --instance <instance.json>`") from None
             if type(status) is int:
                 # 5xx and any other status may follow a committed rotation.
                 raise RefreshUncertain(f"the account refresh failed without a definite answer (status {status})") from None

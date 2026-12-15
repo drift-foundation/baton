@@ -3,7 +3,7 @@ from ..records import Records
 
 TABLES = ('work', 'work_label', 'fenced_generation', 'work_creation',
           'authorization_decision', 'work_display', 'work_short_id',
-          'work_capture', 'work_job_selection', 'work_prerequisite',
+          'work_capture', 'work_objective_revision', 'work_job_selection', 'work_prerequisite',
           'work_run_history', 'work_run_state', 'work_project',
           'catalog_team', 'catalog_project', 'admission_permits', 'proposal', 'receipt', 'operation', 'assignment_event')
 

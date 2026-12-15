@@ -310,7 +310,9 @@ def _conversion_plan(paths):
                                            ("job_store", job_schema.SCHEMA_VERSION, job_store_conversion.SOURCE_VERSION, job_store_conversion)):
         with closing(_readonly(paths[key])) as connection:
             version = int(dict(connection.execute("SELECT key,value FROM meta"))["schema_version"])
-        if version != current:
+        if version != current and not (key == "authority_store" and version in authority_schema.IN_PLACE_FROM):
+            # Job 015: an IN_PLACE_FROM Authority needs no converter; the
+            # runtime upgrade below migrates it (10 -> 11) under its intent.
             _require(version == source, f"{key} schema {version} has no converter to {current}; install an intermediate forward release with upgrade --distro INTERMEDIATE")
             result.append(converter)
     return result

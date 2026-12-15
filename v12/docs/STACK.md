@@ -1653,9 +1653,32 @@ it does not repair permissions or print credential contents. Run `pool check`
 before stopping the serving stack. Start checks again, so a later permission
 change cannot silently pass the earlier preflight.
 
-**Add.** Register the credential in the instance's credential registry, compose
-each new worker with this build, and append the written documents to a copy of
-`$INSTANCE/install-inputs.json` with `pool_generation` raised by one:
+**Add.** Register the account with
+`"$INSTANCE/distro/baton-v12-stack" account add <account> --instance "$INSTANCE/instance.json" --request-id <new-uuid>`
+(Job 04S; it logs in only when the broker needs it), then, with the instance
+stopped, add the worker in one command (04S S4):
+
+```sh
+"$INSTANCE/distro/baton-v12-stack" pool add-worker claude-implementer-2 --instance "$INSTANCE/instance.json" \
+  --request-id <new-uuid> --role implementation --account <account>
+```
+
+It composes the worker with this build's defaults (the image fields from the
+`pool install-images` record named by `--images DIR` on the first worker, the
+account's registry and slot, participant `worker.<worker-id>`, the instance's
+own task document and record), appends it to `install-inputs.json`, runs
+`pool check`'s faults and applies the change with the one-operand `bootstrap`
+repeat. The first worker of an instance also names `--images`, `--network`,
+`--workspace-group` and `--verification`; later workers inherit them. Each
+worker is applied on its own: no role is required of a pool (owner
+2026-12-15), and `pool check --instance` reports a role no worker serves; a
+Job owing that stage is refused at creation, naming it (implementation choice,
+04S, pending owner confirmation). A
+serving instance refuses, naming `instance stop`; the same
+`--request-id` replays. `--worker DOC` adds a document composed by hand with
+`pool compose-worker` (name `--credential-sources
+"$INSTANCE/config/credential-sources.json"` there, the registry `account add`
+writes):
 
 ```sh
 "$INSTANCE/distro/baton-v12-stack" pool compose-worker --deployment "$INSTANCE/deployment.json" \
@@ -1669,8 +1692,11 @@ each new worker with this build, and append the written documents to a copy of
 whose profiles differ therefore never share a name, and two identical ones
 share one name and one digest.
 
-**Remove.** Drop the worker from the copy of `install-inputs.json` and raise
-`pool_generation`. To stop new Runs reaching it first, `pool close-worker
+**Remove.** `pool remove-worker <worker-id> --instance "$INSTANCE/instance.json"
+--request-id <new-uuid>` drops the worker from `install-inputs.json` and applies
+it the same way; a role left without a worker is reported by `pool check
+--instance`, and a Job owing that stage is refused at creation, naming it
+(implementation choice, 04S, pending owner confirmation). To stop new Runs reaching it first, `pool close-worker
 <worker-id> --instance … --request-id … --reason …`. W02X: only LIVE Runs
 pin a worker. A Run that is done, closed or declined (as its Run store records
 it) keeps its binding and history, still naming the removed worker as its
@@ -1684,7 +1710,11 @@ too. While a live stage of that worker still needs its old profile, it is
 refused; wait for the stage to settle, or select the change with
 `pool upgrade-image`.
 
-**Check, while the stack is still serving, then apply:**
+`pool check --instance "$INSTANCE/instance.json"` reports the installed pool's
+faults and its readiness to schedule (an implementation and a review worker,
+distinct participants, every mapped account registered and not needing login).
+
+**A hand-edited install document: check it while the stack is still serving, then apply:**
 
 ```sh
 "$INSTANCE/distro/baton-v12-stack" pool check --inputs /abs/updated-inputs.json

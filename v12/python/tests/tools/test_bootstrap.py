@@ -1170,6 +1170,22 @@ class WhatItRefusesBeforeItTouchesAnything(Fixture):
         bootstrap.held(dict(self.document(),
                             workers=self.document()["workers"][:2]))
 
+    def test_jobs_owing_a_stage_no_worker_serves_are_refused_by_name(self):
+        """04S round 2: bootstrap creates a document's Jobs DIRECTLY, outside
+        the creation port, so the stage those Jobs owe is checked here. It
+        constrains the Jobs, not the pool: with no Jobs the same one-role
+        pool is held (owner 2026-12-15, no role is required of a pool)."""
+        implementers = [one for one in self.document()["workers"]
+                        if one["role"] == "implementation"]
+        with self.assertRaises(bootstrap.BootstrapRefusal) as raised:
+            bootstrap.held(dict(self.document(), workers=implementers))
+        said = str(raised.exception)
+        self.assertIn("no 'review' worker", said)
+        self.assertIn("pool add-worker", said)
+        self.assertIn("--role review", said)
+        self.assertIn("jobs[", said)
+        bootstrap.held(dict(self.document(), workers=implementers, jobs=[]))
+
     def test_a_role_this_deployment_does_not_serve_is_refused(self):
         document = self.document()
         document["workers"][0]["role"] = "auditing"

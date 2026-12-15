@@ -112,7 +112,11 @@ def _owner_actor(selector, selector_path):
         inputs = json.loads(Path(places["install_inputs"]).read_bytes())
         participant = inputs.get("owner_participant") if isinstance(inputs, dict) else None
         if not isinstance(participant, str) or not participant:
-            raise ContractRefusal("refused", "precondition", "the installed deployment has no configured owner_participant")
+            # 04S: and names its fix (the instance's own install document, reapplied by the repeat).
+            raise ContractRefusal("refused", "precondition", "the installed deployment has no configured owner_participant; "
+                                  "add \"owner_participant\": \"<domain>.<owner>\" to a copy of " + places["install_inputs"]
+                                  + " and apply it to the stopped instance with `" + command_errors.installed_line(
+                                      ["instance", "bootstrap", "--inputs", "<that copy>"]) + "`")
         with Authority.open_readonly(places["authority_store"], expected_authority_uuid=selector["authority_uuid"]) as authority:
             return {"participant": participant, "principal": authority.principal_of(participant),
                     "uid": uid, "authority_uuid": authority.authority_uuid}

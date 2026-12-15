@@ -159,8 +159,10 @@ class TheCommandIsBundledAndItsVocabularyIsItsOwn(WorkCommandCase):
         # 01L S6b moved `record` and `disposition` (and `work` itself) to `job`.
         # 01L S6e moved the instance lifecycle (start, stop, publish,
         # repository, upgrade-runtime, bootstrap) under `instance`.
+        # 04S S2 added the `account` noun (owner approval 2026-12-15).
         self.assertEqual(set(stack_command.COMMANDS) - {"tui", "snapshot", "upgrade", "catalog",
-                                                        "scheduler", "instance", "admin", "attempt", "job", "run"},
+                                                        "scheduler", "instance", "admin", "attempt", "job", "run",
+                                                        "account"},
                          BEFORE - {"logs", "attempt-diagnostics", "record", "disposition",
                                    "start", "stop", "publish", "repository", "bootstrap"})
 

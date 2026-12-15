@@ -147,11 +147,22 @@ class ProviderChecks(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in (self.root/'calls').read_text().splitlines()]
 
-    def test_aggregate_just_entrypoint_spaces_and_environment(self):
-        path=self.config([('codex','good'),('claude','good')])
+    def test_retired_just_recipes_name_the_installed_commands(self):
+        """04S (owner 2026-12-15): `just provider-checks` and `just broker-accounts` are retired."""
         just=shutil.which('just')
         self.assertIsNotNone(just, 'just is required to verify the real recipe')
-        result=self.invoke(command=[just,'--justfile',str(ROOT.parent/'justfile'),'provider-checks',str(path)])
+        for recipe,named in (('provider-checks',['account check --instance']),
+                             ('broker-accounts',['account list --instance','account login','account refresh'])):
+            result=self.invoke(command=[just,'--justfile',str(ROOT.parent/'justfile'),recipe,'status'])
+            self.assertNotEqual(result.returncode,0,recipe)
+            for words in named:
+                self.assertIn('baton-v12-stack '+words,result.stderr,recipe)
+        self.assertIn('tools/provider_checks.py --live',self.invoke(
+            command=[just,'--justfile',str(ROOT.parent/'justfile'),'provider-checks']).stderr)
+
+    def test_aggregate_entrypoint_spaces_and_environment(self):
+        path=self.config([('codex','good'),('claude','good')])
+        result=self.invoke(path,timeout='2')
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertIn('4 checks, 0 failed',result.stdout)
         calls=self.calls();self.assertEqual(len(calls),5)

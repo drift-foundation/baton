@@ -26,7 +26,8 @@ def main(argv, *, clock=None, stream=None):
         capture = authority.work_capture(work)
     if capture is None:
         raise ContractRefusal("refused", "precondition", "start-work requires captured project-bound parked Work")
-    # The ordinary parser owns all executable operands. The objective is immutable.
+    # The ordinary parser owns all executable operands. The objective is the
+    # capture's CURRENT revision (Job 015); nomination binds it.
     if any(word == "--statement" or word.startswith("--statement=") for word in rest):
         raise ContractRefusal("refused", "precondition", "start-work uses the captured objective; no statement override")
     from tools import job_manager

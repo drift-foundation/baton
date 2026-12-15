@@ -102,7 +102,8 @@ class InstalledHelp(unittest.TestCase):
         # 01L S6b: `work`, `disposition` and `record` verbs are `job` verbs,
         # checked with the other table nouns below.
         families = {('manager',): 'job_manager', ('pool',): 'pool',
-                    ('catalog',): 'project_catalog', ('attempt', 'logs'): 'attempt_logs_command'}
+                    ('catalog',): 'project_catalog', ('attempt', 'logs'): 'attempt_logs_command',
+                    ('account',): 'account_command'}
         for family, name in families.items():
             module = importlib.import_module('tools.' + name)
             parser = capture(module)
@@ -613,7 +614,10 @@ def design_installed_quotes():
         for match in re.finditer(r"`([^`]+)`", installed):
             before = installed[:match.start()].rstrip().lower()
             quote = match.group(1)
-            if before.endswith(("target", " no", "no")) or quote.split()[0] not in stack_command.COMMANDS:
+            # 04S: a multi-word quote naming a noun the router does not serve is
+            # an installed claim that is false, not a fragment to skip.
+            if before.endswith(("target", " no", "no")) or quote.startswith("-") \
+                    or (" " not in quote and quote not in stack_command.COMMANDS):
                 continue
             found.append((cells[0], quote))
     return found

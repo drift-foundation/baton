@@ -1,0 +1,149 @@
+"""Append-only title/objective revisions of a captured parked Job (Job 015).
+
+Owner decision 2026-12-15 (DESIGN, "Parked Job nomination"): the capture
+receipt stays revision 1 with its original bytes; each later revision is one
+immutable row here, numbered from 2. Readers see the CURRENT revision through
+`current`, which `capture.work_capture` applies, so status, TUI, viewer and
+nomination all agree; `history` keeps every earlier text.
+
+A revision refuses once the Job is terminal or has a nominated Run: that Run
+executes the revision bound at nomination, and replacement Runs keep it.
+"""
+import json
+
+from ..records import read_documents as read_rows
+from .catalog import _name, _owner, _uuid
+from .errors import Refusal
+from .identity import check_text, check_work_id, signature_of
+
+SCHEMA = 'baton.v12.work-objective-revision/1'
+TABLE = 'work_objective_revision'
+# Every command a refusal here names, with its operands (review 2026-12-15:
+# tests/tools/test_job_capture_command.py parses each one). `create` is the
+# parked `job create` this Job's CLI cutover installs (tools/job_capture_command);
+# every other entry parses under the installed router today.
+STEPS = dict(
+    create='baton-v12-stack job create --title TITLE --objective TEXT --request-id NEW_UUID --instance INSTANCE',
+    ruling='baton-v12-stack run thread ruling {run} --instance INSTANCE --body TEXT --request-id NEW_UUID',
+    status='baton-v12-stack job status {job} --instance INSTANCE',
+    schedule=('baton-v12-stack job schedule {job} --instance INSTANCE --task TASK --acceptance TEXT --work-scope PATH'
+              ' --source-commit COMMIT --job-id NEW_UUID --request-file NEW_FILE'),
+)
+
+
+def step(name, **operands):
+    """One named command, quoted for a refusal; `close` is the archive owner's."""
+    if name == 'close':
+        from .job_archive import step as archive_step
+        return archive_step(name, **operands)
+    return '`' + STEPS[name].format(**operands) + '`'
+
+
+def stale_nomination(capture, current):
+    """The refusal for a schedule request composed before a revision.
+
+    The request (its Run id and retained request file) is bound to the text
+    it was composed with, so an exact retry refuses forever: the exit is a
+    NEW request on the current text.
+    """
+    job = (current or capture or {}).get('display_id') or (capture or {}).get('work_id') or 'J'
+    then = (capture or {}).get('objective_revision')
+    now = (current or {}).get('objective_revision')
+    return ('Job ' + str(job) + ' was revised after this schedule request was composed (the request binds objective revision '
+            + str(then) + ', the Job is at revision ' + str(now) + '), and this request id stays refused. Re-read it with '
+            + step('status', job=job) + ', then retry ' + step('schedule', job=job)
+            + ' with your other operands unchanged and a NEW request id (--job-id and --request-file)')
+
+
+def revisions(core, work_id):
+    """Revision receipts after the capture, oldest first; [] before any."""
+    check_work_id(work_id)
+    if read_rows(core._store._db, 'sqlite_master', columns=('name',), equal=(('type', 'table'), ('name', TABLE),)).fetchone() is None:
+        return []
+    return [json.loads(row['receipt']) for row in read_rows(core._store._db, TABLE, columns=('receipt',),
+                                                             equal=(('work_id', work_id),), order=('revision',))]
+
+
+def current(core, receipt):
+    """The capture receipt as of its latest revision.
+
+    An unrevised Job returns the capture receipt itself, byte-identical, so
+    every historical comparison and digest is unchanged.
+    """
+    if receipt is None:
+        return None
+    later = revisions(core, receipt['work_id'])
+    if not later:
+        return receipt
+    last = later[-1]
+    return dict(receipt, display_name=last['display_name'], objective=last['objective'],
+                objective_revision=last['revision'])
+
+
+def history(core, receipt):
+    """Every text the Job has had: revision 1 (capture) then each revision."""
+    if receipt is None:
+        return []
+    first = dict(revision=1, display_name=receipt['display_name'], objective=receipt['objective'],
+                 operation_id=receipt['operation_id'], actor=receipt['actor'], at=receipt['at'])
+    return [first] + [dict(revision=row['revision'], display_name=row['display_name'], objective=row['objective'],
+                           operation_id=row['operation_id'], actor=row['actor'], at=row['at'])
+                      for row in revisions(core, receipt['work_id'])]
+
+
+def revise(core, owner, *, work, operation_id, display_name=None, objective=None):
+    from .capture import work_capture
+    from .display import display_of, resolve
+    actor = _owner(core, owner)
+    _uuid(operation_id)
+    if display_name is None and objective is None:
+        raise Refusal('a revision names a new title (--title), a new objective (--objective) or both')
+    if display_name is not None:
+        _name(display_name)
+    if objective is not None:
+        check_text(objective, 'revised objective')
+        if not objective.strip():
+            raise Refusal('revised objective must be nonblank')
+    work_id = resolve(core, work)
+    operands = dict(work_id=work_id, display_name=display_name, objective=objective, actor=actor)
+    at = core._now()
+
+    def act():
+        shown = display_of(core, work_id) or work_id
+        captured = work_capture(core, work_id)
+        if captured is None:
+            raise Refusal('Job ' + shown + ' was not captured as a parked Job, so it has no revisable objective; '
+                          'record the new text as a new Job with ' + step('create'))
+        row = core._work(work_id)
+        from . import job_archive
+        archived = (job_archive.history(core, work_id) or [{}])[-1].get('archived')
+        if row['status'] != 'open' or archived:
+            raise Refusal('Job ' + shown + ' is ' + ('archived' if archived else 'closed') + '; a terminal Job keeps its text. '
+                          'Record the new text as a new Job with ' + step('create'))
+        from .nomination import work_selection
+        selected = work_selection(core, work_id)
+        if selected is not None or row['phase'] != 'parked':
+            # Owner ruling 2026-12-15 (a): revise only while parked. Two exits.
+            chosen = (selected or {}).get('selection', {})
+            bound = chosen.get('objective_revision', captured['objective_revision'])
+            run = chosen.get('job_id') or 'RUN'
+            raise Refusal('Job ' + shown + ' already has a nominated Run executing objective revision ' + str(bound)
+                          + ', and a Job is revised only while parked. To redirect that Run, post an owner ruling: '
+                          + step('ruling', run=run) + '; to change the Job itself, create a successor with ' + step('create')
+                          + ' and close this Job with ' + step('close', job=shown))
+        title = captured['display_name'] if display_name is None else display_name
+        text = captured['objective'] if objective is None else objective
+        if title == captured['display_name'] and text == captured['objective']:
+            raise Refusal('Job ' + shown + ' revision ' + str(captured['objective_revision'])
+                          + ' already has this title and objective; nothing to revise')
+        revision = captured['objective_revision'] + 1
+        receipt = dict(schema=SCHEMA, authority_uuid=core.authority_uuid, work_id=work_id,
+                       display_id=display_of(core, work_id), revision=revision, previous_revision=revision - 1,
+                       display_name=title, objective=text,
+                       changed=[name for name, value in (('title', display_name), ('objective', objective)) if value is not None],
+                       operation_id=operation_id, actor=actor, at=at)
+        core._store.run('INSERT INTO ' + TABLE + ' VALUES (?, ?, ?, ?)', work_id, revision, operation_id,
+                        json.dumps(receipt, sort_keys=True))
+        return receipt
+
+    return core._store.replay(operation_id, signature_of('work-objective-revise', operands), act, at=at)

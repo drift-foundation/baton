@@ -347,12 +347,12 @@ class IndependenceIsRefusedBeforeAnythingIsOpened(StageCase):
 
 class EveryStageHasExactlyOneWorker(StageCase):
 
-    def test_a_missing_stage_is_refused(self):
-        """Implementation and review remain REQUIRED; the integrator is
-        optional under owner 2026-09-20T14:57:48Z (the PR model), so the
-        missing role measured here is review."""
-        held = self.refused(workers=[self.worker("implementation")])
-        self.assertIn("review", held.message)
+    def test_a_pool_without_a_reviewer_is_admitted(self):
+        """Owner 2026-12-15 (Job 04S) supersedes the required implementation
+        and review roles: a pool may configure implementers only. A Job that
+        owes review is refused at creation (`creation_ports`), naming it --
+        an implementation choice (04S), pending owner confirmation."""
+        self.held(workers=[self.worker("implementation")])
 
     def test_a_deployment_without_an_integrator_is_admitted(self):
         """Owner 2026-09-20T14:57:48Z: integration is a human act or an
@@ -7871,14 +7871,12 @@ class TheMultiWorkerPoolComposesWithoutASecondAllocator(ServingCase):
         self.assertIn("configured for it",
                       self.multi_refused(workers=workers).message)
 
-    def test_every_role_is_still_served(self):
-        """The REQUIRED roles, that is: review here. The integrator is
-        optional under owner 2026-09-20T14:57:48Z, and its absence from a
-        multi-worker pool is the admitted PR shape."""
+    def test_a_multi_pool_without_a_reviewer_is_admitted(self):
+        """Owner 2026-12-15 (Job 04S): no role is required of a pool; the
+        missing review role is `pool check --instance` readiness."""
         workers = [one for one in self.multi()["workers"]
                    if one["role"] != "review"]
-        self.assertIn("review",
-                      self.multi_refused(workers=workers).message)
+        self.multi_held(workers=workers)
 
     def test_a_multi_pool_without_an_integrator_is_admitted(self):
         workers = [one for one in self.multi()["workers"]

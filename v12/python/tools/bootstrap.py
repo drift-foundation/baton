@@ -539,15 +539,32 @@ def held(document):
     by_role = {}
     for worker in workers_of(document):
         by_role.setdefault(worker["role"], []).append(worker)
-    # EVERY REQUIRED ROLE, WHENEVER ANY WORKER IS CONFIGURED. An installation
-    # configures none and serves none; a deployment that configures SOME is a
-    # pool with a hole in it. The INTEGRATION role is optional -- owner
-    # 2026-09-20T14:57:48Z (W202663, the PR model): integration is a human
-    # act or an explicitly submitted ordinary Job, never an obligatory
-    # worker, and `stage_execution`'s own coverage gate says the same.
-    for role in (ROLES if by_role and (set(by_role) != {"research"} or jobs_of(document)) else ()):
-        if role != "integration" and not by_role.get(role):
-            faults.append("no worker is configured for the " + role + " stage")
+    # Superseded 2026-12-15: every required role used to be demanded whenever
+    # any worker was configured ("a pool with a hole in it").
+    # OWNER 2026-12-15 (Job 04S): NO ROLE IS REQUIRED OF A POOL. A pool may
+    # configure only implementers (a model good at coding only) and leave
+    # review to workers added later; `pool check --instance` reports the
+    # missing role as readiness.
+    # Implementation choice (04S), pending owner confirmation: a Job that owes
+    # a stage no worker serves is refused at creation (`creation_ports`). The
+    # Jobs THIS document carries are created here directly, outside that port,
+    # so the same rule is held here: it constrains the Jobs, not the pool. A
+    # terminal Job owes no stage.
+    jobs = jobs_of(document)
+    owing = list(range(len(jobs)))
+    unserved = [role for role in ("implementation", "review") if not by_role.get(role)]
+    if owing and unserved:
+        settled = terminal_jobs(document, [job["job_id"] for job in jobs])
+        owing = [index for index in owing if jobs[index]["job_id"] not in settled]
+    for role in unserved if owing else ():
+        faults.append(
+            "this instance configures no " + repr(role) + " worker, and "
+            + ", ".join("jobs[%d]" % index for index in owing) + " owe a "
+            + role + " stage no worker can serve. Add one with `"
+            + command_errors.installed_line(
+                ["pool", "add-worker", "<worker-id>", "--instance", "<instance.json>", "--request-id",
+                 "<new-uuid>", "--role", role, "--account", "<account>"])
+            + "` before installing Jobs that owe that stage, or install without them")
     for role in set(by_role) - set(WORKER_ROLES):
         faults.append("this deployment serves " + ", ".join(WORKER_ROLES)
                       + " and a worker names the role " + repr(role))
@@ -1989,6 +2006,85 @@ def repositories_agree(document, places):
               "repository nobody will use. Install with --no-repositories to "
               "keep your own paths, or drop the paths to have them prepared.")
     return planned
+
+
+def default_distro(named):
+    """04S: the runtime an install copies. Named, that one; FROZEN, the running
+    bundle itself (a release user holds no other); from source, none, so
+    `admit` asks for `--distro` or a build."""
+    from tools import stack_command
+
+    if named:
+        return str(named)
+    return checkout() if stack_command.frozen() else None
+
+
+def release_repository_source(named, no_repositories):
+    """04S: where repositories are cloned from, or a refusal naming both fixes.
+
+    Frozen, the default "checkout" is the bundle, which is no repository; a
+    release user names the team's repository or installs without one."""
+    from tools import command_errors, stack_command
+
+    if no_repositories:
+        return None
+    if not named and stack_command.frozen():
+        raise BootstrapRefusal(
+            "this is an installed bundle, not a repository checkout, so there is "
+            "nothing to clone this instance's repositories from. Name the "
+            "repository with `" + command_errors.installed_line(
+                ["instance", "bootstrap", "--inputs", "<inputs.json>", "--destination",
+                 "<absolute destination>", "--repository-source", "<repository>"])
+            + "`, or install without repositories with `--no-repositories`. "
+            "Nothing was changed.")
+    return repository_source(named)
+
+
+def declared_base(document, source, *, runner=None, stream=sys.stdout):
+    """OWNER 2026-12-15 (Job 04S): the instance's starting revision, derived.
+
+    When the inputs omit `line_declared_base` or `canonical_target_id` and a
+    repository source is named, each omitted member is the source's HEAD
+    commit (or the other member, when only one is named), recorded in the
+    kept install document and printed. An explicit value always wins."""
+    members = ("line_declared_base", "canonical_target_id")
+    named = {name: document.get(name) for name in members if document.get(name)}
+    # A document whose Jobs name their own bases is not an instance-only install: nothing is derived for it.
+    if source is None or len(named) == len(members) or jobs_of(document):
+        return document
+    if named:
+        value, origin = next(iter(named.values())), "the named " + next(iter(named))
+    else:
+        value = _ran(runner, [REPOSITORY_COMMAND, "-C", str(source), "rev-parse", "--verify", "HEAD^{commit}"],
+                     "reading the repository source's HEAD")
+        if len(value) not in (40, 64) or any(one not in "0123456789abcdef" for one in value):
+            # NOT A REFUSAL: an instance may be installed before its first commit. A Job's creation then
+            # refuses, naming both members and the repeat that applies them.
+            print("base          not derived: the repository source " + str(source) + " has no HEAD commit; "
+                  "name \"line_declared_base\" and \"canonical_target_id\" in the inputs to choose one",
+                  file=stream)
+            return document
+        origin = "HEAD of " + str(source)
+    derived = {name: value for name in members if name not in named}
+    print("base          " + value + " (" + ", ".join(sorted(derived)) + " from " + origin + ")", file=stream)
+    return dict(document, **derived)
+
+
+def repeat_source(named, no_repositories, places):
+    """04S: what a one-operand repeat clones new worker sources FROM.
+
+    A repeat clones them from the instance's own target, so a named source is
+    only the instruction to do so. From an installed bundle, which is no
+    checkout, the instance's existing target is that instruction; from source
+    the rule is unchanged."""
+    from tools import stack_command
+
+    if no_repositories:
+        return None
+    if not named and stack_command.frozen():
+        target = os.path.join(places["repository"], "target.git")
+        return target if os.path.isdir(target) else None
+    return repository_source(named)
 
 
 def repository_source(named=None):
@@ -4144,23 +4240,33 @@ def _identity_of(command, runtime=None, distro=None):
     return said
 
 
-def main(argv=None, *, stream=sys.stdout, runner=None):
+def main(argv=None, *, stream=None, runner=None):
+    # Resolved per call (as `pool.main` does), so the installed dispatcher's
+    # and a caller's redirected stdout see what this prints.
+    stream = sys.stdout if stream is None else stream
     parser = command_errors.ArgumentParser(
         prog="bootstrap",
         description="Prepare the v12 stack's one-time deployment.")
-    parser.add_argument("--inputs", required=True,
+    parser.add_argument("--inputs", default=None,
                         help="the " + SCHEMA + " document naming this "
                              "deployment's production selections")
+    # 04S (owner 2026-12-15): the minimal valid document, printed rather than
+    # left for a release user to reconstruct from STACK.md.
+    parser.add_argument("--example-inputs", action="store_true",
+                        help="print a minimal valid inputs document (an empty pool; "
+                             "`pool add-worker` adds workers after installation) and exit")
     parser.add_argument("--destination", default=None,
                         help="an absolute external destination to install into; "
                              "the instance.json emitted there selects every "
                              "lifecycle command")
     parser.add_argument("--distro", default=None,
-                        help="the built one-folder runtime to install")
+                        help="the built one-folder runtime to install; omitted "
+                             "from an installed bundle, that bundle")
     parser.add_argument("--repository-source", default=None,
                         help="the checkout this deployment's repositories are "
                              "cloned from; the default is the one containing "
-                             "this distribution's own v12/justfile")
+                             "this distribution's own v12/justfile, and an "
+                             "installed bundle has none, so name it there")
     parser.add_argument("--channel", choices=("dev", "release"), default="dev",
                         help="Job 04A: the release channel recorded in the "
                              "emitted instance.json; `release` instances deploy "
@@ -4170,6 +4276,12 @@ def main(argv=None, *, stream=sys.stdout, runner=None):
                              "leaves a deployment that schedules and never "
                              "reconciles")
     taken = parser.parse_args(argv)
+    if taken.example_inputs:
+        from tools import pool_apply
+        return pool_apply.example_inputs(stream)
+    if not taken.inputs:
+        parser.error("the following arguments are required: --inputs (print a minimal one with --example-inputs)")
+    taken.distro = default_distro(taken.distro)
     try:
         try:
             document = json.loads(Path(taken.inputs).read_bytes())
@@ -4199,9 +4311,9 @@ def main(argv=None, *, stream=sys.stdout, runner=None):
             # repositories" -- and the source is this checkout rather than a
             # member of the document. `--no-repositories` is the way to say
             # otherwise, and it is said in the output either way.
-            source = (None if taken.no_repositories
-                      else repository_source(taken.repository_source))
+            source = release_repository_source(taken.repository_source, taken.no_repositories)
             preparing = source is not None
+            document = declared_base(document, source, runner=runner, stream=stream)
             document = workspace_bound(document, places)
             document = repositories_bound(document, places, preparing)
             document = storage_bound(document, places, preparing)
@@ -4254,8 +4366,7 @@ def main(argv=None, *, stream=sys.stdout, runner=None):
                                for place in unwound_order(prerequisites)]
                               ).report(stream)
                 raise
-            source = (None if taken.no_repositories
-                      else repository_source(taken.repository_source))
+            source = repeat_source(taken.repository_source, taken.no_repositories, places)
             prepare_worker_sources(document, places, stream=stream,
                                    runner=runner, source=source)
         prepared = prepare(document, stream=stream,

@@ -150,6 +150,7 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     "tests.authority.test_project_catalog",
                     "tests.tools.test_project_job_binding",
                     "tests.tools.test_project_source_scaling",
+    "tests.tools.test_job_capture_command",
     "tests.tools.test_parked_work_nomination",
     "tests.tools.test_parked_work_dependencies",
     "tests.tools.test_stable_work_id",
@@ -543,6 +544,15 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     # endpoint; no engine, provider, network or shared resource. The
     # tests.tools package assigns this module to tools-pure.
     "tests.tools.test_broker_root",
+    # 04S S1: installed refusals name installed commands; frozen is
+    # simulated by patching, nothing is built, installed or run. The
+    # tests.tools package assigns this module to tools-pure.
+    "tests.tools.test_release_refusals",
+    # 04S S2: the installed `account` noun over fixture broker roots, fake
+    # provider CLIs and stand-in instances in case-owned temporary
+    # directories; no engine, provider, network or shared resource. The
+    # tests.tools package assigns this module to tools-pure.
+    "tests.tools.test_account_command",
     # 04C credential slot endings and the store-backed sweep: case-owned
     # temporary control stores and credential homes, fixture credentials and
     # stubbed engine-facing internals; no engine, provider, network or shared
@@ -722,7 +732,22 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     "tests.tools.test_private_verifier_host",
     "tests.tools.test_packaged_creation",
     "tests.tools.test_packaged_conversion",
+    # 04S: the BUILT bundle, unpacked and run with cwd / and no checkout
+    # environment: the account noun, the bundle-as-runtime default and the
+    # frozen repository-source refusal. Grouped as tools-packaged below.
+    "tests.tools.test_packaged_release_commands",
+    # 04S S5: a release tarball (built bundle, synthetic worker-context) to a
+    # checked pool and a scheduled Job through the unpacked/installed bundle
+    # only; simulated engine and provider CLIs on PATH, a disposable git
+    # project, case-owned roots. Grouped as tools-packaged below.
+    "tests.tools.test_release_onboarding",
     "tests.tools.test_pool",
+    # 04S S3/S4: `pool add-worker`/`remove-worker`/`check --instance` on a
+    # really installed instance (stand-in runtime and recorded stand-in git),
+    # fixture broker root and simulated image record in case-owned roots; no
+    # engine, provider or network. The tests.tools package assigns this
+    # module to tools-pure.
+    "tests.tools.test_pool_apply",
     "tests.tools.test_retry_task_lineage",
     "tests.tools.test_startup_prerequisites",
     "tests.tools.test_stopped_settlement_command",
@@ -931,7 +956,9 @@ GROUP_MODULES = {
     "tools-packaged": ("tests.tools.test_packaging",
                        "tests.tools.test_packaged_creation",
                        "tests.tools.test_packaged_conversion",
-                       "tests.tools.test_packaged_worker_images"),
+                       "tests.tools.test_packaged_worker_images",
+                       "tests.tools.test_packaged_release_commands",
+                       "tests.tools.test_release_onboarding"),
 }
 GROUP_PACKAGES = {"tests.authority": "authority",
                   "tests.job_manager": "job_manager",

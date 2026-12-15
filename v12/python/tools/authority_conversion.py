@@ -110,7 +110,7 @@ def _verify(source, target, authority_uuid, *, job_store):
         model = sqlite3.connect(":memory:")
         model.row_factory = sqlite3.Row
         try:
-            model.executescript(schema.SCHEMA)
+            model.executescript(schema.SCHEMA_10)
             _require(JobStore._schema_shape(new) == JobStore._schema_shape(model), "wrong target shape")
             old.backup(model)
             model.executescript(schema.RUN_HISTORY_SCHEMA)
@@ -233,7 +233,7 @@ def convert_copy(source, destination, *, job_store):
         run_authority = meta['authority_uuid']
     with closing(preservation._readonly(source)) as old, closing(sqlite3.connect(':memory:')) as model:
         model.row_factory = sqlite3.Row
-        model.executescript(schema.SCHEMA)
+        model.executescript(schema.SCHEMA_10)
         shape = JobStore._schema_shape(model)
         meta = dict(old.execute('SELECT key,value FROM meta'))
         _require(meta.get('schema_version') == '9' and meta.get('store_kind') == schema.STORE_KIND,

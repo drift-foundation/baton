@@ -357,7 +357,7 @@ class TheSchemaBoundaryIsClosedAndExplicit(DossierCase):
         carried at 6 AND AT EVERY LATER VERSION, so what is pinned is the
         version this build speaks rather than the one the binding arrived in.
         The refusal case below is what proves the boundary is still closed."""
-        self.assertEqual(SCHEMA_VERSION, 10)
+        self.assertEqual(SCHEMA_VERSION, 11)  # Job 015: objective revisions
 
     def test_an_OLDER_store_is_refused_READ_ONLY_and_not_one_byte_changes(self):
         """A retained authority written before the binding existed has no
@@ -390,7 +390,7 @@ class TheSchemaBoundaryIsClosedAndExplicit(DossierCase):
         connection.close()
         with self.assertRaises(Refusal) as caught:
             Authority.open(self.path, expected_authority_uuid=UUID)
-        self.assertIn("in either direction", str(caught.exception))
+        self.assertIn("too old for this store", str(caught.exception))
 
 
 if __name__ == "__main__":

@@ -1,9 +1,13 @@
 # Provider account checks
 
-From `v12/`, `just provider-checks` (or `python3 v12/python/tools/provider_checks.py`
-from the repository root) checks the **non-interactive Baton broker credentials**
-the workers use (Job 043, owner ruling). By default it reads token timing only
-and launches no provider CLI; live checks of interactive homes are opt-in.
+An installed instance checks its accounts with
+`baton-v12-stack account check --instance <instance.json>` (Job 04S; see
+[Broker accounts](BROKER-ACCOUNTS.md)). This page describes the source-only
+tool `python3 v12/python/tools/provider_checks.py` (from the repository root),
+which checks the **non-interactive Baton broker credentials** the workers use
+(Job 043, owner ruling) and keeps the opt-in live checks of interactive homes.
+By default it reads token timing only and launches no provider CLI. The
+`just provider-checks` recipe is retired (04S) and names these commands.
 
 ## Which broker root (Job 049)
 
@@ -25,7 +29,7 @@ found by the guard ([Broker accounts](BROKER-ACCOUNTS.md#one-copy-per-account-th
 with its path and fix; a refused contract or any `CUSTODY` line exits 1.
 
 ```sh
-BATON_INSTANCE=~/baton-instances/<team>-<ts>/instance/instance.json just provider-checks
+BATON_INSTANCE=~/baton-instances/<team>-<ts>/instance/instance.json python3 v12/python/tools/provider_checks.py
 ```
 
 ## Default: broker sources, timing only
@@ -89,8 +93,8 @@ execution. The selected home is passed to the provider CLI, which owns
 credential lookup; the check does not attest a person's identity.
 
 ```sh
-just provider-checks                                   # discovered broker sources
-just provider-checks "$HOME/provider accounts.json"    # explicit configuration
+python3 v12/python/tools/provider_checks.py                                         # discovered broker sources
+python3 v12/python/tools/provider_checks.py --config "$HOME/provider accounts.json"  # explicit configuration
 python3 v12/python/tools/provider_checks.py --live --timeout 30
 ```
 
@@ -130,7 +134,7 @@ positional prompt from variadic options with `--`. An unclassified failure is
 not evidence of invalid credentials: preserve the account label, check phase,
 exit code and CLI version for investigation rather than sharing raw auth output.
 After the reviewed correction, the owner's live-confirmation command is
-`just provider-checks` (or the same optional private config path used before).
+`python3 v12/python/tools/provider_checks.py --live` (or the same optional private config path used before).
 No author/reviewer live result is claimed.
 
 Live success requires the CLI's structured successful terminal result and a

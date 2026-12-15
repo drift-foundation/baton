@@ -12,8 +12,8 @@ checkout. Two further limits are stated plainly:
   contract exist (`python/tools/clean_install_gate.py`), tested only with a
   simulated runner. A release is certified by its full `just test-all`, not by a
   real end-to-end installation.
-- `pool compose-worker` still needs the image fields named explicitly; reading
-  them from the record as defaults is Job 04S's `pool add-worker`.
+- `pool compose-worker` still needs the image fields named explicitly;
+  `pool add-worker` (Job 04S, below) reads them from the record as defaults.
 
 ## Prerequisites
 
@@ -32,7 +32,11 @@ disk-backed instance/workspace roots outside the unpacked release and project
 checkout. Select a private **broker root** for credential sources. Instances using
 the same provider account must use the same broker root and one refresher; use
 private credential files owned by the installing account. Never copy another
-machine's credentials into the release.
+machine's credentials into the release. After bootstrap, log each account into
+the broker and register it with the instance using
+`baton-v12-stack account add <claude-|codex-account> --instance <instance.json> --request-id <new-uuid>`,
+then `baton-v12-stack account check --instance <instance.json>` (Job 04S; see
+[Broker accounts](docs/BROKER-ACCOUNTS.md)); the registry is written for you.
 
 Prepare your operator-selected `inputs.json` (`baton.v12.stack-bootstrap/1`):
 owner/receipt participants, retention and integration policy, worker pool and
@@ -112,19 +116,24 @@ new, empty state directory to rebuild. A replay does not claim the daemon still
 retains an image. `--context DIR` names another unpacked `worker-context/`; the
 default is the one beside the runtime you run.
 
-When composing a worker for a provider, take its `reference`, `digest` and
-`cli_build` from this record for `pool compose-worker --image-reference`,
-`--image-digest` and `--cli-build`, and pass the marker file the recipe copied,
-`"$release_dir/worker-context/worker/verifier-layout-marker.json"`, as
-`--verifier-layout` (its contents are the record's `marker`).
+`pool add-worker --images "$image_state"` (below) reads each provider's
+`reference`, `digest`, `cli_build` and `marker` from this record, so none of
+them is typed. Only the expert `pool compose-worker` takes them explicitly
+(`--image-reference`, `--image-digest`, `--cli-build`, and the marker file
+`"$release_dir/worker-context/worker/verifier-layout-marker.json"` as
+`--verifier-layout`).
 
 ## Bootstrap, register the project and create the first Run
 
 These are the installed command spellings of this release. `job create` takes
 the instance directory; lifecycle and catalog take the `instance.json` selector.
-No `just`, source tree or prepared venv is used. First finish the pool selections in `inputs_file`
-using the image record above. Bootstrap clones the project into the instance; it
-does not create a Job or silently choose provider credentials.
+No `just`, source tree or prepared venv is used. Install with an empty pool:
+`"$baton" instance bootstrap --example-inputs > "$inputs_file"` writes the
+minimal document. Bootstrap records the project's HEAD commit as the revision
+new Jobs start from and prints it (`base`); name `line_declared_base` and
+`canonical_target_id` in the inputs to choose another. Bootstrap clones the project into the instance; it does not
+create a Job or silently choose provider credentials. Workers are added after
+installation (below), with defaults from the image record above.
 
 ```sh
 "$baton" instance bootstrap \
@@ -134,6 +143,28 @@ baton="$instance_dir/distro/baton-v12-stack"
 selector="$instance_dir/instance.json"
 "$baton" status --instance "$selector"
 ```
+
+Register a provider account (it runs `claude auth login` or
+`codex login --device-auth` only when the broker needs it), then add one
+implementation and one review worker. The first worker names the image state,
+the worker network, the workspace group and the default verification command;
+later workers inherit them. Each worker is applied on its own by the bootstrap
+repeat; no role or number of workers is required per account. `pool check`
+then says whether the pool is ready to schedule (for example, "no review
+worker: Runs cannot complete review"):
+
+```sh
+"$baton" account add claude-team --instance "$selector" --request-id "$(uuidgen)"
+"$baton" pool add-worker claude-team-impl --instance "$selector" --request-id "$(uuidgen)" \
+  --role implementation --account claude-team --images "$image_state" \
+  --network <worker network> --workspace-group <workspace group> --verification 'sh tests/verify.sh'
+"$baton" pool add-worker claude-team-review --instance "$selector" --request-id "$(uuidgen)" \
+  --role review --account claude-team
+"$baton" pool check --instance "$selector"
+```
+
+A Codex worker also names `--model` and `--reported-identity`. Each refusal
+names its fix; a serving instance refuses with `instance stop`.
 
 Select and retain fresh UUIDv4 values for `team_id` and `project_id`. Set
 `source_dir` to the exact implementation worker `nominated_source` from the
@@ -157,7 +188,7 @@ authority_uuid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))
   --template baton.v12.job-template.implementation-review/3 \
   --task 'First change' --statement 'Make the agreed first change in this project.' \
   --acceptance 'The agreed behavior is implemented and verified.' \
-  --work-scope . --test-scope tests \
+  --work-scope src --test-scope tests \
   --verification 'sh tests/verify.sh' \
   --request-file /srv/baton-config/first-run-request.json
 "$baton" status --instance "$selector"

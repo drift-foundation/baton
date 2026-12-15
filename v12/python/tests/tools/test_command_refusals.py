@@ -39,6 +39,7 @@ MODULES = {
  'review_uncertainty': (['manager'], []), 'stopped_settlement': (['manager'], []),
  'job_cancellation': (['manager'], []), 'recovery_decision': (['manager'], []),
  'publication_decision': (['manager'], []),
+ 'account_command': (['account'], []),
 }
 
 
@@ -242,6 +243,8 @@ class InstalledErrors(CommandAssertions, unittest.TestCase):
             (['attempt', 'diagnostics', '/missing/status'], None),
             (['instance', 'prepare-stop', '--instance', '/missing/instance', '--request-id', 'op'], None),
             (['pool', 'close-worker', 'impl-a', '--instance', '/missing/instance', '--request-id', 'op'], None),
+            (['account', 'list', '--instance', '/missing/instance'], None),
+            (['account', 'add', 'claude-a', '--instance', '/missing/instance', '--request-id', 'op'], None),
             (['manager', 'credential-recovery-withdraw', '--control', '/missing/control', '--attempt', 'a', '--receipt', 'r', '--decision', 'd'], None),
         ]
         for argv, _ in cases:

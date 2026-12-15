@@ -11,7 +11,14 @@ from .labels import canonical_label_set
 
 
 def work_capture(core, work_id):
-    """Immutable capture receipt, or None for an uncaptured/historical Work."""
+    """The capture receipt at its CURRENT objective revision (Job 015), or None
+    for an uncaptured/historical Work. Unrevised: the stored bytes exactly."""
+    from .objective_revision import current
+    return current(core, captured_receipt(core, work_id))
+
+
+def captured_receipt(core, work_id):
+    """The immutable capture receipt itself (objective revision 1)."""
     check_work_id(work_id)
     if read_rows(core._store._db, 'sqlite_master', columns=('name',), equal=(('type', 'table'), ('name', 'work_capture'),)).fetchone() is None:
         return None

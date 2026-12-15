@@ -24,7 +24,10 @@ def main(argv):
         result = dict(work_id=work, display_id=authority.work_display_id(work),
                       work=authority.project_work(work), capture=authority.work_capture(work),
                       nomination=authority.work_selection(work), prerequisites=authority.prerequisites(work),
-                      discussion=authority.work_discussion(work), tags=authority.work_tags(work)["tags"])
+                      discussion=authority.work_discussion(work), tags=authority.work_tags(work)["tags"],
+                      # Job 015: every title/objective the Job has had, oldest
+                      # first; `capture` above is the current revision.
+                      objective_history=authority.work_objective_history(work))
     nomination = result["nomination"]
     if nomination is not None:
         job_id = nomination["selection"]["job_id"]

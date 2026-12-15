@@ -74,6 +74,11 @@ class Authority:
                               expected_authority_uuid=expected_authority_uuid),
                    clock=clock, new_uuid=new_uuid)
 
+    @staticmethod
+    def upgrade_store_in_place(path, *, expected_authority_uuid):
+        """Job 015: the one supported 10 -> 11 step, for `upgrade-runtime`."""
+        return Store.upgrade_in_place(path, expected_authority_uuid=expected_authority_uuid)
+
     @classmethod
     def open_readonly(cls, path, *, expected_authority_uuid=None, clock=None,
                       new_uuid=None):
@@ -152,6 +157,17 @@ class Authority:
         return capture.capture_work(self._core, owner, project_uuid=project_uuid,
                                     source=source, display_name=display_name, objective=objective,
                                     operation_id=operation_id, labels=labels)
+
+    def revise_work(self, owner, *, work, operation_id, display_name=None, objective=None):
+        """Job 015: append one title/objective revision to a parked Job."""
+        from . import objective_revision
+        return objective_revision.revise(self._core, owner, work=work, operation_id=operation_id,
+                                         display_name=display_name, objective=objective)
+
+    def work_objective_history(self, work_id):
+        """Every title/objective revision of a captured Job, oldest first."""
+        from . import capture, objective_revision
+        return objective_revision.history(self._core, capture.captured_receipt(self._core, work_id))
 
     def reserve_work_job(self, owner, **operands):
         from . import nomination

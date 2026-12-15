@@ -500,38 +500,41 @@ class TheCommandLine(PoolCase):
         with contextlib.redirect_stderr(io.StringIO()):
             return self.running(argv)
 
-    def test_add_worker_admits_and_returns_zero(self):
-        code, said = self.running([pool.VERB, "--deployment", self.place,
-                                   "--worker", self.written_worker()])
-        self.assertEqual(code, 0, said)
-        self.assertIn("impl-b", said)
+    # 04S S4 (owner 2026-12-15): `pool add-worker` adds through the instance's install document and the
+    # bootstrap repeat (tests/tools/test_pool_apply.py). The deployment.json-only admit these cases cover is
+    # `pool.admit`, reached by `compose-worker --admit`; its former CLI spelling is refused naming the new one.
+
+    def test_admit_adds_one_worker_to_the_deployment(self):
+        said = io.StringIO()
+        pool.admit(self.place, pool.read_worker(self.written_worker()), stream=said)
+        self.assertIn("impl-b", said.getvalue())
         self.assertEqual(len(self.written()["workers"]), 4)
 
-    def test_a_refusal_is_said_rather_than_raised_and_returns_two(self):
+    def test_an_admit_refusal_names_its_reason_and_changes_nothing(self):
         worker = self.candidate()
         worker["deployment"]["image_digest"] = "sha256:" + "b" * 64
-        code, said = self.running([pool.VERB, "--deployment", self.place,
-                                   "--worker", self.written_worker(worker)])
-        self.assertEqual(code, 2)
-        self.assertIn("refused: ", said)
-        self.assertIn("another worker image", said)
+        with self.assertRaises(pool.PoolRefusal) as caught:
+            pool.admit(self.place, pool.read_worker(self.written_worker(worker)), stream=io.StringIO())
+        self.assertIn("another worker image", str(caught.exception))
         self.unchanged()
 
     def test_a_worker_document_that_is_not_JSON_is_refused(self):
         place = os.path.join(self.root, "not-json.json")
         Path(place).write_text("{not json")
-        code, said = self.running([pool.VERB, "--deployment", self.place,
-                                   "--worker", place])
-        self.assertEqual(code, 2)
-        self.assertIn("one UTF-8 JSON document", said)
+        with self.assertRaises(pool.PoolRefusal) as caught:
+            pool.read_worker(place)
+        self.assertIn("one UTF-8 JSON document", str(caught.exception))
         self.unchanged()
 
-    def test_it_is_the_ONLY_verb_and_it_adds_nothing_else(self):
-        """The Work admits one tool and one verb. A second one arriving here
-        by accident is what this notices."""
+    def test_the_former_add_worker_spelling_is_refused_naming_the_new_one(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            self.running([pool.VERB, "--deployment", self.place, "--worker", self.written_worker()])
+        self.assertIn("pool add-worker W --instance I --request-id ID --worker DOC", err.getvalue())
+        self.assertIn("compose-worker ... --admit", err.getvalue())
+        self.unchanged()
         with self.assertRaises(SystemExit):
-            self.parsing(["remove-worker", "--deployment", self.place,
-                          "--worker", "/dev/null"])
+            self.parsing(["remove-worker", "--deployment", self.place, "--worker", "/dev/null"])
 
 
 class ComposingCase(PoolCase):

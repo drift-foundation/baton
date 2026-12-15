@@ -105,7 +105,8 @@ class TheWorkedJobRunFlow(unittest.TestCase):
         held['composed'].close()
         held['composed'] = None
         held['jobs'].close()
-        for place, dropped, version in ((owned['authority_store'], ('work_run_history', 'work_run_state'), '9'),
+        # Job 015: schema 11's revision table is not in a schema-9 store either.
+        for place, dropped, version in ((owned['authority_store'], ('work_run_history', 'work_run_state', 'work_objective_revision'), '9'),
                                         (owned['job_store'], ('run_lineage',), '18')):
             with closing(sqlite3.connect(place, isolation_level=None)) as connection:
                 connection.execute('PRAGMA journal_mode = DELETE')
@@ -121,6 +122,10 @@ class TheWorkedJobRunFlow(unittest.TestCase):
                 argv = ['admin', noun, '--instance', sel, step] + (['--settled-status', str(settled)] if step == 'convert' else [])
                 # `admin authority-store` answers its record as JSON; `admin run-store` reports in text.
                 steps[noun, step] = self.answer(*argv) if noun == 'authority-store' else self.router(*argv)
+        # Job 015: then upgrade-runtime's in-place Authority step (10 -> 11),
+        # as the installed upgrade takes it after cutover.
+        from baton_v12.authority import Authority
+        self.assertEqual(Authority.upgrade_store_in_place(owned['authority_store'], expected_authority_uuid=owned['authority_uuid']), (10, 11))
         held['jobs'] = JobStore.open(owned['job_store'], authority_uuid=owned['authority_uuid'], incarnation='serving-2', clock=lambda: fixtures.NOW)
         self.addCleanup(held['jobs'].close)
         case.adopted(held)

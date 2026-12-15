@@ -23,7 +23,7 @@ creates records WHOSE it is before it records how old it is, and the open path
 checks the kind first.
 """
 
-__all__ = ["STORE_KIND", "SCHEMA_VERSION", "SCHEMA", "META_STORE_KIND",
+__all__ = ["STORE_KIND", "SCHEMA_VERSION", "IN_PLACE_FROM", "SCHEMA", "SCHEMA_10", "META_STORE_KIND",
            "META_SCHEMA_VERSION", "META_AUTHORITY_UUID"]
 
 # The marker that makes this store recognizably ours.  It names the host, the
@@ -120,7 +120,11 @@ STORE_KIND = "baton.v12.python.authority"
 # authority. The retention consequence applies unchanged: a retained store at
 # 6 becomes unreadable by this build, is refused read-only, and is not
 # migrated; an instance is reinstalled rather than reopened.
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
+# Older versions this build upgrades IN PLACE (additive tables only) through
+# `Store.upgrade_in_place`, and reads read-only until then. Every other
+# version is refused as before.
+IN_PLACE_FROM = (10,)
 
 META_STORE_KIND = "store_kind"
 META_SCHEMA_VERSION = "schema_version"
@@ -857,3 +861,24 @@ CREATE TABLE IF NOT EXISTS work_run_state (
 );
 """
 SCHEMA += RUN_HISTORY_SCHEMA
+
+# Schema 10 exactly, for the 9 -> 10 converter (tools/authority_conversion.py),
+# whose source and target shapes predate schema 11.
+SCHEMA_10 = SCHEMA
+
+# SCHEMA 11 (Job 015, owner ruling 2026-12-15): append-only title/objective
+# revisions after capture (revision 1 is the capture receipt itself); rows are
+# never updated or deleted. The bump is what refuses a rollback: a runtime
+# older than 015 would read only the capture and nominate revision-1 text, so
+# it must not open this store. 10 -> 11 adds this one table and nothing else,
+# so `instance upgrade-runtime` (and `just deploy`, which runs it) migrates it
+# in place under the write lock: `IN_PLACE_FROM`, `Store.upgrade_in_place`.
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS work_objective_revision (
+    work_id TEXT NOT NULL REFERENCES work_capture(work_id),
+    revision INTEGER NOT NULL CHECK(revision > 1),
+    operation_id TEXT NOT NULL UNIQUE,
+    receipt TEXT NOT NULL,
+    PRIMARY KEY (work_id, revision)
+);
+"""

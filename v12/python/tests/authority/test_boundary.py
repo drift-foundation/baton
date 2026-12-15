@@ -175,6 +175,10 @@ class ExportedSurface(unittest.TestCase):
                     # Owner-authenticated project catalog; no worker session acts.
                     "admission_permits",
                     "catalog_project", "select_job_project", "create_project_work", "work_project", "capture_work", "work_capture", "catalog_projects", "catalog_teams",
+                    # Job 015: owner revision of a parked Job and its history.
+                    "revise_work", "work_objective_history",
+                    # Job 015: the 10 -> 11 store step, run by upgrade-runtime.
+                    "upgrade_store_in_place",
                     "register_project", "register_team", "rename_project",
                     # configuration
                     "add_route_handler", "canonical_target",
@@ -459,6 +463,8 @@ class Isolation(unittest.TestCase):
             # ID-5 catalog ownership and append-only rename history.
             "admission_permits", "work_short_id",
             "catalog_team", "catalog_project", "catalog_event", "work_project", "work_capture",
+            # Job 015: append-only title/objective revisions of a capture.
+            "work_objective_revision",
             # W16821 schema 2: the principal separated from the endpoint
             # address, the deployment mapping between them, and the
             # configuration generation every authorization decision names.

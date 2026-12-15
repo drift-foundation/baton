@@ -558,7 +558,7 @@ def _declared_outputs(version, template):
     return [dict(one) for one in contract["outputs"]]
 
 
-def _record_binding(record_path, checkout):
+def _record_binding(record_path, checkout, root_id="baton-repository"):
     """The Work's durable record: a repository-relative dossier path the
     operator SELECTS, with the digests of its FINDING and PLAN read from the
     checkout. This is the one provenance member a build cannot derive: which
@@ -575,7 +575,9 @@ def _record_binding(record_path, checkout):
         raise PoolRefusal("no checkout was named and this command runs outside "
                           "one, so the record's FINDING and PLAN digests cannot "
                           "be read; name --checkout. Nothing was changed.")
-    binding = {"root": "baton-repository", "path": record_path}
+    # 04S (owner 2026-12-15): a release instance binds its own record, root
+    # `baton-instance`, read from the instance destination named as `checkout`.
+    binding = {"root": root_id, "path": record_path}
     for name, member in (("FINDING.md", "finding_digest"),
                          ("PLAN.md", "plan_digest")):
         place = Path(root, record_path, name)
@@ -697,7 +699,7 @@ def composed(held, *, worker_id, role, participant, image_reference,
              checkout=None, work_id=None, runtime_uid=None, now=None,
              verifier_layout=None, legacy_layout=False,
              template_version=TEMPLATE_VERSION, provider_selection=None, resource_bounds=None,
-             inherit_policy_selection=True):
+             inherit_policy_selection=True, record_root="baton-repository"):
     """One worker document for the instance `held` describes. READS ONLY.
 
     `template_version` SELECTS THE TEMPLATE THE WORKER IS COMPOSED FOR
@@ -752,7 +754,7 @@ def composed(held, *, worker_id, role, participant, image_reference,
             workspace_group=workspace_group, task_document=task_document,
             record_path=record_path, checkout=checkout, work_id=work_id,
             runtime_uid=runtime_uid, now=now, resource_bounds=resource_bounds,
-            verifier_layout=verifier_layout, legacy_layout=legacy_layout)
+            verifier_layout=verifier_layout, legacy_layout=legacy_layout, record_root=record_root)
     for name, value in (("participant", participant),
                         ("image_reference", image_reference),
                         ("cli_build", cli_build), ("network", network)):
@@ -800,7 +802,7 @@ def composed(held, *, worker_id, role, participant, image_reference,
     work = work_id or held.get("job_work_id") or (held["authority_uuid"][:8]
                                                  + "-W1")
     raw, task_id = _task_artifact(task_document)
-    record = _record_binding(record_path, checkout)
+    record = _record_binding(record_path, checkout, record_root)
     limits = execution_limits.resolved(None)["boundaries"]
     try:
         identities = next_run_bindings.deployment_identities(
@@ -962,7 +964,8 @@ def _composed_publication(held, *, worker_id, participant, image_reference,
                           image_digest, cli_build, network,
                           credential_sources, credentials, workspace_group,
                           task_document, record_path, checkout, work_id,
-                          runtime_uid, now, verifier_layout, legacy_layout, resource_bounds):
+                          runtime_uid, now, verifier_layout, legacy_layout, resource_bounds,
+                          record_root="baton-repository"):
     """One DETERMINISTIC PUBLICATION worker document for this instance.
 
     W385695 / REC-9 (review 2026-11-23T18-55-03Z R1). The contract's own
@@ -1046,7 +1049,7 @@ def _composed_publication(held, *, worker_id, participant, image_reference,
     work = work_id or held.get("job_work_id") or (held["authority_uuid"][:8]
                                                  + "-W1")
     raw, task_id = _task_artifact(task_document)
-    record = _record_binding(record_path, checkout)
+    record = _record_binding(record_path, checkout, record_root)
     limits = execution_limits.resolved(None)["boundaries"]
     uid = os.getuid() if runtime_uid is None else runtime_uid
     declaration = publication_recovery.corrective_declaration()
@@ -1281,7 +1284,16 @@ def check(place, *, stream=sys.stdout):
     return 0
 
 
-def main(argv=None, *, stream=None):
+class _Renamed(argparse.Action):
+    """04S: the deployment.json-only admit is gone from `add-worker`; say the new spelling."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        parser.error("`pool add-worker --deployment D --worker DOC` now adds through the instance: `pool add-worker "
+                     "W --instance I --request-id ID --worker DOC` (W is DOC's worker_id), or compose and admit "
+                     "into deployment.json alone with `pool compose-worker ... --admit`")
+
+
+def main(argv=None, *, stream=None, runner=None):
     import argparse
     # Resolved per call, so a caller's redirected stdout (the installed
     # dispatcher's receipt capture, 035) sees what a verb prints.
@@ -1297,20 +1309,62 @@ def main(argv=None, *, stream=None):
         description="Compose a worker document for an installed instance, "
                     "or admit one into its pool.")
     verbs = parser.add_subparsers(dest="verb", required=True)
+    # 04S S4 (owner 2026-12-15): `add-worker` grows an INSTALLED pool through its install document and the
+    # bootstrap repeat (tools/pool_apply.py); the former deployment.json-only admit is `compose-worker --admit`.
     adding = verbs.add_parser(
-        VERB, help="admit one worker document into an instance's deployment "
-                   "configuration; no Job is prepared and nothing is submitted")
-    adding.add_argument("--deployment", required=True,
-                        help="the instance's deployment.json, as "
-                             "tools.bootstrap wrote it")
-    adding.add_argument("--worker", required=True,
-                        help="the one worker document to admit, naming "
-                             + ", ".join(bootstrap._WORKER))
+        VERB, help="compose one worker with this release's defaults (or take --worker DOC), add it to the "
+                   "instance's install-inputs.json and apply it with the bootstrap repeat; a stopped instance only",
+        usage="%(prog)s W --instance I --request-id ID [--role implementation|review --account ACCOUNT] "
+              "[--images DIR] [--network N] [--workspace-group G] [--verification CMD] [--worker DOC] ...")
+    adding.add_argument("worker_id", metavar="W", help="the new worker's id, e.g. claude-acme-impl")
+    adding.add_argument("--instance", required=True, metavar="I", help="the instance's instance.json")
+    command_errors.request_id(adding, required=True)
+    adding.add_argument("--deployment", action=_Renamed, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    adding.add_argument("--role", default=None, help="implementation or review (other roles: compose-worker, "
+                                                     "then --worker DOC)")
+    adding.add_argument("--account", default=None, metavar="ACCOUNT",
+                        help="the registered provider account this worker delivers (`account add`)")
+    adding.add_argument("--images", default=None, metavar="DIR",
+                        help="the `pool install-images --state` directory whose worker-images.json names this "
+                             "machine's images; remembered for later workers")
+    adding.add_argument("--network", default=None, metavar="N",
+                        help="the worker network; required for the first worker, remembered afterwards")
+    adding.add_argument("--workspace-group", default=None, metavar="G",
+                        help="the workspace group name or id; required for the first worker, remembered afterwards")
+    adding.add_argument("--verification", default=None, metavar="CMD",
+                        help="the default verification command; the first worker writes the instance's task "
+                             "document from it")
+    adding.add_argument("--model", default=None, help="the selected model (required for a Codex worker)")
+    adding.add_argument("--reported-identity", default=None,
+                        help="the exact identity the provider reports for --model")
+    adding.add_argument("--participant", default=None, help="default: worker.W")
+    adding.add_argument("--image-reference", default=None, help="override the image record (with --image-digest, "
+                                                                "--cli-build and a verifier layout)")
+    adding.add_argument("--image-digest", default=None)
+    adding.add_argument("--cli-build", default=None)
+    layout = adding.add_mutually_exclusive_group()
+    layout.add_argument("--verifier-layout", metavar="MARKER", default=None)
+    layout.add_argument("--legacy-verifier-layout", action="store_true")
+    adding.add_argument("--record", default=None, metavar="PATH",
+                        help="development instances: a repository dossier path instead of the instance's own record")
+    adding.add_argument("--checkout", default=None, help="the checkout --record is read from")
+    adding.add_argument("--worker", default=None, metavar="DOC",
+                        help="add this precomposed worker document (from compose-worker) instead of composing one")
+    removing = verbs.add_parser(
+        "remove-worker", help="drop one worker from the instance's install-inputs.json and apply it with the "
+                              "bootstrap repeat; refused while a live Run pins it; a stopped instance only",
+        usage="%(prog)s W --instance I --request-id ID")
+    removing.add_argument("worker_id", metavar="W")
+    removing.add_argument("--instance", required=True, metavar="I", help="the instance's instance.json")
+    command_errors.request_id(removing, required=True)
     checking = verbs.add_parser(
-        "check", help="read-only preflight of an install-inputs document before `bootstrap`: refuses runtime "
-                      "profile names already certified under another digest and removed workers still pinned "
-                      "by a Job; safe while the stack is serving (W02W)")
-    checking.add_argument("--inputs", required=True, help="the install-inputs document `bootstrap --inputs` would consume")
+        "check", help="read-only preflight of a pool change: refuses runtime profile names already certified "
+                      "under another digest and removed workers still pinned by a Job (W02W); with --instance, "
+                      "also whether the installed pool is ready to schedule; safe while the stack is serving",
+        usage="%(prog)s (--instance I | --inputs PATH)")
+    checked = checking.add_mutually_exclusive_group(required=True)
+    checked.add_argument("--inputs", help="the install-inputs document `bootstrap --inputs` would consume")
+    checked.add_argument("--instance", metavar="I", help="the instance's instance.json: its installed pool")
     from tools import worker_image_upgrade, pool_policy, worker_image_install
     pool_policy.arguments(verbs)
     worker_image_upgrade.arguments(verbs)
@@ -1420,7 +1474,21 @@ def main(argv=None, *, stream=None):
             print(worker_image_upgrade.file_identity(read_configuration(taken.deployment)), file=stream)
             return 0
         if taken.verb == "check":
+            from tools import pool_apply
+            if taken.instance:
+                return pool_apply.check_instance(taken.instance, stream=stream)
             return check(taken.inputs, stream=stream)
+        if taken.verb in (VERB, "remove-worker"):
+            from tools import pool_apply
+            selection = {name: value for name, value in sorted(vars(taken).items())
+                         if name not in ("request_id", "instance")}
+            if taken.verb == VERB:
+                perform = lambda said: pool_apply.add_worker(taken.instance, taken.worker_id, taken, stream=said,
+                                                             runner=runner)
+            else:
+                perform = lambda said: pool_apply.remove_worker(taken.instance, taken.worker_id, stream=said,
+                                                                runner=runner)
+            return pool_apply.requested(taken.instance, taken.request_id, selection, perform, stream)
         if taken.verb == "transition-policy":
             return pool_policy.run(taken, stream)
         if taken.verb == "upgrade-image":
@@ -1467,9 +1535,8 @@ def main(argv=None, *, stream=None):
                     **({"inherit_policy_selection": False} if taken.no_inherit_policy_selection
                        and taken.role != bootstrap.PUBLICATION_ROLE else {}))
             return 0
-        admit(taken.deployment, read_worker(taken.worker), stream=stream)
-        return 0
-    except PoolRefusal as refusal:
+        raise AssertionError(taken.verb)
+    except (PoolRefusal, command_errors.CommandRefusal) as refusal:
         command_errors.diagnostic("refused: " + str(refusal), file=stream)
         return 2
 

@@ -433,6 +433,19 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
             print("intent     " + str(intent_place), file=stream)
         old = intent["from"]["runtime"]["digest"]
         new = intent["to"]["runtime"]["digest"]
+        # Job 015: THE AUTHORITY STORE'S IN-PLACE STEP (10 -> 11), after the
+        # stopped-and-settled checks and the durable intent, before the swap.
+        # One transaction; a rerun finds it current and does nothing. From here
+        # a runtime older than this one refuses the store, so an interruption
+        # is finished by rerunning this upgrade, as for the swap below.
+        # (A destination without an Authority store has nothing to step; the
+        # durable read above is what refuses an instance missing its stores.)
+        from baton_v12.authority import Authority
+        stepped = Authority.upgrade_store_in_place(places["authority_store"],
+                                                   expected_authority_uuid=document["authority_uuid"]) \
+            if os.path.lexists(places["authority_store"]) else None
+        if stepped:
+            print("migrated   authority store schema %d -> %d in place" % stepped, file=stream)
         # ROLL FORWARD, each step only when the names say it has not happened.
         if _held_digest(places["distro"]) == old \
                 and not os.path.lexists(intent["retired"]):

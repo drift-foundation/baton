@@ -34,6 +34,7 @@ class HistoryConversion(unittest.TestCase):
         with closing(sqlite3.connect(self.source)) as db:
             db.execute('DROP TABLE work_run_state')
             db.execute('DROP TABLE work_run_history')
+            db.execute('DROP TABLE work_objective_revision')  # Job 015: schema 11 only
             db.execute("UPDATE meta SET value='9' WHERE key='schema_version'")
             db.commit()
         with JobStore.open(str(self.jobs), authority_uuid=self.uuid, incarnation='fixture', clock=lambda: fixtures.NOW) as jobs:
@@ -90,6 +91,8 @@ class HistoryConversion(unittest.TestCase):
             new_rows, _ = preservation._contents(new)
             self.assertEqual(old_rows, {key: value for key, value in new_rows.items()
                                       if key not in ('admission_permits', 'work_run_history', 'work_run_state')})
+        # Job 015: the converted schema-10 store then takes upgrade-runtime's in-place step.
+        Authority.upgrade_store_in_place(str(self.target), expected_authority_uuid=self.uuid)
         with Authority.open(str(self.target)) as authority:
             self.assertEqual(authority.reserve_work_job(self.owner, **self.operands), self.receipt)
             runs = authority.job_runs(self.work)
@@ -108,6 +111,8 @@ class HistoryConversion(unittest.TestCase):
             new_rows, _ = preservation._contents(new)
             self.assertEqual(old_rows, {k:v for k,v in new_rows.items() if k not in ('work_run_history','work_run_state')})
             self.assertEqual(list(old.execute('SELECT work_id FROM work')), list(new.execute('SELECT work_id FROM work')))
+        # Job 015: the converted schema-10 store then takes upgrade-runtime's in-place step.
+        Authority.upgrade_store_in_place(str(self.target), expected_authority_uuid=self.uuid)
         with Authority.open(str(self.target)) as authority:
             self.assertEqual(authority.reserve_work_job(self.owner, **self.operands), self.receipt)
             history = authority.job_runs(self.work)

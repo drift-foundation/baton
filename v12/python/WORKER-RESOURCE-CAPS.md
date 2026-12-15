@@ -75,8 +75,10 @@ Omitting them produces the same new defaults. For a higher-ceiling worker use,
 for example, `--cpu-millis 4000 --memory-bytes 8589934592`; a template must still
 request more than the 2 CPU / 4 GiB defaults to use that allowance. Compose to a
 fresh `--into` file, inspect `worker.deployment.resource_bounds` and its changed
-`profile_digest`, then use the existing `pool add-worker --deployment PATH
---worker FILE` operation (or the compose command's explicit `--admit`). Use a
+`profile_digest`, then add it with `pool add-worker W --instance I --request-id O
+--worker FILE` (04S: install document and bootstrap repeat; W is the document's
+worker_id), or admit it into `deployment.json` alone with the compose command's
+explicit `--admit`. Use a
 new worker identity/participant according to the pool's ordinary identity rules;
 adding a worker is not permission to overwrite an existing worker.
 

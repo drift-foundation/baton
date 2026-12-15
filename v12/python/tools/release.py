@@ -77,6 +77,9 @@ BROKER_SOURCE = ("v12/python/tools/broker_contract.py", "BROKER_CONTRACT_VERSION
 # are migrated in place when the new runtime opens them.
 CONVERTERS = {"authority_store": "tools.authority_conversion (authority-store)",
               "job_store": "tools.job_store_conversion (job-store)"}
+# Job 015: store steps the NEW runtime's `instance upgrade-runtime` performs
+# in place, so `just deploy` runs them with no separate conversion.
+IN_PLACE_STEPS = {"authority_store": ((10, 11),)}
 WORKER_IMAGES = (("codex", "worker/Dockerfile.codex"), ("claude", "worker/Dockerfile.claude"))
 # 04T: what a release archive carries beside the runtime. `pool install-images`
 # builds WORKER_CONTEXT; INSTALL.md is the commit's own installation guide.
@@ -921,10 +924,13 @@ def compatibility(stores, serves):
         wanted = (serves or {}).get(store)
         if version is None or wanted is None:
             continue
+        steps = [(one, one + 1) for one in range(min(version, wanted), max(version, wanted))]
+        in_place = bool(steps) and all(step in IN_PLACE_STEPS.get(store, ()) for step in steps)
         if version > wanted:
             older.append("%s is at schema %d, written by a newer runtime's %s, and this build serves %d" % (
-                store, version, CONVERTERS.get(store, "in-place migration"), wanted))
-        elif version < wanted and store in CONVERTERS:
+                store, version, "in-place upgrade-runtime step" if in_place or store not in CONVERTERS
+                else CONVERTERS[store], wanted))
+        elif version < wanted and store in CONVERTERS and not in_place:
             converts.append("%s %d -> %d by %s" % (store, version, wanted, CONVERTERS[store]))
     if older:
         return "too-old", "; ".join(older)

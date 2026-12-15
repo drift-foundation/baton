@@ -468,12 +468,50 @@ MUST be preserved. Implementation and independent review receive that Job and
 project; nomination MUST NOT generate a replacement Job. Direct ordinary
 creation retains its existing behavior and historical receipts.
 
+Owner decision 2026-12-15 (Job 015) supersedes "immutable objective revision"
+above and "immutable objective revision 1" in the capture approval: an
+authenticated installed owner MAY revise the title (display name) and objective
+of a parked Job that has no nominated Run. Each revision is a new append-only
+Authority record numbered from 2; the capture receipt and every earlier
+revision keep their bytes and stay readable as history, which `job status`
+shows. Every reader (status, TUI, viewer, nomination) sees the current
+revision. Nomination binds the revision current at reservation, and its
+receipt names that revision; it no longer requires revision 1. A revision
+replays on its request id like capture. The same id with different text
+refuses. A revision refuses on a closed or archived Job, and on a Job with a
+nominated Run (that Run executes the bound revision); each refusal names the
+fix (`job create` a successor and close the old Job). Nothing else in this
+section changes: Job, project, team and labels stay as captured.
+
+Owner rulings 2026-12-15 (Job 015 review), refining the decision above:
+
+- Revise only while parked. Once a Run is nominated the Job's text is the
+  text that Run executes; a revision refuses and names both exits: redirect
+  that Run with an owner ruling (`run thread ruling R`), or create a successor
+  Job (`job create`) and close this one (`job close J`).
+- A schedule request composed before a revision is refused at reservation and
+  stays refused on exact retry, because its request identity is bound to the
+  older text. The refusal says to re-read the Job (`job status J`) and retry
+  `job schedule J` with a NEW request id. Such a refusal leaves no Run and no
+  pending creation behind: the Run store records the request as refused, and
+  its Run id stays spent (an inert reservation nothing resumes), as for every
+  refusal at the Authority binding.
+- Rollback is refused, not silent. The Authority store schema moves from 10 to
+  11 with the revision table, so a runtime older than Job 015, which would read
+  only the capture and nominate revision-1 text, cannot open the store; `just
+  deploy` refuses such a target as too old for the store and names a version
+  that serves it. Forward, 10 -> 11 is additive and is performed in place by the
+  new runtime's `instance upgrade-runtime` (which `just deploy` runs) in one
+  write transaction after its stopped-and-settled checks and durable intent; a
+  rerun finishes an interrupted upgrade. Until then the new runtime reads a
+  schema-10 store read-only and refuses to write it, naming the upgrade.
+
 Owner decision 2026-12-04 supersedes optional nomination pins: the caller MUST
 supply a full exact Git commit at nomination. Omitted, unresolved, unavailable
 commits and moving references MUST refuse before Run creation or Job reservation.
 Verify the commit in the registered project source, expose it in the owner receipt,
 and bind the identical commit in the task and worker checkout. Parked Job remains
-revision-free. Exact retries replay the original Run; changing the commit under
+free of a commit pin. Exact retries replay the original Run; changing the commit under
 the same request identity refuses. Successive nominations MAY select different
 commits without instance restart or reconfiguration; existing Run pins remain
 unchanged. The installed default and HEAD MUST NOT supply a nomination pin.
@@ -1484,6 +1522,33 @@ The operation never mutates the target repository or performs merge automation.
 One final disposition, owner authentication and byte-identical replay after restart
 continue to apply.
 
+Job 04D acceptance (batched owner integration): one owner commit
+may land several reviewed candidates at once. The advanced Git proof is per
+reviewed path: every path the accepted candidate touched must end in the
+candidate's reviewed result — its exact bytes, the strict reconstruction over
+intervening parent history above, or a provable three-way merge of the reviewed
+delta with other content the same commit carries on that path (each reviewed
+change with its uniquely located unchanged context, exactly once, consistent
+with the candidate/target alignment; removing and replaying the reviewed edits
+MUST reproduce the target bytes exactly). Other paths the commit changes are
+permitted; the receipt lists them as other content next to the merged reviewed
+paths. A lost or altered reviewed change — a dropped or re-added reviewed file,
+a drifted mode, an altered hunk, an unprovable merge — MUST refuse, naming the
+path and a runnable fix. The 2026-12-01 strictness is otherwise unchanged: a
+reviewed path whose target-parent content differs from the reviewed base accepts
+only the exact reconstruction, never a same-commit merge.
+
+Job 04D acceptance, round 2 (host review 2026-12-15, the d97dca02c batch
+shape): when every reviewed edit on a path is a pure insertion, other lines
+the commit inserted between a reviewed block and its anchoring context are
+accepted when ALL hold: every base line survives, in order; each reviewed
+block occurs exactly once, contiguously, after its preceding base lines and
+before its following ones, in the reviewed order; and removing the reviewed
+blocks leaves only additions over base. A split, reordered or duplicated
+reviewed block, or a removed base line, refuses naming the path, the reason
+and the fix. A path with any reviewed replacement or deletion keeps the strict
+located-context proof.
+
 ### Job satisfied elsewhere — owner selection D-g (2026-12-08)
 
 An authorized owner may close a Job whose objective was delivered elsewhere
@@ -2133,6 +2198,13 @@ unsupported required capabilities refuse; do not optimistically downgrade or
 reinterpret data under another contract. Discovery proposals enter trusted intake,
 not direct authority mutation by the worker.
 
+**SEC-6.** (owner approval 2026-12-15, Job 04S.) An instance's credential-source
+registry has exactly one writer, `account add` / `account remove`, which proves
+the whole amended document with the registry's own validator before an atomic
+`0600` publish, and names only paths, modes and public endpoint identities.
+No `account` command prints, copies or persists credential contents; timing,
+custody and login go through the existing broker, custody and login owners.
+
 ## 14. Limits, clocks and resource accounting
 
 **LIM-1.** Per-Run provider-turn and verification-command timeouts are distinct
@@ -2696,6 +2768,16 @@ router takes it.
 | `catalog list-projects`, `catalog list-teams`, `catalog show-project` | Project/team catalog; Authority, project UUID for show | Same names and IDs |
 | `catalog register-team`, `catalog register-project`, `catalog rename-project` | Team/project registration or rename; UUID and O | Same names and owner authorization |
 | `identity`, `--version`, `--help` (including delegated help) | Build/parser metadata; no item ID | Same names; target vocabulary and ID types in every help surface |
+| Source recipe `just broker-accounts status` (retired, 04S) | Broker accounts of the instance's broker root; I | `account list --instance I`; read-only |
+| Source recipe `just provider-checks` (timing mode; retired, 04S) | The instance's registered sources; I, optional accounts | `account check --instance I`; read-only: broker contract, custody guard, timing; nonzero names each fix |
+| Hand-written registry entry and `mkdir` of the account (04S) | One account in the instance credential registry; ACCOUNT, I and O | `account add ACCOUNT --instance I --request-id O`; logs in only when the broker root lacks the account or it needs login |
+| Source recipe `just broker-accounts login` (retired, 04S) | Interactive provider login of one broker account; ACCOUNT and I, no O (owner 2026-12-15: an interactive login is not replayed) | `account login ACCOUNT --instance I` |
+| Source recipe `just broker-accounts refresh` (retired, 04S) | Threshold refresh of the instance's accounts; I, optional accounts and O | `account refresh --instance I --request-id O` |
+| Hand edit of the registry (04S) | One registry entry; ACCOUNT, I and O | `account remove ACCOUNT --instance I --request-id O`; refused while a configured worker maps the account; the broker root is untouched |
+| `pool add-worker --deployment D --worker W` (04S S4; the deployment.json-only admit is `pool compose-worker --admit`) | Pool growth through install-inputs and the bootstrap repeat; worker ID W, I and O | `pool add-worker W --instance I --request-id O` with the S3 defaults (`--role`, `--account`, and for the first worker `--images DIR`, `--network`, `--workspace-group`, `--verification`), or `--worker DOC` for a precomposed document; a stopped instance only |
+| Manual install-inputs edit and bootstrap repeat (STACK.md, 04S S4) | Pool shrink; worker ID W, I and O | `pool remove-worker W --instance I --request-id O`; refused while a live Run pins the worker |
+| `pool check --inputs PATH` (04S S4 adds the instance form) | Pool-change preflight and readiness; I | `pool check --instance I`; read-only: today's faults plus readiness (an implementation and a review worker, distinct participants, every mapped account registered and not needing login) |
+| (none; 04S decision 8) | Minimal valid install-inputs document | `instance bootstrap --example-inputs` |
 
 Command and flag backward compatibility is **not required** (owner 2026-12-09).
 Remove old verbs/flags when the corresponding target ships; do not preserve a
@@ -2722,6 +2804,90 @@ those scripts were changed or silently leave them invoking removed flags.
 Source-only build, test, qualification and worker-internal Python modules are
 not additional public command aliases; retain their contracts and update any
 calls into the installed dispatcher in the CLI slice.
+
+### Release onboarding — owner approval 2026-12-15 (Job 04S)
+
+The owner approved the 04S proposal on 2026-12-15 with all eight
+recommendations except the second, which the owner replaced: the 035 rule
+stands, so `--request-id O` is on every acting command (`account add`,
+`account remove`, `account refresh`, `pool add-worker`, `pool remove-worker`),
+with the same replay and conflict behaviour as every other O; only the
+interactive `account login` takes none. Goal: a team holding only a release
+tarball reaches a checked worker pool and its first scheduled Job with
+installed commands only, and every refusal names its fix.
+
+- **Accounts (S2).** The `account` noun serves the rows above. ACCOUNT is a
+  broker account directory name (`claude-*` or `codex-*`) and is the first
+  operand after the verb. The broker root is the one the instance registry
+  names (`broker_root`), else `--broker-root` on the first `account add`, else
+  `BATON_BROKER_ROOT`, else `~/.config/baton/broker`. The registry is the one
+  the instance's workers name, else `<destination>/config/credential-sources.json`.
+  `account add` and `account remove` are its only writers (SEC-6). A request's
+  receipt is kept under `<destination>/config/account-requests/`; it holds the
+  selection, exit code and printed lines, never credential material. The
+  source recipes `just broker-accounts` and `just provider-checks` are retired;
+  live checks of interactive homes stay source-only
+  (`python3 tools/provider_checks.py --live`).
+- **Installed refusals (S1).** A refusal reachable from the installed bundle
+  names the installed command line (the running executable when frozen), never
+  a source-only recipe. Frozen, `instance bootstrap --destination` installs the
+  running bundle when `--distro` is omitted, and refuses without
+  `--repository-source` or `--no-repositories`, because a bundle is no
+  repository.
+- **Pool (S3, S4).** `pool add-worker W` composes with defaults, each
+  overridable by its explicit operand: image reference, digest, CLI build and
+  verifier marker from the provider's entry of `DIR/worker-images.json`, the
+  record `pool install-images --state DIR` wrote on this machine (a release
+  copy beside the instance runtime must name the same worker-context and the
+  same CLI build and marker, else it refuses); registry and
+  `<provider>=operator-file:<ACCOUNT>` slot from the registered account;
+  participant `worker.<W>`; the instance-owned task document
+  `<destination>/config/task.json`, written once from the first worker's
+  `--verification`; the instance-owned record `config/pool-record/` (FINDING,
+  PLAN), written once and bound with root `baton-instance` (`--record` keeps
+  the repository binding for a development instance); `--images`, `--network`
+  and `--workspace-group` named for the first worker and remembered in
+  `config/pool.json`. A workspace group of 0 or the caller's primary group
+  refuses, naming `groupadd`. Only implementation and review workers are
+  composed this way; other roles use `pool compose-worker` and `--worker DOC`.
+  The worker is appended to install-inputs, held to `pool check`'s faults and
+  applied by the one-operand bootstrap repeat, which derives
+  `pool_generation`. Each worker is applied on its own (owner ruling below). A manager or publisher that
+  may be running refuses the change, naming `instance stop`. Receipts are kept
+  under `config/pool-requests/`. `instance bootstrap --example-inputs` prints
+  the minimal valid inputs document (an empty pool, naming `owner_participant`
+  so catalog registration and owner decisions authenticate).
+- **Owner rulings 2026-12-15 on the S3–S5 findings.**
+  1. *No role or worker count is required of a pool or of a subscription.*
+     "There shouldn't be any constraint on number or types of workers per
+     subscription. We may have a model that is good at coding only and only use
+     it for implementations, leaving reviewing to other workers." Supersedes the
+     rule that a non-empty pool must configure an implementation and a review
+     worker (bootstrap's `held` and the manager's configuration validator no
+     longer refuse it), and the staging of first workers that rule forced.
+     `pool add-worker` installs each worker on its own; `pool remove-worker` may
+     leave a role unserved. `pool check --instance` reports it as readiness
+     ("no review worker: Runs cannot complete review"), beside distinct
+     participants and registered, logged-in accounts. A worker a live Run pins
+     cannot be removed, so no admitted Run is left without its role.
+     *Admission — implementation choice (04S), pending owner confirmation:* a
+     Job that owes a stage no worker serves is refused at creation
+     (`creation_ports.DeploymentDerivation`), before any effect, naming the
+     role and the `pool add-worker … --role <role>` line, rather than admitted
+     as a Run that waits naming the role. The Jobs an install document carries
+     are created by `instance bootstrap` directly, outside that port, so
+     bootstrap's `held` holds the same rule to them: it refuses a document
+     whose non-terminal `jobs` owe a stage no worker serves, naming the same
+     line. This constrains Jobs, never the pool. The 015 cutover must move
+     this check to `job schedule` / nomination, where a Job first owes its
+     stages to the pool.
+  2. *The declared base is derived.* When the inputs omit `line_declared_base`
+     or `canonical_target_id` and `--repository-source` is named, the
+     destination install records the source's HEAD commit (or the other named
+     member) and prints it (`base`); an explicit value wins, and a document whose
+     Jobs name their own bases derives nothing. A source with no HEAD commit is
+     said (`base not derived`, naming both members), not refused. A creation on an instance without a base
+     still refuses naming both members and the repeat that applies them.
 
 ## 16. Deployment and compatibility
 

@@ -838,3 +838,89 @@ class AdapterPolicyCutover(unittest.TestCase):
             self.upgrade()
         self.assertEqual(before, [Path(self.places[k]).read_bytes() for k in ("instance", "install_inputs", "deployment")])
         self.assertFalse((self.root / runtime_upgrade.INTENT).exists())
+
+
+def schema_10_store(path, authority_uuid):
+    """An rc.1-shaped (schema 10) Authority store holding one parked Work.
+
+    Written by this build and stepped back by removing exactly what schema 11
+    added; its shape is then checked against `SCHEMA_10`, so it is the store an
+    rc.1 runtime wrote, not an approximation of one.
+    """
+    import sqlite3
+    from contextlib import closing
+    from baton_v12.authority import Authority, schema
+    from baton_v12.authority.identity import V12
+    from baton_v12.job_manager import JobStore
+    with Authority.create(path, authority_uuid=authority_uuid) as authority:
+        authority.create_work(authority_uuid[:8] + "-W7", "impl", contract=V12, phase="parked", operation_id="held-work")
+    with closing(sqlite3.connect(path, isolation_level=None)) as connection:
+        connection.execute("DROP TABLE work_objective_revision")
+        connection.execute("UPDATE meta SET value='10' WHERE key='schema_version'")
+    with closing(sqlite3.connect(path)) as connection, closing(sqlite3.connect(":memory:")) as model:
+        connection.row_factory = model.row_factory = sqlite3.Row
+        model.executescript(schema.SCHEMA_10)
+        assert JobStore._schema_shape(connection) == JobStore._schema_shape(model), "not the schema-10 shape"
+    return authority_uuid[:8] + "-W7"
+
+
+class TheAuthorityStepsFromTenToElevenInPlace(Fixture):
+    """Job 015 (owner ruling 2026-12-15 (b)): the forward path migrates 10 -> 11."""
+
+    def setUp(self):
+        super().setUp()
+        self.authority_uuid = instance.read(self.places["instance"])["authority_uuid"]
+        self.work = schema_10_store(self.places["authority_store"], self.authority_uuid)
+
+    def version(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(Path(self.places["authority_store"]).as_uri() + "?mode=ro", uri=True)) as connection:
+            return connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
+
+    def test_an_rc1_store_is_read_refused_for_writing_and_stepped_once_by_the_upgrade(self):
+        from baton_v12.authority import Authority, Refusal
+        with Authority.open_readonly(self.places["authority_store"], expected_authority_uuid=self.authority_uuid) as authority:
+            self.assertEqual(authority.project_work(self.work)["phase"], "parked")
+            self.assertEqual(authority.work_objective_history(self.work), [])
+        with self.assertRaisesRegex(Refusal, "schema '10'.*instance upgrade-runtime"):
+            Authority.open(self.places["authority_store"], expected_authority_uuid=self.authority_uuid)
+        self.assertEqual(self.version(), "10")
+        code, said_out = self.upgrade()
+        self.assertEqual(code, 0, said_out)
+        self.assertIn("migrated   authority store schema 10 -> 11 in place", said_out)
+        self.assertEqual(self.version(), "11")
+        with Authority.open(self.places["authority_store"], expected_authority_uuid=self.authority_uuid) as authority:
+            self.assertEqual(authority.project_work(self.work)["phase"], "parked")
+        self.assertIsNone(Authority.upgrade_store_in_place(self.places["authority_store"],
+                                                           expected_authority_uuid=self.authority_uuid))
+
+    def test_an_interrupted_upgrade_keeps_the_step_and_the_rerun_finishes_without_repeating_it(self):
+        def failing(source, target):
+            raise OSError("interrupted before the swap")
+        with mock.patch.object(os, "rename", failing), self.assertRaises(OSError):
+            self.upgrade()
+        # Stepped under the intent, the old runtime still installed: an rc.1
+        # runtime now refuses this store, so the rerun is the way on.
+        self.assertEqual(self.version(), "11")
+        self.assertTrue((Path(self.destination) / runtime_upgrade.INTENT).exists())
+        self.assertEqual(instance.manifest(self.places["distro"])["digest"], self.old["digest"])
+        code, said_out = self.upgrade()
+        self.assertEqual(code, 0, said_out)
+        self.assertIn("resuming", said_out)
+        self.assertNotIn("migrated", said_out)
+        self.assertEqual(instance.manifest(self.places["distro"])["digest"], self.new["digest"])
+
+    def test_a_refused_upgrade_leaves_the_rc1_store_at_ten(self):
+        self.assertIn("not settled", self.refused(reader=lambda _s: document(stage("implementation", "running", runtime="running"))))
+        self.assertEqual(self.version(), "10")
+
+    def test_a_store_from_a_newer_runtime_is_refused_as_too_old_naming_the_fix(self):
+        import sqlite3
+        from contextlib import closing
+        from baton_v12.authority import Authority, Refusal, schema
+        with closing(sqlite3.connect(self.places["authority_store"], isolation_level=None)) as connection:
+            connection.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(schema.SCHEMA_VERSION + 1),))
+        for opening in (Authority.open, Authority.open_readonly, Authority.upgrade_store_in_place):
+            with self.subTest(opening=opening.__name__), self.assertRaisesRegex(Refusal, "too old for this store.*just deploy"):
+                opening(self.places["authority_store"], expected_authority_uuid=self.authority_uuid)

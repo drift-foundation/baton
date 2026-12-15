@@ -125,6 +125,12 @@ has immutable capture text; correcting metadata/objective via a revision API is
 an explicit owner choice below. Ordinary label changes remain independent and
 neither change project nor nominate Work; start does not relabel existing Work.
 
+Owner decision 2026-12-15 (Job 015) makes that choice: title and objective of a
+parked, unnominated Job are revisable through append-only Authority revisions;
+nomination binds the current revision and every earlier text stays readable.
+DESIGN's "Parked Job nomination" section holds the rule; this plan's
+immutable-capture wording above and in choice 1 below is superseded by it.
+
 ## 4. CLI, selection and permission
 
 Proposed syntax only; none of these additions is claimed available today

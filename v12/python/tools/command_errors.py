@@ -54,6 +54,18 @@ REQUEST_ID_HELP = ("a fresh UUID you generate; the same id with the same argumen
 RETIRED_REQUEST_OPERANDS = ("--operation", "--operation-id", "--request")
 
 
+def installed_line(words):
+    """04S: the installed command line a refusal names as its fix.
+
+    Frozen, the running bundle's own executable, so a release user holding no
+    checkout can run it as printed; from source, the installed command's name.
+    Placeholder words such as `<inputs.json>` are kept as written."""
+    import shlex
+    from tools import stack_command
+    command = shlex.quote(sys.executable) if stack_command.frozen() else "baton-v12-stack"
+    return " ".join([command, *words])
+
+
 class _RetiredOperand(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         parser.error("renamed: `" + option_string + "` is now `" + REQUEST_ID + "`; use `" + REQUEST_ID + " "

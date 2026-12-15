@@ -73,6 +73,8 @@ class ADeployReplacesTheRuntime(DeployFixture):
         self.assertEqual(release_label.stated(release_label.read(place.parent / "distro")), VERSION)
         self.assertEqual(installed["channel"] if "channel" in installed else "dev", "dev")
         self.assertIn("deployed " + VERSION, self.stream.getvalue())
+        # Job 015: upgrade-runtime took the Authority's in-place step.
+        self.assertEqual(self.run.stepped, [instance.layout(str(place.parent))["authority_store"]])
         # The stores are untouched and the retired runtime is kept.
         self.assertTrue(any(p.name.startswith("distro.retired-") for p in place.parent.iterdir()))
 
@@ -152,6 +154,24 @@ class ADeployRefusesBeforeStopping(DeployFixture):
         said = self.refused(place, VERSION)
         self.assertIn("tools.authority_conversion", said)
         self.assertIn("upgrade --instance " + str(place) + " --distro <dir>/distro", said)
+
+    def test_a_runtime_older_than_job_015_is_refused_for_a_schema_11_authority(self):
+        # Owner ruling 2026-12-15 (b): rolling back to a runtime that serves
+        # Authority 10 would nominate revision-1 text; it is refused, naming
+        # a deploy that serves the store.
+        place = self.instance(schemas=dict(release_fixture.SCHEMAS, authority_store=11))
+        said = self.refused(place, VERSION)
+        self.assertIn("authority_store is at schema 11", said)
+        self.assertIn("in-place upgrade-runtime step", said)
+        self.assertIn("no converter goes back", said)
+        self.assertIn("just build <sha> && just deploy", said)
+
+    def test_authority_10_to_11_needs_no_separate_conversion(self):
+        # Forward, `upgrade-runtime` steps it in place, so deploy proceeds.
+        serves = dict(release_fixture.SCHEMAS, authority_store=11)
+        self.assertEqual(release.compatibility(dict(release_fixture.SCHEMAS), serves), ("ok", ""))
+        self.assertEqual(release.compatibility(dict(release_fixture.SCHEMAS, authority_store=9), serves)[0], "converts")
+        self.assertEqual(release.compatibility(dict(release_fixture.SCHEMAS, authority_store=11), release_fixture.SCHEMAS)[0], "too-old")
 
     def test_an_unknown_target_names_just_releases(self):
         place = self.instance()

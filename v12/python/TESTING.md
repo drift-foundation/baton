@@ -125,7 +125,7 @@ only `just test-group NAME` runs it. `test-all`, and therefore the release gate
 | `manager-engine` | the serial Docker engine gates (builds images, starts containers) |
 | `scans` | the whole-universe inventories: boundary_inventory, dependencies, contracts_inventory, text_sweep, source_boundary |
 | `tools-pure` | `tests/tools` except `tools-packaged`, the two dogfood engine gates (which are in `manager-engine`) and `verifier-qualification` |
-| `tools-packaged` | test_packaging, test_packaged_creation, test_packaged_conversion, test_packaged_worker_images: examine a BUILT bundle |
+| `tools-packaged` | test_packaging, test_packaged_creation, test_packaged_conversion, test_packaged_worker_images, test_packaged_release_commands, test_release_onboarding: examine a BUILT bundle |
 | `supervised` | test_runtime_deadline_engine, run only through its reviewed supervisor |
 | `verifier-qualification` | SELECTED-ONLY (owner ruling 2026-12-15): `tests.tools.test_python_verifier_engine`, the real Docker scratch qualification of an operator-built verifier image; needs `BATON_PROFILE_VERIFIER_IMAGE`, `BATON_PROFILE_DOCKER_SOCKET` and a noexec `BATON_PROFILE_NOEXEC_ROOT`, and fails rather than skips without them |
 
@@ -1407,5 +1407,12 @@ commit carries the real recipes with a synthetic wheel lock
 `tests.tools.test_packaged_worker_images` (`tools-packaged` only, parallel
 registry) unpacks a release-shaped tarball around the BUILT bundle and runs the
 unpacked `pool install-images` with a SIMULATED engine script on PATH, then reads
-the record back; `just test-packaging` runs it. None of these use Docker, a
+the record back; `just test-packaging` runs it. `tests.tools.test_release_onboarding`
+(04S S5, `tools-packaged` only) continues from the same tarball through installed
+commands only: `pool install-images`, `instance bootstrap --example-inputs`, an
+install without `--distro`, `account add` with a fake `claude` login CLI on PATH,
+two `pool add-worker` calls, `pool check --instance`, catalog registration and
+`job create --schedule` on the stopped instance, against a disposable git project.
+`tests.tools.test_pool_apply` (`tools-pure`) covers the pool verbs in process on a
+really installed instance with a recorded stand-in `git`. None of these use Docker, a
 network or a provider; a real image build remains a host step.

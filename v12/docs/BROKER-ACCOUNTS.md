@@ -1,9 +1,27 @@
 # Broker accounts
 
-`just broker-accounts SUBCOMMAND [ACCOUNT...]` (or
-`python3 v12/python/tools/broker_accounts.py ...`) operates the credential
-broker's dedicated account sources (Job 03B). It is safe to rerun at any time:
-with every account healthy, each subcommand changes nothing and says so.
+The installed `account` noun (Job 04S, owner approval 2026-12-15) operates the
+credential broker's dedicated account sources (Job 03B) for one instance. It is
+safe to rerun at any time: with every account healthy, each verb changes nothing
+and says so. No output carries credential contents.
+
+| Command | Does |
+| --- | --- |
+| `baton-v12-stack account list --instance I` | Every account in the instance's broker root: timing, needs-login, registered here. Read-only. |
+| `baton-v12-stack account check --instance I` | Contract, custody guard and timing of the instance's registered accounts; exit 1 names each fix. Read-only. |
+| `baton-v12-stack account add ACCOUNT --instance I --request-id O` | Logs the account in only when the root lacks it or it needs login, then registers it (the registry's one writer). |
+| `baton-v12-stack account login ACCOUNT --instance I` | The `login` subcommand below, for one account; `--force` re-logs a healthy one. No `--request-id`. |
+| `baton-v12-stack account refresh --instance I --request-id O` | The `refresh` subcommand below, for the instance's registered accounts. |
+| `baton-v12-stack account remove ACCOUNT --instance I --request-id O` | Drops the registry entry; refused while a worker delivers the account; the root is untouched. |
+
+`--request-id O` is a fresh UUID you generate: the same id with the same
+arguments prints the original result and changes nothing, the same id with
+other arguments refuses, and a refused request keeps no receipt (receipts live
+under `<destination>/config/account-requests/`). The source recipes
+`just broker-accounts` and `just provider-checks` are retired and name these
+commands. `python3 v12/python/tools/broker_accounts.py` remains a source-only
+tool operating on a root rather than an instance; its subcommands are described
+below.
 
 ## Root and accounts
 
@@ -22,7 +40,9 @@ contract is refused (exit 2) and nothing in it is touched; `refresh` and `login`
 also refuse (exit 1) while a second copy exists.
 
 An instance names its root in its credential-source registry
-(`<instance>/config/credential-sources.json`, `baton.user-credential-sources/1`):
+(`baton.user-credential-sources/1`): the registry its workers name, else
+`<destination>/config/credential-sources.json`. `account add` writes it (0600,
+atomic, proved whole before it is published); do not hand-edit it:
 
 ```json
 {"schema": "baton.user-credential-sources/1",
@@ -35,7 +55,7 @@ An instance names its root in its credential-source registry
 With `broker_root` named, every brokered source must be exactly
 `<broker_root>/<claude-*|codex-*>/<provider file>`; otherwise delivery and
 `bootstrap` preflight refuse. A registry written before 049 may omit it, but its
-brokered sources must still share one root. `just provider-checks` prints the
+brokered sources must still share one root. `account check` prints the
 root and where it came from ([Provider checks](PROVIDER-CHECKS.md)).
 
 ## Subcommands
@@ -83,10 +103,12 @@ contains a token value.
 Example:
 
 ```sh
-BATON_BROKER_ROOT=~/.config/baton/broker-b just broker-accounts status
-just broker-accounts refresh
-just broker-accounts login claude-main
-just broker-accounts login --force codex-team
+S=~/baton-instances/<ts>/instance/distro/baton-v12-stack
+I=~/baton-instances/<ts>/instance/instance.json
+"$S" account list --instance "$I"
+"$S" account refresh --instance "$I" --request-id "$(uuidgen)"
+"$S" account login claude-main --instance "$I"
+"$S" account login codex-team --instance "$I" --force
 ```
 
 ## The broker root contract
@@ -133,7 +155,7 @@ Rules every release follows:
 1. A release implementing contract `N` uses a root whose `compatible_with` ≤ `N`,
    whatever its `version`; so releases with contracts 1 and 2 share one root.
 2. A root whose `compatible_with` > `N` is a **newer, incompatible contract**:
-   delivery, `broker-accounts` and `provider-checks` refuse, before the source is
+   delivery and the `account` verbs refuse, before the source is
    opened, with the fix: upgrade that instance to a release whose broker contract
    is at least `compatible_with` (`just releases`, then
    `just deploy <instance> <version>`). The refusing release never writes the
@@ -152,15 +174,16 @@ Rules every release follows:
 
 Subscription refresh tokens rotate on every refresh, so a second copy of an
 account's login is a second refresher, and either side's first refresh logs the
-other out. `broker-accounts` (every subcommand) and `provider-checks` run the
+other out. Every `account` verb runs the
 guard (`v12/python/tools/broker_custody.py`) and name each copy with its path and
 fix. It reads only these **known locations** and never crawls a home directory:
 
 - The instances root `~/baton-instances` (`BATON_INSTANCES_ROOT` overrides it):
   its immediate, non-symlink subdirectories `I`, plus an instance named with
-  `--instance`.
+  `--instance` (its destination and the destination's parent).
 - Registries: every `credential_sources` named by a worker of
-  `I/instance/deployment.json`, and `I/config/credential-sources.json`.
+  `I/instance/deployment.json` (or, for a destination holding its deployment
+  directly, `I/deployment.json`), and `I/config/credential-sources.json`.
 - Loose copies: `I/config/{auth.json,.credentials.json}` and
   `I/config/*/{auth.json,.credentials.json}`.
 - Worker homes named by those workers: `<credential_home>/credentials/*/*` and
@@ -174,8 +197,9 @@ Faults:
   `in <registry> set "broker_root": "<root>" and "path": "<root>/<account>/<file>", then rm -- <copy>`.
   A registry naming a refresh-capable login as a plain (unbrokered) source is
   also a second refresher. Fix:
-  `just broker-accounts --root <root> login <account>`, make the entry brokered
-  at that path, then `rm -- <copy>`.
+  remove that entry from the registry and `rm -- <copy>`, then
+  `baton-v12-stack account add <account> --instance <instance.json> --request-id <new-uuid>`,
+  which logs it in under the root and registers it brokered.
 - **copy**: a file in a loose-copy or worker-home location that carries a
   non-empty refresh token. Fix: `rm -- <copy>`; for a worker-home copy,
   `after the attempt has ended, rm -- <copy>`. A credential slot copy also says
@@ -194,26 +218,26 @@ For another team's instance beside ours, same Unix user, same broker root and
 accounts (see also the v12 README, "A second instance on the same machine").
 
 1. **Check the root first.** From our instance:
-   `just broker-accounts check` and `just broker-accounts status`. Both must
-   show `broker contract: ...` (not REFUSED), no `CUSTODY` line and no account
+   `baton-v12-stack account check --instance <our instance.json>` must show
+   `broker contract: ...` (not REFUSED), no `CUSTODY` line and no account
    needing login.
 2. **Install.** Unpack the release and run its `bootstrap` with
    `--destination ~/baton-instances/<team>-<ts>`. Cap the worker pool so both
    instances' combined concurrency fits the four accounts.
-3. **Point it at the shared root.** Write
-   `~/baton-instances/<team>-<ts>/config/credential-sources.json` (0600) with
-   `"broker_root": "<our root, absolute>"` and brokered entries whose `path` is
-   `<root>/<account>/<file>` of the existing accounts, with the same `format`,
-   `token_endpoint` and `client_id` as ours. Do not copy any `auth.json` or
-   `.credentials.json` anywhere, and do not create a second root.
+3. **Point it at the shared root.** For each shared account run
+   `baton-v12-stack account add <account> --instance <team instance.json> --request-id <new-uuid>`
+   (add `--broker-root <our root>` on the first one when the root is not the
+   default). It registers the existing login without logging in again. Do not
+   copy any `auth.json` or `.credentials.json` anywhere, and do not create a
+   second root.
 4. **Check it.**
-   `BATON_INSTANCE=~/baton-instances/<team>-<ts>/instance/instance.json just provider-checks`
-   must print `broker root: <our root> (named by ...)`, the same sources as ours,
-   a non-refused contract and no `CUSTODY` line. Run `just broker-accounts check`
-   again; it now also scans the new instance.
+   `baton-v12-stack account check --instance <team instance.json>` must print
+   `broker root: <our root>`, the same accounts as ours, a non-refused contract
+   and no `CUSTODY` line. Run it for our instance again; it now also scans the
+   new instance.
 5. **Operate.** The team names its instance explicitly on every command
    (`--instance .../instance.json`); `current` stays ours. Neither instance ever
-   runs `claude auth login` or `codex login` outside `just broker-accounts login`.
+   runs `claude auth login` or `codex login` outside `account add` / `account login`.
 6. **Upgrades.** Either instance may run any release whose broker contract is
    compatible with the root. A release that refuses the root's contract names the
    release to deploy instead; never edit or delete `broker-contract.json` to get

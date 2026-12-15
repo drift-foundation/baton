@@ -109,8 +109,13 @@ def refresh_capable(path):
 
 
 def _deployment_of(instance_dir):
-    document = _json(os.path.join(instance_dir, "instance", "deployment.json"))
-    return document if type(document) is dict else None
+    # 04S: a release team's destination holds its deployment directly
+    # (`I/deployment.json`); an installation under `I/instance/` is read first.
+    for place in (os.path.join(instance_dir, "instance", "deployment.json"), os.path.join(instance_dir, "deployment.json")):
+        document = _json(place)
+        if type(document) is dict:
+            return document
+    return None
 
 
 def _workers(deployment):
@@ -247,9 +252,9 @@ def custody_faults(root, *, instances=None, extra_instances=()):
                     faults.append(Fault(path, "second root",
                                         f"registry {registry} names a refresh-capable {identity[0]} login as a "
                                         f"plain source, so its workers can refresh it",
-                                        f"just broker-accounts --root {root} login {account}; then make the {registry} "
-                                        f"entry brokered at {os.path.join(root, account, os.path.basename(path))} and "
-                                        f"rm -- {path}"))
+                                        f"remove that entry from {registry} and rm -- {path}; then "
+                                        f"`baton-v12-stack account add {account} --instance <instance.json> "
+                                        f"--request-id <new-uuid>` logs it in under {root} and registers it brokered"))
         for candidate in candidates:
             real = os.path.realpath(candidate)
             if real.startswith(root.rstrip("/") + "/") or real in seen:

@@ -34,17 +34,19 @@ promote timestamp:
 	mv -Tf -- "$tmp/current" "$root/current"
 	printf '%s -> %s\n' "$root/current" "$stamp"
 
-# Check saved login and one live request for every user-configured provider account.
-provider-checks $PROVIDER_CHECKS_CONFIG="":
+# Retired (04S, owner 2026-12-15): provider accounts are the installed `account` noun.
+provider-checks *ARGS:
 	#!/usr/bin/env bash
-	set -euo pipefail
-	exec python3 "{{justfile_directory()}}/python/tools/provider_checks.py"
+	echo "retired: use \`baton-v12-stack account check --instance <instance.json>\` (from source: python3 -m tools.stack_command account check ...);" >&2
+	echo "  live checks of interactive homes stay source-only: python3 python/tools/provider_checks.py --live" >&2
+	exit 2
 
-# Broker account sources: status | refresh | login [ACCOUNT...]; root from BATON_BROKER_ROOT or --root.
-broker-accounts +ARGS:
+# Retired (04S, owner 2026-12-15): provider accounts are the installed `account` noun.
+broker-accounts *ARGS:
 	#!/usr/bin/env bash
-	set -euo pipefail
-	exec python3 "{{justfile_directory()}}/python/tools/broker_accounts.py" {{ARGS}}
+	echo "retired: use \`baton-v12-stack account list --instance <instance.json>\` (status), \`baton-v12-stack account login ACCOUNT --instance <instance.json>\`," >&2
+	echo "  \`baton-v12-stack account refresh --instance <instance.json> --request-id <new-uuid>\` and \`baton-v12-stack account check --instance <instance.json>\`" >&2
+	exit 2
 
 # Run every required test with accounting (all groups except selected-only ones such as
 # verifier-qualification); LOG defaults to disk-backed work/scratch/test-all/.
@@ -338,7 +340,9 @@ test-packaging:
 		timeout --kill-after=10s 900s \
 		"$PREPARED" -m unittest -v \
 		tests.tools.test_packaging tests.tools.test_packaged_creation \
-		tests.tools.test_packaged_worker_images
+		tests.tools.test_packaged_worker_images \
+		tests.tools.test_packaged_release_commands \
+		tests.tools.test_release_onboarding
 
 # Start the persistent scheduler and its snapshot publisher. Repeatable.
 #

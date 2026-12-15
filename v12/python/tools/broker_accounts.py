@@ -156,7 +156,7 @@ def recording_opener(account):
 def record_relogin(account):
     handle = os.open(account.relogin, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
-        os.write(handle, b"invalid_grant: re-login with `broker-accounts login`\n")
+        os.write(handle, b"invalid_grant: re-login with `baton-v12-stack account login <account> --instance <instance.json>`\n")
         os.fsync(handle)
     finally:
         os.close(handle)

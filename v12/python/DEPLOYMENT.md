@@ -497,6 +497,18 @@ preparation failure. The stage is
 `exceptional` and is not asked again, with the host left exactly as the
 recovery left it for an operator to look at.
 
+### Authority 10 to 11 is in place (Job 015)
+
+Schema 11 adds one table, the append-only Job title/objective revisions. There
+is no separate conversion: the new runtime's
+`NEW/baton-v12-stack instance upgrade-runtime --instance I --distro NEW`, which
+`just deploy` runs, moves a schema-10 Authority to 11 in one write transaction
+after its stopped-and-settled checks and its durable intent, and before the
+runtime swap; a rerun finishes an interrupted upgrade. A store converted from
+9 to 10 below takes the same step at step 7. There is no way back: a runtime
+older than Job 015 refuses a schema-11 store, and `just deploy` refuses such a
+target as older than the instance's stores, naming a version that serves them.
+
 ### Converting the stores forward (Authority 9 to 10, Job store 18 to 19)
 
 A build serves exactly one Authority and one Job store format and refuses an
@@ -1409,8 +1421,11 @@ credential. Install it once per instance:
    roots and registers the participant on the implementation route, where a
    recovery makes its fresh claim on the failed Run's Job. Naming the worker
    in the install document matters: a recovery's Run binding is prepared from
-   that document, and a worker admitted only with `pool add-worker` is not
-   carried across that preparation.
+   that document, and a worker admitted only into `deployment.json`
+   (`pool compose-worker --admit`) is not carried across that preparation.
+   `pool add-worker W --instance I --request-id O --worker <document>` (04S)
+   performs this step: it appends the document to the install document and
+   runs the repeat.
 
 A deployment configures at most one publication worker, under a participant no
 other worker uses. The installed worker names the Job it was installed

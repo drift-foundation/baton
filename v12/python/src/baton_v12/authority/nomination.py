@@ -52,8 +52,10 @@ def reserve_work_job(core, owner, *, capture, source, job_id, request_digest, ro
     if instance_id is not None:
         operands["instance_id"] = instance_id
     def act():
-        if work_capture(core, work_id) != capture:
-            raise Refusal('nomination requires the original capture receipt and objective revision')
+        current = work_capture(core, work_id)
+        if current != capture:
+            from .objective_revision import stale_nomination
+            raise Refusal(stale_nomination(capture, current))
         selected = select_project(core, owner, capture['project_uuid'], source)
         winner = work_selection(core, work_id)
         if winner is not None:

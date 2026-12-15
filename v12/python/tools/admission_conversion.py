@@ -27,7 +27,7 @@ def convert(source, destination, *, kind):
     model = sqlite3.connect(":memory:")
     model.row_factory = sqlite3.Row
     try:
-        model.executescript(schema.SCHEMA)
+        model.executescript(schema.SCHEMA_10)  # Job 015: the 7 -> 9 shapes predate schema 11
         # Keep the historical 7 -> 9 step usable on the S1 build. Run history
         # needs the separate 9 -> 10 converter and its retained Run-store proof.
         target_shape = {key: value for key, value in JobStore._schema_shape(model).items()
@@ -35,8 +35,8 @@ def convert(source, destination, *, kind):
         added = {"admission_permits"}
         source_shape = {key: value for key, value in target_shape.items() if key not in added}
         meta = dict(reading.execute("SELECT key,value FROM meta"))
-        if schema.SCHEMA_VERSION not in (9, 10) or meta.get("store_kind") != schema.STORE_KIND or meta.get("schema_version") != "7":
-            raise ValueError("conversion requires Authority format 7 and a format-9 or format-10 build")
+        if schema.SCHEMA_VERSION not in (9, 10, 11) or meta.get("store_kind") != schema.STORE_KIND or meta.get("schema_version") != "7":
+            raise ValueError("conversion requires Authority format 7 and a format-9, format-10 or format-11 build")
         if JobStore._schema_shape(reading) != source_shape or reading.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise ValueError("source Authority has an unsupported shape or failed integrity")
         original, _ = preservation._contents(reading)
@@ -47,7 +47,7 @@ def convert(source, destination, *, kind):
             reading.backup(written)
             written.execute("BEGIN IMMEDIATE")
             try:
-                for statement in schema.SCHEMA.split('CREATE TABLE IF NOT EXISTS meta')[0].split(';'):
+                for statement in schema.SCHEMA_10.split('CREATE TABLE IF NOT EXISTS meta')[0].split(';'):
                     if statement.strip():
                         written.execute(statement)
                 written.execute("UPDATE meta SET value='9' WHERE key='schema_version'")

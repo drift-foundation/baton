@@ -1,0 +1,560 @@
+"""04S S2 (owner approval 2026-12-15): the installed `account` noun.
+
+A team holding only a release bundle logs provider accounts into the shared
+credential broker, registers them with its instance and checks them, with
+installed commands only. Nothing here is a second owner of anything:
+
+  login           `broker_accounts.login_one` (empty private staging, the broker's
+                  shape check, install under the broker lock);
+  refresh         `broker_accounts.cmd_refresh` -> `credential_broker.access_only`;
+  timing          `provider_checks.token_times` / `render_token` (never a value);
+  custody         `broker_custody.custody_faults`;
+  contract        `credential_broker.check_contract`;
+  the registry    validated by `user_credentials.held_registry` and read through
+                  `user_credentials._proved_read`; `add` and `remove` are its ONE
+                  writer (DESIGN SEC-6): the amended document is proved whole,
+                  then published atomically 0600.
+
+No output, receipt or refusal carries credential contents: paths, modes,
+account names and the public endpoint identities only.
+
+`--request-id` (035): `add`, `remove` and `refresh` keep a receipt under
+`<destination>/config/account-requests/`, holding the selection, exit code and
+printed lines of a request that succeeded (exit 0). The same id with the same
+arguments prints that original result and changes nothing; the same id with
+different arguments refuses. A refused or unsuccessful request keeps no
+receipt, so its id may be retried once the named fix is made. The interactive
+`login` takes none (owner 2026-12-15).
+"""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+from types import SimpleNamespace
+
+from tools import command_errors
+
+PROG = "baton-v12-stack account"
+REGISTRY = "credential-sources.json"
+RECEIPTS = "account-requests"
+RECEIPT_SCHEMA = "baton.v12.account-request/1"
+NAME = re.compile(r"(?:claude|codex)-[A-Za-z0-9_.-]{1,57}", re.ASCII)
+VERBS = {
+    "list": "Every account in the instance's broker root: timing, needs-login and whether it is registered here.",
+    "check": "Read-only: broker contract, custody guard and timing of this instance's registered accounts.",
+    "add": "Register an account with this instance, logging it in first only when the broker needs it.",
+    "login": "Interactive provider login of one account that needs it (or --force); no --request-id.",
+    "refresh": "Refresh this instance's accounts whose access token would not outlive the delivery threshold.",
+    "remove": "Drop an account from this instance's registry; the broker root is untouched.",
+}
+
+
+class AccountRefusal(command_errors.CommandRefusal):
+    """An expected `account` precondition; the message names its fix."""
+
+
+def _line(*words):
+    return "`" + command_errors.installed_line(list(words)) + "`"
+
+
+def _fresh():
+    return "<new-uuid>"
+
+
+# -- the instance, its registry and its broker root ---------------------------
+
+
+class Context:
+    def __init__(self, selector_path, broker_root=None):
+        from tools import broker_custody, instance
+
+        self.selector = os.path.abspath(selector_path)
+        held = instance.read(self.selector)
+        self.destination = Path(held["destination"])
+        self.deployment = held["deployment"]
+        named = broker_custody.instance_registries(self.selector)
+        if len(named) > 1:
+            raise AccountRefusal(
+                "this instance's workers name " + str(len(named)) + " credential registries (" + ", ".join(named)
+                + "), and `account` manages one; recompose the workers onto one with `pool compose-worker "
+                "--credential-sources <one of them>`. Nothing was changed.")
+        self.registry = Path(named[0]) if named else self.destination / "config" / REGISTRY
+        self.document = self._read_registry()
+        self.root = self._root(broker_root)
+
+    def _read_registry(self):
+        from tools import user_credentials
+
+        if not os.path.lexists(self.registry):
+            return None
+        raw = self._proved(user_credentials._proved_read, self.registry, limit=user_credentials.MAX_REGISTRY_BYTES,
+                           what="credential source registry " + str(self.registry))
+        try:
+            document = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise AccountRefusal("the credential registry " + str(self.registry) + " is not one JSON document; "
+                                 "move it aside and re-add each account with "
+                                 + _line("account", "add", "ACCOUNT", "--instance", self.selector, "--request-id", _fresh())
+                                 + ". Nothing was changed.")
+        self._proved(user_credentials.held_registry, document)
+        return document
+
+    def _proved(self, call, *args, **kwargs):
+        from tools import user_credentials
+
+        try:
+            return call(*args, **kwargs)
+        except user_credentials.SourceRefusal as refusal:
+            raise AccountRefusal(str(refusal) + " (" + str(self.registry) + "; a mode problem is fixed with "
+                                 "`chmod 600 " + str(self.registry) + "`). Nothing was changed.")
+
+    def _root(self, named):
+        from tools import credential_broker, provider_checks
+
+        held = self._held_root()
+        if named:
+            named = os.path.abspath(os.path.expanduser(named))
+            if held is not None and os.path.realpath(named) != os.path.realpath(held):
+                raise AccountRefusal("this instance's registry " + str(self.registry) + " uses the broker root " + held
+                                     + "; omit --broker-root (one instance uses one root). Nothing was changed.")
+            return Path(named)
+        if held is not None:
+            return Path(held)
+        return Path(os.path.abspath(provider_checks.broker_root()))
+
+    def _held_root(self):
+        from tools import credential_broker
+
+        if self.document is None:
+            return None
+        if "broker_root" in self.document:
+            return self.document["broker_root"]
+        for entry in self.document["sources"]:
+            if entry.get("format") in credential_broker.BROKER_FORMATS:
+                return credential_broker.root_of_source(entry["path"]) or os.path.dirname(os.path.dirname(entry["path"]))
+        return None
+
+    def registered(self):
+        """{account name: entry} of this instance's brokered sources in its root."""
+        from tools import credential_broker
+
+        found = {}
+        for entry in (self.document or {}).get("sources", ()):
+            if entry.get("format") in credential_broker.BROKER_FORMATS:
+                found[os.path.basename(os.path.dirname(entry["path"]))] = entry
+        return found
+
+    def account(self, name):
+        from tools import broker_accounts
+
+        return broker_accounts.Account(self.root / name)
+
+    def custody(self):
+        from tools import broker_custody
+
+        return [str(one) for one in broker_custody.custody_faults(
+            self.root, extra_instances=[str(self.destination), str(self.destination.parent)])]
+
+    def contract(self):
+        """(usable, line) for the root, which may not exist yet."""
+        from tools import credential_broker
+
+        try:
+            version, compatible = credential_broker.check_contract(str(self.root))
+        except credential_broker.ContractRefusal as refusal:
+            return False, "broker contract: REFUSED at " + str(self.root) + ": " + str(refusal)
+        return True, ("broker contract: root " + str(version) + " (compatible with " + str(compatible)
+                      + "); this release " + str(credential_broker.BROKER_CONTRACT_VERSION))
+
+    def workers_mapping(self, name):
+        try:
+            document = json.loads(Path(self.deployment).read_bytes())
+        except (OSError, ValueError):
+            return []
+        found = []
+        for worker in document.get("workers") or ():
+            profile = ((worker or {}).get("deployment") or {}).get("credential_profile") or {}
+            if any(type(one) is dict and one.get("reference") == name for one in profile.values()):
+                found.append(worker.get("worker_id"))
+        return sorted(str(one) for one in found)
+
+
+def _name(name):
+    if type(name) is not str or not NAME.fullmatch(name):
+        raise AccountRefusal(repr(name) + " is not an account name: an account is the broker directory "
+                             "`claude-<label>` or `codex-<label>` (letters, digits, `.`, `_`, `-`; at most 64). "
+                             "Nothing was changed.")
+    return name
+
+
+def _clean_or_refuse(context, verb):
+    usable, line = context.contract()
+    if not usable:
+        raise AccountRefusal(line)
+    faults = context.custody()
+    if faults:
+        raise AccountRefusal(verb + " refused: " + str(len(faults)) + " second copy of a broker account was found; "
+                             "fix each and rerun: " + " | ".join(faults))
+
+
+# -- the registry's one writer -----------------------------------------------
+
+
+@contextlib.contextmanager
+def _registry_lock(place):
+    place.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    handle = os.open(str(place) + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(handle)
+
+
+def _publish_private(place, document):
+    """Atomic 0600 replacement, fsynced, beside its final name."""
+    body = (json.dumps(document, indent=1, sort_keys=True) + "\n").encode("utf-8")
+    temporary = str(place) + ".partial-" + str(os.getpid())
+    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(handle, body)
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+    try:
+        os.replace(temporary, place)
+    except OSError:
+        os.unlink(temporary)
+        raise
+    directory = os.open(str(place.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _entry(root, name):
+    from tools import broker_accounts
+
+    spec = broker_accounts.PROVIDERS[name.split("-", 1)[0]]
+    return {"provider": "operator-file", "reference": name, "path": str(root / name / spec["file"]),
+            "format": spec["format"], "token_endpoint": spec["endpoint"], "client_id": spec["client_id"]}
+
+
+def _amended(context, document):
+    """Prove the whole amended registry with its own validator before it is written."""
+    from tools import user_credentials
+
+    try:
+        user_credentials.held_registry(document)
+    except user_credentials.SourceRefusal as refusal:
+        raise AccountRefusal("the amended registry would be refused (" + str(refusal) + "); it was not written. "
+                             "Nothing was changed.")
+    return document
+
+
+# -- receipts (035) -----------------------------------------------------------
+
+
+class Receipts:
+    def __init__(self, context, request_id, selection, *, directory=RECEIPTS, noun="account"):
+        if type(request_id) is not str or not request_id.strip() or len(request_id) > 256:
+            raise AccountRefusal("--request-id is " + command_errors.REQUEST_ID_HELP + "; this is " + repr(request_id))
+        self.noun = noun
+        self.place = context.destination / "config" / directory / (hashlib.sha256(request_id.encode()).hexdigest() + ".json")
+        self.request_id = request_id
+        self.selection = selection
+
+    def replayed(self, stream):
+        if not os.path.lexists(self.place):
+            return None
+        try:
+            held = json.loads(self.place.read_bytes())
+        except (OSError, ValueError):
+            raise AccountRefusal("the receipt of request " + repr(self.request_id) + " at " + str(self.place)
+                                 + " is unreadable; use a fresh --request-id. Nothing was changed.")
+        if held.get("selection") != self.selection:
+            raise AccountRefusal("request " + repr(self.request_id) + " already names `" + self.noun + " "
+                                 + held.get("selection", {}).get("verb", "?") + "` with other arguments ("
+                                 + json.dumps(held.get("selection"), sort_keys=True) + "); use a fresh --request-id. "
+                                 "Nothing was changed.")
+        for line in held["lines"]:
+            print(line, file=stream)
+        print("replayed request " + self.request_id + "; nothing was changed", file=stream)
+        return held["code"]
+
+    def keep(self, code, lines):
+        self.place.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        document = {"schema": RECEIPT_SCHEMA, "request_id": self.request_id, "selection": self.selection,
+                    "code": code, "lines": lines}
+        try:
+            _publish_new(self.place, document)
+        except FileExistsError:
+            pass  # a concurrent identical request kept it first
+
+
+def _publish_new(place, document):
+    temporary = str(place) + ".partial-" + str(os.getpid())
+    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(handle, (json.dumps(document, indent=1, sort_keys=True) + "\n").encode("utf-8"))
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+    try:
+        os.link(temporary, place)
+    finally:
+        os.unlink(temporary)
+
+
+class _Tee(io.TextIOBase):
+    """Print as it happens (a login is interactive) and keep each line for the receipt."""
+
+    def __init__(self, stream):
+        self.stream, self.text = stream, []
+
+    def write(self, text):
+        self.stream.write(text)
+        self.stream.flush()
+        self.text.append(text)
+        return len(text)
+
+    def lines(self):
+        return "".join(self.text).splitlines()
+
+
+# -- verbs --------------------------------------------------------------------
+
+
+def cmd_list(context, args, stream, now):
+    from tools import broker_accounts, provider_checks
+
+    print("broker root: " + str(context.root) + "; registry: " + str(context.registry)
+          + ("" if context.document is not None else " (none yet)"), file=stream)
+    usable, line = context.contract()
+    print(line, file=stream)
+    try:
+        accounts = broker_accounts.accounts_at(context.root, [])
+    except OSError:
+        accounts = []
+    registered = context.registered()
+    for account in accounts:
+        timing = provider_checks.render_token(None, provider_checks.token_times(account.provider, account.dir), now) \
+            if os.path.lexists(account.source) else []
+        reason = account.login_reason()
+        print("[" + account.name + "] " + (timing[0].removeprefix("Token: ") if timing else "credential unavailable")
+              + "; registered here " + ("yes" if account.name in registered else "no")
+              + ("; needs login: " + reason if reason else ""), file=stream)
+    if not accounts:
+        print("no accounts under " + str(context.root) + "; add one with "
+              + _line("account", "add", "claude-<label>", "--instance", context.selector, "--request-id", _fresh()),
+              file=stream)
+    print(str(len(accounts)) + " accounts, " + str(sum(one.name in registered for one in accounts))
+          + " registered here", file=stream)
+    return 0 if usable else 1
+
+
+def cmd_check(context, args, stream, now):
+    from tools import provider_checks
+
+    registered = context.registered()
+    if not registered:
+        raise AccountRefusal("no account is registered with this instance (" + str(context.registry) + "); add one with "
+                             + _line("account", "add", "ACCOUNT", "--instance", context.selector, "--request-id", _fresh()))
+    unknown = sorted(set(args.accounts) - set(registered))
+    if unknown:
+        raise AccountRefusal("not registered with this instance: " + ", ".join(unknown) + "; add each with "
+                             + _line("account", "add", unknown[0], "--instance", context.selector, "--request-id", _fresh()))
+    print("broker root: " + str(context.root) + " (registry " + str(context.registry) + ")", file=stream)
+    usable, line = context.contract()
+    print(line, file=stream)
+    attention = 0 if usable else 1
+    for fault in context.custody():
+        print("CUSTODY " + fault, file=stream)
+        attention += 1
+    failed = 0
+    names = sorted(args.accounts or registered)
+    for name in names:
+        account = context.account(name)
+        reason = account.login_reason()
+        timing = provider_checks.render_token(None, provider_checks.token_times(account.provider, account.dir), now) \
+            if os.path.lexists(account.source) else []
+        if reason:
+            failed += 1
+            print("[" + name + "] needs login (" + reason + "); fix: "
+                  + _line("account", "login", name, "--instance", context.selector), file=stream)
+        elif not timing:
+            failed += 1
+            print("[" + name + "] credential unavailable; fix: "
+                  + _line("account", "login", name, "--instance", context.selector, "--force"), file=stream)
+        else:
+            print("[" + name + "] " + timing[0].removeprefix("Token: ")
+                  + ("" if account.modes_ok() else "; MODES NOT PRIVATE: fix `chmod 700 " + str(account.dir)
+                     + " && chmod 600 " + account.source + "`"), file=stream)
+            failed += not account.modes_ok()
+    print(str(len(names)) + " accounts, " + str(failed) + " need attention"
+          + (", " + str(attention) + " broker custody/contract findings" if attention else ""), file=stream)
+    return 1 if failed or attention else 0
+
+
+def cmd_add(context, args, stream, now):
+    from tools import broker_accounts
+
+    name = args.account
+    registered = context.registered()
+    _clean_or_refuse(context, "add")
+    account = context.account(name)
+    reason = account.login_reason()
+    if reason:
+        if not os.path.isdir(context.root):
+            os.makedirs(context.root, mode=0o700, exist_ok=True)
+        print("[" + name + "] login (" + reason + "): " + account.spec["env"] + "=<staging> "
+              + " ".join(account.spec["login"]), file=stream, flush=True)
+        try:
+            with contextlib.redirect_stdout(stream):
+                done = broker_accounts.login_one(account)
+        except OSError as failure:
+            done = False
+            print("[" + name + "] login could not start (" + type(failure).__name__ + ")", file=stream)
+        if not done:
+            raise AccountRefusal(
+                "the " + account.provider + " login of " + name + " did not complete, so nothing was registered; "
+                "make sure the `" + account.spec["login"][0] + "` CLI is installed on PATH and rerun the same command "
+                "(the same --request-id is reusable: a refused request keeps no receipt)")
+    elif name in registered:
+        print("[" + name + "] already registered in " + str(context.registry) + "; nothing changed", file=stream)
+        return 0
+    with _registry_lock(context.registry):
+        document = context._read_registry() or {"schema": "baton.user-credential-sources/1", "sources": []}
+        sources = [one for one in document["sources"] if one.get("reference") != name]
+        entry = _entry(context.root, name)
+        if len(sources) != len(document["sources"]):
+            print("[" + name + "] registry entry replaced", file=stream)
+        amended = _amended(context, dict(document, broker_root=str(context.root), sources=sources + [entry]))
+        if amended != document:
+            _publish_private(context.registry, amended)
+            print("[" + name + "] registered in " + str(context.registry) + " (0600): " + entry["path"], file=stream)
+        else:
+            print("[" + name + "] already registered in " + str(context.registry) + "; nothing changed", file=stream)
+    return 0
+
+
+def cmd_remove(context, args, stream, now):
+    name = args.account
+    if name not in context.registered():
+        print("[" + name + "] is not registered with this instance; nothing changed", file=stream)
+        return 0
+    workers = context.workers_mapping(name)
+    if workers:
+        raise AccountRefusal(
+            "worker(s) " + ", ".join(workers) + " of this instance deliver " + name + "; remove each first with "
+            + _line("pool", "remove-worker", workers[0], "--instance", context.selector, "--request-id", _fresh())
+            + " (or add its replacement under another account with `pool add-worker`), then rerun. Nothing was "
+            "changed.")
+    with _registry_lock(context.registry):
+        document = context._read_registry()
+        sources = [one for one in document["sources"] if one.get("reference") != name]
+        if sources:
+            _publish_private(context.registry, _amended(context, dict(document, sources=sources)))
+        else:
+            os.unlink(context.registry)
+    print("[" + name + "] removed from " + str(context.registry) + "; the broker root " + str(context.root)
+          + " is untouched", file=stream)
+    return 0
+
+
+def cmd_refresh(context, args, stream, now, refresher=None, opener=None, clock=None):
+    from tools import broker_accounts
+
+    registered = context.registered()
+    if not registered:
+        raise AccountRefusal("no account is registered with this instance; add one with "
+                             + _line("account", "add", "ACCOUNT", "--instance", context.selector, "--request-id", _fresh()))
+    unknown = sorted(set(args.accounts) - set(registered))
+    if unknown:
+        raise AccountRefusal("not registered with this instance: " + ", ".join(unknown) + "; add each with "
+                             + _line("account", "add", unknown[0], "--instance", context.selector, "--request-id", _fresh()))
+    _clean_or_refuse(context, "refresh")
+    accounts = [context.account(name) for name in sorted(args.accounts or registered)]
+    options = SimpleNamespace(**{f"{provider}_{what}": None for provider in broker_accounts.PROVIDERS
+                                 for what in ("endpoint", "client_id")})
+    with contextlib.redirect_stdout(stream):
+        return broker_accounts.cmd_refresh(accounts, options, now, refresher, opener, clock)
+
+
+def cmd_login(context, args, stream, now):
+    from tools import broker_accounts
+
+    name = args.account
+    account = context.account(name)
+    if not os.path.isdir(account.dir):
+        raise AccountRefusal(name + " is not an account under " + str(context.root) + "; add it (it logs in) with "
+                             + _line("account", "add", name, "--instance", context.selector, "--request-id", _fresh()))
+    _clean_or_refuse(context, "login")
+    with contextlib.redirect_stdout(stream):
+        return broker_accounts.cmd_login([account], SimpleNamespace(force=name if args.force else None), now)
+
+
+# -- the parser and the entry -------------------------------------------------
+
+
+def parser():
+    held = command_errors.ArgumentParser(
+        prog=PROG, formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Provider accounts of this instance, in the shared credential broker root. "
+                    "ACCOUNT is the broker directory claude-<label> or codex-<label>. "
+                    "No output carries credential contents. Put the verb first, then --help.")
+    verbs = held.add_subparsers(dest="verb", required=True, metavar="VERB")
+    for verb, purpose in VERBS.items():
+        one = verbs.add_parser(verb, help=purpose, description=purpose,
+                               usage="%(prog)s" + (" ACCOUNT" if verb in ("add", "login", "remove") else
+                                                   " [ACCOUNT ...]" if verb in ("check", "refresh") else "")
+                               + " --instance I" + (" [--broker-root P]" if verb == "add" else "")
+                               + (" [--force]" if verb == "login" else "")
+                               + (" --request-id ID" if verb in ("add", "remove", "refresh") else ""))
+        if verb in ("add", "login", "remove"):
+            one.add_argument("account", metavar="ACCOUNT")
+        elif verb in ("check", "refresh"):
+            one.add_argument("accounts", metavar="ACCOUNT", nargs="*")
+        one.add_argument("--instance", required=True, metavar="I", help="the instance's instance.json")
+        if verb == "add":
+            one.add_argument("--broker-root", default=None, metavar="P",
+                             help="the broker root, only when this instance has no registry yet (default: "
+                                  "$BATON_BROKER_ROOT, else ~/.config/baton/broker)")
+        if verb == "login":
+            one.add_argument("--force", action="store_true", help="log this account in again even if it is healthy")
+        if verb in ("add", "remove", "refresh"):
+            command_errors.request_id(one, required=True)
+    return held
+
+
+def main(argv=None, *, stream=None, refresher=None, opener=None, clock=None):
+    stream = stream or sys.stdout
+    args = parser().parse_args(list(sys.argv[1:] if argv is None else argv))
+    for name in ([args.account] if hasattr(args, "account") else getattr(args, "accounts", [])):
+        _name(name)
+    context = Context(args.instance, getattr(args, "broker_root", None))
+    now = (clock or time.time)()
+    verbs = {"list": cmd_list, "check": cmd_check, "add": cmd_add, "remove": cmd_remove, "login": cmd_login,
+             "refresh": lambda *a: cmd_refresh(*a, refresher=refresher, opener=opener, clock=clock)}
+    if not hasattr(args, "request_id"):
+        return verbs[args.verb](context, args, stream, now)
+    selection = {"verb": args.verb, "instance": context.selector,
+                 "accounts": [args.account] if hasattr(args, "account") else sorted(args.accounts),
+                 "broker_root": getattr(args, "broker_root", None)}
+    receipts = Receipts(context, args.request_id, selection)
+    replayed = receipts.replayed(stream)
+    if replayed is not None:
+        return replayed
+    tee = _Tee(stream)
+    code = verbs[args.verb](context, args, tee, now)
+    if code == 0:
+        receipts.keep(code, tee.lines())
+    return code

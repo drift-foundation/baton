@@ -508,11 +508,31 @@ class NativeIntegrationProof(JobManagerCase):
                 (self.target / name).unlink()
             (self.target / name).write_bytes(result)
             (self.target / name).chmod(0o644)
-        if defect == "extra":
-            (self.target / "extra").write_bytes(b"unreviewed")
-        elif defect == "lost":
+        if defect == "lost":
             (self.target / "text-two").write_bytes(reviewed)
         self.revision = self.commit(self.target)
+
+    def appended_sections_case(self):
+        """One shared text file to which the candidate appends its own section.
+
+        The 04D batch scenario: another accepted change appends an adjacent
+        section to the same file inside the same owner commit.
+        """
+        from baton_v12.contracts import digest
+        self.git(self.source, "reset", "--hard", self.base)
+        self.shared_original = b"".join(f"shared line {i}\n".encode() for i in range(20))
+        (self.source / "TESTING.md").write_bytes(self.shared_original)
+        self.base = self.commit(self.source)
+        self.shared_reviewed = self.shared_original + b"\n## reviewed section\nreviewed body\n"
+        (self.source / "TESTING.md").write_bytes(self.shared_reviewed)
+        self.head = self.commit(self.source)
+        self.tree = self.git(self.source, "rev-parse", "HEAD^{tree}")
+        self.git(self.source, "update-ref", "refs/checkpoints/reviewed", self.head)
+        self.accepted.update(base_object=self.base, head_object=self.head, tree_object=self.tree)
+        paths = ["TESTING.md"]
+        self.evidence.update(base=self.base, head=self.head, tree=self.tree, paths=paths, path_set_digest=digest(paths))
+        self.git(self.target, "fetch", "-q", str(self.source), self.base)
+        self.git(self.target, "reset", "--hard", self.base)
 
     def test_reviewed_candidate_can_have_merge_parents(self):
         merged = self.git(self.source, "commit-tree", self.tree, "-p", self.head, "-p", self.base,
@@ -528,7 +548,7 @@ class NativeIntegrationProof(JobManagerCase):
         self.owner_cli_readonly_restart_and_exact_replay()
 
     def test_disjoint_text_refuses_unprovable_or_inexact_applications(self):
-        for defect in ("overlap", "context", "ambiguous", "duplicated", "missing-context", "binary", "non-utf8", "mode", "type", "extra", "lost"):
+        for defect in ("overlap", "context", "ambiguous", "duplicated", "missing-context", "binary", "non-utf8", "mode", "type", "lost"):
             with self.subTest(defect=defect):
                 self.text_case(defect)
                 before = self.snapshot()
@@ -603,16 +623,12 @@ class NativeIntegrationProof(JobManagerCase):
             self.record()
         self.assertIsNone(job_integration.receipt_of(self.jobs, "job-a"))
 
-    def test_complete_result_rejects_dropped_extra_content_mode_and_deletion(self):
-        for defect in ("drop", "extra", "mode", "delete", "data"):
+    def test_altered_reviewed_mode_or_content_and_a_lost_deletion_are_refused(self):
+        for defect in ("mode", "delete", "data"):
             with self.subTest(defect=defect):
                 self.git(self.target, "reset", "--hard", self.prior)
                 self.apply()
-                if defect == "drop":
-                    (self.target / "unrelated").unlink()
-                elif defect == "extra":
-                    (self.target / "extra").write_bytes(b"not reviewed")
-                elif defect == "mode":
+                if defect == "mode":
                     (self.target / "mode").chmod(0o644)
                 elif defect == "delete":
                     (self.target / "delete").write_bytes(b"remove me")
@@ -622,6 +638,114 @@ class NativeIntegrationProof(JobManagerCase):
                 with self.assertRaises(ContractRefusal):
                     self.record()
                 self.assertIsNone(job_integration.receipt_of(self.jobs, "job-a"))
+
+    def test_a_batch_commit_with_disjoint_other_content_is_accepted_and_listed(self):
+        """04D: one owner commit lands this candidate among other reviewed changes.
+
+        Every path this candidate touched ends in its reviewed bytes; the other
+        changes (an added file, a removed intervening file) are other content
+        the receipt lists, no longer a refusal."""
+        self.git(self.target, "reset", "--hard", self.prior)
+        self.apply()
+        (self.target / "other-feature").write_bytes(b"another accepted candidate\n")
+        (self.target / "unrelated").unlink()
+        self.revision = self.commit(self.target)
+        receipt = self.record()
+        evidence = receipt["proof"]["evidence"]
+        self.assertEqual(evidence["method"], "reviewed-delta")
+        self.assertEqual(evidence["merged_paths"], [])
+        self.assertEqual(evidence["other_content"], ["other-feature", "unrelated"])
+
+    def test_adjacent_appended_sections_on_a_shared_file_merge_and_are_listed(self):
+        self.appended_sections_case()
+        (self.target / "TESTING.md").write_bytes(self.shared_reviewed + b"\n## other section\nanother accepted candidate\n")
+        (self.target / "other-feature").write_bytes(b"another accepted candidate\n")
+        self.revision = self.commit(self.target)
+        receipt = self.record()
+        evidence = receipt["proof"]["evidence"]
+        self.assertEqual(evidence["method"], "reviewed-delta")
+        self.assertEqual(evidence["merged_paths"], ["TESTING.md"])
+        self.assertEqual(evidence["other_content"], ["other-feature"])
+
+    def test_an_altered_reviewed_hunk_in_the_batch_commit_is_refused(self):
+        self.appended_sections_case()
+        altered = self.shared_original + b"\n## reviewed section\naltered body\n\n## other section\nanother accepted candidate\n"
+        (self.target / "TESTING.md").write_bytes(altered)
+        self.revision = self.commit(self.target)
+        before = self.snapshot()
+        with self.assertRaisesRegex(ContractRefusal, "altered or cannot be proven intact"):
+            self.record()
+        self.assertEqual(self.snapshot(), before)
+        self.assertIsNone(job_integration.receipt_of(self.jobs, "job-a"))
+
+    # 04D round 2: the real batch shape (d97dca02c, parent == base ac28573cb).
+    # Another candidate's section landed BETWEEN the base's last lines and
+    # this candidate's reviewed append, so the reviewed fragment (base context
+    # plus the reviewed section) never occurs contiguously in the target.
+    OTHER = b"\n## other section\nanother accepted candidate\n"
+    REVIEWED = b"\n## reviewed section\nreviewed body\n"
+
+    def test_d97dca02c_another_section_before_the_reviewed_append_is_recorded(self):
+        self.appended_sections_case()
+        (self.target / "TESTING.md").write_bytes(self.shared_original + self.OTHER + self.REVIEWED)
+        self.revision = self.commit(self.target)
+        receipt = self.record()
+        evidence = receipt["proof"]["evidence"]
+        self.assertEqual(evidence["method"], "reviewed-delta")
+        self.assertEqual(evidence["merged_paths"], ["TESTING.md"])
+        self.assertEqual(evidence["other_content"], [])
+
+    def test_a_reviewed_insertion_inside_base_text_keeps_its_place_among_other_insertions(self):
+        """A mid-file pure insertion with other content on both of its sides."""
+        self.appended_sections_case()
+        lines = self.shared_original.splitlines(keepends=True)
+        reviewed = b"".join(lines[:10]) + b"reviewed middle\n" + b"".join(lines[10:])
+        self.shared_reviewed = reviewed
+        (self.source / "TESTING.md").write_bytes(reviewed)
+        self.head = self.commit(self.source)
+        self.tree = self.git(self.source, "rev-parse", "HEAD^{tree}")
+        self.git(self.source, "update-ref", "refs/checkpoints/reviewed", self.head)
+        self.accepted.update(head_object=self.head, tree_object=self.tree)
+        self.evidence.update(head=self.head, tree=self.tree)
+        (self.target / "TESTING.md").write_bytes(b"".join(lines[:10]) + b"other before\nreviewed middle\nother after\n" + b"".join(lines[10:]) + self.OTHER)
+        self.revision = self.commit(self.target)
+        self.assertEqual(self.record()["proof"]["evidence"]["merged_paths"], ["TESTING.md"])
+
+    def test_a_reviewed_insertion_that_is_split_reordered_duplicated_or_loses_a_base_line_is_refused(self):
+        self.appended_sections_case()
+        for defect, reason in (("split", "does not occur intact"),
+                               ("reordered-lines", "does not occur intact"),
+                               ("above-its-context", "out of order"),
+                               ("duplicated", "more than once"),
+                               ("base-line-removed", "base line")):
+            with self.subTest(defect=defect):
+                self.git(self.target, "reset", "--hard", self.base)
+                original = self.shared_original
+                lines = original.splitlines(keepends=True)
+                content = {
+                    "split": original + b"\n## reviewed section\n" + self.OTHER + b"reviewed body\n",
+                    "reordered-lines": original + self.OTHER + b"\nreviewed body\n## reviewed section\n",
+                    "above-its-context": b"".join(lines[:-1]) + self.REVIEWED + self.OTHER + lines[-1],
+                    "duplicated": original + self.REVIEWED + self.OTHER + self.REVIEWED,
+                    "base-line-removed": b"".join(lines[:5] + lines[6:]) + self.OTHER + self.REVIEWED,
+                }[defect]
+                (self.target / "TESTING.md").write_bytes(content)
+                self.revision = self.commit(self.target)
+                before = self.snapshot()
+                with self.assertRaisesRegex(ContractRefusal, "TESTING.md.*" + reason + "|" + reason + ".*TESTING.md"):
+                    self.record()
+                self.assertEqual(self.snapshot(), before)
+                self.assertIsNone(job_integration.receipt_of(self.jobs, "job-a"))
+
+    def test_a_dropped_reviewed_file_in_the_batch_commit_is_refused(self):
+        self.git(self.target, "reset", "--hard", self.prior)
+        self.apply()
+        (self.target / "added").unlink()
+        (self.target / "other-feature").write_bytes(b"another accepted candidate\n")
+        self.revision = self.commit(self.target)
+        with self.assertRaisesRegex(ContractRefusal, "added is missing from the target commit"):
+            self.record()
+        self.assertIsNone(job_integration.receipt_of(self.jobs, "job-a"))
 
     def test_wrong_target_verdict_fabrication_and_missing_evidence_refuse(self):
         for target in ({**self.selected(), "reference": "refs/heads/absent"},

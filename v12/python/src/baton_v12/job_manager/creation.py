@@ -569,8 +569,10 @@ def _asked(request):
         from ..authority.identity import check_work_id
         capture = taken.get("capture")
         if (type(capture) is not dict or capture.get("schema") != "baton.v12.work-capture/1"
-                or capture.get("project_uuid") != taken["project_uuid"] or capture.get("objective_revision") != 1):
-            _refuse("start-work requires its original project-bound capture")
+                or capture.get("project_uuid") != taken["project_uuid"] or type(capture.get("objective_revision")) is not int or capture["objective_revision"] < 1):
+            # Job 015: nomination binds the CURRENT revision; the Authority
+            # rechecks it is current inside the reservation transaction.
+            _refuse("start-work requires its project-bound capture at its current objective revision")
         check_work_id(capture.get("work_id"))
         check_authority(capture.get("authority_uuid"), what="captured Authority")
         if "labels" in taken or type(taken["task"]) is not dict or taken["task"].get("statement") != capture.get("objective"):

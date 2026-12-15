@@ -160,11 +160,24 @@ class TheOwnerRefusesIncoherenceBeforeThePortSeesIt(DerivationCase):
         self.assertIn("does not identify itself",
                       self.owner_refuses(document))
 
-    def test_a_deployment_missing_a_role_is_refused(self):
+    def test_a_deployment_missing_a_role_is_held_and_creation_names_it(self):
+        """OWNER RULING 2026-12-15: no constraint on the roles a pool holds.
+
+        A pool without a reviewer is a valid configuration; the owner holds
+        it. What refuses is creating a Job whose stage no worker can serve,
+        and that refusal names the missing role and the line that adds it
+        (implementation choice (04S), pending owner confirmation).
+        """
         document = self.document()
         document["workers"] = [one for one in document["workers"]
                                if one["role"] != "review"]
-        self.owner_refuses(document)
+        held = stage_execution.held_configuration(document,
+                                                  checkout=self.checkout)
+        self.assertNotIn("review", {one["role"] for one in held["workers"]})
+        message = self.refused(document)
+        self.assertIn("configures no 'review' worker", message)
+        self.assertIn("--role review", message)
+        self.assertIn("nothing was created", message)
 
 
 class TheDerivationsOwnRefusals(DerivationCase):

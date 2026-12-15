@@ -1098,11 +1098,11 @@ def _held_workers(workers, checkout, authority_uuid, *, many=False,
     # submitted ordinary Job, never an obligatory worker. Implementation
     # and review remain required: a Job that cannot be produced or
     # independently reviewed serves nothing.
-    missing = [role for role in ROLES
-               if role not in seen_roles and role != "integration"]
-    if missing and not (empty_ok and set(seen_roles) == {"research"}):
-        _refuse(f"this deployment serves {', '.join(ROLES)} and names no "
-                f"worker for {', '.join(missing)}")
+    # OWNER 2026-12-15 (Job 04S): AND NO ROLE IS REQUIRED. A pool may configure
+    # implementers only. Implementation choice (04S), pending owner
+    # confirmation: creation refuses a Job that owes a stage no worker serves
+    # (`creation_ports.DeploymentDerivation`, and `bootstrap.held` for an
+    # install document's own Jobs), naming the role.
     # W385695 (review 2026-11-23T18-55-03Z R1): ONE DEDICATED PUBLICATION
     # WORKER. It is the reusable capacity every approved recovery is derived
     # for -- `publication_input_identity` and the admission both name "the"

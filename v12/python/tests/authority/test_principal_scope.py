@@ -494,7 +494,7 @@ class SchemaTwoIsACleanInitializationBoundary(unittest.TestCase):
         connection.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, "
                            "value TEXT NOT NULL)")
         for key, value in ((META_STORE_KIND, STORE_KIND),
-                           (META_SCHEMA_VERSION, str(SCHEMA_VERSION - 1)),
+                           (META_SCHEMA_VERSION, str(SCHEMA_VERSION - 2)),  # Job 015: SCHEMA_VERSION - 1 upgrades in place
                            (META_AUTHORITY_UUID, UUID)):
             connection.execute("INSERT INTO meta (key, value) VALUES (?, ?)",
                                (key, value))
@@ -585,7 +585,7 @@ class SchemaTwoIsACleanInitializationBoundary(unittest.TestCase):
         connection.close()
         with self.assertRaises(Refusal) as caught:
             Authority.open(path)
-        self.assertIn("in either direction", str(caught.exception))
+        self.assertIn("too old for this store", str(caught.exception))
 
     def test_reopening_a_store_does_not_rewind_its_configuration_generation(
             self):

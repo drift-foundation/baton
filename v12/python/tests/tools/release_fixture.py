@@ -135,6 +135,7 @@ class Runner:
         # (verb, whether the addressed runtime serves the new spelling)
         self.spoken = []
         self.fail = {}
+        self.stepped = []
         self.status = {"schema": "baton.v12.job-status/9", "canonical": True, "jobs": []}
         # How the stubbed `just test-all` run turns out.
         self.suite = {"fail": None, "skip": None, "drift": False, "exit": 0}
@@ -219,8 +220,15 @@ class Runner:
                 return {"frozen": True, "release": release_label.stated(label), "cli_spelling": 2,
                         "build_stamp": {"commit": label["commit"], "dirty": False}}
             stream = io.StringIO()
+            # Job 015: these stand-in stores carry only a version, so the
+            # Authority's in-place step is recorded here rather than run; it
+            # is proven against a real rc.1-shaped store in test_runtime_upgrade.
+            from unittest import mock
+            from baton_v12.authority import Authority
             try:
-                runtime_upgrade.upgrade(place, distro, stream=stream, reader=lambda _s: self.status, identity_of=said)
+                with mock.patch.object(Authority, "upgrade_store_in_place",
+                                       side_effect=lambda path, **_: self.stepped.append(path)):
+                    runtime_upgrade.upgrade(place, distro, stream=stream, reader=lambda _s: self.status, identity_of=said)
             except Exception as failure:                     # noqa: BLE001 -- a process exits non-zero
                 return subprocess.CompletedProcess(argv, 1, stream.getvalue(), "error: " + str(failure) + "\n")
             return self.ok(stream.getvalue())

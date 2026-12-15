@@ -270,9 +270,12 @@ def read(place):
     try:
         document = json.loads(place.read_bytes())
     except FileNotFoundError:
+        from tools import command_errors
         raise InstanceRefusal(
-            "there is no instance at " + str(place) + ". `just bootstrap "
-            "<inputs.json> <destination>` prepares one and writes it there.")
+            "there is no instance at " + str(place) + ". `"
+            + command_errors.installed_line(["instance", "bootstrap", "--inputs", "<inputs.json>",
+                                             "--destination", "<absolute destination>"])
+            + "` prepares one and writes its instance.json there.")
     except (ValueError, OSError) as failure:
         raise InstanceRefusal(str(place) + " could not be read as an instance ("
                               + type(failure).__name__ + "), so nothing was "

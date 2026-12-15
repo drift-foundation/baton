@@ -131,11 +131,20 @@ class DeploymentDerivation:
                 if not found:
                     raise BindingRefusal(f"no configured implementation worker named {producer!r}")
             if not found:
+                # Implementation choice (04S), pending owner confirmation: no
+                # role is required of a pool (owner 2026-12-15), so a Job owing
+                # a stage no worker serves is refused HERE, before any effect,
+                # rather than admitted as a Run that waits. The 015 cutover
+                # moves this check to `job schedule` / nomination.
+                from tools import command_errors
                 raise BindingRefusal(
                     f"this instance configures no {kind!r} worker, and a Job "
                     f"with a {kind} stage that no worker can serve would "
-                    f"never run. Install one before creating a Job that owes "
-                    f"that stage")
+                    f"never run. Add one with `" + command_errors.installed_line(
+                        ["pool", "add-worker", "<worker-id>", "--instance", "<instance.json>", "--request-id",
+                         "<new-uuid>"] + (["--role", kind, "--account", "<account>"]
+                                          if kind in ("implementation", "review") else ["--worker", "<document>"]))
+                    + "` before creating a Job that owes that stage; nothing was created")
             if kind in choices:
                 names = choices[kind]
                 if type(names) is not list or not names or any(type(name) is not str for name in names) or len(set(names)) != len(names):
@@ -476,7 +485,16 @@ class NewJobBinding(DeploymentBinding):
         if not revision:
             bases = {one["line_declared_base"] for one in self._install_jobs(document)}
             if len(bases) != 1:
-                raise BindingRefusal("select an explicit installed starting revision for the new Job")
+                # 04S: the refusal names its fix -- the instance's one starting revision, set once.
+                from tools import command_errors
+                place = self._root / "install-inputs.json"
+                raise BindingRefusal(
+                    "select an explicit installed starting revision for the new Job: " + str(place) + " names "
+                    + (str(len(bases)) + " different Job bases" if bases else "no line_declared_base")
+                    + ". Add \"line_declared_base\" and \"canonical_target_id\", both the project commit new Jobs "
+                    "start from (`git -C <project> rev-parse HEAD`), to a copy of it and apply that to the stopped "
+                    "instance with `" + command_errors.installed_line(["instance", "bootstrap", "--inputs",
+                                                                       "<that copy>"]) + "`")
             revision = next(iter(bases))
         return dict(project_uuid=project_uuid, source=source, revision=revision)
 
@@ -720,9 +738,12 @@ class ProjectAdmission:
         return dict(project_uuid=self.project_uuid, source=self.source, revision=commit)
 
     def validate_capture(self, capture):
-        if (capture.get("authority_uuid") != self.authority.authority_uuid
-                or self.authority.work_capture(capture["work_id"]) != capture):
-            raise ContractRefusal("refused", "precondition", "start-work requires the original captured Work")
+        if capture.get("authority_uuid") != self.authority.authority_uuid:
+            raise ContractRefusal("refused", "precondition", "start-work requires a Job captured in this instance's Authority")
+        current = self.authority.work_capture(capture["work_id"])
+        if current != capture:
+            from baton_v12.authority.objective_revision import stale_nomination
+            raise ContractRefusal("refused", "precondition", stale_nomination(capture, current))
         self.validate(capture["project_uuid"])
 
     def activate(self, selection):

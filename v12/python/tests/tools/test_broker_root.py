@@ -577,7 +577,22 @@ class SecondCopyGuard(_SharedRoot):
             {"provider": "operator-file", "reference": "codex-c", "path": loose}]}))
         (fault,) = self.faults()
         self.assertEqual((fault.kind, fault.path), ("second root", loose))
-        self.assertTrue(fault.fix.startswith(f"just broker-accounts --root {self.root} login codex-loose;"), fault.fix)
+        # 04S: the fix is the installed command, in an order that is not refused by this very fault.
+        self.assertTrue(fault.fix.startswith(f"remove that entry from {registry} and rm -- {loose}; then "
+                                             "`baton-v12-stack account add codex-loose --instance "
+                                             "<instance.json> --request-id <new-uuid>`"), fault.fix)
+        self.assertNotIn("just ", fault.fix)
+
+    def test_an_instance_whose_destination_holds_its_deployment_is_scanned(self):
+        """04S: a release team's destination holds instance.json and deployment.json directly."""
+        home = os.path.join(self.tmp, "d-state", "credentials")
+        place = os.path.join(self.instances, "team-d")
+        os.makedirs(place)
+        with open(os.path.join(place, "deployment.json"), "w") as stream:
+            json.dump({"workers": [{"deployment": {"credential_home": home}}]}, stream)
+        copy = os.path.join(home, "credentials", "attempt-x", "codex")
+        _private(copy, self.source_bytes().decode())
+        self.assertEqual([one.path for one in self.faults()], [copy])
 
 
 class CreationRequestsPerInstance(unittest.TestCase):

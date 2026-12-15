@@ -42,35 +42,43 @@ UUID. Each step links the page with the full procedure.
    build's own `distro/baton-v12-stack`,
    `baton-v12-stack instance bootstrap --inputs inputs.json --destination /abs/instance --distro /abs/staged/distro --repository-source /abs/project`.
    Bootstrap clones your project repository into the instance. Start with an empty
-   pool: workers are composed against the installed `deployment.json` in step 5.
+   pool (`baton-v12-stack instance bootstrap --example-inputs` prints the minimal
+   inputs document; bootstrap records your repository's HEAD as the commit new Jobs
+   start from and prints it, unless the inputs name `line_declared_base`); workers are
+   added to the installed instance in step 5.
    See [Stack guide](docs/STACK.md#just-bootstrap--the-deployment-itself).
-4. **Provider accounts.** There is no installed command for this step yet (Job 04S
-   delivers the installed account commands); today it uses the source checkout's
-   `v12/justfile` recipes and a manual file. The deployed instance justfile has
-   neither recipe. Each account lives in the broker
-   root as a directory named `claude-<account>` or `codex-<account>`.
-   `just broker-accounts login claude-acme` runs `claude auth login` (or
-   `codex login --device-auth` for a `codex-*` account) in a private staging
-   directory and installs the result in the broker. Then write the instance's
-   credential-source registry (`config/credential-sources.json`, mode 0600)
-   with `broker_root` and one source per account, its `reference` named after
-   the account, and check it from the source checkout with
-   `BATON_CREDENTIAL_SOURCES=/abs/instance/config/credential-sources.json just provider-checks`
-   (it names the registry directly; the `BATON_INSTANCE` form finds registries
-   only through configured workers, so it refuses until step 5 adds them).
-   See [Broker accounts](docs/BROKER-ACCOUNTS.md) and [Provider checks](docs/PROVIDER-CHECKS.md).
-5. **Workers.** Name each worker `<provider>-<account>-<role>`, one implementer
-   and one reviewer per account (`claude-acme-impl`, `claude-acme-review`,
-   `codex-acme-impl`, `codex-acme-review`). Compose each one with
-   `baton-v12-stack pool compose-worker` (`--help` lists its operands; it also needs
-   a task document, a record path in your project and the image's verifier-layout
-   marker, `worker/verifier-layout-marker.json` of the commit you built, or
-   `<release>/worker-context/worker/verifier-layout-marker.json` for a release; its
-   contents are the record's `marker`), add the documents to a copy of `install-inputs.json` with
-   `pool_generation` raised by one, check it with
-   `baton-v12-stack pool check --inputs /abs/updated-inputs.json`, and apply it with
-   `baton-v12-stack instance bootstrap --inputs /abs/updated-inputs.json`
-   (or admit one document with `baton-v12-stack pool add-worker --deployment /abs/instance/deployment.json --worker /abs/claude-acme-impl.json`).
+4. **Provider accounts** (installed `account` commands, Job 04S; they need a runtime
+   that includes 04S, which `12.0.0-rc.1` and `12.0.0-rc.2` do not). Each account lives in
+   the broker root as a directory named `claude-<account>` or `codex-<account>`.
+   `baton-v12-stack account add claude-acme --instance I --request-id <new-uuid>` runs
+   `claude auth login` (or `codex login --device-auth` for a `codex-*` account) in a
+   private staging directory only when the broker lacks the account or it needs login,
+   installs the result in the broker, and registers it in the instance's credential-source
+   registry (`config/credential-sources.json`, 0600, with `broker_root`; never edit it by
+   hand). Check every registered account with
+   `baton-v12-stack account check --instance I`; a nonzero exit names each fix.
+   `account list`, `account login`, `account refresh` and `account remove` complete the set.
+   See [Broker accounts](docs/BROKER-ACCOUNTS.md).
+5. **Workers** (Job 04S). Name each worker `<provider>-<account>-<role>`
+   (`claude-acme-impl`, `claude-acme-review`); an account may serve any number and
+   roles of workers, and the pool needs an implementer and a reviewer somewhere. With the
+   instance stopped,
+   `baton-v12-stack pool add-worker claude-acme-impl --instance I --request-id <new-uuid> --role implementation --account claude-acme --images /abs/image-state --network <worker network> --workspace-group <group> --verification 'sh tests/verify.sh'`
+   composes the worker from this release's defaults: image reference, digest, CLI build
+   and verifier-layout marker from step 2's `/abs/image-state/worker-images.json`, the
+   account's registry and credential slot, participant `worker.<worker-id>`, and an
+   instance-owned task document and record. The first worker names the image state,
+   network, workspace group and default verification; later workers inherit them, so
+   `baton-v12-stack pool add-worker claude-acme-review --instance I --request-id <new-uuid> --role review --account claude-acme`
+   adds the reviewer (a Codex worker also names `--model` and `--reported-identity`).
+   Each worker is installed on its own by the bootstrap repeat, whatever its role; a pool
+   may, for example, use one account only for implementation. Check the pool with
+   `baton-v12-stack pool check --instance I`, and remove a worker with
+   `baton-v12-stack pool remove-worker W --instance I --request-id <new-uuid>`.
+   The expert `pool compose-worker` (`--help` lists its operands) still composes a
+   document by hand; name `--credential-sources <instance>/config/credential-sources.json`
+   there, so every worker shares the one registry `account add` writes, and add the
+   document with `pool add-worker W --instance I --request-id <new-uuid> --worker /abs/W.json`.
    See [Add or remove a subscription](docs/STACK.md#add-or-remove-a-subscription-worker).
 6. **Register the project.** `baton-v12-stack catalog register-team --instance I --team T --name 'My team' --request-id first-team`,
    then `catalog register-project` with the implementation worker's source;
@@ -215,13 +223,15 @@ Another team can run its own instance beside ours on one machine:
     <team>-<ts>/                         the team's instance (channel: release)
 ```
 
-1. Unpack a release and run its `bootstrap` with `--destination ~/baton-instances/<team>-<ts>`,
-   naming the team's project and repository, a worker pool capped so both instances' combined load
-   fits the provider accounts, the **shared broker root**, and `channel: release`.
-2. Register the team and project in that instance's catalog and, from the source checkout
-   (the deployed instance justfile has no such recipe until Job 04S), run
-   `BATON_CREDENTIAL_SOURCES=<its config/credential-sources.json> just provider-checks`, which
-   names the registry directly and so works before its workers are configured; it must list the same broker sources.
+1. Unpack a release and run its bundle's `baton-v12-stack instance bootstrap --inputs <inputs.json>
+   --destination ~/baton-instances/<team>-<ts> --channel release --repository-source <team repository>`
+   (an installed bundle installs itself when `--distro` is omitted, and refuses without
+   `--repository-source` or `--no-repositories`), with a worker pool capped so both instances'
+   combined load fits the provider accounts.
+2. Register the team and project in that instance's catalog, register each shared account with
+   `baton-v12-stack account add <account> --instance <instance.json> --request-id <new-uuid>`
+   (it registers the existing login without logging in again), and run
+   `baton-v12-stack account check --instance <instance.json>`; it must list the same broker accounts.
 3. The team operates its own stack and TUI, always naming its instance explicitly
    (`--instance ~/baton-instances/<team>-<ts>/instance.json`); the `current` symlink is ours.
 
@@ -233,7 +243,7 @@ broker root, and never log in to those accounts anywhere else. The broker root i
 contract (`BROKER_CONTRACT_VERSION` in `python/tools/broker_contract.py`, currently 2, recorded in
 each release's MANIFEST.json): releases on either side must keep working with
 it, and a release that finds a newer, incompatible contract refuses rather than rewriting it. Each
-instance's credential-source registry names the root as `broker_root`, `just provider-checks` prints
+instance's credential-source registry names the root as `broker_root`, `account check` prints
 it, and a second copy of an account's login in a known instance location is refused with its path
 and fix ([runbook: adding a second instance on this box](docs/BROKER-ACCOUNTS.md#adding-a-second-instance-on-this-box)).
 

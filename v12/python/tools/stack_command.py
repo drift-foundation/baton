@@ -206,6 +206,11 @@ def _pool_verbs(operands):
 
 
 
+def _account(operands):
+    from tools import account_command
+    return account_command.main(operands)
+
+
 def _catalog(operands):
     from tools import project_catalog
     return project_catalog.main(operands)
@@ -256,6 +261,8 @@ _pool = _noun("pool", fallback=_pool_verbs)
 
 
 COMMANDS = {
+    # 04S S2: provider accounts of the instance, in the shared broker root.
+    "account": _account,
     "catalog": _catalog,
     # 01L S6e: bootstrap, start, stop, publish, repository and
     # upgrade-runtime are `instance VERB` (tools/cli_renames.py).
@@ -289,6 +296,7 @@ COMMANDS = {
 
 
 COMMAND_HELP = {
+    "account": "Log in, register, check and refresh this instance's provider accounts.",
     "catalog": "Inspect and maintain registered projects and teams.",
     "status": "Read durable Job status and service health.",
     "monitor": "Watch Job status in text.",

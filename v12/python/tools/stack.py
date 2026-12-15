@@ -2126,7 +2126,7 @@ def repository(document, *, stream=sys.stdout):
 def _repository_place(named, places, *, owned=True):
     """One repository path, described from the filesystem alone."""
     if named is None:
-        return ("not configured -- `just bootstrap` derives "
+        return ("not configured -- `instance bootstrap` derives "
                 + places["repository"] + " when the input does not name one"
                 if owned else "not configured")
     if type(named) is not str or not named:
