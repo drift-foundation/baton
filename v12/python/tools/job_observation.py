@@ -361,7 +361,7 @@ def _job_headline(job, phases):
         return "UNKNOWN", "; ".join(unconfirmed)
     if any(_mapping(stage.get("capacity_wait")).get("state") == "WAITING" and phase["state"] == "queued" for stage, phase in zip(stages, phases)):
         return "WAITING", "Waiting for worker capacity"
-    if manual_open and all(state in ("completed", "blocked", "queued") for state in states):
+    if manual_open and not host.get("run") and all(state in ("completed", "blocked", "queued") for state in states):
         if _externally_blocked(stages):
             return "BLOCKED", ""
         if not any(stage.get("selected_at") and state != "completed" for stage, state in zip(stages, states)):
@@ -2093,6 +2093,73 @@ def attempt_lines(held, *, detail=False):
         else:
             lines.extend("  " + cause for cause in attempt.get("causes") or ())
     return lines
+
+
+def run_work_id(job):
+    """The Job (code: Work) a Run belongs to, from the Run's own published facts."""
+    job = _mapping(job)
+    receipt = _mapping(_mapping(job.get("project_binding")).get("receipt"))
+    for stage in _rows(job.get("stages")):
+        if stage.get("work_id"):
+            return stage["work_id"]
+    return _mapping(job.get("host")).get("work_id") or receipt.get("work_id") or _mapping(job.get("superseded")).get("work_id")
+
+
+def job_identity_lines(document, job):
+    """04H: a Run's detail leads with its Job: display id, name and the full
+    objective with its revision, joined by Work id from the same document the
+    list reads. Renderers wrap; nothing here is truncated."""
+    work_id = run_work_id(job)
+    if not work_id:
+        return ["Job: none (this Run belongs to no Job); objective unavailable"]
+    work = next((one for one in _rows(_mapping(document).get("works")) if one.get("work_id") == work_id), None)
+    if work is None:
+        return ["Job " + _status_text(work_id), "Objective unavailable (Work not in this snapshot)"]
+    head = "Job " + (_status_text(work["display_id"]) + " · " if work.get("display_id") else "") + _status_text(work.get("display_name"))
+    captured = _mapping(_mapping(work.get("project_binding")).get("receipt"))
+    objective = work.get("objective")
+    if not isinstance(objective, str) or not objective.strip():
+        objective = captured.get("objective")
+    revision = work.get("objective_revision")
+    if revision is None:
+        revision = captured.get("objective_revision", work.get("revision"))
+    if not isinstance(objective, str) or not objective.strip():
+        return [head, "Work: " + _status_text(work_id), "Objective unavailable (not recorded on this Work)"]
+    first, *rest = visible_paragraphs(objective)
+    return [head, "Work: " + _status_text(work_id),
+            "Objective (revision " + (str(revision) if type(revision) is int else "unknown") + "): " + first, *rest]
+
+
+def visible_line(line):
+    """One line of authored text, safe for a terminal: tabs expanded and every
+    non-printable character shown as its visible escape, never executed."""
+    return "".join(char if char.isprintable() else repr(char)[1:-1] for char in str(line).expandtabs(4))
+
+
+def wrapped(line, width, indent=""):
+    """Wrap one terminal-safe line at spaces (long words are split), losing no
+    character; an empty line stays one empty line."""
+    width = max(len(indent) + 1, width)
+    lead = line[:len(line) - len(line.lstrip(" "))]
+    result, current = [], lead
+    for index, word in enumerate(line[len(lead):].split(" ")):
+        candidate = current + word if index == 0 else current + " " + word
+        if len(candidate) <= width or not current.strip():
+            current = candidate
+        else:
+            result.append(current)
+            current = indent + word
+        while len(current) > width:
+            result.append(current[:width])
+            current = indent + current[width:]
+    result.append(current)
+    return result
+
+
+def visible_paragraphs(text):
+    """Authored text as terminal-safe lines, one per line of the original, so
+    paragraph breaks survive; renderers wrap each line and truncate nothing."""
+    return [visible_line(one) for one in str(text).split("\n")]
 
 
 def tui_job_headline(headline):

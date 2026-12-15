@@ -36,6 +36,7 @@ nothing that is not currently live, and every entry is forgotten by the act
 that acquired it however that act ends.
 """
 
+import json
 import threading
 
 from .errors import ContractRefusal, label_of, name_value
@@ -249,6 +250,30 @@ def _walk(node, what, live):
         # durable as one whose value is -- canonical JSON stores both.
         _walk(member, what, live)
         _walk(value, what, live)
+
+
+def is_refreshable_login(value):
+    """Job 04C: whether a credential value is a provider login that can REFRESH.
+
+    DESIGN SEC-2 (03B): workers MUST NOT receive or retain a refresh token. The
+    broker's access-only derivative carries none (Claude without `refreshToken`,
+    Codex with `refresh_token` empty); a whole provider login copied from a
+    plain source does, and a worker holding one is a second refresher of the
+    account. Answers presence only: the token is never named, compared or kept.
+    Here rather than in the manager because this module is where the secret
+    member names already live.
+    """
+    if type(value) not in (str, bytes):
+        return False
+    try:
+        document = json.loads(value)
+    except (UnicodeError, ValueError, RecursionError):
+        return False
+    if type(document) is not dict:
+        return False
+    oauth, tokens = document.get("claudeAiOauth"), document.get("tokens")
+    return any(type(one) is dict and one.get(key) not in (None, "")
+               for one, key in ((oauth, "refreshToken"), (tokens, "refresh_token"), (document, "refresh_token")))
 
 
 def remember_file_secret(value):

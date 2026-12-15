@@ -71,7 +71,7 @@ from ..contracts import (ContractRefusal, check_no_durable_secret,
 from ..contracts.errors import name_value
 from . import boundaries
 from ..provider_policy.home import MAX_SUBSCRIPTION_BYTES
-from ..contracts.secrets import remember_file_secret, forget_file_secret
+from ..contracts.secrets import remember_file_secret, forget_file_secret, is_refreshable_login
 
 
 def _remember(value):
@@ -537,6 +537,15 @@ class CredentialHome:
                     bearer = boundaries.injected(answer, "a materialized credential")
                     if len(bearer) > MAX_BEARER:
                         _refuse("credential exceeds legacy token character limit", code="limit")
+                if is_refreshable_login(bearer):
+                    # Job 04C, DESIGN SEC-2: workers never receive a login that
+                    # can refresh. Refused BEFORE registration or any byte
+                    # reaches the slot; the failure path below removes the root.
+                    _refuse(f"the credential for slot {name_value(name)} is a login that carries a refresh "
+                            f"token, and workers receive access-only credentials; register the account as a "
+                            f"brokered source (claude-oauth-broker or codex-oauth-broker) under the broker root, "
+                            f"or select a dedicated access-only source, then retry",
+                            category="refused", code="precondition")
                 _remember(bearer)
                 bearers[name] = bearer
                 place = os.path.join(root, name)

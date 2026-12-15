@@ -601,7 +601,7 @@ def _thread_lines(view, columns):
     # visible escapes, never executable terminal controls. No body ellipsis.
     lines = []
     for line in raw:
-        safe = "".join(char if char.isprintable() else repr(char)[1:-1] for char in line.expandtabs(4))
+        safe = job_observation.visible_line(line)
         lines.extend(textwrap.wrap(safe, width=max(1, columns), replace_whitespace=False,
                                    drop_whitespace=False, break_on_hyphens=False) or [""])
     return lines
@@ -754,6 +754,12 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
                     blocks.append([_cut("> " + str(stage_id) + ABSENT, columns)])
             if not blocks:
                 blocks = [["  this Job publishes no phases"]]
+            # 04H: the Job's identity and full objective lead the Run detail.
+            identity = [part for line in job_observation.job_identity_lines(snapshot.document or {}, job)
+                        for part in textwrap.wrap("  " + line, width=max(1, columns), subsequent_indent="    ",
+                                                  break_on_hyphens=False, replace_whitespace=False, drop_whitespace=False) or [""]] + [""]
+            blocks = [identity] + blocks
+            selected = None if selected is None else selected + 1
             height = rows - len(head) - 1
             tall = selected is not None and state.stage_id in phases and len(blocks[selected]) > height
             if tall:

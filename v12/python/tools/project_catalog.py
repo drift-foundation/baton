@@ -47,8 +47,12 @@ def _authenticate(selector, selector_path):
     path = Path(places["deployment"])
     info = path.lstat()
     private_root = not Path(places["destination"]).stat().st_mode & 0o011
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != actor["uid"] or (not private_root and info.st_mode & 0o022):
-        raise Refusal("catalog requires an owner-controlled installed deployment")
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != actor["uid"]:
+        raise Refusal("catalog requires an owner-controlled installed deployment: " + str(path) + " must be a regular file "
+                      "owned by this account; restore the installed deployment.json there, or install a new destination")
+    if not private_root and info.st_mode & 0o022:
+        raise Refusal("catalog requires an owner-controlled installed deployment: " + str(path) + " is writable by group "
+                      "or others; fix it with `chmod go-w " + str(path) + "` and retry")
     document = json.loads(path.read_bytes())
     if type(document) is not dict or type(document.get("workers")) is not list:
         raise Refusal("catalog requires installed worker source configuration")

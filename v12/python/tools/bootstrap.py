@@ -401,7 +401,7 @@ def persist_identity(places, uuid):
     it by `conflicts` like any other repeat.
     """
     place = Path(places["identity"])
-    place.parent.mkdir(parents=True, exist_ok=True)
+    owner_directory(place.parent)
     document = json.dumps({"schema": IDENTITY_SCHEMA,
                            "authority_uuid": uuid}, sort_keys=True) + "\n"
     try:
@@ -967,7 +967,7 @@ def _authority(places, uuid, *, opener=None):
     if Path(places["authority_store"]).exists():
         return Authority.open(places["authority_store"],
                               expected_authority_uuid=uuid)
-    Path(places["authority_store"]).parent.mkdir(parents=True, exist_ok=True)
+    owner_directory(Path(places["authority_store"]).parent)
     return Authority.create(places["authority_store"], authority_uuid=uuid)
 
 
@@ -1389,11 +1389,77 @@ def conflicts(places, record):
     return found
 
 
+# Jobs 04F/003: THE MODES AN INSTANCE'S OWN NAMES GET, named rather than
+# inherited from the umask. A creation mode is umask-filtered, so an operator
+# umask of 0002 made the destination and its stores 0775 and every owner
+# command then refused the installation it had just made. Directories are
+# 0755 and documents 0644 whatever the umask; only the prerequisite roots are
+# private (PREREQUISITE_MODE).
+OWNER_DIRECTORY_MODE = 0o755
+OWNER_FILE_MODE = 0o644
+
+
+def owner_writable(place):
+    """The refusal text for a group- or other-writable owner path, or None."""
+    import stat
+
+    try:
+        mode = stat.S_IMODE(os.lstat(place).st_mode)
+    except FileNotFoundError:
+        return None
+    if not mode & 0o022:
+        return None
+    return (str(place) + " is writable by group or others (mode "
+            + format(mode, "04o") + "); an installation's owner-controlled "
+            "paths may be written only by their owner. Fix it with "
+            "`chmod go-w " + str(place) + "` and retry.")
+
+
+def owner_directory(place):
+    """Create `place` and its missing ancestors at OWNER_DIRECTORY_MODE.
+
+    `Path.mkdir(parents=True)` gives every directory it makes the umask's
+    answer. Each directory THIS call creates is opened without following a
+    link and given the explicit mode; one that already exists is left exactly
+    as it is (custody and the owner gate refuse an unsafe one, naming the fix).
+    """
+    place = Path(place)
+    missing = []
+    probe = place
+    while not os.path.lexists(probe) and probe != probe.parent:
+        missing.append(probe)
+        probe = probe.parent
+    for one in reversed(missing):
+        try:
+            os.mkdir(one, OWNER_DIRECTORY_MODE)
+        except FileExistsError:
+            continue
+        handle = os.open(one, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                         | os.O_CLOEXEC)
+        try:
+            os.fchmod(handle, OWNER_DIRECTORY_MODE)
+        finally:
+            os.close(handle)
+    if not place.is_dir():
+        raise NotADirectoryError(str(place) + " is not a directory")
+    return place
+
+
+def owner_file(place):
+    """Give a file this attempt created the explicit OWNER_FILE_MODE."""
+    handle = os.open(place, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fchmod(handle, OWNER_FILE_MODE)
+    finally:
+        os.close(handle)
+
+
 def _publish(place, document):
     """Atomically, so an interrupted write cannot turn a known configuration
-    into partial JSON."""
+    into partial JSON. At OWNER_FILE_MODE whatever the umask (Job 04F)."""
     temporary = Path(str(place) + ".tmp")
     temporary.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
+    owner_file(temporary)
     os.replace(temporary, place)
 
 
@@ -1704,8 +1770,11 @@ def prepare(document, *, stream=sys.stdout, opener=None, installing=False):
     # changed pool moves on by one from the ACTIVE generation, and an
     # unchanged one -- including a pool an image upgrade already advanced and
     # recorded -- keeps it, so nothing is bumped twice. A fresh root keeps
-    # what the document names.
-    if os.path.isfile(places["job_store"]):
+    # what the document names. So does one that configures no worker: start
+    # activates no pool for it (`stage_execution`, "no capacity means no pool
+    # to predict or activate"), and since install initializes the Job store
+    # (Job 003) its presence alone no longer means a pool was ever activated.
+    if os.path.isfile(places["job_store"]) and configured.get("workers"):
         from tools import pool
         minted = pool.minted_generation(configured, configured)
         if minted != document["pool_generation"]:
@@ -1737,12 +1806,12 @@ def prepare(document, *, stream=sys.stdout, opener=None, installing=False):
     pool_change_preflight(document, uuid)
 
     # -- and only now -----------------------------------------------------
-    Path(places["state_root"]).mkdir(parents=True, exist_ok=True)
+    owner_directory(places["state_root"])
     # THE IDENTITY IS PERSISTED BEFORE THE AUTHORITY IT NAMES IS CREATED, so a
     # store that exists is always one this root can still account for.
     uuid = persist_identity(places, uuid)
-    Path(places["deployment_state"]).mkdir(parents=True, exist_ok=True)
-    Path(places["authority_store"]).parent.mkdir(parents=True, exist_ok=True)
+    owner_directory(places["deployment_state"])
+    owner_directory(Path(places["authority_store"]).parent)
     authority = _authority(places, document["authority_uuid"], opener=opener)
     try:
         created = _compose(authority, document, stream=stream)
@@ -1982,7 +2051,7 @@ def prepare_repositories(document, places, *, runner=None, stream=sys.stdout,
             "cloned from")
 
     planned = repository_plan(document, places)
-    Path(places["destination"]).mkdir(parents=True, exist_ok=True)
+    owner_directory(places["destination"])
     # SERIALIZED WITH EVERY OTHER PREPARATION OF THIS DESTINATION, and the
     # existence checks are inside that lock: two bootstraps preparing one
     # destination would otherwise each find the repositories absent.
@@ -2000,7 +2069,7 @@ def prepare_repositories(document, places, *, runner=None, stream=sys.stdout,
                     "there is already something at " + place + ", which this "
                     "deployment's " + name + " repository would be. Nothing "
                     "here replaces one; prepare a new destination.")
-        Path(places["repository"]).mkdir(parents=True, exist_ok=True)
+        owner_directory(places["repository"])
         return _cloned(document, places, planned, source, runner, stream)
 
 
@@ -2374,6 +2443,13 @@ def custody(places, destination):
     the stores, the logs, the state root, the configuration and the record. The
     runtime and the selector may not, which is what "prepared once" means.
     """
+    # Job 04F: A DESTINATION SOMEBODY ELSE CAN WRITE IS NOT ONE THIS INSTALLS
+    # INTO. Every owner command refuses such a root later; refusing it here,
+    # before any effect, names the same fix.
+    if os.path.isdir(destination):
+        unsafe = owner_writable(destination)
+        if unsafe:
+            raise BootstrapRefusal("the destination " + unsafe)
     resolved_destination = os.path.realpath(destination)
     for name in ("distro", "instance", "lock", "stores", "repository", "logs",
                  "state", "deployment_state", "deployment", "record",
@@ -3413,8 +3489,10 @@ def _runtime_entry(parent, leaf, where, made, source, handles, keep, root):
             made[where] = _OwnedPrerequisite(identity, handle)
             # THE PINNED OBJECT, not the name: a later occupant of the name
             # cannot receive this mode change. The source's own permission
-            # bits are applied, which is what `copytree` preserved.
-            os.chmod('/proc/self/fd/' + str(handle), stat.S_IMODE(held.st_mode))
+            # bits are applied, which is what `copytree` preserved -- without
+            # group/other write (Job 04F): a runtime unpacked under umask 0002
+            # does not make the installed one writable by anyone but its owner.
+            os.chmod('/proc/self/fd/' + str(handle), stat.S_IMODE(held.st_mode) & ~0o022)
         return 'directory'
     if stat.S_ISLNK(held.st_mode):
         # A SYMLINK IS COPIED AS A SYMLINK and is never followed.
@@ -3458,7 +3536,7 @@ def _runtime_entry(parent, leaf, where, made, source, handles, keep, root):
     try:
         opened = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL
                          | os.O_NOFOLLOW | os.O_CLOEXEC,
-                         stat.S_IMODE(held.st_mode), dir_fd=handles[parent])
+                         stat.S_IMODE(held.st_mode) & ~0o022, dir_fd=handles[parent])
     except FileExistsError:
         del made[where]
         raise BootstrapRefusal(
@@ -3489,7 +3567,7 @@ def _runtime_entry(parent, leaf, where, made, source, handles, keep, root):
                     at += os.write(opened, block[at:])
         finally:
             os.close(reading)
-        os.fchmod(opened, stat.S_IMODE(held.st_mode))
+        os.fchmod(opened, stat.S_IMODE(held.st_mode) & ~0o022)
         # THE DIGEST IS THE BYTES THIS COPY STREAMED, not a second read of the
         # file -- a second read is a second document, and the point is to
         # recognise what was written.
@@ -3612,6 +3690,7 @@ def initialize_control_store(places, *, incarnation, clock):
     """
     from baton_v12.worker_manager.store import ControlStore
 
+    created = not os.path.lexists(places["control_store"])
     try:
         store = ControlStore.open(places["control_store"],
                                   incarnation=incarnation, clock=clock)
@@ -3622,10 +3701,45 @@ def initialize_control_store(places, *, incarnation, clock):
             + str(failure) + "); an installation that cannot initialize its "
             "own store is not a prepared one.")
     try:
-        return store.schema_version() if hasattr(store, "schema_version") \
+        version = store.schema_version() if hasattr(store, "schema_version") \
             else None
     finally:
         store.close()
+    # Job 04F: an explicit OWNER_FILE_MODE, as for the Job store -- only for a
+    # file this call created and that is there, and never while an exception
+    # is in flight (it is outside the `finally`, so it cannot replace one).
+    if created and os.path.lexists(places["control_store"]):
+        owner_file(places["control_store"])
+    return version
+
+
+def initialize_job_store(places, *, authority_uuid, incarnation, clock):
+    """Create this instance's Job store through its owning opener, then CLOSE it.
+
+    Job 003. Owner authentication (`tools.manual_job._owner_actor`) proves the
+    custody of the Job store like every other owned name, and DESIGN OBS-0a
+    (2026-10-28) has fresh installation initialize required stores through
+    their owning APIs before reporting success. An install that left it to the
+    first manager start refused `catalog register-team` -- the setup that has
+    to happen BEFORE that start. `JobStore.open` owns empty-store
+    initialization; nothing here adds schema of its own. A store that already
+    exists is opened (adopted or refused by its owner) and left as it is.
+    """
+    from baton_v12.job_manager import JobStore
+
+    created = not os.path.lexists(places["job_store"])
+    try:
+        store = JobStore.open(places["job_store"], authority_uuid=authority_uuid,
+                              incarnation=incarnation, clock=clock)
+    except Exception as failure:
+        raise BootstrapRefusal(
+            "this instance's Job store at " + places["job_store"]
+            + " could not be initialized (" + type(failure).__name__ + ": "
+            + str(failure) + "); an installation that cannot initialize its "
+            "own store is not a prepared one.")
+    store.close()
+    if created:
+        owner_file(places["job_store"])
 
 
 def install(destination, distro, document, *, stream=sys.stdout, now=None,
@@ -3666,14 +3780,14 @@ def install(destination, distro, document, *, stream=sys.stdout, now=None,
             "digests " + current["digest"][:16] + "... Nothing here installs a "
             "runtime it did not verify.")
 
-    Path(places["destination"]).mkdir(parents=True, exist_ok=True)
+    owner_directory(places["destination"])
     with serialized(places, wait):
         # THE DESTINATION IS ASKED ABOUT AGAIN, HOLDING THE LOCK. An admission
         # decides about the RUNTIME; it cannot promise the destination stayed
         # the way it was while `prepare` composed an Authority into it.
         custody(places, destination)
         for name in ("stores", "repository", "logs", "state"):
-            Path(places[name]).mkdir(parents=True, exist_ok=True)
+            owner_directory(places[name])
         # W375516: THE CONFIGURED PREREQUISITES, BEFORE SUCCESS.
         #
         # `install` created four directories of its own and published a
@@ -3813,6 +3927,13 @@ def install(destination, distro, document, *, stream=sys.stdout, now=None,
             # a selector carries a store that opened at least once.
             initialize_control_store(
                 places, incarnation="bootstrap-" + document["authority_uuid"],
+                clock=lambda: _initialized_at(now))
+            # Job 003: AND THE JOB STORE, the same way, so owner commands
+            # (catalog register-team, register-project) work before the
+            # first start.
+            initialize_job_store(
+                places, authority_uuid=document["authority_uuid"],
+                incarnation="bootstrap-" + document["authority_uuid"],
                 clock=lambda: _initialized_at(now))
             try:
                 instance.create(places["instance"], selector)
@@ -4104,6 +4225,19 @@ def main(argv=None, *, stream=sys.stdout, runner=None):
             kept = Path(prepared["places"]["install_inputs"])
             document = dict(document, pool_generation=prepared["pool_generation"])
             _publish(kept, document)
+            # Job 003: AN INSTANCE INSTALLED BEFORE INSTALLATION INITIALIZED
+            # ITS JOB STORE gets it here, so the refusal owner authentication
+            # gives for an absent store has this repeat as its fix. A store
+            # that exists is not touched, and a root with no installed
+            # selector (a checkout deployment) is left to its first start.
+            if os.path.isfile(instance.layout(prepared["places"]["state_root"])["instance"]) \
+                    and not os.path.lexists(prepared["places"]["job_store"]):
+                initialize_job_store(
+                    prepared["places"], authority_uuid=prepared["authority_uuid"],
+                    incarnation="bootstrap-" + prepared["authority_uuid"],
+                    clock=lambda: _initialized_at(None))
+                print("job store     " + prepared["places"]["job_store"]
+                      + " (initialized)", file=stream)
             print("install       " + str(kept) + " (kept in step with the "
                   "configuration)", file=stream)
         return 0

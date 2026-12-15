@@ -46,6 +46,7 @@ composed the ports itself, all fixed in this candidate:
 import io
 import json
 import os
+import stat
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -1990,6 +1991,156 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         self.assertEqual(
             [one["job_id"] for one in self.install_document()["jobs"]],
             ["job-a"])
+
+
+class AFreshInstallNeedsNoManualStep(ConnectedCreationCase):
+    """Jobs 003 and 04F, joined: the documented fresh-install path under an
+    ordinary operator umask of 0002, set in this process.
+
+    `tools.bootstrap.main` installs the destination and the real catalog
+    command registers a team and a project -- with no fixture-created store,
+    no `ControlStore.open`/`JobStore.open` stand-in for a first start and no
+    chmod. Then every path the install created is held to "no group/other
+    write". The runtime stand-in and `_identity_of` are this suite's usual
+    ones; nothing is built or executed.
+    """
+
+    def setUp(self):
+        previous = os.umask(0o002)
+        self.addCleanup(os.umask, previous)
+        super().setUp()
+
+    def fresh(self):
+        document = self.document(owner_participant="baton.slaw")
+        document.pop("state_root", None)
+        inputs = os.path.join(self.root, "operator-inputs.json")
+        Path(inputs).write_text(json.dumps(document))
+        runtime = self.stand_in_runtime()
+        said = {"command": "baton-v12-stack", "frozen": True,
+                "python": "3.13.7", "platform": "Linux", "machine": "x86_64",
+                "schema_assets": {"agent-session-1.0": 10,
+                                  "input-manifest-template": 30,
+                                  "worker-control-1.0": 20},
+                "native_rpds": str(Path(runtime) / "_internal" / "lib.so")}
+        out = io.StringIO()
+        with mock.patch.object(bootstrap, "_identity_of",
+                               lambda command, runtime=None, distro=None: said):
+            code = bootstrap.main(
+                ["--inputs", inputs, "--destination", self.state,
+                 "--distro", runtime, "--no-repositories"], stream=out)
+        return code, out.getvalue()
+
+    def catalog(self, verb, *operands, expected=0):
+        from tools import instance, project_catalog
+
+        out = io.StringIO()
+        selector = instance.layout(self.state)["instance"]
+        code = project_catalog.main([verb, "--instance", selector, *operands],
+                                    stream=out)
+        self.assertEqual(code, expected, out.getvalue())
+        return out.getvalue()
+
+    def register_team(self, team, expected=0):
+        return self.catalog("register-team", "--team", team, "--name", "Fresh",
+                            "--operation-id", "fresh-team-" + team,
+                            expected=expected)
+
+    def writable(self):
+        offenders = []
+        for directory, names, files in os.walk(self.state):
+            for name in [directory] + [os.path.join(directory, one)
+                                       for one in names + files]:
+                info = os.lstat(name)
+                if not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o022:
+                    offenders.append((name, oct(stat.S_IMODE(info.st_mode))))
+        return offenders
+
+    def test_bootstrap_then_owner_catalog_operations_need_no_manual_step(self):
+        from tests.job_manager.project_fixture import PROJECT
+
+        code, said = self.fresh()
+        self.assertEqual(code, 0, said)
+        self.assertEqual(os.umask(0o002), 0o002)
+        self.owned = instance_identity(self.state)
+        team = fixture_job_id("fresh-team")
+        receipt = json.loads(self.register_team(team))
+        self.assertEqual(json.loads(self.register_team(team)), receipt)
+        source = [one for one in self.configuration()["workers"]
+                  if one["role"] == "implementation"][0]
+        self.catalog("register-project", "--project", PROJECT, "--name",
+                     "Fresh project", "--team", team, "--source",
+                     source["deployment"]["nominated_source"],
+                     "--operation-id", "fresh-project")
+        self.assertIn(team, self.catalog("list-teams"))
+        self.assertIn(PROJECT, self.catalog("list-projects"))
+        # THE JOB STORE IS THE INSTALL'S, initialized by its owning opener.
+        self.assertTrue(os.path.isfile(self.owned["job_store"]))
+        store, _creation = self.rows()
+        self.assertIsNotNone(store)
+        # BOTH STORES THE INSTALL INITIALIZED carry the explicit owner mode.
+        for name in ("control_store", "job_store"):
+            self.assertEqual(stat.S_IMODE(os.lstat(self.owned[name]).st_mode), 0o644, name)
+        self.assertEqual(self.writable(), [])
+
+    def test_a_failed_control_store_open_surfaces_its_own_error(self):
+        from baton_v12.worker_manager.store import ControlStore
+        from tools import instance
+
+        places = instance.layout(os.path.join(self.root, "never-installed"))
+        with mock.patch.object(ControlStore, "open",
+                               side_effect=OSError("the disk went away")):
+            with self.assertRaises(bootstrap.BootstrapRefusal) as raised:
+                bootstrap.initialize_control_store(
+                    places, incarnation="bootstrap-test",
+                    clock=lambda: "2026-09-02T00:00:00.000Z")
+        said = str(raised.exception)
+        self.assertIn("OSError: the disk went away", said)
+        self.assertIn(places["control_store"], said)
+        self.assertNotIsInstance(raised.exception.__context__, FileNotFoundError)
+        self.assertFalse(os.path.lexists(places["control_store"]))
+
+    def test_a_group_writable_destination_is_refused_before_install(self):
+        # The fixture persisted this root's identity, so the destination
+        # already exists; an operator made it group-writable.
+        os.chmod(self.state, 0o775)
+        code, said = self.fresh()
+        self.assertEqual(code, 2, said)
+        self.assertIn("chmod go-w " + self.state, said)
+        self.assertFalse(os.path.lexists(os.path.join(self.state, "instance.json")))
+        os.chmod(self.state, 0o755)
+        code, said = self.fresh()
+        self.assertEqual(code, 0, said)
+
+    def test_a_group_writable_destination_is_refused_by_owner_commands(self):
+        code, said = self.fresh()
+        self.assertEqual(code, 0, said)
+        os.chmod(self.state, 0o775)
+        team = fixture_job_id("fresh-team")
+        refused = self.register_team(team, expected=2)
+        self.assertIn("destination at " + self.state, refused)
+        self.assertIn("chmod go-w " + self.state, refused)
+        self.assertEqual(json.loads(self.catalog("list-teams")), [])
+        os.chmod(self.state, 0o755)
+        self.register_team(team)
+
+    def test_an_instance_installed_without_a_job_store_is_told_the_repeat(self):
+        from tools import instance
+
+        code, said = self.fresh()
+        self.assertEqual(code, 0, said)
+        places = instance.layout(self.state)
+        os.unlink(places["job_store"])
+        team = fixture_job_id("fresh-team")
+        refused = self.register_team(team, expected=2)
+        self.assertIn(places["job_store"] + " does not exist", refused)
+        self.assertIn("bootstrap --inputs " + places["install_inputs"], refused)
+        out = io.StringIO()
+        self.assertEqual(bootstrap.main(["--inputs", places["install_inputs"],
+                                         "--no-repositories"], stream=out),
+                         0, out.getvalue())
+        self.assertIn(places["job_store"] + " (initialized)", out.getvalue())
+        self.register_team(team)
+        self.assertEqual(self.writable(), [])
 
 
 if __name__ == "__main__":

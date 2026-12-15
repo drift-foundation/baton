@@ -1183,7 +1183,12 @@ class TheFAILEDReviewEndingReadsRetainedFactsOverRealStores(
         import inspect
 
         from tools import single_worker
-        ending = inspect.getsource(single_worker._SingleWorker.ending)
+        # Job 04C: `ending` delegates to `_ending` and then ends the
+        # credential; the body that mounts is `_ending`, and the public door
+        # must still reach it.
+        self.assertIn("self._ending(stage, job)",
+                      inspect.getsource(single_worker._SingleWorker.ending))
+        ending = inspect.getsource(single_worker._SingleWorker._ending)
         self.assertIn("self._mounted(stage, attempt_id, checkpoint=False,",
                       ending)
         mounted = inspect.getsource(single_worker._SingleWorker._mounted)
@@ -1406,7 +1411,10 @@ class TheFAILEDReviewEndingReadsRetainedFactsOverRealStores(
         for name in ("settle_ended_attempt", "_held_research_ending"):
             self.assertIn("writer=False", inspect.getsource(getattr(single_worker._SingleWorker, name)))
         # AND IT IS THE ENDING, named from the function that contains it.
-        ending = inspect.getsource(single_worker._SingleWorker.ending)
+        # Job 04C: the public `ending` delegates to `_ending`, which mounts.
+        self.assertIn("self._ending(stage, job)",
+                      inspect.getsource(single_worker._SingleWorker.ending))
+        ending = inspect.getsource(single_worker._SingleWorker._ending)
         self.assertIn("writer=False", ending)
         abandoning = inspect.getsource(
             single_worker._SingleWorker.abandon_attempt)

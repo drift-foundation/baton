@@ -273,6 +273,162 @@ class HostPhases(unittest.TestCase):
         self.assertEqual(self.manager('close-job', '--job', 'study')['action'], 'close-job')
         self.assertIsNotNone(c.job._connection.execute("SELECT closed_at FROM manual_jobs WHERE job_id='study'").fetchone()[0])
 
+    def test_project_bound_work_host_run_shows_work_identity_project_and_host(self):
+        """04H: a host Run joins its Work's project binding, display id and name at read time."""
+        from baton_v12.authority import Authority
+        from baton_v12.job_manager import project_views
+        from tools import instance, project_catalog
+        c = self.case
+        selector = instance.read(c.places['instance'])
+        owner = project_catalog._authenticate(selector, c.places['instance'])
+        self.assertTrue(owner.sources, 'the fixture deployment names a nominated source')
+        team, project = str(uuid.uuid4()), str(uuid.uuid4())
+        with Authority.open(c.authority_path, expected_authority_uuid=c.config['authority_uuid']) as authority:
+            authority.register_team(owner, team, 'Baton', operation_id=str(uuid.uuid4()))
+            authority.register_project(owner, project, 'Baton-v12', team, owner.sources[0], operation_id=str(uuid.uuid4()))
+            capture = authority.capture_work(owner, project_uuid=project, source=owner.sources[0], display_name='Complete v12 setup first',
+                                             objective='Setup works before the first manager start.', operation_id=str(uuid.uuid4()))
+            work, display = capture['work_id'], authority.work_display_id(capture['work_id'])
+        self.assertTrue(display)
+        opened = self.manager('open-host-run', '--work', display, '--operation', OPERATION,
+                              '--statement', 'Fresh install: register-team works on a fresh bootstrap', '--phase', 'implementation')
+        run = opened['run']['job_id']
+        self.manager('note-host-phase', '--job', run, '--phase', 'implementation', '--body', 'Repro captured', '--operation', 'n1')
+        raw = self.status()
+        # The Job store alone never claims the host Run is unassigned.
+        self.assertEqual(self.job(raw, run)['project_binding']['state'], 'unavailable')
+        document = project_views.catalog(raw, c.authority_path, c.config['authority_uuid'], jobs=c.job)
+        status = self.job(document, run)
+        self.assertEqual((status['project_binding']['state'], status['project_binding']['project_name'], status['display_name']),
+                         ('bound', 'Baton-v12', 'Complete v12 setup first'))
+        self.assertEqual(project_views.select(document, project)['jobs'][0]['job_id'], run)
+        line = next(one for one in self.list_line(document).splitlines() if 'HOST' in one)
+        self.assertTrue(line.startswith('  ' + display + ' '), line)
+        self.assertIn('Complete v12 setup first', line)
+        self.assertRegex(line, r'Baton-v12 \| +Baton ')
+        self.assertIn('M HOST · implementation (host) · Repro captured', line)
+        self.assertNotIn('AWAITING ASSIGNMENT', line)
+        self.assertNotIn(run[:3] + ' ', line[:6])
+        view = job_tui.view_of(type('S', (), {'document': document})())
+        self.assertEqual(job_tui.search_hits(view, display), [run])
+        self.assertEqual(job_tui.search_hits(view, work), [run])
+        from tools import job_viewer
+        snapshot = job_viewer.Snapshot(document, received_at=0.0)
+        listed = '\n'.join(job_viewer.render_list(snapshot, now=0.0, width=200))
+        detail = '\n'.join(job_viewer.render_detail(snapshot, run, now=0.0))
+        for shown in (listed, detail):
+            self.assertIn('JOB ' + display + ' Complete v12 setup first | Baton-v12', shown)
+            self.assertIn('HOST', shown)
+            self.assertNotIn('AWAITING ASSIGNMENT', shown)
+
+    def objective_shown(self, document, run, objective, *, archive='visible'):
+        """The Run detail (viewer and TUI) leads with its Job and the full objective."""
+        from tools import job_viewer
+        snapshot = job_viewer.Snapshot(document, received_at=0.0)
+        detail = job_viewer.render_detail(snapshot, run, now=0.0)
+        at = next(index for index, line in enumerate(detail) if line.startswith('JOB '))
+        # The JOB header and its headline reason, then the Job identity before every Run fact.
+        identity = next(index for index, line in enumerate(detail) if line.startswith('  Job '))
+        self.assertLessEqual(identity, at + 2, detail[at:at + 4])
+        self.assertLess(identity, next(index for index, line in enumerate(detail) if line.startswith('  Job UUID')))
+        flat = lambda text: ' '.join(text.split())
+        self.assertIn(flat('Objective (revision 1): ' + objective), flat('\n'.join(detail)))
+        frame = job_tui.frame(job_tui.State(screen=job_tui.DETAIL, job_id=run, archive=archive), snapshot, 0.0, None, 80, 60)
+        painted = ' '.join(line.strip() for line in frame.lines)
+        self.assertIn(' '.join(('Objective (revision 1): ' + objective).split()), ' '.join(painted.split()))
+        return detail
+
+    def test_run_detail_leads_with_job_objective(self):
+        """04H: ordinary, host, closed and archived Runs show their Job's objective; missing Work is said."""
+        import copy
+        from baton_v12.authority import Authority
+        from baton_v12.job_manager import project_views
+        from tools import instance, job_viewer, project_catalog
+        c = self.case
+        selector = instance.read(c.places['instance'])
+        owner = project_catalog._authenticate(selector, c.places['instance'])
+        team, project = str(uuid.uuid4()), str(uuid.uuid4())
+        objective = ('Setup must be possible without running the manager. ' * 6).strip()
+        with Authority.open(c.authority_path, expected_authority_uuid=c.config['authority_uuid']) as authority:
+            authority.register_team(owner, team, 'Baton', operation_id=str(uuid.uuid4()))
+            authority.register_project(owner, project, 'Baton-v12', team, owner.sources[0], operation_id=str(uuid.uuid4()))
+            capture = authority.capture_work(owner, project_uuid=project, source=owner.sources[0], display_name='Setup first',
+                                             objective=objective, operation_id=str(uuid.uuid4()))
+            ordinary_objective = authority.work_snapshot()
+        ordinary_objective = next(one for one in ordinary_objective['works'] if one['work_id'] == c.work).get('objective')
+        run = self.manager('open-host-run', '--work', capture['work_id'], '--operation', OPERATION, '--statement', 'Host fix',
+                           '--phase', 'implementation')['run']['job_id']
+        document = project_views.catalog(self.status(), c.authority_path, c.config['authority_uuid'], jobs=c.job)
+        # Host Run.
+        self.objective_shown(document, run, objective)
+        # Ordinary Run of the fixture's Job, when that Work records an objective.
+        detail = job_viewer.render_detail(job_viewer.Snapshot(document, received_at=0.0), 'job-a', now=0.0)
+        self.assertTrue(any(line.startswith('  Job ') for line in detail))
+        # The fixture's ordinary Job was created without a capture, so it says so ...
+        self.assertIsNone(ordinary_objective)
+        self.assertIn('  Objective unavailable (not recorded on this Work)', detail)
+        # ... and with a recorded objective (joined by the Run's stage Work id) it leads the detail.
+        recorded = copy.deepcopy(document)
+        work = next(one for one in recorded['works'] if one['work_id'] == c.work)
+        work.update(objective='Deliver the ordinary implementation and its independent review.', objective_revision=1)
+        self.objective_shown(recorded, 'job-a', work['objective'])
+        # Archived (and closed) Run: the archive view still leads with the objective.
+        archived = copy.deepcopy(document)
+        self.job(archived, run).update(archived=True, lifecycle='closed')
+        self.objective_shown(archived, run, objective, archive='all')
+        # A Work absent from the snapshot is said, never silently omitted.
+        absent = dict(copy.deepcopy(document), works=[])
+        lines = job_viewer.render_detail(job_viewer.Snapshot(absent, received_at=0.0), run, now=0.0)
+        self.assertIn('  Objective unavailable (Work not in this snapshot)', lines)
+        # Closed for real: finish, close, read again.
+        self.manager('finish-host-phase', '--job', run, '--phase', 'implementation', '--outcome', 'success',
+                     '--evidence', 'x.diff', '--note', 'done')
+        self.manager('close-job', '--job', run, '--comment', 'Fixed on host')
+        closed = project_views.catalog(self.status(), c.authority_path, c.config['authority_uuid'], jobs=c.job)
+        self.assertEqual(self.view(closed, run)['headline'], 'CLOSED')
+        self.objective_shown(closed, run, objective)
+
+    def test_objective_is_terminal_safe_with_paragraphs_and_archived_host_run_keeps_identity(self):
+        """04H R1: paragraphs survive and control characters are visible escapes, in TUI and viewer;
+        an archived Work's host Run keeps its Work's binding and objective in the archive view."""
+        import copy
+        from baton_v12.authority import Authority
+        from baton_v12.job_manager import job_archive, project_views
+        from tools import instance, job_viewer, project_catalog
+        c = self.case
+        selector = instance.read(c.places['instance'])
+        owner = project_catalog._authenticate(selector, c.places['instance'])
+        team, project = str(uuid.uuid4()), str(uuid.uuid4())
+        with Authority.open(c.authority_path, expected_authority_uuid=c.config['authority_uuid']) as authority:
+            authority.register_team(owner, team, 'Baton', operation_id=str(uuid.uuid4()))
+            authority.register_project(owner, project, 'Baton-v12', team, owner.sources[0], operation_id=str(uuid.uuid4()))
+            capture = authority.capture_work(owner, project_uuid=project, source=owner.sources[0], display_name='Escapes',
+                                             objective='a\n\nb\x1b[2J', operation_id=str(uuid.uuid4()))
+        run = self.manager('open-host-run', '--work', capture['work_id'], '--operation', OPERATION, '--statement', 'Host fix',
+                           '--phase', 'implementation')['run']['job_id']
+        document = project_views.catalog(self.status(), c.authority_path, c.config['authority_uuid'], jobs=c.job)
+        snapshot = job_viewer.Snapshot(document, received_at=0.0)
+        viewer = job_viewer.render_detail(snapshot, run, now=0.0)
+        painted = list(job_tui.frame(job_tui.State(screen=job_tui.DETAIL, job_id=run), snapshot, 0.0, None, 60, 100).lines)
+        for lines in (viewer, painted):
+            at = next(index for index, line in enumerate(lines) if 'Objective (revision 1): a' in line)
+            self.assertEqual([line.strip() for line in lines[at + 1:at + 3]], ['', 'b\\x1b[2J'])
+            self.assertTrue(lines[at].rstrip().endswith('Objective (revision 1): a'))
+            self.assertFalse(any('\x1b' in line for line in lines))
+        # An archived Work's host Run leaves the live view with its Work and keeps both in the archive view.
+        archived = copy.deepcopy(document)
+        self.job(archived, run)['archived'] = True
+        next(one for one in archived['works'] if one['work_id'] == capture['work_id'])['archived'] = True
+        live, kept = job_archive.split(archived)
+        self.assertNotIn(run, [one['job_id'] for one in live['jobs']])
+        self.assertEqual(([one['job_id'] for one in kept['jobs']], [one['work_id'] for one in kept['works']]), ([run], [capture['work_id']]))
+        merged = job_archive.merge(live, kept)
+        status = self.job(merged, run)
+        self.assertEqual((status['project_binding']['state'], status['project_binding']['project_name']), ('bound', 'Baton-v12'))
+        detail = job_viewer.render_detail(job_viewer.Snapshot(merged, received_at=0.0), run, now=0.0)
+        self.assertIn('  Objective (revision 1): a', detail)
+        self.assertIn('ARCHIVED', detail[[index for index, line in enumerate(detail) if line.startswith('JOB ')][0]])
+
     def decision_count(self, document):
         view = job_tui.view_of(type('S', (), {'document': document})())
         return sum(1 for one in view.jobs if one[1]['headline'] == job_tui.DECISION_NEEDED)

@@ -69,8 +69,10 @@ def catalog(document, path, authority_uuid, jobs=None, control=None, authority=N
         result.update(work_views.job_projection(result, jobs, authority, control, recovery))
         result["project_catalog"] = dict(state="available", projects=projects)
         indexed = {row["project_uuid"]: row for row in projects}
+        works = {work.get("work_id"): work for work in result.get("works") or [] if isinstance(work, dict)}
         result["jobs"] = []
         for job in document["jobs"]:
+            job = host_run_identity(job, works)
             view = dict(job.get("project_binding") or {})
             if view.get("state") == "bound":
                 row = indexed.get(view["project_id"])
@@ -89,6 +91,20 @@ def catalog(document, path, authority_uuid, jobs=None, control=None, authority=N
         result["jobs"] = [dict(job, project_binding=dict(job["project_binding"], state="unavailable", reason="catalog unavailable"))
                           if (job.get("project_binding") or {}).get("state") == "bound" else job for job in document["jobs"]]
     return result
+
+
+def host_run_identity(job, works):
+    """04H: a host Run has no admission receipt; it takes its Work's project
+    binding, display id and display name at every read (nothing is stored),
+    so existing host Runs render correctly without a new operation."""
+    host = job.get("host") or {}
+    work = works.get(host.get("work_id")) if host.get("run") else None
+    if work is None:
+        return job
+    binding = dict(work.get("project_binding") or dict(schema=SCHEMA, state="unavailable", project_id=None, reason="Work binding unavailable"))
+    binding["names_source"] = "host Run's Work"
+    name = work.get("display_name") if isinstance(work.get("display_name"), str) and work["display_name"].strip() else job.get("display_name")
+    return dict(job, project_binding=binding, display_name=name)
 
 
 def project_ids(document):

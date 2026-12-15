@@ -460,7 +460,8 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
             receipt = dict(intent)
             if batch:
                 receipt["workers"] = policy.receipt(batch)
-            with open(journal, "a") as appending:
+            # Job 04F: an explicit 0644, not the umask's answer.
+            with os.fdopen(os.open(journal, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o644), "a") as appending:
                 appending.write(("\n" if torn else "") + json.dumps(
                     dict(receipt, upgrade_id=upgrade_id, completed_at=now()),
                     sort_keys=True) + "\n")

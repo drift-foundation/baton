@@ -307,7 +307,7 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
         lines.append("")
         observed = job_observation.job_view(snapshot.document, job, fault_sentence=fault_sentence, labels=project_views.labels(snapshot.document, job))
         held = next((stage.get("work_id") for stage in (job.get("stages") or ())
-                     if isinstance(stage, dict)), None)
+                     if isinstance(stage, dict)), None) or (job.get("host") or {}).get("work_id")
         front = (displays[held] + " ") if displays.get(held) else ""
         lines.append("JOB " + front + observed["job_name"] + " | " + observed["project_name"] + " | " + observed["team_name"]
                      + "   submission " + str(job.get("submission_id")
@@ -415,12 +415,15 @@ def render_detail(snapshot, job_id, *, now, wall_now=None,
                              for one in snapshot.jobs()) or "nothing"))
     observed = job_observation.job_view(snapshot.document, job, fault_sentence=fault_sentence, labels=project_views.labels(snapshot.document, job))
     held = next((stage.get("work_id") for stage in (job.get("stages") or ())
-                 if isinstance(stage, dict)), None)
+                 if isinstance(stage, dict)), None) or (job.get("host") or {}).get("work_id")
     display = next((work.get("display_id") for work in snapshot.document.get("works", [])
                     if isinstance(work, dict) and work.get("work_id") == held and work.get("display_id")), None)
     lines = ["",
              "JOB " + ((display + " ") if display else "") + observed["job_name"] + " | " + observed["project_name"] + "   " + observed["labelled_headline"],
              *(["  " + observed["headline_reason"]] if observed["headline_reason"] else []),
+             # 04H: the Job's identity and full objective lead the Run facts.
+             *(part for line in job_observation.job_identity_lines(snapshot.document, job)
+               for part in job_observation.wrapped("  " + line, 100, "    ")),
              *(["  Work ID      " + display] if display else []),
              "  Job UUID     " + str(job.get("job_id")),
              "  binding      " + json.dumps(job.get("project_binding"), sort_keys=True),

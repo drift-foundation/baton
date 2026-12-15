@@ -110,6 +110,7 @@
   {"module": "job_integration_command", "argv": ["manager", "record-integration"]},
   {"module": "job_integration_command", "argv": ["manager", "decline-integration"]},
   {"module": "credential_recovery", "argv": ["manager", "credential-recovery-withdraw"]},
+  {"module": "credential_sweep", "argv": ["manager", "credential-sweep"]},
   {"module": "review_uncertainty", "argv": ["manager", "review-uncertainty-items"]},
   {"module": "stopped_settlement", "argv": ["manager", "settlement-preview"]},
   {"module": "stopped_settlement", "argv": ["manager", "settle-stopped"]},

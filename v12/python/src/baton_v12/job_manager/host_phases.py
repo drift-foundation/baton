@@ -402,7 +402,9 @@ def run_status(store, job_id, host):
         terminal_policy='owner-close', execution_limits=None, stages=[], cancellation=None, mode='MANUAL',
         control_mode='MANUAL', lifecycle='closed' if closure else 'open', created_at=run['opened_at'],
         closed_at=closure['recorded_at'] if closure else None, display_name=run['statement'].splitlines()[0][:120],
-        project_binding=dict(schema=project_views.SCHEMA, state='unassigned', project_id=None), host=host)
+        # 04H: never claim "unassigned"; the read joins the Work's binding (project_views.host_run_identity).
+        project_binding=dict(schema=project_views.SCHEMA, state='unavailable', project_id=None,
+                             reason="a host Run takes its Work's project binding from the Authority read"), host=host)
 
 
 def attach(store, jobs):

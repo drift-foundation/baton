@@ -6445,6 +6445,10 @@ class TheHistoricalEntryTakesNoLiveEvidence(unittest.TestCase):
             single_worker._SingleWorker)
         held.stage = self.Composition(answer)
         held.given = {"image_digest": "sha256:" + "b" * 64}
+        # Job 04C: the post-ending credential convergence reads the control
+        # store this fixture does not compose; it is proved in
+        # tests.tools.test_credential_sweep.
+        held._credential_converged = lambda attempt_id: None
         return held
 
     def ending(self, worker, stage):

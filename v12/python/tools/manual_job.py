@@ -62,6 +62,18 @@ def _phase_document(selector, store, job_id, phase, request):
     return dict(document, **candidates[0])
 
 
+def _missing_owner_path(selector, places, name):
+    """The refusal for an absent owned name, with the command that supplies it."""
+    if name == "job_store":
+        # Job 003: installs before installation initialized the Job store.
+        return ("owner commands require this instance's Job store, and " + places["job_store"] + " does not exist "
+                "(this instance was installed before installation initialized it). Initialize it with the one-operand "
+                "repeat: " + places["command"] + " bootstrap --inputs " + places["install_inputs"] + " ; then retry")
+    return ("owner commands require an owner-controlled installation path: " + name + " at " + places[name]
+            + " does not exist; this destination is not a complete installation. Install a new destination with "
+            "bootstrap --inputs <document> --destination <new path> --distro <runtime>")
+
+
 def _owner_actor(selector, selector_path):
     """Authenticate the installing OS account and resolve its configured Authority endpoint."""
     from baton_v12.authority import Authority, Refusal
@@ -69,15 +81,32 @@ def _owner_actor(selector, selector_path):
     uid = os.getuid()
     places = instance.layout(selector["destination"])
     if uid != os.geteuid() or Path(selector_path).absolute() != Path(places["instance"]):
-        raise ContractRefusal("refused", "precondition", "finish-phase requires the installed owner's account and canonical selector")
+        raise ContractRefusal("refused", "precondition", "owner commands require the installed owner's account and canonical selector; "
+                              "run as that account (not setuid) with --instance " + places["instance"])
     try:
         private_root = False
         for name in ("destination", "instance", "install_inputs", "stores", "authority_store", "job_store"):
-            info = Path(places[name]).lstat()
+            place = places[name]
+            try:
+                info = Path(place).lstat()
+            except FileNotFoundError:
+                raise ContractRefusal("refused", "precondition", _missing_owner_path(selector, places, name)) from None
             directory = name in ("destination", "stores")
             right_type = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
-            if info.st_uid != uid or not right_type or (not private_root and info.st_mode & 0o022):
-                raise ContractRefusal("refused", "precondition", "finish-phase requires owner-controlled installation path: " + name)
+            # Every refusal names the path and its fix (Jobs 003/04F).
+            if info.st_uid != uid:
+                raise ContractRefusal("refused", "precondition", "owner commands require an owner-controlled installation path: "
+                                      + name + " at " + place + " is owned by uid " + str(info.st_uid) + ", not this account (uid "
+                                      + str(uid) + "); run this command as the account that installed the instance")
+            if not right_type:
+                raise ContractRefusal("refused", "precondition", "owner commands require an owner-controlled installation path: "
+                                      + name + " at " + place + " is not a " + ("directory" if directory else "regular file")
+                                      + "; restore the installed " + name + " there, or install a new destination")
+            if not private_root and info.st_mode & 0o022:
+                raise ContractRefusal("refused", "precondition", "owner commands require an owner-controlled installation path: "
+                                      + name + " at " + place + " is writable by group or others (mode "
+                                      + format(stat.S_IMODE(info.st_mode), "04o") + "); fix it with `chmod go-w " + place
+                                      + "` and retry")
             if name == "destination":
                 private_root = not info.st_mode & 0o011
         inputs = json.loads(Path(places["install_inputs"]).read_bytes())

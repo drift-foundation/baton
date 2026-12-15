@@ -533,6 +533,11 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     # endpoint; no engine, provider, network or shared resource. The
     # tests.tools package assigns this module to tools-pure.
     "tests.tools.test_broker_root",
+    # 04C credential slot endings and the store-backed sweep: case-owned
+    # temporary control stores and credential homes, fixture credentials and
+    # stubbed engine-facing internals; no engine, provider, network or shared
+    # resource. The tests.tools package assigns this module to tools-pure.
+    "tests.tools.test_credential_sweep",
     "tests.tools.test_terminal_job_archive",
     "tests.tools.test_live_ab",
     "tests.tools.test_managed_integration",

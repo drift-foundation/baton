@@ -76,12 +76,38 @@ def _regular(path):
     return stat.S_IMODE(mode)
 
 
+def _private_directory(place):
+    """`place` and its missing ancestors, each made here at an explicit 0700.
+
+    Job 04F: `mkdir(parents=True, mode=0o700)` gives the INTERMEDIATE
+    directories the umask's answer, so a snapshot's `db/` was 0775 under umask
+    0002. Existing directories are left as they are.
+    """
+    place = Path(place)
+    missing = []
+    probe = place
+    while not os.path.lexists(probe) and probe != probe.parent:
+        missing.append(probe)
+        probe = probe.parent
+    for one in reversed(missing):
+        try:
+            os.mkdir(one, 0o700)
+        except FileExistsError:
+            continue
+        descriptor = os.open(one, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fchmod(descriptor, 0o700)
+        finally:
+            os.close(descriptor)
+    _require(place.is_dir() and not place.is_symlink(), str(place) + " is not a directory; select a snapshot location that is one")
+
+
 def _copy(source, target):
     mode = _regular(source)
     def identity(value):
         return (value.st_dev, value.st_ino, value.st_mode, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
     before = identity(Path(source).stat())
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _private_directory(target.parent)
     with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW), "rb") as reading, open(target, "wb") as writing:
         _require(identity(os.fstat(reading.fileno())) == before, str(source) + " changed during snapshot; retry snapshot")
         shutil.copyfileobj(reading, writing)
@@ -178,7 +204,7 @@ def _snapshot(place, *, stream, output=None, include_data=False):
         _require(record["include_data"] == include_data, "snapshot options differ; choose a new --output")
         print("snapshot already complete " + str(target), file=stream)
         return target
-    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _private_directory(parent)
     # Configuration publication and lifecycle changes are excluded. Online
     # backup owns its SQLite-internal transaction; never retain a transaction
     # across filesystem work or another store (DESIGN DB-1/DB-4). Each source's
@@ -207,7 +233,7 @@ def _snapshot(place, *, stream, output=None, include_data=False):
                 source = Path(paths[key])
                 relative = source.relative_to(document["destination"])
                 destination = root / relative
-                destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                _private_directory(destination.parent)
                 _backup(readers[key], destination)
                 os.chmod(destination, _regular(source))
                 sources[str(relative)] = str(source)

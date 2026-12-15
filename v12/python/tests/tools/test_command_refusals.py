@@ -35,7 +35,7 @@ MODULES = {
  'replacement_withdrawal': (['manager','withdraw-replacement'], []),
  'design_approval_command': (['manager'], []),
  'recover_answered': (['manager','recover-answered'], []),
- 'job_integration_command': (['manager'], []), 'credential_recovery': (['manager'], []),
+ 'job_integration_command': (['manager'], []), 'credential_recovery': (['manager'], []), 'credential_sweep': (['manager'], []),
  'review_uncertainty': (['manager'], []), 'stopped_settlement': (['manager'], []),
  'job_cancellation': (['manager'], []), 'recovery_decision': (['manager'], []),
  'publication_decision': (['manager'], []),

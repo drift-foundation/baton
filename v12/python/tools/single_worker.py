@@ -3140,9 +3140,12 @@ class _SingleWorker:
         # every other reader sees and the one a restart reaches too. Reading
         # it back also means this answer cannot disagree with the projection
         # taken a moment later in the same tick.
-        return {"execution_runtime":
-                attempt_runtime_of(self.control,
-                                   attempt_id)["execution_runtime"]}
+        recorded = attempt_runtime_of(self.control, attempt_id)["execution_runtime"]
+        if recorded == "destroyed":
+            # Job 04C: a runtime removed outside the manager can never mount
+            # its slot again; the credential ends on the observation.
+            self._credential_converged(attempt_id)
+        return {"execution_runtime": recorded}
 
     def _enqueue_activity(self, attempt_id):
         """Hand one attempt to the ingestion helper. NEVER raises at the sweep.
@@ -3335,16 +3338,22 @@ class _SingleWorker:
             if runtime["cleanup"] == "pending" else None
         if runtime["execution_runtime"] == "not-started":
             if self._assignment_ended(expect):
-                return dict(released=released, finished=intake.finish_prelaunch_unfenced(self.control, attempt_id=attempt_id))
+                finished = intake.finish_prelaunch_unfenced(self.control, attempt_id=attempt_id)
+                self._credential_converged(attempt_id)
+                return dict(released=released, finished=finished)
             # Absent, live or unreadable: uncertain, so the Authority fences it.
             self.fence_unstarted_attempt(stage, reason=reason)
-        return dict(released=released, settled=intake.settle_fenced_unstarted(self.control, self.port, attempt_id=attempt_id))
+        settled = intake.settle_fenced_unstarted(self.control, self.port, attempt_id=attempt_id)
+        self._credential_converged(attempt_id)
+        return dict(released=released, settled=settled)
 
     def settle_unstarted_attempt(self, stage):
         """Work 030: finish a pre-attach fence's ending through its owner."""
         from baton_v12.worker_manager import intake
         boundaries.identity(stage["attempt_id"], "a runtime attempt id")
-        return intake.settle_fenced_unstarted(self.control, self.port, attempt_id=stage["attempt_id"])
+        settled = intake.settle_fenced_unstarted(self.control, self.port, attempt_id=stage["attempt_id"])
+        self._credential_converged(stage["attempt_id"])
+        return settled
 
     def recover_failed_input(self, *, stage, selection, failure, authorization, profile, retention_policy_digest):
         from baton_v12.worker_manager import implementation_recovery
@@ -3410,7 +3419,16 @@ class _SingleWorker:
             adapter = self._adapter(roots, None, orphan, launched, stage=stage, attempt_id=attempt)
             if retire_stopped and launched is not None and getattr(launched, "exchange", None) is not None:
                 intake.retain_removal_terminal(self.control, attempt_id=attempt, observation=exchange.observation(launched.exchange))
-            return intake.settle_ended_attempt(self.control, adapter, attempt_id=attempt, retire_stopped=retire_stopped)
+            settled = intake.settle_ended_attempt(self.control, adapter, attempt_id=attempt, retire_stopped=retire_stopped)
+            # Job 04C: THE CREDENTIAL ENDS WITH THE SETTLEMENT, on both branches.
+            # The non-retiring branch settles a runtime already proved destroyed
+            # and composed no credential ending, so owner Start and a cancelled
+            # review's retirement left the slot (possibly a refresh-capable
+            # login) and a `live` lifecycle record for good. The runtime is
+            # positively absent here, so nothing can hold the mount; the
+            # removal is unlink-and-prove and idempotent on every replay.
+            self.credential_home.tear_down_orphan(attempt)
+            return settled
         finally:
             self._released()
             workspaces.release_adopted_workspace(roots)
@@ -3433,9 +3451,11 @@ class _SingleWorker:
         """
         opened = []
         try:
-            return self._abandon_attempt_over(
+            answered = self._abandon_attempt_over(
                 opened, attempt_id=attempt_id, reason=reason, stage=stage,
                 seconds=seconds, reclaim=reclaim)
+            self._credential_converged(attempt_id)
+            return answered
         finally:
             for roots in opened:
                 workspaces.release_adopted_workspace(roots)
@@ -3608,7 +3628,26 @@ class _SingleWorker:
             self.control, self.port, attempt_id=attempt_id,
             retention_policy_digest=digest)
 
+    def _credential_converged(self, attempt_id):
+        """Job 04C: end this attempt's credential once the STORE shows it ended.
+
+        Every ending's own act normally tears the delivery down; this is the
+        convergence for the ones that did not compose a delivery or an orphan
+        (a configuration with no resolution any more, a runtime destroyed
+        outside the manager, an ending replayed after a cut). The decision is
+        `credential_sweep.ended` over the control store, never the record's own
+        word; a runtime that may still hold the mount keeps its slot.
+        """
+        from tools import credential_sweep
+        if credential_sweep.ended(self.control, attempt_id)[0]:
+            self.credential_home.tear_down_orphan(attempt_id)
+
     def ending(self, stage, job):
+        answered = self._ending(stage, job)
+        self._credential_converged(stage["attempt_id"])
+        return answered
+
+    def _ending(self, stage, job):
         """Drive ONE answered attempt through the already-ruled ending.
 
         THE ORDER IS THE RULING'S AND IS NOT AN IMPLEMENTATION CHOICE:

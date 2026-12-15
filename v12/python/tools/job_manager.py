@@ -1495,6 +1495,10 @@ def _serve(taken, clock, stream):
                       f"incarnation={taken.incarnation!r} "
                       f"operations={taken.operations!r}",
                       file=sys.stderr, flush=True)
+                # Job 04C: ENDED ATTEMPTS' CREDENTIALS GO AT STARTUP, decided
+                # by the control store; a live attempt's slot is kept.
+                from tools import credential_sweep
+                credential_sweep.serving_sweep(control, getattr(operations, "configuration", {}))
                 running = [True]
 
                 def stop(number, frame):
@@ -1584,6 +1588,8 @@ def _serve(taken, clock, stream):
                     start_command.answer_requests(store, control, clock=clock)
                     from tools import owner_settlement as settlement_command
                     settlement_command.answer_requests(store, control, clock=clock)
+                    # Job 04C: and after the owner's endings just answered.
+                    credential_sweep.serving_sweep(control, getattr(operations, "configuration", {}))
                     configuration = getattr(operations, "configuration", {})
                     root = str(Path(configuration["state_root"]).parent) if configuration.get("state_root") else None
                     ownership = _answer_requests(taken, store, control, instance_id=root)
@@ -1823,6 +1829,7 @@ DELEGATED_HELP = {
     "reopen-worker": "Reopen a worker for allocations.",
     "retire-worker": "Retire a closed worker after its allocations end.",
     "credential-recovery-withdraw": "Withdraw a failed credential initialization.",
+    "credential-sweep": "Remove credential slots of attempts the store shows ended.",
     "review-uncertainty-items": "Read delivered review uncertainty decisions.",
     "settlement-preview": "Preview settlement evidence for a stopped attempt.",
     "settle-stopped": "Record settlement of a proved stopped attempt.",
@@ -1886,7 +1893,7 @@ def main(argv, *, clock=None, stream=None):
         from tools import job_thread
         return job_thread.main(argv[1:], clock=clock, stream=stream)
     from tools import (job_cancellation, publication_decision,
-                       recovery_decision, stopped_settlement, review_uncertainty, credential_recovery)
+                       recovery_decision, stopped_settlement, review_uncertainty, credential_recovery, credential_sweep)
     if argv and argv[0] in ("design-proposal", "approve-design"):
         from tools import design_approval_command
         return design_approval_command.main(argv, clock=clock, stream=stream)
@@ -1905,6 +1912,8 @@ def main(argv, *, clock=None, stream=None):
         return job_integration_command.main(argv, clock=clock, stream=stream)
     if argv and argv[0] in credential_recovery.COMMANDS:
         return credential_recovery.main(argv, clock=clock, stream=stream)
+    if argv and argv[0] in credential_sweep.COMMANDS:
+        return credential_sweep.main(argv, clock=clock, stream=stream)
     if argv and argv[0] in review_uncertainty.COMMANDS:
         return review_uncertainty.main(argv, clock=clock, stream=stream)
     if argv and argv[0] in stopped_settlement.COMMANDS:
