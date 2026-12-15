@@ -70,7 +70,7 @@ directly when it is stopped.
 exact container through the engine:
 
 ```sh
-baton-v12-stack manager take-manual-control --instance I --job JOB --operation TAKE_ID
+baton-v12-stack job take-manual-control J --run JOB --instance I --operation TAKE_ID
 docker stop <runtime-id>     # or docker kill; the owner's own engine act
 ```
 
@@ -88,7 +88,7 @@ operation.
 reservation:
 
 ```sh
-baton-v12-stack manager settle-attempt --instance I --job JOB \
+baton-v12-stack run settle-attempt JOB --instance I \
     --phase design --attempt ATTEMPT --operation SETTLE_ID
 ```
 
@@ -106,8 +106,8 @@ Settlement and Start refuse; settlement names the recovery. With the manager
 stopped and the engine answering again:
 
 ```sh
-baton-v12-stack manager settlement-preview --instance I --job JOB --attempt ATTEMPT
-baton-v12-stack manager settlement-remove --instance I --job JOB --attempt ATTEMPT \
+baton-v12-stack run settlement-preview JOB --instance I --attempt ATTEMPT
+baton-v12-stack run settlement-remove JOB --instance I --attempt ATTEMPT \
     --digest DIGEST --reason "engine lost the runtime"
 ```
 
@@ -117,7 +117,7 @@ removal requires that digest and refuses a stale one. Then `settle-attempt` and
 unobservable container refuses by name.
 
 **After settlement.** The owner can retry the Job with a deliberate
-`manager start-phase` where that Start contract serves the phase
+`run start-phase R` where that Start contract serves the phase
 (implementation, review, design-review, design), or dismiss it: `take-manual-control`
 followed by `close-job` with the owner's own comment (for 00K, a superseded
 design). A dismissed phase's released worker is ordinary capacity — the next

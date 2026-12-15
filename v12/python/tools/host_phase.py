@@ -34,8 +34,8 @@ def _threads(authority, work_id, names, selector_path):
         seen = authority.work_discussion(work_id, name)
         if not seen["threads"]:
             raise ContractRefusal("refused", "precondition", "Work " + work_id + " has no thread " + name
-                                  + "; open it first: baton-v12-stack work open-thread --instance " + str(selector_path)
-                                  + " --work " + work_id + " --thread " + name + " --operation-id <uuid>")
+                                  + "; open it first: baton-v12-stack job thread open " + work_id + " --instance " + str(selector_path)
+                                  + " --thread " + name + " --operation-id <uuid>")
         linked.append(dict(work_id=work_id, thread=seen["threads"][0]["thread"],
                            through=max((post["seq"] for post in seen["posts"]), default=0)))
     return linked
@@ -88,7 +88,7 @@ def main(argv, *, clock=None, stream=None):
                 authority.project_work(work_id)
             except Exception as error:
                 raise ContractRefusal("refused", "precondition", "no such Work " + args.work + " (" + str(error)
-                                      + "); list Works with `baton-v12-stack work list --instance " + str(args.instance) + "`") from error
+                                      + "); list Jobs with `baton-v12-stack job list --instance " + str(args.instance) + "`") from error
             threads = _threads(authority, work_id, args.thread, args.instance)
             job_id = host_phases.run_id_for(args.operation)
             known = host_phases.host_run_of(store, job_id)

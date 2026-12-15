@@ -1,7 +1,7 @@
 # Ordinary Job project admission
 
 Owner-selected slice B, 2026-11-29. New ordinary Jobs require `--project UUID`
-on the existing host `manager create` command. The installation must name its
+on the existing host `job create --schedule` command. The installation must name its
 `owner_participant`; only its authenticated owner OS account may submit creation
 requests. A host copilot uses that interface on owner approval. Team membership,
 a participant name in a request, and worker messages do not grant creation.
@@ -51,16 +51,16 @@ stewardship policy, worker creation surface or live migration.
 
 ## Starting captured parked Work
 
-`manager start-work` nominates one existing captured Work for an ordinary automatic
+`job schedule J` nominates one existing captured Work for an ordinary automatic
 Job. Capture continues to use `Authority.capture_work`; this slice adds no capture
 CLI or TUI backlog. Use the installed owner account and the installed instance
 selector file:
 
 ```text
-baton-v12-stack manager start-work --instance /absolute/instance.json --work FULL-WORK-ID \
+baton-v12-stack job schedule FULL-WORK-ID --instance /absolute/instance.json \
   --source-commit FULL-GIT-COMMIT --task "Implementation name" --work-scope v12 --test-scope v12/python/tests \
   --acceptance "Observable result" --request-file /owner-storage/start.json
-baton-v12-stack work show --instance /absolute/instance.json --work FULL-WORK-ID
+baton-v12-stack job status FULL-WORK-ID --instance /absolute/instance.json
 ```
 
 Nomination requires `--source-commit`: a full lowercase Git commit object ID
@@ -84,7 +84,7 @@ request. A serving manager consumes the same durable queue as direct admission;
 `--no-wait` returns pending without cancelling it. Exact replay returns the full
 original creation receipt. A second UUID cannot nominate the same Work again.
 
-`work show` is read-only. It returns capture, selection, activation, admission
+`job status J` is read-only. It returns capture, selection, activation, admission
 state and the retained request for recovery, including the original Job UUID.
 `nominated-admission-incomplete` is a retained selection awaiting completion,
 not an executable backlog item. Eligibility or permission problems hold that

@@ -1057,7 +1057,7 @@ def _close(taken):
     from baton_v12.authority.core import INTAKE_OUTCOMES
 
     if taken.outcome == "satisfied-elsewhere" and taken.verb != "satisfied-elsewhere":
-        return _refused("use disposition satisfied-elsewhere with typed delivering evidence")
+        return _refused("use `job satisfied-elsewhere J` with typed delivering evidence")
     if taken.outcome not in INTAKE_OUTCOMES:
         return _refused(
             f"{taken.outcome!r} is not a terminal outcome; this authority "

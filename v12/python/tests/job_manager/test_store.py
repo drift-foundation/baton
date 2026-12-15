@@ -159,11 +159,11 @@ class Ownership(JobManagerCase):
                     self.assertIn(f"is schema '{version}', an older format", said)
                     self.assertIn(f"serves schema {SCHEMA_VERSION} only", said)
                     if version == "18":
-                        self.assertIn("job-store --instance <instance.json> convert", said)
+                        self.assertIn("admin run-store --instance <instance.json> convert", said)
                     else:
                         self.assertIn("Its converter requires schema 18. Use the documented forward "
                                       "conversion for your source version.", said)
-                        self.assertNotIn("job-store --instance", said)
+                        self.assertNotIn("run-store --instance", said)
                     self.assertIn("Nothing was changed", said)
                     with open(self.job_path, "rb") as handle:
                         self.assertEqual(handle.read(), older)

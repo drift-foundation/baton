@@ -39,9 +39,9 @@ existing selectors; replacement is `job replace-run J --expect-run R`, and a
 fresh attempt keeps all its operands as `run fresh-attempt R`. The 045 host verbs
 are `job open-host-run J` and `run add-host-phase|start-host-phase|note-host-phase|finish-host-phase R`;
 an unadmitted replacement is withdrawn with `job withdraw-replacement J --expect-run R`.
-Instance lifecycle (`start`, `stop`, `publish`, `repository`,
-`upgrade-runtime`, `bootstrap`) and the admission drain verbs keep their
-spelling until the owner decides how deployed justfiles and upgrades follow.
+Instance lifecycle is `instance start|stop|publish|repository|upgrade-runtime|bootstrap`
+and the admission drain is `scheduler drain|resume|drain-status` (01L S6e);
+deployed justfiles are rewritten for the runtime each upgrade or deploy installs.
 Job archive/restore as described there is likewise target behavior until its
 slice ships; this page documents the commands installed today.
 
@@ -1288,7 +1288,7 @@ when that creation makes the Job**, in the act that makes it — so a reader
 never sees the Job for an instant without the labels it was created with.
 
 ```sh
-"$S" manager --store … --incarnation … --authority-uuid $UUID create … \
+"$S" job create --schedule --store … --incarnation … --authority-uuid $UUID … \
      --label v12 --label w29401
 ```
 
@@ -1589,7 +1589,7 @@ NEW=/srv/baton/new/distro
 The command records `upgrade.json`, drains new admissions (or retains an existing
 drain), waits for positive cessation of all attempts, stops the stack, takes a
 snapshot, prepares and verifies required forward store conversions, cuts them
-over, runs `upgrade-runtime` with the worker image selection, starts the stack,
+over, runs `instance upgrade-runtime` with the worker image selection, starts the stack,
 and verifies unchanged Job and Run identity sets (wire `work_id` and `job_id`) and counts and the new runtime
 identity. The existing runtime/image owner publishes the pool generation once;
 the wrapper never bumps it a second time. Credential registry permissions remain
@@ -1610,7 +1610,7 @@ hold verification for investigation rather than reporting success.
 On success, admissions remain drained. The report prints the observed epoch and
 an actionable `scheduler resume --instance ... --epoch ...
 --operation-id OWNER-NEW-ID` command. The owner selects a fresh operation ID and
-resumes explicitly. The lower-level `upgrade-runtime` and store conversion
+resumes explicitly. The lower-level `instance upgrade-runtime` and store conversion
 commands remain available for diagnosis and separately selected maintenance.
 
 ### Add or remove a subscription (worker)
@@ -1701,7 +1701,7 @@ With the instance stopped, run the corrected host command:
 baton-v12-stack run recover-answered RUN --instance INSTANCE/instance.json --episode N --attempt ATTEMPT --manifest sha256:DIGEST --head COMMIT
 ```
 
-Select the digest from the answered exchange and the full commit from the retained proposal. The command verifies the installed owner's local account, the original reservation, writer exclusion and the candidate, then runs only that attempt's ordinary ending. Success prints the selection and settlement with its checkpoint. An identical retry returns the same receipt. Start the instance normally to dispatch ordinary review. For a stopped instance running an older host, the reviewed source command can perform this one ending with the prepared interpreter from `v12/python` using `PYTHONPATH=src:. python -m tools.stack_command manager recover-answered` and the same operands. The instance's installed runtime and workers remain in place.
+Select the digest from the answered exchange and the full commit from the retained proposal. The command verifies the installed owner's local account, the original reservation, writer exclusion and the candidate, then runs only that attempt's ordinary ending. Success prints the selection and settlement with its checkpoint. An identical retry returns the same receipt. Start the instance normally to dispatch ordinary review. For a stopped instance running an older host, the reviewed source command can perform this one ending with the prepared interpreter from `v12/python` using `PYTHONPATH=src:. python -m tools.stack_command run recover-answered R` with the same operands (the Run moves from `--job` to R). The instance's installed runtime and workers remain in place.
 
 ### Standing owner rulings
 
@@ -1775,4 +1775,4 @@ agent handling claims in `attachments/inbox-catchup.json` and a separate worker
 comparison in `attachments/inbox-exit.json`. At most two same-session catch-up
 turns share the original invocation deadline; remaining omissions are reported
 as `unread_at_exit`, not silently treated as applied. Rebuilt worker images
-installed through `upgrade-runtime --worker-images` deliver this behavior.
+installed through `instance upgrade-runtime --worker-images` deliver this behavior.

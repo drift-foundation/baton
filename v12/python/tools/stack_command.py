@@ -28,13 +28,10 @@ import sys
 # instance records it, and `bundled_argv` looks for it beside the interpreter.
 COMMAND = "baton-v12-stack"
 
-# Every child the supervisor starts, and the module that owns each one. A
-# frozen build cannot resolve `-m`, so this is the table that replaces it.
-# The children the supervisor starts. `manager` is `job_manager`, whose OWN
-# verb (`serve` or `status`) is one of its operands -- naming the subcommand
-# after one of those verbs would have made the other one read as a lie.
-# 01L S6e: the publisher is `instance publish`.
-CHILDREN = ("scheduler", "manager", "instance", "view")
+# The children the supervisor starts are built by `bundled_argv` from a
+# subcommand of COMMANDS (tools/stack.py `_child`): `scheduler serve`,
+# `instance publish` and the publisher's `manager ... status` read. A frozen
+# build cannot resolve `-m`, so that subcommand is the whole selection.
 
 
 def frozen():

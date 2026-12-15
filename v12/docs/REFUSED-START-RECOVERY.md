@@ -60,7 +60,7 @@ DESIGN before dependent implementation; this proposal is not that approval.
 Proposed installed interface (syntax to implement, not an available command):
 
 ```text
-manager withdraw-start --instance INSTANCE --job UUID
+run withdraw-start UUID --instance INSTANCE
   --start-operation ORIGINAL_CALLER_OPERATION --operation RECOVERY_OPERATION
   --reason NONBLANK_REASON
 ```

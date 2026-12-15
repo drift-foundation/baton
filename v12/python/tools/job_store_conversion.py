@@ -609,7 +609,7 @@ def _recorded_status(record):
     accepted = record["settled_status"]
     place = accepted["path"]
     rerun = ("; record a fresh complete status read by the stopped instance's "
-             "own build with `job-store convert --settled-status <status.json>`. "
+             "own build with `admin run-store convert --settled-status <status.json>`. "
              "A conversion whose source is unchanged is kept.")
     try:
         raw = Path(place).read_bytes()
@@ -617,7 +617,7 @@ def _recorded_status(record):
         raise ConversionRefusal(place + " cannot be read ("
                                 + type(failure).__name__ + ")" + rerun)
     if hashlib.sha256(raw).hexdigest() != accepted["sha256"]:
-        raise ConversionRefusal(place + " is not the settled status `job-store "
+        raise ConversionRefusal(place + " is not the settled status `admin run-store "
                                 "convert` accepted: its sha256 differs from the "
                                 "record's" + rerun)
     status = json.loads(raw)
@@ -713,7 +713,7 @@ def convert(place, settled_status, *, stream, now=_now):
         if record is not None and record.get("state") == "verified" \
                 and os.path.isfile(places["store"]) \
                 and _sha256(places["store"]) == record["converted"]["sha256"]:
-            print("cutover   in progress; finish it with `job-store cutover`",
+            print("cutover   in progress; finish it with `admin run-store cutover`",
                   file=stream)
             return 0
         if os.path.isfile(places["store"]) and record is None:
@@ -736,7 +736,7 @@ def convert(place, settled_status, *, stream, now=_now):
                         "observed_at": status["observed_at"]}
             if record["settled_status"] == accepted:
                 print("converted already " + places["converted"] + " ("
-                      + record["state"] + "); next: `job-store "
+                      + record["state"] + "); next: `admin run-store "
                       + ("cutover" if record["state"] == "verified" else "verify")
                       + "`", file=stream)
                 return 0
@@ -747,7 +747,7 @@ def convert(place, settled_status, *, stream, now=_now):
                      dict(_unverified(record), settled_status=accepted))
             print("converted already " + places["converted"] + "; recorded the "
                   "settled status " + str(settled_status) + " in place of "
-                  + record["settled_status"]["path"] + ". Next: `job-store "
+                  + record["settled_status"]["path"] + ". Next: `admin run-store "
                   "verify`", file=stream)
             return 0
         # ANYTHING OLDER IS STALE: a previous attempt's partial or unverified
@@ -813,7 +813,7 @@ def convert(place, settled_status, *, stream, now=_now):
         _fsync_directory(places["converted"])
         print("converted " + places["store"] + " (schema 18) -> "
               + places["converted"] + " (schema 19), sha256 " + converted[:16]
-              + "; the source is unchanged. Next: `job-store verify`",
+              + "; the source is unchanged. Next: `admin run-store verify`",
               file=stream)
         return 0
 
@@ -933,7 +933,7 @@ def verify(place, *, stream, now=_now, reader=None):
         if record is None or not os.path.isfile(places["converted"]):
             raise ConversionRefusal(
                 "there is no converted store to verify at " + places["converted"]
-                + "; run `job-store convert` first. A partial copy is never "
+                + "; run `admin run-store convert` first. A partial copy is never "
                 "verified.")
         # AN EARLIER PASS IS WITHDRAWN BEFORE ANYTHING IS CHECKED AGAIN, and
         # durably: a refusal below, or a stop anywhere in this run, leaves the
@@ -945,18 +945,18 @@ def verify(place, *, stream, now=_now, reader=None):
         if _sha256(places["converted"]) != record["converted"]["sha256"]:
             raise ConversionRefusal(
                 places["converted"] + " is not the file its record names; rerun "
-                "`job-store convert`.")
+                "`admin run-store convert`.")
         if _files(places["store"]) != record["source"]["files"]:
             raise ConversionRefusal(
                 places["store"] + " changed after it was converted; rerun "
-                "`job-store convert`.")
+                "`admin run-store convert`.")
         if _access(places["converted"]) != record["source"]["access"] \
                 or _access(places["store"]) != record["source"]["access"]:
             raise ConversionRefusal(
                 "the access of " + places["store"] + " or of its converted copy "
                 "is not the access recorded at conversion ("
                 + json.dumps(record["source"]["access"], sort_keys=True)
-                + "); rerun `job-store convert`.")
+                + "); rerun `admin run-store convert`.")
         settled = _recorded_status(record)
         clock = lambda: record["settled_status"]["observed_at"]
         # THE NEW ENGINE'S OWN READ-ONLY OPENER: exactly schema 19, this
@@ -1020,7 +1020,7 @@ def verify(place, *, stream, now=_now, reader=None):
               + str(replays["committed"] + replays["refused"]) + " receipts "
               "replayed, " + str(lookups["answers_compared"]) + " dependency "
               "lookups equal, status equal to the settled read. Next: "
-              "`job-store cutover`", file=stream)
+              "`admin run-store cutover`", file=stream)
         return 0
 
 
@@ -1059,11 +1059,11 @@ def cutover(place, *, stream, now=_now):
                 return 0
             raise ConversionRefusal(
                 "there is no conversion record at " + places["record"] + "; run "
-                "`job-store convert` and `job-store verify` first.")
+                "`admin run-store convert` and `admin run-store verify` first.")
         if record.get("state") != "verified":
             raise ConversionRefusal(
                 places["converted"] + " has not been verified; run "
-                "`job-store verify`. Nothing was changed.")
+                "`admin run-store verify`. Nothing was changed.")
         target = record["converted"]["sha256"]
         current = _sha256(places["store"]) if os.path.isfile(places["store"]) \
             else None
@@ -1071,22 +1071,22 @@ def cutover(place, *, stream, now=_now):
             if _files(places["store"]) != record["source"]["files"]:
                 raise ConversionRefusal(
                     places["store"] + " is neither the converted source nor the "
-                    "verified result; rerun `job-store convert`. Nothing was "
+                    "verified result; rerun `admin run-store convert`. Nothing was "
                     "changed.")
             if not os.path.isfile(places["converted"]) \
                     or _sha256(places["converted"]) != target:
                 raise ConversionRefusal(
                     places["converted"] + " is not the verified file; rerun "
-                    "`job-store convert`. Nothing was changed.")
+                    "`admin run-store convert`. Nothing was changed.")
             if _access(places["store"]) != record["source"]["access"]:
                 raise ConversionRefusal(
                     places["store"] + " access changed after conversion; "
-                    "rerun `job-store convert`. Nothing was changed.")
+                    "rerun `admin run-store convert`. Nothing was changed.")
             if _access(places["converted"]) != record["source"]["access"]:
                 raise ConversionRefusal(
                     places["converted"] + " no longer has the store's access ("
                     + json.dumps(record["source"]["access"], sort_keys=True)
-                    + "); rerun `job-store convert`. Nothing was changed.")
+                    + "); rerun `admin run-store convert`. Nothing was changed.")
             # THE SOURCE IS KEPT, UNDER ITS RETIRED NAME, before anything moves:
             # a link, so the store's own name never stops naming a whole store.
             if os.path.lexists(places["retired"]):
@@ -1120,7 +1120,7 @@ def cutover(place, *, stream, now=_now):
         print("cut over  " + places["store"] + " is schema 19 (sha256 "
               + target[:16] + "); the schema-18 file is kept as a record at "
               + places["retired"] + " and is not a restore path. Next: "
-              "`upgrade-runtime`, then `start`.", file=stream)
+              "`instance upgrade-runtime`, then `instance start`.", file=stream)
         return 0
 
 
@@ -1151,12 +1151,12 @@ def show(place, *, stream):
     elif record is not None and record.get("state") == "verified":
         # Verification already compared the accepted bytes; what happens to
         # that file afterwards does not change the verified store.
-        said["next"] = "job-store cutover"
+        said["next"] = "admin run-store cutover"
     elif record is not None and said["settled_status"] != "accepted":
-        said["next"] = "job-store convert --settled-status <status.json>"
+        said["next"] = "admin run-store convert --settled-status <status.json>"
     elif record is not None and said["converted"]:
-        said["next"] = "job-store verify"
+        said["next"] = "admin run-store verify"
     else:
-        said["next"] = "job-store convert --settled-status <status.json>"
+        said["next"] = "admin run-store convert --settled-status <status.json>"
     print(json.dumps(said, indent=2, sort_keys=True), file=stream)
     return 0

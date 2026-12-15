@@ -8,7 +8,7 @@ reply. These examples describe operator actions, not actions performed by tests.
 ```sh
 baton-v12-stack scheduler drain --instance /instance/instance.json --operation-id maintenance-drain --reason maintenance
 baton-v12-stack scheduler drain-status --instance /instance/instance.json
-baton-v12-stack manager prepare-stop --instance /instance/instance.json --operation-id maintenance-stop --reason maintenance
+baton-v12-stack instance prepare-stop --instance /instance/instance.json --operation-id maintenance-stop --reason maintenance
 ```
 
 A committed drain receipt acknowledges the first-dispatch fence immediately.
@@ -24,7 +24,7 @@ A read-only safety answer is an observation, never reusable shutdown authority.
 After observing an open stop epoch, select lossless stop separately:
 
 ```sh
-baton-v12-stack manager lossless-stop --instance /instance/instance.json --operation-id maintenance-lossless --epoch 1
+baton-v12-stack instance lossless-stop --instance /instance/instance.json --operation-id maintenance-lossless --epoch 1
 ```
 
 This operation revalidates runtime, preparation, context and journal evidence
@@ -42,11 +42,11 @@ supervisor records it owns, and its runtime-boundary report describes what is
 unresolved. It neither creates a stop fence nor produces a lossless receipt.
 
 ```sh
-baton-v12-stack manager resume-execution --instance /instance/instance.json --operation-id maintenance-execute --epoch 1
+baton-v12-stack instance resume-execution --instance /instance/instance.json --operation-id maintenance-execute --epoch 1
 baton-v12-stack scheduler resume --instance /instance/instance.json --operation-id maintenance-admit --epoch 1
-baton-v12-stack manager close-worker worker-id --instance /instance/instance.json --operation-id worker-close --reason maintenance
-baton-v12-stack manager reopen-worker worker-id --instance /instance/instance.json --operation-id worker-open
-baton-v12-stack manager retire-worker worker-id --instance /instance/instance.json --operation-id worker-retire
+baton-v12-stack pool close-worker worker-id --instance /instance/instance.json --operation-id worker-close --reason maintenance
+baton-v12-stack pool reopen-worker worker-id --instance /instance/instance.json --operation-id worker-open
+baton-v12-stack pool retire-worker worker-id --instance /instance/instance.json --operation-id worker-retire
 ```
 
 Execution resume also hands off to the serving owner when its instance guard is
@@ -113,12 +113,12 @@ Use the new build for conversion, in Authority-then-Job-store order:
 ```sh
 /instance/distro/baton-v12-stack instance stop --instance /instance/instance.json
 /instance/distro/baton-v12-stack status --instance /instance/instance.json --json --archive all > /evidence/settled-status.json
-/new-build/baton-v12-stack authority-store --instance /instance/instance.json convert --settled-status /evidence/settled-status.json
-/new-build/baton-v12-stack authority-store --instance /instance/instance.json verify
-/new-build/baton-v12-stack authority-store --instance /instance/instance.json cutover
-/new-build/baton-v12-stack job-store --instance /instance/instance.json convert --settled-status /evidence/settled-status.json
-/new-build/baton-v12-stack job-store --instance /instance/instance.json verify
-/new-build/baton-v12-stack job-store --instance /instance/instance.json cutover
+/new-build/baton-v12-stack admin authority-store --instance /instance/instance.json convert --settled-status /evidence/settled-status.json
+/new-build/baton-v12-stack admin authority-store --instance /instance/instance.json verify
+/new-build/baton-v12-stack admin authority-store --instance /instance/instance.json cutover
+/new-build/baton-v12-stack admin run-store --instance /instance/instance.json convert --settled-status /evidence/settled-status.json
+/new-build/baton-v12-stack admin run-store --instance /instance/instance.json verify
+/new-build/baton-v12-stack admin run-store --instance /instance/instance.json cutover
 /new-build/baton-v12-stack instance upgrade-runtime --instance /instance/instance.json --distro /new-build
 /instance/distro/baton-v12-stack instance start --instance /instance/instance.json
 ```
@@ -133,15 +133,15 @@ sources are retained as `authority.sqlite3.schema-9` and
 16-to-17 in `python/release-records/job-store-conversion-16-17.py`) are
 historical steps, not runtime fallbacks.
 
-When the worker images are unchanged, run `upgrade-runtime` WITHOUT
+When the worker images are unchanged, run `instance upgrade-runtime` WITHOUT
 `--worker-images` after conversion: the old build cannot read the converted
 stores, so nothing that needs the old runtime may run once cutover is done.
 Never start between the two conversions.
 
 A clean `stop` can still leave a nonempty `-wal` beside a store (a status or
 TUI reader that closed after the manager, or a manager killed after the stop
-grace). `authority-store convert` (for the Authority and the Run store it
-reads) and `job-store convert` fold such a WAL themselves, under the stack
+grace). `admin authority-store convert` (for the Authority and the Run store it
+reads) and `admin run-store convert` fold such a WAL themselves, under the stack
 admission lock and only after proving no supervisor is live: a SQLite TRUNCATE
 checkpoint that must complete fully and leave the WAL empty. No committed
 frame is lost; the WAL size and digests before and the checkpoint result are

@@ -17,7 +17,7 @@ wire shape; their `main.*` kinds identify their source. This is owner guidance,
 not an automatic targeted answer, phase start or continuation.
 
 All authenticated Work posts are available through both `--after` and
-`--rulings`, so a standing instruction written with `work post` is not lost at a
+`--rulings`, so a standing instruction written with `job thread post J` is not lost at a
 phase boundary. Work posts have no structured supersession API: they remain
 active history, and workers must apply explicit owner replacements or escalate
 conflicting instructions. The delivery layer does not infer replacements from

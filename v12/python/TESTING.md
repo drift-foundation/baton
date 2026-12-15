@@ -417,7 +417,7 @@ existing `tools-pure` group and execution registry; the smoke does not replace i
 Work ID end to end with real Authority/Job/Control stores and the installed
 creation fixtures: assignment at capture and at every other Work creation,
 collision extension that never renames an existing Work, exact-match compact
-resolution across `work show`, labels, threads, discussion, tags, prerequisites
+resolution across `job status J`, labels, threads, discussion, tags, prerequisites
 and `start-work`, Work-attached threads/discussion/tags surviving nomination on
 the same Work row, and the TUI index/detail and plain viewer putting the ID
 first on wide and 60-column terminals, including under the archive filter and
@@ -539,7 +539,7 @@ new references are fixed at three characters; old longer aliases remain usable.
 
 `sh v12/python/verify-same-job-retry.sh` exercises the owner retry ruling —
 one replacement attempt for the same phase of the same Job — through the
-installed `manager start-phase` entry point with disposable stores, real Git
+installed `run start-phase R` entry point with disposable stores, real Git
 repositories and deterministic engine/provider fixtures. It covers the 008
 shape (a retained implementation commit one commit past its entry checkpoint,
 a mid-write interruption, and a reviewer pinned to its original candidate),
@@ -658,7 +658,7 @@ No live provider, engine or field mutation is selected.
 ### Shallow retained-proposal retry smoke
 
 `sh v12/python/verify-shallow-retry.sh` exercises a failed implementation with
-commits beyond its base through owner `manager start-phase`, on shallow and
+commits beyond its base through owner `run start-phase R`, on shallow and
 full-history lines. The replacement starts at the retained failed head and
 continues through ordinary verification and review. Real Git adapter cases use
 a depth-one clone with absent pre-base history and reproduce Git's exit-zero
@@ -679,7 +679,7 @@ sequentially with `just test-group GROUP 2 SUMMARY`.
 
 `sh v12/python/verify-recovery-ignored-output.sh` uses ambient worker Python,
 Git and installed dependencies, with two workers and no prepared venv, live
-provider, daemon or field changes. Real stores and owner `manager start-phase`
+provider, daemon or field changes. Real stores and owner `run start-phase R`
 resume a verification-failed retained head with 154 ignored paths (bytecode and
 sealed exchange files). It also checks named unknown-output refusals, exact
 pending-Start replay across restart, safe bytecode removal/replay and unchanged
@@ -748,7 +748,7 @@ base and candidate groups sequentially with `just test-group GROUP 2 SUMMARY`.
 The portable gate resolves the prepared interpreter and uses exactly two child
 processes; run `just setup` first when that environment has not been prepared.
 No live provider, engine or deployment is involved. Rebuilt worker images are
-required via `upgrade-runtime --worker-images`. D-i Work-thread and instance-wide
+required via `instance upgrade-runtime --worker-images`. D-i Work-thread and instance-wide
 ruling delivery is unchanged.
 
 ### Review response attachments

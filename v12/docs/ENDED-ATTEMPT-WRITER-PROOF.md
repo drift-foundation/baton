@@ -317,7 +317,7 @@ the deployed fix from this stale baseline.
 
 ## 4. Settlement and interruption semantics
 
-Standalone `manager settle-attempt` remains available without phase Start.
+Standalone `run settle-attempt R` remains available without phase Start.
 Authenticate the owner and bind exact Job/phase/episode/attempt and complete
 assignment/token/allocation identity. Start may call the same lower settlement
 owner but cannot make settlement itself choose a phase. Stores do not commit
@@ -353,7 +353,7 @@ repair in settlement.
 
 Exercise a separate owner request for review Start on the original Job/Work and
 same frozen candidate/checkpoint after the failed review episode. Use the existing
-installed `manager start-phase` surface and its durable operation identity. With no
+installed `run start-phase R` surface and its durable operation identity. With no
 extra instruction it uses the normal role contract. Keep original deadlines,
 independent reviewer constraints, worker selection and Job-control gates. Settlement
 alone leaves the phase unchanged and launches nothing.

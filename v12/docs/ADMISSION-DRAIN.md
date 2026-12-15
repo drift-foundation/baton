@@ -138,8 +138,8 @@ capture are (never a caller-supplied actor name):
 
 Owner command families (see [exact operands](ADMISSION-DRAIN-OPERATIONS.md)):
 `scheduler drain --reason <text>`, `scheduler resume`,
-`scheduler drain-status`, `manager close-worker <worker-id> --reason <text>`,
-`manager reopen-worker <worker-id>`, `manager retire-worker <worker-id>`.
+`scheduler drain-status`, `pool close-worker <worker-id> --reason <text>`,
+`pool reopen-worker <worker-id>`, `pool retire-worker <worker-id>`.
 The drain and resume operations are valid both while the instance manager
 serves and while it is stopped. Because enforcement is transactional in the
 owning store, the serving manager needs no notification, restart or
@@ -310,7 +310,7 @@ Report each answer separately with observation time, instance identity, drain
 and stop epochs, store revisions, blockers and evidence freshness. Unknown or
 unavailable owner evidence means **unknown/not ready**, never yes.
 
-A proposed authenticated `manager prepare-stop` records a durable, replayable
+A proposed authenticated `instance prepare-stop` records a durable, replayable
 quiesce intent under exclusive instance ownership. The intent binds operation ID,
 instance, authenticated owner, nonblank reason and monotonic stop epoch. Exact
 replay returns its original receipt; conflicting operands or a new resume of a
@@ -348,7 +348,7 @@ Receipt history and IDs survive; no reset or empty replacement database qualifie
 For a move to **another instance**, the stronger transfer requirements above
 apply; this proposal supplies no ready claim or transfer implementation.
 
-Restart retains both drain and stop fence. Proposed `manager resume-execution`
+Restart retains both drain and stop fence. Proposed `instance resume-execution`
 explicitly releases the named stop epoch after reconciliation and compatibility
 checks; it does not close an admission drain. `scheduler resume` releases only
 the first-dispatch hold on queued Jobs; with stop still active, submission

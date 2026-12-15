@@ -202,6 +202,80 @@ class AFailedStepNamesTheWayOn(DeployFixture):
         self.assertIn("roll back: just deploy " + str(place.parent) + " <previous version>", str(refused.exception))
 
 
+class AnInterruptedUpgradeIsFinishedByTheRerun(DeployFixture):
+    """01L S6d (review of S6e): a deploy that fails between the runtime swap and
+    the selector's republication leaves the stack stopped, the intent behind
+    and a selector `status` refuses. The rerun it names resumes that upgrade
+    instead of stopping at the status read."""
+
+    def interrupted(self, place):
+        from unittest import mock
+        from tools import runtime_upgrade
+        real = instance.publish
+        calls = []
+
+        def publish(where, document):
+            calls.append(str(where))
+            if str(where) == str(place):
+                raise OSError("injected: the selector write failed after the swap")
+            return real(where, document)
+        with mock.patch.object(runtime_upgrade.instance, "publish", publish), \
+                self.assertRaises(release.ReleaseRefusal) as refused:
+            self.deploy(place, VERSION)
+        intent = place.parent / runtime_upgrade.INTENT
+        self.assertTrue(intent.exists())
+        # Swapped, not published: the installed command now refuses its selector.
+        self.assertNotEqual(instance.read(place)["runtime"]["digest"],
+                            instance.manifest(place.parent / "distro")["digest"])
+        return str(refused.exception), intent
+
+    def test_the_rerun_resumes_the_recorded_upgrade_and_starts_the_new_runtime(self):
+        place = self.instance()
+        said, intent = self.interrupted(place)
+        self.assertIn("restarting the installed runtime also failed", said)
+        self.assertIn("just deploy " + str(place.parent) + " " + VERSION + " resumes a recorded upgrade", said)
+        self.run.calls.clear()
+        self.run.spoken.clear()
+        self.assertEqual(self.deploy(place, VERSION), 0)
+        # No status read and no stop: the stack is stopped and the selector
+        # cannot be verified until the recorded upgrade publishes it.
+        self.assertEqual(self.verbs(), ["identity", "upgrade-runtime", "start", "identity"])
+        self.assertIn("resuming the runtime upgrade recorded at " + str(intent), self.stream.getvalue())
+        self.assertFalse(intent.exists())
+        manifest = json.loads((self.released / "MANIFEST.json").read_text())
+        self.assertEqual(instance.read(place)["runtime"]["digest"], manifest["runtime"]["digest"])
+        self.assertEqual(self.run.spoken[-2:], [("start", True), ("identity", True)])
+
+    def test_another_target_is_refused_naming_the_command_that_finishes_it(self):
+        place = self.instance()
+        _, intent = self.interrupted(place)
+        self.run.calls.clear()
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.deploy(place, self.staged.name)
+        said = str(refused.exception)
+        self.assertIn(str(intent) + " records an interrupted runtime upgrade", said)
+        self.assertIn("instance upgrade-runtime --instance " + str(place) + " --distro '<distro>'", said)
+        self.assertIn("just deploy " + str(place.parent), said)
+        self.assertEqual(self.run.calls, [])
+        self.assertTrue(intent.exists())
+
+
+class AnUnreadableIntentIsRefusedNamingTheFix(DeployFixture):
+    def test_a_non_object_or_torn_intent_refuses_without_a_traceback(self):
+        from tools import runtime_upgrade
+        for text in ("[1, 2]", "{\"to\": {\"runtime\": {}}}", "{torn", "{\"to\": {\"runtime\": {\"digest\": 7}}}"):
+            with self.subTest(text=text):
+                place = self.instance(name="T" + str(abs(hash(text)) % 10 ** 6))
+                intent = place.parent / runtime_upgrade.INTENT
+                intent.write_text(text)
+                said = self.refused(place, VERSION)
+                self.assertIn(str(intent) + " is not a runtime upgrade intent this deploy can read", said)
+                self.assertIn("instance upgrade-runtime --instance " + str(place), said)
+                self.assertIn("mv " + str(intent) + " " + str(intent) + ".unreadable", said)
+                self.assertIn("rerun just deploy " + str(place.parent) + " " + VERSION, said)
+                self.assertEqual(intent.read_text(), text)
+
+
 class EachRuntimeInItsOwnSpelling(DeployFixture):
     """01L S6e, owner RULINGS 2026-12-15: `just deploy` addresses the runtime
     it stops and the one it installs each in the spelling that runtime serves,

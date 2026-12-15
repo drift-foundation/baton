@@ -188,9 +188,9 @@ class HostPhases(unittest.TestCase):
 
     def test_declared_host_run_without_phase_and_thread_link(self):
         c = self.case
-        refusal = self.refused('no thread host.*open-thread', 'open-host-run', '--work', c.work, '--operation', OPERATION,
+        refusal = self.refused('no thread host.*job thread open', 'open-host-run', '--work', c.work, '--operation', OPERATION,
                                '--statement', 'Host work', '--thread', 'host')
-        self.assertIn('baton-v12-stack work open-thread', refusal)
+        self.assertIn('baton-v12-stack job thread open ' + c.work, refusal)
         from tools import work_annotations
         self.assertEqual(work_annotations.main(['open-thread', '--instance', c.places['instance'], '--work', c.work,
                                                 '--thread', 'host', '--operation-id', str(uuid.uuid4())], stream=io.StringIO()), 0)

@@ -580,7 +580,7 @@ class JobStore:
                 f"{name_value(version)}, an older format; this build serves "
                 f"schema {SCHEMA_VERSION} only and migrates nothing when it "
                 f"opens a store. Stop the instance and convert the store with "
-                f"this build's one-time converter: `baton-v12-stack job-store "
+                f"this build's one-time converter: `baton-v12-stack admin run-store "
                 f"--instance <instance.json> convert`. Nothing was changed")
         if type(version) is str and version.isdigit() \
                 and 0 < int(version) < SCHEMA_VERSION:

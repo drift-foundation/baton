@@ -235,3 +235,279 @@ class InstalledHelp(unittest.TestCase):
         with mock.patch.dict(stack_command.COMMANDS, {'undocumented-fixture-verb': lambda argv: 0}):
             with self.assertRaises(AssertionError):
                 self.assert_purpose(self.help([]), 'undocumented-fixture-verb')
+
+
+# 01L S6d: EVERY QUOTED `baton-v12-stack ...` COMMAND IN THE MAINTAINED DOCS
+# PARSES THROUGH THE INSTALLED ROUTER. A command is the executable named
+# directly, or through a shell variable ("$stack", $S, ${stack}) that the same
+# document assigns a path ending in baton-v12-stack. A quote that is
+# deliberately not current carries a marker ON ITS OWN LINE -- `<!-- historical -->`
+# or `<!-- refused-example -->` in prose, `# historical` or `# refused-example`
+# at the end of a code line -- and a marker exempts only a line that the router
+# really refuses or does not serve; it never exempts a fence or a block.
+V12 = Path(__file__).resolve().parents[3]
+DOC_MARKER = re.compile(r"(<!--\s*(historical|refused-example)\s*-->|#\s*(historical|refused-example)\s*$)")
+ASSIGNED = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=[\"']?[^\"'\s]*baton-v12-stack[\"']?\s*$")
+
+
+def doc_invocation(names):
+    """The pattern of the command word: the executable, or a variable naming it."""
+    alternatives = [r"[^\s`\"']*baton-v12-stack"]
+    for name in sorted(names):
+        alternatives.append(r"\$\{?" + name + r"\}?")
+    return re.compile(r"(?:^|(?<=[\s`(]))[\"']?(?:" + "|".join(alternatives) + r")[\"']?(?=\s|$|`)")
+
+
+def doc_quotes(path):
+    """(line number, text, marked) of each quoted installed command in one document."""
+    lines = path.read_text().splitlines()
+    invoked = doc_invocation({m.group(1) for m in map(ASSIGNED.match, lines) if m})
+    fence = False
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line.lstrip().startswith("```"):
+            fence = not fence
+            index += 1
+            continue
+        text, last = line, index
+        if fence:
+            while text.rstrip().endswith("\\") and last + 1 < len(lines):
+                last += 1
+                text = text.rstrip()[:-1] + " " + lines[last]
+            if invoked.search(text) and not ASSIGNED.match(text):
+                yield index + 1, text, bool(DOC_MARKER.search(text))
+        else:
+            for quoted in re.findall(r"`([^`]+)`", line):
+                if invoked.search(quoted) and not ASSIGNED.match(quoted):
+                    yield index + 1, quoted, bool(DOC_MARKER.search(line))
+        index = last + 1
+
+
+def doc_argv(text, invoked=None):
+    """The operands after the command word, up to a shell operator or comment."""
+    import shlex
+    invoked = invoked or doc_invocation(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", text))
+    found = invoked.search(text)
+    tail = text[found.end():] if found else ""
+    try:
+        words = shlex.split(tail, comments=True)
+    except ValueError:
+        words = tail.split()
+    argv = []
+    for word in words:
+        if word in (";", "|", "&&", "||") or word.startswith((">", "|", "2>")):
+            break
+        argv.append(word)
+    return argv
+
+
+def installed_leaves():
+    """Each installed leaf's command words, from the entry-point inventory."""
+    import json
+    leaves = set()
+    for entry in json.loads((V12 / "python" / "tests" / "fixtures" / "command-entry-points.json").read_text()):
+        words, at = [], 0
+        while at < len(entry["argv"]):
+            if entry["argv"][at].startswith("-"):
+                at += 2
+                continue
+            words.append(entry["argv"][at])
+            at += 1
+        leaves.add(tuple(words))
+    return leaves
+
+
+def doc_problem(argv, leaves):
+    """None when `argv` is served by the installed router as written."""
+    from tools import cli_renames
+    if argv[:1] == ["--debug"]:
+        argv = argv[1:]
+    if not argv or argv[0] in ("identity", "--version", "-V", "--help", "-h") or argv[0].startswith("<"):
+        return None
+    said = cli_renames.refusal(argv)
+    if said is not None:
+        return said
+    if argv[0] not in stack_command.COMMANDS:
+        return "no subcommand named " + repr(argv[0])
+    if argv[0] == "manager":
+        words, at = [], 1
+        while at < len(argv):
+            if argv[at].startswith("-"):
+                at += 2
+                continue
+            words.append(argv[at])
+            at += 1
+        words = ["manager"] + words[:1]
+    else:
+        words = []
+        for word in argv:
+            if word.startswith(("-", "<", "[", "…")) or word in ("...", "VERB"):
+                break
+            words.append(word)
+    if len(words) <= 1:
+        return None
+    for leaf in leaves:
+        if tuple(words[:len(leaf)]) == leaf or (len(words) < len(leaf) and leaf[:len(words)] == tuple(words)):
+            return None
+    return "no installed command " + " ".join(words)
+
+
+class EveryDocumentedCommandIsInstalled(unittest.TestCase):
+    """01L S6d: a maintained doc quoting `baton-v12-stack ...` quotes a command
+    the installed router serves as written: never a refused (renamed) or
+    unknown spelling, unless the quote is marked historical."""
+
+    def documents(self):
+        return sorted((V12 / "docs").glob("*.md")) + sorted((V12 / "python").glob("*.md"))
+
+    def test_every_quoted_command_parses_through_the_router(self):
+        leaves = installed_leaves()
+        problems, seen = [], 0
+        for document in self.documents():
+            for number, text, marked in doc_quotes(document):
+                seen += 1
+                why = doc_problem(doc_argv(text), leaves)
+                if why is not None and not marked:
+                    problems.append("%s:%d: %s :: %s" % (document.relative_to(V12), number, why, text.strip()))
+                elif why is None and marked:
+                    problems.append("%s:%d: marked, yet the router serves it as written :: %s"
+                                    % (document.relative_to(V12), number, text.strip()))
+        self.assertGreater(seen, 50)
+        self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_the_check_refuses_old_and_unknown_spellings_and_honours_markers(self):
+        leaves = installed_leaves()
+        self.assertIn("is now `instance start`", doc_problem(doc_argv("baton-v12-stack start --instance I"), leaves))
+        self.assertIn("is now `run start-phase R`",
+                      doc_problem(doc_argv('"$D/baton-v12-stack" manager start-phase --instance I --job R'), leaves))
+        self.assertEqual(doc_problem(doc_argv("baton-v12-stack job nonsense J"), leaves), "no installed command job nonsense J")
+        self.assertIsNone(doc_problem(doc_argv("baton-v12-stack admin run-store --instance I convert"), leaves))
+        self.assertIsNone(doc_problem(doc_argv("baton-v12-stack run settle-stopped --document r.json > x"), leaves))
+        self.assertEqual(doc_argv('"$stack" manager create --instance "$i"', doc_invocation({"stack"}))[:2],
+                         ["manager", "create"])
+        import tempfile
+        with tempfile.TemporaryDirectory() as held:
+            page = Path(held) / "page.md"
+            page.write_text('`baton-v12-stack start` <!-- historical -->\n```\nstack="$D/distro/baton-v12-stack"\n'
+                            '$ baton-v12-stack stop  # refused-example\n"$stack" instance stop \\\n  --instance I\n'
+                            '$stack job list\n$other job list\n```\n`${stack} run close R`\n')
+            self.assertEqual([(text, marked) for _, text, marked in doc_quotes(page)],
+                             [("baton-v12-stack start", True), ("$ baton-v12-stack stop  # refused-example", True),
+                              ('"$stack" instance stop    --instance I', False), ("$stack job list", False),
+                              ("${stack} run close R", False)])
+
+
+def design_installed_quotes():
+    """(row, quote) of each installed command DESIGN §15's third column names.
+
+    A quote the cell introduces as `target`, `no` (an absent verb) or a cell
+    that opens "Not installed"/"Pending" is not an installed claim; option-only
+    fragments (`--schedule`) and words that are not commands are skipped."""
+    text = (V12 / "docs" / "DESIGN.md").read_text().splitlines()
+    head = next(i for i, line in enumerate(text) if line.startswith("| Former command(s)"))
+    found = []
+    for line in text[head + 2:]:
+        if not line.startswith("|"):
+            break
+        cells = [cell.strip() for cell in line.strip().strip("|").split(" | ")]
+        installed = cells[2]
+        if installed.startswith(("Not installed", "Pending")):
+            continue
+        for match in re.finditer(r"`([^`]+)`", installed):
+            before = installed[:match.start()].rstrip().lower()
+            quote = match.group(1)
+            if before.endswith(("target", " no", "no")) or quote.split()[0] not in stack_command.COMMANDS:
+                continue
+            found.append((cells[0], quote))
+    return found
+
+
+def usage_of(words):
+    """(positional names, option names) from the installed help of `words`."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            stack_command.main(list(words) + ["--help"])
+        except SystemExit:
+            pass
+    said = out.getvalue()
+    usage = said[said.index("usage:"):].split("\n\n")[0].replace("\n", " ") if "usage:" in said else "usage:"
+    tokens = usage.split()[1:]
+    while tokens and (tokens[0] in ("baton-v12-stack", "stack") or tokens[0] in words):
+        tokens = tokens[1:]
+    tokens = [token for token in tokens if token != "|"]
+    positionals, at = [], 0
+    while at < len(tokens):
+        token = tokens[at].strip("[]")
+        if token.startswith("-"):
+            if at + 1 < len(tokens) and not tokens[at + 1].lstrip("[").startswith("-") \
+                    and (tokens[at + 1].strip("[]").isupper() or tokens[at + 1].startswith("{")) \
+                    and not tokens[at].endswith("]"):
+                at += 1
+        elif token and token != "...":
+            positionals.append(token)
+        at += 1
+    return positionals, set(re.findall(r"--[a-z][a-z0-9-]*", said))
+
+
+PLACEHOLDER = {"J": ("J",), "R": ("R",), "A": ("A", "ATTEMPT")}
+
+
+def quote_problems(row, quote, leaves):
+    """Why DESIGN's installed `quote` is not what its parser takes ([] if it is)."""
+    argv = quote.split()
+    why = doc_problem(argv, leaves)
+    if why is not None:
+        return [row + " :: " + quote + " :: " + why]
+    leading = []
+    for word in argv:
+        if word.startswith("-") or not any(leaf[:len(leading) + 1] == tuple(leading + [word]) for leaf in leaves):
+            break
+        leading.append(word)
+    leaf = tuple(leading) or (argv[0],)
+    positionals, options = usage_of(leaf)
+    problems, given, at = [], [], len(leaf)
+    while at < len(argv):
+        word = argv[at]
+        if word.startswith("--"):
+            if word not in options:
+                problems.append(row + " :: " + quote + " :: no option " + word)
+            if at + 1 < len(argv) and not argv[at + 1].startswith("-") and argv[at + 1].isupper():
+                at += 1
+        else:
+            given.append(word.strip("[]"))
+        at += 1
+    for index, word in enumerate(given):
+        held = positionals[index] if index < len(positionals) else None
+        if held is None:
+            problems.append(row + " :: " + quote + " :: takes no positional " + word)
+        elif word in PLACEHOLDER and held not in PLACEHOLDER[word]:
+            problems.append(row + " :: " + quote + " :: positional " + word + " is " + held)
+        elif held.startswith("{") and not set(word.split("|")) <= set(held.strip("{}").split(",")):
+            problems.append(row + " :: " + quote + " :: " + word + " is not " + held)
+    return problems
+
+
+class TheDesignTableNamesInstalledCommands(unittest.TestCase):
+    """01L S6d review: every command DESIGN §15 states as installed is served by
+    the installed parser with the positionals and options the row shows."""
+
+    def test_every_installed_quote_matches_its_parser(self):
+        leaves = installed_leaves()
+        quotes = design_installed_quotes()
+        self.assertGreater(len(quotes), 80)
+        problems = [problem for row, quote in quotes for problem in quote_problems(row, quote, leaves)]
+        self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_the_check_catches_a_positional_the_parser_does_not_take(self):
+        self.assertEqual(usage_of(("attempt", "logs", "locators"))[0], [])
+        self.assertEqual(usage_of(("job", "replace-run"))[0], ["J"])
+        self.assertIn("--attempt", usage_of(("attempt", "logs"))[1])
+        leaves = installed_leaves()
+        # The two rows the round-1 review found are caught as they stood.
+        self.assertIn("takes no positional A", " ".join(quote_problems("logs", "attempt logs locators A", leaves)))
+        self.assertIn("positional A is <status-document.json>",
+                      " ".join(quote_problems("diagnostics", "attempt diagnostics A", leaves)))
+        self.assertIn("no option --expect-job", " ".join(quote_problems("x", "job replace-run J --expect-job R", leaves)))
+        self.assertEqual(quote_problems("ok", "attempt logs --logs L --attempt A read", leaves), [])

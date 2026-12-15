@@ -21,6 +21,14 @@ from tools import instance, job_manager, project_catalog, work_command
 from tools.creation_ports import ProjectAdmission
 from tests.tools import test_connected_creation
 
+# The Work ID is the capture operation UUID's 39 decimal digits, and TUI search
+# matches substrings anywhere in it. Digits holding '00' can spell a sibling's
+# compact display ID ('000', '001', ...), so a random operation id makes a
+# display-id search land on the wrong Work about one run in thirty. These two
+# constants have no '00' anywhere in their decimal expansion.
+CAPTURE_OPERATIONS = {'A': 'fe1b1434-3b10-4980-950c-aef9618a9261',
+                      'B': '62b8a158-e9f0-4cf8-a6e9-d6a12a8161e5'}
+
 
 class NominationCase(test_connected_creation.ConnectedCreationCase):
     def setUp(self):
@@ -43,7 +51,7 @@ class NominationCase(test_connected_creation.ConnectedCreationCase):
         with Authority.open(self.owned['authority_store']) as authority:
             self.captures = [authority.capture_work(self.owner, project_uuid=self.creation_project,
                 source=self.source, display_name=name, objective='Implement objective ' + name,
-                labels=['backlog'], operation_id=str(uuid4())) for name in ('A', 'B')]
+                labels=['backlog'], operation_id=CAPTURE_OPERATIONS[name]) for name in ('A', 'B')]
         self.job = str(uuid4())
         self.request_file = str(Path(self.root, 'nomination.json'))
 

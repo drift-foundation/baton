@@ -1664,7 +1664,7 @@ def pool_change_faults(document, uuid=None):
                 if pins:
                     faults.append("worker " + repr(worker_id) + " cannot be removed: it is pinned by "
                                   + ", ".join(pins) + "; wait for those Jobs to settle, or close it with "
-                                  "`manager close-worker` until they do")
+                                  "`pool close-worker` until they do")
             if recomposed:
                 pool = {"workers": [dict(worker_id=one["worker_id"], profile_name=_profile_of(one)[0], profile_digest=_profile_of(one)[1])
                                     for one in workers_of(document)],
@@ -2986,16 +2986,38 @@ def rewrite_justfile(places, identity, stream=None):
     """Replace the destination's justfile with one for the runtime `identity`.
 
     Written beside it and renamed over it, so a reader sees the old recipes or
-    the new ones, never a torn file. Mode 0644 like the bootstrap's. Returns
-    True when the text changed."""
+    the new ones, never a torn file. Mode 0644 like the bootstrap's. A text
+    neither spelling generates is first copied to `justfile.replaced-<UTC>`.
+    Returns True when the text changed."""
+    from tools import cli_renames
+
     text = deployed_justfile(places, identity)
     place = places["justfile"]
+    held = None
     try:
-        with open(place, encoding="utf-8") as held:
-            if held.read() == text and not os.path.islink(place):
-                return False
-    except (FileNotFoundError, UnicodeDecodeError, IsADirectoryError):
+        with open(place, "rb") as reading:
+            held = reading.read()
+    except (FileNotFoundError, IsADirectoryError):
         pass
+    if held == text.encode("utf-8") and not os.path.islink(place):
+        return False
+    # 01L S6d: A JUSTFILE THAT IS NEITHER GENERATED SPELLING IS KEPT. Its
+    # bytes are copied beside it before the rewrite, so an owner's edit (or a
+    # template older than this build knows) is never lost to the upgrade.
+    generated = {deployed_justfile(places, {}).encode("utf-8"),
+                 deployed_justfile(places, {"cli_spelling": cli_renames.SPELLING}).encode("utf-8")}
+    if held is not None and held not in generated:
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        kept, n = place + ".replaced-" + stamp, 1
+        while os.path.lexists(kept):
+            n += 1
+            kept = place + ".replaced-" + stamp + "-" + str(n)
+        with os.fdopen(os.open(kept, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644), "wb") as copying:
+            copying.write(held)
+            copying.flush()
+            os.fsync(copying.fileno())
+        if stream is not None:
+            print("justfile   kept the replaced text, which neither spelling generates, at " + kept, file=stream)
     handle, draft = tempfile.mkstemp(prefix=".justfile-", dir=places["destination"])
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as writing:

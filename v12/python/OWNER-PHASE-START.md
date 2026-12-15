@@ -3,8 +3,8 @@
 The authenticated installed host CLI accepts:
 
 ```sh
-/absolute/instance/distro/baton-v12-stack manager start-phase \
-  --instance /absolute/instance/instance.json --job JOB \
+/absolute/instance/distro/baton-v12-stack run start-phase JOB \
+  --instance /absolute/instance/instance.json \
   --phase implementation --operation OWNER-UNIQUE-REQUEST-ID \
   --body 'Apply the prepared correction and retain concise evidence.'
 ```

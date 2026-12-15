@@ -22,7 +22,7 @@ Install the new runtime using the normal stopped-instance runtime upgrade.
 Before reading the existing backlog, the authenticated installed owner can run:
 
 ```sh
-baton-v12-stack work upgrade-display-ids --instance /absolute/path/instance.json
+baton-v12-stack admin upgrade-display-ids --instance /absolute/path/instance.json
 ```
 
 This is an explicit write to the selected instance. It opens the authority

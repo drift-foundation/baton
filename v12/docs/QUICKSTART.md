@@ -68,34 +68,34 @@ pair and appends the verb).
 | Subcommand | What an operator runs it for |
 | --- | --- |
 | `identity` | what this build IS, recorded before it is trusted; `--version` answers with nothing else available |
-| `start --instance $DEST/instance.json` | the scheduler and its snapshot publisher |
+| `instance start --instance $DEST/instance.json` | the scheduler and its snapshot publisher |
 | `status --instance $DEST/instance.json` | process health, snapshot freshness, Job count, and the runtime boundary |
 | `monitor --instance $DEST/instance.json [--interval 3] [--ticks N]` | the read-only list view: each stage's kind, state, elapsed, activity and reason. Ctrl-C leaves it; leaving it does not stop scheduling |
-| `stop --instance $DEST/instance.json` | only the processes this deployment owns |
-| `repository --instance $DEST/instance.json` | what this instance's own configured repository is; it needs the selector and refuses without it |
-| `manager --store $DEST/db/jobs.sqlite3 --incarnation <yours> --authority-uuid 19b4f1459c2442e4aec8c7cd23e92312 submit --document <submission.json> --instance "$DEST" --control "$DEST/db/control.sqlite3" --authority "$DEST/db/authority.sqlite3" --request-id <retained-UUIDv4> --project <project-UUID> --source-commit <full-commit> --route <implementation-route>` | admit the prepared two-stage submission, once |
+| `instance stop --instance $DEST/instance.json` | only the processes this deployment owns |
+| `instance repository --instance $DEST/instance.json` | what this instance's own configured repository is; it needs the selector and refuses without it |
+| `job submit --store $DEST/db/jobs.sqlite3 --incarnation <yours> --authority-uuid 19b4f1459c2442e4aec8c7cd23e92312 --document <submission.json> --instance "$DEST" --control "$DEST/db/control.sqlite3" --authority "$DEST/db/authority.sqlite3" --request-id <retained-UUIDv4> --project <project-UUID> --source-commit <full-commit> --route <implementation-route>` | admit the prepared two-stage submission, once |
 | `manager <the same three operands> status --control $DEST/db/control.sqlite3 --observe tools.stage_execution:observing_factory` | the status projection as JSON, which is the document the publisher writes |
-| `manager <the same three operands> fresh-attempt --prior-job <job> --control $DEST/db/control.sqlite3 --authority $DEST/db/authority.sqlite3 --instance $DEST` | admit a fresh attempt at a Job **whose execution failed** — see the boundary below |
+| `run fresh-attempt <job> --store $DEST/db/jobs.sqlite3 --incarnation <yours> --authority-uuid 19b4f1459c2442e4aec8c7cd23e92312 --control $DEST/db/control.sqlite3 --authority $DEST/db/authority.sqlite3 --instance $DEST` | admit a fresh attempt at a Job **whose execution failed** — see the boundary below |
 | `view --status $DEST/state/status.json --job quickstart-d` | one Job in detail: stage state, work, episode, offer, **attempt**, runtime, assignment, and the frozen result locators |
-| `attempt-diagnostics $DEST/state/status.json` | a read-only diagnostic projection over one status document |
-| `logs --logs $DEST/state/launch/$WORKER_ID/logs --attempt <attempt-id> …` | one attempt's retained raw output; opens no store and reaches no engine |
-| `record …` | the canonical dossier (`read`, `bind`, `cite`, `verify`) and the retained-instance recovery set (`recovery-manifest`, `recovery-check`) |
-| `disposition …` | the owner's own surface: `pending`, `approve`/`deny`, `integrated`, `close`, `satisfied-elsewhere` |
+| `attempt diagnostics $DEST/state/status.json` | a read-only diagnostic projection over one status document |
+| `attempt logs --logs $DEST/state/launch/$WORKER_ID/logs --attempt <attempt-id> …` | one attempt's retained raw output; opens no store and reaches no engine |
+| `job record … J` | the canonical dossier (`read`, `bind`, `cite`, `verify`); the retained-instance recovery set is `admin recovery-manifest` / `admin recovery-check` |
+| `job … J` | the owner's own surface: `decisions`, `approve`/`reject`, `integrated`, `close`, `satisfied-elsewhere` |
 
 The authority uuid above is this instance's own, as
 `$DEST/authority-identity.json` records it — never a preflight or fixture
-UUID. Nothing else in the bundle belongs to this loop: `bootstrap` installed
-this destination once and a prepared destination refuses reuse, and `publish`
-and the manager's serving loop are children `start` supervises rather than
+UUID. Nothing else in the bundle belongs to this loop: `instance bootstrap` installed
+this destination once and a prepared destination refuses reuse, and `instance publish`
+and the scheduler's serving loop are children `instance start` supervises rather than
 things to invoke by hand.
 
-`attempt-diagnostics` takes **one positional status document and nothing
+`attempt diagnostics` takes **one positional status document and nothing
 else** — no store, instance or engine operand — so it has no `--help`:
 passing one is read as a filename and refused as unreadable. It opens no
 store, calls no engine and settles nothing; a cause it reports is not an
 acceptance and not a freshness verdict.
 
-`manager fresh-attempt` exists in this build, and its boundary is narrow: it
+`run fresh-attempt R` exists in this build, and its boundary is narrow: it
 admits a fresh attempt at a Job **whose execution failed**, carrying that
 Job's submitted specification, limits and scope forward unchanged, and it
 refuses unless this host's own control store shows every prior runtime ceased
@@ -138,13 +138,14 @@ instance="$DEST/instance.json"
 job=project-survey
 # Set request_id to a retained UUIDv4, project to the registered project UUID,
 # source_commit to its exact commit, and route to the implementation route.
-"$stack" manager create --instance "$instance" --mode manual --document research-job.json \
+"$stack" job create --schedule --instance "$instance" --mode manual --document research-job.json \
   --request-id "$request_id" --request-file research-request.json \
   --project "$project" --source-commit "$source_commit" --route "$route"
-"$stack" manager add-phase --instance "$instance" --job "$job" --phase routing --document routing.json
-"$stack" manager add-phase --instance "$instance" --job "$job" --phase storage --document storage.json
-"$stack" manager start-phase --instance "$instance" --job "$job" --phase routing
-"$stack" manager start-phase --instance "$instance" --job "$job" --phase storage
+# The receipt names the new Job (J, kept below as $work) and its MANUAL Run ($job).
+"$stack" run add-phase "$job" --instance "$instance" --phase routing --document routing.json
+"$stack" run add-phase "$job" --instance "$instance" --phase storage --document storage.json
+"$stack" run start-phase "$job" --instance "$instance" --phase routing
+"$stack" run start-phase "$job" --instance "$instance" --phase storage
 "$stack" monitor --instance "$instance" --todo
 ```
 
@@ -153,7 +154,7 @@ Each start returns a durable selection receipt. The serving manager may run both
 If a selected phase freezes a result under an attribution hold, inspect its evidence in the detail view. As the local account that owns the installation, use the configured owner identity to record a final decision. Choose `success` or `failure` explicitly.
 
 ```sh
-"$stack" manager finish-phase --instance "$instance" --job "$job" --phase routing --outcome failure
+"$stack" run finish-phase "$job" --instance "$instance" --phase routing --outcome failure
 ```
 
 The receipt records the configured participant, Authority principal, local UID, chosen outcome and frozen evidence. An exact retry returns the receipt. A conflicting decision is refused. The phase detail keeps the worker’s original uncertainty visible. Time spent waiting for this decision after a verified freeze consumes no Job budget.
@@ -162,7 +163,8 @@ After both assignments complete, the to-do list shows **MANUAL OPEN   AWAITING A
 
 ```sh
 "$stack" view --status "$DEST/state/status.json" --job "$job"
-"$stack" manager close-job --instance "$instance" --job "$job"
+"$stack" job close "$work" --instance "$instance" --participant <owner-participant> \
+  --operation-id <new-uuid> --outcome <outcome> --rationale "<why>"
 ```
 
 ## Execution is not acceptance
@@ -201,7 +203,7 @@ Work re-creates that call site and takes the decision away from the owner by
 configuration. Measured in
 `baton:work/records/2026/10/finding-v12-pilot-workflow-rehearsal/rehearsal-324985/RECEIPT-BOUNDARY.md`.
 
-Two reading traps worth keeping apart: `record verify` resolves the dossier's
+Two reading traps worth keeping apart: `job record verify J` resolves the dossier's
 citations against a root and is *not* a verification receipt, and a passing
 verification command closes nothing. A structural verification command is the
 narrowest of these: `quickstart-d`'s checked four headings, a byte floor and
@@ -224,13 +226,13 @@ complete it.
    --job quickstart-d`, which prints the stage's `attempt`, `runtime`, engine,
    assignment and either its frozen results or an honest
    `unavailable (no frozen output in this snapshot)`.
-2. Summarise it. `attempt-diagnostics $DEST/state/status.json` projects the
+2. Summarise it. `attempt diagnostics $DEST/state/status.json` projects the
    same document into the failure axes — which component ordered a runtime
    stopped, which records are absent, what is simply unknown. It resolves no
    locator and judges no freshness; it tells you which attempt to read.
 3. Read its output. `logs --logs $DEST/state/launch/$WORKER_ID/logs --attempt <attempt-id>
    locators` names every stream, where it is and what it honestly is; then
-   `logs … read --stream provider.stderr --text` (or `worker.stdout`,
+   `attempt logs … read --stream provider.stderr --text` (or `worker.stdout`,
    `worker.stderr`, `provider.stdout`, `verification.stdout`,
    `verification.stderr`), with `--from-byte`/`--limit` bounding the window and
    `follow` for one that is still moving.
@@ -287,7 +289,7 @@ example, for the review assignment as that snapshot records it*, a re-claim
 after a cancellation would be refused with
 `Work is blocked by 'runtime-quiescence:2'` — an example for that one
 assignment, not a constant of this deployment. Read the generation off the
-assignment you are actually ending: `disposition pending` reports it under
+assignment you are actually ending: `job decisions J` reports it under
 `work.assignment`, and `view --status $DEST/state/status.json --job
 quickstart-d` prints it with the runtime. Discharging the gate needs the
 engine's own absence sentence naming that exact runtime identity. Uncertainty
@@ -300,10 +302,9 @@ retained snapshot to show which number the rule uses.
 
 An honest ending is a closure that claims nothing:
 
-    $DEST/distro/baton-v12-stack disposition close \
-        --authority-store $DEST/db/authority.sqlite3 \
-        --authority-uuid 19b4f1459c2442e4aec8c7cd23e92312 \
-        --participant baton.slaw --work 19b4f145-W1 \
+    $DEST/distro/baton-v12-stack job close 19b4f145-W1 \
+        --instance $DEST/instance.json \
+        --participant baton.slaw \
         --outcome non-satisfying --rationale "<the operator's own reason>" \
         --operation-id <yours> [--expect-assignment <file>]
 
@@ -314,7 +315,7 @@ closure records none, and the parser's `--proposal`,
 outcome is not `satisfying`, because an ending that is not satisfying checks
 no candidate; the call changes nothing when it refuses. If a Handler still
 holds the Work, the authority requires `--expect-assignment` naming that exact
-identity, which `disposition pending` reports under `work.assignment`. The
+identity, which `job decisions J` reports under `work.assignment`. The
 rationale is the operator's own prose and is what the record keeps; the same
 request replays, a different one refuses and changes nothing. The Work stays
 the historical authority even when abandoned.
@@ -322,20 +323,20 @@ the historical authority even when abandoned.
 Nothing in these commands deletes or rewrites evidence. This instance's
 retention disposition is `retain` (`v12/docs/instance-retention.md`), proposals,
 receipts and citations are reported at closure either way, and the recovery set
-is `record recovery-manifest` with `record recovery-check` over a restored
+is `admin recovery-manifest` with `admin recovery-check` over a restored
 one — a clean check is a precondition for an operator's admission and never an
 admission itself. Slawomir owns backup, restore and every Git operation.
 
 ### Closing a Work already delivered elsewhere
 
-Use `disposition satisfied-elsewhere` when another change delivered the
+Use `job satisfied-elsewhere J` when another change delivered the
 objective, including a captured Work with no Job or candidate:
 
 ```sh
-baton-v12-stack disposition satisfied-elsewhere \
+baton-v12-stack job satisfied-elsewhere <full-work-id> \
     --authority-store /absolute/instance/stores/authority.sqlite3 \
     --authority-uuid <authority-uuid> --participant <owner-participant> \
-    --work <full-work-id> --operation-id <unique-operation-id> \
+    --operation-id <unique-operation-id> \
     --evidence-kind main-commit --evidence-reference <full-commit-hash> \
     --rationale "The consolidated change delivered this objective"
 ```
@@ -351,8 +352,8 @@ prove runtime cessation.
 
 The terminal outcome is `satisfied-elsewhere`. It does not accept a candidate
 of this Work, create review/integration receipts, or mark a Job DONE. Existing
-prerequisite rules still apply. `disposition pending` shows the rationale and
-`delivery_evidence`; `work show --instance <selector> --work <id>` includes them
+prerequisite rules still apply. `job decisions J` shows the rationale and
+`delivery_evidence`; `job status <id> --instance <selector>` includes them
 in the Work projection. The read-only status/Work detail shows **CLOSED —
 SATISFIED ELSEWHERE**, including unnominated captured Work in the backlog view.
 The canonical rationale retains a versioned evidence clause. Authority's
@@ -364,7 +365,7 @@ Keep the operation ID and all operands for recovery. An identical retry after
 restart returns the same close receipt without another event. Changing the
 rationale, citation kind/reference, actor or assignment precondition refuses;
 a new operation ID cannot close an already closed Work. The existing
-`disposition close --outcome satisfying` still requires its reviewed candidate,
+`job close J --outcome satisfying --instance <instance.json>` still requires its reviewed candidate,
 approval and integration evidence. `cancelled` still means cancelled.
 
 ### Cancelling a Job
@@ -376,8 +377,8 @@ carries the request out on its own ticks through the existing cancellation
 owners, and `cancel-status` is the same report read-only:
 
 ```sh
-"$DEST/distro/baton-v12-stack" manager cancel-job --instance "$DEST/instance.json" --job JOB --reason "why"
-"$DEST/distro/baton-v12-stack" manager cancel-status --instance "$DEST/instance.json" --job JOB
+"$DEST/distro/baton-v12-stack" job cancel J --run JOB --instance "$DEST/instance.json" --reason "why"
+"$DEST/distro/baton-v12-stack" job cancel-status J --run JOB --instance "$DEST/instance.json"
 ```
 
 The same Job and reason replay one committed request; another reason collides.
@@ -392,7 +393,7 @@ correction round or fresh attempt.
 
 ### Retain an ordinary creation before submitting it
 
-An ordinary `manager create` requires a nonblank `--task` display name. The
+An ordinary `job create --schedule` requires a nonblank `--task` display name. The
 client generates an OS-random UUIDv4 and writes the UUID and original operands
 to a durable JSON file before dispatch. Choose a recoverable path with
 `--request-file /path/to/creation.json`. This is a client-generated record of
@@ -422,7 +423,7 @@ does not migrate existing Jobs or change their historical identifiers.
 
 ### Choose a preconfigured implementation worker
 
-When creating independent implementation Jobs on an instance with several producers, add `--implementation-worker WORKER_ID` to each ordinary `manager create` command. Use the installed worker ID, such as `impl-a` for one Job and `impl-b` for the other. Both workers must be configured before starting the manager and eligible for the implementation Work route. Each Job uses its bound worker's input manifest, profile and credential reference. The creation receipt identifies the worker under `binding.source_worker_id`. An identical retry reuses that binding.
+When creating independent implementation Jobs on an instance with several producers, add `--implementation-worker WORKER_ID` to each ordinary `job create --schedule` command. Use the installed worker ID, such as `impl-a` for one Job and `impl-b` for the other. Both workers must be configured before starting the manager and eligible for the implementation Work route. Each Job uses its bound worker's input manifest, profile and credential reference. The creation receipt identifies the worker under `binding.source_worker_id`. An identical retry reuses that binding.
 
 ### Finite Job control: deadlines and the correction allowance
 
@@ -435,7 +436,7 @@ verification ceilings. Select it on the installed creation, or in a `/3`
 submission's `control` member:
 
 ```sh
-"$DEST/distro/baton-v12-stack" manager create ... --control-profile documentation/1
+"$DEST/distro/baton-v12-stack" job create ... --control-profile documentation/1 --schedule
 ```
 
 The profile is journalled in the Job store inside the admission that created
@@ -462,15 +463,15 @@ The installed command accepts an explicit instance selector and the exact Job,
 stage and episode. Preview is read-only and does not reserve eligibility:
 
 ```sh
-"$DEST/distro/baton-v12-stack" manager settlement-preview --instance "$DEST/instance.json" --job JOB --stage JOB/implementation --episode 1 --operation-id OPERATION > preview.json
+"$DEST/distro/baton-v12-stack" run settlement-preview JOB --instance "$DEST/instance.json" --stage JOB/implementation --episode 1 --operation-id OPERATION > preview.json
 ```
 
 Save the `request` object from that response as `request.json`, then select the
 operation explicitly:
 
 ```sh
-"$DEST/distro/baton-v12-stack" manager settle-stopped --instance "$DEST/instance.json" --document request.json
-"$DEST/distro/baton-v12-stack" manager settlement-status --instance "$DEST/instance.json" --document request.json
+"$DEST/distro/baton-v12-stack" run settle-stopped --instance "$DEST/instance.json" --document request.json
+"$DEST/distro/baton-v12-stack" run settlement-status --instance "$DEST/instance.json" --document request.json
 ```
 
 The request binds the installed package and deployment, Job episode, original
@@ -501,10 +502,10 @@ Write an implementation assignment JSON file with `statement`, `scope` (separate
 complete approval operands before approving:
 
 ```sh
-baton-v12-stack manager design-proposal --instance /absolute/instance/instance.json \
-  --job JOB_UUID --document implementation.json > approval.json
-baton-v12-stack manager approve-design --instance /absolute/instance/instance.json \
-  --job JOB_UUID --document approval.json
+baton-v12-stack run design-proposal JOB_UUID --instance /absolute/instance/instance.json \
+  --document implementation.json > approval.json
+baton-v12-stack run approve-design JOB_UUID --instance /absolute/instance/instance.json \
+  --document approval.json
 ```
 
 Use the installation's authenticated owner account. The receipt binds the Job,

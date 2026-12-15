@@ -279,15 +279,15 @@ Notifications are hints; persisted state and repeated scans decide eligibility.
 Illustrative proposed owner commands (not currently runnable syntax):
 
 ```text
-work prerequisite add --instance I --work B --requires A --request R
-work prerequisite remove --instance I --edge E --request R
-work prerequisites --instance I --work B
-manager mark-done --instance I --job J --request R
+job prerequisite add B --instance I --requires A --request R
+job prerequisite remove J --instance I --edge E --request R
+job prerequisites B --instance I
+job mark-done B --instance I --request R
 ```
 
 R identifies the retained operation UUID and operands. Removal of a nominated
 edge uses the installed manager path to coordinate its Job-store fence. Keep
-existing `manager start-work` as the nomination action. The proposed `mark-done` records canonical Job success for all dependents; it is
+existing `job schedule J` as the nomination action. The proposed `mark-done` records canonical Job success for all dependents; it is
 not a satisfy-edge override. There is no outcome publication, input-binding
 command or new TUI mutation.
 

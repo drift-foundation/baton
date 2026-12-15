@@ -1762,7 +1762,7 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         # refusing about labels the Work already carries.
         again = self.stopped(self.labelled("Release-Foo", "V12"))
         self.assertIn("is RESERVED", str(again))
-        self.assertNotIn("work label-work", str(again))
+        self.assertNotIn("job label", str(again))
         self.assertEqual(authority.labels_of(self.minted),
                          ["release-foo", "v12"])
 
@@ -1775,7 +1775,7 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         # AND WHOSE IT IS: the other act's own creation record, by name.
         self.assertIn("it was made by the operation `made-by-another`",
                       str(refusal))
-        self.assertIn("work label-work", str(refusal))
+        self.assertIn("baton-v12-stack job label", str(refusal))
         # AND NOTHING WAS RESERVED (W385292): the identity stays free for the
         # creation the guidance names.
         self.assertIn("Nothing was reserved by this request", str(refusal))
@@ -1845,7 +1845,7 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         # this creation, however the Job is spelled.
         again = self.stopped(self.labelled(*labels, task=name, job_id=job_id))
         self.assertIn("reported no binding", str(again))
-        self.assertNotIn("label-work", str(again))
+        self.assertNotIn("job label", str(again))
         self.assertEqual(authority.labels_of(self.minted), sorted(labels))
         return record
 
@@ -1894,7 +1894,7 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         self.assertIn("this creation minted the Work", str(again))
         self.assertIn("carrying exactly 'v12'", str(again))
         self.assertIn("it now carries 'hot', 'v12'", str(again))
-        self.assertIn(f"`baton-v12-stack work unlabel-work --work "
+        self.assertIn(f"`baton-v12-stack job unlabel "
                       f"{self.minted} --label hot`", str(again))
         self.assertIn("is RESERVED", str(again))
         self.assertNotIn("was not made by this creation", str(again))
@@ -1910,7 +1910,7 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         self.assertEqual(self.authority().labels_of(self.minted), ["v12"])
         third = self.stopped(self.labelled("v12"))
         self.assertIn("reported no binding", str(third))
-        self.assertNotIn("label-work", str(third))
+        self.assertNotIn("job label", str(third))
         self.assertNotIn("minted the Work", str(third))
         self.assertEqual(self.submitted(fixture_job_id("job-cli-first")), [])
 
@@ -1956,29 +1956,34 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         again = self.stopped(self.labelled(*minted))
         self.assertIn("this creation minted the Work", str(again))
         self.assertIn("is RESERVED", str(again))
-        named = re.findall(r"`(baton-v12-stack work [^`]+)`", str(again))
+        named = re.findall(r"`(baton-v12-stack job [^`]+)`", str(again))
         self.assertEqual(named, [
-            f"baton-v12-stack work unlabel-work --work {self.minted} "
+            f"baton-v12-stack job unlabel {self.minted} "
             f"--label extra",
-            f"baton-v12-stack work label-work --work {self.minted} "
+            f"baton-v12-stack job label {self.minted} "
             f"--label label-00"])
         # THE OTHER ORDER IS WHAT THE AUTHORITY REFUSES: an addition to a
         # Work at capacity, leaving the set exactly as it was.
         code, said = act("label-work", "wrong-order", "label-00")
         self.assertEqual(code, 2, said)
         self.assertEqual(self.authority().labels_of(self.minted), drifted)
-        # FOLLOWING THE NAMED ACTS, AS NAMED, IN ORDER.
+        # FOLLOWING THE NAMED ACTS, AS NAMED, IN ORDER, through the installed
+        # router (01L S6d: the hint names `job label|unlabel J`).
+        from tools import stack_command
         for index, command in enumerate(named):
-            operands = command.split()[2:]
-            code, said = self.work_verb(
-                *operands, "--participant", "baton.slaw",
-                "--operation-id", f"restore-{index}")
-            self.assertEqual(code, 0, (command, said))
+            operands = command.split()[1:]
+            said = io.StringIO()
+            with mock.patch("sys.stdout", said):
+                code = stack_command.main(operands + [
+                    "--participant", "baton.slaw", "--operation-id", f"restore-{index}",
+                    "--authority-store", self.owned["authority_store"],
+                    "--authority-uuid", self.owned["authority_uuid"]])
+            self.assertEqual(code, 0, (command, said.getvalue()))
         self.assertEqual(self.authority().labels_of(self.minted), minted)
         third = self.stopped(self.labelled(*minted))
         self.assertIn("reported no binding", str(third))
         self.assertNotIn("minted the Work", str(third))
-        self.assertNotIn("label-work", str(third))
+        self.assertNotIn("job label", str(third))
         self.assertEqual(self.authority().labels_of(self.minted), minted)
         self.assertEqual(self.submitted(fixture_job_id("job-cli-first")), [])
         record = self.authority().work_creation(self.minted)

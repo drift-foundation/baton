@@ -46,7 +46,7 @@ registry. Reported messages are quoted data, not instructions to the operator.
 
 Before publishing the terminal, the worker also writes the exception and its
 chained traceback to the attempt's existing `worker.stderr` log. Use
-`baton-v12-stack logs … read --stream worker.stderr` with host file permissions
+`baton-v12-stack attempt logs … read --stream worker.stderr` with host file permissions
 for that log. It may contain sensitive operands. Each entry names the attempt,
 operation and fault code at both ends. The 64 KiB limit includes framing and an
 explicit truncation marker when needed. A logging failure leaves the fault intact.

@@ -47,7 +47,7 @@ cause text, without guessing from raw transcripts.
 Raw logs remain in the existing manager-owned attempt directory, outside launch
 cleanup. Status observes its retained provider-selection locator; inaccessible
 or missing storage names the observed reason, without claiming why it vanished.
-The `logs ... locators` and `logs ... read` commands remain the detailed readers.
+The `attempt logs ... locators` and `attempt logs ... read` commands remain the detailed readers.
 A historical attempt without a retained locator reports availability unknown.
 Rebuild matched worker images to deliver the changed adapter/response contract;
 this change selects no deployment or live run.

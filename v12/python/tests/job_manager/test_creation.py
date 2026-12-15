@@ -1778,7 +1778,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
         self.assertIn("was not made by this creation", caught.message)
         self.assertIn("has no creation record this Authority attributes to "
                       "a creation", caught.message)
-        self.assertIn("work label-work", caught.message)
+        self.assertIn("baton-v12-stack job label", caught.message)
         self.assertIn("Nothing was reserved by this request", caught.message)
         self.assertNotIn("is RESERVED", caught.message)
         self.assertEqual(self.authorization.created, [])
@@ -1818,7 +1818,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
                                       request=request(labels=asked, task={"task_id": "labels-" + "-".join(asked), "statement": STATEMENT}))
                 self.assertIn("was not made by this creation",
                               caught.message)
-                self.assertIn("work label-work", caught.message)
+                self.assertIn("baton-v12-stack job label", caught.message)
                 self.assertEqual(self.authorization.created, [])
                 self.assertEqual(self.authorization.labels, carried)
                 self.assertEqual(self.rows(), [])
@@ -1888,7 +1888,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
                      request=request(labels=["v12"]))
         caught = self.refused(request=request(labels=["hot"]))
         self.assertIn("DIFFERENT intent", caught.message)
-        self.assertNotIn("work label-work", caught.message)
+        self.assertNotIn("job label", caught.message)
         self.assertEqual(self.authorization.labels, ["v12"])
         self.assertEqual(len(self.authorization.created), 1)
 
@@ -1912,7 +1912,7 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
                 self.assertIn("this creation minted the Work", caught.message)
                 self.assertIn("carrying exactly 'v12'", caught.message)
                 self.assertIn("it now carries 'hot', 'v12'", caught.message)
-                self.assertIn(f"`baton-v12-stack work unlabel-work --work "
+                self.assertIn(f"`baton-v12-stack job unlabel "
                               f"{WORK_A} --label hot` -- and run the same "
                               f"request again", caught.message)
                 self.assertIn("new Job identity without --label",
@@ -1954,23 +1954,23 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
                      request=request(labels=["v12"]))
         self.authorization.labels = ["hot"]
         caught = self.refused(request=request(labels=["v12"]))
-        self.assertIn(f"`baton-v12-stack work unlabel-work --work {WORK_A} "
-                      f"--label hot` and then `baton-v12-stack work "
-                      f"label-work --work {WORK_A} --label v12` -- and run "
+        self.assertIn(f"`baton-v12-stack job unlabel {WORK_A} "
+                      f"--label hot` and then `baton-v12-stack job "
+                      f"label {WORK_A} --label v12` -- and run "
                       f"the same request again", caught.message)
         self.authorization.labels = []
         caught = self.refused(request=request(labels=["v12"]))
         self.assertIn("it now carries none", caught.message)
-        self.assertIn(f"`baton-v12-stack work label-work --work {WORK_A} "
+        self.assertIn(f"`baton-v12-stack job label {WORK_A} "
                       f"--label v12` -- and run the same request again",
                       caught.message)
-        self.assertNotIn("unlabel-work", caught.message)
+        self.assertNotIn("unlabel", caught.message)
         self.authorization.labels = ["hot", "v12"]
         caught = self.refused(request=request(labels=["v12"]))
-        self.assertIn(f"`baton-v12-stack work unlabel-work --work {WORK_A} "
+        self.assertIn(f"`baton-v12-stack job unlabel {WORK_A} "
                       f"--label hot` -- and run the same request again",
                       caught.message)
-        self.assertNotIn("work label-work", caught.message)
+        self.assertNotIn("job label", caught.message)
         self.assertEqual(len(self.authorization.created), 1)
 
     def test_the_restoring_acts_at_full_capacity_remove_before_they_add(
@@ -1989,9 +1989,9 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
         self.authorization.labels = sorted(minted[1:] + ["extra"])
         self.assertEqual(len(self.authorization.labels), MAX_LABELS)
         caught = self.refused(request=request(labels=minted))
-        removing = (f"`baton-v12-stack work unlabel-work --work {WORK_A} "
+        removing = (f"`baton-v12-stack job unlabel {WORK_A} "
                     f"--label extra`")
-        adding = (f"`baton-v12-stack work label-work --work {WORK_A} "
+        adding = (f"`baton-v12-stack job label {WORK_A} "
                   f"--label label-00`")
         self.assertIn(f"{removing} and then {adding} -- and run the same "
                       f"request again, which finishes this creation",
@@ -2006,9 +2006,9 @@ class CreateTimeWorkLabelsAreAppliedByTheActThatMakesTheWork(CreationCase):
         # the removal-first order.
         self.authorization.labels = sorted(minted[2:] + ["extra", "more"])
         caught = self.refused(request=request(labels=minted))
-        self.assertIn(f"`baton-v12-stack work unlabel-work --work {WORK_A} "
+        self.assertIn(f"`baton-v12-stack job unlabel {WORK_A} "
                       f"--label extra --label more` and then "
-                      f"`baton-v12-stack work label-work --work {WORK_A} "
+                      f"`baton-v12-stack job label {WORK_A} "
                       f"--label label-00 --label label-01`", caught.message)
         # FOLLOWING THE NAMED ORDER FINISHES IT.
         self.authorization.labels = list(minted)

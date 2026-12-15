@@ -30,7 +30,7 @@ separately authorized continuation against that evidence.
 Read the delivered queue through the installed manager:
 
 ```
-manager review-uncertainty-items --jobs /absolute/job-store --authority-uuid AUTHORITY_UUID
+run review-uncertainty-items --jobs /absolute/job-store --authority-uuid AUTHORITY_UUID
 ```
 
 This is read-only and loads no serving factory, engine or credential provider.
@@ -44,7 +44,7 @@ response plus uncertainty/verdict.
 The trusted host owner can invoke the existing D1 operation through:
 
 ```
-manager credential-recovery-withdraw --control /absolute/control-store --attempt ATTEMPT_ID --receipt RECEIPT_ID --decision OWNER_DECISION_ID
+run credential-recovery-withdraw --control /absolute/control-store --attempt ATTEMPT_ID --receipt RECEIPT_ID --decision OWNER_DECISION_ID
 ```
 
 The command resolves the exact retained provider selection/home mapping; it does

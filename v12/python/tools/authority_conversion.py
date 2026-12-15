@@ -28,7 +28,7 @@ def _files(path):
         _require(not Path(path + suffix).is_symlink(), "symlink sidecar refused")
     for suffix in ("-wal", "-journal"):
         _require(not os.path.exists(path + suffix) or os.path.getsize(path + suffix) == 0,
-                 path + ": nonempty journal; `authority-store convert` folds a WAL left by a "
+                 path + ": nonempty journal; `admin authority-store convert` folds a WAL left by a "
                  "clean stop, a rollback journal is refused for investigation")
     return preservation._files(path)
 
@@ -72,7 +72,7 @@ def _binding(document, paths):
 def _record(document, paths):
     record = preservation._load(paths["record"])
     _require(record is not None and record.get("schema") == "baton.v12.authority-conversion/1",
-             "run authority-store convert first")
+             "run admin authority-store convert first")
     _require(record["instance"] == _binding(document, paths), "conversion instance binding changed")
     preservation._recorded_status(record)
     return record
@@ -133,7 +133,7 @@ def convert(place, settled_status, *, stream):
         record = preservation._load(paths["record"])
         if record is not None:
             record = _record(document, paths)
-            _require(record["state"] != "cut-over", "already cut over; use authority-store show")
+            _require(record["state"] != "cut-over", "already cut over; use admin authority-store show")
             _unchanged(paths, record)
             _require(record["settled_status"] == accepted_status, "settled status changed")
             if record["state"] != "preparing":

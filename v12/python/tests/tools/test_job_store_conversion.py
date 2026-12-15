@@ -489,7 +489,7 @@ class AnInterruptionIsContinuedForward(Fixture):
         self.assertIn("no converted store to verify", self.refused("verify"))
         self.assertIn("no conversion record", self.refused("cutover"))
         self.assertEqual(json.loads(self.run_step("show")[1])["next"],
-                         "job-store convert --settled-status <status.json>")
+                         "admin run-store convert --settled-status <status.json>")
         # RERUN: the stale partial is discarded and the conversion completes.
         self.assertEqual(self.run_step("convert")[0], 0)
         self.assertFalse(os.path.lexists(self.names["partial"]))
@@ -499,7 +499,7 @@ class AnInterruptionIsContinuedForward(Fixture):
         self.run_step("convert")
         self.assertIn("has not been verified", self.refused("cutover"))
         self.assertSourceIntact()
-        self.assertEqual(json.loads(self.run_step("show")[1])["next"], "job-store verify")
+        self.assertEqual(json.loads(self.run_step("show")[1])["next"], "admin run-store verify")
 
     def test_a_tampered_or_differing_conversion_is_not_verified(self):
         self.run_step("convert")
@@ -557,9 +557,9 @@ class AnInterruptionIsContinuedForward(Fixture):
         self.assertEqual(self.bytes(self.store_path), self.source)
         with self.assertRaises(ContractRefusal) as raised:
             JobStore.open(self.store_path, authority_uuid=UUID, incarnation="early", clock=lambda: fixtures.NOW)
-        self.assertIn("job-store --instance <instance.json> convert", str(raised.exception))
+        self.assertIn("admin run-store --instance <instance.json> convert", str(raised.exception))
         self.assertEqual(self.bytes(self.store_path), self.source)
-        self.assertEqual(json.loads(self.run_step("show")[1])["next"], "job-store cutover")
+        self.assertEqual(json.loads(self.run_step("show")[1])["next"], "admin run-store cutover")
         code, said = self.run_step("cutover")
         self.assertEqual(code, 0, said)
         self.assertEqual(self.bytes(self.names["retired"]), self.source)
@@ -612,7 +612,7 @@ class AnInterruptionIsContinuedForward(Fixture):
         self.assertNotEqual(converted, self.source)
         self.assertFalse(os.path.lexists(Path(self.destination) / conversion.HISTORY))
         # A convert rerun now does nothing but point at the cutover.
-        self.assertIn("finish it with `job-store cutover`", self.run_step("convert")[1])
+        self.assertIn("finish it with `admin run-store cutover`", self.run_step("convert")[1])
         code, said = self.run_step("cutover")
         self.assertEqual(code, 0, said)
         self.assertEqual(self.bytes(self.store_path), converted)
@@ -627,14 +627,14 @@ class AnEarlierPassIsWithdrawnBeforeVerifyingAgain(Fixture):
     def passed_once(self):
         self.run_step("convert")
         self.assertEqual(self.run_step("verify")[0], 0)
-        self.assertEqual(json.loads(self.run_step("show")[1])["next"], "job-store cutover")
+        self.assertEqual(json.loads(self.run_step("show")[1])["next"], "admin run-store cutover")
 
     def assertWithdrawn(self):
         record = json.loads(Path(self.names["record"]).read_text())
         self.assertEqual(record["state"], "converted")
         self.assertNotIn("verification", record)
         self.assertNotIn("verified_at", record)
-        self.assertEqual(json.loads(self.run_step("show")[1])["next"], "job-store verify")
+        self.assertEqual(json.loads(self.run_step("show")[1])["next"], "admin run-store verify")
         self.assertIn("has not been verified", self.refused("cutover"))
         self.assertSourceIntact()
 
@@ -694,11 +694,11 @@ class TheSettledStatusIsTheOneConvertAccepted(Fixture):
             with self.subTest(replacement=label):
                 Path(self.settled).write_text(replacement)
                 said = self.refused("verify")
-                self.assertIn("is not the settled status `job-store convert` accepted", said)
+                self.assertIn("is not the settled status `admin run-store convert` accepted", said)
                 self.assertIn("--settled-status", said)
                 shown = json.loads(self.run_step("show")[1])
                 self.assertEqual((shown["settled_status"], shown["next"]),
-                                 ("replaced or missing", "job-store convert --settled-status <status.json>"))
+                                 ("replaced or missing", "admin run-store convert --settled-status <status.json>"))
                 self.assertIn("has not been verified", self.refused("cutover"))
         os.unlink(self.settled)
         self.assertIn("cannot be read", self.refused("verify"))

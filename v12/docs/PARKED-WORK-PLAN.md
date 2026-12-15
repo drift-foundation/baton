@@ -127,14 +127,15 @@ neither change project nor nominate Work; start does not relabel existing Work.
 
 ## 4. CLI, selection and permission
 
-Proposed syntax only; none of these additions is claimed available today:
+Proposed syntax only; none of these additions is claimed available today
+(`work capture` was never installed; the other three are the 01L S6 spellings):
 
 ```text
 baton-v12-stack work capture --instance I --project P --name "Objective" \
-  --statement "Capture this outcome" --label backlog --request-file capture.json
-baton-v12-stack work list --instance I --phase parked --project P
-baton-v12-stack work show --instance I --work W
-baton-v12-stack manager start-work --instance I --work W --request-file start.json \
+  --statement "Capture this outcome" --label backlog --request-file capture.json  # historical
+baton-v12-stack job list --instance I --phase parked --project P
+baton-v12-stack job status W --instance I
+baton-v12-stack job schedule W --instance I --request-file start.json \
   --source-commit FULL-GIT-COMMIT --task "Implementation name" --work-scope PATH --acceptance "Observable outcome" \
   [existing template, test-scope, verification, worker and permitted limit operands]
 ```
@@ -151,7 +152,7 @@ project UUID, association reference, expected revision, Job UUID, start-operatio
 identity and all executable operands in the request file. Derive the operation
 identity from that retained UUID or retain it separately, never mint one per retry.
 Reusing a request file with different inputs refuses locally and at the owning
-store. Lost files do not justify generating a new request: `work show` must expose
+store. Lost files do not justify generating a new request: `job status J` must expose
 the original nomination identity and supported receipt retrieval.
 
 There is no project override on start-work. If an asserted project option is
@@ -407,7 +408,7 @@ plan):
 3. **Legacy unbound parked Work:** recommend refusing nomination initially, with
    honest read-only visibility. Supporting an initial project association later
    needs an owner-selected operation; no guessed project or live migration.
-4. **UX naming:** recommend `work capture` and `manager start-work`, with a
+4. **UX naming:** recommend `work capture` and `job schedule J`, with a
    Backlog tab and distinct existing phase Start command. Names/labels never
    become selectors. Approve syntax and whether phase-mode expansion is desired
    later; automatic nomination and existing MANUAL semantics are already distinct.

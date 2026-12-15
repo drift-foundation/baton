@@ -1289,7 +1289,7 @@ def _relabel_sentence(operands, held, recorded):
             f"neither relabels Work it did not make nor claims labels it did "
             f"not apply -- whether the labels it names are new, already "
             f"carried or carried among others. Add them as their own "
-            f"authorized act -- `baton-v12-stack work label-work --work "
+            f"authorized act -- `baton-v12-stack job label "
             f"{work_id} --label <value>`; changed creation operands require a fresh UUID "
             f"and retained request without --label")
 
@@ -1314,10 +1314,10 @@ def _own_work_changed(operands, held):
     extra = [one for one in carried if one not in wanted]
     acts = []
     if extra:
-        acts.append(f"`baton-v12-stack work unlabel-work --work {work_id}"
+        acts.append(f"`baton-v12-stack job unlabel {work_id}"
                     + "".join(f" --label {one}" for one in extra) + "`")
     if missing:
-        acts.append(f"`baton-v12-stack work label-work --work {work_id}"
+        acts.append(f"`baton-v12-stack job label {work_id}"
                     + "".join(f" --label {one}" for one in missing) + "`")
     return (f"this creation minted the Work {name_value(work_id)} carrying "
             f"exactly {sample_of(wanted)}, which its reserved request names, "
@@ -1359,8 +1359,8 @@ def _unrelated_after_reservation(authorization, operands, held):
         f"repeating this request without --label is a different intent that "
         f"the reservation refuses as a collision. Create the Job under a NEW "
         f"Job identity without --label; labels for an existing Work are "
-        f"their own authorized act -- `baton-v12-stack work label-work "
-        f"--work {work_id} --label <value>`. The reservation of "
+        f"their own authorized act -- `baton-v12-stack job label "
+        f"{work_id} --label <value>`. The reservation of "
         f"{name_value(job_id)} stays recorded and incomplete: no binding "
         f"and no submission was recorded for it", durable=True)
 

@@ -654,6 +654,21 @@ class TheDeployedJustfileFollowsTheRuntime(Fixture):
         self.assertEqual((held["start"][0], held["stop"][0], held["repository"][0]), ("start", "stop", "repository"))
         self.assertNotIn("instance start", self.justfile.read_text())
 
+    def test_01L_S6d_an_edited_justfile_is_kept_beside_the_rewrite(self):
+        edited = self.justfile.read_text() + "\n# the owner's own recipe\nbackup:\n\techo hi\n"
+        self.justfile.write_text(edited)
+        code, out = self.upgrade(identity_of=new_said)
+        self.assertEqual(code, 0, out)
+        kept = [one for one in Path(self.destination).iterdir() if one.name.startswith("justfile.replaced-")]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0].read_text(), edited)
+        self.assertIn("kept the replaced text, which neither spelling generates, at " + str(kept[0]), out)
+        self.assertEqual(self.justfile.read_text(), self.bootstrap.deployed_justfile(self.places))
+
+    def test_01L_S6d_a_generated_justfile_is_replaced_without_a_copy(self):
+        self.assertEqual(self.upgrade(identity_of=new_said)[0], 0)
+        self.assertEqual([one.name for one in Path(self.destination).iterdir() if ".replaced-" in one.name], [])
+
     def test_a_missing_justfile_is_written(self):
         self.justfile.unlink()
         self.assertEqual(self.upgrade(identity_of=new_said)[0], 0)

@@ -886,7 +886,7 @@ class RestartRetention(DocumentAcceptance):
             self.assertEqual(authority.create_work("0000000a-W99", "impl", operation_id="original"), receipt)
             self.assertIsNone(authority.work_project("0000000a-W99"))
             self.assertEqual(authority.admission_permits(self.instance_id), [])
-        with self.assertRaisesRegex(ValueError, "Job stores require"):
+        with self.assertRaisesRegex(ValueError, "Run stores require"):
             admission_conversion.convert(source, self.root / "wrong", kind="jobs")
 
     def test_pending_recovery(self):

@@ -459,7 +459,8 @@ meaning and bytes.
 ### Parked Job nomination — owner selection 2026-11-30
 
 The selected nomination slice of [PARKED-WORK-PLAN](PARKED-WORK-PLAN.md)
-supersedes the capture-only deferral above for `manager start-work`. The
+supersedes the capture-only deferral above for `manager start-work` (installed
+since 01L S6b as `job schedule J`). The
 installed authenticated owner MAY select one captured, project-bound parked
 Job by its full identity and supply ordinary automatic template operands.
 The original Job, project, owning team, immutable objective revision and labels
@@ -1594,7 +1595,7 @@ object as `inbox_catchup` and writes the attachment. An authorized bounded
 continuation can update that research submission. No shell capability is added.
 
 Both provider profiles deliver these same canonical instruction bytes. Rollout
-requires `upgrade-runtime --worker-images`; a host-only upgrade is insufficient.
+requires `instance upgrade-runtime --worker-images`; a host-only upgrade is insufficient.
 Owner amendment 2026-12-08 (D-i, Job 016): authenticated owner posts on the
 Job's threads, including standing owner guidance, reach every attempt of that
 Job's Runs through the same read-only inbox and cursor at phase start and
@@ -1727,7 +1728,7 @@ episodes; retain the refusal as history. The dispatch guard remains mandatory.
 
 ### Standalone owner settlement — owner selection 2026-11-30
 
-The authenticated installed owner may request `manager settle-attempt` for a
+The authenticated installed owner may request `run settle-attempt R` for a
 Run, declared phase and exact attempt, immediately and while the manager serves.
 Eligibility follows execution facts for any phase, including an answered `unable`
 review with sealed evidence, no accepted verdict, an exited exact container and
@@ -2561,7 +2562,7 @@ for an ordinary implementation and review delivery:
   ALL PHASES COMPLETE stays the fallback when only
   completion is established.
 - DONE applies once the owner records integration of the Run's accepted
-  candidate through the shared API or CLI (`manager record-integration`).
+  candidate through the shared API or CLI (`job record-integration J`).
   REV-9 defines the adapter proof for the selected target revision. An exact
   retry returns the original receipt. The recorded disposition replaces READY
   FOR INTEGRATION with DONE for an integration receipt or NOT INTEGRATED for
@@ -2604,14 +2605,27 @@ refuse, never prefix-select a Run. Names are not identifiers. Target Job actions
 resolve and pin the current selection revision once; a concurrent replacement
 must refuse/reconcile, never retarget the effect to the new Run silently.
 
-| Current command(s), each leaf included | Noun acted on; current identity | Target layout and identity |
+**Installed, 2026-12-15 (01L S6a-S6e; owner RULINGS 2026-12-15).** This
+supersedes "This is a target layout" above: the third column now records the
+INSTALLED spelling, generated from the one rename table
+(`tools/cli_renames.py`), and the first column the former spelling, which is
+refused naming the full installed command line. Rows still marked "not
+installed" or "pending" name a later slice. The owner's 2026-12-15 rulings: the
+host-run verbs are `job open-host-run J` and `run add-/start-/note-/finish-host-phase R`;
+`job withdraw-replacement J --expect-run R`; `run recovery-item` and
+`run recovery-decide` take no R (keyed by `--failure`); `run settlement-remove R`
+requires R; there is no `run retry-attempt`; `run fresh-attempt R` keeps every
+current operand; and the instance lifecycle and admission drain have no
+exception (`instance VERB`, `scheduler drain|resume|drain-status`).
+
+| Former command(s), each leaf included (refused, naming the installed line) | Noun acted on; identity | Installed command and identity (01L S6) |
 | --- | --- | --- |
-| `work capture` (API only; no current CLI leaf) | Parked item; capture O and project UUID, returns J | `job create`, returns J with zero runs |
-| `manager create` (automatic and `--mode manual`) | New Run and item; request/Run UUID, project UUID | `job create --schedule`, returns J and initial R; optional manual control retained |
-| `manager submit` | Admission document; request O and document Run IDs | `job submit --document`, explicitly identified batch Jobs/runs and replay O |
+| `work capture` (API only; no current CLI leaf) | Parked item; capture O and project UUID, returns J | Not installed (no CLI leaf); target `job create` without a Run, returning J with zero runs |
+| `manager create` (automatic and `--mode manual`) | New Run and item; request/Run UUID, project UUID | `job create --schedule` (automatic, or `--mode manual` for a MANUAL Run), returns J and initial R; optional manual control retained |
+| `manager submit` | Admission document; request O and document Run IDs | `job submit` with its admission document, explicitly identified batch Jobs/runs and replay O |
 | `manager start-work` (both forwarding paths) | Captured item; `--work` J, new R, exact commit | `job schedule J`, first selection only; exact replay always original R |
-| `manager fresh-attempt` | Recovery admission; `--prior-job` R, optional successor R/full Work ID | `job replace-run J --expect-run R`; same objective stays on J under JR-2; changed acceptance uses successor Job |
-| `manager replace-run --job J --expect-run R --request-id O --reason TEXT` (Work 034; refuses a live current Run) | Expected current Run of J; new O; Baton mints the successor Run | `job replace-run J --expect-run R --request-id O`; explicit retry-run may be an alias with identical CAS, never ordinary schedule |
+| `manager fresh-attempt` | Recovery admission; `--prior-job` R, optional successor R/full Work ID | `run fresh-attempt R` with every current operand (`--job-id`, `--submission-id`, `--work-id`, `--project`, `--source-commit`; an interrupted admission finishes on the same operands); `job replace-run J --expect-run R` is the ordinary same-objective path under JR-2 |
+| `manager replace-run --job J --expect-run R --request-id O --reason TEXT` (Work 034; refuses a live current Run) | Expected current Run of J; new O; Baton mints the successor Run | `job replace-run J --expect-run R --request-id O`; no alias |
 | `work list`, `work show` | Item list or J | `job list`, `job status J` (detail includes runs) |
 | `work label-work`, `work unlabel-work`, `work labels` | Item labels; J and O for mutation | `job label J`, `job unlabel J`, `job labels J` |
 | `work tag-work`, `work untag-work`, `work tags` | Item key/value tags; J and O | `job tag J`, `job untag J`, `job tags J` |
@@ -2622,12 +2636,12 @@ must refuse/reconcile, never retarget the effect to the new Run silently.
 | `disposition pending`, `disposition approve`, `disposition deny` | Item's proposal decisions; J plus proposal/review/digest and approval IDs | `job decisions J`, `job approve J`, `job reject J`; preserve exact candidate/Run pins and existing approval semantics |
 | `disposition integrated` | Item proposal integration evidence; J, proposal, integration/evidence O | `job integrated J`; pin the exact R/proposal/target evidence, never infer integration |
 | `disposition close`, `disposition satisfied-elsewhere` | Item closure; J, outcome/reason, evidence and O | `job close J`, `job satisfied-elsewhere J`; preserve closure and dependency semantics |
-| `manager close-job` | Manual/owner Run closure; R, comment and O | `job close J`; compose applicable Run closure and Job closure safely, retain manual-takeover requirements |
-| `manager archive-work`, `manager restore-work` (retired: `manager archive-job`, `manager restore-job`) | Job visibility; J and O | `job archive J`, `job restore J`; archiving applies to Jobs only, never Runs (owner 2026-12-13, Job 03H) |
+| `manager close-job` | Manual/owner Run closure; R, comment and O | `job close J`; compose applicable Run closure and Job closure safely, retain manual-takeover requirements. A MANUAL Run that belongs to no Job closes with `run close R` |
+| `manager archive-work`, `manager restore-work` (retired: `manager archive-job`, `manager restore-job`) | Job visibility; J and O | Pending (01L S7): installed spelling is still `manager archive-work`, `manager restore-work`; target `job archive J`, `job restore J`; archiving applies to Jobs only, never Runs (owner 2026-12-13, Job 03H) |
 | `manager cancel-job`, `manager cancel-status` | Run cancellation and its exact episodes; R | `job cancel J`, `job cancel-status J`; pin selected R/episodes and await all required endings before closed outcome |
 | `manager take-manual-control` | Run advancement mode; R and O | `job take-manual-control J`; pin selected R and fence automatic admission |
 | `manager add-phase`, `manager finish-phase` | MANUAL Run plan/phase; R, P and O | `run add-phase R`, `run finish-phase R`; explicit detail/advanced control |
-| `manager start-phase` (ordinary owner `--operation` route and MANUAL route) | Attempt in Run; R, P, O and retained candidate/evidence | `run start-phase R`; `run retry-attempt R` uses the same phase contract, not replace-run |
+| `manager start-phase` (ordinary owner `--operation` route and MANUAL route) | Attempt in Run; R, P, O and retained candidate/evidence | `run start-phase R`; there is no `run retry-attempt` (owner RULINGS 2026-12-15) |
 | `manager settle-attempt` | Attempt ending; R, P, A and O | `run settle-attempt R --phase P --attempt A`; never settle another Run by current-pointer lookup |
 | `manager withdraw-start` | Unadmitted selection; R, original Start O and withdrawal O | `run withdraw-start R`; exact operation tombstone retained |
 | `manager reassign-worker` | Sticky Run role assignment; R, role, worker ID, O | `run reassign-worker R`; existing independence and settlement gates |
@@ -2638,22 +2652,25 @@ must refuse/reconcile, never retarget the effect to the new Run silently.
 | `manager thread withdraw`, `manager thread answer` | Run ruling/request; R, exact message/request, phase/checkpoint, O | `run thread withdraw R`, `run thread answer R`; preserve targeted continuation and supersession |
 | `manager credential-recovery-withdraw` | Failed credential initialization receipt; `--attempt` A, receipt and decision IDs in the control store | `run credential-recovery-withdraw`; retain exact credential receipt selector, no Job-ID shortcut |
 | `manager review-uncertainty-items` | Run review decision items; Run store/optional runs selection | `run review-uncertainty-items`; read-only list with R and J links |
-| `manager recovery-item`, `manager recovery-decide` | Failure recovery decision; `--failure` key, decision ID and evidence pins bound to R/stage/episode | `run recovery-item R`, `run recovery-decide R`; JR-2 applies if a fresh Run is selected |
+| `manager recovery-item`, `manager recovery-decide` | Failure recovery decision; `--failure` key, decision ID and evidence pins bound to R/stage/episode | `run recovery-item`, `run recovery-decide`, with no R: keyed by `--failure` (owner RULINGS 2026-12-15); JR-2 applies if a fresh Run is selected |
 | `manager publication-inspect`, `manager publication-decide`, `manager publication-status` | Publication recovery; R/stage/episode, expected A and decision ID | `run publication-inspect R`, `run publication-decide R`, `run publication-status R`; preserve original producer and exact output |
-| `manager settlement-preview`, `manager settle-stopped`, `manager settlement-status`, `manager settlement-remove` | Exact stopped episode; I, R/stage/episode or emitted request document/O; removal preview and `settlement-remove` take R and A (optional P) and the preview digest (02U) | `run settlement-preview R`, `run settle-stopped`, `run settlement-status`, `run settlement-remove`; retain request-document identity and runtime proof |
-| `manager status`, top-level `status` | Run-store/instance observation; store or I | `status` for instance and Job list; `job status J` for item; `run status R` for explicit run detail |
+| `manager settlement-preview`, `manager settle-stopped`, `manager settlement-status`, `manager settlement-remove` | Exact stopped episode; I, R/stage/episode or emitted request document/O; removal preview and `settlement-remove` take R and A (optional P) and the preview digest (02U) | `run settlement-preview R`, `run settle-stopped [R]`, `run settlement-status [R]` (exactly one of R or `--document`), `run settlement-remove R` with R required (owner RULINGS 2026-12-15); retain request-document identity and runtime proof |
+| `manager status`, top-level `status` | Run-store/instance observation; store or I | `status` for instance and Job list; `job status J` for item; `manager status` remains the publisher's internal Run-store read; target `run status R` not installed |
 | `manager serve` | Scheduler service; store/incarnation/Authority UUID | `scheduler serve`; no Job/Run selector |
 | `manager drain-admissions`, `manager resume-admissions`, `manager drain-status` | Instance dispatch drain; I and O | `scheduler drain`, `scheduler resume`, `scheduler drain-status`; gates dispatch, not Job/replacement acceptance |
 | `manager prepare-stop`, `manager lossless-stop`, `manager resume-execution` | Instance execution lifecycle; I and O | `instance prepare-stop`, `instance lossless-stop`, `instance resume-execution` |
 | `manager close-worker`, `manager reopen-worker`, `manager retire-worker` | Worker lifecycle; I, worker ID, O | `pool close-worker`, `pool reopen-worker`, `pool retire-worker` |
+| `manager open-host-run` | Host-executed Run of an item; J and O | `job open-host-run J` (owner RULINGS 2026-12-15) |
+| `manager add-host-phase`, `manager start-host-phase`, `manager note-host-phase`, `manager finish-host-phase` | Host phase of a Run; R, P and O | `run add-host-phase R`, `run start-host-phase R`, `run note-host-phase R`, `run finish-host-phase R` (owner RULINGS 2026-12-15) |
+| `manager withdraw-replacement` | Unadmitted replacement Run of J; expected R and O | `job withdraw-replacement J --expect-run R` (owner RULINGS 2026-12-15) |
 | `manager credential-sweep` (Work 04C) | Attempt credential slots; I | `instance credential-sweep`; removes only slots whose runtime the control store shows destroyed (or not-started with cleanup complete/retained); keeps running, quiescent, uncertain, pending and unknown slots with a reason; reports paths only, never contents; idempotent; also runs at manager startup and between owner-request rounds |
 | `record bind`, `record read`, `record cite`, `record verify` | Item dossier association; J, record locator/citation and O for writes | `job record bind J`, `job record read J`, `job record cite J`, `job record verify J` |
 | `record recovery-manifest`, `record recovery-check` | Durable recovery set; record root/manifest and Authority | `admin recovery-manifest`, `admin recovery-check`; preserve recorded J/R identities |
-| `logs locators`, `logs read`, `logs follow` | Attempt log/stream; A, stream/locator | `attempt logs locators A`, `attempt logs read A`, `attempt logs follow A` |
-| `attempt-diagnostics` | Attempt projection; status document, attempt selector | `attempt diagnostics A`; retain document replay mode |
+| `logs locators`, `logs read`, `logs follow` | Attempt log/stream; A, stream/locator | `attempt logs --logs L --attempt A locators`, `attempt logs --logs L --attempt A read`, `attempt logs --logs L --attempt A follow` (`--attempt` is a required option, not a positional; L is the worker log root) |
+| `attempt-diagnostics` | Attempt projection; status document, attempt selector | `attempt diagnostics <status-document.json>` (one positional retained status document, nothing else; the attempt is selected inside it); retain document replay mode |
 | `view` | Retained status document; path and optional `--job` R | `view`; Job list by default, explicit Run detail filter |
 | `monitor`, `tui` | Instance/retained read model; I and filters | Same names; one Job row, runs in detail, no writes |
-| `start`, `stop`, `publish`, `repository`, `upgrade-runtime` | Deployment/runtime; I, build/image selections where applicable | `instance start`, `instance stop`, `instance publish`, `instance repository`, `instance upgrade-runtime`; no Job/Run ID |
+| `start`, `stop`, `publish`, `repository`, `upgrade-runtime` | Deployment/runtime; I, build/image selections where applicable | `instance start`, `instance stop`, `instance publish`, `instance repository`, `instance upgrade-runtime`; no Job/Run ID. A runtime's `identity` reports `cli_spelling`; deployed justfiles are rewritten for the runtime installed, and cross-version tooling addresses each runtime in its own spelling (01L S6e) |
 | `job-store convert`, `job-store verify`, `job-store cutover`, `job-store show` | Existing execution store conversion; I, source/output/settled evidence | `admin run-store convert`, `admin run-store verify`, `admin run-store cutover`, `admin run-store show`; physical data identities unchanged |
 | `authority-store convert`, `authority-store verify`, `authority-store cutover`, `authority-store show` | Authority conversion; I and settled evidence | `admin authority-store convert`, `admin authority-store verify`, `admin authority-store cutover`, `admin authority-store show` |
 | `bootstrap` | Installation inputs/destination, optional build | `instance bootstrap`; existing input contracts preserved |

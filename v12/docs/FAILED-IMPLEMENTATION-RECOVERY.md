@@ -227,22 +227,29 @@ These commands use the installed absolute stack executable and instance selector
 from the deployment, represented below by `$stack` and `$instance`. Use the real
 Job UUID and declared phase. Never use abbreviated incident labels as operands.
 
+```sh
+stack=/absolute/instance/distro/baton-v12-stack
+instance=/absolute/instance/instance.json
+```
+
+`$job` is the failed Run (its full UUID) and `$work` the Job (J) that owns it.
+
 1. Read `"$stack" status --instance "$instance" --json` and the Job main thread
-   with `"$stack" manager thread read --instance "$instance" --job "$job"`. Record
+   with `"$stack" run thread read "$job" --instance "$instance"`. Record
    current episodes, heads, failed verification, allocation/token/runtime facts,
    pending Start operation and original operands. Confirm the approved runtime
    contains this recovery implementation; the current code does not yet do so.
 2. If automatic continuation must be fenced, run:
 
    ```sh
-   "$stack" manager take-manual-control --instance "$instance" --job "$job" --operation "$takeover"
+   "$stack" job take-manual-control "$work" --run "$job" --instance "$instance" --operation "$takeover"
    ```
 
    Read the receipt's in-flight attempts. Let them settle. For an exact stopped
    attempt still holding a reservation, use:
 
    ```sh
-   "$stack" manager settle-attempt --instance "$instance" --job "$job" --phase implementation --attempt "$failed_attempt" --operation "$settlement"
+   "$stack" run settle-attempt "$job" --instance "$instance" --phase implementation --attempt "$failed_attempt" --operation "$settlement"
    ```
 
    Read back positive settlement; do not turn uncertainty into a stop claim.
@@ -251,7 +258,7 @@ Job UUID and declared phase. Never use abbreviated incident labels as operands.
    no pending Start, deliberately select:
 
    ```sh
-   "$stack" manager start-phase --instance "$instance" --job "$job" --phase implementation --operation "$start" --body 'Resume the exact retained verification-failed producer; preserve the reviewed checkpoint and failure evidence, correct the failure and verify.'
+   "$stack" run start-phase "$job" --instance "$instance" --phase implementation --operation "$start" --body 'Resume the exact retained verification-failed producer; preserve the reviewed checkpoint and failure evidence, correct the failure and verify.'
    ```
 
 4. Read the receipt/status: same Job and Work, original failed producer and both

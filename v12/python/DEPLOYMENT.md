@@ -2443,7 +2443,7 @@ baton-v12-stack job close J --instance /path/to/instance.json --participant OWNE
 `job close J` first checks the Job closure's own operands (outcome, participant
 capability, rationale), so a request it would refuse closes nothing. It then
 closes each of the Job's Runs that is under owner control, including an open
-host Run (an open host phase refuses, naming `manager finish-host-phase`); the
+host Run (an open host phase refuses, naming `run finish-host-phase R`); the
 rationale is each Run closure's comment and its operation identity is derived
 from `--operation-id`. Finally it closes the Job with the stated outcome;
 replaying the same operands returns every receipt. It refuses, naming `job
@@ -2476,8 +2476,8 @@ baton-v12-stack manager restore-work --instance /path/to/instance.json --job JOB
 once it has a terminal outcome (closed, satisfied elsewhere, integrated or
 owner-marked DONE) and every one of its Runs has ended (completed, cancelled
 and settled, failed or superseded); a refusal names the failing condition and
-the command that resolves it (`manager mark-done`, `disposition close`,
-`manager cancel-job` or `manager withdraw-replacement`). A Run superseded by
+the command that resolves it (`job mark-done J`, `job close J --instance <instance.json>`,
+`job cancel J` or `job withdraw-replacement J`). A Run superseded by
 `replace-run` leaves the default view at once (`--archive all` shows it). The retired Run-level `archive-job`/`restore-job`
 refuse and name these verbs; their earlier receipts are honoured read-only (a
 Job all of whose Runs were archived that way stays archived until restored).

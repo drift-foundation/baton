@@ -801,7 +801,7 @@ def _check_compatibility(path, recorded, expected_authority_uuid):
             f"and this build speaks schema {SCHEMA_VERSION}; this authority "
             f"does not migrate, in either direction, and has not read, "
             f"changed or removed one byte of that file. For schema 9, stop the "
-            f"instance and use authority-store convert, verify and cutover "
+            f"instance and use `admin authority-store` convert, verify and cutover "
             f"before Run-store conversion. Older formats require their "
             f"explicit forward conversion first")
     uuid = recorded.get(META_AUTHORITY_UUID)

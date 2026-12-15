@@ -749,10 +749,18 @@ class TheChildrenAreTheOneCommand(unittest.TestCase):
             stack_command.bundled_argv("nonsense", [])
 
     def test_every_child_the_supervisor_starts_is_a_real_subcommand(self):
+        # 01L S6d: asked of the argv builders themselves, not a parallel list.
         from tools import stack_command
 
-        for name in stack_command.CHILDREN:
-            self.assertIn(name, stack_command.COMMANDS, name)
+        settings = {"BATON_V12_JOB_STORE": "/s/jobs", "BATON_V12_AUTHORITY_UUID": "0" * 32,
+                    "BATON_V12_CONTROL_STORE": "/s/control"}
+        children = {"scheduler": stack.manager_argv(settings, "named"), "instance": stack.publisher_argv(Path("/s/root"))}
+        for name, argv in children.items():
+            at = argv.index("tools.stack_command") + 1 if "tools.stack_command" in argv else 1
+            self.assertEqual(argv[at], name)
+            self.assertIn(argv[at], stack_command.COMMANDS, name)
+        self.assertEqual(children["scheduler"][at + 1], "serve")
+        self.assertEqual(children["instance"][at + 1], "publish")
 
 
 class WhatTheRepositoryIS(Fixture):

@@ -148,6 +148,14 @@ class Runner:
             return subprocess.CompletedProcess(argv, 2, "", "refused: renamed: `" + verb + "` is now `instance "
                                                + verb + "`\n")
         self.spoken.append((verb, bool(new)))
+        # AND THE INSTALLED COMMAND VERIFIES ITS SELECTOR FIRST, as
+        # `instance.verify` does: a runtime swapped in under a selector that
+        # still records the old one is refused by status, stop and start.
+        if verb in ("status", "stop", "start") and "--instance" in argv:
+            place = Path(argv[argv.index("--instance") + 1])
+            if instance.read(place)["runtime"]["digest"] != instance.manifest(place.parent / "distro")["digest"]:
+                return subprocess.CompletedProcess(argv, 2, "", "refused: the runtime at " + str(place.parent / "distro")
+                                                   + " is not the one this instance records\n")
         if argv[0] == "just" and "test-all" in argv:
             self.test_runs += 1
             write_test_all(Path(argv[-1]), git(Path(argv[2]).parent.parent, "rev-parse", "HEAD"), **self.suite)
@@ -184,7 +192,10 @@ class Runner:
                 return {"frozen": True, "release": release_label.stated(label), "cli_spelling": 2,
                         "build_stamp": {"commit": label["commit"], "dirty": False}}
             stream = io.StringIO()
-            runtime_upgrade.upgrade(place, distro, stream=stream, reader=lambda _s: self.status, identity_of=said)
+            try:
+                runtime_upgrade.upgrade(place, distro, stream=stream, reader=lambda _s: self.status, identity_of=said)
+            except Exception as failure:                     # noqa: BLE001 -- a process exits non-zero
+                return subprocess.CompletedProcess(argv, 1, stream.getvalue(), "error: " + str(failure) + "\n")
             return self.ok(stream.getvalue())
         raise AssertionError("unexpected command " + repr(argv))
 

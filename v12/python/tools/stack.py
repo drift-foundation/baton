@@ -2299,7 +2299,7 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack"):
         from tools.fresh_attempt_ports import BindingRefusal
 
         if not taken.instance:
-            command_errors.diagnostic("refused: `upgrade-runtime` replaces an instance's runtime, "
+            command_errors.diagnostic("refused: `instance upgrade-runtime` replaces an instance's runtime, "
                   "so it needs --instance", file=stream)
             return 2
         try:

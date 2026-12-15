@@ -149,7 +149,7 @@ axis rather than a cause:
 Only a sealed `unable` disposition speaks here. `completed`, `plan-rejected`
 and `cancelled` render exactly as they did.
 
-`baton-v12-stack attempt-diagnostics <status.json>` reports the same axis
+`baton-v12-stack attempt diagnostics <status.json>` reports the same axis
 member by member with its provenance, under the same positive allowlist as
 every other axis.
 
@@ -455,14 +455,14 @@ an identical retry returns the same receipt, a different decision is refused
 naming the existing one):
 
 ```sh
-baton-v12-stack manager decline-integration --instance <instance.json> --job <job_id> \
+baton-v12-stack job decline-integration <J> --run <job_id> --instance <instance.json> \
     --candidate <accepted head commit> --reason "<the owner's reason>"
 ```
 
 To record the target commit, after integrating the accepted candidate:
 
 ```sh
-baton-v12-stack manager record-integration --instance <instance.json> --job <job_id> \
+baton-v12-stack job record-integration <J> --run <job_id> --instance <instance.json> \
     --candidate <accepted head commit> --commit <target commit> --repository <target repository>
 ```
 
@@ -512,7 +512,7 @@ python3 -m tools.job_tui --status "$DEST/state/status.json"      # the same prog
   (assigned at capture, e.g. `W1846`) leads with it -- on a backlog Work row by
   itself, and on a Job row ahead of the three-character Job UUID prefix, which
   stays the secondary execution reference. The ID is display and selection
-  syntax for CLI commands (`work show --work W1846`); selection inside the TUI
+  syntax for CLI commands (`job status W1846`); selection inside the TUI
   still keys on full identities. Works from a snapshot an earlier producer
   published have no compact ID and render as before.
 - **Detail**: the selected Job's full Job ID (for CLI commands), headline,
@@ -616,15 +616,15 @@ replacement or withdrawal on a bound ruling chain returns the headline to
 The JSON `design_approval` member retains the approval receipt, current epoch,
 recorded invalidation message IDs, opened episode identities and launch
 authorization. The receipt's design verdict remains separate from the current
-code stage's `review_verdict`. Inspect/propose with `manager design-proposal`
-and approve the displayed JSON with `manager approve-design` (see QUICKSTART).
+code stage's `review_verdict`. Inspect/propose with `run design-proposal R`
+and approve the displayed JSON with `run approve-design R` (see QUICKSTART).
 An exact historical retry returns its receipt without changing this status.
 
 To withdraw a standing ruling through the owner CLI:
 
 ```sh
-baton-v12-stack manager thread withdraw --instance /absolute/instance/instance.json \
-  --job JOB_UUID --operation stable-withdrawal-id --supersedes RULING_MESSAGE_ID
+baton-v12-stack run thread withdraw JOB_UUID --instance /absolute/instance/instance.json \
+  --operation stable-withdrawal-id --supersedes RULING_MESSAGE_ID
 ```
 
 Each replacement/withdrawal event has its own stable operation identity. Retrying

@@ -15,7 +15,7 @@ def convert(source, destination, *, kind):
     from baton_v12.job_manager import JobStore
     from tools import job_store_conversion as preservation
     if kind != "authority":
-        raise ValueError("Job stores require job-store --instance <instance.json> convert, verify and cutover")
+        raise ValueError("Run stores require `admin run-store --instance <instance.json>` convert, verify and cutover")
     source = Path(source).absolute()
     destination = Path(destination).absolute()
     if source.is_symlink() or not source.is_file() or destination.exists() or destination.is_symlink():

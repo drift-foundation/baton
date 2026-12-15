@@ -18,7 +18,7 @@ Diagnostic lines are capped at 2048 characters and control characters are
 escaped. A leading `--debug` explicitly enables unexpected-error tracebacks:
 
 ```
-baton-v12-stack --debug manager settle-stopped ...
+baton-v12-stack --debug run settle-stopped ...
 ```
 
 Expected refusals remain concise even with debug enabled. The executable catches
@@ -48,7 +48,7 @@ An old spelling exits 2 with one line naming the exact new command, operands
 kept in their order, for example:
 
 ```
-$ baton-v12-stack manager close-worker impl-a --instance /i/instance.json --operation-id op-1
+$ baton-v12-stack manager close-worker impl-a --instance /i/instance.json --operation-id op-1  # refused-example
 refused: renamed: `manager close-worker` is now `pool close-worker`; use `baton-v12-stack pool close-worker impl-a --instance /i/instance.json --operation-id op-1`
 ```
 
@@ -63,7 +63,7 @@ exact Run: a concurrent replacement refuses rather than retargeting. An old
 the `--instance` it named can be read:
 
 ```
-$ baton-v12-stack manager mark-done --instance /i/instance.json --job 6f1c...e2 --operation-id op-1 --reason delivered
+$ baton-v12-stack manager mark-done --instance /i/instance.json --job 6f1c...e2 --operation-id op-1 --reason delivered  # refused-example
 refused: renamed: `manager mark-done` is now `job mark-done J`; use `baton-v12-stack job mark-done 0AB --instance /i/instance.json --operation-id op-1 --reason delivered`
 ```
 

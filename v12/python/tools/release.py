@@ -919,7 +919,41 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
         raise ReleaseRefusal(str(place) + " is a release-channel instance and " + chosen + " is a staged build. "
                              "Certify it first and deploy the version: with main at " + target["commit"]
                              + ", just release <version> && just deploy " + shlex.quote(str(place.parent)) + " <version>")
-    if document["runtime"]["digest"] == target["runtime"]["digest"]:
+    from tools import bootstrap, cli_renames, runtime_upgrade
+
+    # 01L S6d: AN INTERRUPTED UPGRADE IS FINISHED, NOT STATUS-READ. A runtime
+    # swapped in before the selector was republished leaves the stack stopped,
+    # `runtime-upgrade.json` behind and a selector `status` refuses to verify;
+    # so a rerun resumes that recorded upgrade from the runtime it records,
+    # and any other target is refused naming the exact command that finishes it.
+    intent_place = Path(document["destination"]) / runtime_upgrade.INTENT
+    resuming = intent_place.exists()
+    if resuming:
+        try:
+            recorded = json.loads(intent_place.read_text())
+            to = recorded["to"]["runtime"]["digest"]
+            if type(to) is not str:
+                raise TypeError("the recorded target digest is not text")
+        except (OSError, ValueError, TypeError, KeyError) as unreadable:
+            raise ReleaseRefusal(
+                str(intent_place) + " is not a runtime upgrade intent this deploy can read ("
+                + type(unreadable).__name__ + ": " + str(unreadable) + "); nothing was stopped or changed. "
+                "If an upgrade was interrupted, finish it with the runtime that wrote it: "
+                + shlex.join(["<distro>/" + COMMAND, "instance", "upgrade-runtime", "--instance", str(place),
+                              "--distro", "<distro>"])
+                + "; if none was, move the file aside (mv " + shlex.quote(str(intent_place)) + " "
+                + shlex.quote(str(intent_place) + ".unreadable") + ") and rerun " + retry) from unreadable
+        if to != target["runtime"]["digest"]:
+            raise ReleaseRefusal(
+                str(intent_place) + " records an interrupted runtime upgrade to runtime " + to[:16] + ", and "
+                + chosen + " is runtime " + target["runtime"]["digest"][:16] + "; nothing was stopped or changed. "
+                "Finish the recorded one first: just deploy " + shlex.quote(str(place.parent))
+                + " <the version or staged build of runtime " + to[:16] + ">, or run that runtime's own "
+                + shlex.join(["<distro>/" + COMMAND, "instance", "upgrade-runtime", "--instance", str(place),
+                              "--distro", "<distro>"]) + " and then just start " + shlex.quote(str(place.parent)))
+        print("resuming the runtime upgrade recorded at " + str(intent_place)
+              + "; the stack stays stopped until it is finished", file=stream)
+    elif document["runtime"]["digest"] == target["runtime"]["digest"]:
         print("unchanged " + str(place.parent) + " already runs " + target["label"], file=stream)
         return 0
     stores = store_versions(document)
@@ -940,25 +974,24 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
                              + COMMAND + " upgrade --instance " + shlex.quote(str(place)) + " --distro <dir>/distro")
     old_command = document["command"]
     common = ["--instance", str(place)]
-    from tools import bootstrap, cli_renames
 
     # 01L S6e: EACH RUNTIME IS ADDRESSED IN THE SPELLING IT SERVES. The
     # installed one by the identity the selector recorded for exactly these
     # runtime bytes; the target by asking it, before anything stops.
     def spoken(identity, argv):
         return [argv[0], *cli_renames.spoken_by(identity, argv[1:])]
-    done = run([old_command, "status", *common, "--json"], env=_distro_env(), timeout=600)
+    # A resumed upgrade has already found the stack settled and stopped it;
+    # `runtime_upgrade` rechecks both under its own lock.
+    done = run([old_command, "status", *common, "--json"], env=_distro_env(), timeout=600) if not resuming else None
     try:
-        status = json.loads(done.stdout) if done.returncode == 0 else None
+        status = None if resuming or done.returncode != 0 else json.loads(done.stdout)
     except ValueError:
         status = None
-    if status is None:
+    if status is None and not resuming:
         raise ReleaseRefusal("this instance's own status read failed, so whether anything is executing is unknown; "
                              "nothing was stopped. See: " + shlex.join([old_command, "status", *common])
                              + " ; then " + retry + ". " + (done.stderr or "")[-400:])
-    from tools import runtime_upgrade
-
-    executing = runtime_upgrade.unresolved(status)
+    executing = runtime_upgrade.unresolved(status) if not resuming else []
     if executing:
         raise ReleaseRefusal("not settled: " + "; ".join(executing[:8]) + ". A runtime is replaced only while "
                              "nothing is executing; nothing was stopped. Drain admissions and let the attempts "
@@ -971,10 +1004,10 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
         distro = _unpack(target, unpacked)
         print("verified " + target["name"] + " runtime " + target["runtime"]["digest"][:16], file=stream)
         coming = _identity(distro / COMMAND, run=run)
-        steps = (("stop", spoken(document["identity"], [old_command, "stop", *common])),
-                 ("upgrade-runtime", spoken(coming, [str(distro / COMMAND), "upgrade-runtime", *common,
+        steps = ((() if resuming else (("stop", spoken(document["identity"], [old_command, "stop", *common])),))
+                 + (("upgrade-runtime", spoken(coming, [str(distro / COMMAND), "upgrade-runtime", *common,
                                                      "--distro", str(distro)])),
-                 ("start", spoken(coming, [old_command, "start", *common])))
+                 ("start", spoken(coming, [old_command, "start", *common]))))
         for name, argv in steps:
             done = run(argv, env=_distro_env(), timeout=1800)
             if done.stdout:
