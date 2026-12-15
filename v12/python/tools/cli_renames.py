@@ -39,7 +39,8 @@ COMMAND = "baton-v12-stack"
 
 # handler: "module:function" called as function(rest, prog=..., **extra) for
 # the new spelling; `extra` carries the internal verb an owning module keeps.
-# slot: None, "work", "work?" (J optional), "run", "edge" or "pin" (job_command).
+# slot: None, "work", "work?" (J optional), "run", "edge" or "pin" (job_command);
+# "R" / "R?" (S6c): the Run, first operand after a `run` verb, validated as R.
 # flag: the old operand that carried the item. say: refusal rewrites of other
 # operands, as (("--old", "--new"), ...) with "--new" None to drop and extra
 # placeholder operands appended under ("+", "...").
@@ -172,24 +173,160 @@ _JOB = tuple(Rename(old, new, purpose, handler, extra, slot, "--work" if slot el
 
 RENAMES = RENAMES + _JOB
 
-# Designed, not applied. Instance lifecycle waits for the owner's decision on
-# deployed justfiles and release.deploy (they invoke these through whichever
-# runtime is installed). The drain trio waits for the same decision class:
-# `instance_maintenance.upgrade` executes them on the old AND the new runtime.
-HELD = (
+
+# 01L S6c: Run verbs on R (DESIGN section 15). The owning parsers keep their
+# wire operand (`--job R`) for replay; R is the first operand after the verb.
+def _run_row(old, new, purpose, handler, words, slot="R", flag="--job"):
+    return Rename(old, new, purpose, handler, _words(*words) if words else (), slot, flag if slot else None)
+
+
+_RUN = (
+    _run_row(("manager", "add-phase"), ("run", "add-phase"), "Add a phase to a MANUAL research container Run.",
+             "tools.manual_job:main", ("add-phase",)),
+    _run_row(("manager", "start-phase"), ("run", "start-phase"),
+             "Start a phase: ordinary owner Start (--operation) or a research-container phase.",
+             "tools.job_manager:main", ("start-phase",)),
+    _run_row(("manager", "finish-phase"), ("run", "finish-phase"), "Record a MANUAL research container phase outcome.",
+             "tools.manual_job:main", ("finish-phase",)),
+    _run_row(("manager", "settle-attempt"), ("run", "settle-attempt"),
+             "Settle an exact ended attempt (--phase P --attempt A) through its original owners.",
+             "tools.owner_settlement:main", ()),
+    _run_row(("manager", "withdraw-start"), ("run", "withdraw-start"), "Withdraw an unadmitted owner Start.",
+             "tools.start_withdrawal:main", ()),
+    _run_row(("manager", "reassign-worker"), ("run", "reassign-worker"), "Reassign a Run role to an eligible configured worker.",
+             "tools.worker_assignment:main", ()),
+    _run_row(("manager", "design-proposal"), ("run", "design-proposal"), "Read the Run's retained design proposal.",
+             "tools.design_approval_command:main", ("design-proposal",)),
+    _run_row(("manager", "approve-design"), ("run", "approve-design"), "Approve the exact retained design.",
+             "tools.design_approval_command:main", ("approve-design",)),
+    _run_row(("manager", "recover-answered"), ("run", "recover-answered"), "Recover the exact retained answered attempt.",
+             "tools.recover_answered:main", ()),
+    _run_row(("manager", "thread", "read"), ("run", "thread", "read"), "Read the Run's conversation, live or stopped.",
+             "tools.job_thread:main", ("read",)),
+    _run_row(("manager", "thread", "note"), ("run", "thread", "note"), "Post an owner note to the Run's conversation.",
+             "tools.job_thread:main", ("note",)),
+    _run_row(("manager", "thread", "ruling"), ("run", "thread", "ruling"), "Post or supersede an owner ruling.",
+             "tools.job_thread:main", ("ruling",)),
+    _run_row(("manager", "thread", "withdraw"), ("run", "thread", "withdraw"), "Withdraw an owner ruling.",
+             "tools.job_thread:main", ("withdraw",)),
+    _run_row(("manager", "thread", "answer"), ("run", "thread", "answer"), "Answer a worker request at its checkpoint.",
+             "tools.job_thread:main", ("answer",)),
+    _run_row(("manager", "thread"), ("run", "thread", "read"), None, "tools.job_thread:main", ("read",)),
+    _run_row(("manager", "credential-recovery-withdraw"), ("run", "credential-recovery-withdraw"),
+             "Withdraw a failed credential initialization (--attempt A, receipt and decision).",
+             "tools.credential_recovery:main", ("credential-recovery-withdraw",), slot=None),
+    _run_row(("manager", "review-uncertainty-items"), ("run", "review-uncertainty-items"),
+             "Read delivered review uncertainty decisions (read-only).",
+             "tools.review_uncertainty:main", ("review-uncertainty-items",), slot=None),
+    _run_row(("manager", "recovery-item"), ("run", "recovery-item"), "Read a retained verification failure's owner item (--failure).",
+             "tools.recovery_decision:main", ("recovery-item",), slot=None),
+    _run_row(("manager", "recovery-decide"), ("run", "recovery-decide"), "Record the owner's retained-recovery decision (--failure).",
+             "tools.recovery_decision:main", ("recovery-decide",), slot=None),
+    _run_row(("manager", "publication-inspect"), ("run", "publication-inspect"), "Inspect a Run's held output publication.",
+             "tools.publication_decision:main", ("publication-inspect",)),
+    _run_row(("manager", "publication-decide"), ("run", "publication-decide"), "Record the owner's publication recovery decision.",
+             "tools.publication_decision:main", ("publication-decide",)),
+    _run_row(("manager", "publication-status"), ("run", "publication-status"), "Read a Run's publication recovery status.",
+             "tools.publication_decision:main", ("publication-status",)),
+    _run_row(("manager", "settlement-preview"), ("run", "settlement-preview"), "Preview settlement evidence for a stopped attempt.",
+             "tools.stopped_settlement:main", ("settlement-preview",)),
+    _run_row(("manager", "settle-stopped"), ("run", "settle-stopped"),
+             "Record settlement of a proved stopped attempt (R, or --document).",
+             "tools.stopped_settlement:main", ("settle-stopped",), slot="R?"),
+    _run_row(("manager", "settlement-status"), ("run", "settlement-status"),
+             "Read stopped-attempt settlement status (R, or --document).",
+             "tools.stopped_settlement:main", ("settlement-status",), slot="R?"),
+    _run_row(("manager", "settlement-remove"), ("run", "settlement-remove"), "Remove a settled runtime through its owner.",
+             "tools.stopped_settlement:main", ("settlement-remove",)),
+    # The Job-level replacement: --job there is already the Job (Work 034).
+    Rename(("manager", "replace-run"), ("job", "replace-run"),
+           "Request a replacement Run for a Job whose current Run is --expect-run R.",
+           "tools.replace_run:main", (), "work", "--job"),
+    # Owner ruling 2026-12-15 (RULINGS): the 045 host verbs and the 03F
+    # replacement withdrawal. A host Run is opened for a Job; its phases are
+    # Run actions; a reserved replacement is withdrawn from its Job.
+    Rename(("manager", "open-host-run"), ("job", "open-host-run"),
+           "Open a MANUAL host Run for the Job; dispatches no worker.",
+           "tools.host_phase:main", _words("open-host-run"), "work", "--work"),
+    _run_row(("manager", "add-host-phase"), ("run", "add-host-phase"), "Declare a planned host phase on a MANUAL host Run.",
+             "tools.host_phase:main", ("add-host-phase",)),
+    _run_row(("manager", "start-host-phase"), ("run", "start-host-phase"), "Start a host phase; reserves no allocation.",
+             "tools.host_phase:main", ("start-host-phase",)),
+    _run_row(("manager", "note-host-phase"), ("run", "note-host-phase"), "Append an attributed note or finding to an open host phase.",
+             "tools.host_phase:main", ("note-host-phase",)),
+    _run_row(("manager", "finish-host-phase"), ("run", "finish-host-phase"),
+             "Finish a host phase with outcome, evidence locators and a note.", "tools.host_phase:main", ("finish-host-phase",)),
+    Rename(("manager", "withdraw-replacement"), ("job", "withdraw-replacement"),
+           "Withdraw the Job's unadmitted replacement Run --expect-run R.",
+           "tools.replacement_withdrawal:main", (), "work", "--job"),
+    # 01L S6c review: fresh-attempt keeps its own semantics (caller-chosen
+    # --job-id/--submission-id/--work-id, a Work it may create, --project and
+    # --source-commit, and replay of an interrupted admission); only the
+    # prior Run moves to R. Pending the owner's DESIGN row: if declined, this
+    # one row moves to HELD.
+    _run_row(("manager", "fresh-attempt"), ("run", "fresh-attempt"),
+             "Admit a fresh attempt at a failed Run R; an interrupted admission finishes on the same operands.",
+             "tools.job_manager:fresh_attempt_main", (), flag="--prior-job"),
+)
+
+RENAMES = RENAMES + _RUN
+
+# 01L S6e (owner RULINGS 2026-12-15, no lifecycle exception): the instance
+# lifecycle and the admission drain move like every other verb. Deployed
+# justfiles are regenerated for the runtime they drive (tools/bootstrap.py
+# `deployed_justfile`), and cross-version tooling asks the addressed runtime
+# which spelling it speaks (`spoken_by`), never tries one and swallows a
+# refusal.
+_LIFECYCLE = (
     Rename(("manager", "drain-admissions"), ("scheduler", "drain"), "Hold first dispatch of newly submitted Runs.",
            "tools.admission_control:main", (("command", "drain-admissions"),)),
     Rename(("manager", "resume-admissions"), ("scheduler", "resume"), "Resume admissions for the selected drain epoch.",
            "tools.admission_control:main", (("command", "resume-admissions"),)),
     Rename(("manager", "drain-status"), ("scheduler", "drain-status"), "Read the current admission drain.",
            "tools.admission_control:main", (("command", "drain-status"),)),
-    Rename(("start",), ("instance", "start"), "Start instance services."),
-    Rename(("stop",), ("instance", "stop"), "Stop instance services."),
-    Rename(("publish",), ("instance", "publish"), "Publish status snapshots."),
-    Rename(("repository",), ("instance", "repository"), "Show the instance repository."),
-    Rename(("upgrade-runtime",), ("instance", "upgrade-runtime"), "Replace a stopped instance runtime."),
-    Rename(("bootstrap",), ("instance", "bootstrap"), "Install or validate an instance from explicit inputs."),
+    Rename(("start",), ("instance", "start"), "Start instance services.",
+           "tools.stack_command:lifecycle", (("verb", "start"),)),
+    Rename(("stop",), ("instance", "stop"), "Stop instance services.",
+           "tools.stack_command:lifecycle", (("verb", "stop"),)),
+    Rename(("publish",), ("instance", "publish"), "Publish status snapshots.",
+           "tools.stack_command:lifecycle", (("verb", "publish"),)),
+    Rename(("repository",), ("instance", "repository"), "Show the instance repository.",
+           "tools.stack_command:lifecycle", (("verb", "repository"),)),
+    Rename(("upgrade-runtime",), ("instance", "upgrade-runtime"), "Replace a stopped instance runtime.",
+           "tools.stack_command:lifecycle", (("verb", "upgrade-runtime"),)),
+    Rename(("bootstrap",), ("instance", "bootstrap"), "Install or validate an instance from explicit inputs.",
+           "tools.bootstrap:main"),
 )
+
+RENAMES = RENAMES + _LIFECYCLE
+
+# Designed, not applied, pending an owner decision. Empty since 01L S6e.
+HELD = ()
+
+# THE SPELLING A RUNTIME SPEAKS, as its `identity` document says it
+# (`cli_spelling`). A runtime that does not say is older than 01L S6e and
+# still serves the lifecycle and drain verbs under their old names. Every
+# other renamed verb is not used across versions.
+SPELLING = 2
+
+
+def speaks_new(identity):
+    """True when the runtime that answered `identity` serves 01L S6e names."""
+    held = (identity or {}).get("cli_spelling")
+    return type(held) is int and held >= SPELLING
+
+
+def spoken_by(identity, argv):
+    """`argv`, written in the OLD spelling, as the runtime that answered
+    `identity` understands it: unchanged for an older runtime, else its
+    current spelling. Detection is by the runtime's own identity, never by
+    trying one spelling and reading a refusal."""
+    argv = list(argv)
+    if not speaks_new(identity):
+        return argv
+    found = match(argv)
+    return list(found[1]) if found else argv
+
 
 NOUN_HELP = {
     "scheduler": "Run and control the scheduler service.",
@@ -197,12 +334,14 @@ NOUN_HELP = {
     "admin": "Store conversion, display IDs, recovery sets and writer qualification.",
     "attempt": "Read one attempt's logs and diagnostics.",
     "job": "Act on one Job (J: display ID such as 0AB, or full <8 hex>-W<n>); Run verbs act on its pinned current Run.",
+    "run": "Act on one Run (R: its full UUID); a Job ID in the R slot is refused, naming the Job's current Run.",
 }
 
 # Verb groups inside a noun (`job thread open`): their one-line purpose.
 GROUP_HELP = {("job", "thread"): "Open or post to a Job's discussion threads.",
               ("job", "prerequisite"): "Add or remove a Job's prerequisite edges.",
-              ("job", "record"): "A Job's dossier binding and citations."}
+              ("job", "record"): "A Job's dossier binding and citations.",
+              ("run", "thread"): "Read or post to a Run's conversation, live or stopped."}
 
 # Options before a family's verb that take a value (the manager's store triple).
 _VALUED = {"--store", "--incarnation", "--authority-uuid", "--logs", "--attempt", "--instance", "--root"}
@@ -250,8 +389,8 @@ def _rewritten(row, rest, lookup):
     item, run = None, None
     if row.flag:
         item, rest = _take(rest, row.flag)
-        if item is not None and row.flag == "--job":
-            # The old `--job` named a RUN. J alone means J's CURRENT Run, which
+        if item is not None and row.flag == "--job" and row.slot in ("run", "pin"):
+            # The old `--job` named a RUN (a Run verb, slot "R", keeps it as R). J alone means J's CURRENT Run, which
             # after a replacement (or beside an open host Run) is another Run,
             # so a Run-acting verb carries the named Run as `--run R`. `job
             # close` (slot "pin") closes the whole Job and takes no --run.
@@ -267,6 +406,8 @@ def _rewritten(row, rest, lookup):
             rest = rest + [new, value]
     if item is None and row.slot in ("work", "run", "edge", "pin"):
         item = "<J>"
+    if item is None and row.slot in ("R",):
+        item = "<R>"
     return list(row.new) + ([item] if item is not None else []) + (["--run", run] if run is not None else []) + rest + added
 
 
@@ -294,7 +435,7 @@ def match(argv, lookup=None):
     for row in RENAMES:
         if len(row.old) == 2 and row.old == (family, rest[at]):
             rest = rest[:at] + rest[at + 1:]
-            if row.new[0] == "job":
+            if row.new[0] in ("job", "run"):
                 return row, _rewritten(row, rest, lookup)
             return row, list(row.new) + rest
     return None
@@ -325,6 +466,23 @@ def run_close_spelling(rest, run):
         if value is not None:
             kept += [flag, value]
     return spelled(["run", "close", run, *kept])
+
+
+def _close_job_refusal(operands, run):
+    """`manager close-job` of a Run a Job owns (or may own): that Run closes
+    with its Job. Show `job close J`'s own operands, not the old ones; J is
+    filled in when the instance names the owning Job."""
+    job = _job_of_run(operands, run) if run else None
+    comment, _ = _take(operands, "--comment")
+    line = spelled(["job", "close", job or "<J>", "--instance", _take(operands, "--instance")[0] or "<instance.json>",
+                    "--participant", "<owner-participant>", "--operation-id", "<new-uuid>", "--outcome", "<outcome>",
+                    "--rationale", comment or "<text>"])
+    said = ("renamed: `manager close-job` is now `job close J`: a Run that a Job owns closes with its Job (its ended or "
+            "owner-held Runs first, then the Job), with the operands below; use `" + line + "`")
+    if job is None:
+        said += ("; J is the Job that owns Run " + (run or "R") + ", which this refusal could not read: list Jobs with their Runs with `"
+                 + spelled(["status", "--instance", "<instance.json>"]) + "`")
+    return said + "; a MANUAL research container that belongs to no Job closes with `" + run_close_spelling(operands, run or "R") + "`"
 
 
 def _job_of_run(rest, run):
@@ -383,7 +541,7 @@ def refusal(argv, moved_only=False):
                     + "; see " + " and ".join("`" + spelled([home, "--help"]) + "`" for home in homes))
         return None
     row, new = found
-    if moved_only and row.new[0] == "job":
+    if moved_only and row.new[0] in ("job", "run"):
         return None
     if row.old == ("manager", "close-job"):
         operands = [word for word in argv[2:] if word != "--debug"]
@@ -391,19 +549,22 @@ def refusal(argv, moved_only=False):
         if run and _jobless_run(operands, run):
             return ("renamed: `manager close-job` of a Run that belongs to no Job is now `run close R`; use `"
                     + run_close_spelling(operands, run) + "`")
-    said = "renamed: `" + " ".join(row.old) + "` is now `" + " ".join(row.new) + (" J" if row.slot else "") + "`; use `" + spelled(new) + "`"
-    if row.flag == "--job" and any(word.startswith("<Job-of-Run-") for word in new):
+        return _close_job_refusal(operands, run)
+    said = "renamed: `" + " ".join(row.old) + "` is now `" + " ".join(row.new) + _item(row) + "`; use `" + spelled(new) + "`"
+    if row.flag in ("--job", "--prior-job") and any(word.startswith("<Job-of-Run-") for word in new):
         said += ("; J is the Job that owns that Run, which this refusal could not read: list Jobs with their Runs with `"
                  + spelled(["status", "--instance", "<instance.json>"]) + "`")
-        if row.old == ("manager", "close-job"):
-            run, _ = _take([word for word in argv[2:]], "--job")
-            said += "; a MANUAL research container that belongs to no Job closes with `" + run_close_spelling(argv[2:], run or "R") + "`"
     return said
+
+
+def _item(row):
+    """The item operand a new spelling names: J, R, [R] or nothing."""
+    return {"R": " R", "R?": " [R]", None: ""}.get(row.slot, " J")
 
 
 def moved_help(family):
     """{old verb: 'Renamed: use ...'} for help listings of a family that kept other verbs."""
-    return {row.old[1]: "Renamed: use `" + spelled(row.new) + (" J" if row.slot else "") + "`."
+    return {row.old[1]: "Renamed: use `" + spelled(row.new) + _item(row) + "`."
             for row in RENAMES if len(row.old) == 2 and row.old[0] == family}
 
 
@@ -433,7 +594,7 @@ def call(row, rest):
     A module that does not take `prog` (an unowned parser) is called with the
     operands alone; the internal verb it keeps always rides `extra`."""
     import inspect
-    if row.new[0] == "job":
+    if row.new[0] in ("job", "run"):
         from tools import job_command
         return job_command.run(row, list(rest))
     function = resolve(row)
@@ -445,7 +606,7 @@ def call(row, rest):
 
 def map_lines(rows=RENAMES):
     return ["| `" + " ".join(row.old) + (" " + row.flag + " X" if row.flag else "") + "` | `" + " ".join(row.new)
-            + (" J" if row.slot else "") + "` |" for row in rows]
+            + _item(row) + "` |" for row in rows]
 
 
 def spelling(words):

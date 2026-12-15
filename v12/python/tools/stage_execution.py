@@ -4708,9 +4708,9 @@ class StageDeployment:
                 if checkpoint is None or checkpoint['state'] != 'frozen' or evidence is None \
                         or (evidence['head'], evidence['tree']) != (retained['head'], retained['tree']):
                     _refuse(f"retained replacement input is no longer the predecessor line's current frozen checkpoint, "
-                            f"so a retry of Run {job_id} cannot help; cancel it with `manager cancel-job --instance "
-                            f"<instance.json> --job {job_id} --reason <reason>`, then run `manager replace-run --instance "
-                            f"<instance.json> --job {binding['job_work_id']} --expect-run {job_id} --request-id <new-uuid> "
+                            f"so a retry of Run {job_id} cannot help; cancel it with `job cancel {binding['job_work_id']} "
+                            f"--run {job_id} --instance <instance.json> --reason <reason>`, then run `job replace-run "
+                            f"{binding['job_work_id']} --instance <instance.json> --expect-run {job_id} --request-id <new-uuid> "
                             f"--reason <reason>`, which carries the line's current checkpoint forward",
                             category="refused", code="precondition")
                 try:
@@ -4718,7 +4718,7 @@ class StageDeployment:
                 except checkpoint_profiles.ProfileRefusal as refused:
                     phase = next(one['kind'] for one in submission.stages_of(self.jobs, job_id) if one['kind'] in ('implementation', 'design'))
                     _refuse(f"retained replacement input checkpoint no longer verifies ({refused}); once its reference "
-                            f"is restored, retry with `manager start-phase --instance <instance.json> --job {job_id} "
+                            f"is restored, retry with `run start-phase {job_id} --instance <instance.json> "
                             f"--phase {phase} --operation <new-uuid> --body <answer>`")
                 source = source_boundary.nominate_source(prior_line['line_path'])
                 base = reserved['original_review_base']

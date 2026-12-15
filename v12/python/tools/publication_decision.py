@@ -7,8 +7,8 @@ contract CONTRACT-PROPOSED-385720.md. Two verbs of the installed `manager`
 command, reachable from the deployed bundle exactly as `cancel-job`,
 `settle-stopped` and `recovery-item` are:
 
-    manager publication-inspect ... what the owner is being asked to decide
-    manager publication-decide  ... approve, hold or deny it, bound to the
+    run publication-inspect     ... what the owner is being asked to decide
+    run publication-decide      ... approve, hold or deny it, bound to the
                                     exact execution, original bytes, candidate
                                     and producer attribution
 

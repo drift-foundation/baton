@@ -6,8 +6,8 @@ operation ID and its operands before dispatch; retry the same ID after a lost
 reply. These examples describe operator actions, not actions performed by tests.
 
 ```sh
-baton-v12-stack manager drain-admissions --instance /instance/instance.json --operation-id maintenance-drain --reason maintenance
-baton-v12-stack manager drain-status --instance /instance/instance.json
+baton-v12-stack scheduler drain --instance /instance/instance.json --operation-id maintenance-drain --reason maintenance
+baton-v12-stack scheduler drain-status --instance /instance/instance.json
 baton-v12-stack manager prepare-stop --instance /instance/instance.json --operation-id maintenance-stop --reason maintenance
 ```
 
@@ -43,7 +43,7 @@ unresolved. It neither creates a stop fence nor produces a lossless receipt.
 
 ```sh
 baton-v12-stack manager resume-execution --instance /instance/instance.json --operation-id maintenance-execute --epoch 1
-baton-v12-stack manager resume-admissions --instance /instance/instance.json --operation-id maintenance-admit --epoch 1
+baton-v12-stack scheduler resume --instance /instance/instance.json --operation-id maintenance-admit --epoch 1
 baton-v12-stack manager close-worker worker-id --instance /instance/instance.json --operation-id worker-close --reason maintenance
 baton-v12-stack manager reopen-worker worker-id --instance /instance/instance.json --operation-id worker-open
 baton-v12-stack manager retire-worker worker-id --instance /instance/instance.json --operation-id worker-retire
@@ -111,7 +111,7 @@ external API writers, then obtain the old build's complete settled status.
 Use the new build for conversion, in Authority-then-Job-store order:
 
 ```sh
-/instance/distro/baton-v12-stack stop --instance /instance/instance.json
+/instance/distro/baton-v12-stack instance stop --instance /instance/instance.json
 /instance/distro/baton-v12-stack status --instance /instance/instance.json --json --archive all > /evidence/settled-status.json
 /new-build/baton-v12-stack authority-store --instance /instance/instance.json convert --settled-status /evidence/settled-status.json
 /new-build/baton-v12-stack authority-store --instance /instance/instance.json verify
@@ -119,8 +119,8 @@ Use the new build for conversion, in Authority-then-Job-store order:
 /new-build/baton-v12-stack job-store --instance /instance/instance.json convert --settled-status /evidence/settled-status.json
 /new-build/baton-v12-stack job-store --instance /instance/instance.json verify
 /new-build/baton-v12-stack job-store --instance /instance/instance.json cutover
-/new-build/baton-v12-stack upgrade-runtime --instance /instance/instance.json --distro /new-build
-/instance/distro/baton-v12-stack start --instance /instance/instance.json
+/new-build/baton-v12-stack instance upgrade-runtime --instance /instance/instance.json --distro /new-build
+/instance/distro/baton-v12-stack instance start --instance /instance/instance.json
 ```
 
 Proceed only when each command succeeds. Authority 9-to-10 conversion must run

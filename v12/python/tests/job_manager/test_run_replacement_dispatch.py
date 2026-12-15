@@ -794,6 +794,32 @@ class ReplaceRunCommand(TestCase):
         self.assertEqual(case.turn(held, 'implementation', new['attempt_id'], successor), 0)
         return new
 
+    def test_01L_S6c_job_withdraw_replacement_replays_the_old_wire(self):
+        """Owner ruling 2026-12-15: `job withdraw-replacement J --expect-run R`
+        withdraws the unadmitted replacement; the old wire's operands replay
+        the same receipt, and the old spelling refuses naming the new line."""
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from tools import command_errors, replacement_withdrawal, stack_command
+        case, held, first, failed = self.failed_run()
+        work = case.captures[1]['work_id']
+        answer = self.command(case)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(stack_command.main(['job', 'withdraw-replacement', work, '--instance', case.selector,
+                                                 '--expect-run', answer['run_id'], '--reason', 'Abandon it']), 0)
+        receipt = json.loads(out.getvalue())
+        self.assertEqual((receipt['withdrawn_run'], receipt['predecessor']), (answer['run_id'], case.job))
+        old = io.StringIO()
+        self.assertEqual(replacement_withdrawal.main(['--instance', case.selector, '--job', work, '--expect-run', answer['run_id'],
+                                                      '--reason', 'Abandon it'], stream=old), 0)
+        self.assertEqual(json.loads(old.getvalue()), receipt)
+        with self.assertRaisesRegex(command_errors.CommandRefusal, 'is now `job withdraw-replacement J`; use `baton-v12-stack '
+                                    'job withdraw-replacement ' + work + ' --instance '):
+            stack_command.main(['manager', 'withdraw-replacement', '--instance', case.selector, '--job', work,
+                                '--expect-run', answer['run_id'], '--reason', 'Abandon it'])
+
     def test_replace_after_cancel_admits_launches_and_acts(self):
         case, held, first, failed = self.cancelled_run()
         answer = self.command(case, job=held['composed'].authority.work_display_id(first['work_id']))
@@ -846,8 +872,8 @@ class ReplaceRunCommand(TestCase):
                 held['composed'].deployment.line_for(answer['run_id'])
         message = raised.exception.message
         self.assertIn('no longer the predecessor line', message)
-        self.assertIn('manager cancel-job --instance <instance.json> --job ' + answer['run_id'] + ' --reason <reason>', message)
-        self.assertIn('manager replace-run --instance <instance.json> --job ' + first['work_id'] + ' --expect-run ' + answer['run_id']
+        self.assertIn('job cancel ' + first['work_id'] + ' --run ' + answer['run_id'] + ' --instance <instance.json> --reason <reason>', message)
+        self.assertIn('job replace-run ' + first['work_id'] + ' --instance <instance.json> --expect-run ' + answer['run_id']
                       + ' --request-id <new-uuid> --reason <reason>', message)
 
     def test_03I_unverifiable_retained_checkpoint_refuses_naming_start_phase(self):
@@ -862,7 +888,7 @@ class ReplaceRunCommand(TestCase):
             held['composed'].deployment.line_for(answer['run_id'])
         message = raised.exception.message
         self.assertIn('no longer verifies (the retained checkpoint reference moved)', message)
-        self.assertIn('manager start-phase --instance <instance.json> --job ' + answer['run_id']
+        self.assertIn('run start-phase ' + answer['run_id'] + ' --instance <instance.json>'
                       + ' --phase implementation --operation <new-uuid> --body <answer>', message)
 
     def test_03I_replacing_a_run_refused_before_its_line_carries_the_retained_input(self):
@@ -1262,6 +1288,20 @@ class ReplacementWithdrawal(TestCase):
     def withdraw(self, binding, reason='Replacement admission refused; abandon it'):
         return run_replacement.withdraw(self.store, self.case.authority, self.case.owner, work_id=self.case.work, run=binding['job_id'], reason=reason)
 
+    def test_01L_S6c_an_admitted_fence_names_the_scheduler_pass_and_status(self):
+        """Not `manager serve` (refused now): the scheduler records the
+        predecessor superseded on its next pass, and `status` shows it."""
+        from baton_v12.job_manager import scheduler
+        binding = self.case.accept(self.case.operands(retained=None))
+        with mock.patch.object(run_replacement, 'supersede_admitted', return_value=None):
+            scheduler.resume_replacements(self.store, self.case.authority, self.control)
+        self.assertIsNotNone(self.store.operation_record(run_replacement.ADMITTED + ':' + binding['operation_id']))
+        with self.assertRaises(ContractRefusal) as raised:
+            run_replacement.require_unfenced(self.store._connection, self.case.prior)
+        self.assertIn('the scheduler records Run ' + self.case.prior + ' as superseded on its next pass; '
+                      '`baton-v12-stack status --instance <instance.json>` shows it', raised.exception.message)
+        self.assertNotIn('manager serve', raised.exception.message)
+
     def test_withdraw_before_admission_unfences_and_allows_another_replacement(self):
         from baton_v12.job_manager import scheduler
         binding = self.case.accept(self.case.operands(retained=None))
@@ -1295,7 +1335,7 @@ class ReplacementWithdrawal(TestCase):
         with self.assertRaisesRegex(ContractRefusal, 'reserved replacement is Run ' + binding['job_id'] + '.*replacement.run_id.*withdraw-replacement'):
             run_replacement.withdraw(self.store, self.case.authority, self.case.owner, work_id=self.case.work, run=str(uuid4()), reason='x')
         self.withdraw(binding)
-        with self.assertRaisesRegex(ContractRefusal, 'no unadmitted replacement.*replacement.run_id.*close-job.*replace-run'):
+        with self.assertRaisesRegex(ContractRefusal, 'no unadmitted replacement.*replacement.run_id.*job close.*replace-run'):
             run_replacement.withdraw(self.store, self.case.authority, self.case.owner, work_id=self.case.work, run=str(uuid4()), reason='x')
 
     def test_crash_between_halves_heals_on_the_next_tick_and_status_never_offers_a_refusing_close(self):
@@ -1311,13 +1351,13 @@ class ReplacementWithdrawal(TestCase):
             document = projection.status(self.store, _ReadOnly(self.control), observed_at=self.store._now(), job_ids=[self.case.prior])
             return next(one for one in document['jobs'] if one['job_id'] == self.case.prior)['replacement']
         self.assertEqual(shown()['state'], 'withdrawing')
-        self.assertNotIn('close-job', shown()['next_action'])
+        self.assertNotIn('job close', shown()['next_action'])
         self.assertIn('withdraw-replacement', shown()['next_action'])
         scheduler.resume_replacements(self.store, self.case.authority, self.control)
         runs = self.case.authority.job_runs(self.case.work)
         self.assertEqual(runs['selected_job_id'], self.case.prior)
         self.assertEqual(shown()['state'], 'withdrawn')
-        self.assertIn('close-job', shown()['next_action'])
+        self.assertIn('job close', shown()['next_action'])
         self.assertIsNone(self.store.operation_record(run_replacement.ADMITTED + ':' + binding['operation_id']))
         again = self.case.accept(self.case.operands(retained=None, expect_revision=runs['revision']))
         scheduler.resume_replacements(self.store, self.case.authority, self.control)
@@ -1327,7 +1367,7 @@ class ReplacementWithdrawal(TestCase):
         from baton_v12.job_manager import scheduler
         binding = self.case.accept(self.case.operands(retained=None))
         scheduler.resume_replacements(self.store, self.case.authority, self.control)
-        with self.assertRaisesRegex(ContractRefusal, 'already admitted.*manager view.*cancel-job'):
+        with self.assertRaisesRegex(ContractRefusal, 'already admitted.*job status .*job cancel .* --run '):
             self.withdraw(binding)
         self.assertEqual(self.case.authority.job_runs(self.case.work)['acting_job_id'], binding['job_id'])
 
@@ -1525,8 +1565,8 @@ class SupersededPredecessor(TestCase):
 
     def test_unadmitted_fence_refusal_names_withdraw_replacement(self):
         binding = self.accept()
-        with self.assertRaisesRegex(ContractRefusal, 'fenced by replacement reservation.*manager withdraw-replacement --instance INSTANCE --job '
-                                    + self.case.work + ' --expect-run ' + binding['job_id']):
+        with self.assertRaisesRegex(ContractRefusal, 'fenced by replacement reservation.*job withdraw-replacement '
+                                    + self.case.work + ' --instance INSTANCE --expect-run ' + binding['job_id']):
             self.close(self.case.prior)
 
     def test_already_admitted_replacements_heal_on_the_next_tick(self):

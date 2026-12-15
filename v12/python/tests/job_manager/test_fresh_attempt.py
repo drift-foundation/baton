@@ -888,6 +888,85 @@ class TheCommandRequestsTheOperation(FreshAttemptCase):
         self.assertEqual(control.open.call_count, 0)
 
 
+    def test_01L_S6c_an_interrupted_old_spelling_admission_finishes_through_run_fresh_attempt(self):
+        """01L S6c review: the old `manager fresh-attempt` wire is interrupted
+        after its intent and binding are written; `run fresh-attempt R` on the
+        same operands finishes that admission (not a second one) and replays
+        its answer. The caller-chosen --job-id/--submission-id and --project/
+        --source-commit carry unchanged. The router refuses the old spelling,
+        naming that line."""
+        import io
+        import shutil
+        import tempfile
+        from unittest import mock
+
+        from baton_v12.job_manager import JobStore
+        from tests.job_manager.project_fixture import PROJECT
+        from tools import command_errors, stack_command
+        from tools import job_manager as command
+
+        self.prior()
+        instance = tempfile.mkdtemp(prefix="s6c-fresh-")
+        self.addCleanup(shutil.rmtree, instance, True)
+        pathlib.Path(instance, "deployment.json").write_text(json.dumps(
+            {"authority_uuid": UUID,
+             "workers": [{"worker_id": "implementation-pilot", "role": "implementation",
+                          "deployment": {"workspace_storage": f"{instance}/state/workspaces"}}]}))
+        places = pathlib.Path(instance, "db")
+        places.mkdir(parents=True, exist_ok=True)
+        store_path = str(places / "jobs.sqlite3")
+        import sqlite3
+        # The whole committed store, its WAL included (a file copy is not).
+        with sqlite3.connect(self.job_path) as source, sqlite3.connect(store_path) as copy:
+            source.backup(copy)
+        CURRENT["identity"] = dict(self.stand_in, root=instance, job_store=store_path,
+                                   control_store=str(places / "control.sqlite3"))
+        ports = {"binding": _BindOnce(self.binding)}
+
+        def admitting(store, operations, **named):
+            # THE REAL OPERATION on the command's own store; the case's
+            # stand-in ports answer for the host and the deployment.
+            named.update(exclusion=self.exclusion, authorization=self.authorization,
+                         binding=ports["binding"], ownership=self.ownership)
+            return _admit(store, self.acts, **named)
+
+        operands = ["--control", str(places / "control.sqlite3"), "--authority", str(places / "authority.sqlite3"),
+                    "--instance", instance, "--job-id", FRESH, "--submission-id", "sub-" + FRESH,
+                    "--project", PROJECT, "--source-commit", "f" * 40]
+        triple = ["--store", store_path, "--incarnation", "jobs-1", "--authority-uuid", UUID]
+
+        def driven(call):
+            stream = io.StringIO()
+            with mock.patch.object(command, "admit_fresh_attempt", admitting), \
+                    mock.patch.object(command, "ControlStore") as control, \
+                    mock.patch("tools.fresh_attempt_ports.Authority") as opened, \
+                    mock.patch.object(command, "_utc_clock", return_value=self.clock), \
+                    mock.patch("sys.stdout", stream):
+                control.open_readonly.return_value.__enter__.return_value = \
+                    mock.Mock(database=str(places / "control.sqlite3"))
+                opened.open.return_value = mock.Mock(authority_uuid=UUID)
+                call(stream)
+            return json.loads(stream.getvalue())
+
+        def state():
+            with JobStore.open_readonly(store_path, authority_uuid=UUID, incarnation="check", clock=self.clock) as jobs:
+                return fresh_attempt_of(jobs, FRESH)["state"]
+
+        with self.assertRaises(_Interrupted):
+            driven(lambda stream: command.main([*triple, "fresh-attempt", "--prior-job", PRIOR, *operands],
+                                               clock=self.clock, stream=stream))
+        self.assertEqual(state(), "intended")
+        ports["binding"] = ports["binding"].held
+        new = ["run", "fresh-attempt", PRIOR, *triple, *operands]
+        finished = driven(lambda stream: self.assertEqual(stack_command.main(new), 0))
+        self.assertEqual(finished["job_id"], FRESH)
+        self.assertEqual(state(), "admitted")
+        self.assertEqual(driven(lambda stream: self.assertEqual(stack_command.main(new), 0)), finished)
+        with self.assertRaisesRegex(command_errors.CommandRefusal, "is now `run fresh-attempt R`; use `baton-v12-stack "
+                                    + " ".join(new).replace("--", "--") + "`"):
+            stack_command.main(["manager", *triple, "fresh-attempt", "--prior-job", PRIOR, *operands])
+
+
 class TheRealBindingAdapter(ValidFixture):
     """The deployment owner, driven against a REAL disposable instance.
 

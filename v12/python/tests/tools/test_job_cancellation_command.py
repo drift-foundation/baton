@@ -487,8 +487,12 @@ class ManualOperatorCommands(InstalledCancellation):
         inputs.write_text(json.dumps({"owner_participant": "baton.slaw"}))
         with Authority.open(self.authority_path, expected_authority_uuid=self.config["authority_uuid"]) as authority:
             authority.bind_endpoint("baton.slaw", "principal:installed-owner")
-        argv = ["manager", "finish-phase", "--instance", self.places["instance"],
-                "--job", "study", "--phase", "routing", "--outcome", "failure"]
+        # 01L S6c: `run finish-phase R` validates R in the Run store, so the
+        # MANUAL Run exists; the owner's finish itself stays mocked.
+        from tests.job_manager.fixtures import admitted_manual
+        admitted_manual(self.jobs, "study", {"scope": ["worker-task.txt"], "wall_seconds": 100})
+        argv = ["run", "finish-phase", "study", "--instance", self.places["instance"],
+                "--phase", "routing", "--outcome", "failure"]
         with mock.patch.object(manual_decision, "finish", return_value={"outcome": "failure"}) as finish:
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(stack_command.main(argv), 0)
@@ -653,7 +657,8 @@ class ManualOperatorCommands(InstalledCancellation):
         with self.assertRaisesRegex(command_errors.CommandRefusal, "belongs to no Job is now `run close R`; use "
                                     "`baton-v12-stack run close empty-research --instance "):
             stack_command.main(["manager", "close-job", "--instance", self.places["instance"], "--job", "empty-research"])
-        with self.assertRaisesRegex(command_errors.CommandRefusal, "is now `job close J`; use `baton-v12-stack job close (?!<)"):
+        with self.assertRaisesRegex(command_errors.CommandRefusal, "a Run that a Job owns closes with its Job.*use `baton-v12-stack job close [^'<]+ "
+                                    "--instance .* --participant '<owner-participant>' --operation-id '<new-uuid>' --outcome '<outcome>' --rationale c`"):
             stack_command.main(["manager", "close-job", "--instance", self.places["instance"], "--job", self.RUN_UUID,
                                 "--comment", "c", "--operation", "o"])
         closed = run("close-job", "--job", "empty-research")

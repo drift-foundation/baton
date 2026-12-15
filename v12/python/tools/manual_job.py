@@ -68,10 +68,10 @@ def _missing_owner_path(selector, places, name):
         # Job 003: installs before installation initialized the Job store.
         return ("owner commands require this instance's Job store, and " + places["job_store"] + " does not exist "
                 "(this instance was installed before installation initialized it). Initialize it with the one-operand "
-                "repeat: " + places["command"] + " bootstrap --inputs " + places["install_inputs"] + " ; then retry")
+                "repeat: " + places["command"] + " instance bootstrap --inputs " + places["install_inputs"] + " ; then retry")
     return ("owner commands require an owner-controlled installation path: " + name + " at " + places[name]
             + " does not exist; this destination is not a complete installation. Install a new destination with "
-            "bootstrap --inputs <document> --destination <new path> --distro <runtime>")
+            "`instance bootstrap --inputs <document> --destination <new path> --distro <runtime>`")
 
 
 def _owner_actor(selector, selector_path):
@@ -159,9 +159,9 @@ def main(argv, *, clock=None, stream=None):
         if type(document) is not dict:
             parser.error("--document must contain a JSON object")
     if args.command == "add-phase" and document.get("kind") == "host":
-        raise ContractRefusal("refused", "precondition", "a host phase is declared with manager add-host-phase --instance "
-                              + args.instance + " --job " + args.job + " --phase " + args.phase + " --statement <text>"
-                              " (or started directly with manager start-host-phase ... --statement <text>)")
+        raise ContractRefusal("refused", "precondition", "a host phase is declared with run add-host-phase " + args.job + " --instance "
+                              + args.instance + " --phase " + args.phase + " --statement <text>"
+                              " (or started directly with run start-host-phase " + args.job + " ... --statement <text>)")
     if args.command == "create" and not document.get("job_id"):
         parser.error("the MANUAL Job document requires job_id")
     with JobStore.open(selector["job_store"], authority_uuid=selector["authority_uuid"],

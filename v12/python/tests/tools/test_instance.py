@@ -893,6 +893,7 @@ class TheDeploymentCarriesItsOwnJustfile(Fixture):
         (source / "_internal" / "rpds" / "rpds.so").write_text("native")
         said = {"command": "baton-v12-stack", "frozen": True,
                 "python": "3.13.7", "platform": "Linux", "machine": "x86_64",
+                "cli_spelling": 2,
                 "schema_assets": {"agent-session-1.0": 10,
                                   "input-manifest-template": 30,
                                   "worker-control-1.0": 20},
@@ -905,6 +906,32 @@ class TheDeploymentCarriesItsOwnJustfile(Fixture):
                                        {"authority_uuid": "0" * 31 + "a"},
                                        stream=quiet, admitted=admitted, now=1.0)
         self.assertEqual(Path(self.places["justfile"]).read_text(), self.text)
+
+    def test_01L_S6e_a_fresh_justfile_uses_only_new_spellings(self):
+        """Owner RULINGS 2026-12-15: every recipe of a fresh bootstrap's
+        justfile is a command the installed router serves as it is, and no
+        recipe names an old spelling."""
+        import shlex
+        from tools import cli_renames, stack_command
+        commands = [shlex.split(line.replace("{{COMMAND}}", "c").replace("{{INSTANCE}}", "i")
+                                .replace("{{INTERVAL}}", "5"))[1:]
+                    for line in self.text.splitlines() if line.startswith("\t")]
+        self.assertEqual(sorted(argv[0] if argv[0] != "instance" else " ".join(argv[:2]) for argv in commands),
+                         ["identity", "instance repository", "instance start", "instance stop", "monitor", "status"])
+        for argv in commands:
+            with self.subTest(argv=argv):
+                self.assertIsNone(cli_renames.refusal(argv))
+                self.assertIn(argv[0], stack_command.COMMANDS)
+                if argv[0] == "instance":
+                    self.assertIn(argv[1], cli_renames.nouns()["instance"])
+
+    def test_01L_S6e_a_runtime_that_does_not_say_its_spelling_gets_the_old_one(self):
+        """A runtime older than 01L S6e records no `cli_spelling`: its justfile
+        keeps the verbs it serves, so a rollback or an old build still runs."""
+        old = self.bootstrap.deployed_justfile(self.places, {"frozen": True})
+        for verb in ("start", "stop", "repository"):
+            self.assertIn('"{{COMMAND}}" ' + verb + ' --instance', old)
+        self.assertNotIn("instance start", old)
 
     def test_existing_material_at_that_name_is_refused(self):
         """[R3]: custody refused only a LINK there, so a regular justfile
@@ -1050,7 +1077,7 @@ class TheDeploymentCarriesItsOwnJustfile(Fixture):
 
         real = self.bootstrap.deployed_justfile
 
-        def partial(places):
+        def partial(places, identity=None):
             # What a short write leaves: the file exists, with some of it.
             Path(places["justfile"]).write_text("# half of it")
             raise OSError("the disk filled up")

@@ -214,7 +214,8 @@ class WhatTheBundleSaysItIs(Fixture):
     def test_an_unknown_subcommand_is_refused_by_name(self):
         done = self.ran("nonsense")
         self.assertEqual(done.returncode, 2)
-        for verb in ("start", "stop", "status", "monitor", "bootstrap",
+        # 01L S6e: start, stop and bootstrap are `instance VERB`.
+        for verb in ("instance", "status", "monitor", "scheduler",
                      "manager", "view", "identity"):
             self.assertIn(verb, done.stderr, verb)
 

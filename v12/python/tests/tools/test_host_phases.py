@@ -2,6 +2,7 @@
 import io
 import json
 import unittest
+import unittest.mock
 import uuid
 
 from baton_v12.contracts import ContractRefusal
@@ -30,7 +31,7 @@ class HostPhases(unittest.TestCase):
         with self.assertRaisesRegex(ContractRefusal, pattern) as caught:
             self.manager(*argv)
         # Owner rule: no dead-end fences; every refusal names its fix command.
-        self.assertRegex(str(caught.exception), r'(manager|baton-v12-stack) [a-z-]+')
+        self.assertRegex(str(caught.exception), r'(manager|baton-v12-stack|job|run) [a-z-]+')
         return str(caught.exception)
 
     def status(self, store=None):
@@ -61,7 +62,7 @@ class HostPhases(unittest.TestCase):
         c = self.case
         refusal = self.refused('take-manual-control', 'start-host-phase', '--job', 'job-a', '--phase', 'implementation',
                                '--statement', 'Fix on the host')
-        self.assertIn('--job job-a', refusal)
+        self.assertIn('job take-manual-control <job> --run job-a --instance', refusal)
         self.take()
         self.refused('is not declared.*--statement', 'start-host-phase', '--job', 'job-a', '--phase', 'review')
         added = self.manager('add-host-phase', '--job', 'job-a', '--phase', 'review', '--statement', 'Host review')
@@ -134,6 +135,56 @@ class HostPhases(unittest.TestCase):
         self.assertEqual(job_observation.job_view(self.status(), self.job(self.status(), run))['headline'], 'CLOSED')
         self.refused('closed.*open-host-run', 'start-host-phase', '--job', run, '--phase', 'review', '--statement', 'x')
         self.refused('no such Run.*open-host-run', 'start-host-phase', '--job', 'nope', '--phase', 'review', '--statement', 'x')
+
+    def test_01L_S6c_host_verbs_on_job_and_run_replay_the_old_wire(self):
+        """Owner ruling 2026-12-15: `job open-host-run J` and `run
+        add-|start-|note-|finish-host-phase R`. The installed spellings replay
+        receipts written through the old wire; a Job ID in the R slot refuses
+        naming the Job's current Run (its open host Run); old spellings refuse
+        with the runnable line."""
+        from contextlib import redirect_stderr, redirect_stdout
+        from baton_v12.authority import Authority
+        from tools import command_errors, stack_command
+        c = self.case
+        self.take()
+        instance = c.places['instance']
+        with Authority.open_readonly(c.authority_path, expected_authority_uuid=c.config['authority_uuid']) as authority:
+            display = authority.work_display_id(c.work) or c.work
+
+        def new(*argv):
+            out = io.StringIO()
+            with redirect_stdout(out), unittest.mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW):
+                self.assertEqual(stack_command.main(list(argv)), 0)
+            return json.loads(out.getvalue())
+        opened = self.manager('open-host-run', '--work', c.work, '--operation', OPERATION, '--statement', 'Host-managed',
+                              '--phase', 'implementation')
+        run = opened['run']['job_id']
+        self.assertEqual(new('job', 'open-host-run', display, '--instance', instance, '--operation', OPERATION,
+                             '--statement', 'Host-managed', '--phase', 'implementation'), opened)
+        planned = new('run', 'add-host-phase', run, '--instance', instance, '--phase', 'review', '--statement', 'Review on host')
+        self.assertEqual(self.manager('add-host-phase', '--job', run, '--phase', 'review', '--statement', 'Review on host'), planned)
+        noted = new('run', 'note-host-phase', run, '--instance', instance, '--phase', 'implementation', '--body', 'Edited',
+                    '--operation', 'note-1')
+        self.assertEqual(self.manager('note-host-phase', '--job', run, '--phase', 'implementation', '--body', 'Edited',
+                                      '--operation', 'note-1'), noted)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(stack_command.cli(['run', 'finish-host-phase', display, '--instance', instance, '--phase',
+                                                'implementation', '--outcome', 'success', '--evidence', 'e', '--note', 'n']), 2)
+        self.assertIn(display + ' is a Job ID, and this action takes a Run identity; its current Run is ' + run, err.getvalue())
+        finished = new('run', 'finish-host-phase', run, '--instance', instance, '--phase', 'implementation', '--outcome', 'success',
+                       '--evidence', 'commit ' + 'c' * 40, '--note', 'Done')
+        self.assertEqual(self.manager('finish-host-phase', '--job', run, '--phase', 'implementation', '--outcome', 'success',
+                                      '--evidence', 'commit ' + 'c' * 40, '--note', 'Done'), finished)
+        started = new('run', 'start-host-phase', run, '--instance', instance, '--phase', 'review')
+        self.assertEqual(started, self.manager('start-host-phase', '--job', run, '--phase', 'review'))
+        with self.assertRaisesRegex(command_errors.CommandRefusal, 'is now `run start-host-phase R`; use `baton-v12-stack '
+                                    'run start-host-phase ' + run + ' --instance '):
+            stack_command.main(['manager', 'start-host-phase', '--instance', instance, '--job', run, '--phase', 'review'])
+        with self.assertRaisesRegex(command_errors.CommandRefusal, 'is now `job open-host-run J`; use `baton-v12-stack '
+                                    'job open-host-run ' + c.work + ' --instance '):
+            stack_command.main(['manager', 'open-host-run', '--instance', instance, '--work', c.work, '--operation', OPERATION,
+                                '--statement', 'Host-managed'])
 
     def test_declared_host_run_without_phase_and_thread_link(self):
         c = self.case
@@ -266,7 +317,7 @@ class HostPhases(unittest.TestCase):
         c = self.case
         fixtures.admitted_manual(c.job, 'study', dict(scope=['docs'], wall_seconds=100))
         self.manager('start-host-phase', '--job', 'study', '--phase', 'research', '--statement', 'Read the docs on the host')
-        self.refused('host phase research of Run study is still open.*manager finish-host-phase', 'close-job', '--job', 'study')
+        self.refused('host phase research of Run study is still open.*run finish-host-phase study', 'close-job', '--job', 'study')
         self.assertIsNone(c.job._connection.execute("SELECT closed_at FROM manual_jobs WHERE job_id='study'").fetchone()[0])
         self.manager('finish-host-phase', '--job', 'study', '--phase', 'research', '--outcome', 'success',
                      '--evidence', 'docs/notes.md', '--note', 'Read')
@@ -481,7 +532,7 @@ class HostPhaseDone(start_fixture.design_fixture.DedicatedDesignCase):
         self.manager('take-manual-control', '--operation', 'take')
         self.manager('start-host-phase', '--phase', 'review', '--statement', 'Independent review on the host')
         request = str(uuid.uuid4())
-        with self.assertRaisesRegex(ContractRefusal, 'host phase review of Run ' + self.job_id + ' is still open.*manager finish-host-phase'):
+        with self.assertRaisesRegex(ContractRefusal, 'host phase review of Run ' + self.job_id + ' is still open.*run finish-host-phase ' + self.job_id):
             self.mark_done(request)
         self.assertIsNone(successful_done.receipt_of(held.job, self.job_id))
         self.manager('finish-host-phase', '--phase', 'review', '--outcome', 'success', '--evidence', 'review-2026-12-14.md',

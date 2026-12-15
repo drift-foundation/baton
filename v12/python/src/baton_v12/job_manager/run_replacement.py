@@ -91,8 +91,8 @@ def require_unfenced(connection, job_id):
             # 03F2: the serving manager records the predecessor superseded on
             # its next pass; close-job then returns that receipt.
             _refuse('Run is fenced by replacement reservation ' + fence['operation_id'] + ': replacement Run ' + fence['job_id']
-                    + ' is admitted and the serving manager (`manager serve`) records Run ' + fence['predecessor']
-                    + ' as superseded on its next pass; follow Run ' + fence['job_id'] + ' with `manager status`')
+                    + ' is admitted and the scheduler records Run ' + fence['predecessor']
+                    + ' as superseded on its next pass; `baton-v12-stack status --instance <instance.json>` shows it')
         _refuse('Run is fenced by replacement reservation ' + fence['operation_id'] + ' (replacement Run ' + fence['job_id']
                 + ', not yet admitted); to abandon that replacement run `' + _command(fence['work_id'], fence['job_id']) + '`')
 
@@ -340,11 +340,11 @@ def reported(store, job_id):
                 found = dict(found, refusal=dict(message=healing[-1]['message'], category=healing[-1]['category'],
                                                  code=healing[-1]['code'], at=healing[-1]['at'], incarnation=healing[-1]['incarnation']))
             return dict(found, state='withdrawing', reason=withdrawn['reason'], withdrawn_at=withdrawn['at'],
-                        next_action=('the serving manager completes this withdrawal on its next pass; or rerun `manager withdraw-replacement --instance INSTANCE --job '
-                                     + reserved['work_id'] + ' --expect-run ' + reserved['job_id'] + ' --reason ' + json.dumps(withdrawn['reason']) + '`'))
+                        next_action=('the serving manager completes this withdrawal on its next pass; or rerun `job withdraw-replacement '
+                                     + reserved['work_id'] + ' --instance INSTANCE --expect-run ' + reserved['job_id'] + ' --reason ' + json.dumps(withdrawn['reason']) + '`'))
         return dict(found, state='withdrawn', reason=withdrawn['reason'], withdrawn_at=withdrawn['at'],
-                    next_action=('Run ' + job_id + ' is ended and unfenced: close it with `manager close-job` or replace it again with `manager replace-run --job '
-                                 + reserved['work_id'] + ' --expect-run ' + job_id + '`'))
+                    next_action=('Run ' + job_id + ' is ended and unfenced: close the Job with `job close ' + reserved['work_id']
+                                 + '` or replace the Run again with `job replace-run ' + reserved['work_id'] + ' --expect-run ' + job_id + '`'))
     superseded = superseded_in(store._connection, job_id)
     if superseded is not None and superseded['operation_id'] == operation:
         return dict(found, state='superseded', superseded_at=superseded['recorded_at'],
@@ -354,7 +354,7 @@ def reported(store, job_id):
     admitted = store.operation_record(ADMITTED + ':' + operation)
     if admitted is not None and admitted['state'] == 'committed':
         return dict(found, state='admitted', next_action='the serving manager transfers acting authority to Run ' + reserved['job_id'])
-    withdraw = ('manager withdraw-replacement --instance INSTANCE --job ' + reserved['work_id'] + ' --expect-run '
+    withdraw = ('job withdraw-replacement ' + reserved['work_id'] + ' --instance INSTANCE --expect-run '
                 + reserved['job_id'] + ' --reason REASON')
     refused = refusals(store, operation)
     if refused:
@@ -367,7 +367,7 @@ def reported(store, job_id):
 
 
 def _command(work_id, run, reason='REASON'):
-    return ('manager withdraw-replacement --instance INSTANCE --job ' + work_id + ' --expect-run ' + run
+    return ('job withdraw-replacement ' + work_id + ' --instance INSTANCE --expect-run ' + run
             + ' --reason ' + (json.dumps(reason) if reason != 'REASON' else reason))
 
 
@@ -412,7 +412,7 @@ def withdraw(store, authority, owner, *, work_id, run, reason):
                     + ' in `manager status`): run `' + _command(work_id, open_ones[-1]['job_id']) + '`')
         _refuse('Run ' + run + ' is not a reserved replacement of this Job and the Job has no unadmitted replacement to withdraw; '
                 'the replacement.run_id on the predecessor Run in `manager status` names any replacement, and the current Run is closed with '
-                '`manager close-job` or replaced with `manager replace-run`')
+                '`job close J` or replaced with `job replace-run J`')
     reserved = held[-1]
     operation = reserved['operation_id']
     prior = withdrawn_in(store._connection, operation)
@@ -427,7 +427,7 @@ def withdraw(store, authority, owner, *, work_id, run, reason):
         admitted = read_rows(connection, "operations", columns=("state",), equal=(("operation_id", ADMITTED + ':' + operation),)).fetchone()
         if admitted is not None and admitted[0] == 'committed':
             _refuse('replacement Run ' + run + ' is already admitted, so it can no longer be withdrawn; follow Run ' + run
-                    + ' with `manager view`, or stop it with `manager cancel-job --instance INSTANCE --job ' + work_id + ' --reason REASON`')
+                    + ' with `job status ' + work_id + ' --instance INSTANCE`, or stop it with `job cancel ' + work_id + ' --run ' + run + ' --instance INSTANCE --reason REASON`')
         return dict(operands, schema='baton.v12.run-replacement-withdrawal/1', at=store._now())
     withdrawn = store.transact(WITHDRAWN + ':' + operation, WITHDRAWN, job_signature(WITHDRAWN, operands), act)
     selection = complete_withdrawal(store, authority, withdrawn, reserved)

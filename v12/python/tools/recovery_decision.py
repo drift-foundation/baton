@@ -6,8 +6,8 @@ W385624 Stage 1-B, under DESIGN REC-8 and the accepted Stage 1 contract. Two
 verbs of the installed `manager` command, reachable from the deployed bundle
 exactly as `cancel-job` and `settle-stopped` are:
 
-    manager recovery-item    ... what the owner is being asked to decide
-    manager recovery-decide  ... approve, deny or hold it, bound to the exact
+    run recovery-item        ... what the owner is being asked to decide
+    run recovery-decide      ... approve, deny or hold it, bound to the exact
                                  failure, report, candidate and verifier
 
 WHAT WAS MISSING, and it is the same shape of absence W321689 found for the

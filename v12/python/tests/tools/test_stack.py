@@ -351,6 +351,15 @@ class SpawnedArgv(Fixture):
         self.assertEqual(code, 0)
         self.assertTrue(published.called)
 
+    def test_01L_S6e_the_spawned_publisher_is_instance_publish_through_the_router(self):
+        from tools import stack_command
+        argv = stack.publisher_argv(self.root)
+        self.assertEqual(argv[-4:], ["instance", "publish", "--root", str(self.root)])
+        seen = {}
+        with mock.patch.object(stack, "main", lambda words: seen.update(argv=list(words)) or 0):
+            self.assertEqual(stack_command.main(argv[-4:]), 0)
+        self.assertEqual(seen["argv"], ["--root", str(self.root), "publish"])
+
     def test_the_reversed_operand_order_is_refused_by_the_parser(self):
         with self.assertRaises(SystemExit):
             stack.main(["publish", "--root", str(self.root)], environ=self.environ)
@@ -1006,11 +1015,12 @@ class TheInstalledMonitor(Fixture):
     def test_the_older_verbs_are_dispatched_exactly_as_before(self):
         from tools import stack_command
 
+        # 01L S6e: start, stop and publish are `instance VERB`; status is not renamed.
         for verb in ("start", "stop", "status", "publish"):
             seen = {}
             with mock.patch.object(stack, "main",
                                    lambda argv: seen.update(argv=list(argv)) or 0):
-                stack_command.COMMANDS[verb](["--instance", "/srv/d/i.json"])
+                stack_command.main((["instance"] if verb != "status" else []) + [verb, "--instance", "/srv/d/i.json"])
             self.assertEqual(seen["argv"], ["--instance", "/srv/d/i.json", verb],
                              verb)
 

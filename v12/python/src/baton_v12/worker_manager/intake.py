@@ -6524,11 +6524,11 @@ def settle_ended_attempt(store, adapter, *, attempt_id, retire_stopped=False):
     if state not in (("quiescent", "absent") if retire_stopped else ("absent",)):
         # 03Z: no dead end -- the refusal names the exits.
         raise ContractRefusal("refused", "precondition", "settlement exact runtime termination is unproved: " + state
-                              + ("; settlement is not a way to stop work -- cancel the Run with `manager cancel-job`, "
+                              + ("; settlement is not a way to stop work -- cancel the Run with `job cancel <job> --instance <instance> --reason <why>`, "
                                  "or take manual control and stop the exact container, then retry this settlement"
                                  if state == "running" else
-                                 "; check the exact container on the host, then preview it with `manager "
-                                 "settlement-preview` (or retry this settlement once the engine answers)"))
+                                 "; check the exact container on the host, then preview it with `run "
+                                 "settlement-preview <run> --instance <instance> --attempt " + attempt_id + "` (or retry this settlement once the engine answers)"))
     surviving, unknown = _surviving_writers(adapter, store, attempt_id)
     if surviving or unknown:
         raise ContractRefusal("refused", "precondition", "settlement cannot exclude custody writers: " + str(unknown or surviving))

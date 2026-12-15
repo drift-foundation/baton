@@ -123,7 +123,7 @@ class WaitStates(scheduling.PoolCase, tui.Case):
         job["control_mode"] = "MANUAL"
         job["stages"][0].update(state="awaiting-answer", owner_start_required=projection._owner_start_after_answer(implementation, entries))
         job["stages"].append(dict(stage_id="00N/review", kind="review", state="answered", gates=[], episodes=[]))
-        command = "manager start-phase --instance <instance> --job 00N --phase implementation"
+        command = "run start-phase 00N --instance <instance> --phase implementation"
         self.surfaces(tui.document(job), "00N", "DECISION", "Owner Start required", ["Owner Start required", command])
         for changed in (dict(review, answer=dict(request_id="another", disposition="answer")),
                         dict(review, answer=dict(request_id="finding-request", disposition="escalate"))):
@@ -156,5 +156,5 @@ class AnsweredManualJob(native.HandoffJobCase, tui.Case):
         request, answer = self.messages()
         self.assertEqual(request["kind"], native_handoff.FINDING_KIND)
         self.assertEqual(answer["reply_to"], request["message_id"])
-        command = "manager start-phase --instance <instance> --job job-a --phase implementation"
+        command = "run start-phase job-a --instance <instance> --phase implementation"
         self.surfaces(doc, "job-a", "DECISION", "Owner Start required", ["Owner Start required", command])

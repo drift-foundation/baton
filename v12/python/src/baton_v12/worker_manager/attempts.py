@@ -3244,8 +3244,8 @@ def _settled(store, attempt, runtime_id, value, why, *, within=None):
         # through `settlement-remove` (`confirm_owner_absence`).
         why = (f"the engine reports runtime {runtime_id!r} absent by id; the record "
                f"stays uncertain until the owner checks the host and confirms the "
-               f"absence (with the manager stopped -- baton-v12-stack stop -- run manager "
-               f"settlement-preview, then settlement-remove)")
+               f"absence (with the instance stopped -- baton-v12-stack instance stop -- run "
+               f"`run settlement-preview R`, then `run settlement-remove R`)")
         value, inconclusive = "uncertain", True
     if value not in TRANSITIONS["execution_runtime"][standing] \
             and standing == "cancel-requested" and value == "running":

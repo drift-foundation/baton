@@ -212,7 +212,7 @@ def _removal_plan(configuration, jobs, control, binding, *, job_id, attempt_id, 
         plan["state"] = "UNCERTAIN"
         check = (f"Runtime state is UNCERTAIN: Baton cannot establish where runtime {runtime_id!r} is. "
                  f"Check the host (for example `sudo docker inspect {runtime_id}`), then run "
-                 f"`manager settlement-preview --instance {selector} --job {job_id} --attempt {attempt_id}`")
+                 f"`run settlement-preview {job_id} --instance {selector} --attempt {attempt_id}`")
         if state == "quiescent":
             plan["action"] = "record-stopped-then-remove"
         elif state == "absent":
@@ -222,7 +222,7 @@ def _removal_plan(configuration, jobs, control, binding, *, job_id, attempt_id, 
             plan["action"] = "confirm-absent-then-discharge"
         elif state == "running":
             refusal = (f"runtime {runtime_id!r} is running: removal is not a way to stop work. "
-                       f"Use cancel-job, or take-manual-control and stop the exact container "
+                       f"Use `job cancel <job>`, or take-manual-control and stop the exact container "
                        f"through the engine, then preview again")
         else:
             refusal = (f"{check}. The engine cannot describe it ({observation}); "
@@ -238,9 +238,9 @@ def _removal_plan(configuration, jobs, control, binding, *, job_id, attempt_id, 
 
 def removal_commands(job_id, attempt_id, selector="<instance.json>"):
     """The owner's two supported commands for one attempt's removal (02U)."""
-    return {"command": ["manager", "settlement-preview", "--instance", selector, "--job", job_id,
+    return {"command": ["run", "settlement-preview", job_id, "--instance", selector,
                         "--attempt", attempt_id],
-            "then": ["manager", "settlement-remove", "--instance", selector, "--job", job_id,
+            "then": ["run", "settlement-remove", job_id, "--instance", selector,
                      "--attempt", attempt_id, "--digest", "<digest from settlement-preview>",
                      "--reason", "<why>"]}
 
@@ -287,7 +287,7 @@ def preview_removal(selector_path, *, job_id, attempt_id, phase=None, clock=None
         _refuse(plan["refusal"])
     given = digest(plan)
     return {"schema": REMOVAL_PREVIEW_SCHEMA, "plan": plan, "digest": given, "observation": observation,
-            "command": ["manager", "settlement-remove", "--instance", str(selector_path), "--job", job_id,
+            "command": ["run", "settlement-remove", job_id, "--instance", str(selector_path),
                         "--attempt", attempt_id, "--digest", given, "--reason", "<why>"],
             "requires": "the manager stopped"}
 
@@ -391,8 +391,8 @@ def remove(selector_path, *, job_id, attempt_id, digest_given, reason, phase=Non
             if state != expected[0]:
                 _refuse(f"Runtime state is UNCERTAIN: runtime {plan['runtime_id']!r} was previewed "
                         f"{expected[0]} and the engine now answers {state} ({why}); nothing was "
-                        f"recorded or removed. Check the host, then run `manager settlement-preview "
-                        f"--instance {selector_path} --job {job_id} --attempt {attempt_id}`")
+                        f"recorded or removed. Check the host, then run `run settlement-preview "
+                        f"{job_id} --instance {selector_path} --attempt {attempt_id}`")
             workers = getattr(operations, "workers", None)
             worker = operations if workers is None else next((one["operations"] for one in workers if one["worker_id"] == plan["worker_id"]), None)
             if worker is None:
@@ -410,7 +410,7 @@ def remove(selector_path, *, job_id, attempt_id, digest_given, reason, phase=Non
             if observed != expected[1]:
                 _refuse(f"Runtime state is UNCERTAIN: runtime {plan['runtime_id']!r} is now recorded "
                         f"{observed!r}, not {expected[1]!r}; nothing was removed. Check the host, then "
-                        f"run `manager settlement-preview --instance {selector_path} --job {job_id} "
+                        f"run `run settlement-preview {job_id} --instance {selector_path} "
                         f"--attempt {attempt_id}`")
         declared = intake.abandonment_declared(control, attempt_id=attempt_id)
         # THE DECLARATION DECIDES, NOT THIS CALL: a removal already declared

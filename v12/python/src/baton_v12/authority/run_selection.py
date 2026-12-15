@@ -328,8 +328,8 @@ def complete_withdrawal(core, *, actor, reservation, reason):
             raise Refusal('replacement Run ' + reservation['job_id'] + ' is no longer a pending election (selected Run '
                           + str(current['selected_job_id']) + ', acting Run ' + str(current['acting_job_id'])
                           + '), so there is nothing to withdraw; the selected Run is ' + str(current['selected_job_id'])
-                          + ': follow it with `manager view`, stop it with `manager cancel-job --job ' + work_id
-                          + '`, or once it has ended replace it with `manager replace-run --job ' + work_id + ' --expect-run ' + str(current['selected_job_id']) + '`')
+                          + ': follow it with `job status ' + work_id + '`, stop it with `job cancel ' + work_id + ' --run ' + str(current['selected_job_id'])
+                          + '`, or once it has ended replace it with `job replace-run ' + work_id + ' --expect-run ' + str(current['selected_job_id']) + '`')
         revision = current['revision']
         receipt = dict(schema='baton.v12.run-replacement-withdrawal/1', authority_uuid=core.authority_uuid, work_id=work_id,
                        job_id=reservation['predecessor'], withdrawn_job_id=reservation['job_id'], revision=revision,

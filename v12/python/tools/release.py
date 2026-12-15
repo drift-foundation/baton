@@ -940,6 +940,13 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
                              + COMMAND + " upgrade --instance " + shlex.quote(str(place)) + " --distro <dir>/distro")
     old_command = document["command"]
     common = ["--instance", str(place)]
+    from tools import bootstrap, cli_renames
+
+    # 01L S6e: EACH RUNTIME IS ADDRESSED IN THE SPELLING IT SERVES. The
+    # installed one by the identity the selector recorded for exactly these
+    # runtime bytes; the target by asking it, before anything stops.
+    def spoken(identity, argv):
+        return [argv[0], *cli_renames.spoken_by(identity, argv[1:])]
     done = run([old_command, "status", *common, "--json"], env=_distro_env(), timeout=600)
     try:
         status = json.loads(done.stdout) if done.returncode == 0 else None
@@ -955,17 +962,19 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
     if executing:
         raise ReleaseRefusal("not settled: " + "; ".join(executing[:8]) + ". A runtime is replaced only while "
                              "nothing is executing; nothing was stopped. Drain admissions and let the attempts "
-                             "end: " + shlex.join([old_command, "manager", "drain-admissions", *common,
-                                                   "--operation-id", "deploy-" + chosen, "--reason",
-                                                   "deploy " + chosen]) + " ; then " + retry)
+                             "end: " + shlex.join(spoken(document["identity"], [old_command, "manager", "drain-admissions",
+                                                   *common, "--operation-id", "deploy-" + chosen, "--reason",
+                                                   "deploy " + chosen])) + " ; then " + retry)
     layout(base)["work"].mkdir(parents=True, exist_ok=True)
     unpacked = Path(tempfile.mkdtemp(prefix="deploy-", dir=layout(base)["work"]))
     try:
         distro = _unpack(target, unpacked)
         print("verified " + target["name"] + " runtime " + target["runtime"]["digest"][:16], file=stream)
-        steps = (("stop", [old_command, "stop", *common]),
-                 ("upgrade-runtime", [str(distro / COMMAND), "upgrade-runtime", *common, "--distro", str(distro)]),
-                 ("start", [old_command, "start", *common]))
+        coming = _identity(distro / COMMAND, run=run)
+        steps = (("stop", spoken(document["identity"], [old_command, "stop", *common])),
+                 ("upgrade-runtime", spoken(coming, [str(distro / COMMAND), "upgrade-runtime", *common,
+                                                     "--distro", str(distro)])),
+                 ("start", spoken(coming, [old_command, "start", *common])))
         for name, argv in steps:
             done = run(argv, env=_distro_env(), timeout=1800)
             if done.stdout:
@@ -975,7 +984,8 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
                 if name == "upgrade-runtime":
                     # The old runtime is still the installed one unless the
                     # upgrade got past its swap; start whatever is installed.
-                    restarted = run([old_command, "start", *common], env=_distro_env(), timeout=1800)
+                    restarted = run(spoken(instance.read(place)["identity"], [old_command, "start", *common]),
+                                    env=_distro_env(), timeout=1800)
                     after = ("the installed runtime was started again; fix the cause and rerun " + retry
                              if restarted.returncode == 0 else
                              "restarting the installed runtime also failed (" + (restarted.stderr or "")[-300:].strip()
@@ -998,6 +1008,9 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
                              + "; expected " + target["label"] + ", " + target["commit"] + ", "
                              + target["runtime"]["digest"][:16] + ". Deploy again (" + retry + ") or roll back: "
                              "just deploy " + shlex.quote(str(place.parent)) + " <previous version>")
+    # AND THE DEPLOYED JUSTFILE DRIVES THE RUNTIME NOW INSTALLED, whichever
+    # way this deploy went (a rollback to a runtime older than 01L S6e too).
+    bootstrap.rewrite_justfile(instance.layout(installed["destination"]), said, stream)
     print("deployed " + target["label"] + " (" + target["commit"][:8] + ") to " + str(place.parent), file=stream)
     return 0
 

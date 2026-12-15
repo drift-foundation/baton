@@ -1421,10 +1421,10 @@ def _fenced_writer(control, *, writer_id, attempt_id, generation, what):
                 f"line; a resumed ending answers for one whose checkpoint "
                 f"already revoked it, and an active writer beside a destroyed "
                 f"runtime is an ending that stopped rather than one that "
-                f"finished; settle it with `manager settle-attempt`, or end "
-                f"the Run with `manager cancel-job` (the serving manager then "
+                f"finished; settle it with `run settle-attempt`, or end "
+                f"the Run with `job cancel` (the serving manager then "
                 f"releases the writer of a ceased runtime) and replace it with "
-                f"`manager replace-run`")
+                f"`job replace-run`")
     return writer
 
 

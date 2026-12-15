@@ -49,19 +49,19 @@ def refuse(message):
 def _phase_name(phase):
     boundaries.identity(phase, 'host phase')
     if '/' in phase or len(phase) > 128:
-        refuse('a host phase name is one bounded word without "/"; rerun manager start-host-phase with another --phase <name>')
+        refuse('a host phase name is one bounded word without "/"; rerun run start-host-phase with another --phase <name>')
     return phase
 
 
 def _statement(text):
     if type(text) is not str or not text.strip() or len(text.encode('utf-8')) > MAX_STATEMENT_BYTES:
-        refuse(f'a host phase statement is nonblank text of at most {MAX_STATEMENT_BYTES} UTF-8 bytes; rerun manager start-host-phase with --statement <text>')
+        refuse(f'a host phase statement is nonblank text of at most {MAX_STATEMENT_BYTES} UTF-8 bytes; rerun run start-host-phase with --statement <text>')
     return text
 
 
 def _body(text, what):
     if type(text) is not str or not text.strip() or len(text.encode('utf-8')) > 16384:
-        refuse(f'a host {what} is nonblank text of at most 16384 UTF-8 bytes; rerun ' + ('manager finish-host-phase with --note <text>' if what == 'finish note' else 'manager note-host-phase with --body <text>'))
+        refuse(f'a host {what} is nonblank text of at most 16384 UTF-8 bytes; rerun ' + ('run finish-host-phase with --note <text>' if what == 'finish note' else 'run note-host-phase with --body <text>'))
     return text
 
 
@@ -168,8 +168,8 @@ def report(store, job_id):
 def _target(store, connection, job_id):
     """Which MANUAL Run carries host phases, refused with its fix otherwise."""
     from . import manual_takeover, owner_closure, successful_done
-    fix_open = ('open a new host Run: manager open-host-run --instance ' + INSTANCE
-                + ' --work <work> --phase <phase> --statement <text> --operation <uuid>')
+    fix_open = ('open a new host Run: job open-host-run <job> --instance ' + INSTANCE
+                + ' --phase <phase> --statement <text> --operation <uuid>')
     if _live(connection, OPEN, job_id):
         if _live(connection, CLOSE, job_id):
             refuse('host Run ' + job_id + ' is closed; ' + fix_open)
@@ -185,8 +185,8 @@ def _target(store, connection, job_id):
         refuse('Run ' + job_id + ' is closed or DONE; ' + fix_open)
     takeover = manual_takeover.receipt_of(store, job_id)
     if takeover is None:
-        refuse('host phases need a MANUAL Run; take manual control first: manager take-manual-control --instance '
-               + INSTANCE + ' --job ' + job_id + ' --operation <uuid>')
+        refuse('host phases need a MANUAL Run; take manual control first: job take-manual-control <job> --run ' + job_id
+               + ' --instance ' + INSTANCE + ' --operation <uuid>')
     return 'takeover', takeover['work_id']
 
 
@@ -211,7 +211,7 @@ def open_run(store, authority, *, work_id, display_id, statement, threads, opera
     def perform(connection):
         if connection.execute('SELECT 1 FROM jobs WHERE job_id=? UNION ALL SELECT 1 FROM manual_jobs WHERE job_id=?',
                               (job_id, job_id)).fetchone():
-            refuse('Run identity ' + job_id + ' is already in use; rerun manager open-host-run with another --operation <uuid>')
+            refuse('Run identity ' + job_id + ' is already in use; rerun job open-host-run with another --operation <uuid>')
         return dict(operands, kind=OPEN, display_id=display_id, operation_id=operation, control_mode='MANUAL',
                     recorded_at=store._now(), sequence=_sequence(connection))
     return store.transact(operation, OPEN, job_signature(OPEN, operands), perform)
@@ -238,11 +238,11 @@ def add_phase(store, authority, job_id, phase, *, statement, threads, actor):
         _target(store, connection, job_id)
         if _declared(connection, job_id, phase) is not None:
             refuse('host phase ' + phase + ' is already declared on Run ' + job_id + ' with another statement; '
-                   'choose another --phase name, or start it: manager start-host-phase --instance ' + INSTANCE
-                   + ' --job ' + job_id + ' --phase ' + phase + ' --operation <uuid>')
+                   'choose another --phase name, or start it: run start-host-phase ' + job_id + ' --instance ' + INSTANCE
+                   + ' --phase ' + phase + ' --operation <uuid>')
         return dict(operands, kind=ADD, operation_id=operation, recorded_at=store._now(), sequence=_sequence(connection))
     return _replaying(store, operation, ADD, signature, perform, conflict=lambda: (
-        'host phase ' + phase + ' is already declared on Run ' + job_id + ' with another statement; rerun manager add-host-phase with another --phase name'))
+        'host phase ' + phase + ' is already declared on Run ' + job_id + ' with another statement; rerun run add-host-phase with another --phase name'))
 
 
 def _replaying(store, operation, kind, signature, perform, *, conflict):
@@ -264,43 +264,43 @@ def start_phase(store, authority, job_id, phase, *, actor, statement=None, threa
     if statement is not None:
         operands.update(statement=statement, threads=list(threads))
     elif threads:
-        refuse('--thread declares a phase; rerun manager start-host-phase with --statement <text>, or link threads with manager add-host-phase')
+        refuse('--thread declares a phase; rerun run start-host-phase with --statement <text>, or link threads with run add-host-phase')
     operation = _identity(START, job_id=job_id, phase=phase)
     signature = job_signature(START, operands)
-    more = (' --instance ' + INSTANCE + ' --job ' + job_id + ' --phase ' + phase)
+    more = (' ' + job_id + ' --instance ' + INSTANCE + ' --phase ' + phase)
 
     def perform(connection):
         _target(store, connection, job_id)
         declared = _declared(connection, job_id, phase)
         if declared is None and statement is None:
             refuse('host phase ' + phase + ' is not declared on Run ' + job_id + '; declare and start it in one step: '
-                   'manager start-host-phase' + more + ' --statement <text> --operation <uuid>')
+                   'run start-host-phase' + more + ' --statement <text> --operation <uuid>')
         if declared is not None and statement is not None and (declared['statement'], declared.get('threads', [])) != (statement, list(threads)):
             refuse('host phase ' + phase + ' is declared with another statement; start it without --statement: '
-                   'manager start-host-phase' + more + ' --operation <uuid>')
+                   'run start-host-phase' + more + ' --operation <uuid>')
         record = dict(operands, kind=START, operation_id=operation, recorded_at=store._now(), sequence=_sequence(connection))
         if declared is not None:
             record.pop('statement', None)
             record.pop('threads', None)
         return record
     return _replaying(store, operation, START, signature, perform, conflict=lambda: (
-        'host phase ' + phase + ' on Run ' + job_id + ' was already started; add a note with manager note-host-phase'
-        + more + ' --body <text> --operation <uuid>, finish it with manager finish-host-phase' + more
+        'host phase ' + phase + ' on Run ' + job_id + ' was already started; add a note with run note-host-phase'
+        + more + ' --body <text> --operation <uuid>, finish it with run finish-host-phase' + more
         + ' --outcome success --evidence <locator> --note <text>, or start another --phase'))
 
 
 def _require_open(connection, job_id, phase, act):
-    more = ' --instance ' + INSTANCE + ' --job ' + job_id + ' --phase ' + phase
+    more = ' ' + job_id + ' --instance ' + INSTANCE + ' --phase ' + phase
     if not any(one['phase'] == phase for one in _live(connection, START, job_id)):
         if _declared(connection, job_id, phase) is None:
-            refuse('host phase ' + phase + ' is not declared on Run ' + job_id + '; start it first: manager start-host-phase'
+            refuse('host phase ' + phase + ' is not declared on Run ' + job_id + '; start it first: run start-host-phase'
                    + more + ' --statement <text> --operation <uuid>')
-        refuse('host phase ' + phase + ' is planned, not open; ' + act + ' needs it started: manager start-host-phase'
+        refuse('host phase ' + phase + ' is planned, not open; ' + act + ' needs it started: run start-host-phase'
                + more + ' --operation <uuid>')
     finished = next((one for one in _live(connection, FINISH, job_id) if one['phase'] == phase), None)
     if finished is not None:
         refuse('host phase ' + phase + ' finished ' + finished['outcome'] + ' at ' + finished['recorded_at']
-               + '; continue under a new phase: manager start-host-phase --instance ' + INSTANCE + ' --job ' + job_id
+               + '; continue under a new phase: run start-host-phase ' + job_id + ' --instance ' + INSTANCE
                + ' --phase <new-phase> --statement <text> --operation <uuid>')
 
 
@@ -311,7 +311,7 @@ def note(store, authority, job_id, phase, *, body, note_kind, operation_id, acto
     boundaries.identity(operation_id, 'note operation')
     phase = _phase_name(phase)
     if note_kind not in NOTE_KINDS:
-        refuse('a host note kind is note or finding; rerun manager note-host-phase with --kind note or --kind finding')
+        refuse('a host note kind is note or finding; rerun run note-host-phase with --kind note or --kind finding')
     body = _body(body, note_kind)
     operands = dict(job_id=job_id, phase=phase, note_kind=note_kind, body=body, actor=actor)
     operation = _identity(NOTE, job_id=job_id, phase=phase, operation=operation_id)
@@ -322,16 +322,16 @@ def note(store, authority, job_id, phase, *, body, note_kind, operation_id, acto
         return dict(operands, kind=NOTE, operation_id=operation, request=operation_id,
                     recorded_at=store._now(), sequence=_sequence(connection))
     return _replaying(store, operation, NOTE, job_signature(NOTE, operands), perform, conflict=lambda: (
-        'note operation ' + operation_id + ' already recorded different text; rerun manager note-host-phase with a new --operation <uuid> for a new note'))
+        'note operation ' + operation_id + ' already recorded different text; rerun run note-host-phase with a new --operation <uuid> for a new note'))
 
 
 def _locators(evidence):
     if type(evidence) not in (list, tuple) or not evidence or len(evidence) > MAX_EVIDENCE:
-        refuse(f'finishing a host phase needs 1 to {MAX_EVIDENCE} evidence locators (paths, commits, digests); rerun manager finish-host-phase with --evidence <locator> (repeatable)')
+        refuse(f'finishing a host phase needs 1 to {MAX_EVIDENCE} evidence locators (paths, commits, digests); rerun run finish-host-phase with --evidence <locator> (repeatable)')
     held = []
     for one in evidence:
         if type(one) is not str or not one.strip() or len(one.encode('utf-8')) > MAX_LOCATOR_BYTES or '\n' in one:
-            refuse(f'an evidence locator is one nonblank line of at most {MAX_LOCATOR_BYTES} UTF-8 bytes; rerun manager finish-host-phase with --evidence <path|commit|digest>')
+            refuse(f'an evidence locator is one nonblank line of at most {MAX_LOCATOR_BYTES} UTF-8 bytes; rerun run finish-host-phase with --evidence <path|commit|digest>')
         if one not in held:
             held.append(one)
     return held
@@ -343,7 +343,7 @@ def finish(store, authority, job_id, phase, *, outcome, evidence, note, actor):
     boundaries.identity(job_id, 'Run')
     phase = _phase_name(phase)
     if outcome not in OUTCOMES:
-        refuse('rerun manager finish-host-phase with --outcome success, failure or abandoned')
+        refuse('rerun run finish-host-phase with --outcome success, failure or abandoned')
     operands = dict(job_id=job_id, phase=phase, outcome=outcome, evidence=_locators(evidence),
                     note=_body(note, 'finish note'), actor=actor)
     operation = _identity(FINISH, job_id=job_id, phase=phase)
@@ -356,8 +356,8 @@ def finish(store, authority, job_id, phase, *, outcome, evidence, note, actor):
     def conflict():
         held = json.loads(store.operation_record(operation)['result'] or 'null') or {}
         return ('host phase ' + phase + ' already finished ' + str(held.get('outcome')) + ' at ' + str(held.get('recorded_at'))
-                + ' with other evidence or note; add a note under a new phase: manager start-host-phase --instance '
-                + INSTANCE + ' --job ' + job_id + ' --phase <new-phase> --statement <text> --operation <uuid>')
+                + ' with other evidence or note; add a note under a new phase: run start-host-phase ' + job_id
+                + ' --instance ' + INSTANCE + ' --phase <new-phase> --statement <text> --operation <uuid>')
     return _replaying(store, operation, FINISH, job_signature(FINISH, operands), perform, conflict=conflict)
 
 
@@ -368,8 +368,8 @@ def require_no_open_phase(connection, job_id):
     finished = {one['phase'] for one in _live(connection, FINISH, job_id)}
     if started - finished:
         phase = sorted(started - finished)[0]
-        refuse('host phase ' + phase + ' of Run ' + job_id + ' is still open; finish it first: manager finish-host-phase --instance '
-               + INSTANCE + ' --job ' + job_id + ' --phase ' + phase + ' --outcome <success|failure|abandoned> --evidence <locator> --note <text>')
+        refuse('host phase ' + phase + ' of Run ' + job_id + ' is still open; finish it first: run finish-host-phase ' + job_id
+               + ' --instance ' + INSTANCE + ' --phase ' + phase + ' --outcome <success|failure|abandoned> --evidence <locator> --note <text>')
 
 
 def close_run(store, authority, job_id, *, comment, actor):
@@ -377,19 +377,18 @@ def close_run(store, authority, job_id, *, comment, actor):
     actor = _actor(store, authority, actor)
     boundaries.identity(job_id, 'Run')
     if type(comment) is not str or not comment.strip() or len(comment.encode('utf-8')) > 16384:
-        refuse('closing a host Run needs a nonblank owner comment: manager close-job --instance ' + INSTANCE
-               + ' --job ' + job_id + ' --comment <text>')
+        refuse('closing a host Run needs a nonblank owner comment; a host Run closes with its Job: job close <job> --instance ' + INSTANCE + ' --participant <owner-participant> --operation-id <uuid> --outcome <outcome> --rationale <text>')
     operands = dict(job_id=job_id, comment=comment, actor=actor)
     operation = _identity(CLOSE, job_id=job_id)
 
     def perform(connection):
         if not _live(connection, OPEN, job_id):
-            refuse('Run ' + job_id + ' is not a host Run; close it with manager close-job --instance ' + INSTANCE
-                   + ' --job ' + job_id + ' --comment <text> --operation <uuid>')
+            refuse('Run ' + job_id + ' is not a host Run; a Run that a Job owns closes with its Job: job close <job> --instance ' + INSTANCE + ' --participant <owner-participant> --operation-id <uuid> --outcome <outcome> --rationale <text>; a research container that belongs to no Job closes with run close ' + job_id
+                   + ' --instance ' + INSTANCE + ' --comment <text> --operation <uuid>')
         require_no_open_phase(connection, job_id)
         return dict(operands, kind=CLOSE, operation_id=operation, recorded_at=store._now(), sequence=_sequence(connection))
     return _replaying(store, operation, CLOSE, job_signature(CLOSE, operands), perform, conflict=lambda: (
-        'host Run ' + job_id + ' was already closed with another comment; it stays closed; open a new one with manager open-host-run --instance ' + INSTANCE + ' --work <work> --statement <text> --operation <uuid>'))
+        'host Run ' + job_id + ' was already closed with another comment; it stays closed; open a new one with job open-host-run <job> --instance ' + INSTANCE + ' --statement <text> --operation <uuid>'))
 
 
 def run_status(store, job_id, host):

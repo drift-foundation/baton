@@ -39,6 +39,7 @@ from tests.tools import test_design_approval as design_fixture
 from tests.tools import test_native_handoffs as native
 from tests.tools import test_owner_phase_start as starts
 from tools import job_manager
+from tests.tools.test_command_refusals import installed  # 01L S6: old argv -> new spelling
 
 
 def _git(case, root, path, *args):
@@ -451,11 +452,11 @@ class DesignRetry(design_fixture.DedicatedDesignCase):
             with mock.patch.object(job_manager, '_utc_clock',
                                    return_value=lambda: fixtures.NOW), \
                     redirect_stdout(stream):
-                self.assertEqual(stack_command.main(
+                self.assertEqual(stack_command.main(installed(
                     ['manager', 'start-phase', '--instance', self.places['instance'],
                      '--job', self.job_id, '--phase', 'design',
                      '--operation', operation,
-                     '--body', 'Resume the retained draft against the original brief.']), 0)
+                     '--body', 'Resume the retained draft against the original brief.'])), 0)
             return json.loads(stream.getvalue())
 
         # HELD while the designer could still write, naming the obligation.

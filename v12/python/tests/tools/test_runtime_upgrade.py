@@ -5,6 +5,7 @@ built command's `identity` answer is substituted, and the durable status read is
 what the upgrade does with its answer. What is proved is the contract: what is replaced, what is kept, what is
 refused before any effect, and how an interrupted upgrade is finished.
 """
+import contextlib
 import io
 import copy
 import json
@@ -131,11 +132,15 @@ class TheRuntimeIsReplacedAndEverythingElseIsKept(Fixture):
         self.assertEqual(len((Path(self.destination) / runtime_upgrade.HISTORY).read_text().splitlines()), 1)
 
     def test_the_installed_command_reaches_it(self):
-        self.assertIn("upgrade-runtime", stack_command.COMMANDS)
+        # 01L S6e: `instance upgrade-runtime`; the old top-level verb is gone.
+        from tools import cli_renames
+        self.assertNotIn("upgrade-runtime", stack_command.COMMANDS)
+        self.assertEqual(cli_renames.nouns()["instance"]["upgrade-runtime"].handler, "tools.stack_command:lifecycle")
         stream = io.StringIO()
-        with mock.patch("tools.job_status.read", quiet), mock.patch("tools.bootstrap._identity_of", said):
-            code = stack.main(["--instance", self.places["instance"], "upgrade-runtime", "--distro",
-                               str(self.source)], stream=stream)
+        with mock.patch("tools.job_status.read", quiet), mock.patch("tools.bootstrap._identity_of", said), \
+                contextlib.redirect_stdout(stream):
+            code = stack_command.main(["instance", "upgrade-runtime", "--instance", self.places["instance"],
+                                       "--distro", str(self.source)])
         self.assertEqual(code, 0, stream.getvalue())
         self.assertEqual(instance.read(self.places["instance"])["runtime"]["digest"], self.new["digest"])
 
@@ -562,6 +567,97 @@ class AnInterruptedUpgradeIsFinishedByTheNextOne(Fixture):
         self.assertIn("does not describe an upgrade of this selector's runtime", self.refused())
         self.assertEqual(instance.manifest(self.places["distro"])["digest"], self.old["digest"])
 
+
+
+
+def new_said(command, runtime, distro):
+    """A runtime built after 01L S6e: it says which command spelling it serves."""
+    from tools import cli_renames
+    return dict(said(command, runtime, distro), cli_spelling=cli_renames.SPELLING)
+
+
+def recipes(text, instance_path):
+    """Each deployed justfile recipe's command line, as the router receives it."""
+    import shlex
+    found, name = {}, None
+    for line in text.splitlines():
+        if line and line[0] not in "\t# " and ":" in line and ":=" not in line and not line.startswith("set "):
+            name = line.split(":")[0].split(" ")[0]
+        elif line.startswith("\t") and name:
+            words = shlex.split(line.replace("{{COMMAND}}", "baton-v12-stack").replace("{{INSTANCE}}", instance_path)
+                                .replace("{{INTERVAL}}", "5"))
+            found[name] = words[1:]
+    return found
+
+
+class TheDeployedJustfileFollowsTheRuntime(Fixture):
+    """01L S6e, owner RULINGS 2026-12-15: an rc.1-shaped instance (the justfile
+    the old bootstrap wrote, a runtime that serves the old spellings) upgraded
+    to a runtime that serves the new ones ends with a justfile whose recipes
+    the new runtime's router serves."""
+
+    def setUp(self):
+        super().setUp()
+        from tools import bootstrap
+        self.bootstrap = bootstrap
+        self.justfile = Path(self.places["justfile"])
+        # What the rc.1 bootstrap wrote: the identity it recorded says nothing
+        # about a spelling, so this is exactly the pre-S6e text.
+        self.justfile.write_text(bootstrap.deployed_justfile(self.places, instance.read(self.places["instance"])["identity"]))
+
+    def served(self, argv):
+        """(refusal, the `tools.stack` argv a recipe reached) through the real router."""
+        from tools import cli_renames
+        said_refusal = cli_renames.refusal(argv)
+        if said_refusal is not None:
+            return said_refusal, None
+        reached = []
+        with mock.patch("tools.stack.main", lambda words: reached.append(list(words)) or 0):
+            self.assertEqual(stack_command.main(argv), 0)
+        return None, reached[0]
+
+    def test_an_rc1_shaped_instance_ends_with_recipes_the_new_runtime_serves(self):
+        held = recipes(self.justfile.read_text(), self.places["instance"])
+        self.assertEqual(held["start"][:1], ["start"])
+        # The old recipe is what the new router refuses -- which is why it is rewritten.
+        self.assertIn("is now `instance start`", self.served(held["start"])[0])
+        code, out = self.upgrade(identity_of=new_said)
+        self.assertEqual(code, 0, out)
+        self.assertIn("justfile   " + self.places["justfile"] + " rewritten", out)
+        text = self.justfile.read_text()
+        self.assertEqual(text, self.bootstrap.deployed_justfile(self.places))
+        self.assertEqual(self.justfile.stat().st_mode & 0o777, 0o644)
+        now = recipes(text, self.places["instance"])
+        for name, verb in (("start", "start"), ("stop", "stop"), ("status", "status"), ("monitor", "monitor"),
+                           ("repository", "repository")):
+            with self.subTest(recipe=name):
+                refused, reached = self.served(now[name])
+                self.assertIsNone(refused)
+                self.assertEqual(reached[:3], ["--instance", self.places["instance"], verb])
+        self.assertEqual(now["monitor"][-2:], ["--interval", "5"])
+        self.assertEqual(now["identity"], ["identity"])
+        # A repeat is unchanged and rewrites nothing.
+        code, out = self.upgrade(identity_of=new_said)
+        self.assertNotIn("rewritten", out)
+        self.assertFalse(self.bootstrap.rewrite_justfile(self.places, instance.read(self.places["instance"])["identity"]))
+
+    def test_a_rollback_to_an_older_runtime_gets_the_recipes_it_serves(self):
+        self.assertEqual(self.upgrade(identity_of=new_said)[0], 0)
+        newer = self.justfile.read_text()
+        self.assertIn('" instance start --instance', newer)
+        older = self.root / "older" / "distro"
+        self.write_runtime(older, "older")
+        self.source = older
+        code, out = self.upgrade(identity_of=said)
+        self.assertEqual(code, 0, out)
+        held = recipes(self.justfile.read_text(), self.places["instance"])
+        self.assertEqual((held["start"][0], held["stop"][0], held["repository"][0]), ("start", "stop", "repository"))
+        self.assertNotIn("instance start", self.justfile.read_text())
+
+    def test_a_missing_justfile_is_written(self):
+        self.justfile.unlink()
+        self.assertEqual(self.upgrade(identity_of=new_said)[0], 0)
+        self.assertEqual(self.justfile.read_text(), self.bootstrap.deployed_justfile(self.places))
 
 if __name__ == "__main__":
     unittest.main()

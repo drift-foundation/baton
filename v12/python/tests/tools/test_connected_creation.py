@@ -2151,7 +2151,7 @@ class AFreshInstallNeedsNoManualStep(ConnectedCreationCase):
         team = fixture_job_id("fresh-team")
         refused = self.register_team(team, expected=2)
         self.assertIn(places["job_store"] + " does not exist", refused)
-        self.assertIn("bootstrap --inputs " + places["install_inputs"], refused)
+        self.assertIn(" instance bootstrap --inputs " + places["install_inputs"], refused)
         out = io.StringIO()
         self.assertEqual(bootstrap.main(["--inputs", places["install_inputs"],
                                          "--no-repositories"], stream=out),

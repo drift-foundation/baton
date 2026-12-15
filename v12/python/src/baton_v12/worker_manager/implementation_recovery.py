@@ -23,14 +23,14 @@ def refuse(message):
 
 
 # 01L S6a: the installed spellings. `job cancel` and `job cancel-status` take
-# the Job J and the exact Run as `--run R`; `manager replace-run` keeps its
-# name. This package cannot import `tools.cli_renames`, so the words are fixed
+# the Job J and the exact Run as `--run R`; S6c: `job replace-run J` takes
+# the Run it replaces as `--expect-run R`. This package cannot import `tools.cli_renames`, so the words are fixed
 # here and tests/tools/test_owner_phase_start.py proves they are what that
 # table derives from the old spellings (a later rename fails that test).
 STACK = 'baton-v12-stack'
 CANCEL = ('job', 'cancel')
 CANCEL_STATUS = ('job', 'cancel-status')
-REPLACE = ('manager', 'replace-run')
+REPLACE = ('job', 'replace-run')
 CANCEL_REASON = 'Abandon blocked implementation recovery'
 REPLACE_REASON = 'Replace blocked implementation recovery'
 
@@ -43,7 +43,7 @@ def _recovery_commands(record, instance):
     # beside an open host Run is not the Run this record names.
     return ([*CANCEL, work, '--run', run, '--instance', instance, '--reason', CANCEL_REASON],
             [*CANCEL_STATUS, work, '--run', run, '--instance', instance],
-            [*REPLACE, '--instance', instance, '--job', work, '--expect-run', run,
+            [*REPLACE, work, '--instance', instance, '--expect-run', run,
              '--request-id', request, '--reason', REPLACE_REASON])
 
 

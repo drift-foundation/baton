@@ -511,7 +511,7 @@ Older steps (Job store 16-to-17, kept in
 `release-records/job-store-conversion-16-17.py`; 17-to-18; Authority 7-to-9)
 are historical and not runtime fallbacks.
 
-1. Stop, with the installed build: `baton-v12-stack stop --instance I`.
+1. Stop, with the installed build: `baton-v12-stack instance stop --instance I`.
    Also stop external API writers, status loops and TUIs.
 2. Record the settled read, with the installed build:
    `baton-v12-stack status --instance I --json --archive all > settled.json`.
@@ -528,11 +528,11 @@ are historical and not runtime fallbacks.
 6. Cut over: `NEW/baton-v12-stack admin run-store --instance I cutover`. The
    schema-18 file is kept as `jobs.sqlite3.schema-18` and the conversion is
    recorded in `job-store-conversions.jsonl`.
-7. Install the runtime: `NEW/baton-v12-stack upgrade-runtime --instance I --distro NEW`.
+7. Install the runtime: `NEW/baton-v12-stack instance upgrade-runtime --instance I --distro NEW`.
    When the worker images are unchanged, give no `--worker-images`: the old
    build cannot read the converted stores, so nothing may depend on running it
    again after cutover.
-8. Start: `baton-v12-stack start --instance I`. Never start between steps 3
+8. Start: `baton-v12-stack instance start --instance I`. Never start between steps 3
    and 6.
 9. Confirm: `baton-v12-stack status --instance I`,
    `baton-v12-stack admin authority-store --instance I show` and
@@ -1433,7 +1433,7 @@ reviewer stops the admission, reserved and incomplete, naming the review stage.
 **The supported sequence, from decision to verdict.** A running manager serves
 the bindings it started with; there is no hot reload.
 
-1. `manager publication-inspect`, then `manager publication-decide --approve`
+1. `run publication-inspect R`, then `run publication-decide R --approve`
    with the exact values the inspection returned. The approval records the
    decision, admits one linked recovery Run and amends the installed
    configuration with that Run's binding.
@@ -1492,7 +1492,7 @@ the bindings it started with; there is no hot reload.
    frozen result does not carry the worker's own passed, bounded run of the
    approved command and a clean account of its commands. Any other verdict is
    the reviewer's own.
-7. `manager publication-status --decision-id …` reports the original failure,
+7. `run publication-status R --decision-id …` reports the original failure,
    the recovery, the custody, the review (stage, reviewer, recorded verdict)
    and any owner item as separate statements.
 
@@ -1503,10 +1503,10 @@ writer. `publication-inspect` therefore reports such an original as NOT
 eligible, before any approval, and its answer carries a `continuation` naming
 the next command. With the manager stopped:
 
-    manager settlement-preview --instance <instance.json> \
-      --job JOB --attempt ATTEMPT [--phase PHASE]
-    manager settlement-remove --instance <instance.json> \
-      --job JOB --attempt ATTEMPT --digest DIGEST --reason "why"
+    run settlement-preview RUN --instance <instance.json> \
+      --attempt ATTEMPT [--phase PHASE]
+    run settlement-remove RUN --instance <instance.json> \
+      --attempt ATTEMPT --digest DIGEST --reason "why"
 
 The preview is read-only. It derives the stage, episode, worker, runtime and
 allocation from the attempt's recorded state (asking the engine only to
@@ -1549,7 +1549,7 @@ and names the exact preview command to run again.
 
 Stopping the manager for these commands does not need `instance lossless-stop`, which
 refuses while any runtime is uncertain. Use supervisor control:
-`baton-v12-stack stop` (or the host's service stop) sends SIGTERM, the tick in
+`baton-v12-stack instance stop` (or the host's service stop) sends SIGTERM, the tick in
 flight finishes, and serving exits.
 
 The command is safe to repeat. The identical command (same Run, attempt and
@@ -2212,7 +2212,7 @@ retained candidate. Changed lines refuse instead of reviewing different bytes.
 
 ## Retained output publication recovery (W385695 checkpoint 1, REC-9)
 
-`manager publication-inspect` and `manager publication-decide` are the owner's
+`run publication-inspect R` and `run publication-decide R` are the owner's
 surface for a Run whose implementation COMPLETED and whose output publication
 then failed — provider exit 0, the producer's own required verifier exit 0, and
 no frozen result, no custody and no owner item, because the proposal exceeded
@@ -2221,11 +2221,11 @@ completion. Both verbs name the failed Run, its implementation stage and the
 episode; the attempt, the original bytes and every digest are resolved FROM
 those selectors. There is no `--actor`, no `--scope` and no path operand.
 
-    manager publication-inspect --store … --authority-uuid … --incarnation … \
+    run publication-inspect RUN --store … --authority-uuid … --incarnation … \
       --control … --authority … --instance … \
-      --job JOB --stage STAGE --episode N [--participant OWNER]
+      --stage STAGE --episode N [--participant OWNER]
 
-    manager publication-decide  … --job JOB --stage STAGE --episode N \
+    run publication-decide RUN … --stage STAGE --episode N \
       --participant OWNER --decision-id ID --approve|--hold|--deny \
       --expect-attempt … --expect-selection-digest … \
       --expect-candidate-base … --expect-candidate-head … \
@@ -2289,8 +2289,8 @@ stopped; submitting and reading do not start it.
 Use the installing owner's OS account and the canonical installed selector:
 
 ```sh
-<installed-command> manager settle-attempt --instance <instance.json> \
-    --job <job-id> --phase <declared-phase-or-stage-id> \
+<installed-command> run settle-attempt <run-id> --instance <instance.json> \
+    --phase <declared-phase-or-stage-id> \
     --attempt <exact-attempt-id> --operation <stable-owner-operation-id>
 ```
 
@@ -2331,7 +2331,7 @@ and then settle the exited runtime; the stop never depends on cleanup having
 succeeded, and nothing is fabricated for the interrupted turn.
 
 Settlement neither cancels the Run nor starts/reopens a phase. If another attempt
-is wanted, issue a separate deliberate `manager start-phase` after settlement;
+is wanted, issue a separate deliberate `run start-phase R` after settlement;
 that operation retains its own admission, custody and authority checks. For a
 superseded phase (for example an interrupted design the owner will not retry),
 use `take-manual-control` and `close-job` with an explicit comment; the released
@@ -2362,8 +2362,8 @@ The authenticated installing owner can change one role after the old role's
 allocations have settled:
 
 ```sh
-baton-v12-stack manager reassign-worker --instance /absolute/instance.json \
-  --job JOB_UUID --role review --expected-worker OLD_WORKER \
+baton-v12-stack run reassign-worker RUN_UUID --instance /absolute/instance.json \
+  --role review --expected-worker OLD_WORKER \
   --worker NEW_WORKER --operation UNIQUE_OPERATION_ID
 ```
 
@@ -2398,8 +2398,8 @@ Use the installed owner account and its canonical instance selector:
 
 ```sh
 baton-v12-stack job take-manual-control J --instance /path/to/instance.json --operation TAKEOVER_ID
-baton-v12-stack manager start-phase --instance /path/to/instance.json --job JOB_UUID --phase implementation --operation START_ID --body "Optional instructions"
-baton-v12-stack manager start-phase --instance /path/to/instance.json --job JOB_UUID --phase review --operation REVIEW_ID
+baton-v12-stack run start-phase RUN_UUID --instance /path/to/instance.json --phase implementation --operation START_ID --body "Optional instructions"
+baton-v12-stack run start-phase RUN_UUID --instance /path/to/instance.json --phase review --operation REVIEW_ID
 ```
 
 Retain each operation ID for retries. The command authenticates the installing
@@ -2566,7 +2566,7 @@ Exact operator invocation, with `INSTANCE` and `JOB` set to the selected install
 instance path and full Run UUID, and the two files prepared above:
 
 ```sh
-baton-v12-stack manager start-phase --instance "$INSTANCE" --job "$JOB" --phase review --operation manual-review-20261205 --provider claude --body "Adopt the retained candidate and supplied verification; review independently against the original acceptance criteria." --candidate /srv/baton/manual/candidate.json --verification /srv/baton/manual/verification.json
+baton-v12-stack run start-phase "$RUN" --instance "$INSTANCE" --phase review --operation manual-review-20261205 --provider claude --body "Adopt the retained candidate and supplied verification; review independently against the original acceptance criteria." --candidate /srv/baton/manual/candidate.json --verification /srv/baton/manual/verification.json
 ```
 
 Select a provider that the installed pool declares for this phase. Provider
@@ -2677,7 +2677,7 @@ operands; it returns its original receipt and does not adopt the new policy.
 After explicit `take-manual-control`, an authenticated owner may use:
 
 ```text
-manager withdraw-start --instance /absolute/instance.json --job JOB_UUID \
+run withdraw-start RUN_UUID --instance /absolute/instance.json \
   --start-operation ORIGINAL_CALLER_OPERATION --operation RECOVERY_OPERATION \
   --reason 'Diagnosis no longer needed; retain the original refusal and history.'
 ```

@@ -157,8 +157,8 @@ class OwnerPhaseStart(native.HandoffJobCase):
         from contextlib import redirect_stdout
         output = io.StringIO()
         with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), redirect_stdout(output):
-            self.assertEqual(stack_command.main(['manager', 'settle-attempt', '--instance', self.places['instance'],
-                '--job', self.JOB_ID, '--phase', phase, '--attempt', attempt, '--operation', operation]), 0)
+            self.assertEqual(stack_command.main(['run', 'settle-attempt', self.JOB_ID, '--instance', self.places['instance'],
+                '--phase', phase, '--attempt', attempt, '--operation', operation]), 0)
         return json.loads(output.getvalue())
 
     def test_implementation_retry_on_a_dirty_private_line(self):
@@ -215,6 +215,58 @@ class OwnerPhaseStart(native.HandoffJobCase):
             self.mounted(self.ops, 'implementation', selected['attempt_id']),
             edits={'harness.py': "print('completed after interruption')\n"}), 0)
         self.drive(self.job, self.ops, 'implementation', 'completed')
+
+    def test_01L_S6c_old_wire_settlement_and_start_replay_through_run_verbs(self):
+        """01L S6c: receipts written by the old `manager settle-attempt` and
+        `manager start-phase` operands (their owning parsers, unchanged) replay
+        through `run settle-attempt R` / `run start-phase R` to the same
+        answers; a Job ID in the R slot refuses naming the Job's current Run."""
+        from contextlib import redirect_stderr, redirect_stdout
+        from tools import command_errors, stack_command
+        real_engine = type(self.engine).__call__
+        def filtered(engine, argv, **kwargs):
+            # As test_implementation_retry_on_a_dirty_private_line: no custody-helper containers.
+            if argv[1] == 'ps' and any(str(word).startswith('name=') for word in argv):
+                return engine.answer(stdout='')
+            return real_engine(engine, argv, **kwargs)
+        self.enterContext(mock.patch.object(type(self.engine), '__call__', filtered))
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        attempt = self.only_attempt(self.ops, 'implementation')
+        self.ops.close()
+        self.engine.stopped = True
+
+        def old(*argv):
+            out = io.StringIO()
+            self.assertEqual(job_manager.main(list(argv), clock=lambda: fixtures.NOW, stream=out), 0)
+            return json.loads(out.getvalue())
+
+        def new(*argv):
+            out = io.StringIO()
+            with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), redirect_stdout(out):
+                self.assertEqual(stack_command.main(list(argv)), 0)
+            return json.loads(out.getvalue())
+        instance = self.places['instance']
+        settled = old('settle-attempt', '--instance', instance, '--job', self.JOB_ID, '--phase', 'implementation',
+                      '--attempt', attempt, '--operation', 'compat-settle')
+        self.assertEqual(new('run', 'settle-attempt', self.JOB_ID, '--instance', instance, '--phase', 'implementation',
+                             '--attempt', attempt, '--operation', 'compat-settle'), settled)
+        started = old('start-phase', '--instance', instance, '--job', self.JOB_ID, '--phase', 'implementation',
+                      '--operation', 'compat-start', '--body', 'Continue.')
+        self.assertEqual(new('run', 'start-phase', self.JOB_ID, '--instance', instance, '--phase', 'implementation',
+                             '--operation', 'compat-start', '--body', 'Continue.'), started)
+        from baton_v12.authority import Authority
+        with Authority.open_readonly(self.authority_path, expected_authority_uuid=self.config['authority_uuid']) as authority:
+            display = authority.work_display_id(self.work) or self.work
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(stack_command.cli(['run', 'start-phase', display, '--instance', instance, '--phase', 'implementation',
+                                                '--operation', 'compat-start', '--body', 'Continue.']), 2)
+        self.assertIn(display + ' is a Job ID, and this action takes a Run identity; its current Run is ' + self.JOB_ID, err.getvalue())
+        with self.assertRaisesRegex(command_errors.CommandRefusal, 'is now `run start-phase R`; use `baton-v12-stack run start-phase '
+                                    + self.JOB_ID + ' --instance '):
+            stack_command.main(['manager', 'start-phase', '--instance', instance, '--job', self.JOB_ID, '--phase', 'implementation',
+                                '--operation', 'compat-start', '--body', 'Continue.'])
 
     def test_upgrade_after_owner_settlement_and_replay_on_new_runtime(self):
         from copy import deepcopy
@@ -621,8 +673,11 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.assertEqual(json.loads(output.getvalue())['cancellation']['shutdown'], 'complete')
         replace = next(command for command in commands if ' replace-run ' in command)
         replacement = shlex.split(replace)
-        self.assertEqual(replace, cli_renames.spelling(replacement[1:]))
-        self.assertEqual(replacement[replacement.index('--job') + 1], self.work)
+        # The table's own translation of the old spelling (01L S6c).
+        old = ['manager', 'replace-run', '--instance', replacement[replacement.index('--instance') + 1], '--job', self.work,
+               *replacement[replacement.index('--expect-run'):]]
+        self.assertEqual(replace, cli_renames.spelling(old))
+        self.assertEqual(replacement[1:4], ['job', 'replace-run', self.work])
         self.assertEqual(replacement[replacement.index('--expect-run') + 1], self.JOB_ID)
         self.assertNotIn('<', ' '.join(replacement))
 
@@ -1126,7 +1181,7 @@ class OwnerPhaseStart(native.HandoffJobCase):
         actions = [one for one in job_observation.decision_actions(job, view['phases']) if one['phase'] == 'job-a/implementation']
         self.assertEqual(len(actions), 1, actions)
         self.assertIn('preparation refused before the runtime started (policy/denied): fixture credential registry mode refusal', actions[0]['reason'])
-        self.assertEqual(actions[0]['command'], 'manager start-phase --instance <instance> --job job-a --phase implementation'
+        self.assertEqual(actions[0]['command'], 'run start-phase job-a --instance <instance> --phase implementation'
                          ' --operation <stable-operation-id> --body <answer>; job cancel 0000000a-W1 --instance <instance> --reason <reason>')
         stage = next(one for one in job['stages'] if one['stage_id'] == 'job-a/implementation')
         self.assertTrue(job_observation._reason(stage, 'exceptional').startswith('failed: preparation refused before the runtime started'))
@@ -2384,8 +2439,8 @@ class DesignReviewRecovery(design_fixture.DedicatedDesignCase):
         def retry():
             stream = io.StringIO()
             with redirect_stdout(stream):
-                self.assertEqual(stack_command.main(['manager', 'start-phase', '--instance', self.places['instance'],
-                    '--job', self.job_id, '--phase', 'design-review', '--operation', 'retry-layout']), 0)
+                self.assertEqual(stack_command.main(installed(['manager', 'start-phase', '--instance', self.places['instance'],
+                    '--job', self.job_id, '--phase', 'design-review', '--operation', 'retry-layout'])), 0)
             return json.loads(stream.getvalue())
         with mock.patch.object(attempts, 'provider_home_cessation_of', return_value=None):
             with self.assertRaises(ContractRefusal):
@@ -2485,9 +2540,9 @@ class FailedCodeRecovery(design_fixture.DesignApprovalCase):
         with mock.patch.object(type(self.engine), '__call__', engine_run), mock.patch.object(stopped_settlement, '_composed', side_effect=compose):
             output = io.StringIO()
             with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), redirect_stdout(output):
-                self.assertEqual(stack_command.main(['manager', 'start-phase', '--instance', self.places['instance'],
+                self.assertEqual(stack_command.main(installed(['manager', 'start-phase', '--instance', self.places['instance'],
                     '--job', self.job_id, '--phase', 'review', '--operation', 'depth-review',
-                    '--body', 'Review retained candidate', '--candidate', str(candidate_file), '--verification', str(evidence)]), 0)
+                    '--body', 'Review retained candidate', '--candidate', str(candidate_file), '--verification', str(evidence)])), 0)
             selected = json.loads(output.getvalue())
         scope = selected['adoption']['custody']['authority_context']['design']['receipt']['assignment']['scope']
         self.assertEqual(scope, receipt['assignment']['scope'])
@@ -2624,8 +2679,8 @@ class FailedCodeRecovery(design_fixture.DesignApprovalCase):
         with mock.patch.object(type(self.engine), '__call__', engine_run), mock.patch.object(stopped_settlement, '_composed', side_effect=compose):
             output = io.StringIO()
             with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), redirect_stdout(output):
-                self.assertEqual(stack_command.main(['manager', 'start-phase', '--instance', self.places['instance'],
-                    '--job', self.job_id, '--phase', 'implementation', '--operation', 'resume-code']), 0)
+                self.assertEqual(stack_command.main(installed(['manager', 'start-phase', '--instance', self.places['instance'],
+                    '--job', self.job_id, '--phase', 'implementation', '--operation', 'resume-code'])), 0)
             selected = json.loads(output.getvalue())
         # A serving manager can restart after admission but before replying to the client.
         from baton_v12.job_manager import owner_phase_start
@@ -3855,7 +3910,7 @@ class CancelRetiresPendingStart(unittest.TestCase):
         from baton_v12.worker_manager import owner_phase_start as custody
         from tools import stack_command
         refused = ContractRefusal('refused', 'precondition', 'Start needs exact retained writer custody')
-        args = ['manager', 'start-phase', '--instance', case.places['instance'], '--job', case.JOB_ID,
+        args = ['run', 'start-phase', case.JOB_ID, '--instance', case.places['instance'],
                 '--phase', 'implementation', '--operation', operation, '--body', 'Continue.']
         with mock.patch.object(custody, 'prepare', side_effect=refused), \
                 mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), \
@@ -3961,8 +4016,8 @@ class RefusalExits(unittest.TestCase):
             with self.assertRaises(ContractRefusal) as refused:
                 custody.inspect(store, authority_uuid='a', work_id='w', attempt_ids=[])
         self.assertIn('active review attachment', refused.exception.message)
-        self.assertIn('manager cancel-job', refused.exception.message)
-        self.assertIn('manager replace-run', refused.exception.message)
+        self.assertIn('job cancel', refused.exception.message)
+        self.assertIn('job replace-run', refused.exception.message)
 
     def test_unknown_verification_status_refusal_names_cancel_then_replace(self):
         from baton_v12.job_manager import failure_analysis
@@ -3975,8 +4030,8 @@ class RefusalExits(unittest.TestCase):
             with self.assertRaises(ContractRefusal) as refused:
                 failure_analysis._declared(None, 'attempt-8efa3c3a', dict(status=1))
         self.assertIn('no verification exit status', refused.exception.message)
-        self.assertIn('manager cancel-job', refused.exception.message)
-        self.assertIn('manager replace-run', refused.exception.message)
+        self.assertIn('job cancel', refused.exception.message)
+        self.assertIn('job replace-run', refused.exception.message)
 
     def test_replace_run_dispatch_hold_refusal_names_its_exit(self):
         from tools import replace_run
@@ -3986,14 +4041,14 @@ class RefusalExits(unittest.TestCase):
         with mock.patch.object(replace_run.projection, 'status', return_value=document), \
                 mock.patch.object(scheduler, 'replacement_barrier', return_value=dict(holds=[hold])):
             reason = replace_run.live_reason(mock.Mock(_now=lambda: 'now'), None, None, work_id='w', run='run-1')
-        self.assertIn('manager view', reason)
+        self.assertIn('`job status w`', reason)
         self.assertIn('`attempt diagnostics`', reason)
         self.assertIn('same --request-id', reason)
         offer = dict(kind='offer requires settlement', identity='offer-x')
         with mock.patch.object(replace_run.projection, 'status', return_value=document), \
                 mock.patch.object(scheduler, 'replacement_barrier', return_value=dict(holds=[offer])):
             reason = replace_run.live_reason(mock.Mock(_now=lambda: 'now'), None, None, work_id='w', run='run-1')
-        for named in ('manager cancel-job', 'manager cancel-status', 'same --request-id'):
+        for named in ('job cancel', 'job cancel-status', 'same --request-id'):
             self.assertIn(named, reason)
 
     def test_status_offers_cancel_then_replace_for_a_failed_review(self):
@@ -4004,8 +4059,8 @@ class RefusalExits(unittest.TestCase):
                   dict(stage_id='run-1/review', state='exceptional', live_attempt=None)]
         actions = job_observation.decision_actions(dict(job_id='run-1', stages=stages), phases)
         self.assertEqual([one['command'] for one in actions if one['phase'] == 'run-1/review'],
-                         ['job cancel W1 --instance <instance> --reason <reason>; manager replace-run --instance <instance> '
-                          '--job W1 --expect-run run-1 --request-id <fresh-uuid> --reason <reason>'])
+                         ['job cancel W1 --instance <instance> --reason <reason>; job replace-run W1 --instance <instance> '
+                          '--expect-run run-1 --request-id <fresh-uuid> --reason <reason>'])
         cancelled = job_observation.decision_actions(dict(job_id='run-1', stages=stages, cancellation=dict(shutdown='complete')), phases)
         self.assertEqual([one['command'] for one in cancelled if one['phase'] == 'run-1/review'],
-                         ['manager replace-run --instance <instance> --job W1 --expect-run run-1 --request-id <fresh-uuid> --reason <reason>'])
+                         ['job replace-run W1 --instance <instance> --expect-run run-1 --request-id <fresh-uuid> --reason <reason>'])

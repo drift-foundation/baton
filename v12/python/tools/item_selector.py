@@ -102,9 +102,12 @@ def pinned_operands(pin):
     return {"work_id": pin.work_id, "selection_revision": pin.revision, "selected_run": pin.selected_run}
 
 
-def run(value, *, authority=None, jobs=None):
-    """Accept R only: a canonical Run UUID that this instance's Run store holds
-    and whose Job belongs to this Authority. Each refusal names its fix."""
+def run(value, *, authority=None, jobs=None, current=None):
+    """Accept R only: a Run this instance's Run store holds and whose Job (if it
+    has one) belongs to this Authority; a value the store does not hold must at
+    least be a canonical Run UUID. A J in the R slot refuses, naming that Job's
+    current Run (`current(pin)`, when the caller can read it). Each refusal
+    names its fix."""
     if type(value) is not str or not value:
         _refuse("a Run action takes a Run identity (the Run's UUID)")
     if looks_like_job(value):
@@ -112,28 +115,38 @@ def run(value, *, authority=None, jobs=None):
         if authority is not None:
             try:
                 pin = job(authority, value)
-                hint = ("; its selected Run is " + pin.selected_run + ": retry with that Run"
-                        if pin.selected_run else "; it has no Run yet")
-            except ContractRefusal:
+                chosen = current(pin) if current is not None else pin.selected_run
+                hint = ("; its current Run is " + chosen + ": retry with that Run" if chosen else "; it has no Run yet")
+            except (ContractRefusal, Exception):
                 hint = ""
         _refuse(value + " is a Job ID, and this action takes a Run identity" + hint
                 + ". List the Job's Runs with " + _status_hint(value))
     listing = "List Jobs with their Runs with `baton-v12-stack status --instance <instance.json>`"
-    if not looks_like_run(value):
-        _refuse(repr(value) + " is not a Run identity: a Run is named by its full lowercase UUID "
-                "(xxxxxxxx-xxxx-4xxx-xxxx-xxxxxxxxxxxx), never by a prefix or a name. " + listing)
+    shape = ("is not a Run identity: a Run is named by its full lowercase UUID "
+             "(xxxxxxxx-xxxx-4xxx-xxxx-xxxxxxxxxxxx), never by a prefix or a name. " + listing)
     if jobs is not None:
-        from baton_v12.job_manager import submission
+        from baton_v12.authority import Refusal
+        from baton_v12.job_manager import host_phases, submission
         from baton_v12.records import read_rows
-        if read_rows(jobs._connection, "jobs", columns=("job_id",), equal=(("job_id", value),)).fetchone() is None:
+        held = read_rows(jobs._connection, "jobs", columns=("job_id",), equal=(("job_id", value),)).fetchone() is not None
+        container = jobs._connection.execute("SELECT 1 FROM manual_jobs WHERE job_id=?", (value,)).fetchone() is not None
+        hosted = (host_phases.host_run_of(jobs, value) or {}).get("work_id")
+        if not (held or container or hosted):
+            if not looks_like_run(value):
+                _refuse(repr(value) + " " + shape)
             _refuse("no Run " + value + " in this instance's Run store; check the --instance you selected. " + listing)
         if authority is not None:
-            foreign = sorted(row["work_id"] for row in submission.stages_of(jobs, value)
-                             if not row["work_id"].startswith(authority.authority_uuid[:8] + "-"))
-            if foreign:
-                _refuse("Run " + value + " belongs to a Job of another Authority (" + foreign[0] + "), not this instance's "
-                        + authority.authority_uuid[:8] + "...; select the instance that owns it with --instance")
-    elif authority is not None and _owning_job(authority, value) is None:
+            works = sorted({row["work_id"] for row in submission.stages_of(jobs, value)} | ({hosted} if hosted else set()))
+            for work in works:
+                try:
+                    authority.project_work(work)
+                except Refusal:
+                    _refuse("Run " + value + " belongs to a Job of another Authority (" + work + "), not this instance's "
+                            + authority.authority_uuid[:8] + "...; select the instance that owns it with --instance")
+        return value
+    if not looks_like_run(value):
+        _refuse(repr(value) + " " + shape)
+    if authority is not None and _owning_job(authority, value) is None:
         _refuse("no Job of this Authority (" + authority.authority_uuid[:8] + "...) names Run " + value
                 + "; select the instance that owns it with --instance. " + listing)
     return value

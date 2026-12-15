@@ -36,6 +36,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 
 SCHEMA = "baton.v12.stack-bootstrap/1"
@@ -2586,7 +2587,9 @@ def _resources_of(identity, runtime, distro):
 
 
 DEPLOYED_JUSTFILE = """\
-# The deployed v12 stack. Written by `just bootstrap`; do not edit by hand.
+# The deployed v12 stack. Written by `just bootstrap`, and rewritten for the
+# runtime being installed by every runtime upgrade and deploy; do not edit by
+# hand.
 #
 # OWNER-STANDALONE-INTERFACE-20260916.md selects this interface: once a
 # deployment is installed, its lifecycle needs NOTHING but the destination.
@@ -2613,11 +2616,11 @@ default: status
 
 # The scheduler and its snapshot publisher. Repeatable.
 start:
-	"{{{{COMMAND}}}}" start --instance "{{{{INSTANCE}}}}"
+	"{{{{COMMAND}}}}" {start} --instance "{{{{INSTANCE}}}}"
 
 # Only the processes this deployment owns. Stores and evidence are retained.
 stop:
-	"{{{{COMMAND}}}}" stop --instance "{{{{INSTANCE}}}}"
+	"{{{{COMMAND}}}}" {stop} --instance "{{{{INSTANCE}}}}"
 
 # Process health, snapshot freshness, observed Jobs, the runtime boundary.
 status:
@@ -2630,7 +2633,7 @@ monitor INTERVAL="5":
 
 # What this deployment's repositories actually are. Read-only.
 repository:
-	"{{{{COMMAND}}}}" repository --instance "{{{{INSTANCE}}}}"
+	"{{{{COMMAND}}}}" {repository} --instance "{{{{INSTANCE}}}}"
 
 # What this build IS: frozen, platform, packaged assets, digests.
 identity:
@@ -2963,10 +2966,51 @@ def _removed(place, leaf, parent, handle, identity, what):
     return "unwound " + place
 
 
-def deployed_justfile(places):
-    """The text of the destination's own justfile."""
+def deployed_justfile(places, identity=None):
+    """The text of the destination's own justfile.
+
+    01L S6e: IN THE SPELLING OF THE RUNTIME IT DRIVES. `identity` is that
+    runtime's own `identity` document; None is this build. A rollback to a
+    runtime older than the rename gets recipes that runtime still serves."""
+    from tools import cli_renames
+
+    if identity is None:
+        identity = {"cli_spelling": cli_renames.SPELLING}
+    verbs = {verb: " ".join(cli_renames.spoken_by(identity, [verb]))
+             for verb in ("start", "stop", "repository")}
     return DEPLOYED_JUSTFILE.format(destination=places["destination"],
-                                    justfile=places["justfile"])
+                                    justfile=places["justfile"], **verbs)
+
+
+def rewrite_justfile(places, identity, stream=None):
+    """Replace the destination's justfile with one for the runtime `identity`.
+
+    Written beside it and renamed over it, so a reader sees the old recipes or
+    the new ones, never a torn file. Mode 0644 like the bootstrap's. Returns
+    True when the text changed."""
+    text = deployed_justfile(places, identity)
+    place = places["justfile"]
+    try:
+        with open(place, encoding="utf-8") as held:
+            if held.read() == text and not os.path.islink(place):
+                return False
+    except (FileNotFoundError, UnicodeDecodeError, IsADirectoryError):
+        pass
+    handle, draft = tempfile.mkstemp(prefix=".justfile-", dir=places["destination"])
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as writing:
+            writing.write(text)
+            writing.flush()
+            os.fchmod(writing.fileno(), 0o644)
+            os.fsync(writing.fileno())
+        os.replace(draft, place)
+    except BaseException:
+        if os.path.lexists(draft):
+            os.unlink(draft)
+        raise
+    if stream is not None:
+        print("justfile   " + place + " rewritten for the installed runtime", file=stream)
+    return True
 
 
 PREREQUISITE_ROOTS = ("workspace_storage", "launch_home", "credential_home")
@@ -3860,7 +3904,7 @@ def install(destination, distro, document, *, stream=sys.stdout, now=None,
             justfile_identity = _OwnedPrerequisite(
                 _identity_of_handle(handle), handle)
             with os.fdopen(handle, "w") as writing:
-                writing.write(deployed_justfile(places))
+                writing.write(deployed_justfile(places, identity))
             # W361912: THE INPUT DOCUMENT THIS INSTALL CONSUMED, kept the way
             # the justfile is kept.
             #

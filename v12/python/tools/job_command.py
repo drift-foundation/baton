@@ -69,6 +69,8 @@ def run(row, rest):
     said = cli_renames.spelled(row.new)
     if any(word in ("-h", "--help") for word in rest):
         return _help(row)
+    if row.new[0] == "run":
+        return _run_verb(row, words, named, rest, said)
     if row.new == ("job", "create"):
         if "--schedule" not in rest:
             _refuse("`" + said + "` without --schedule (create with zero Runs) is not installed in this release; "
@@ -97,7 +99,7 @@ def run(row, rest):
         if row.slot == "pin":
             return cli_renames.resolve(row)(pin, rest, authority=authority, selector=selector)
         if row.slot in ("work", "work?"):
-            argv = words + rest + ["--work", pin.work_id]
+            argv = words + rest + [row.flag or "--work", pin.work_id]
         elif row.slot == "run":
             explicit, rest = cli_renames._take(rest, "--run")
             selected = current_run(pin, selector, verb=row.new, explicit=explicit, authority=authority)
@@ -135,6 +137,68 @@ def _selector_refusals():
         yield
     except ContractRefusal as refusal:
         raise command_errors.CommandRefusal(refusal.message) from None
+
+
+@contextlib.contextmanager
+def _run_stores(rest):
+    """(Authority or None, Run store or None, instance selector or None) for
+    validating R, read-only, from the operands the owning parser takes."""
+    from baton_v12.authority import Authority
+    from baton_v12.job_manager import JobStore
+    from tools.job_manager import _utc_clock
+    place, _ = cli_renames._take(rest, "--instance")
+    with contextlib.ExitStack() as stack:
+        if place:
+            from tools import instance
+            path = instance.selector_path(place)
+            selector = instance.read(path)
+            places = instance.layout(selector["destination"])
+            authority = stack.enter_context(Authority.open_readonly(places["authority_store"],
+                                                                    expected_authority_uuid=selector["authority_uuid"]))
+            jobs = stack.enter_context(JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
+                                                              incarnation="run-selector", clock=_utc_clock()))
+            yield authority, jobs, dict(selector, path=path, authority_store=places["authority_store"])
+            return
+        store = cli_renames._take(rest, "--store")[0] or cli_renames._take(rest, "--jobs")[0]
+        uuid_, _ = cli_renames._take(rest, "--authority-uuid")
+        authority_store, _ = cli_renames._take(rest, "--authority")
+        authority = (stack.enter_context(Authority.open_readonly(authority_store, expected_authority_uuid=uuid_))
+                     if authority_store and uuid_ else None)
+        jobs = (stack.enter_context(JobStore.open_readonly(store, authority_uuid=uuid_, incarnation="run-selector", clock=_utc_clock()))
+                if store and uuid_ else None)
+        yield authority, jobs, None
+
+
+def _run_verb(row, words, named, rest, said):
+    """Serve one `run` row: R first, validated through item_selector.run."""
+    if any(word == "--job" or word.startswith("--job=") for word in rest):
+        _refuse("`" + said + "` takes the Run as its first operand (R), not --job: use `" + said + " R ...`")
+    if row.slot == "R?":
+        # settle-stopped / settlement-status: exactly one of R (the Run whose
+        # stopped attempt is settled) or --document (the retained request).
+        given = bool(rest) and not rest[0].startswith("-")
+        document = any(word == "--document" or word.startswith("--document=") for word in rest)
+        if given == document:
+            _refuse("`" + said + "` takes exactly one of R (the Run) or --document (the retained settlement request), "
+                    + ("not both" if given else "and was given neither") + ": use `" + said + " R --instance <instance.json> ...` or `"
+                    + said + " --instance <instance.json> --document <request.json>`")
+    if row.slot is None or (row.slot == "R?" and (not rest or rest[0].startswith("-"))):
+        return cli_renames.resolve(row)(words + rest, **named)
+    if not rest or rest[0].startswith("-"):
+        _refuse("`" + said + "` needs the Run first: `" + said + " R ...` (the Run's full UUID). List Jobs with their Runs "
+                "with `" + cli_renames.spelled(["status", "--instance", "<instance.json>"]) + "`")
+    item, rest = rest[0], rest[1:]
+    # fresh-attempt's --instance is a state root and its prior Run's Work may
+    # not exist yet (admission creates it): R is checked in the Run store its
+    # own --store/--authority-uuid name; the Authority rule is admission's.
+    probe = rest if row.flag == "--job" else [word for flag in ("--store", "--authority-uuid")
+                                               for word in ([flag, cli_renames._take(rest, flag)[0]]
+                                                            if cli_renames._take(rest, flag)[0] else [])]
+    with _run_stores(probe) as (authority, jobs, selector), _selector_refusals():
+        def current(pin):
+            return current_run(pin, selector) if selector is not None else pin.selected_run
+        item_selector.run(item, authority=authority, jobs=jobs, current=current)
+    return cli_renames.resolve(row)(words + rest + [row.flag, item], **named)
 
 
 def runs_of(pin, selector, *, clock=None):
@@ -200,8 +264,8 @@ def _host_run_refusal(pin, run_, verb, selector, *, others=()):
     """A Run verb on a 045 host Run: it has no stages to cancel, mark or integrate."""
     job = pin.display_id or pin.work_id
     _refuse("Run " + run_ + " is Job " + job + "'s host Run (MANUAL, no scheduled stages), so `" + cli_renames.spelled(list(verb))
-            + "` has nothing to act on; nothing was done. Finish its open host phase with `baton-v12-stack manager finish-host-phase "
-            "--instance " + selector["path"] + " --job " + run_ + " --phase <phase> --outcome <success|failure|abandoned> "
+            + "` has nothing to act on; nothing was done. Finish its open host phase with `baton-v12-stack run finish-host-phase "
+            + run_ + " --instance " + selector["path"] + " --phase <phase> --outcome <success|failure|abandoned> "
             "--evidence <locator> --note <text>`, then end it with `" + cli_renames.spelled(
                 ["job", "close", job, "--instance", selector["path"], "--participant", "<owner-participant>",
                  "--operation-id", "<new-uuid>", "--outcome", "<outcome>", "--rationale", "<text>"]) + "`"
@@ -253,15 +317,19 @@ def _captured(call):
         captured.append(parser)
         raise _Captured
 
-    from unittest import mock
+    # Plain attribute swaps, not unittest.mock: the packaged runtime does not
+    # bundle unittest.mock, and this runs for every `--help`.
     from tools import cli_help
-    with mock.patch.object(argparse.ArgumentParser, "parse_known_args", capture), \
-            mock.patch.object(cli_help, "form", lambda *args, **kw: ""), \
-            contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        try:
-            call()
-        except _Captured:
-            pass
+    parse, form = argparse.ArgumentParser.parse_known_args, cli_help.form
+    argparse.ArgumentParser.parse_known_args, cli_help.form = capture, (lambda *args, **kw: "")
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                call()
+            except _Captured:
+                pass
+    finally:
+        argparse.ArgumentParser.parse_known_args, cli_help.form = parse, form
     return captured[0] if captured else None
 
 
@@ -277,16 +345,29 @@ def _remove(parser, action):
 def owning_parser(row):
     """The parser that serves this new leaf, as its help shows it: the owning
     parser's operands, minus the item flag and supplied operands, plus J."""
+    # A refusal-only row (an old spelling) shows its dispatched row's help.
+    row = next((one for one in cli_renames.RENAMES if one.new == row.new and one.purpose is not None), row)
     if row.slot == "pin":
         parser = command_errors.ArgumentParser(prog=cli_renames.spelled(row.new), description=close.__doc__.split("\n\n")[0])
         _close_options(parser)
         parser.add_argument("J", help="the Job: display ID such as 0AB, or full <8 hex>-W<n>")
         return parser
     words, named = _named(row)
+    if row.new == ("run", "start-phase"):
+        # Two forms, selected by --operation: the ordinary owner Start here,
+        # the research-container form beside it (`_help`).
+        from tools import owner_phase_start
+        return _adapted(_captured(lambda: owner_phase_start.main(["--help"])), row, ())
     parser = _captured(lambda: cli_renames.resolve(row)(words + ["--help"], **named))
+    return _adapted(parser, row, _HELP_PATH.get(row.new, words))
+
+
+def _adapted(parser, row, path):
+    """The owning parser as the new leaf shows it: its operands, minus the item
+    flag and supplied operands, plus the item (J or R)."""
     if parser is None:
         return None
-    for word in _HELP_PATH.get(row.new, words):
+    for word in path:
         for action in list(parser._actions):
             if isinstance(action, argparse._SubParsersAction) and word in action.choices:
                 parser = action.choices[word]
@@ -294,12 +375,15 @@ def owning_parser(row):
             if not action.option_strings and action.choices is not None and word in action.choices:
                 _remove(parser, action)
                 break
-    hidden = set(_SUPPLIED.get(row.new, ())) | ({row.flag} if row.flag else set())
+    hidden = set(_SUPPLIED.get(row.new, ())) | ({row.flag} if row.flag else set()) | ({"--work", "--job"} if row.slot else set())
     for action in list(parser._actions):
         if set(action.option_strings) & hidden:
             _remove(parser, action)
     parser.prog = cli_renames.spelled(row.new)
-    if row.slot:
+    if row.slot in ("R", "R?"):
+        parser.add_argument("R", nargs="?" if row.slot == "R?" else None,
+                            help="the Run: its full UUID" + ("; or name the attempt by --document" if row.slot == "R?" else ""))
+    elif row.slot:
         parser.add_argument("J", nargs="?" if row.slot == "work?" else None,
                             help="the Job: display ID such as 0AB, or full <8 hex>-W<n>"
                                  + ("; the action pins the Job's current Run" if row.slot == "run" else ""))
@@ -329,6 +413,13 @@ def _help(row):
     parser = owning_parser(row)
     if parser is None:
         _refuse("no help for " + cli_renames.spelled(row.new))
+    if row.new == ("run", "start-phase"):
+        from tools import manual_job
+        print("Ordinary owner Start (selected by --operation):")
+        parser.print_help(sys.stdout)
+        print("\nResearch-container Start (without --operation):")
+        _adapted(_captured(lambda: manual_job.main(["start-phase", "--help"])), row, ("start-phase",)).print_help(sys.stdout)
+        return 0
     parser.print_help(sys.stdout)
     if row.new == ("job", "create"):
         print()

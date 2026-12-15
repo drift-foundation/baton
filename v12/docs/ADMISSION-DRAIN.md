@@ -137,8 +137,8 @@ capture are (never a caller-supplied actor name):
   history, exposed through the shared read model.
 
 Owner command families (see [exact operands](ADMISSION-DRAIN-OPERATIONS.md)):
-`manager drain-admissions --reason <text>`, `manager resume-admissions`,
-`manager drain-status`, `manager close-worker <worker-id> --reason <text>`,
+`scheduler drain --reason <text>`, `scheduler resume`,
+`scheduler drain-status`, `manager close-worker <worker-id> --reason <text>`,
 `manager reopen-worker <worker-id>`, `manager retire-worker <worker-id>`.
 The drain and resume operations are valid both while the instance manager
 serves and while it is stopped. Because enforcement is transactional in the
@@ -350,7 +350,7 @@ apply; this proposal supplies no ready claim or transfer implementation.
 
 Restart retains both drain and stop fence. Proposed `manager resume-execution`
 explicitly releases the named stop epoch after reconciliation and compatibility
-checks; it does not close an admission drain. `resume-admissions` releases only
+checks; it does not close an admission drain. `scheduler resume` releases only
 the first-dispatch hold on queued Jobs; with stop still active, submission
 continues to assign Job IDs but no attempt dispatches. Full
 resume selects both controls explicitly. Lost replies replay their receipts;
@@ -361,7 +361,7 @@ visible even when all runtime activity is stopped.
 
 ## Outstanding work and owner decisions report
 
-`manager drain-status` (and the corresponding status/monitor/TUI rows) reads
+`scheduler drain-status` (and the corresponding status/monitor/TUI rows) reads
 through the shared read-only API, with services running or stopped, and
 mutates nothing:
 

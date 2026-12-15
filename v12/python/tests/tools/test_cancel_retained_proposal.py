@@ -126,7 +126,7 @@ class ProviderTimeoutConclusion(unittest.TestCase):
         document = status(job, composed, observed_at=fixtures.NOW)
         view = document["jobs"][0]
         actions = job_observation.decision_actions(view, job_observation.job_view(document, view)["phases"])
-        retry = [one for one in actions if one["command"].startswith("manager start-phase")]
+        retry = [one for one in actions if one["command"].startswith("run start-phase")]
         self.assertEqual(len(retry), 1, actions)
         self.assertIn("timeout", retry[0]["reason"])
         # And no attribution acceptance is offered for a provider failure.

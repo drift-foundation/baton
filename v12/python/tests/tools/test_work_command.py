@@ -157,9 +157,12 @@ class TheCommandIsBundledAndItsVocabularyIsItsOwn(WorkCommandCase):
         # store conversions and writer preflight under `admin`; the new nouns
         # are the only additions.
         # 01L S6b moved `record` and `disposition` (and `work` itself) to `job`.
-        self.assertEqual(set(stack_command.COMMANDS) - {"tui", "upgrade-runtime", "snapshot", "upgrade", "catalog",
+        # 01L S6e moved the instance lifecycle (start, stop, publish,
+        # repository, upgrade-runtime, bootstrap) under `instance`.
+        self.assertEqual(set(stack_command.COMMANDS) - {"tui", "snapshot", "upgrade", "catalog",
                                                         "scheduler", "instance", "admin", "attempt", "job", "run"},
-                         BEFORE - {"logs", "attempt-diagnostics", "record", "disposition"})
+                         BEFORE - {"logs", "attempt-diagnostics", "record", "disposition",
+                                   "start", "stop", "publish", "repository", "bootstrap"})
 
     def test_the_four_verbs_are_the_whole_surface(self):
         self.assertEqual(sorted(work_command.VERBS),
@@ -855,7 +858,7 @@ class JobAndRunSelectors(unittest.TestCase):
         self.refused(lambda: item_selector.job(self.authority, self.case.prior),
                      "is a Run identity", "belongs to Job " + self.display, "retry with " + self.display)
         self.refused(lambda: item_selector.run(self.display, authority=self.authority),
-                     "is a Job ID", "its selected Run is " + self.case.prior, "`baton-v12-stack job status " + self.display + " --instance <instance.json>`")
+                     "is a Job ID", "its current Run is " + self.case.prior, "`baton-v12-stack job status " + self.display + " --instance <instance.json>`")
         self.refused(lambda: item_selector.run(self.case.work), "is a Job ID")
         self.assertEqual(item_selector.run(self.case.prior), self.case.prior)
 

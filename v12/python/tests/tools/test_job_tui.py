@@ -2489,7 +2489,7 @@ class DecisionStatus(Case):
         observed, actions = self.actions(job)
         self.assertEqual(observed['headline'], 'DECISION')
         self.assertEqual(len(actions), 1)
-        self.assertIn('manager start-phase --instance <instance> --job 00Z --phase implementation', actions[0]['command'])
+        self.assertIn('run start-phase 00Z --instance <instance> --phase implementation', actions[0]['command'])
         session = self.session(document(job))
         read(session)
         self.assertTrue(self.selected_line(session, columns=160).endswith('M DECISION · Owner Start required'))

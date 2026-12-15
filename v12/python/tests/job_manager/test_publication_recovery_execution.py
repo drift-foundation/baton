@@ -6766,7 +6766,7 @@ class TheConnectedRecoveryFromARealPooledProducer(
         return places["instance"]
 
     def removed(self, selector, job_id, stage, reason):
-        """`manager settlement-remove`, through the installed command's own
+        """`run settlement-remove`, through the installed command's own
         function. The composition it builds is this fixture's -- the same
         document, the engine double and no real credential source."""
         from unittest import mock
@@ -7031,11 +7031,11 @@ class TheConnectedRecoveryFromARealPooledProducer(
         self.assertTrue(all(one["code"] == "quiescence-unknown"
                             for one in held["holds"]), held["holds"])
         self.assertEqual(held["continuation"]["command"][:2],
-                         ["manager", "settlement-preview"])
+                         ["run", "settlement-preview"])
         self.assertIn(job_id, held["continuation"]["command"])
         self.assertIn(stage["attempt_id"], held["continuation"]["command"])
         self.assertEqual(held["continuation"]["then"][:2],
-                         ["manager", "settlement-remove"])
+                         ["run", "settlement-remove"])
         self.assertIn("--digest", held["continuation"]["then"])
         self.unrecovered()
         # A DECISION ON A HELD ORIGINAL ADMITS NOTHING.
@@ -7162,7 +7162,7 @@ class TheConnectedRecoveryFromARealPooledProducer(
         runtime = attempt_runtime_of(self.control, stage["attempt_id"])
         self.assertEqual(runtime["execution_runtime"], "quiescent")
         self.assertEqual(len(item["remaining"]), 1)
-        self.assertIn("manager settlement-remove", item["remaining"][0])
+        self.assertIn("run settlement-remove", item["remaining"][0])
         self.assertIn(stage["stage_id"], item["remaining"][0])
         # EVERYTHING PUBLISHED IS RETAINED UNCHANGED, no verdict exists, no
         # third container was started and no second item is written.

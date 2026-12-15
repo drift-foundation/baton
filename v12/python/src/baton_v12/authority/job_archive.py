@@ -24,7 +24,7 @@ STEPS = dict(
     view='baton-v12-stack job status {job} --instance INSTANCE',
     status='baton-v12-stack status --instance INSTANCE',
     close='baton-v12-stack job close {job} --instance INSTANCE --participant OWNER --operation-id NEW_UUID --outcome OUTCOME --rationale TEXT',
-    withdraw_replacement='baton-v12-stack manager withdraw-replacement --instance INSTANCE --job {job} --expect-run {run} --reason REASON',
+    withdraw_replacement='baton-v12-stack job withdraw-replacement {job} --instance INSTANCE --expect-run {run} --reason REASON',
 )
 
 

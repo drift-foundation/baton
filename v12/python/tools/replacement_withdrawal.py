@@ -44,12 +44,12 @@ def withdraw(selector_path, *, job, run, reason, clock):
         receipt = run_replacement.withdraw(jobs, authority, owner, work_id=work_id, run=run, reason=reason)
         return dict(schema=SCHEMA, job=display, work_id=work_id, withdrawn_run=run, predecessor=receipt["predecessor"],
                     reason=receipt["reason"], withdrawn_at=receipt["at"], selected_run=authority.job_runs(work_id)["selected_job_id"],
-                    next_action="Run " + receipt["predecessor"] + " is ended and unfenced: close it (manager close-job) or replace it again (manager replace-run)")
+                    next_action="Run " + receipt["predecessor"] + " is ended and unfenced: close the Job (job close J) or replace the Run again (job replace-run J)")
 
 
 def main(argv, *, clock=None, stream=None):
     from tools.job_manager import _utc_clock
-    parser = command_errors.ArgumentParser(prog="manager withdraw-replacement",
+    parser = command_errors.ArgumentParser(prog="job withdraw-replacement",
                                            description="Withdraw a replacement Run that has not been admitted; its predecessor returns to its ended state.")
     parser.add_argument("--instance", required=True, help="installed instance.json selector")
     parser.add_argument("--job", required=True, help="the Job: its display id (e.g. 02M) or full Work id")

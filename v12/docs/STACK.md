@@ -27,8 +27,18 @@ it. The `work`, `record` and `disposition` families are gone. An old spelling
 is refused with the exact new command; the full map is in
 `python/COMMAND-REFUSALS.md`. Every other command, flag, schema name and path
 below keeps its current spelling for now: the remaining `manager` verbs take
-`--job` as a Run UUID, until the later S6 steps ship the target `run …` verbs of
-[DESIGN section 15](DESIGN.md#15-operator-surfaces-and-durable-records).
+`--job` as a Run UUID, until the later S6 steps ship the target verbs of
+[DESIGN section 15](DESIGN.md#15-operator-surfaces-and-durable-records). The
+third step (S6c) put every Run verb on `run VERB R`, R being the Run's full UUID
+as the first operand: `run add-phase|start-phase|finish-phase|settle-attempt|withdraw-start|reassign-worker`,
+`run design-proposal|approve-design|recover-answered`, `run thread read|note|ruling|withdraw|answer`,
+`run publication-inspect|decide|status`, `run settlement-preview|settlement-remove R` and
+`run settle-stopped|settlement-status [R]`, plus `run recovery-item|recovery-decide`,
+`run credential-recovery-withdraw` and `run review-uncertainty-items` with their
+existing selectors; replacement is `job replace-run J --expect-run R`, and a
+fresh attempt keeps all its operands as `run fresh-attempt R`. The 045 host verbs
+are `job open-host-run J` and `run add-host-phase|start-host-phase|note-host-phase|finish-host-phase R`;
+an unadmitted replacement is withdrawn with `job withdraw-replacement J --expect-run R`.
 Instance lifecycle (`start`, `stop`, `publish`, `repository`,
 `upgrade-runtime`, `bootstrap`) and the admission drain verbs keep their
 spelling until the owner decides how deployed justfiles and upgrades follow.
@@ -61,11 +71,11 @@ including parent options that must precede the verb. Use:
 baton-v12-stack --help
 baton-v12-stack manager --help
 baton-v12-stack job --help
-baton-v12-stack manager start-phase --help
+baton-v12-stack run start-phase --help
 baton-v12-stack job create --help
 ```
 
-`manager start-phase --help` shows both ordinary owner Start (selected by
+`run start-phase --help` shows both ordinary owner Start (selected by
 `--operation`, with `--body`, `--candidate`, `--evidence`, `--provider` and
 `--verification`) and the research-container form. `job create --help`
 shows ordinary creation and `--mode manual`; help with either selector gives
@@ -1598,7 +1608,7 @@ older snapshot. Unexpected new/deleted identities during the maintenance window
 hold verification for investigation rather than reporting success.
 
 On success, admissions remain drained. The report prints the observed epoch and
-an actionable `manager resume-admissions --instance ... --epoch ...
+an actionable `scheduler resume --instance ... --epoch ...
 --operation-id OWNER-NEW-ID` command. The owner selects a fresh operation ID and
 resumes explicitly. The lower-level `upgrade-runtime` and store conversion
 commands remain available for diagnosis and separately selected maintenance.
@@ -1655,7 +1665,7 @@ refused; wait for the stage to settle, or select the change with
 ```sh
 "$INSTANCE/distro/baton-v12-stack" pool check --inputs /abs/updated-inputs.json
 just stop                                     # from the destination
-"$INSTANCE/distro/baton-v12-stack" bootstrap --inputs /abs/updated-inputs.json   # one-operand repeat
+"$INSTANCE/distro/baton-v12-stack" instance bootstrap --inputs /abs/updated-inputs.json   # one-operand repeat
 just start                                    # from the destination
 ```
 
@@ -1688,7 +1698,7 @@ not configured.
 With the instance stopped, run the corrected host command:
 
 ```sh
-baton-v12-stack manager recover-answered --instance INSTANCE/instance.json --job JOB --episode N --attempt ATTEMPT --manifest sha256:DIGEST --head COMMIT
+baton-v12-stack run recover-answered RUN --instance INSTANCE/instance.json --episode N --attempt ATTEMPT --manifest sha256:DIGEST --head COMMIT
 ```
 
 Select the digest from the answered exchange and the full commit from the retained proposal. The command verifies the installed owner's local account, the original reservation, writer exclusion and the candidate, then runs only that attempt's ordinary ending. Success prints the selection and settlement with its checkpoint. An identical retry returns the same receipt. Start the instance normally to dispatch ordinary review. For a stopped instance running an older host, the reviewed source command can perform this one ending with the prepared interpreter from `v12/python` using `PYTHONPATH=src:. python -m tools.stack_command manager recover-answered` and the same operands. The instance's installed runtime and workers remain in place.
@@ -1697,9 +1707,9 @@ Select the digest from the answered exchange and the full commit from the retain
 
 Use the installed manager's thread commands with the same `--instance` and `--job` as a thread read.
 
-    manager thread ruling --instance INSTANCE --job JOB --operation KEY --body 'Full rule'
-    manager thread ruling --instance INSTANCE --job JOB --operation NEW_KEY --supersedes MESSAGE_ID --body 'Full replacement rule'
-    manager thread answer --instance INSTANCE --job JOB --request REQUEST --phase STAGE --checkpoint CHECKPOINT --standing --body 'Decision and standing rule'
+    run thread ruling RUN --instance INSTANCE --operation KEY --body 'Full rule'
+    run thread ruling RUN --instance INSTANCE --operation NEW_KEY --supersedes MESSAGE_ID --body 'Full replacement rule'
+    run thread answer RUN --instance INSTANCE --request REQUEST --phase STAGE --checkpoint CHECKPOINT --standing --body 'Decision and standing rule'
 
 Repeat `--supersedes` for multiple earlier rulings. The thread read lists their message IDs, text and current status under `rulings`. A standalone ruling has no scheduling effect. A plain targeted answer retains its original scope. Use the same operation key and operands to retry a standalone ruling.
 
@@ -1716,8 +1726,8 @@ start the phase again) stays inside the same Run. Ending a **Run** (owner
 cancellation, below) leaves its Job open, listed as PARKED; it
 neither closes the Job nor marks it done. A **replacement Run** for the same
 Job, with the same objective and acceptance, is requested with
-`manager replace-run --instance … --job <Job ID> --expect-run <Run UUID>
---request-id <fresh UUID> --reason …` (here `--job` names the Job);
+`job replace-run <Job ID> --instance … --expect-run <Run UUID>
+--request-id <fresh UUID> --reason …`;
 the Job keeps its display ID, name and history, and the earlier Run stays
 listed in the Job's detail. Closing the Job is a separate owner disposition.
 
@@ -1740,8 +1750,8 @@ To retry a failed review, first settle its exact stopped execution, then explici
 start the review again on the same Run:
 
 ```sh
-baton-v12-stack manager settle-attempt --instance /absolute/instance.json --job JOB --phase review --attempt ATTEMPT --operation settle-review-1
-baton-v12-stack manager start-phase --instance /absolute/instance.json --job JOB --phase review --operation retry-review-1
+baton-v12-stack run settle-attempt RUN --instance /absolute/instance.json --phase review --attempt ATTEMPT --operation settle-review-1
+baton-v12-stack run start-phase RUN --instance /absolute/instance.json --phase review --operation retry-review-1
 ```
 
 Settlement requires an exited or absent exact runtime; it does not stop a running
@@ -1757,7 +1767,7 @@ Portable deterministic coverage: `sh v12/python/verify-held-unable-retirement.sh
 The provider-deadline/authentication fault-classification alternative is a proposal
 in DESIGN, not an installed behavior change.
 
-The owner can post `manager thread note` and `manager thread ruling` while the
+The owner can post `run thread note` and `run thread ruling` while the
 stack serves a running attempt; stopping services is unnecessary. The next
 inbox publication tick delivers the entry without interrupting the provider.
 Every role catches up at phase start and before returning. The response retains

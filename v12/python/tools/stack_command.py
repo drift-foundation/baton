@@ -33,7 +33,8 @@ COMMAND = "baton-v12-stack"
 # The children the supervisor starts. `manager` is `job_manager`, whose OWN
 # verb (`serve` or `status`) is one of its operands -- naming the subcommand
 # after one of those verbs would have made the other one read as a lie.
-CHILDREN = ("scheduler", "manager", "publish", "view")
+# 01L S6e: the publisher is `instance publish`.
+CHILDREN = ("scheduler", "manager", "instance", "view")
 
 
 def frozen():
@@ -83,9 +84,9 @@ def _manager(operands):
     return job_manager.main(operands)
 
 
-def _run(operands):
+def _run_close(operands):
     from tools import job_command
-    return job_command.run_main(list(operands))
+    return job_command.run_main(["close", *operands])
 
 
 def _view(operands):
@@ -124,9 +125,13 @@ def _stack(subcommand):
     return running
 
 
-def _bootstrap(operands):
-    from tools import bootstrap
-    return bootstrap.main(operands)
+def lifecycle(operands, *, verb):
+    """01L S6e: `instance start|stop|publish|repository|upgrade-runtime`.
+
+    `repository` is read-only and asked of a deployment from wherever it is
+    installed; `upgrade-runtime` (W386447) is the owner-run in-place runtime
+    upgrade of a stopped instance, run from the NEW runtime."""
+    return _stack(verb)(operands)
 
 
 def _identity(operands):
@@ -145,13 +150,17 @@ def _identity(operands):
     import platform
 
     from baton_v12 import version as application
-    from tools import build_stamp, release_label
+    from tools import build_stamp, cli_renames, release_label
 
     said = {"command": COMMAND, "frozen": frozen(),
             "version": application.VERSION,
             # Job 04A: the release version, "staged <id>" or "dev build",
             # read from the `release.json` beside this executable.
             "release": release_label.stated(release_label.running()),
+            # 01L S6e: the command spelling this runtime serves, so tooling
+            # driving it across versions (a deployed justfile, a deploy, an
+            # upgrade's drain and resume) asks rather than guesses.
+            "cli_spelling": cli_renames.SPELLING,
             "build_stamp": build_stamp.stamped(),
             "python": platform.python_version(),
             "platform": platform.platform(),
@@ -205,13 +214,18 @@ def _catalog(operands):
     return project_catalog.main(operands)
 
 
-def _noun(name, fallback=None):
+def _noun(name, fallback=None, own=None):
     """01L S6a: a new noun whose verbs the rename table owns.
 
-    `fallback` serves a family that kept its other verbs (`pool`)."""
+    `fallback` serves a family that kept its other verbs (`pool`); `own` maps
+    a verb with no old spelling to (purpose, function) (`run close`)."""
+    own = own or {}
+
     def running(operands):
         from tools import cli_help, cli_renames
         verbs = cli_renames.nouns().get(name, {})
+        if operands and operands[0] in own:
+            return own[operands[0]][1](operands[1:])
         if len(operands) > 1 and " ".join(operands[:2]) in verbs:
             return cli_renames.call(verbs[" ".join(operands[:2])], operands[2:])
         if operands and operands[0] in verbs:
@@ -222,7 +236,7 @@ def _noun(name, fallback=None):
         if operands and operands[0] in groups:
             inner = {key.split(" ", 1)[1]: row.purpose for key, row in verbs.items() if key.startswith(operands[0] + " ")}
             if len(operands) == 1 or operands[1] in ("-h", "--help"):
-                print("usage: " + cli_renames.spelled([name, operands[0]]) + " VERB J ...\n\n"
+                print("usage: " + cli_renames.spelled([name, operands[0]]) + " VERB " + ("R" if name == "run" else "J") + " ...\n\n"
                       + cli_renames.GROUP_HELP[(name, operands[0])] + "\n\nVerbs:\n" + cli_help.listing(dict(sorted(inner.items())))
                       + "\n\nPut the verb first, then --help.")
                 return 0
@@ -231,12 +245,13 @@ def _noun(name, fallback=None):
                 + cli_renames.spelled([name, operands[0]]) + " serves " + ", ".join(sorted(inner)))
         if not operands or operands[0] in ("-h", "--help"):
             print("usage: " + cli_renames.spelled([name]) + " VERB ...\n\n" + cli_renames.NOUN_HELP[name]
-                  + "\n\nVerbs:\n" + cli_help.listing({verb: row.purpose for verb, row in sorted(verbs.items())})
+                  + "\n\nVerbs:\n" + cli_help.listing(dict(sorted({**{verb: row.purpose for verb, row in verbs.items()},
+                                                                   **{verb: one[0] for verb, one in own.items()}}.items())))
                   + "\n\nPut the verb first, then --help.")
             return 0
         raise command_errors.CommandRefusal(
             "no " + name + " verb named " + repr(operands[0]) + "; " + cli_renames.spelled([name])
-            + " serves " + ", ".join(sorted(verbs)))
+            + " serves " + ", ".join(sorted({*verbs, *own})))
     return running
 
 
@@ -245,9 +260,9 @@ _pool = _noun("pool", fallback=_pool_verbs)
 
 COMMANDS = {
     "catalog": _catalog,
-    "bootstrap": _bootstrap,
-    "start": _stack("start"), "stop": _stack("stop"),
-    "status": _stack("status"), "publish": _stack("publish"),
+    # 01L S6e: bootstrap, start, stop, publish, repository and
+    # upgrade-runtime are `instance VERB` (tools/cli_renames.py).
+    "status": _stack("status"),
     # THE INSTALLED MONITOR. `view` is the raw viewer over a named document;
     # `monitor` derives this instance's own snapshot, so an operator watching a
     # deployment names the instance rather than a path inside it.
@@ -255,13 +270,6 @@ COMMANDS = {
     # W386308: THE READ-ONLY TERMINAL INTERFACE over the same snapshot `monitor`
     # derives; it reads and nothing else.
     "tui": _stack("tui"),
-    # READ-ONLY, and part of the installed command because the question --
-    # "what is this deployment's repository, actually?" -- is asked of a
-    # deployment, from wherever it is installed.
-    "repository": _stack("repository"),
-    # W386447: THE OWNER-RUN IN-PLACE RUNTIME UPGRADE of a stopped instance,
-    # run from the NEW runtime: `upgrade-runtime --instance X --distro D`.
-    "upgrade-runtime": _stack("upgrade-runtime"),
     "snapshot": _stack("snapshot"),
     "upgrade": _stack("upgrade"),
     # The one-time Run (Job) store and Authority store conversions are
@@ -274,7 +282,7 @@ COMMANDS = {
     # `disposition` (W321689) families and the manager's Job-level verbs are
     # `job VERB J`; read-only verbs still take a read-only authority handle.
     "job": _noun("job"),
-    "run": _run,
+    "run": _noun("run", own={"close": ("Close a MANUAL Run that belongs to no Job (a research container).", _run_close)}),
     "identity": _identity,
     # W321608: THE POOL VERBS -- composing a worker document for THIS
     # instance and admitting one -- are installation tooling (OBS-0a), so an
@@ -285,21 +293,15 @@ COMMANDS = {
 
 COMMAND_HELP = {
     "catalog": "Inspect and maintain registered projects and teams.",
-    "bootstrap": "Install or validate an instance from explicit inputs.",
-    "start": "Start instance services.",
-    "stop": "Stop instance services.",
     "status": "Read durable Job status and service health.",
-    "publish": "Publish status snapshots.",
     "monitor": "Watch Job status in text.",
     "tui": "Browse Job status in the read-only terminal UI.",
-    "repository": "Show the instance repository.",
-    "upgrade-runtime": "Replace a stopped instance runtime.",
     "snapshot": "Capture or verify an instance backup.",
     "upgrade": "Drain, stop and upgrade an instance forward.",
     "manager": "Submit and control Jobs, Runs and phases.",
     "view": "Render a retained status document.",
     "job": "Create, schedule, inspect, discuss, decide and close Jobs (J).",
-    "run": "Close a MANUAL Run that belongs to no Job (R).",
+    "run": "Start, settle, discuss and recover one Run (R); close a Run that belongs to no Job.",
     "identity": "Report this runtime build and its resources.",
     "pool": "Compose, check and admit configured workers; close, reopen and retire them.",
     "scheduler": "Run and control the scheduler service.",

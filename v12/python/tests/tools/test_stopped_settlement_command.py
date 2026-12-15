@@ -16,6 +16,7 @@ from .test_stage_execution import ServingCase
 from .test_single_worker import Engine
 from tests.manager.test_exchange import Home
 from tests.job_manager import fixtures
+from tests.tools.test_command_refusals import installed  # 01L S6: old argv -> new spelling
 
 
 class InstalledSettlement(ServingCase, Home):
@@ -147,25 +148,25 @@ class InstalledSettlement(ServingCase, Home):
         path.write_text(json.dumps(request))
         output = io.StringIO()
         with mock.patch('sys.stdout', output):
-            self.assertEqual(stack_command.main(['manager', 'settlement-status', '--instance', self.places['instance'], '--document', str(path)]), 0)
+            self.assertEqual(stack_command.main(installed(['manager', 'settlement-status', '--instance', self.places['instance'], '--document', str(path)])), 0)
         self.assertEqual(json.loads(output.getvalue())['settlement']['state'], 'not-selected')
 
     def test_installed_argv_preview_and_settle_with_package_identity(self):
         from tools import stack_command
         output = io.StringIO()
         with mock.patch.object(stack_command, 'frozen', return_value=True), mock.patch.object(stack_command, 'executable', return_value=self.places['command']), mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), mock.patch('sys.stdout', output):
-            self.assertEqual(stack_command.main(['manager', 'settlement-preview', '--instance', self.places['instance'], '--job', 'job-a', '--stage', self.stage['stage_id'], '--episode', '1', '--operation-id', 'installed-argv']), 0)
+            self.assertEqual(stack_command.main(installed(['manager', 'settlement-preview', '--instance', self.places['instance'], '--job', 'job-a', '--stage', self.stage['stage_id'], '--episode', '1', '--operation-id', 'installed-argv'])), 0)
             preview = json.loads(output.getvalue())
             self.assertEqual(preview['eligibility']['eligibility'], 'eligible')
             path = Path(self.root) / 'argv-request.json'
             path.write_text(json.dumps(preview['request']))
             output.seek(0)
             output.truncate()
-            self.assertEqual(stack_command.main(['manager', 'settle-stopped', '--instance', self.places['instance'], '--document', str(path)]), 0)
+            self.assertEqual(stack_command.main(installed(['manager', 'settle-stopped', '--instance', self.places['instance'], '--document', str(path)])), 0)
             self.assertEqual(json.loads(output.getvalue())['settlement']['state'], 'settled')
             with mock.patch.object(stack_command, 'executable', return_value='/another/package'):
                 with self.assertRaises(instance.InstanceRefusal):
-                    stack_command.main(['manager', 'settlement-status', '--instance', self.places['instance'], '--document', str(path)])
+                    stack_command.main(installed(['manager', 'settlement-status', '--instance', self.places['instance'], '--document', str(path)]))
 
     def test_stale_assignment_refuses_new_selection_but_committed_replay_survives(self):
         request = self.preview()['request']
@@ -510,9 +511,9 @@ class BacklogRecovery(TestCase):
             previewed = io.StringIO()
             with mock.patch.object(stage_execution, '_checkout', return_value=case.checkout), mock.patch.object(single_worker, 'effective_engine_run', return_value=engine), mock.patch.object(stack_command, 'frozen', return_value=True), mock.patch.object(stack_command, 'executable', return_value=places['command']), mock.patch.object(job_manager, '_utc_clock', return_value=lambda: later), mock.patch.object(intake, 'abandon_attempt', side_effect=recording):
                 with mock.patch('sys.stdout', previewed):
-                    self.assertEqual(stack_command.main(['manager', 'settlement-preview', '--instance', places['instance'], '--job', 'job-a', '--attempt', attempt]), 0)
+                    self.assertEqual(stack_command.main(installed(['manager', 'settlement-preview', '--instance', places['instance'], '--job', 'job-a', '--attempt', attempt])), 0)
                 with mock.patch('sys.stdout', output):
-                    self.assertEqual(stack_command.main(['manager', 'settlement-remove', '--instance', places['instance'], '--job', 'job-a', '--attempt', attempt, '--digest', json.loads(previewed.getvalue())['digest'], '--reason', reason]), 0)
+                    self.assertEqual(stack_command.main(installed(['manager', 'settlement-remove', '--instance', places['instance'], '--job', 'job-a', '--attempt', attempt, '--digest', json.loads(previewed.getvalue())['digest'], '--reason', reason])), 0)
             report = json.loads(output.getvalue())
             self.assertTrue(report['removed'])
             self.assertEqual(report['attempt_id'], attempt)

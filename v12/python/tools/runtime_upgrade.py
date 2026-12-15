@@ -9,7 +9,7 @@ everything else there: stores, Works, Jobs, lines, custody, configuration and
 logs.
 
 WHO RUNS IT. The NEW runtime, from where it was built:
-`<built distro>/baton-v12-stack upgrade-runtime --instance <instance.json>
+`<built distro>/baton-v12-stack instance upgrade-runtime --instance <instance.json>
 --distro <built distro>`. The code that checks the stores and composes the
 deployment is therefore the code that will serve them; a frozen command must
 BE the distro it installs.
@@ -30,7 +30,8 @@ same steps forward and nothing else. Each finished upgrade is appended ONCE
 to `runtime-upgrades.jsonl`, keyed by the intent's `upgrade_id`, so a rerun
 after an interruption between that append and the intent's removal reuses the
 committed record. The retired runtime is KEPT beside the destination, so the
-previous build is still there to read.
+previous build is still there to read. The destination's justfile is
+rewritten in the spelling the new runtime serves (01L S6e).
 """
 from contextlib import nullcontext
 import datetime
@@ -450,6 +451,10 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
         if current["runtime"]["digest"] != new:
             instance.publish(place, dict(current, identity=intent["to"]["identity"],
                                          runtime=dict(intent["to"]["runtime"])))
+        # 01L S6e: THE DEPLOYED JUSTFILE IS REWRITTEN FOR THE RUNTIME NOW
+        # INSTALLED, so `just start` and the rest keep working across the
+        # command rename. Idempotent: a rerun rewrites nothing.
+        bootstrap.rewrite_justfile(places, intent["to"]["identity"], stream)
         # ONCE PER INTENT (review 2026-11-27 [2]): a record already committed
         # for this intent is the completion; only the intent's removal remains.
         journal = Path(places["destination"]) / HISTORY

@@ -40,7 +40,7 @@ The frozen-entry check simulates launcher markers; it does not claim a rebuilt
 PyInstaller artifact or deployment verification.
 
 
-## Renamed commands (01L S6a, S6b)
+## Renamed commands (01L S6a, S6b, S6c, S6e)
 
 Owner ruling 2026-12-15: the CLI moves to the final nouns (Job = J, what code
 calls Work; Run = R, what code calls Job). Old verbs are removed, not aliased.
@@ -72,7 +72,7 @@ Run's closure and the Job closure: a Run that already ended or whose
 cancellation completed keeps its own ending; a Run under owner control
 (take-manual-control, MANUAL or an open host Run) is closed first with the
 rationale as its comment (an open host phase refuses, naming
-`manager finish-host-phase`); a live Run refuses, naming `job cancel` and
+`run finish-host-phase R`); a live Run refuses, naming `job cancel` and
 `job take-manual-control`. Run verbs act on the current Run (an open host
 Run, else the selected Run); `--run R` names another Run of the same Job.
 A MANUAL research container belongs to no Job and closes with
@@ -80,6 +80,21 @@ A MANUAL research container belongs to no Job and closes with
 `manager close-job` refusal names `run close R` for such a Run and
 `job close J` otherwise, and `run close` refuses a Run that has a Job. `job create` requires `--schedule` in this release
 (creation with zero Runs is not installed yet).
+
+S6c moved every Run verb to `run VERB R`: R is the Run's full UUID, the
+first operand after the verb (`run thread read R`, `run start-phase R`,
+`run settle-attempt R --phase P --attempt A`, ...). R is checked against the
+selected instance's Run store and Authority; a Job ID in the R slot refuses,
+naming that Job's current Run. `run settle-stopped` and `run settlement-status`
+take exactly one of R or `--document`; `run recovery-item`, `run recovery-decide`,
+`run credential-recovery-withdraw` and `run review-uncertainty-items` keep
+their existing selectors (`--failure`, `--attempt`, the Run store). Replacement
+is Job-level: `manager replace-run --job J` becomes `job replace-run J
+--expect-run R`. `manager fresh-attempt --prior-job R` keeps every operand and
+its semantics as `run fresh-attempt R`. Owner ruling 2026-12-15: the host verbs
+are `job open-host-run J` and `run add-host-phase|start-host-phase|note-host-phase|finish-host-phase R`,
+and `job withdraw-replacement J --expect-run R` withdraws an unadmitted
+replacement.
 
 `tools/cli_renames.py` is the one table. Dispatch of the new spelling, the
 refusal, the "Renamed: use ..." lines in `--help` and this map are all derived
@@ -139,15 +154,40 @@ operands; only the command line changed.
 | `manager take-manual-control --job X` | `job take-manual-control J` |
 | `manager record-integration --job X` | `job record-integration J` |
 | `manager decline-integration --job X` | `job decline-integration J` |
-
-Designed and held for an owner decision (not applied; the old spelling still
-works): instance lifecycle verbs are invoked by deployed justfiles and
-`release.deploy` through whichever runtime is installed, and
-`instance_maintenance.upgrade` runs the drain verbs on both the old and the new
-runtime.
-
-| Old spelling | Held new spelling |
-| --- | --- |
+| `manager add-phase --job X` | `run add-phase R` |
+| `manager start-phase --job X` | `run start-phase R` |
+| `manager finish-phase --job X` | `run finish-phase R` |
+| `manager settle-attempt --job X` | `run settle-attempt R` |
+| `manager withdraw-start --job X` | `run withdraw-start R` |
+| `manager reassign-worker --job X` | `run reassign-worker R` |
+| `manager design-proposal --job X` | `run design-proposal R` |
+| `manager approve-design --job X` | `run approve-design R` |
+| `manager recover-answered --job X` | `run recover-answered R` |
+| `manager thread read --job X` | `run thread read R` |
+| `manager thread note --job X` | `run thread note R` |
+| `manager thread ruling --job X` | `run thread ruling R` |
+| `manager thread withdraw --job X` | `run thread withdraw R` |
+| `manager thread answer --job X` | `run thread answer R` |
+| `manager thread --job X` | `run thread read R` |
+| `manager credential-recovery-withdraw` | `run credential-recovery-withdraw` |
+| `manager review-uncertainty-items` | `run review-uncertainty-items` |
+| `manager recovery-item` | `run recovery-item` |
+| `manager recovery-decide` | `run recovery-decide` |
+| `manager publication-inspect --job X` | `run publication-inspect R` |
+| `manager publication-decide --job X` | `run publication-decide R` |
+| `manager publication-status --job X` | `run publication-status R` |
+| `manager settlement-preview --job X` | `run settlement-preview R` |
+| `manager settle-stopped --job X` | `run settle-stopped [R]` |
+| `manager settlement-status --job X` | `run settlement-status [R]` |
+| `manager settlement-remove --job X` | `run settlement-remove R` |
+| `manager replace-run --job X` | `job replace-run J` |
+| `manager open-host-run --work X` | `job open-host-run J` |
+| `manager add-host-phase --job X` | `run add-host-phase R` |
+| `manager start-host-phase --job X` | `run start-host-phase R` |
+| `manager note-host-phase --job X` | `run note-host-phase R` |
+| `manager finish-host-phase --job X` | `run finish-host-phase R` |
+| `manager withdraw-replacement --job X` | `job withdraw-replacement J` |
+| `manager fresh-attempt --prior-job X` | `run fresh-attempt R` |
 | `manager drain-admissions` | `scheduler drain` |
 | `manager resume-admissions` | `scheduler resume` |
 | `manager drain-status` | `scheduler drain-status` |
@@ -157,3 +197,12 @@ runtime.
 | `repository` | `instance repository` |
 | `upgrade-runtime` | `instance upgrade-runtime` |
 | `bootstrap` | `instance bootstrap` |
+
+S6e (owner RULINGS 2026-12-15, no lifecycle exception) applied the last nine
+rows above, which were held: the instance lifecycle is `instance VERB` and the admission
+drain is `scheduler drain|resume|drain-status`. A runtime says which spelling
+it serves in its `identity` document (`cli_spelling`), so tooling that drives
+an installed runtime across versions asks it: `instance upgrade-runtime` and
+`just deploy` rewrite the deployed justfile for the runtime they install, and
+a deploy or forward `upgrade` drains, stops and starts each runtime in the
+spelling that runtime serves. No tool tries one spelling and reads a refusal.

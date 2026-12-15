@@ -334,8 +334,8 @@ class AuthorityArchive(JobArchiveCase):
         # settlement selector.
         with mock.patch.object(attempts, 'runtime_recovery_inventory', return_value=[record]), \
                 mock.patch.object(scheduler, 'allocation_of', return_value=dict(stage_id=stage)):
-            with self.assertRaisesRegex(ContractRefusal, 'live or uncertain runtime.*manager settlement-preview --instance INSTANCE --job '
-                                        + self.job + ' --attempt runtime'):
+            with self.assertRaisesRegex(ContractRefusal, 'live or uncertain runtime.*run settlement-preview '
+                                        + self.job + ' --instance INSTANCE --attempt runtime'):
                 self.change(1)
         with mock.patch.object(attempts, 'runtime_recovery_inventory', return_value=[record]):
             with self.assertRaisesRegex(ContractRefusal, 'live or uncertain runtime.*serving scheduler must finish it'):

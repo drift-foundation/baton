@@ -130,7 +130,7 @@ class PackagedCreationCase(connected.ConnectedCreationCase):
         document.pop("state_root", None)
         inputs = os.path.join(self.root, "operator-inputs.json")
         Path(inputs).write_text(json.dumps(document, indent=1, sort_keys=True))
-        done = self.ran("bootstrap", "--inputs", inputs,
+        done = self.ran("instance", "bootstrap", "--inputs", inputs,
                         "--destination", self.state,
                         "--distro", str(self.distro), "--no-repositories")
         self.assertEqual(done.returncode, 0, done.stderr or done.stdout)

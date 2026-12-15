@@ -853,6 +853,60 @@ def _fresh_attempt(taken, clock, stream):
                 submission_id=taken.submission_id, project_uuid=taken.project, source_commit=taken.source_commit), stream)
 
 
+def _fresh_attempt_options(retrying):
+    """The fresh-attempt operands: the old wire's and `run fresh-attempt R`'s alike."""
+    retrying.add_argument("--prior-job", required=True,
+                          help="the retained failed Job this repeats; its "
+                               "submitted specification, limits and scope "
+                               "are carried forward unchanged")
+    retrying.add_argument("--control", required=True,
+                          help="the Worker Manager control store, opened "
+                               "READ-ONLY: a fresh attempt is refused unless "
+                               "this host's own record shows every prior "
+                               "runtime ceased and its resource returned, "
+                               "and unknown refuses rather than proceeds")
+    retrying.add_argument("--authority", required=True,
+                          help="the Authority store whose Work this attempt "
+                               "runs under; the prior Job's Work is reused "
+                               "when it is open, which is what makes the "
+                               "installed workers able to serve it")
+    retrying.add_argument("--instance", required=True,
+                          help="the deployment's state root, whose own "
+                               "bootstrap prepares the additive Job binding "
+                               "and whose selector is asked whether a worker "
+                               "can serve each stage")
+    retrying.add_argument("--route", default=None,
+                          help="the route a Work is created under, used only "
+                               "when the selected Work does not exist yet; "
+                               "omitted, the deployment's own implementation "
+                               "route, and an explicit route no configured "
+                               "implementation worker handles is refused")
+    retrying.add_argument("--job-id", default=None,
+                          help="the fresh Job identity; derived from the "
+                               "prior one when omitted, so no operator or "
+                               "model has to invent a name")
+    retrying.add_argument("--work-id", default=None,
+                          help="the Work this attempt runs under; the prior "
+                               "Job's when omitted")
+    retrying.add_argument("--submission-id", default=None,
+                          help="the submission identity; derived from the "
+                               "fresh Job id when omitted")
+    retrying.add_argument("--project", default=None, help="explicit registered project for an unbound historical root")
+    retrying.add_argument("--source-commit", default=None, help="exact retained source commit")
+
+
+def fresh_attempt_main(argv, *, clock=None, stream=None):
+    """`run fresh-attempt R` (01L S6c): the old `manager fresh-attempt` wire's
+    operands and operation, unchanged; the store triple that preceded the old
+    verb is parsed beside the rest, and R arrives as --prior-job."""
+    parser = command_errors.ArgumentParser(
+        prog="job_manager fresh-attempt", description="Admit a fresh attempt at a Job whose execution failed.")
+    _store_options(parser)
+    _fresh_attempt_options(parser)
+    taken = parser.parse_args(argv)
+    return _fresh_attempt(taken, clock or _utc_clock(), stream if stream is not None else sys.stdout)
+
+
 def _create(taken, clock, stream):
     """W361912 / DESIGN SCH-1a: THE CLI REQUESTS THE OPERATION AND REPORTS IT.
 
@@ -2038,44 +2092,7 @@ def main(argv, *, clock=None, stream=None):
     retrying = commands.add_parser(
         "fresh-attempt",
         help="admit a fresh attempt at a Job whose execution failed")
-    retrying.add_argument("--prior-job", required=True,
-                          help="the retained failed Job this repeats; its "
-                               "submitted specification, limits and scope "
-                               "are carried forward unchanged")
-    retrying.add_argument("--control", required=True,
-                          help="the Worker Manager control store, opened "
-                               "READ-ONLY: a fresh attempt is refused unless "
-                               "this host's own record shows every prior "
-                               "runtime ceased and its resource returned, "
-                               "and unknown refuses rather than proceeds")
-    retrying.add_argument("--authority", required=True,
-                          help="the Authority store whose Work this attempt "
-                               "runs under; the prior Job's Work is reused "
-                               "when it is open, which is what makes the "
-                               "installed workers able to serve it")
-    retrying.add_argument("--instance", required=True,
-                          help="the deployment's state root, whose own "
-                               "bootstrap prepares the additive Job binding "
-                               "and whose selector is asked whether a worker "
-                               "can serve each stage")
-    retrying.add_argument("--route", default=None,
-                          help="the route a Work is created under, used only "
-                               "when the selected Work does not exist yet; "
-                               "omitted, the deployment's own implementation "
-                               "route, and an explicit route no configured "
-                               "implementation worker handles is refused")
-    retrying.add_argument("--job-id", default=None,
-                          help="the fresh Job identity; derived from the "
-                               "prior one when omitted, so no operator or "
-                               "model has to invent a name")
-    retrying.add_argument("--work-id", default=None,
-                          help="the Work this attempt runs under; the prior "
-                               "Job's when omitted")
-    retrying.add_argument("--submission-id", default=None,
-                          help="the submission identity; derived from the "
-                               "fresh Job id when omitted")
-    retrying.add_argument("--project", default=None, help="explicit registered project for an unbound historical root")
-    retrying.add_argument("--source-commit", default=None, help="exact retained source commit")
+    _fresh_attempt_options(retrying)
     retrying.set_defaults(run=_fresh_attempt)
 
     # W361912 / DESIGN SCH-1a: ORDINARY CREATION, AND NOTE WHAT IS ABSENT.

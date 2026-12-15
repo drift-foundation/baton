@@ -499,7 +499,7 @@ class SharedJobDisplay(unittest.TestCase):
         row = self.view(document)
         self.assertEqual(row['run_word'], 'DECISION')
         self.assertEqual([action['choice'] for action in row['next_actions']], ['answer', 'success', 'failed'])
-        self.assertIn('start-phase --instance <instance> --job job-a --phase implementation --operation <uuid> --body <answer>', row['next_actions'][0]['command'])
+        self.assertIn('run start-phase job-a --instance <instance> --phase implementation --operation <uuid> --body <answer>', row['next_actions'][0]['command'])
         self.assertNotIn('fresh-attempt', json.dumps(row))
 
     def test_pending_cancellation_and_ready_are_separate_from_job_closure(self):
@@ -531,10 +531,10 @@ class SharedJobDisplay(unittest.TestCase):
             with self.subTest(execution=execution, cleanup=cleanup):
                 stage['runtime'].update(execution_runtime=execution, cleanup=cleanup)
                 command = self.view(document)['next_actions'][1]['command']
-                self.assertEqual(command.startswith('manager settle-attempt '), pending)
+                self.assertEqual(command.startswith('run settle-attempt '), pending)
         stage['runtime'].update(execution_runtime='destroyed', cleanup='retained')
         stage['allocation']['allocation_state'] = 'reserved'
-        self.assertTrue(self.view(document)['next_actions'][1]['command'].startswith('manager settle-attempt '))
+        self.assertTrue(self.view(document)['next_actions'][1]['command'].startswith('run settle-attempt '))
 
 
 class DecisionCommandAdmission(unittest.TestCase):
@@ -617,7 +617,7 @@ class DecisionCommandAdmission(unittest.TestCase):
         self.assertEqual([one['choice'] for one in row['next_actions']], ['answer', 'success', 'failed'])
         commands = row['next_actions'][1]['command'].split('; ')
         self.assertEqual(len(commands), 2)
-        self.assertTrue(commands[0].startswith('manager settle-attempt '))
+        self.assertTrue(commands[0].startswith('run settle-attempt '))
         self.assertTrue(row['next_actions'][0]['command'].startswith(commands[0]))
         # Admission evidence, not a defect: custody must be settled first.
         with self.assertRaisesRegex(ContractRefusal, 'mark-done requires settled runtime and cleanup'):
@@ -792,7 +792,7 @@ class DecisionCommandAdmission(unittest.TestCase):
         sealed = frozen_output_of(self.case.control, attempt)
         row = self.view()
         [action] = row['next_actions']
-        self.assertTrue(action['command'].startswith('manager settlement-preview '))
+        self.assertTrue(action['command'].startswith('run settlement-preview '))
         self.assertNotIn('blocked_dependency', action)
         self.assertIn('settlement removal', action['reason'])
         with mock.patch.object(single_worker, 'effective_engine_run', return_value=self.case.engine):
@@ -948,7 +948,7 @@ class DecisionCommandAdmission(unittest.TestCase):
         with mock.patch.object(type(self.case.engine), '__call__', observed):
             with self.assertRaises(ContractRefusal) as refused:
                 self.command(action['command'])
-        self.assertIn('manager cancel-job' if axis == 'running' else 'manager settlement-preview', refused.exception.message)
+        self.assertIn('job cancel' if axis == 'running' else 'run settlement-preview', refused.exception.message)
         self.assertEqual(scheduler.allocation_of(self.case.job, attempt)['allocation_state'], before)
         self.assertEqual({k: attempts.attempt_runtime_of(self.case.control, attempt)[k] for k in ('execution_runtime', 'cleanup')}, axes)
         self.assertIsNone(ending.settlement_of(self.case.job, 'job-a/review', 1))
@@ -969,8 +969,8 @@ class DecisionCommandAdmission(unittest.TestCase):
         self.case.ops.close()
         message = json.dumps(report['spoken'])
         self.assertIn('does not prove positive absence', message)
-        self.assertIn('manager settlement-preview --instance <instance> --job <job> --attempt ' + attempt, message)
-        self.assertIn('manager settle-attempt --instance <instance> --job <job> --phase review --attempt ' + attempt, message)
+        self.assertIn('run settlement-preview <run> --instance <instance> --attempt ' + attempt, message)
+        self.assertIn('run settle-attempt <run> --instance <instance> --phase review --attempt ' + attempt, message)
 
     def test_03Z_a_running_runtime_still_refuses(self):
         self.live_axis_refuses('running')
@@ -1042,7 +1042,7 @@ class DecisionCommandAdmission(unittest.TestCase):
         # 030: one action, answer-resume or cancel; no duplicate cancel row.
         [action] = row['next_actions']
         resume, cancel = action['command'].split('; ')
-        self.assertTrue(resume.startswith('manager start-phase '), row)
+        self.assertTrue(resume.startswith('run start-phase '), row)
         self.assertTrue(cancel.startswith('job cancel '), row)  # 01L S6b: the Job verb, run as shown below
         self.assertIn('preparation failure', json.dumps(row['causes']))
         self.command(cancel.replace('<reason>', '<text>'))
@@ -1070,7 +1070,7 @@ class DecisionCommandAdmission(unittest.TestCase):
             self.command(action['command'])
             with mock.patch.object(single_worker, 'effective_engine_run', return_value=self.case.engine):
                 with self.assertRaisesRegex(ContractRefusal, 'exact validated faulted file exchange'):
-                    self.command('manager settlement-preview --instance <instance> --job job-a --attempt ' + attempt)
+                    self.command('run settlement-preview job-a --instance <instance> --attempt ' + attempt)
         self.assertEqual(scheduler.allocation_of(self.case.job, attempt)['allocation_state'], 'recovery-required')
 
     def runtime_loss(self, unavailable):

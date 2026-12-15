@@ -63,7 +63,7 @@ class OwnerCommentedClosure(unittest.TestCase):
         self.take()
         self.command('start-host-phase', '--phase', 'review', '--statement', 'Review the retained candidate on the host')
         self.assertEqual(job_observation.job_view(self.status(), self.status()['jobs'][0])['headline'], 'FAILED')
-        with self.assertRaisesRegex(ContractRefusal, 'host phase review of Run ' + JOB + ' is still open.*manager finish-host-phase'):
+        with self.assertRaisesRegex(ContractRefusal, 'host phase review of Run ' + JOB + ' is still open.*run finish-host-phase ' + JOB):
             self.close()
         self.assertIsNone(owner_closure.receipt_in(self.c.job._connection, JOB))
         self.command('finish-host-phase', '--phase', 'review', '--outcome', 'success', '--evidence', 'review-2026-12-14.md',
@@ -242,7 +242,7 @@ class OwnerCommentedClosure(unittest.TestCase):
         code, out, err = self.job(*close)
         self.assertNotEqual(code, 0)
         self.assertIn('host phase implementation of Run ' + run + ' is still open', err)
-        self.assertIn('manager finish-host-phase', err)
+        self.assertIn('run finish-host-phase', err)
         with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
             self.assertEqual(authority.project_work(work)['status'], 'open')
         self.manager('finish-host-phase', '--job', run, '--phase', 'implementation', '--outcome', 'abandoned',
@@ -271,7 +271,7 @@ class OwnerCommentedClosure(unittest.TestCase):
         for verb in (['cancel', '--reason', 'stop'], ['mark-done', '--request', str(uuid.uuid4()), '--reason', 'done']):
             code, out, err = self.job(verb[0], c.work, '--instance', c.places['instance'], *verb[1:])
             self.assertEqual((code, out), (2, ''), err)
-            for text in ('Run ' + host + " is Job", 'host Run', 'manager finish-host-phase', '--job ' + host,
+            for text in ('Run ' + host + " is Job", 'host Run', 'run finish-host-phase ' + host,
                          'job close ' + self.display(), '--run ' + JOB):
                 self.assertIn(text, err)
         self.assertIsNone(cancellation.requests_of(c.job).get(JOB))

@@ -423,8 +423,9 @@ def publisher_argv(root):
     # running the recipes rather than by reading them: argparse refused the
     # reversed order, the publisher exited at once, and `status` correctly
     # reported it stale while the manager ran. `stack_command` appends the verb
-    # for this reason, so only the root is named here.
-    return _child("publish", ["--root", str(root)])
+    # for this reason, so only the root is named here. 01L S6e: the
+    # publisher is `instance publish`, the child of the same runtime.
+    return _child("instance", ["publish", "--root", str(root)])
 
 
 def _log_tail(root, name, lines=12):

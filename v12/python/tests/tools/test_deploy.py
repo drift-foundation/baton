@@ -41,7 +41,9 @@ class DeployFixture(release_fixture.Fixture):
                               environ=self.environ)
 
     def verbs(self):
-        return [next(a for a in c[1:] if not a.startswith("-") and not a.startswith("/"))
+        # The verb, under its noun when the runtime serves 01L S6e spellings.
+        return [next(a for a in c[1:] if not a.startswith("-") and not a.startswith("/")
+                     and a not in ("instance", "scheduler"))
                 for c in self.run.calls if c[0] != "git"]
 
     def refused(self, place, target):
@@ -58,7 +60,8 @@ class ADeployReplacesTheRuntime(DeployFixture):
         place = self.instance()
         self.run.calls.clear()
         self.assertEqual(self.deploy(place, VERSION), 0)
-        self.assertEqual(self.verbs(), ["status", "stop", "upgrade-runtime", "start", "identity"])
+        # The coming runtime is asked what it serves before anything stops.
+        self.assertEqual(self.verbs(), ["status", "identity", "stop", "upgrade-runtime", "start", "identity"])
         upgrade = [c for c in self.run.calls if "upgrade-runtime" in c][0]
         # Run FROM the unpacked runtime, which is then removed.
         self.assertEqual(upgrade[0], upgrade[upgrade.index("--distro") + 1] + "/" + release.COMMAND)
@@ -176,7 +179,10 @@ class AFailedStepNamesTheWayOn(DeployFixture):
         self.run.calls.clear()
         with self.assertRaises(release.ReleaseRefusal) as refused:
             self.deploy(place, VERSION)
-        self.assertEqual(self.verbs(), ["status", "stop", "upgrade-runtime", "start"])
+        self.assertEqual(self.verbs(), ["status", "identity", "stop", "upgrade-runtime", "start"])
+        # The restart addresses the runtime still installed, in its own spelling.
+        self.assertEqual(self.run.spoken[-1], ("start", False))
+        self.assertEqual(self.run.calls[-1][1], "start")
         self.assertIn("the installed runtime was started again", str(refused.exception))
         self.assertEqual(instance.read(place)["runtime"], before)
 
@@ -194,6 +200,48 @@ class AFailedStepNamesTheWayOn(DeployFixture):
         with self.assertRaises(release.ReleaseRefusal) as refused:
             release.deploy(str(place), VERSION, base=self.base, stream=self.stream, run=lying, environ=self.environ)
         self.assertIn("roll back: just deploy " + str(place.parent) + " <previous version>", str(refused.exception))
+
+
+class EachRuntimeInItsOwnSpelling(DeployFixture):
+    """01L S6e, owner RULINGS 2026-12-15: `just deploy` addresses the runtime
+    it stops and the one it installs each in the spelling that runtime serves,
+    detected from the runtime's identity (never by trying one and reading a
+    refusal), and rewrites the deployed justfile for the runtime installed."""
+
+    def test_an_rc1_shaped_instance_deploys_to_the_new_runtime_and_its_justfile_follows(self):
+        from tools import bootstrap
+        place = self.instance()
+        places = instance.layout(str(place.parent))
+        old = bootstrap.deployed_justfile(places, instance.read(place)["identity"])
+        Path(places["justfile"]).write_text(old)
+        self.assertIn('" start --instance', old)
+        self.run.calls.clear()
+        self.assertEqual(self.deploy(place, VERSION), 0)
+        lifecycle = [c[1:3] for c in self.run.calls if c[0] != "git" and "identity" not in c and "status" not in c]
+        self.assertEqual(lifecycle, [["stop", "--instance"], ["instance", "upgrade-runtime"], ["instance", "start"]])
+        self.assertEqual([one for one in self.run.spoken if one[0] in ("stop", "upgrade-runtime", "start")],
+                         [("stop", False), ("upgrade-runtime", True), ("start", True)])
+        text = Path(places["justfile"]).read_text()
+        self.assertEqual(text, bootstrap.deployed_justfile(places))
+        for verb in ("start", "stop", "repository"):
+            self.assertIn('" instance ' + verb + ' --instance', text)
+        self.assertEqual(instance.read(place)["identity"]["cli_spelling"], 2)
+        # A second deploy of a newer runtime stops it in the new spelling too.
+        self.run.calls.clear()
+        self.run.spoken.clear()
+        self.assertEqual(self.deploy(place, self.staged.name), 0)
+        self.assertEqual([one for one in self.run.spoken if one[0] in ("stop", "upgrade-runtime", "start")],
+                         [("stop", True), ("upgrade-runtime", True), ("start", True)])
+
+    def test_the_drain_named_for_executing_work_is_the_installed_runtime_s(self):
+        place = self.instance()
+        self.assertEqual(self.deploy(place, VERSION), 0)
+        self.run.calls.clear()
+        self.run.status = {"canonical": True, "jobs": [{"job_id": "job-a", "stages": [
+            {"stage_id": "job-a/implementation", "state": "running", "runtime": {"execution_runtime": "running"}}]}]}
+        said = self.refused(place, self.staged.name)
+        self.assertIn("scheduler drain --instance " + str(place), said)
+        self.assertNotIn("manager drain-admissions", said)
 
 
 class TheChannel(DeployFixture):

@@ -37,14 +37,14 @@ STEPS = dict(
     status="baton-v12-stack status --instance INSTANCE",
     view="baton-v12-stack job status {job} --instance INSTANCE",
     mark_done="baton-v12-stack job mark-done {job} --run {run} --instance INSTANCE --operation-id NEW_UUID --reason REASON",
-    replace="baton-v12-stack manager replace-run --instance INSTANCE --job {job} --expect-run {run} --request-id NEW_UUID --reason TEXT",
+    replace="baton-v12-stack job replace-run {job} --instance INSTANCE --expect-run {run} --request-id NEW_UUID --reason TEXT",
     close="baton-v12-stack job close {job} --instance INSTANCE --participant OWNER --operation-id NEW_UUID --outcome {outcome} --rationale TEXT",
     elsewhere="baton-v12-stack job satisfied-elsewhere --help",
-    withdraw_replacement="baton-v12-stack manager withdraw-replacement --instance INSTANCE --job {job} --expect-run {run} --reason REASON",
-    withdraw_start="baton-v12-stack manager withdraw-start --instance INSTANCE --job {run} --start-operation START --operation NEW_UUID --reason REASON",
+    withdraw_replacement="baton-v12-stack job withdraw-replacement {job} --instance INSTANCE --expect-run {run} --reason REASON",
+    withdraw_start="baton-v12-stack run withdraw-start {run} --instance INSTANCE --start-operation START --operation NEW_UUID --reason REASON",
     cancel="baton-v12-stack job cancel {job} --run {run} --instance INSTANCE --reason REASON",
     cancel_status="baton-v12-stack job cancel-status {job} --run {run} --instance INSTANCE",
-    removal="baton-v12-stack manager settlement-preview --instance INSTANCE --job {run} --attempt {attempt}",
+    removal="baton-v12-stack run settlement-preview {run} --instance INSTANCE --attempt {attempt}",
 )
 
 
@@ -264,7 +264,7 @@ def _archive_safety(store, control, work_id, runs, integration_account):
     scheduled = 'the serving scheduler must finish it (' + step('status') + ' shows it)'
     def removal(attempt, run=None):
         # The attempt's own removal (02U): the preview is read-only and, with
-        # the manager stopped, prints the `manager settlement-remove` that
+        # the manager stopped, prints the `run settlement-remove R` that
         # settles the runtime, its allocation and any review custody.
         if run is None:
             allocation = scheduler.allocation_of(store, attempt)

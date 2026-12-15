@@ -121,6 +121,8 @@ class Runner:
     def __init__(self, test):
         self.test = test
         self.calls = []
+        # (verb, whether the addressed runtime serves the new spelling)
+        self.spoken = []
         self.fail = {}
         self.status = {"schema": "baton.v12.job-status/9", "canonical": True, "jobs": []}
         # How the stubbed `just test-all` run turns out.
@@ -133,6 +135,19 @@ class Runner:
         if argv[0] == "git":
             return release._run(argv, cwd=cwd, env=dict(os.environ, **GIT_ENV), log=log)
         verb = next((a for a in argv[1:] if not a.startswith("-") and not a.startswith("/")), "")
+        # 01L S6e: A RUNTIME SERVES ONE SPELLING. A runtime this fixture built
+        # (it carries release.json) serves the new nouns; an installed
+        # stand-in without one is rc.1-shaped and serves the old verbs. A
+        # command in the other spelling is refused, as the real router does.
+        new = release_label.read(Path(argv[0]).parent) is not None if argv[0] not in ("git", "just", "docker") else None
+        if verb in ("instance", "scheduler"):
+            if not new:
+                return subprocess.CompletedProcess(argv, 2, "", "refused: no subcommand named " + repr(verb) + "\n")
+            verb = argv[argv.index(verb) + 1]
+        elif new and verb in ("start", "stop", "upgrade-runtime"):
+            return subprocess.CompletedProcess(argv, 2, "", "refused: renamed: `" + verb + "` is now `instance "
+                                               + verb + "`\n")
+        self.spoken.append((verb, bool(new)))
         if argv[0] == "just" and "test-all" in argv:
             self.test_runs += 1
             write_test_all(Path(argv[-1]), git(Path(argv[2]).parent.parent, "rev-parse", "HEAD"), **self.suite)
@@ -151,8 +166,11 @@ class Runner:
         if verb == "identity":
             label = release_label.read(Path(argv[0]).parent)
             commit = (label or {}).get("commit") or getattr(self.test, "commit", None)
-            return self.ok(json.dumps({"frozen": True, "version": "12.0.0", "release": release_label.stated(label),
-                                       "build_stamp": {"commit": commit, "dirty": False}}))
+            said = {"frozen": True, "version": "12.0.0", "release": release_label.stated(label),
+                    "build_stamp": {"commit": commit, "dirty": False}}
+            if new:
+                said["cli_spelling"] = 2
+            return self.ok(json.dumps(said))
         if verb == "status":
             return self.ok(json.dumps(self.status))
         if verb in ("stop", "start"):
@@ -163,7 +181,7 @@ class Runner:
             label = release_label.read(distro)
 
             def said(command, runtime, where):
-                return {"frozen": True, "release": release_label.stated(label),
+                return {"frozen": True, "release": release_label.stated(label), "cli_spelling": 2,
                         "build_stamp": {"commit": label["commit"], "dirty": False}}
             stream = io.StringIO()
             runtime_upgrade.upgrade(place, distro, stream=stream, reader=lambda _s: self.status, identity_of=said)

@@ -107,8 +107,8 @@ def _recovery_required(operands):
     # 02U: name the supported owner recovery, derived from the same operands.
     return (f"settlement cannot discharge a recovery-required allocation (runtime state is "
             f"UNCERTAIN: check the host); with the manager "
-            f"stopped, run manager settlement-preview --job {operands['job_id']} --attempt "
-            f"{operands['attempt_id']}, then manager settlement-remove with the previewed "
+            f"stopped, run `run settlement-preview {operands['job_id']} --attempt "
+            f"{operands['attempt_id']}`, then `run settlement-remove {operands['job_id']}` with the previewed "
             f"--digest and a --reason, then retry this settlement")
 
 

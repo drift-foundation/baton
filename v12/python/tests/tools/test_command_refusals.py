@@ -82,7 +82,7 @@ def handler_parser(row):
     A handler that keeps its verb as a subcommand is descended into, so the
     tree starts at the new leaf rather than at the owning module's root."""
     from tools import cli_renames
-    if row.new[0] == 'job':
+    if row.new[0] in ('job', 'run'):
         from tools import job_command
         return job_command.owning_parser(row)
     parsers = _captured(lambda: cli_renames.call(row, []))
@@ -115,7 +115,7 @@ def inventory():
             if name == 'stack' and path[0] in ('run-store', 'authority-store'):
                 argv = ['admin'] + path
             moved = cli_renames.match(argv)
-            if moved and moved[0].new[0] == 'job':
+            if moved and moved[0].new[0] in ('job', 'run'):
                 # A Job verb's leaf is its new words; J and the owning
                 # parser's operands are supplied per invocation.
                 argv = list(moved[0].new) + (extra + (['--mode', 'manual'] if '--mode' in argv else [])
@@ -225,7 +225,7 @@ class InstalledErrors(CommandAssertions, unittest.TestCase):
                 handler = mock.Mock(side_effect=SystemExit(code)) if exception else mock.Mock(return_value=code)
                 with mock.patch.dict(stack_command.COMMANDS, {'identity': handler}):
                     self.assertEqual(self.invoke(['identity']), (code, '', ''))
-        for argv in ([], ['--help'], ['--version'], ['manager', '--help'], ['manager', 'thread', '--help']):
+        for argv in ([], ['--help'], ['--version'], ['manager', '--help'], ['run', 'thread', '--help']):
             code, out, err = self.invoke(argv)
             self.assertEqual(code, 0, (argv, err))
             self.assertTrue(out)
@@ -234,10 +234,10 @@ class InstalledErrors(CommandAssertions, unittest.TestCase):
     def test_existing_caught_refusals_move_to_stderr(self):
         from tools import instance
         cases = [
-            (['bootstrap', '--inputs', '/missing/refusal-input'], None),
-            (['repository'], None),
+            (['instance', 'bootstrap', '--inputs', '/missing/refusal-input'], None),
+            (['instance', 'repository'], None),
             (['view', '--status', '/missing/status', '--artifact', 'x'], None),
-            (['manager', 'drain-status', '--instance', '/missing/instance'], None),
+            (['scheduler', 'drain-status', '--instance', '/missing/instance'], None),
             (['admin', 'writer-preflight', '--configuration', '/missing/config'], None),
             (['attempt', 'diagnostics', '/missing/status'], None),
             (['instance', 'prepare-stop', '--instance', '/missing/instance', '--operation-id', 'op'], None),
@@ -252,7 +252,31 @@ class InstalledErrors(CommandAssertions, unittest.TestCase):
 
     def test_unknown_command(self):
         self.refused(self.invoke(['not-a-command']))
-        self.refused(self.invoke(['scheduler', 'not-a-verb']), 'serves serve')
+        self.refused(self.invoke(['scheduler', 'not-a-verb']), 'serves drain, drain-status, resume, serve')
+
+    def test_01L_S6c_settlement_document_verbs_take_exactly_one_of_r_or_document(self):
+        run = '11111111-1111-4111-8111-111111111111'
+        for verb in ('settle-stopped', 'settlement-status'):
+            with self.subTest(verb=verb):
+                said = 'baton-v12-stack run ' + verb
+                self.refused(self.invoke(['run', verb, '--instance', '/missing/i.json']),
+                             '`' + said + '` takes exactly one of R (the Run) or --document (the retained settlement request), '
+                             'and was given neither: use `' + said + ' R --instance <instance.json> ...` or `'
+                             + said + ' --instance <instance.json> --document <request.json>`')
+                self.refused(self.invoke(['run', verb, run, '--instance', '/missing/i.json', '--document', 'request.json']),
+                             '`' + said + '` takes exactly one of R (the Run) or --document (the retained settlement request), not both')
+
+    def test_01L_S6c_fresh_attempt_keeps_every_operand_under_run_fresh_attempt(self):
+        """`manager fresh-attempt` is not `job replace-run`: its caller-chosen
+        identities, --project and --source-commit and its store triple all
+        carry to `run fresh-attempt R`, R being the prior Run."""
+        run = '11111111-1111-4111-8111-111111111111'
+        operands = ['--control', 'c', '--authority', 'a', '--instance', '/st', '--route', 'r', '--job-id', 'n',
+                    '--work-id', 'W7', '--submission-id', 's', '--project', 'P', '--source-commit', 'f' * 40]
+        self.refused(self.invoke(['manager', '--store', '/s', '--incarnation', 'i', '--authority-uuid', 'u',
+                                  'fresh-attempt', '--prior-job', run, *operands]),
+                     'is now `run fresh-attempt R`; use `baton-v12-stack run fresh-attempt ' + run
+                     + ' --store /s --incarnation i --authority-uuid u ' + ' '.join(operands) + '`')
 
     def test_every_old_spelling_is_refused_naming_the_exact_new_one(self):
         """01L S6a, owner 2026-12-15: no aliases and no dead ends."""
@@ -260,19 +284,32 @@ class InstalledErrors(CommandAssertions, unittest.TestCase):
         run = '11111111-1111-4111-8111-111111111111'
         for row in cli_renames.RENAMES:
             common = ['--instance', '/missing/i.json', '--operation-id', 'op-1']
-            old = list(row.old) + ([row.flag, '0AB' if row.flag == '--work' else run] if row.flag else []) + common
+            job_valued = row.flag == '--work' or row.slot == 'work'
+            old = list(row.old) + ([row.flag, '0AB' if job_valued else run] if row.flag else []) + common
             # S6b: J follows the verb; an old --job R is never reused as J (the
             # instance is missing, so the refusal names the Job of that Run).
             # A Run-acting verb keeps naming that Run as `--run R` (J alone is
             # J's current Run); `job close` closes the whole Job.
-            item = {'--work': ['0AB'], '--job': ['<Job-of-Run-' + run + '>'] + (['--run', run] if row.slot == 'run' else []), None: []}[row.flag]
+            # S6c: a Run verb takes that R first.
+            if row.flag is None:
+                item = []
+            elif job_valued:
+                item = ['0AB']
+            elif row.slot in ('R', 'R?'):
+                item = [run]
+            else:
+                item = ['<Job-of-Run-' + run + '>'] + (['--run', run] if row.slot == 'run' else [])
             adds = [word for before, after in row.say if before == '+' for word in after]
             new = list(row.new) + item + common + adds
+            if row.old == ('manager', 'close-job'):
+                # A Job-owned Run closes with its Job: `job close J`'s own operands, not the old ones.
+                new = ['job', 'close', '<J>', '--instance', '/missing/i.json', '--participant', '<owner-participant>',
+                       '--operation-id', '<new-uuid>', '--outcome', '<outcome>', '--rationale', '<text>']
             with self.subTest(old=row.old):
                 self.refused(self.invoke(old), 'use `' + cli_renames.spelled(new) + '`')
                 code, out, err = self.invoke(old + ['--help'])
                 self.assertEqual(code, 2, (row.old, out, err))
-                self.assertIn('is now `' + ' '.join(row.new) + (' J' if row.slot else '') + '`', err)
+                self.assertIn('is now `' + ' '.join(row.new) + cli_renames._item(row) + '`', err)
                 code, out, err = self.invoke(list(row.new) + ['--help'])
                 self.assertEqual((code, err), (0, ''), row.new)
         # Operands keep their order, and a verb after the manager's store
@@ -313,15 +350,29 @@ class InstalledErrors(CommandAssertions, unittest.TestCase):
                                        lookup=lambda rest, item: job)
         self.assertNotIn('--run', new)
 
-    def test_held_renames_are_not_applied(self):
+    def test_01L_S6e_lifecycle_and_drain_verbs_are_renamed_and_served(self):
+        # Owner RULINGS 2026-12-15: no lifecycle exception; nothing is held.
         from tools import cli_renames
-        for row in cli_renames.HELD:
-            with self.subTest(old=row.old):
-                self.assertIsNone(cli_renames.match(list(row.old) + ['--instance', '/missing/i.json']))
-        # The drain trio keeps its spelling until the owner selects; it still works.
-        code, out, err = self.invoke(['manager', 'drain-status', '--instance', '/missing/instance'])
+        self.assertEqual(cli_renames.HELD, ())
+        moved = {('start',): 'instance start', ('stop',): 'instance stop', ('publish',): 'instance publish',
+                 ('repository',): 'instance repository', ('upgrade-runtime',): 'instance upgrade-runtime',
+                 ('bootstrap',): 'instance bootstrap', ('manager', 'drain-admissions'): 'scheduler drain',
+                 ('manager', 'resume-admissions'): 'scheduler resume', ('manager', 'drain-status'): 'scheduler drain-status'}
+        for old, new in moved.items():
+            with self.subTest(old=old):
+                self.assertNotIn(old[0], stack_command.COMMANDS if len(old) == 1 else ())
+                self.refused(self.invoke([*old, '--instance', '/missing/i.json']),
+                             'renamed: `' + ' '.join(old) + '` is now `' + new + '`; use `baton-v12-stack ' + new
+                             + ' --instance /missing/i.json`')
+        # The new spellings reach their owners.
+        code, out, err = self.invoke(['scheduler', 'drain-status', '--instance', '/missing/instance'])
         self.assertNotIn('renamed', err)
         self.refused((code, out, err), 'there is no instance at')
+        for verb in ('start', 'stop', 'publish', 'repository', 'upgrade-runtime'):
+            with self.subTest(verb=verb):
+                code, out, err = self.invoke(['instance', verb, '--instance', '/missing/instance'])
+                self.assertEqual(code, 2, err)
+                self.assertNotIn('renamed', err)
 
     def test_help_and_map_come_from_the_one_table(self):
         from tools import cli_renames
@@ -358,7 +409,7 @@ from tools import job_manager
 from baton_v12.contracts import ContractRefusal
 sys.frozen = True
 sys._MEIPASS = '/unused/frozen-resources'
-sys.argv = ['baton-v12-stack', 'manager', 'settle-stopped']
+sys.argv = ['baton-v12-stack', 'manager', 'status']
 with mock.patch.object(job_manager, 'main', side_effect=ContractRefusal('refused', 'precondition', 'held manager lock')):
     runpy.run_module('tools.stack_command', run_name='__main__')
 """
@@ -374,7 +425,7 @@ with mock.patch.object(job_manager, 'main', side_effect=ContractRefusal('refused
         for verb, module, function, extra in (
             ('start-phase', owner_phase_start, 'start', []),
             ('settle-attempt', owner_settlement, 'settle', ['--attempt', 'attempt-a'])):
-            argv = ['manager', verb, '--instance', fixture.places['instance'], '--job', 'job-a', '--phase', 'implementation', '--operation', 'stable-operation', *extra]
+            argv = ['run', verb, 'job-a', '--instance', fixture.places['instance'], '--phase', 'implementation', '--operation', 'stable-operation', *extra]
             with self.subTest(verb=verb), mock.patch.object(module, function, side_effect=refusal('precondition held')) as owner:
                 self.refused(self.invoke(argv), 'precondition held')
                 owner.assert_called_once()
@@ -393,7 +444,7 @@ with mock.patch.object(job_manager, 'main', side_effect=ContractRefusal('refused
             for verb, module, function, extra in (
                 ('start-phase', owner_phase_start, 'start', []),
                 ('settle-attempt', owner_settlement, 'settle', ['--attempt', 'attempt-a'])):
-                argv = ['manager', verb, '--instance', selector, '--job', 'job-a', '--phase', 'implementation', '--operation', 'stable-operation', *extra]
+                argv = ['run', verb, 'job-a', '--instance', selector, '--phase', 'implementation', '--operation', 'stable-operation', *extra]
                 with self.subTest(verb=verb), mock.patch.object(module, function) as owner:
                     self.refused(self.invoke(argv), 'there is no instance at ' + selector)
                     owner.assert_not_called()
@@ -414,7 +465,7 @@ class RealOwnerRefusals(CommandAssertions, unittest.TestCase):
         request = fixture.preview()['request']
         path = Path(fixture.root, 'command-refusal-request.json')
         path.write_text(json.dumps(request))
-        argv = ['manager', 'settle-stopped', '--instance', fixture.places['instance'], '--document', str(path)]
+        argv = ['run', 'settle-stopped', '--instance', fixture.places['instance'], '--document', str(path)]
         guard = workspaces.hold_manager_instance(fixture.control, fixture.storage)
         try:
             # A separate process must contend with the real flock, not borrow
@@ -436,7 +487,7 @@ class RealOwnerRefusals(CommandAssertions, unittest.TestCase):
         fixture = self.fixture(fixtures.MainConversation('test_case_1_legacy_main_and_stable_identity'))
         held = fixture.yielded()
         places = fixture.install_stopped()
-        argv = ['manager', 'thread', 'answer', '--instance', places['instance'], '--job', 'job-a',
+        argv = ['run', 'thread', 'answer', 'job-a', '--instance', places['instance'],
                 '--request', held['message']['message_id'], '--phase', 'job-a/implementation',
                 '--checkpoint', held['checkpoint_id'], '--body', 'owner answer']
         done = subprocess.run([sys.executable, '-B', '-m', 'tools.stack_command', *argv], capture_output=True, text=True, timeout=30)

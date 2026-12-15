@@ -378,10 +378,18 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
                 _publish(journal, record)
             old_command = document["command"]
             common = ["--instance", str(place)]
+            from tools import cli_renames
+
+            # 01L S6e: THE OLD AND THE NEW RUNTIME EACH IN ITS OWN SPELLING,
+            # read from the identity the selector records for exactly the
+            # runtime bytes it names (`instance.verify` binds them) -- never by
+            # trying one spelling and swallowing its refusal.
+            def spoken(selected, operands):
+                return cli_renames.spoken_by(selected["identity"], operands)
             if record["phase"] == "drain":
-                drain = json.loads(command(old_command, ["manager", "drain-status", *common]))
+                drain = json.loads(command(old_command, spoken(document, ["manager", "drain-status", *common])))
                 if drain["drain"]["open"] is None:
-                    command(old_command, ["manager", "drain-admissions", *common, "--operation-id", record["operation_id"], "--reason", "forward runtime upgrade"])
+                    command(old_command, spoken(document, ["manager", "drain-admissions", *common, "--operation-id", record["operation_id"], "--reason", "forward runtime upgrade"]))
                 advance("wait")
             if record["phase"] == "wait":
                 deadline = monotonic() + wait_seconds
@@ -394,7 +402,7 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
                     sleep(min(1, max(0, deadline - monotonic())))
                 advance("stop")
             if record["phase"] == "stop":
-                command(old_command, ["stop", *common])
+                command(old_command, spoken(document, ["stop", *common]))
                 status = json.loads(command(old_command, ["status", *common, "--json", "--archive", "all"]))
                 _require(not runtime_upgrade.unresolved(status), "attempts remain unresolved after stop")
                 status_file = Path(document["destination"]) / "upgrade-settled-status.json"
@@ -447,20 +455,23 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
                 runtime_upgrade.upgrade(place, distro, stream=stream, worker_images=selected_images, prior_reader=prior_reader)
                 advance("start")
             if record["phase"] == "start":
-                command(instance.read(place)["command"], ["start", *common])
+                installed = instance.read(place)
+                command(installed["command"], spoken(installed, ["start", *common]))
                 advance("verify")
             if record["phase"] in ("verify", "complete"):
                 installed = instance.read(place)
                 instance.verify(installed)
                 _require(installed["runtime"]["digest"] == target["digest"], "installed identity does not match the selected distro")
                 _require(_ids(paths) == record["identities"], "Job/Work/Run identity sets or counts changed; investigate concurrent creation before retrying upgrade")
-                drain = json.loads(command(installed["command"], ["manager", "drain-status", *common]))
-                _require(drain["drain"]["open"] is not None, "admissions were resumed during upgrade; run manager drain-admissions with a new operation ID before retrying")
+                drain = json.loads(command(installed["command"], spoken(installed, ["manager", "drain-status", *common])))
+                _require(drain["drain"]["open"] is not None, "admissions were resumed during upgrade; run "
+                         + shlex.join([installed["command"], *spoken(installed, ["manager", "drain-admissions", *common])])
+                         + " --operation-id NEW-ID --reason REASON before retrying")
                 record["identity"] = installed["identity"]
                 advance("complete")
                 print("upgrade complete; identity " + json.dumps(installed["identity"], sort_keys=True) + "; admissions remain drained", file=stream)
-                print("Next: " + shlex.join([installed["command"], "manager", "resume-admissions", *common,
-                                            "--epoch", str(drain["drain"]["open"]["epoch"]), "--operation-id", "OWNER-NEW-ID"]), file=stream)
+                print("Next: " + shlex.join([installed["command"], *spoken(installed, ["manager", "resume-admissions", *common,
+                                            "--epoch", str(drain["drain"]["open"]["epoch"]), "--operation-id", "OWNER-NEW-ID"])]), file=stream)
                 return 0
         except Exception as failure:
             raise MaintenanceRefusal(str(failure) + "; fix forward, then retry: " + retry) from failure

@@ -164,7 +164,7 @@ def add_phase(store, job_id, phase, document):
         _refuse("research source_commit must be a full Git object identity")
     if doc["kind"] != "research":
         _refuse("a MANUAL add-phase requires the research result contract; declare a host phase with "
-                "manager add-host-phase --instance <instance> --job " + job_id + " --phase " + phase + " --statement <text>")
+                "run add-host-phase " + job_id + " --instance <instance> --phase " + phase + " --statement <text>")
     for key in ("statement", "work_id", "profile_name"):
         boundaries.text(doc[key], "research " + key)
     for key in ("input_digest", "policy_digest", "profile_digest"):

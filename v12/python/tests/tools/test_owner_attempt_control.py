@@ -533,7 +533,7 @@ class EngineRuntimeLoss(OwnerAttemptControlCase):
         # Settlement and Start refuse, and settlement names the supported recovery.
         self.refused(['settle-attempt', '--instance', self.places['instance'], '--job', self.job_id,
                       '--phase', 'design', '--attempt', attempt, '--operation', 'settle-lost'],
-                     'recovery-required.*settlement-preview --job ' + self.job_id + ' --attempt ' + attempt)
+                     'recovery-required.*run settlement-preview ' + self.job_id + ' --attempt ' + attempt)
         # The engine answers again: the exact container is exited.
         self.engine.stopped = True
         before = (scheduler.allocation_rows(held.job), attempts.attempt_runtime_of(held.control, attempt))
@@ -548,7 +548,7 @@ class EngineRuntimeLoss(OwnerAttemptControlCase):
                           'record-stopped-then-remove'))
         self.assertIsNone(plan['refusal'])
         self.assertTrue(preview['digest'].startswith('sha256:'))
-        self.assertEqual(preview['command'][:2], ['manager', 'settlement-remove'])
+        self.assertEqual(preview['command'][:3], ['run', 'settlement-remove', self.job_id])
         self.assertIn(preview['digest'], preview['command'])
         # The preview is read-only and deterministic.
         self.assertEqual((scheduler.allocation_rows(held.job), attempts.attempt_runtime_of(held.control, attempt)),
@@ -600,7 +600,7 @@ class EngineRuntimeLoss(OwnerAttemptControlCase):
         self.refused(self.remove_argv(held, 'sha256:' + '1' * 64), 'stale settlement preview.*is running')
         with self.outage():
             self.refused(self.preview_argv(held), 'UNCERTAIN.*sudo docker inspect ' + held.runtime_id
-                         + '.*settlement-preview --instance .* --job ' + self.job_id + ' --attempt ' + held.attempt_id)
+                         + '.*run settlement-preview ' + self.job_id + ' --instance .* --attempt ' + held.attempt_id)
         self.assertEqual(self.effects(held), [])
         self.assertEqual(scheduler.allocation_rows(held.job), rows)
         self.assertEqual(attempts.attempt_runtime_of(held.control, held.attempt_id), recorded)

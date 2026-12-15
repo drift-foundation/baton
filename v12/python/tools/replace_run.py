@@ -77,7 +77,7 @@ def live_reason(jobs, control, authority, *, work_id, run):
             # 03P: an in-flight launch whose runtime may still act; no owner
             # command settles it, the serving manager does from positive evidence.
             reason += ("; the serving manager settles it from the runtime owner's positive ending -- follow it with "
-                       "`manager view` and inspect the attempt with `attempt diagnostics`, then rerun this "
+                       "`job status " + work_id + "` and inspect the attempt with `attempt diagnostics`, then rerun this "
                        "replace-run with the same --request-id")
         elif hold["kind"] in ("offer requires settlement", "allocation requires settlement", "custody resource requires release",
                               "runtime custody requires positive cessation and returned resources"):
@@ -85,7 +85,7 @@ def live_reason(jobs, control, authority, *, work_id, run):
             # of its ceased started attempts, are settled by the serving
             # manager through the worker that holds their claim.
             reason += ("; the serving manager settles it through the worker that holds the attempt's claim once the Run is "
-                       "cancelled -- if it is not, run `manager cancel-job`; follow it with `manager cancel-status` "
+                       "cancelled -- if it is not, run `job cancel " + work_id + " --run " + run + "`; follow it with `job cancel-status " + work_id + " --run " + run + "` "
                        "and `attempt diagnostics`, then rerun this replace-run with the same --request-id")
         return reason
     return None
@@ -118,7 +118,7 @@ def retained_input(jobs, control, *, work_id, run, base):
             (carried['producing_attempt'], jobs.authority_uuid, work_id)).fetchone()
         if line is None:
             _refuse("the retained input of Run " + run + " names a producer whose line is gone; replace Run " + run
-                    + " is not possible with its candidate -- close the Job with manager close-job or submit a successor Job")
+                    + " is not possible with its candidate -- close the Job with `job close " + work_id + " --instance INSTANCE --participant OWNER --operation-id NEW_UUID --outcome OUTCOME --rationale TEXT` or submit a successor Job")
     elif line is not None and scope is not None and line["current_checkpoint_id"] is None:
         # 03X: this Run's line froze nothing of its own (an `unable` ending
         # checkpoints nothing), so its only candidate is the input it was
@@ -180,7 +180,7 @@ def _next_action(jobs, control, authority, binding, display):
     barrier = scheduler.replacement_barrier(jobs, authority, control, binding)
     first = binding["selection"]["job_id"]
     if scheduler_active(jobs, binding):
-        return "Run " + first + " is the acting Run of Job " + display + "; follow it with manager view"
+        return "Run " + first + " is the acting Run of Job " + display + "; follow it with `job status " + display + "`"
     if barrier["holds"]:
         hold = barrier["holds"][0]
         return ("waiting: the serving manager launches Run " + first + " after the predecessor's "

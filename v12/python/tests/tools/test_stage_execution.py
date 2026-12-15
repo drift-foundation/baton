@@ -36,6 +36,7 @@ from tests.job_manager.fixtures import NOW, UUID, WORK_A
 from tests.job_manager.test_review_driver import DriverCase, REVIEWER, WRITER
 
 from .test_single_worker import SingleWorkerCase
+from tests.tools.test_command_refusals import installed  # 01L S6: old argv -> new spelling
 
 
 def establish_target_posture(case, place, gid):
@@ -14334,7 +14335,7 @@ class OwnerPacedResearchTurns(ComposedOneJobCase):
                        "--job", "study", "--phase", name, "--outcome", outcome]
             out = io.StringIO()
             with redirect_stdout(out), mock.patch.object(job_manager, "_utc_clock", return_value=self.now):
-                self.assertEqual(stack_command.main(command), 0)
+                self.assertEqual(stack_command.main(installed(command)), 0)
             return json.loads(out.getvalue())
 
         def evidence(attempt):

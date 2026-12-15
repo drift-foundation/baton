@@ -28,7 +28,7 @@ COMMANDS = ("open-host-run", "add-host-phase", "start-host-phase", "note-host-ph
 def _threads(authority, work_id, names, selector_path):
     """Link each named Work thread through its latest post; refuse a missing one with its fix."""
     if names and work_id is None:
-        raise ContractRefusal("refused", "precondition", "a MANUAL research container spans no single Work; rerun manager start-host-phase without --thread")
+        raise ContractRefusal("refused", "precondition", "a MANUAL research container spans no single Work; rerun run start-host-phase without --thread")
     linked = []
     for name in names or ():
         seen = authority.work_discussion(work_id, name)

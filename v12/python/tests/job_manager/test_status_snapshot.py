@@ -490,7 +490,7 @@ class SharedJobProjection(TestCase):
             job_archive.check(work, '03Q', [cancelled], work['run_history'])
         self.assertIn('PARKED', str(refused.exception))
         self.assertIn('(Job open; its Run ' + acting + ' was cancelled)', str(refused.exception))
-        self.assertIn('`baton-v12-stack manager replace-run --instance INSTANCE --job 03Q --expect-run ' + acting
+        self.assertIn('`baton-v12-stack job replace-run 03Q --instance INSTANCE --expect-run ' + acting
                       + ' --request-id NEW_UUID --reason TEXT`', str(refused.exception))
         self.assertIn('`baton-v12-stack job close 03Q --instance INSTANCE --participant OWNER --operation-id NEW_UUID '
                       '--outcome cancelled --rationale TEXT`, then rerun `baton-v12-stack manager archive-work --instance INSTANCE '

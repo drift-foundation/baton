@@ -15,6 +15,7 @@ from tests.manager import test_worker_image  # installs the ordinary worker impo
 # W384870: through the module, so the sibling TestCase is not collected twice.
 from . import test_stopped_settlement_command as settlement_command
 import baton_worker
+from tests.tools.test_command_refusals import installed  # 01L S6: old argv -> new spelling
 
 
 class JoinedSettlement(settlement_command.InstalledSettlement):
@@ -47,7 +48,7 @@ class JoinedSettlement(settlement_command.InstalledSettlement):
         path.write_text(json.dumps(request))
         output = io.StringIO()
         with mock.patch.object(stack_command, 'frozen', return_value=True), mock.patch.object(stack_command, 'executable', return_value=self.places['command']), mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), mock.patch('sys.stdout', output):
-            self.assertEqual(stack_command.main(['manager', verb, '--instance', self.places['instance'], '--document', str(path)]), 0)
+            self.assertEqual(stack_command.main(installed(['manager', verb, '--instance', self.places['instance'], '--document', str(path)])), 0)
         return json.loads(output.getvalue())['settlement']
 
     def test_real_fault_preserves_files_authority_and_no_verdict(self):

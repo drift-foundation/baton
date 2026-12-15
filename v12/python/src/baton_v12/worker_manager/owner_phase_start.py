@@ -45,8 +45,8 @@ def inspect(store, *, authority_uuid, work_id, attempt_ids, failed_review=None, 
                 and active[0]["checkpoint_id"] == line["current_checkpoint_id"] and line["state"] == "reviewing"
                 and (attempts.provider_home_cessation_of(store, failed_review) or {}).get("ended_before_start")):
             refuse('Start cannot replace an active review attachment; no Start resolves it: end the Run with '
-                   '`manager cancel-job --instance <instance> --job <job> --reason <why>` and, once its shutdown is complete, '
-                   '`manager replace-run --instance <instance> --job <job> --expect-run <run> --request-id <fresh-uuid> --reason <why>`')
+                   '`job cancel <job> --instance <instance> --reason <why>` and, once its shutdown is complete, '
+                   '`job replace-run <job> --instance <instance> --expect-run <run> --request-id <fresh-uuid> --reason <why>`')
         if line['state'] in ('integrated', 'integrating'):
             refuse('Start cannot replace an integrated candidate')
     return line

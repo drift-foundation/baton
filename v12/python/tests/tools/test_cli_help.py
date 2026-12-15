@@ -129,7 +129,7 @@ class InstalledHelp(unittest.TestCase):
                 for verb in verbs(parser):
                     with self.subTest(path=path, verb=verb):
                         self.assert_purpose(self.help(['admin', *path]), verb)
-        for prefix, name in ((['manager', 'thread'], 'job_thread'),):
+        for prefix, name in ((['run', 'thread'], 'job_thread'),):
             for path, parser, ancestors in trees(capture(importlib.import_module('tools.' + name))):
                 if name == 'prerequisite_command' and path != ('prerequisite',):
                     continue
@@ -197,8 +197,8 @@ class InstalledHelp(unittest.TestCase):
                 with self.subTest(verb=verb, selection=selection):
                     # S6b: ordinary and MANUAL creation are `job create --schedule`.
                     from tools import job_command
-                    text = self.help(['job', 'create', *selection] if verb == 'create' else ['manager', verb, *selection])
-                    hidden = job_command._SUPPLIED[('job', 'create')] if verb == 'create' else set()
+                    text = self.help(['job', 'create', *selection] if verb == 'create' else ['run', verb, *selection])
+                    hidden = job_command._SUPPLIED[('job', 'create')] if verb == 'create' else {'--job'}
                     for parser in forms:
                         for action in parser._actions:
                             for option in action.option_strings:
@@ -220,7 +220,7 @@ class InstalledHelp(unittest.TestCase):
         self.assertEqual(attempt_diagnostics.main(['--help'], stream=stream), 0)
         self.assertIn('<status-document.json>', stream.getvalue())
         self.assertIn('no operands', self.help(['identity']))
-        text = self.help(['manager', 'thread'])
+        text = self.help(['run', 'thread', 'read'])
         self.assertIn('while services run or are stopped', text)
         self.assertNotIn('with services stopped', text)
 

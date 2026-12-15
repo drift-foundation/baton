@@ -40,6 +40,7 @@ class Fixture(test_runtime_upgrade.Fixture):
             Path(self.places[key]).write_text('{}')
         self.selector = self.places['instance']
         self.calls = []
+        self.spoken = []
         self.running = True
         self.pending = []
         self.owner = _Owner(self.authority_uuid, 'fixture.owner', 'principal:owner', 0, (self.destination,))
@@ -48,13 +49,33 @@ class Fixture(test_runtime_upgrade.Fixture):
     def authority_uuid(self):
         return '0' * 31 + 'a'
 
+    # 01L S6e: what each spelling means to the runtime that serves it.
+    NEW = {('scheduler', 'drain'): ['manager', 'drain-admissions'], ('scheduler', 'resume'): ['manager', 'resume-admissions'],
+           ('scheduler', 'drain-status'): ['manager', 'drain-status'], ('instance', 'start'): ['start'],
+           ('instance', 'stop'): ['stop']}
+
     def command(self, command, operands):
+        # THE RUNTIME'S OWN BYTES say which spelling it serves (the old stand-in
+        # runtime is rc.1-shaped; the one installed from the new build serves
+        # 01L S6e nouns). A command in the other spelling fails as it would.
+        new = 'bytes of new' in Path(command).read_text()
+        self.spoken.append((list(operands), new))
+        if new:
+            self.assertNotIn(operands[0], ('manager', 'start', 'stop'), 'the new runtime refuses ' + str(operands))
+            if tuple(operands[:2]) in self.NEW:
+                operands = self.NEW[tuple(operands[:2])] + list(operands[2:])
+        else:
+            self.assertNotIn(operands[0], ('scheduler', 'instance'), 'the rc.1 runtime refuses ' + str(operands))
         self.calls.append(list(operands))
         if operands[0] == 'manager':
             with JobStore.open(self.places['job_store'], authority_uuid=self.authority_uuid, incarnation='test', clock=lambda: fixtures.NOW) as jobs:
                 if operands[1] == 'drain-admissions':
                     result = admission_drain.drain_admissions(jobs, self.owner, instance_id=self.destination,
                         operation_id=operands[operands.index('--operation-id') + 1], reason='forward runtime upgrade')
+                elif operands[1] == 'resume-admissions':
+                    result = admission_drain.resume_admissions(jobs, self.owner, instance_id=self.destination,
+                        operation_id=operands[operands.index('--operation-id') + 1],
+                        epoch=int(operands[operands.index('--epoch') + 1]))
                 else:
                     result = dict(drain=admission_drain.drain_state(jobs))
             return json.dumps(result)
@@ -66,8 +87,11 @@ class Fixture(test_runtime_upgrade.Fixture):
         self.fail(str(operands))
 
     def release(self, **options):
-        with mock.patch('tools.job_status.read', test_runtime_upgrade.quiet), mock.patch('tools.bootstrap._identity_of', test_runtime_upgrade.said):
-            return maintenance.upgrade(self.selector, str(self.source), stream=io.StringIO(), command=self.command, **options)
+        # The built runtime says it serves the 01L S6e spelling; the installed
+        # rc.1-shaped one recorded no such claim.
+        with mock.patch('tools.job_status.read', test_runtime_upgrade.quiet), mock.patch('tools.bootstrap._identity_of', test_runtime_upgrade.new_said):
+            self.said = io.StringIO()
+            return maintenance.upgrade(self.selector, str(self.source), stream=self.said, command=self.command, **options)
 
     def snapshot(self, **options):
         return maintenance.snapshot(self.selector, stream=io.StringIO(), **options)
@@ -278,6 +302,34 @@ class ForwardUpgrade(Fixture):
         self.assertEqual(len((Path(self.destination) / runtime_upgrade.HISTORY).read_text().splitlines()), 1)
         with JobStore.open(self.places['job_store'], authority_uuid=self.authority_uuid, incarnation='test', clock=lambda: fixtures.NOW) as jobs:
             self.assertIsNotNone(admission_drain.drain_state(jobs)['open'])
+
+    def test_01L_S6e_an_rc1_shaped_instance_drains_and_resumes_on_both_sides(self):
+        # Owner RULINGS 2026-12-15: an rc.1-shaped instance (old justfile, old
+        # runtime) upgraded to the new runtime: the drain runs on the old
+        # runtime in its spelling, the post-upgrade drain check and the resume
+        # on the new runtime in its spelling, and the justfile follows.
+        import shlex
+        from tools import bootstrap
+        old_identity = instance.read(self.selector)['identity']
+        Path(self.places['justfile']).write_text(bootstrap.deployed_justfile(self.places, old_identity))
+        self.assertEqual(self.release(), 0)
+        old = [operands for operands, new in self.spoken if not new]
+        newer = [operands for operands, new in self.spoken if new]
+        self.assertEqual([o[:2] for o in old if o[0] == 'manager'], [['manager', 'drain-status'], ['manager', 'drain-admissions']])
+        self.assertIn('stop', [o[0] for o in old])
+        self.assertEqual([o[:2] for o in newer], [['instance', 'start'], ['scheduler', 'drain-status']])
+        with JobStore.open(self.places['job_store'], authority_uuid=self.authority_uuid, incarnation='test', clock=lambda: fixtures.NOW) as jobs:
+            self.assertIsNotNone(admission_drain.drain_state(jobs)['open'])
+        # The named resume is the new runtime's spelling, and it succeeds there.
+        line = next(l for l in self.said.getvalue().splitlines() if l.startswith('Next: '))
+        argv = shlex.split(line[len('Next: '):])
+        self.assertEqual(argv[1:3], ['scheduler', 'resume'])
+        argv[argv.index('--operation-id') + 1] = 'owner-resume-1'
+        self.command(argv[0], argv[1:])
+        self.assertEqual(self.spoken[-1][1], True)
+        with JobStore.open(self.places['job_store'], authority_uuid=self.authority_uuid, incarnation='test', clock=lambda: fixtures.NOW) as jobs:
+            self.assertIsNone(admission_drain.drain_state(jobs)['open'])
+        self.assertEqual(Path(self.places['justfile']).read_text(), bootstrap.deployed_justfile(self.places))
 
     def test_waits_for_positive_cessation_before_stopping(self):
         self.pending = [test_runtime_upgrade.document(test_runtime_upgrade.stage('implementation', 'running', runtime='running'))]
