@@ -400,7 +400,7 @@ def answer_requests(jobs, control, *, clock):
                 message=f'Start stopped on {type(error).__name__}: {error}; its durable state is retained.')}
         else:
             answer = {'receipt': result}
-        owner.answer_request(jobs, request, answer)
+        owner.acknowledge(jobs, request, answer, owner.answer_request, what='Start')
 
 
 def main(argv, *, clock=None, stream=None):

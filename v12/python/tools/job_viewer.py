@@ -321,7 +321,7 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
                      + "   submission " + str(job.get("submission_id") or UNKNOWN)
                      # 04N: the Run's counts are their own field BEFORE the
                      # headline, which stays the row's last field.
-                     + "   " + observed["progress"]
+                     + ("   " + observed["progress"] if observed["progress"] else "")
                      + "   " + (word if observed["closed_settled"] else word + " · " + observed["labelled_headline"] if word else observed["labelled_headline"])
                      + (" · " + job_observation.index_reason(observed) if job_observation.index_reason(observed) else ""))
         if observed["headline_reason"]:

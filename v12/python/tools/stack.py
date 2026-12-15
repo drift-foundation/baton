@@ -203,6 +203,18 @@ def _proc(pid):
             raw = handle.read()
     except (FileNotFoundError, ProcessLookupError):
         return "absent", None
+    except PermissionError:
+        # 028/03Q: where `/proc` is denied (a stricter confinement). A DENIED
+        # read consults the delivered narrow accounting reader, which answers
+        # from the same kernel record; no answer remains "unknown", never
+        # "absent", exactly as before.
+        from tools import process_accounting
+        answer = process_accounting.mediated("started %d" % pid)
+        if answer and answer.get("absent") is True:
+            return "absent", None
+        if answer and type(answer.get("state")) is str and type(answer.get("started")) is int:
+            return answer["state"], answer["started"]
+        return "unknown", None
     except OSError:
         return "unknown", None
     tail = raw[raw.rfind(b")") + 2:].split()

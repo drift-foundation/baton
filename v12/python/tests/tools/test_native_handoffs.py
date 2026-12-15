@@ -1592,11 +1592,16 @@ class ResponsePreflight(unittest.TestCase):
         import pathlib
         import tempfile
         import claude_agent
+        import worker_inbox
         channel = claude_agent.worker_response
         for supervised in (False, True):
             for elapsed in (2, 61):
                 with self.subTest(supervised=supervised, elapsed=elapsed), tempfile.TemporaryDirectory() as root, contextlib.ExitStack() as stack:
                     stack.enter_context(mock.patch.object(channel, 'ROOT', root))
+                    # 03Q: a fixture never consults the live worker exchange;
+                    # an empty bound channel reads as "no phase-start inbox"
+                    # on hosts and inside confined worker verification alike.
+                    stack.enter_context(worker_inbox.channel(root, root))
                     clock = stack.enter_context(mock.patch.object(claude_agent.time, 'monotonic', return_value=0))
                     agent = claude_agent.ClaudeAgent()
                     agent._seen = None

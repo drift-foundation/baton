@@ -6447,18 +6447,37 @@ def _issuing_domain():
     ANSWERS None WHEN IT CANNOT BE READ, and every caller treats that as unknown rather
     than as a pass. This is not multi-host support: it does not identify the host and makes
     no claim beyond "the same local domain, still running".
+
+    A DENIED BOOT READ IS MEDIATED (028/03Q). Where `/proc` reads are denied (a stricter
+    confinement than the round-3 verification boundary, which grants them, or a hidepid
+    mount) while `stat` on the namespace stays answerable, a DENIED boot read falls back to the delivered narrow accounting reader -- and only a reader
+    whose own namespace identity matches this process's is believed, because a domain
+    stitched from two different PID views would be exactly the unscoped record this
+    function exists to prevent. Anything less than a coherent mediated answer stays None.
     """
     import os
 
     try:
         namespace = os.stat("/proc/self/ns/pid")
+    except OSError:
+        return None
+    local = f"{namespace.st_dev}:{namespace.st_ino}"
+    try:
         with open("/proc/sys/kernel/random/boot_id") as reading:
             boot = reading.read().strip()
+    except PermissionError:
+        from tools import process_accounting
+        answer = process_accounting.mediated("domain")
+        if not answer or answer.get("pid_namespace") != local:
+            return None
+        boot = answer.get("boot")
+        if type(boot) is not str:
+            return None
     except OSError:
         return None
     if not boot:
         return None
-    return {"pid_namespace": f"{namespace.st_dev}:{namespace.st_ino}", "boot": boot}
+    return {"pid_namespace": local, "boot": boot}
 
 
 def restoration_launcher(record):
@@ -6703,9 +6722,26 @@ def _process_started(pid):
     later one that reused its number, and only the kernel knows which is which. The
     comm field can contain spaces and parentheses, so the scan starts after the LAST
     closing parenthesis.
+
+    A DENIED READ IS MEDIATED, NEVER GUESSED (028/03Q). Where `/proc` is denied (a
+    stricter confinement than the round-3 verification boundary), denial falls back to the delivered narrow accounting
+    reader, which answers from the same kernel record. A mediated positive absence
+    raises `ProcessLookupError` exactly as the direct read would; an unanswerable
+    query re-raises the original denial so callers keep their fail-closed readings.
     """
-    with open(f"/proc/{pid}/stat", "rb") as reading:
-        raw = reading.read()
+    import errno
+
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as reading:
+            raw = reading.read()
+    except PermissionError:
+        from tools import process_accounting
+        answer = process_accounting.mediated(f"started {int(pid)}")
+        if answer and answer.get("absent") is True:
+            raise ProcessLookupError(errno.ESRCH, f"no process {pid} in the issuing domain") from None
+        if answer and type(answer.get("started")) is int:
+            return answer["started"]
+        raise
     fields = raw[raw.rindex(b")") + 2:].split()
     return int(fields[19])
 

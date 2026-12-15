@@ -8,7 +8,7 @@ import sys
 import time
 
 from baton_v12.contracts import ContractRefusal
-from baton_v12.job_manager import JobStore, owner_settlement as owner
+from baton_v12.job_manager import JobStore, owner_phase_start, owner_settlement as owner
 from baton_v12.worker_manager import ControlStore, workspaces
 from tools import instance, stack, stopped_settlement
 from tools.fresh_attempt_ports import InstanceOwnership
@@ -98,7 +98,7 @@ def answer_requests(jobs, control, *, clock):
                 message=f'Settlement interrupted on {type(error).__name__}: {error}; retry the exact operation.')}
         else:
             answer = {'receipt': result}
-        owner.answer_request(jobs, request, answer)
+        owner_phase_start.acknowledge(jobs, request, answer, owner.answer_request, what='settlement')
 
 
 def main(argv, *, clock=None, stream=None):

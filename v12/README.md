@@ -131,10 +131,14 @@ Building those images is not documented yet; that is a known gap.
 > `worker-context/` (the worker image build inputs) and [INSTALL.md](INSTALL.md); its
 > `baton-v12-stack pool install-images --request-id <uuid> --state <dir>`, run from the unpacked
 > release, builds the worker images and writes `<dir>/worker-images.json` (per provider: `reference`,
-> `digest`, `cli_build`, `marker`). `just deploy` replaces only the runtime; an existing instance's
-> worker images are still moved with `upgrade-runtime --worker-images` ([Stack guide](docs/STACK.md)),
-> and a store conversion is still the new runtime's `upgrade` (deploy refuses and prints that
-> command). The clean-install gate (a fresh container installing the archive and completing one Job)
+> `digest`, `cli_build`, `marker`). Before it stops anything, `just deploy` asks the target's own
+> provider policy (from its `worker-context/`) which adapter it realizes for each installed provider
+> worker; when any differs from the stored one, the target runtime builds its worker images (`pool
+> install-images`, kept under `<release root>/worker-images/`) and deploy passes `upgrade-runtime
+> --worker-images` the plan moving every provider worker to them at its same CLI build ([Stack
+> guide](docs/STACK.md)). A target without `worker-context/` (a commit from before 04T) is refused
+> for an instance with provider workers, naming the commands to do it by hand. A store conversion
+> is still the new runtime's `upgrade` (deploy refuses and prints that command). The clean-install gate (a fresh container installing the archive and completing one Job)
 > is not yet part of `just release`.
 
 ### What a release is
@@ -203,7 +207,7 @@ Deploying to one instance never stops, restarts or upgrades another.
 | --- | --- |
 | `just build <sha>` | Builds the exact commit into `staged/`. |
 | `just release <version> [--retest]` | Refuses unless `main` is clean and committed; runs (or reuses) a green full `just test-all` of that tree, builds it, writes `releases/<version>/` read-only with manifest and checksums, and prints the `git tag` command for the owner to run. |
-| `just deploy <instance> <version\|staged-id>` | Verifies the checksum, refuses while anything is executing, then stop → `upgrade-runtime` → start, and checks `identity` against the manifest. Refuses a staged build on a `release` instance, and refuses a version older than the stores' schema (naming the converter). |
+| `just deploy <instance> <version\|staged-id>` | Verifies the checksum, refuses while anything is executing, then stop → `upgrade-runtime` → start, and checks `identity` against the manifest. When the target realizes a different worker adapter, it first builds the target's worker images and passes `upgrade-runtime` the `--worker-images` plan. Refuses a staged build on a `release` instance, and refuses a version older than the stores' schema (naming the converter). |
 | `just releases` | Lists versions, which instance runs which, and compatibility. |
 | `just batch-evidence <log> <checkout>` | Debug: records a `just test-all` run as evidence for the tree it tested. |
 | `just channel <instance> dev\|release` | Records an instance's channel. |

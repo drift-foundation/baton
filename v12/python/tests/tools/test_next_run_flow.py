@@ -55,6 +55,11 @@ class JoinedFlow(unittest.TestCase):
         # the production privileged dispatch environment stays closed.
         if 'BATON_VERIFICATION_MOUNTINFO' in os.environ:
             environment['BATON_VERIFICATION_MOUNTINFO'] = os.environ['BATON_VERIFICATION_MOUNTINFO']
+        # 03Q: likewise carry the narrow process accounting reader, so launch
+        # accounting inside this confined simulation stays answerable where
+        # /proc is denied. Runs that can read /proc read it directly.
+        if 'BATON_PROCESS_ACCOUNTING' in os.environ:
+            environment['BATON_PROCESS_ACCOUNTING'] = os.environ['BATON_PROCESS_ACCOUNTING']
         result = subprocess.run([sys.executable, '-I', '-B', str(helper), str(root / 'code'), str(Path(__file__).resolve().parents[2]), str(self.trace), *args], env=environment, cwd=root / 'code', capture_output=True, text=True, timeout=180, umask=0o077)
         # Model uid attribution for files created by this simulated dropped-uid
         # child. Modes remain the real modes created under the production umask.

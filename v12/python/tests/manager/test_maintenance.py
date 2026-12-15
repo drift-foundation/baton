@@ -3795,6 +3795,28 @@ if __name__ == "__main__":       # pragma: no cover
     unittest.main()
 
 
+# Owner ruling 2026-12-15 (Work 03Q): inside the Landlock verification
+# boundary no_new_privs is set (Landlock requires it), so `sg` cannot setgid.
+# The sg adoption proof is opted out of CONFINED runs only; host runs and
+# release gates still run it and must pass. "Confined" is read from the
+# boundary's own delivered marker (BATON_VERIFICATION_MOUNTINFO, set only for
+# processes the boundary encloses) together with the kernel's NoNewPrivs bit,
+# never from a failed setgid. See LANDLOCK-VERIFICATION.md.
+CONFINED_SG_SKIP = ("Landlock no_new_privs blocks setgid inside the verification boundary; "
+                    "owner ruling 2026-12-15 (03Q): confined runs only")
+
+
+def _inside_verification_boundary(environ=None, status_path="/proc/self/status"):
+    environ = os.environ if environ is None else environ
+    if not environ.get("BATON_VERIFICATION_MOUNTINFO"):
+        return False
+    try:
+        with open(status_path, encoding="utf-8") as status:
+            return any(line.split() == ["NoNewPrivs:", "1"] for line in status)
+    except OSError:
+        return False
+
+
 class TheDoubleRunsTheProgramAsTheDeclaredIdentity(MaintenanceCase):
     """W384870 (final-suite-20261118): the host double adopts the composed group.
 
@@ -3818,6 +3840,8 @@ class TheDoubleRunsTheProgramAsTheDeclaredIdentity(MaintenanceCase):
 
     def test_a_member_group_is_adopted_through_sg_and_really_takes_effect(self):
         import grp
+        if _inside_verification_boundary():
+            self.skipTest(CONFINED_SG_SKIP)
         others = [one for one in os.getgroups() if one != os.getgid()]
         if not others:
             self.fail("environment prerequisite: this process must hold a supplementary group to adopt through sg")  # pragma: no cover
@@ -3828,6 +3852,26 @@ class TheDoubleRunsTheProgramAsTheDeclaredIdentity(MaintenanceCase):
         done = subprocess.run(composed, capture_output=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
         self.assertEqual(done.stdout.decode("utf-8").strip(), str(gid))
+
+    def test_the_sg_proof_is_skipped_only_inside_the_verification_boundary(self):
+        """Owner ruling 2026-12-15: the opt-out applies to confined runs only."""
+        with tempfile.TemporaryDirectory() as room:
+            unset = pathlib.Path(room, "unset"); unset.write_text("Name:\tx\nNoNewPrivs:\t0\n")
+            setbit = pathlib.Path(room, "set"); setbit.write_text("Name:\tx\nNoNewPrivs:\t1\n")
+            marker = {"BATON_VERIFICATION_MOUNTINFO": "/proc/1/mountinfo"}
+            # Host: no marker -> runs, whatever the bit says; the marker alone
+            # (a leaked variable) or the bit alone is not confinement either.
+            self.assertFalse(_inside_verification_boundary({}, str(setbit)))
+            self.assertFalse(_inside_verification_boundary(marker, str(unset)))
+            self.assertTrue(_inside_verification_boundary(marker, str(setbit)))
+        if _inside_verification_boundary():
+            return
+        # Outside the boundary the real proof RUNS and PASSES, never skips.
+        name = "test_a_member_group_is_adopted_through_sg_and_really_takes_effect"
+        result = unittest.TestResult()
+        type(self)(name).run(result)
+        self.assertEqual((result.testsRun, result.skipped, result.failures, result.errors), (1, [], [], []),
+                         [*result.skipped, *result.failures, *result.errors])
 
     def test_a_group_this_process_cannot_adopt_is_refused_not_faked(self):
         foreign = max(os.getgroups() + [os.getgid()]) + 1

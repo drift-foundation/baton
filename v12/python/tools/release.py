@@ -135,7 +135,7 @@ def root(chosen=None, environ=None):
 def layout(base):
     base = Path(base)
     return {"root": base, "staged": base / "staged" / "snapshots", "releases": base / "releases",
-            "evidence": base / "evidence", "work": base / "work"}
+            "evidence": base / "evidence", "work": base / "work", "images": base / "worker-images"}
 
 
 def version_key(version):
@@ -1000,6 +1000,148 @@ def _unpack(target, into):
     return distro
 
 
+def _shown(argv):
+    """A command line as an owner types it: `<placeholders>` left for them to fill, unquoted."""
+    return re.sub(r"'(<[^'<>]*>[^' ]*)'", r"\1", shlex.join([str(a) for a in argv]))
+
+
+def _by_hand(place, unpack, distro, context, build, rows, spoken_old, spoken_new):
+    """04X: the exact commands of a worker-image runtime upgrade, numbered, as an owner runs them."""
+    plan = "<plan.json>"
+    common = ["--instance", str(place)]
+    lines = (([unpack] if unpack else []) + build + [
+        "write " + plan + ": " + json.dumps({"source": context, "workers": rows}, sort_keys=True),
+        _shown(spoken_old(["stop", *common])),
+        _shown(spoken_new([distro + "/" + COMMAND, "upgrade-runtime", *common, "--distro", distro,
+                           "--worker-images", plan])),
+        "just start " + shlex.quote(str(place.parent))])
+    return " ".join("(" + str(n) + ") " + line for n, line in enumerate(lines, 1))
+
+
+def _worker_plan(document, place, target, distro, coming, recorded, *, base, stream, run, retry, spoken):
+    """04X: the `--worker-images` plan this deploy passes, or None when no worker's adapter changes.
+
+    Before anything stops, the target build's own `provider_policy` (the one its
+    worker-context installs into images) is asked, by the same probe that
+    qualifies an image (`adapter_policy_upgrade.IMAGE_PROBE`), which adapter it
+    realizes for each installed provider worker's stored selection. When any
+    differs from the stored one, the target runtime builds its release's worker
+    images (`pool install-images`) and every provider worker moves from its
+    current pin to them at its same CLI build. A resumed upgrade passes the
+    selection its intent recorded, unchanged.
+    """
+    from tools import adapter_policy_upgrade as policy, pool
+    plan_place = Path(distro).parent / "worker-images-plan.json"
+    if recorded is not None:
+        held = recorded.get("workers")
+        if not held:
+            return None
+        _write_json(plan_place, held["request"])
+        return plan_place
+    old_command = document["command"]
+    status = shlex.join(spoken(document["identity"], [old_command, "status", "--instance", str(place)]))
+    if not os.path.lexists(document["deployment"]):
+        return None
+    try:
+        deployment = pool.read_configuration(document["deployment"])
+        workers = policy.provider_workers(deployment)
+    except (pool.PoolRefusal, KeyError, TypeError, AttributeError) as unreadable:
+        raise ReleaseRefusal("this instance's worker deployment cannot be read (" + type(unreadable).__name__ + ": "
+                             + str(unreadable)[:300] + "); nothing was stopped. See: " + status + " ; then " + retry)
+    if not workers:
+        return None
+    context = Path(distro).parent / WORKER_CONTEXT
+    if target["kind"] == "staged":
+        context = target["directory"] / WORKER_CONTEXT
+    if target["kind"] == "release":
+        unpack, new_distro, new_context = ("tar -xzf " + shlex.quote(str(target["archive"])) + " -C <dir>",
+                                           "<dir>/distro", "<dir>/" + WORKER_CONTEXT)
+    else:
+        unpack, new_distro, new_context = None, str(target["directory"] / "distro"), str(context)
+    state = layout(base)["images"]
+
+    def by_hand(build, rows, source=new_context):
+        return _by_hand(place, unpack, new_distro, source, build, rows,
+                        lambda argv: spoken(document["identity"], [old_command, *argv]),
+                        lambda argv: spoken(coming, argv))
+
+    def rows(image):
+        return [dict(worker=w["worker_id"], from_image=w["deployment"]["image_digest"],
+                     image=image(w["deployment"]["provider_contract"]["selection"]["provider"]),
+                     cli_build=w["deployment"]["provider_contract"]["selection"]["cli_build"]) for w in workers]
+    if not (context / "CONTEXT.json").is_file():
+        commit = target["commit"]
+        build = ["in <that checkout> of " + commit + ", in v12/: " + " && ".join(
+            "docker build -f " + dockerfile + " --iidfile <" + provider + ".iid> ." for provider, dockerfile
+            in WORKER_IMAGES)]
+        raise ReleaseRefusal(
+            target["label"] + " carries no " + WORKER_CONTEXT + " (commit " + commit[:8] + " predates 04T), so "
+            "whether it realizes the stored adapters of " + ", ".join(w["worker_id"] for w in workers) + " cannot "
+            "be checked before stopping; nothing was stopped. Deploy a build that carries one (just build <sha> "
+            "of a commit after 04T, then just deploy " + shlex.quote(str(place.parent)) + " <staged-id>), or "
+            "upgrade by hand with that commit's worker images: "
+            + by_hand(build, rows(lambda provider: "<image ID in " + provider + ".iid>"),
+                      source="<that checkout>/v12"))
+    root = context / "python" / "src" / "baton_v12"
+    answers = {}
+
+    def realize(operand):
+        if operand in answers:
+            return answers[operand]
+        done = run([sys.executable, "-I", "-B", "-c", policy.probe(root), operand], timeout=600)
+        if done.returncode != 0:
+            raise ReleaseRefusal(
+                target["label"] + "'s provider policy refuses a stored worker selection " + operand[:300] + " ("
+                + (done.stderr or done.stdout)[-400:].strip() + "); nothing was stopped. Select a provider build "
+                "it supports for that worker on the installed runtime (pool upgrade-image), then " + retry)
+        answers[operand] = done.stdout.strip()
+        return answers[operand]
+    changed = policy.changed_adapters(deployment, realize)
+    if not changed:
+        print("adapters unchanged for every worker under " + target["label"], file=stream)
+        return None
+    print("adapters change under " + target["label"] + " for " + ", ".join(changed)
+          + "; building its worker images", file=stream)
+    identity = worker_image_context.digest(context / "CONTEXT.json")
+    state = state / identity[:16]
+    install = [str(Path(distro) / COMMAND), "pool", worker_image_install.VERB, "--request-id", "<new-uuid>",
+               "--state", str(state), "--context", str(context)]
+    shown = _shown([new_distro + "/" + COMMAND, *install[1:-1], new_context])
+    import uuid
+    install[install.index("<new-uuid>")] = "deploy-" + str(uuid.uuid4())
+    done = run(install, env=_distro_env(), timeout=7200)
+    if done.stdout:
+        stream.write(done.stdout)
+    try:
+        record = worker_image_install.read(state / worker_image_install.RECORD) if done.returncode == 0 else None
+        if record is None:
+            raise worker_image_install.InstallRefusal((done.stderr or done.stdout)[-600:].strip())
+        selected = policy.plan(deployment, record, context)
+    except (worker_image_install.InstallRefusal, policy.UpgradeRefusal) as failure:
+        raise ReleaseRefusal(
+            "building " + target["label"] + "'s worker images for " + ", ".join(changed) + " failed (" + str(failure)
+            + "); nothing was stopped. Its build logs are " + str(state) + "/<provider>.log. Retry with "
+            + retry + ", or upgrade by hand: " + by_hand([shown], rows(
+                lambda provider: "<" + provider + " digest in " + str(state / worker_image_install.RECORD) + ">")))
+    # BEFORE ANY STOP, the same per-image qualification `prepare` makes after
+    # it: a missing (pruned) image, another installed tree, another CLI build
+    # or another in-image adapter refuses here, with the stack still serving.
+    from tools import installed_worker
+    try:
+        policy.qualify_plan(deployment, selected, {w["worker_id"]: realize(policy.probe_operand(w)) for w in workers})
+    except (policy.UpgradeRefusal, pool.PoolRefusal, installed_worker.Unreadable, OSError, ValueError) as failure:
+        raise ReleaseRefusal(
+            "the worker images built for " + target["label"] + " do not qualify (" + str(failure)[:600]
+            + "); nothing was stopped. Rebuild them in a fresh state directory and retry: move "
+            + shlex.quote(str(state)) + " aside (mv " + shlex.quote(str(state)) + " " + shlex.quote(str(state) + ".refused")
+            + ") and rerun " + retry + ", or upgrade by hand: " + by_hand([shown], rows(
+                lambda provider: "<" + provider + " digest in " + str(state / worker_image_install.RECORD) + ">")))
+    _write_json(plan_place, selected)
+    print("worker images " + ", ".join(sorted({r["image"][:19] for r in selected["workers"]}))
+          + " for " + str(len(selected["workers"])) + " workers", file=stream)
+    return plan_place
+
+
 def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
     """Replace one instance's runtime with a release or staged build."""
     place = resolve_instance(chosen_instance, environ)
@@ -1020,12 +1162,15 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
     # and any other target is refused naming the exact command that finishes it.
     intent_place = Path(document["destination"]) / runtime_upgrade.INTENT
     resuming = intent_place.exists()
+    recorded = None
     if resuming:
         try:
             recorded = json.loads(intent_place.read_text())
             to = recorded["to"]["runtime"]["digest"]
             if type(to) is not str:
                 raise TypeError("the recorded target digest is not text")
+            if recorded.get("workers") is not None and type(recorded["workers"].get("request")) is not dict:
+                raise TypeError("the recorded worker image selection is not one object")
         except (OSError, ValueError, TypeError, KeyError) as unreadable:
             raise ReleaseRefusal(
                 str(intent_place) + " is not a runtime upgrade intent this deploy can read ("
@@ -1096,9 +1241,14 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
         distro = _unpack(target, unpacked)
         print("verified " + target["name"] + " runtime " + target["runtime"]["digest"][:16], file=stream)
         coming = _identity(distro / COMMAND, run=run)
+        # 04X: BEFORE ANYTHING STOPS, a changed worker adapter selects the
+        # release's own worker images, passed to upgrade-runtime as its plan.
+        plan = _worker_plan(document, place, target, distro, coming, recorded, base=base, stream=stream, run=run,
+                            retry=retry, spoken=spoken)
+        images = ["--worker-images", str(plan)] if plan is not None else []
         steps = ((() if resuming else (("stop", spoken(document["identity"], [old_command, "stop", *common])),))
                  + (("upgrade-runtime", spoken(coming, [str(distro / COMMAND), "upgrade-runtime", *common,
-                                                     "--distro", str(distro)])),
+                                                     "--distro", str(distro), *images])),
                  ("start", spoken(coming, [old_command, "start", *common]))))
         for name, argv in steps:
             done = run(argv, env=_distro_env(), timeout=1800)
@@ -1111,7 +1261,23 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
                     # upgrade got past its swap; start whatever is installed.
                     restarted = run(spoken(instance.read(place)["identity"], [old_command, "start", *common]),
                                     env=_distro_env(), timeout=1800)
-                    after = ("the installed runtime was started again; fix the cause and rerun " + retry
+                    archive = target.get("archive") or target.get("distro")
+                    unpack = ("tar -xzf " + shlex.quote(str(archive)) + " -C <dir> && " if target["kind"] == "release"
+                              else "cp -a " + shlex.quote(str(archive)) + " <dir>/distro && ")
+                    by_hand = (unpack + _shown(spoken(instance.read(place)["identity"], [old_command, "stop", *common]))
+                               + " && " + _shown(spoken(coming, ["<dir>/distro/" + COMMAND, "upgrade-runtime", *common,
+                                                                 "--distro", "<dir>/distro",
+                                                                 *(["--worker-images", "<plan.json>"] if images else [])])))
+                    if images:
+                        by_hand += (" with <plan.json> holding this deploy's selection: "
+                                    + json.dumps(json.loads(Path(plan).read_text()), sort_keys=True))
+                    if "adapter is not this build's selected realization" in (done.stderr or "") + (done.stdout or ""):
+                        by_hand += (" with --worker-images <plan.json> selecting the target's worker images for every "
+                                    "provider worker (pool install-images from its worker-context, then the plan "
+                                    "{source, workers: [{worker, from_image, image, cli_build}]})")
+                    after = ("the installed runtime was started again. The cause is above; "
+                             "to run the failing step by hand and read it in full: " + by_hand + " ; then just start "
+                             + shlex.quote(str(place.parent)) + ". Or, once it is resolved, rerun " + retry
                              if restarted.returncode == 0 else
                              "restarting the installed runtime also failed (" + (restarted.stderr or "")[-300:].strip()
                              + "); the stack is stopped. " + retry + " resumes a recorded upgrade, or start it: "

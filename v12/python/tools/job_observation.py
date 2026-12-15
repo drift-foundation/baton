@@ -26,7 +26,7 @@ def observation_age(observed_at, now):
 _STATUS_STAGE_STATES = ("blocked", "queued", "offered", "claimed", "starting",
                         "waiting", "running", "reviewing", "integrating", "answering",
                         "changes-requested", "completed", "exceptional", "cancelled",
-                        "awaiting-answer", "answered")
+                        "awaiting-answer", "answered", "correcting")
 _STATUS_ADAPTER_CODES = ("declaration-set-invalid", "declaration-name-unsupported",
                          "role-output-missing", "other-role-output-required")
 _STATUS_FAULT_CODES = ("agent", "answer", "entitlement", "exchange", "input",
@@ -292,6 +292,8 @@ def _job_headline(job, phases):
             return "FAILED", ("Cancellation also recorded: " + _status_text(held.get("trigger")) + "; shutdown "
                               + _status_text(held.get("shutdown")) + ".")
         return "FAILED", ""
+    if "correcting" in states:
+        return "CORRECTING", "Recorded correction ending; awaiting successor attempt."
     dependencies = job.get("work_dependencies")
     if dependencies and not dependencies["open"] and not job.get("cancellation"):
         observation = dependencies.get("observation") or {}
@@ -772,8 +774,53 @@ def stage_timing(stage, job, observed_at):
     return result
 
 
-def _stage_line(stage, observed_at, job=None, *, fault_sentence=None):
+def _display_stage(stage):
+    """04Q: a scheduling fence is not itself a Run failure between episodes.
+
+    Pre-04Q, every exceptional stage read FAILED; it still does whenever the
+    stage carries failure evidence the existing reason code recognises (a
+    recorded result reason, removal, preparation refusal, exchange fault,
+    worker-declared ending or role-adapter failure) or a refused act or failed
+    ending. Only without such evidence: the latest, well-formed ending
+    superseded-by-correction reads CORRECTING, and a partial or unknown
+    ending reads UNKNOWN. An older correction never hides a successor's
+    failure. The published scheduling document is kept intact.
+    """
     stage = _mapping(stage)
+    if stage.get("state") != "exceptional" or stage.get("attempt_id") is not None or stage.get("episode") is not None:
+        return stage
+    history = stage.get("episodes")
+    latest = history[-1] if type(history) is list and history else None
+    valid = (type(latest) is dict and type(latest.get("episode")) is int and latest["episode"] > 0
+             and type(latest.get("attempt_id")) is str and bool(latest["attempt_id"]))
+    ending = latest.get("ended_state") if valid else None
+    if (_failure_evidence(stage)
+            or any(one.get("state") == "refused" for one in _rows(stage.get("receipts")))
+            or ending in ("claim-refused", "declined", "expired", "settlement-expired")):
+        return stage
+    if ending == "superseded-by-correction":
+        return dict(stage, state="correcting")
+    return dict(stage, state=UNKNOWN)
+
+
+_NO_FAILURE_CAUSE = "failed: stage ended exceptionally; cause unknown"
+
+
+def _failure_evidence(stage):
+    """True when the pre-04Q exceptional reading stands: its reason names a
+    recorded cause, the exchange recorded a faulted ending, or the stage
+    publishes no episode history or an empty one: no episode ever ran, so no
+    correction can be underway and its exceptional state is the only fact
+    (the pre-04Q FAILED rule)."""
+    exchange = stage.get("exchange")
+    terminal = exchange.get("terminal") if type(exchange) is dict else None
+    return ("episodes" not in stage or stage.get("episodes") == []
+            or (type(terminal) is dict and terminal.get("ending") == "faulted")
+            or _ordinary_reason(stage, "exceptional") != _NO_FAILURE_CAUSE)
+
+
+def _stage_line(stage, observed_at, job=None, *, fault_sentence=None):
+    stage = _display_stage(stage)
     interpreted = _attempts(stage, job)
     # W102482 (00A): every admitted attempt carries its own recorded causes.
     # The A1 contract stands: a reserved identity without admission evidence
@@ -1732,6 +1779,8 @@ def _reason(stage, state):
 
 
 def _ordinary_reason(stage, state):
+    if state == "correcting":
+        return "Recorded correction ending; awaiting successor attempt."
     result = _mapping(stage.get("result"))
     if state == "exceptional" and result.get("reason"):
         return "phase failed: " + _status_text(result["reason"])
@@ -1903,7 +1952,9 @@ _POSITIONS = {"offered": "admitted", "claimed": "admitted", "starting": "admitte
 
 def _position(stage, held):
     state = stage.get("state")
-    if state == "blocked":
+    if state == "correcting":
+        position = "correcting"
+    elif state == "blocked":
         closed = [_gate_text(one) for one in _rows(stage.get("gates")) if one.get("open") is False]
         position = "planned — waiting on " + (", ".join(closed) or UNKNOWN)
     elif state == "queued":
@@ -2294,34 +2345,88 @@ _PHASE_SHORT = {"implementation": "impl", "review": "review", "design": "design"
 
 
 def run_progress(job):
-    """Compact counters; an ambiguous current phase or absent fact is unknown."""
-    stages = _rows(_mapping(job).get("stages"))
-    active = [stage for stage in stages if stage.get("state") not in TERMINAL_STATES + HELD_STATES + ("awaiting-answer", "answered")]
-    # A dependency-blocked successor is not the current phase. Keep an ended
-    # final phase visible after completion, but never choose among parallel ones.
+    """The progress cell, "<phase>/<attempt>/<round>" (owner rulings
+    2026-12-15, 04W): the phase currently ACTIVE (a live attempt that has
+    not ended; a phase queued or blocked between rounds is not), otherwise the LAST phase that finished. A phase that has not started is
+    never shown, so a Run with nothing started shows an empty cell. A host
+    Run shows "host/<phase>" for its open host phase, or "host". "?" marks
+    only a contradiction or damage: two phases active at once, an attempt
+    that contradicts its episodes, a missing round count or a damaged kind."""
+    if not isinstance(job, dict):
+        return progress_cell("?", "?", "?")
+    stages = _rows(job.get("stages"))
+    host = _mapping(job.get("host"))
+    started = [stage for stage in stages if _phase_started(stage)]
+    # ACTIVE means a live attempt (episode and attempt_id set) on a phase that
+    # has not ended; running first, then one waiting (on an answer, or held
+    # with its attempt). A phase queued or blocked between rounds has no live
+    # attempt and is not active: the last finished phase shows instead.
+    live = [stage for stage in started if stage.get("episode") is not None and stage.get("attempt_id") is not None
+            and stage.get("state") not in TERMINAL_STATES]
+    active = [stage for stage in live if stage.get("state") not in HELD_STATES + ("awaiting-answer", "answered")] or live
+    if host.get("managed") and len(active) != 1:
+        return _host_progress(host)
+    if len(active) > 1:
+        return progress_cell("?", "?", _rounds(job))
     if not active:
-        active = [stage for stage in stages if stage.get("state") in ("queued", "blocked", "awaiting-answer", "answered") and all(gate.get("open") is True for gate in _rows(stage.get("gates")))]
+        active = [stage for stage in started if stage.get("state") in TERMINAL_STATES][-1:]
     if not active:
-        active = [stage for stage in stages if stage.get("state") in ("changes-requested", "exceptional", "cancelled")]
-    if not active and stages and all(stage.get("state") in TERMINAL_STATES for stage in stages):
-        active = stages[-1:]
-    stage = active[0] if len(active) == 1 else {}
+        return ""
+    stage = active[0]
     number = stage.get("episode")
     attempt = stage.get("attempt_id")
-    if not (type(number) is int and number > 0 and isinstance(attempt, str) and attempt
-            and any(one.get("episode") == number and one.get("attempt_id") == attempt for one in _rows(stage.get("episodes")))):
+    history = _rows(stage.get("episodes"))
+    if number is None and attempt is None and history and stage.get("state") in TERMINAL_STATES:
+        # A finished phase's attempt is its last recorded episode.
+        number = history[-1].get("episode") if type(history[-1].get("episode")) is int and history[-1]["episode"] > 0 else "?"
+    elif not (type(number) is int and number > 0 and isinstance(attempt, str) and attempt
+              and any(one.get("episode") == number and one.get("attempt_id") == attempt for one in history)):
         number = "?"
-    rounds = _mapping(job).get("review_rounds")
-    if type(rounds) is not int or rounds < 0:
-        rounds = "?"
     kind = stage.get("kind")
     # A damaged field degrades to '?', never raises (a dict kind is unhashable).
     phase = _PHASE_SHORT.get(kind, "?") if isinstance(kind, str) else "?"
-    return f"{phase} #{number} · r{rounds}"
+    return progress_cell(phase, number, _rounds(job))
+
+
+def _phase_started(stage):
+    """A phase has started once an attempt of it was launched."""
+    return bool(_rows(stage.get("episodes"))) or stage.get("episode") is not None or stage.get("attempt_id") is not None
+
+
+def _rounds(job):
+    rounds = job.get("review_rounds")
+    return rounds if type(rounds) is int and rounds >= 0 else "?"
+
+
+PROGRESS_LEGEND = ("phase/attempt/round: the active phase, else the last finished; that phase's attempt number (every worker launch: "
+                   "retries, restarts, start-phase and corrections); review rounds that requested changes")
+
+
+def progress_cell(phase, attempt, rounds):
+    """The one place the progress cell is worded (PROGRESS_LEGEND): a phase's
+    short name, its attempt number and its change-request rounds ("?" where
+    damaged). A host Run's cell is host_cell's."""
+    return f"{phase}/{attempt}/{rounds}"
+
+
+def host_cell(phase=None):
+    """A host Run's cell: "host/<phase>" for an open host phase, else "host"."""
+    return "host" if phase is None else "host/" + phase
+
+
+def _host_progress(host):
+    """04W: "host", or "host/<phase>" while a host phase is open."""
+    current = next((one for one in _rows(host.get("phases")) if one.get("phase") == host.get("current")), {})
+    name = current.get("phase")
+    if host.get("closure") or current.get("state") != "open":
+        return host_cell()
+    if not isinstance(name, str) or not name:
+        return host_cell("?")
+    return host_cell(_PHASE_SHORT.get(name, name))
 
 
 def earlier_run_progress(runs):
-    return ["Earlier Run " + str(run.get("job_id")) + ": " + run_progress(run) for run in runs]
+    return ["Earlier Run " + str(run.get("job_id")) + (": " + run_progress(run) if run_progress(run) else "") for run in runs]
 
 
 def job_view(document, job, *, labels=None, fault_sentence=None):
@@ -2347,7 +2452,7 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
         wait_reasons.append("Waiting for worker capacity")
     label = ""
     progress = run_progress(job)
-    summary = progress + (" (? = unknown)" if "?" in progress else "") + "; " + str(count) + " admitted attempt(s) in nonterminal phases"
+    summary = (progress + (" (? = unknown)" if "?" in progress else "") + "; " if progress else "") + str(count) + " admitted attempt(s) in nonterminal phases"
     if job.get("mode") == "MANUAL":
         budget = _mapping(job.get("budget"))
         charged, limit = budget.get("charged_seconds"), budget.get("limit_seconds")
@@ -2667,8 +2772,12 @@ def shared_job_view(document, row, *, now=None):
         run_word = 'UNCERTAIN'
     elif any(_mapping(stage.get('runtime')).get('execution_runtime') == 'uncertain' for stage in stages):
         run_word = 'UNCERTAIN'
-    elif any(stage.get('state') == 'exceptional' for stage in stages):
+    elif observed['headline'] == 'FAILED':
         run_word = 'FAILED'
+    elif observed['headline'] == 'CORRECTING':
+        run_word = 'CORRECTING'
+    elif any(phase['state'] == UNKNOWN for phase in phases):
+        run_word = 'UNCERTAIN'
     elif actions:
         run_word = 'DECISION'
     elif any(confirmed_running(stage) and stage.get('state') not in TERMINAL_STATES for stage in stages):

@@ -906,13 +906,32 @@ def _aggregate(fmt, state, carried, reason=None):
 
 
 
-# Work 028: keep verification isolation opt-in until the compatibility
-# sweep failures and required module verification are resolved.
+# Work 028/03Q: verification isolation is ON BY DEFAULT now that the gate
+# sweep and the mediated process accounting reader are in place. Only the
+# documented explicit opt-out `off` disables it; any other value -- unset,
+# the legacy `landlock`, or a typo -- enforces the boundary, so a misspelled
+# setting fails closed into isolation rather than silently out of it.
 VERIFICATION_ISOLATION_VARIABLE = "BATON_VERIFICATION_ISOLATION"
 
 
 def verification_isolation_enabled():
-    return os.environ.get(VERIFICATION_ISOLATION_VARIABLE) == "landlock"
+    return os.environ.get(VERIFICATION_ISOLATION_VARIABLE) != "off"
+
+
+# 028/03Q: the narrow mediated process accounting reader's address. It is in
+# THIS process's environment only when the adapter itself runs inside a
+# confined verification (Baton's own suites verified in a worker); a command
+# supervisor it launches asks that reader if its `/proc` scan is denied. Production adapters are never confined,
+# so the closed environments they compose are unchanged.
+PROCESS_ACCOUNTING_VARIABLE = "BATON_PROCESS_ACCOUNTING"
+
+
+def _supervised_environment(environment):
+    """`environment` plus the delivered accounting reader, when there is one."""
+    address = os.environ.get(PROCESS_ACCOUNTING_VARIABLE)
+    if not address:
+        return environment
+    return {**environment, PROCESS_ACCOUNTING_VARIABLE: address}
 
 class _Captured:
     """One stream's log handle, its byte count, and its honest ending.
@@ -5005,6 +5024,7 @@ class ClaudeAgent:
             argv = [COMMAND_SUPERVISOR, "--exec", "--seconds", str(seconds),
                     "--deadline", repr(ending), "--label", "provider",
                     "--ledger", supervised["ledger"], "--", *argv]
+            launched = _supervised_environment(launched)
         provider_deadline = time.monotonic() + seconds
         try:
             status, record, partial = self._ran_provider(
@@ -5549,13 +5569,18 @@ class ClaudeAgent:
             # This happens only on the publisher thread, never at launch.
             if not os.path.isabs(root):
                 raise _ActivityUnknown()
-            directory = os.open(os.path.sep, flags)
-            for component in root.split(os.path.sep):
-                if not component:
-                    continue
-                if component in (".", ".."):
-                    raise _ActivityUnknown()
-                child = os.open(component, flags, dir_fd=directory)
+            # 03Q: ANCESTORS ARE PINNED WITH O_PATH and only the final root is
+            # opened for reading, so the walk needs no directory listing on
+            # `/` or another ancestor (a confined verifier, which admits only
+            # its own roots, can run this too). No-follow checks are unchanged.
+            components = [one for one in root.split(os.path.sep) if one]
+            if any(one in (".", "..") for one in components):
+                raise _ActivityUnknown()
+            ancestor = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            directory = os.open(os.path.sep, flags if not components else ancestor)
+            for index, component in enumerate(components):
+                child = os.open(component, flags if index == len(components) - 1 else ancestor,
+                                dir_fd=directory)
                 os.close(directory)
                 directory = child
             scan(directory, 0)
@@ -5810,6 +5835,7 @@ class ClaudeAgent:
                     os.close(reader)
         mask = self._diagnostic_mask()
         boundary = None
+        reader = None
         isolated = False
         if not verification_isolation_enabled():
             # An explicit opt-out lets the verifier read the credential mount,
@@ -5847,12 +5873,21 @@ class ClaudeAgent:
             forbidden.append(baton_worker._CREDENTIAL_ROOT)
             boundary = verification_isolation.Boundary(cwd=cwd, environment=env, pass_fds=pass_fds, forbidden=forbidden)
             # Only declared environment keys reach the verifier, never provider
-            # credentials inherited from the adapter process environment.
-            allowed = {"PATH", "HOME", "TMPDIR", "XDG_CACHE_HOME", "PYTHONPYCACHEPREFIX", "PYTHONPATH"}
+            # credentials inherited from the adapter process environment. The
+            # two disk-root names are declared so a run GIVEN a disk root can
+            # use it confined (03Q).
+            allowed = {"PATH", "HOME", "TMPDIR", "XDG_CACHE_HOME", "PYTHONPYCACHEPREFIX", "PYTHONPATH",
+                       *verification_isolation.DISK_ROOT_VARIABLES}
             if set(env) - allowed:
                 raise verification_isolation.IsolationError("verification environment contains undeclared keys")
+            # The narrow mediated process accounting reader (028/03Q): served
+            # from outside the boundary as the fallback for accounting reads a
+            # stricter confinement would deny; the round-3 boundary itself
+            # grants /proc reads. Nested verification adopts this address.
+            reader = verification_isolation.ProcessAccountingReader()
             try:
-                answered = self._run(argv, cwd=cwd, env={**env, verification_isolation.MOUNTINFO_VARIABLE: boundary.mountinfo}, timeout=seconds,
+                answered = self._run(argv, cwd=cwd, env={**env, verification_isolation.MOUNTINFO_VARIABLE: boundary.mountinfo,
+                                                         verification_isolation.ACCOUNTING_VARIABLE: reader.address}, timeout=seconds,
                                      pass_fds=(*pass_fds, boundary.fd), preexec_fn=boundary.enter,
                                      stdin=subprocess.DEVNULL,
                                      stdout=out.fileno_or_devnull,
@@ -5877,6 +5912,8 @@ class ClaudeAgent:
         finally:
             if boundary is not None:
                 boundary.close()
+            if reader is not None:
+                reader.close()
             self._verification_isolation = "enforced: Linux Landlock read allowlist" if isolated else "not run: credential isolation or command startup failed"
             for name, reader, offset in readers:
                 try:
@@ -6320,7 +6357,7 @@ class ClaudeAgent:
                 [COMMAND_SUPERVISOR, "--exec", "--seconds", str(limit),
                  "--deadline", repr(ending), "--label", "check",
                  "--ledger", ledger, "--", *task["verification"]],
-                cwd=copy, env=environment, stdin=subprocess.DEVNULL,
+                cwd=copy, env=_supervised_environment(environment), stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=True)
         except OSError:

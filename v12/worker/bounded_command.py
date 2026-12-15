@@ -56,10 +56,59 @@ PR_SET_CHILD_SUBREAPER = 36
 TIMED_OUT, UNABLE, NOT_STARTED = 124, 125, 127
 
 
+ACCOUNTING_VARIABLE = "BATON_PROCESS_ACCOUNTING"
+
+
+def _mediated_descendants():
+    """This process's own descendants from the delivered accounting reader.
+
+    028/03Q: where the `/proc` scan is DENIED (a stricter confinement than the
+    round-3 boundary, or a hidepid mount), a supervisor running there --
+    Baton's own suites verified inside a worker -- asks the narrow reader the
+    adapter serves from outside the boundary.
+    It answers only for the CONNECTING process. None when nothing answers.
+    """
+    import socket
+
+    address = os.environ.get(ACCOUNTING_VARIABLE)
+    if not address:
+        return None
+    try:
+        held = socket.socket(socket.AF_UNIX)
+        try:
+            held.settimeout(5)
+            held.connect(address)
+            held.sendall(b"descendants\n")
+            raw = b""
+            while len(raw) < 1 << 20:
+                piece = held.recv(65536)
+                if not piece:
+                    break
+                raw += piece
+        finally:
+            held.close()
+        answer = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    found = answer.get("descendants") if type(answer) is dict else None
+    if type(found) is not list or not all(type(pid) is int for pid in found):
+        return None
+    return found
+
+
 def descendants(root):
     """Every live, non-zombie process whose parent chain reaches `root`."""
     parents = {}
-    for name in os.listdir("/proc"):
+    try:
+        names = os.listdir("/proc")
+    except PermissionError:
+        # A DENIED scan is mediated for this supervisor's own subtree, never
+        # guessed: no answer re-raises, so nothing is reported gone unseen.
+        found = _mediated_descendants() if root == os.getpid() else None
+        if found is None:
+            raise
+        return found
+    for name in names:
         if not name.isdigit():
             continue
         try:

@@ -32,8 +32,12 @@ class FailureCause(adapter.LineCase):
                                             os.path.join(self.home, 'no-layout-selection')))
         self.enterContext(mock.patch.object(claude_agent.ClaudeAgent, 'LAYOUT_MARKER',
                                             os.path.join(self.home, 'no-layout-marker')))
-        # Exercise explicit enablement while full compatibility acceptance is pending.
-        self.enterContext(mock.patch.dict(os.environ, {claude_agent.VERIFICATION_ISOLATION_VARIABLE: 'landlock'}))
+        # 03Q: isolation is the default. These fixtures clear the variable so
+        # they exercise exactly the deployed default path. A delivered
+        # BATON_PROCESS_ACCOUNTING address is kept: under nested confined
+        # verification the adapter adopts it, exactly as deployed.
+        self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop(claude_agent.VERIFICATION_ISOLATION_VARIABLE, None)
         self.logs = Path(self.home, 'logs')
         self.logs.mkdir()
         owner = log_fixture.LogRoom()
@@ -156,10 +160,12 @@ unittest.main()
         self.assertEqual(attempt_logs.capture_state(self.delivery, 'verification.stdout')['state'], 'partial')
 
     def test_denied_read_names_enforced_boundary_everywhere(self):
-        denied = Path(self.home, 'outside-verification-roots')
-        denied.write_text('not a credential')
+        # 03Q round 3 "deny credentials only": an ordinary path outside the
+        # verification roots is readable; a credential root is what is denied.
+        denied = Path(self.credentials, 'denied-fixture')
+        denied.write_text('a credential-root file')
         # Readable without isolation, denied by the real child boundary.
-        self.assertEqual(denied.read_text(), 'not a credential')
+        self.assertEqual(denied.read_text(), 'a credential-root file')
         record = self.run_turn(f'from pathlib import Path\nPath({str(denied)!r}).read_text()\n')
         details = record['verification']
         self.assertEqual(details['cause']['category'], 'environment/resource')
@@ -207,16 +213,185 @@ finally:
 root = _disk_root_outside_the_checkout()
 assert source_boundary.filesystem_of(root) not in source_boundary.MEMORY_FILESYSTEMS
 assert workspaces.mount_table()
-for forbidden in ('/proc/self/environ', '/proc/self/mountinfo', '/proc/1/environ'):
+# Round 3: this process's own /proc is readable; the environment of a process
+# OUTSIDE the domain (init's) is not. (This probe also runs as a descendant
+# whose parent is inside the domain, so the supervising parent is proved in
+# test_everything_but_credentials_is_readable instead.)
+assert Path('/proc/self/mountinfo').read_bytes()
+for forbidden in ('/proc/1/environ',):
     try: Path(forbidden).read_bytes()
     except PermissionError: pass
-    else: raise AssertionError('general process access was granted')
+    else: raise AssertionError('another process environment was readable')
 print('pty and disk probe passed')
 """
         code = probe + f"\nimport subprocess, sys\nsubprocess.run([sys.executable, '-c', {probe!r}], check=True)\n"
         self.assertEqual(agent._ran([sys.executable, '-c', code], cwd=repo, seconds=30, env=environment), 0,
                          agent._verification_tails)
         self.assertEqual(agent._verification_tails['stdout_tail'].count('pty and disk probe passed'), 2)
+
+    def test_denied_process_accounting_is_mediated_not_granted(self):
+        # 03Q: the real adapter boundary with the real delivered reader. Round
+        # 3 grants /proc reads, so the reader is the FALLBACK for a runtime
+        # where /proc is denied (hidepid, a stricter confinement); that denial
+        # is modelled in the child. The accounting queries are answered from
+        # outside, coherently with this domain, and a restoration launch
+        # stays accountable.
+        repo = Path(__file__).resolve().parents[4]
+        agent = claude_agent.ClaudeAgent(run=subprocess.run)
+        environment = {'PATH': os.path.dirname(sys.executable) + os.pathsep + '/usr/bin:/bin',
+                       'TMPDIR': str(self.command), 'HOME': str(self.command),
+                       'PYTHONPATH': os.pathsep.join((str(repo / 'v12/python'), str(repo / 'v12/python/src')))}
+        code = '''import os
+from tools import process_accounting, stack, stage_execution
+assert os.environ.get(process_accounting.VARIABLE), 'no accounting reader address was delivered'
+assert open('/proc/sys/kernel/random/boot_id').read().strip(), 'round 3 grants /proc reads'
+import builtins
+real_open = builtins.open
+def denied(name, *rest, **named):
+    if isinstance(name, str) and name.startswith('/proc/'):
+        raise PermissionError(13, 'denied', name)
+    return real_open(name, *rest, **named)
+builtins.open = denied
+domain = stage_execution._issuing_domain()
+assert domain and domain['boot'] and ':' in domain['pid_namespace'], domain
+assert type(stage_execution._process_started(os.getpid())) is int
+state, started = stack._proc(os.getpid())
+assert state in ('R', 'S') and type(started) is int, (state, started)
+assert stack._proc(2 ** 30) == ('absent', None)
+try:
+    stage_execution._process_started(2 ** 30)
+except (ProcessLookupError, FileNotFoundError):
+    pass
+else:
+    raise AssertionError('an absent process answered a start instant')
+# The reader serves process accounting only, and only well-formed queries.
+for query in ('environ 1', 'started ../1', 'started 0', 'domain extra'):
+    assert process_accounting.mediated(query) == {'error': 'unsupported process accounting query'}, query
+records = []
+run = stage_execution.restoration_launcher(lambda kind, value: records.append(kind))
+assert run(['git', 'version'])['returncode'] == 0
+assert records == ['intent', 'group'], records
+print('mediated process accounting proved')
+'''
+        self.assertEqual(agent._ran([sys.executable, '-c', code], cwd=repo, seconds=60, env=environment), 0,
+                         agent._verification_tails)
+        self.assertIn('mediated process accounting proved', agent._verification_tails['stdout_tail'])
+        self.assertEqual(agent._verification_isolation, 'enforced: Linux Landlock read allowlist')
+
+    def test_confined_command_supervisor_sees_only_its_own_descendants(self):
+        # 03Q: the image's command supervisor (bounded_command) scans /proc
+        # for the descendants it must end. Where that scan is denied (modelled
+        # here; round 3 grants it), the delivered reader answers `descendants` for the
+        # CONNECTING process only (SO_PEERCRED), so the supervisor still sees
+        # and ends what its command left, and no caller learns another tree.
+        repo = Path(__file__).resolve().parents[4]
+        agent = claude_agent.ClaudeAgent(run=subprocess.run)
+        environment = {'PATH': os.path.dirname(sys.executable) + os.pathsep + '/usr/bin:/bin',
+                       'TMPDIR': str(self.command), 'HOME': str(self.command),
+                       'PYTHONPATH': os.pathsep.join((str(repo / 'v12/python'), str(repo / 'v12/worker')))}
+        code = '''import os, subprocess
+import bounded_command
+from tools import process_accounting
+# Round 3 grants /proc listing; the mediated path is the fallback where it is
+# denied, modelled here.
+assert os.listdir('/proc')
+real_listdir = os.listdir
+def denied(name='.'):
+    if name == '/proc':
+        raise PermissionError(13, 'denied', name)
+    return real_listdir(name)
+bounded_command.os.listdir = denied
+child = subprocess.Popen(['sleep', '60'])
+assert bounded_command.descendants(os.getpid()) == [child.pid], bounded_command.descendants(os.getpid())
+ended, gone = bounded_command.end_descendants(os.getpid(), grace=5)
+assert (ended, gone) == (1, True), (ended, gone)
+assert child.wait(5) is not None
+assert bounded_command.descendants(os.getpid()) == []
+# Another process's tree is never answered: no operand names a root.
+try:
+    bounded_command.descendants(1)
+except PermissionError:
+    pass
+else:
+    raise AssertionError('a foreign root was answered')
+assert process_accounting.mediated('descendants 1') == {'error': 'unsupported process accounting query'}
+print('mediated supervisor descendants proved')
+'''
+        self.assertEqual(agent._ran([sys.executable, '-c', code], cwd=repo, seconds=60, env=environment), 0,
+                         agent._verification_tails)
+        self.assertIn('mediated supervisor descendants proved', agent._verification_tails['stdout_tail'])
+        self.assertEqual(agent._verification_isolation, 'enforced: Linux Landlock read allowlist')
+        with mock.patch.dict(os.environ):
+            os.environ.pop('BATON_PROCESS_ACCOUNTING', None)
+            self.assertEqual(claude_agent._supervised_environment({'PATH': '/bin'}), {'PATH': '/bin'})
+            os.environ['BATON_PROCESS_ACCOUNTING'] = '/delivered/reader.sock'
+            self.assertEqual(claude_agent._supervised_environment({'PATH': '/bin'}),
+                             {'PATH': '/bin', 'BATON_PROCESS_ACCOUNTING': '/delivered/reader.sock'})
+
+    def test_the_granted_mount_table_stays_pinned_for_the_boundary(self):
+        # 03Q host sweep: a procfs lookup after dentry reclaim yields a NEW
+        # inode, and a Landlock rule names an inode, so the mountinfo grant
+        # was intermittently lost under load. The supervisor now holds one
+        # O_PATH descriptor on exactly the granted file until close().
+        import stat as _stat
+        import verification_isolation
+        with mock.patch.dict(os.environ):
+            os.environ.pop(verification_isolation.MOUNTINFO_VARIABLE, None)
+            boundary = verification_isolation.Boundary(cwd=str(self.command), environment={}, pass_fds=(), forbidden=[])
+        try:
+            self.assertEqual(boundary.mountinfo, f'/proc/{os.getpid()}/mountinfo')
+            held, named = os.fstat(boundary.pinned), os.stat(boundary.mountinfo)
+            self.assertTrue(_stat.S_ISREG(held.st_mode))
+            self.assertEqual((held.st_dev, held.st_ino), (named.st_dev, named.st_ino))
+            self.assertFalse(os.get_inheritable(boundary.pinned))
+        finally:
+            pinned = boundary.pinned
+            boundary.close()
+        self.assertIsNone(boundary.pinned)
+        with self.assertRaises(OSError):
+            os.fstat(pinned)
+
+    def test_nested_verification_adopts_the_delivered_reader(self):
+        import verification_isolation
+        with mock.patch.dict(os.environ, {verification_isolation.ACCOUNTING_VARIABLE: '/delivered/reader.sock'}):
+            reader = verification_isolation.ProcessAccountingReader()
+            self.assertEqual(reader.address, '/delivered/reader.sock')
+            self.assertIsNone(reader.child)
+            reader.close()
+
+    def test_reader_binds_despite_an_overlong_tmpdir(self):
+        # A dispatched run's TMPDIR lives under its storage root and overflows
+        # the bounded AF_UNIX address, which broke every verification start
+        # ("the process accounting reader did not start") once isolation
+        # became the default (JoinedFlow regression). The reader must bind
+        # under the short system tmp instead of re-using the overlong one.
+        import verification_isolation
+        from tools import process_accounting
+        deep = self.command / ('deep-' + 'x' * 96)
+        deep.mkdir()
+        with mock.patch.dict(os.environ):
+            os.environ.pop(verification_isolation.ACCOUNTING_VARIABLE, None)
+            reader = verification_isolation.ProcessAccountingReader(directory=str(deep))
+        try:
+            self.assertIsNotNone(reader.child)
+            self.assertLessEqual(len(reader.address), 100)
+            # The reader answers; under a containing confined run the answer
+            # may be a denial record, never silence or a dead socket.
+            with mock.patch.dict(os.environ, {process_accounting.VARIABLE: reader.address}):
+                self.assertIsInstance(process_accounting.mediated('domain'), dict)
+        finally:
+            reader.close()
+        self.assertEqual(os.listdir(deep), [])
+
+    def test_without_a_reader_denied_accounting_stays_unknown(self):
+        # The fail-closed readings survive: no delivered address means a
+        # denied read is unknown, never a guess and never an ending.
+        from tools import process_accounting
+        with mock.patch.dict(os.environ):
+            os.environ.pop(process_accounting.VARIABLE, None)
+            self.assertIsNone(process_accounting.mediated('domain'))
+        with mock.patch.dict(os.environ, {process_accounting.VARIABLE: str(self.command / 'absent.sock')}):
+            self.assertIsNone(process_accounting.mediated('domain'))
 
     def test_ancestor_pinning_needs_no_directory_listing(self):
         repo = Path(__file__).resolve().parents[4]
@@ -258,13 +433,25 @@ with tempfile.TemporaryDirectory() as room:
     record = dict(locator=path.as_uri(), bytes=7, content_digest=digest_of_bytes(b'fixture'))
     assert review_response._read(record, 100) == b'fixture'
 original = os.environ['BATON_VERIFICATION_MOUNTINFO']
+# 03Q round 3: /proc is readable now, so the substitute path is consulted only
+# where the own table is DENIED; model that denial to keep its validation proved.
+import builtins
+real_open = builtins.open
+def denied(name, *rest, **named):
+    if name == '/proc/self/mountinfo':
+        raise PermissionError(13, 'denied')
+    return real_open(name, *rest, **named)
 try:
+    builtins.open = denied
     os.environ['BATON_VERIFICATION_MOUNTINFO'] = '/etc/passwd'
     try: workspaces.mount_table()
     except ContractRefusal: pass
     else: raise AssertionError('an arbitrary mount-table substitute was accepted')
 finally:
+    builtins.open = real_open
     os.environ['BATON_VERIFICATION_MOUNTINFO'] = original
+# `/` is always an ancestor of a credential root: entries are reachable by
+# path, the directory itself is not listable.
 try: os.listdir('/')
 except PermissionError: pass
 else: raise AssertionError('root listing was granted')
@@ -280,7 +467,10 @@ print('ancestor pinning passed without directory-listing access')
         # Model the image's separate disk scratch with a real external disk
         # directory, so host tests need not create the fixed /scratch mount.
         # HOME/TMPDIR stay separate; no mount or credential access is mocked.
-        with tempfile.TemporaryDirectory(dir=disk_roots.disk_backed_root()) as disk, tempfile.TemporaryDirectory(dir='/tmp') as room:
+        # 03Q: the room lives under this process's own TMPDIR, not a literal
+        # /tmp -- when this suite itself runs confined, /tmp is outside the
+        # outer allowlist and its cleanup cannot even list what it created.
+        with tempfile.TemporaryDirectory(dir=disk_roots.disk_backed_root()) as disk, tempfile.TemporaryDirectory() as room:
             self.enterContext(mock.patch.object(verification_isolation, '_DISK_SCRATCH', disk))
             home = Path(room, 'home'); home.mkdir()
             secret = Path(room, 'secret'); secret.write_text('fixture-secret')
@@ -321,6 +511,86 @@ else: raise AssertionError('credential read permitted')
             result = run(denied, forbidden + [str(protected)])
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_given_disk_root_is_usable_and_credentials_stay_denied(self):
+        # 03Q: a run GIVEN a disk root by name uses it confined. Round 3
+        # ("deny credentials only"): its siblings and a shared system root
+        # such as /var/tmp are readable too; a credential beside it stays
+        # denied, and a given root enclosing a credential refuses outright.
+        import verification_isolation
+        from tests.manager import disk_roots
+        repo = Path(__file__).resolve().parents[4]
+        with tempfile.TemporaryDirectory(dir=disk_roots.disk_backed_root()) as outside, \
+                tempfile.TemporaryDirectory() as room:
+            # Model the host: no wholesale disk-scratch fallback, and the given
+            # root's parent is writable disk storage the boundary never grants.
+            self.enterContext(mock.patch.object(verification_isolation, '_DISK_SCRATCH', '/does-not-exist'))
+            given = Path(outside, 'disk'); given.mkdir(mode=0o700)
+            sibling = Path(outside, 'sibling'); sibling.write_text('fixture-sibling')
+            credentials = Path(outside, 'credentials'); credentials.mkdir()
+            (credentials / 'bearer').write_text('fixture-credential')
+            home = Path(room, 'home'); home.mkdir()
+            env = {'PATH': '/usr/bin:/bin', 'HOME': str(home), 'TMPDIR': str(home),
+                   'BATON_V12_DISK_ROOT': str(given), 'BATON_V12_STACK_TEST_ROOT': str(given),
+                   'PYTHONPATH': os.pathsep.join((str(repo / 'v12/python'), str(repo / 'v12/python/src')))}
+            forbidden = [str(credentials), '/run/baton/credentials', '/run/baton/provider-home']
+            code = """import os, sqlite3
+from pathlib import Path
+from tests.tools.test_stack import _disk_root_outside_the_checkout
+root = _disk_root_outside_the_checkout()
+assert os.path.realpath(root) == os.path.realpath(GIVEN), root
+connection = sqlite3.connect(os.path.join(root, 'store.sqlite'))
+connection.execute('create table proof (x)')
+connection.close()
+assert Path(SIBLING).read_bytes() == b'fixture-sibling'
+try: Path(CREDENTIAL).read_bytes()
+except PermissionError: pass
+else: raise AssertionError('a credential beside the given root was readable')
+print('given disk root proved')
+""".replace('GIVEN', repr(str(given))).replace('SIBLING', repr(str(sibling))) \
+                .replace('CREDENTIAL', repr(str(credentials / 'bearer')))
+            boundary = verification_isolation.Boundary(cwd=repo, environment=env, pass_fds=(), forbidden=forbidden)
+            try:
+                env[verification_isolation.MOUNTINFO_VARIABLE] = boundary.mountinfo
+                result = subprocess.run([sys.executable, '-B', '-c', code], cwd=repo, env=env,
+                    pass_fds=(boundary.fd,), preexec_fn=boundary.enter, capture_output=True, timeout=60)
+            finally:
+                boundary.close()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b'given disk root proved', result.stdout)
+            # A shared system root is an ordinary readable root now, by either
+            # name, as long as it does not enclose a credential root.
+            for name in verification_isolation.DISK_ROOT_VARIABLES:
+                verification_isolation.Boundary(cwd=repo, environment={**env, name: '/var/tmp'},
+                                                pass_fds=(), forbidden=['/run/baton/credentials']).close()
+            # A given root enclosing a registered credential refuses outright.
+            with self.assertRaisesRegex(verification_isolation.IsolationError, 'overlaps'):
+                verification_isolation.Boundary(cwd=repo, environment={**env, 'BATON_V12_DISK_ROOT': outside},
+                                                pass_fds=(), forbidden=forbidden)
+
+    def test_adapter_declares_the_given_disk_root_names(self):
+        # The adapter refuses undeclared environment members; the two disk-root
+        # names are DECLARED, so a run given one verifies with it confined.
+        from tests.manager import disk_roots
+        repo = Path(__file__).resolve().parents[4]
+        outside = self.enterContext(tempfile.TemporaryDirectory(dir=disk_roots.disk_backed_root()))
+        given = Path(outside, 'disk'); given.mkdir(mode=0o700)
+        agent = claude_agent.ClaudeAgent(run=subprocess.run)
+        environment = {'PATH': os.path.dirname(sys.executable) + os.pathsep + '/usr/bin:/bin',
+                       'TMPDIR': str(self.command), 'HOME': str(self.command),
+                       'BATON_V12_DISK_ROOT': str(given), 'BATON_V12_STACK_TEST_ROOT': str(given),
+                       'PYTHONPATH': os.pathsep.join((str(repo / 'v12/python'), str(repo / 'v12/python/src')))}
+        code = ("import os, sqlite3\n"
+                "from tests.tools.test_stack import _disk_root_outside_the_checkout\n"
+                f"assert os.path.realpath(_disk_root_outside_the_checkout()) == {os.path.realpath(given)!r}\n"
+                f"connection = sqlite3.connect(os.path.join({str(given)!r}, 'store.sqlite'))\n"
+                "connection.execute('create table proof (x)')\n"
+                "connection.close()\n"
+                "print('declared disk root verified confined')\n")
+        self.assertEqual(agent._ran([sys.executable, '-B', '-c', code], cwd=repo, seconds=60,
+                                    env=environment), 0, agent._verification_tails)
+        self.assertIn('declared disk root verified confined', agent._verification_tails['stdout_tail'])
+        self.assertEqual(agent._verification_isolation, 'enforced: Linux Landlock read allowlist')
+
     def test_provider_unable_keeps_its_structured_reason(self):
         record = self.run_turn("print('changed')\n", unable=dict(category='dependency/tooling',
             reason='required fixture package is absent', step='python -m fixture_tests', test_ids=['tests.example.case']))
@@ -345,6 +615,67 @@ else: raise AssertionError('credential read permitted')
         agent._ran([sys.executable, '-c', "print('opaque-fixture-credential-value')"], cwd=self.command, seconds=5, env={})
         self.assertEqual(agent._verification_tails['stdout_tail'], '[redacted]')
 
+
+    def test_everything_but_credentials_is_readable(self):
+        # 03Q round 3, owner ruling 2026-12-15 "deny credentials only": the
+        # verifier reads system paths tests and tools need -- the resolver
+        # configuration's real target, /tmp, /var/tmp, /proc state, stat,
+        # mountinfo and listing, another process's state -- while credential
+        # roots and another process's environment, memory and descriptors
+        # stay unreadable, through every alias.
+        import tempfile
+        shared = {}
+        for root in ('/tmp', '/var/tmp'):
+            fd, place = tempfile.mkstemp(prefix='03q-granted-', dir=root)
+            os.write(fd, b'granted')
+            os.close(fd)
+            self.addCleanup(os.unlink, place)
+            shared[root] = place
+        repo = Path(__file__).resolve().parents[4]
+        agent = claude_agent.ClaudeAgent(run=subprocess.run)
+        environment = {'PATH': os.path.dirname(sys.executable) + os.pathsep + '/usr/bin:/bin',
+                       'TMPDIR': str(self.command), 'HOME': str(self.command)}
+        credential = str(Path(self.credentials, 'fixture'))
+        code = f'''import os, sys
+granted = {sorted(shared.values())!r}
+for place in granted:
+    assert open(place).read() == 'granted', place
+resolver = os.path.realpath('/etc/resolv.conf')
+if os.path.exists(resolver):
+    open(resolver).read()
+# An ancestor of a credential root is reachable by path but not listable
+# (the structural carve-out); any other directory lists.
+for root in ('/tmp', '/var/tmp'):
+    try:
+        os.listdir(root)
+        listed = True
+    except PermissionError:
+        listed = False
+    assert listed is not {credential!r}.startswith(root + '/'), root
+assert os.listdir('/proc')
+open('/proc/self/stat').read(); open('/proc/self/mountinfo').read()
+open('/proc/self/status').read(); open(f'/proc/{{os.getppid()}}/stat').read()
+parent = os.getppid()
+denied = [{credential!r}, '/proc/self/root' + {credential!r}, f'/proc/{{parent}}/root' + {credential!r},
+          f'/proc/{{parent}}/environ', f'/proc/{{parent}}/mem', f'/proc/{{parent}}/fd/0', '/proc/1/environ']
+for place in denied:
+    try:
+        open(place, 'rb').read(1)
+    except PermissionError:
+        continue
+    raise AssertionError('readable: ' + place)
+try:
+    os.readlink(f'/proc/{{parent}}/fd/0')
+except PermissionError:
+    pass
+else:
+    raise AssertionError('another process descriptor alias was resolved')
+print('everything but credentials is readable')
+'''
+        self.assertEqual(agent._ran([sys.executable, '-c', code], cwd=repo, seconds=30, env=environment), 0,
+                         agent._verification_tails)
+        self.assertIn('everything but credentials is readable', agent._verification_tails['stdout_tail'])
+        self.assertEqual(agent._verification_isolation, 'enforced: Linux Landlock read allowlist')
 
     def test_verifier_cannot_read_credentials_or_parent_process(self):
         credential = str(Path(self.credentials, 'fixture'))
@@ -379,15 +710,35 @@ sys.exit(1)
         self.assertEqual(details['isolation'], 'enforced: Linux Landlock read allowlist')
         self.assertNotIn('opaque-fixture-credential-value', json.dumps(details))
 
-    def test_isolation_remains_opt_in_until_compatibility_is_complete(self):
+    def test_isolation_is_the_default_and_only_off_disables_it(self):
+        # 03Q replaced the 028 opt-in: the unset deployment enforces the
+        # boundary, the documented opt-out is exactly `off`, and a typo fails
+        # closed INTO isolation rather than silently out of it.
         with mock.patch.dict(os.environ):
             os.environ.pop(claude_agent.VERIFICATION_ISOLATION_VARIABLE, None)
-            self.assertFalse(claude_agent.verification_isolation_enabled())
-            for value in ('off', '', 'typo'):
-                os.environ[claude_agent.VERIFICATION_ISOLATION_VARIABLE] = value
-                self.assertFalse(claude_agent.verification_isolation_enabled())
-            os.environ[claude_agent.VERIFICATION_ISOLATION_VARIABLE] = 'landlock'
             self.assertTrue(claude_agent.verification_isolation_enabled())
+            for value in ('landlock', '', 'typo', 'OFF'):
+                os.environ[claude_agent.VERIFICATION_ISOLATION_VARIABLE] = value
+                self.assertTrue(claude_agent.verification_isolation_enabled(), value)
+            os.environ[claude_agent.VERIFICATION_ISOLATION_VARIABLE] = 'off'
+            self.assertFalse(claude_agent.verification_isolation_enabled())
+
+    def test_codex_verification_shares_the_default_on_boundary(self):
+        # 03Q: the switch lives in claude_agent, but Codex verification is the
+        # SAME code path (CodexAgent inherits _verify/_ran), so the unset
+        # deployment confines a Codex verifier too: another process's
+        # environment stays unreadable.
+        import codex_agent
+        self.assertIs(codex_agent.CodexAgent._ran, claude_agent.ClaudeAgent._ran)
+        self.assertIs(codex_agent.CodexAgent._verify, claude_agent.ClaudeAgent._verify)
+        with mock.patch.dict(os.environ):
+            os.environ.pop(claude_agent.VERIFICATION_ISOLATION_VARIABLE, None)
+            agent = codex_agent.CodexAgent(run=subprocess.run)
+            status = agent._ran([sys.executable, '-c', "open('/proc/1/environ').read()"],
+                                cwd=self.command, seconds=30, env={})
+        self.assertNotEqual(status, 0)
+        self.assertEqual(agent._verification_isolation, 'enforced: Linux Landlock read allowlist')
+        self.assertIn('PermissionError', agent._verification_tails.get('stderr_tail', ''))
 
     def test_explicit_isolation_opt_out_withholds_output_but_names_the_cause(self):
         # With explicit opt-out the verifier could read

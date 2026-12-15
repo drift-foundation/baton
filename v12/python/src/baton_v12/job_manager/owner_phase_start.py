@@ -364,3 +364,38 @@ def answer_request(store, request, answer):
         answer = dict(receipt_operation=receipt['operation_id'], receipt_signature=receipt['signature'])
     return store.transact(request['request_id'] + ':answer', ANSWER,
                           job_signature(ANSWER, request), lambda _: answer)
+
+
+def acknowledge(store, request, answer, record, *, what, stream=None):
+    """Record one performed request's answer; a failure stays the request's own.
+
+    Job 00L. The performed act is journalled under its own operation and an
+    exact retry replays it, so a refusal while recording THIS acknowledgment
+    after a committed action must not stop the serving manager, repeat the act
+    or silently hide what was committed. The first failure is answered by a
+    bounded fallback refusal that exposes the affected request and names the
+    runnable fix; if even that cannot be recorded, the request stays queued for
+    the next serving pass and the reason is reported, never raised.
+    """
+    import sys
+    import traceback
+    from ..contracts import ContractRefusal
+    out = stream if stream is not None else sys.stderr
+    try:
+        return record(store, request, answer)
+    except Exception as failure:                             # noqa: BLE001
+        traceback.print_exc(file=out)
+        head = ('refusal' if isinstance(failure, ContractRefusal)
+                else type(failure).__name__)
+        fallback = {'refusal': dict(category='ambiguous', code='operation', message=(
+            f"the serving manager performed {what} request {request['request_id']} and could not record "
+            f"its acknowledgment ({head}: {str(failure)[:1024]}); any committed receipt and effects are "
+            f"retained -- run the same command again to read the recorded outcome"))}
+        try:
+            return record(store, request, fallback)
+        except Exception:                                    # noqa: BLE001
+            traceback.print_exc(file=out)
+            print(f"{what} request {request['request_id']}: no acknowledgment could be confirmed "
+                  f"recorded; if it is still unanswered the next serving pass retries it",
+                  file=out, flush=True)
+            return None

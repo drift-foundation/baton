@@ -207,6 +207,10 @@ class AFailedStepNamesTheWayOn(DeployFixture):
         self.assertEqual(self.run.calls[-1][1], "start")
         self.assertIn("the installed runtime was started again", str(refused.exception))
         self.assertEqual(instance.read(place)["runtime"], before)
+        # 04X: it names the step to run by hand, not "fix the cause".
+        self.assertNotIn("fix the cause", str(refused.exception))
+        self.assertIn("instance upgrade-runtime --instance " + str(place), str(refused.exception))
+        self.assertIn("just start " + str(place.parent), str(refused.exception))
 
     def test_an_identity_that_disagrees_with_the_manifest_is_refused_naming_a_rollback(self):
         place = self.instance()
@@ -342,6 +346,223 @@ class EachRuntimeInItsOwnSpelling(DeployFixture):
         # S6 nouns with the former operand; spelling 3 takes `--request-id`.
         self.assertIn(" --operation-id deploy-", said)
         self.assertNotIn("--request-id", said)
+
+
+class AnAdapterChangeDeploysTheReleaseImages(DeployFixture):
+    """Job 04X, field incident 2026-12-15: release 38 reworded the worker
+    instructions every adapter embeds, so the new runtime refused the stored
+    adapters inside upgrade-runtime, after the stop. Deploy now asks the
+    target's own provider policy (the probe that qualifies an image, run over
+    the release's worker-context) before anything stops; on a change the
+    target runtime builds its worker images (`pool install-images`, docker
+    answered by the fixture) and upgrade-runtime gets the complete plan."""
+
+    PIN = {"codex": "sha256:" + "1" * 64, "claude": "sha256:" + "2" * 64}
+    BUILT = {"codex": "sha256:" + "c" * 64, "claude": "sha256:" + "d" * 64}
+
+    def setUp(self):
+        super().setUp()
+        # The images the fixture "builds" do not exist; each one's qualification
+        # (installed tree, CLI build, in-image adapter probe) is the real
+        # `adapter_policy_upgrade.qualify` in the test that refuses on it, and a
+        # labelled recorder here, keeping the row it was given.
+        from unittest import mock
+        from tools import adapter_policy_upgrade
+        self.qualified = []
+        self.real_qualify = adapter_policy_upgrade.qualify
+        patcher = mock.patch.object(adapter_policy_upgrade, "qualify", side_effect=lambda worker, source, build: (
+            self.qualified.append((worker["worker_id"], worker["deployment"]["image_digest"],
+                                   worker["deployment"]["adapter_digest"], source, build))
+            or self.prestop.append(worker) or {}))
+        self.prestop = []
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def workers(self, place, *, changed):
+        from baton_v12 import provider_policy
+        from tools import worker_image_install
+        source = Path(release_fixture.__file__).resolve().parents[3]
+        rows = []
+        for provider, model, role in (("codex", "gpt-6-astra", "review"), ("claude", "claude-fable-5", "implementation")):
+            build = worker_image_install.cli_build((source / "worker" / ("Dockerfile." + provider)).read_text())
+            selection = dict(provider=provider, requested_model=model, reported_identity=model, cli_build=build)
+            adapter = provider_policy.digest(provider_policy.adapter(selection, network="baton-net", design=False))
+            rows.append({"worker_id": provider + "-worker", "role": role, "deployment": {
+                "network": "baton-net", "image_digest": self.PIN[provider],
+                "adapter_digest": "sha256:" + "0" * 64 if changed == provider or changed is True else adapter,
+                "profile_name": provider + "-profile", "profile_digest": "sha256:" + "3" * 64,
+                "input_manifest": {"worker_image_digest": self.PIN[provider], "manifest_digest": "sha256:" + "4" * 64},
+                "provider_contract": {"selection": selection, "adapter": {"provider": provider},
+                                      "runtime_profile": {"name": provider + "-profile", "provider": provider,
+                                                          "image_reference": self.PIN[provider],
+                                                          "image_digest": self.PIN[provider], "cli_build": build}}}})
+        # A worker without a provider contract is not part of the plan.
+        rows.append({"worker_id": "verifier", "role": "verification", "deployment": {"network": "baton-net"}})
+        Path(instance.read(place)["deployment"]).write_text(json.dumps({"workers": rows}))
+        return rows
+
+    def kinds(self):
+        def kind(call):
+            if call[0] == sys.executable:
+                return "probe"
+            if call[0] == "docker":
+                return "docker"
+            if "install-images" in call:
+                return "install-images"
+            return next(a for a in call[1:] if not a.startswith("-") and not a.startswith("/")
+                        and a not in ("instance", "scheduler"))
+        return [kind(c) for c in self.run.calls if c[0] != "git"]
+
+    def test_an_instructions_change_deploys_in_one_command_with_the_plan_passed(self):
+        place = self.instance()
+        rows = self.workers(place, changed="claude")
+        self.run.calls.clear()
+        self.assertEqual(self.deploy(place, VERSION), 0)
+        # Asked and built before the stop; one plan for every provider worker.
+        self.assertEqual(self.kinds(), ["status", "identity", "probe", "probe", "install-images", "docker", "docker",
+                                        "stop", "upgrade-runtime", "start", "identity"])
+        upgrade = [c for c in self.run.calls if "upgrade-runtime" in c][0]
+        self.assertIn("--worker-images", upgrade)
+        (plan,) = self.run.plans
+        self.assertTrue(plan["source"].endswith("/" + release.WORKER_CONTEXT), plan["source"])
+        self.assertEqual(plan["workers"], [
+            {"worker": row["worker_id"], "from_image": self.PIN[p], "image": self.BUILT[p],
+             "cli_build": row["deployment"]["provider_contract"]["selection"]["cli_build"]}
+            for row, p in zip(rows, ("codex", "claude"))])
+        install = [c for c in self.run.calls if "install-images" in c][0]
+        self.assertEqual(install[0], upgrade[0])
+        # Every planned image was qualified before the stop, against the
+        # adapter the target realizes for that worker.
+        from baton_v12 import provider_policy
+        self.assertEqual([q[:2] + q[3:] for q in self.qualified], [
+            (row["worker"], row["image"], plan["source"], row["cli_build"]) for row in plan["workers"]])
+        for (worker, _, adapter, _, _), row in zip(self.qualified, rows):
+            selection = row["deployment"]["provider_contract"]["selection"]
+            self.assertEqual(adapter, provider_policy.digest(provider_policy.adapter(
+                selection, network="baton-net", design=False)), worker)
+        # The worker qualified before the stop is the one `prepare` composes
+        # after it (`_replace_worker`: the deployment updated by `replacement`).
+        from copy import deepcopy
+        from tools import worker_image_upgrade
+        for checked, row in zip(self.prestop, plan["workers"]):
+            original = next(w for w in rows if w["worker_id"] == row["worker"])
+            after = deepcopy(original)
+            after["deployment"].update(worker_image_upgrade.replacement(original, row["image"], row["cli_build"]))
+            self.assertEqual(checked, after)
+            self.assertNotEqual(checked["deployment"]["profile_name"], original["deployment"]["profile_name"])
+        self.assertTrue(install[install.index("--state") + 1].startswith(str(self.base / "worker-images") + "/"))
+        self.assertIn("adapters change under " + VERSION + " for claude-worker", self.stream.getvalue())
+        self.assertIn("upgraded   all selected worker policies and images", self.stream.getvalue())
+        self.assertEqual(instance.read(place)["identity"]["release"], VERSION)
+        # The image record is kept for the next deploy of the same release: no rebuild.
+        place2 = self.instance(name="20261202T000000Z")
+        self.workers(place2, changed=True)
+        self.run.calls.clear()
+        self.assertEqual(self.deploy(place2, VERSION), 0)
+        self.assertNotIn("docker", self.kinds())
+        self.assertEqual(len(self.run.plans), 2)
+
+    def test_an_unchanged_adapter_adds_no_image_step(self):
+        place = self.instance()
+        self.workers(place, changed=None)
+        self.run.calls.clear()
+        self.assertEqual(self.deploy(place, VERSION), 0)
+        self.assertEqual(self.kinds(), ["status", "identity", "probe", "probe", "stop", "upgrade-runtime", "start",
+                                        "identity"])
+        self.assertNotIn("--worker-images", [c for c in self.run.calls if "upgrade-runtime" in c][0])
+        self.assertEqual(self.run.plans, [])
+        self.assertIn("adapters unchanged for every worker", self.stream.getvalue())
+
+    def test_a_failed_image_build_is_refused_before_stopping_naming_the_commands(self):
+        place = self.instance()
+        self.workers(place, changed=True)
+        self.run.fail["install-images"] = "docker: cannot reach the daemon"
+        said = self.refused(place, VERSION)
+        self.assertIn("cannot reach the daemon", said)
+        self.assertIn("nothing was stopped", said)
+        self.assertIn("pool install-images --request-id <new-uuid> --state " + str(self.base / "worker-images"), said)
+        self.assertIn('"from_image": "' + self.PIN["codex"] + '"', said)
+        self.assertIn("<dir>/distro/baton-v12-stack pool install-images", said)
+        self.assertIn("instance upgrade-runtime --instance " + str(place), said)
+        self.assertIn("--worker-images <plan.json>", said)
+        self.assertIn("just deploy " + str(place.parent) + " " + VERSION, said)
+
+    def test_an_image_that_fails_qualification_is_refused_before_stopping(self):
+        # The REAL qualification: the record replays an image the engine no
+        # longer has (pruned since), which `docker image inspect` reports.
+        from unittest import mock
+        from tools import adapter_policy_upgrade, installed_worker
+        place = self.instance()
+        self.workers(place, changed=True)
+        asked = []
+
+        def engine(docker, *arguments):
+            asked.append(arguments[:3])
+            raise installed_worker.Unreadable("docker image inspect exited 1: Error: No such image: " + arguments[-1])
+        with mock.patch.object(adapter_policy_upgrade, "qualify", self.real_qualify), \
+                mock.patch.object(installed_worker, "_docker", side_effect=engine):
+            said = self.refused(place, VERSION)
+        self.assertEqual(asked, [("image", "inspect", self.BUILT["codex"])])
+        self.assertIn("No such image: " + self.BUILT["codex"], said)
+        self.assertIn("codex-worker", said)
+        self.assertIn("nothing was stopped", said)
+        self.assertIn("pool install-images --request-id <new-uuid>", said)
+        self.assertIn("instance upgrade-runtime --instance " + str(place), said)
+        self.assertIn("just deploy " + str(place.parent) + " " + VERSION, said)
+        self.assertEqual(self.run.plans, [])
+
+    def test_a_build_without_worker_context_is_refused_naming_the_commands(self):
+        # A staged build of a commit from before 04T: runtime only, no context.
+        release_fixture.git(self.repository, "rm", "--quiet", release.CONTEXT_WRITER)
+        release_fixture.git(self.repository, "commit", "--quiet", "-m", "before 04T")
+        self.commit = release_fixture.git(self.repository, "rev-parse", "HEAD")
+        staged = self.build(self.commit, images=False)
+        self.assertFalse((staged / release.WORKER_CONTEXT).exists())
+        place = self.instance()
+        self.workers(place, changed=None)
+        said = self.refused(place, staged.name)
+        self.assertIn("carries no worker-context", said)
+        self.assertIn("docker build -f worker/Dockerfile.codex", said)
+        self.assertIn('"source": "<that checkout>/v12"', said)
+        self.assertIn("instance upgrade-runtime --instance " + str(place) + " --distro " + str(staged / "distro")
+                      + " --worker-images <plan.json>", said)
+        self.assertIn("just start " + str(place.parent), said)
+        # An instance without provider workers has nothing to compare and deploys it.
+        bare = self.instance(name="20261203T000000Z")
+        self.assertEqual(self.deploy(bare, staged.name), 0)
+
+    def test_a_selection_the_target_cannot_realize_is_refused_before_stopping(self):
+        place = self.instance()
+        self.workers(place, changed=True)
+        self.run.fail["probe"] = "PolicyRefusal: selected provider has no supported policy realization"
+        said = self.refused(place, VERSION)
+        self.assertIn("no supported policy realization", said)
+        self.assertIn("pool upgrade-image", said)
+        self.assertIn("just deploy " + str(place.parent) + " " + VERSION, said)
+
+    def test_a_resumed_worker_image_upgrade_still_resumes_with_its_recorded_plan(self):
+        from unittest import mock
+        from tools import runtime_upgrade
+        place = self.instance()
+        self.workers(place, changed=True)
+        real = instance.publish
+
+        def publish(where, document):
+            if str(where) == str(place):
+                raise OSError("injected: the selector write failed after the swap")
+            return real(where, document)
+        with mock.patch.object(runtime_upgrade.instance, "publish", publish), \
+                self.assertRaises(release.ReleaseRefusal):
+            self.deploy(place, VERSION)
+        intent = place.parent / runtime_upgrade.INTENT
+        recorded = json.loads(intent.read_text())["workers"]["request"]
+        self.run.calls.clear()
+        self.assertEqual(self.deploy(place, VERSION), 0)
+        # No status, stop, probe or image build: the recorded selection is passed as it was.
+        self.assertEqual(self.kinds(), ["identity", "upgrade-runtime", "start", "identity"])
+        self.assertEqual(self.run.plans[-1], recorded)
+        self.assertFalse(intent.exists())
+        self.assertIn("resuming   the recorded upgrade", self.stream.getvalue())
 
 
 class TheChannel(DeployFixture):

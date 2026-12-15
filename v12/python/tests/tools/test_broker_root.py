@@ -10,6 +10,7 @@ instance tree is a case-owned temporary directory holding FAKE logins.
 
 import base64
 import contextlib
+import fcntl
 import importlib.util
 import io
 import json
@@ -58,18 +59,55 @@ class _Answer(io.BytesIO):
         self.close()
 
 
+class LockWaiters:
+    """Which lock files a locker found HELD by another holder, observed in-process.
+
+    Work 03Q: this used to scan `/proc/locks`, which the first confined
+    (Landlock) verification boundary denied, so the suite failed inside it;
+    the in-process observation needs no `/proc` at all. Every locker in these cases is a thread of this process calling
+    `fcntl.flock`, so the same fact is observed at the call: a blocking lock
+    request first tries LOCK_NB, and a BlockingIOError proves the lock was held
+    by the other instance when this one asked for it -- it is queued behind
+    that holder -- before the ordinary blocking request proceeds unchanged.
+    """
+
+    def __init__(self, flock):
+        self._flock = flock
+        self._condition = threading.Condition()
+        self._contended = set()
+
+    def flock(self, fd, operation):
+        if operation & (fcntl.LOCK_NB | fcntl.LOCK_UN):
+            return self._flock(fd, operation)
+        try:
+            return self._flock(fd, operation | fcntl.LOCK_NB)
+        except BlockingIOError:
+            held = os.fstat(fd if type(fd) is int else fd.fileno())
+            with self._condition:
+                self._contended.add((held.st_dev, held.st_ino))
+                self._condition.notify_all()
+        return self._flock(fd, operation)
+
+    def forget(self):
+        with self._condition:
+            self._contended.clear()
+
+    def blocked_on(self, lock_path, seconds=10.0):
+        """True once some locker found `lock_path` held and queued behind it."""
+        place = os.stat(lock_path)
+        key = (place.st_dev, place.st_ino)
+        with self._condition:
+            if not self._condition.wait_for(lambda: key in self._contended, timeout=seconds):
+                return False
+            self._contended.discard(key)
+            return True
+
+
+WAITERS = LockWaiters(fcntl.flock)
+
+
 def blocked_on(lock_path, seconds=10.0):
-    """True once some flock waiter is queued on `lock_path` (Linux /proc/locks)."""
-    inode = str(os.stat(lock_path).st_ino)
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        with open("/proc/locks") as stream:
-            for line in stream:
-                fields = line.split()
-                if "->" in fields and fields[fields.index("->") + 1] == "FLOCK" and fields[-3].split(":")[-1] == inode:
-                    return True
-        time.sleep(0.01)
-    return False
+    return WAITERS.blocked_on(lock_path, seconds)
 
 
 class FakeTokenEndpoint:
@@ -167,6 +205,11 @@ class _SharedRoot(unittest.TestCase):
             patcher = mock.patch.object(module.time, "time", self.clock)
             patcher.start()
             self.addCleanup(patcher.stop)
+        # Lock contention is observed in-process, never from /proc/locks.
+        patcher = mock.patch.object(fcntl, "flock", WAITERS.flock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        WAITERS.forget()
         environment = mock.patch.dict(os.environ, {broker_custody.INSTANCES_ROOT_ENV: self.instances,
                                                    "HOME": os.path.join(self.tmp, "home")})
         environment.start()
@@ -210,6 +253,7 @@ class _SharedRoot(unittest.TestCase):
 
     def concurrently(self, **calls):
         results, failures = {}, {}
+        WAITERS.forget()
         barrier = threading.Barrier(len(calls))
 
         def run(name, call):

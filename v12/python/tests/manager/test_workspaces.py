@@ -147,16 +147,9 @@ class Workspace(unittest.TestCase):
 
     def open_descriptors_below(self, root):
         """This process's live descriptors into one fixture tree."""
-        target = os.path.realpath(root)
-        found = 0
-        for entry in os.listdir("/proc/self/fd"):
-            try:
-                opened = os.path.realpath(f"/proc/self/fd/{entry}")
-            except OSError:
-                continue
-            if opened == target or opened.startswith(target + os.sep):
-                found += 1
-        return found
+        # 03Q: identity-based census that also works where /proc is denied.
+        from tests import descriptors
+        return descriptors.open_below(root)
 
 
 class TheConfiguredWorkspaceStoreRecord(unittest.TestCase):

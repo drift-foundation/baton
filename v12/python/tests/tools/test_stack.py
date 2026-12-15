@@ -580,7 +580,7 @@ class JobOutcomesFirst(Fixture):
     def test_launcher_vocabulary_matches_its_producers(self):
         from baton_v12.job_manager import documents
         from baton_v12.worker_manager import exchange
-        self.assertEqual(stack._STATUS_STAGE_STATES, documents.STAGE_STATES + ("awaiting-answer", "answered"))
+        self.assertEqual(stack._STATUS_STAGE_STATES, documents.STAGE_STATES + ("awaiting-answer", "answered", "correcting"))
         self.assertEqual(stack._STATUS_FAULT_CODES, exchange.FAULT_CODES)
         self.assertEqual(stack._STATUS_ADAPTER_CODES, exchange.ADAPTER_CODES)
 
@@ -1188,11 +1188,20 @@ class UnknownOwnership(Fixture):
                 raise PermissionError(13, "denied")
             return real(name, *rest, **named)
 
-        with mock.patch.object(builtins, "open", denied):
+        # 03Q: without a delivered accounting reader a denied read stays
+        # unknown; the mediated fallback has its own coverage in
+        # tests.tools.test_failure_cause. The reader variable is cleared so
+        # this case keeps proving the unmediated mapping under confined
+        # verification, where one is delivered.
+        with mock.patch.dict(os.environ), mock.patch.object(builtins, "open", denied):
+            os.environ.pop("BATON_PROCESS_ACCOUNTING", None)
             self.assertEqual(stack._proc(os.getpid()), ("unknown", None))
         # A pid above any pid_max is a POSITIVE absence.
         self.assertEqual(stack._proc(2 ** 30)[0], "absent")
-        self.assertEqual(stack._proc(os.getpid())[0], "R")
+        # Read directly this is "R" (a process reading itself runs); mediated
+        # under confined verification the reader sees this process sleep on
+        # the reply, so "S". Both are a positive state, never "unknown".
+        self.assertIn(stack._proc(os.getpid())[0], ("R", "S"))
 
     def test_a_denied_process_read_is_unknown_rather_than_absent(self):
         record = self.record_for("manager", self.sleeper())

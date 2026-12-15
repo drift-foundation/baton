@@ -69,6 +69,18 @@ class AbsoluteInstance(unittest.TestCase):
             from baton_v12.job_manager.store import job_signature
             receipt.update(operation_id='fixture:' + operands['operation_id'], signature=job_signature(owner.KIND, operands))
             self.case.job.transact(receipt['operation_id'], owner.KIND, receipt['signature'], lambda _: receipt)
+        elif module in (owner_settlement, manual_takeover):
+            # 00L: these queues now store the same kind of pointer, signed as
+            # each owner signs its own receipt. A labelled simulated receipt.
+            from baton_v12.job_manager.store import job_signature
+            if module is owner_settlement:
+                receipt.update(operands=operands, actor='fixture-actor', binding=None)
+                signed = {key: receipt[key] for key in ('operands', 'actor', 'binding')}
+            else:
+                receipt.update(job_id=operands['job_id'], actor='fixture-actor')
+                signed = dict(job_id=receipt['job_id'], actor=receipt['actor'])
+            receipt['operation_id'] = 'fixture:' + operands['operation_id']
+            self.case.job.transact(receipt['operation_id'], owner.KIND, job_signature(owner.KIND, signed), lambda _: receipt)
         def perform_request(path, *args, **kwargs):
             self.assertEqual(path, self.selector)
             instance.verify(instance.read(path))

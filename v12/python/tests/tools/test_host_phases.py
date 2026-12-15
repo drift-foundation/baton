@@ -126,13 +126,18 @@ class HostPhases(unittest.TestCase):
         self.assertEqual(status['host']['work_id'], c.work)
         seen = job_observation.job_view(document, status)
         self.assertEqual((seen['headline'], seen['wait_reasons']), ('HOST', ['implementation (host)']))
-        self.renders(document, run, 'implementation (host)', 'Host-managed 045')
+        # 04W: a host Run's progress cell is "host" and its open host phase, never "?/?/?".
+        self.assertEqual(seen['progress'], 'host/impl')
+        self.renders(document, run, 'implementation (host)', 'Host-managed 045', 'host/impl')
         self.refused('still open.*finish-host-phase', 'close-job', '--job', run, '--comment', 'done')
         self.manager('finish-host-phase', '--job', run, '--phase', 'implementation', '--outcome', 'abandoned',
                      '--evidence', 'commit ' + 'b' * 40, '--note', 'Superseded')
+        self.assertEqual(self.view(self.status(), run)['progress'], 'host')
         closed = self.manager('close-job', '--job', run, '--comment', 'Finished on the host')
         self.assertEqual(closed['comment'], 'Finished on the host')
-        self.assertEqual(job_observation.job_view(self.status(), self.job(self.status(), run))['headline'], 'CLOSED')
+        ended = job_observation.job_view(self.status(), self.job(self.status(), run))
+        self.assertEqual((ended['headline'], ended['progress']), ('CLOSED', 'host'))
+        self.assertNotIn('?', ended['summary'])
         self.refused('closed.*open-host-run', 'start-host-phase', '--job', run, '--phase', 'review', '--statement', 'x')
         self.refused('no such Run.*open-host-run', 'start-host-phase', '--job', 'nope', '--phase', 'review', '--statement', 'x')
 

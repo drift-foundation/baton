@@ -342,6 +342,7 @@ test-packaging:
 		tests.tools.test_packaging tests.tools.test_packaged_creation \
 		tests.tools.test_packaged_worker_images \
 		tests.tools.test_packaged_release_commands \
+		tests.tools.test_packaged_conversion \
 		tests.tools.test_release_onboarding
 
 # Start the persistent scheduler and its snapshot publisher. Repeatable.

@@ -57,9 +57,17 @@ runtime's own spelling, so a drain sent to an older runtime keeps its operand.
 Job archive/restore as described there is likewise target behavior until its
 slice ships; this page documents the commands installed today.
 
-The TUI counter column and status/viewer summary show the current Run's phase
-attempt and review rounds, for example `impl #3 · r2`. `?` means unknown, never
-zero. A review round is a recorded changes-requested verdict or finding request;
+The TUI counter column, status/viewer summary and Job detail show the Run's
+progress as `phase/attempt/round`, for example `review/7/0` or `impl/2/1`
+(phase/attempt/round: the active phase, else the last finished; that phase's
+attempt number (every worker launch: retries, restarts, start-phase and
+corrections); review rounds that requested changes). The active phase is one
+with a live attempt that has not ended (a phase queued or blocked between
+review rounds is not active, so the last finished phase shows); a phase that has not started is never shown, so a Run
+with nothing started shows a blank cell, and an ended Run shows its last
+finished phase. A host Run shows `host/<phase>` for its open host phase, or
+`host`. `?` marks only a contradiction or damaged part, for example two phases
+active at once or `review/?/0`, never zero. The TUI's `?` key shows this legend. A review round is a recorded changes-requested verdict or finding request;
 its correction/continuation is not counted a second time. Acceptance resets the
 round count. A replacement Run starts its own counts; earlier Run counters remain
 in Job detail. Counts are observations, not an automatic escalation rule. The

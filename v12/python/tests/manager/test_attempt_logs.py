@@ -26,6 +26,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+from tests import descriptors
 from tests.manager import disk_roots
 
 from baton_v12.contracts import ContractRefusal
@@ -3794,7 +3795,7 @@ class AMALFORMEDCarriedStateCannotBreakTheCapture(LogRoom):
     def test_NO_DESCRIPTOR_is_leaked_by_a_malformed_record(self):
         """The construction opens the log before it reads the history; an
         exception between the two left the descriptor open."""
-        before = len(os.listdir("/proc/self/fd"))
+        before = descriptors.count()
         for index in range(20):
             delivery, room = self.fresh(f"leak-{index}")
             self.carried([], delivery=delivery)
@@ -3802,7 +3803,7 @@ class AMALFORMEDCarriedStateCannotBreakTheCapture(LogRoom):
             held.declare("finished")
         # THE ROOMS THEMSELVES ARE HELD until cleanup, so the bound allows one
         # per case and nothing more: a leaked LOG descriptor would be a second.
-        self.assertLess(len(os.listdir("/proc/self/fd")), before + 25)
+        self.assertLess(descriptors.count(), before + 25)
 
     # -- the shared boundary the review names --------------------------------
 

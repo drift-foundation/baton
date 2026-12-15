@@ -118,6 +118,30 @@ def _worker_source(name):
 
 SUPERVISOR = _worker_source("bounded_command.py")
 
+
+def _mediated_accounting():
+    """03Q: the narrow process accounting reader a confined verification of
+    this suite delivers, for supervisors launched here with a composed
+    environment. Empty on hosts and in unconfined runs."""
+    return {name: os.environ[name] for name in ("BATON_PROCESS_ACCOUNTING",)
+            if name in os.environ}
+
+
+def _process_state(pid):
+    """A process's state letter, or None when the kernel says it is gone.
+
+    03Q: read through `tools.stack._proc`, which falls back to the mediated
+    accounting reader where `/proc` is denied. A state that
+    cannot be read FAILS the case rather than counting the process as ended.
+    """
+    from tools import stack
+    state, _started = stack._proc(pid)
+    if state == "absent":
+        return None
+    if state == "unknown":
+        raise AssertionError(f"the state of process {pid} could not be read")
+    return state
+
 # WHERE THE CONTAINER WORKER'S OWN MODULES LIVE. They are not importable from
 # the manager distribution, exactly as in an image; a case that runs the real
 # worker entry puts this directory on its path for its own duration.
@@ -1886,13 +1910,16 @@ class TheNineHundredSecondBoundIsAbsoluteAndEnforcedTwice(
         self.launched()
         marker = "publication-hang-" + os.path.basename(self.root)
         script = os.path.join(self.root, "hang.py")
+        started = os.path.join(self.root, "hang.pids")
         with open(script, "w", encoding="utf-8") as writing:
             writing.write(
-                "import signal, subprocess, sys, time\n"
+                "import os, signal, subprocess, sys, time\n"
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                "subprocess.Popen([sys.executable, '-c', 'import signal,"
+                "child = subprocess.Popen([sys.executable, '-c', 'import signal,"
                 "time\\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)"
                 "\\ntime.sleep(300)', '" + marker + "'])\n"
+                "with open(" + repr(started) + ", 'w') as pids:\n"
+                "    pids.write('%d %d' % (os.getpid(), child.pid))\n"
                 "time.sleep(300)\n")
         hang = os.path.join(self.root, "hang")
         with open(hang, "w", encoding="utf-8") as writing:
@@ -1915,7 +1942,19 @@ class TheNineHundredSecondBoundIsAbsoluteAndEnforcedTwice(
         # Linux process supervision already depends on /proc. Observe it
         # directly rather than adding a procps executable prerequisite.
         survivors = []
-        for pid in os.listdir('/proc'):
+        try:
+            listed = os.listdir('/proc')
+        except PermissionError:
+            # 03Q: where /proc is denied (a stricter confinement). Observe the
+            # two processes the hang recorded instead, through the mediated
+            # accounting reader; a missing record fails rather than passes.
+            with open(started, encoding="utf-8") as pids:
+                recorded = [int(pid) for pid in pids.read().split()]
+            self.assertEqual(len(recorded), 2)
+            listed = []
+            survivors = [pid for pid in recorded
+                         if _process_state(pid) not in (None, "Z")]
+        for pid in listed:
             if not pid.isdecimal():
                 continue
             try:
@@ -5030,11 +5069,7 @@ class TheReviewersRequiredVerificationIsSupervisedAndBounded(
                 break
             # A killed descendant re-parented to this process's reaper may
             # linger as a zombie; it is ended, which is what is asked.
-            try:
-                with open(f"/proc/{descendant}/stat") as stat:
-                    if stat.read().split(")")[-1].split()[0] == "Z":
-                        break
-            except OSError:
+            if _process_state(descendant) in (None, "Z"):
                 break
             time.sleep(0.05)
         else:
@@ -5114,11 +5149,7 @@ class TheReviewersRequiredVerificationIsSupervisedAndBounded(
         self.addCleanup(self.ended, pid)
         deadline = time.monotonic() + within
         while time.monotonic() < deadline:
-            try:
-                with open(f"/proc/{pid}/stat") as held:
-                    if held.read().rpartition(")")[2].split()[0] == "Z":
-                        return True
-            except OSError:
+            if _process_state(pid) in (None, "Z"):
                 return True
             time.sleep(0.05)
         return False
@@ -5318,7 +5349,8 @@ class TheReviewersRequiredVerificationIsSupervisedAndBounded(
                     "BATON_COMMAND_SECONDS": str(seconds),
                     "BATON_COMMAND_DEADLINE": repr(time.monotonic()
                                                    + remaining),
-                    "BATON_COMMAND_LEDGER": ledger, **environment}
+                    "BATON_COMMAND_LEDGER": ledger, **_mediated_accounting(),
+                    **environment}
         return subprocess.run([SUPERVISOR, command], env={
             name: value for name, value in composed.items()
             if value is not None}, capture_output=True, text=True,
@@ -5391,7 +5423,7 @@ class TheReviewersRequiredVerificationIsSupervisedAndBounded(
             [SUPERVISOR, f"echo $$ > {marker}; exec sleep 120"],
             env={"PATH": os.environ["PATH"], "BATON_COMMAND_SECONDS": "900",
                  "BATON_COMMAND_DEADLINE": repr(time.monotonic() + 900),
-                 "BATON_COMMAND_LEDGER": ledger})
+                 "BATON_COMMAND_LEDGER": ledger, **_mediated_accounting()})
         deadline = time.monotonic() + 10
         while not os.path.exists(marker) or not open(marker).read().strip():
             self.assertLess(time.monotonic(), deadline)
@@ -6310,10 +6342,17 @@ class TheConnectedRecoveryFromARealPooledProducer(
                     " stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
                     f"{getattr(self, 'reviewer_ending', '')}\n"
                     f"sys.exit({answered.returncode})\n")
+                # 03Q: a confined verification of this suite delivers the
+                # narrow process accounting reader; the real supervisor run
+                # here inside that boundary needs it to observe its own
+                # descendants wherever `/proc` is denied. The production provider is never confined, so
+                # the adapter's closed environment does not carry it.
+                mediated = {name: os.environ[name] for name in ("BATON_PROCESS_ACCOUNTING",)
+                            if name in os.environ}
                 done = subprocess.run(
                     [*argv[:cut + 1], sys.executable, "-c", stand_in],
                     cwd=options["cwd"],
-                    env={**options["env"], "PATH": os.environ["PATH"]},
+                    env={**options["env"], "PATH": os.environ["PATH"], **mediated},
                     timeout=options["timeout"], stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return subprocess.CompletedProcess(argv, done.returncode,

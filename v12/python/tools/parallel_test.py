@@ -530,6 +530,7 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     # network or shared resource. The tests.tools package assigns this
     # module to tools-pure.
     "tests.tools.test_row_blink",
+    "tests.tools.test_correction_status",
     # The ported v11 host provider-checks tool over fake provider CLIs and
     # fixture homes in case-owned temporary directories; no engine, live
     # provider, network or shared resource. The tests.tools package assigns
@@ -1001,6 +1002,14 @@ OPTIONAL_SKIPS = {
     "tests.manager.test_source_boundary.TheWorkspaceIsStorageAndScratchIsBounded."
     "test_more_than_the_scratch_bound_really_fits_in_the_workspace":
         "host-capacity proof selected by BATON_V12_LARGE_WORKSPACE_PROOF=1",
+    # Owner ruling 2026-12-15 (03Q): skipped ONLY inside the Landlock
+    # verification boundary (no_new_privs blocks setgid); host runs and
+    # release gates run it, proven by the test_the_sg_proof_is_skipped_only_
+    # inside_the_verification_boundary sibling.
+    "tests.manager.test_maintenance.TheDoubleRunsTheProgramAsTheDeclaredIdentity."
+    "test_a_member_group_is_adopted_through_sg_and_really_takes_effect":
+        "Landlock no_new_privs blocks setgid inside the verification boundary; "
+        "owner ruling 2026-12-15 (03Q): confined runs only",
 }
 
 # What a composed supervised step needs in the environment, by module. The

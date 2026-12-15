@@ -250,15 +250,9 @@ class Ownership(JobManagerCase):
 class WalIsAPostOwnershipRequest(JobManagerCase):
 
     def open_descriptors(self, path):
-        target = os.path.realpath(path)
-        found = 0
-        for entry in os.listdir("/proc/self/fd"):
-            try:
-                if os.path.realpath(f"/proc/self/fd/{entry}") == target:
-                    found += 1
-            except OSError:
-                continue
-        return found
+        # 03Q: identity-based census that also works where /proc is denied.
+        from tests import descriptors
+        return descriptors.open_to(path)
 
     def bytes_at(self, path):
         with open(path, "rb") as reading:

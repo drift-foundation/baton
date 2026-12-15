@@ -1554,6 +1554,206 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.assertEqual(episodes.episodes_of(self.job, 'job-a/review'), before)
         self.assertEqual(answers[0]['attempt_id'], attempt)
 
+    # -- Job 00L: request-local failures stay the request's own ---------------
+
+    def _serve_beside(self, operator, *, incarnation):
+        """Run the real serve loop here while `operator` acts from a thread."""
+        import signal
+        import threading
+        import time
+        failed = []
+        ended = threading.Event()
+        def before_serve(*_):
+            pass
+        def driven():
+            try:
+                limit = time.monotonic() + 30
+                while signal.getsignal(signal.SIGTERM) is before_serve and not ended.wait(0.02):
+                    self.assertLess(time.monotonic(), limit, 'the manager never installed its stop handler')
+                if not ended.is_set():
+                    operator()
+            except BaseException as error:
+                failed.append(error)
+            finally:
+                if not ended.is_set():
+                    os.kill(os.getpid(), signal.SIGTERM)
+        saved = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT)}
+        signal.signal(signal.SIGTERM, before_serve)
+        beside = threading.Thread(target=driven)
+        beside.start()
+        def compose(_, jobs, control):
+            ops = stage_execution.operations_from(self.composed_document(line_declared_base=self.base), jobs, control,
+                engine_run=self.engine, credential_provider=lambda *_: self.secret,
+                clock=lambda: fixtures.NOW, checkout=self.checkout)
+            self._composed = ops
+            return ops
+        raised = None
+        code = None
+        try:
+            with mock.patch.object(job_manager, '_operations_from', side_effect=compose):
+                code = job_manager.serve_main(['--store', self.job_path, '--incarnation', incarnation,
+                    '--authority-uuid', self.config['authority_uuid'], '--control', self.control_path,
+                    '--operations', 'tools.stage_execution:factory', '--interval', '1'],
+                    clock=lambda: fixtures.NOW, stream=io.StringIO())
+        except BaseException as failure:
+            raised = failure
+        finally:
+            ended.set()
+            beside.join(60)
+            for number, handler in saved.items():
+                signal.signal(number, handler)
+        if failed:
+            raise failed[0]
+        if raised is not None:
+            raise raised
+        self.assertEqual(code, 0)
+
+    def _client(self, *args):
+        import subprocess
+        import sys
+        code = ('from tools import job_manager; from tests.job_manager import fixtures; import sys; '
+                'raise SystemExit(job_manager.main(sys.argv[1:], clock=lambda: fixtures.NOW))')
+        return subprocess.run([sys.executable, '-B', '-c', code, *args], capture_output=True, text=True, timeout=60)
+
+    def test_00L_a_refused_acknowledgment_after_a_committed_start_cannot_stop_the_manager(self):
+        """The admission commits, recording its acknowledgment refuses once, and
+        the manager answers the request, serves the exact retry from the
+        committed receipt and never repeats the admission."""
+        from baton_v12.job_manager import owner_phase_start
+        self.completed_review('accepted')
+        before = episodes.episodes_of(self.job, 'job-a/review')
+        real = owner_phase_start.answer_request
+        injected = []
+        def failing(store, request, answer):
+            if 'receipt' in answer and not injected:
+                injected.append(request['request_id'])
+                raise ContractRefusal('refused', 'precondition',
+                                      'injected: the acknowledgment row refused after the committed admission')
+            return real(store, request, answer)
+        argv = ('start-phase', '--instance', self.places['instance'], '--job', 'job-a',
+                '--phase', 'review', '--request-id', 'served-ack', '--body', 'Review again under serving')
+        answers = {}
+        def operator():
+            answers['refused'] = self._client(*argv)
+            answers['retried'] = self._client(*argv)
+        with mock.patch.object(owner_phase_start, 'answer_request', failing):
+            self._serve_beside(operator, incarnation='serving-00l-ack')
+        self.assertEqual(len(injected), 1)
+        refused = answers['refused']
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('could not record its acknowledgment', refused.stderr)
+        self.assertIn('run the same command again', refused.stderr)
+        retried = answers['retried']
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        receipt = json.loads(retried.stdout)
+        # The committed admission happened exactly once and is the retry's receipt.
+        selections = [one for one in owner_phase_start.selections(self.job, 'job-a')
+                      if one['operation_id'] == receipt['operation_id']]
+        self.assertEqual(len(selections), 1)
+        history = episodes.episodes_of(self.job, 'job-a/review')
+        self.assertEqual(len(history), len(before) + 1)
+        self.assertEqual(history[-1]['attempt_id'], receipt['attempt_id'])
+        # The affected request is exposed with the bounded fallback refusal.
+        fallback = owner_phase_start.request_answer(self.job, {'request_id': injected[0]})
+        self.assertIn('could not record its acknowledgment', fallback['refusal']['message'])
+        # The stopped-manager replay reads the same committed receipt.
+        self.assertEqual(self.select('review', 'served-ack', 'Review again under serving'), receipt)
+        # An exact retry replays before taking the guard, so its re-enqueued
+        # row may outlive the serving window; one answering pass drains it
+        # from the committed receipt without a second admission.
+        from tools import owner_phase_start as start_command
+        start_command.answer_requests(self.job, self.control, clock=lambda: fixtures.NOW)
+        self.assertEqual(owner_phase_start.queued(self.job), [])
+        self.assertEqual(len(episodes.episodes_of(self.job, 'job-a/review')), len(before) + 1)
+
+    def test_00L_settlement_receipt_at_the_document_bounds_is_acknowledged_by_reference(self):
+        """On the accepted Start receipt-reference fix: a committed settlement
+        receipt at the configured document bounds is acknowledged by a bounded
+        reference, so the answer never re-owns the receipt one level deeper."""
+        from baton_v12.contracts import own
+        from baton_v12.job_manager import owner_settlement
+        from tools import owner_settlement as settlement_command
+        from tools.manual_job import _owner_actor
+        attempt = self.stopped_field()
+        real = stage_execution.StageExecution.settle_ended_attempt
+        def deep(operations, *, stage, retire_stopped=False):
+            cleanup = real(operations, stage=stage, retire_stopped=retire_stopped)
+            probe = 'retained at the configured document bound'
+            for _ in range(14):
+                probe = {'deeper': probe}
+            return dict(cleanup, probe=probe)
+        selector = self.places['instance']
+        actor = _owner_actor(instance.read(selector), selector)
+        operands = dict(job_id='job-a', phase='review', attempt_id=attempt, operation_id='bounded-receipt')
+        request = owner_settlement.enqueue(self.job, selector, operands, actor)
+        with mock.patch.object(stage_execution.StageExecution, 'settle_ended_attempt', deep):
+            settlement_command.answer_requests(self.job, self.control, clock=lambda: fixtures.NOW)
+        answer = owner_settlement.request_answer(self.job, request)
+        self.assertIn('receipt', answer, answer)
+        receipt = answer['receipt']
+        self.assertEqual(receipt['attempt_id'], attempt)
+        # The receipt sits exactly at the configured bound: one level deeper refuses.
+        own(receipt, what='the committed settlement receipt')
+        with self.assertRaises(ContractRefusal):
+            own({'receipt': receipt}, what='the receipt re-owned one level deeper')
+        # The acknowledgment row holds a bounded reference, never the receipt bytes.
+        recorded = json.loads(self.job.operation_record(request['request_id'] + ':answer')['result'])
+        self.assertEqual(set(recorded), {'receipt_operation', 'receipt_signature'})
+        # The exact retry replays the same committed receipt.
+        self.assertEqual(self.settle_exact(attempt, operation='bounded-receipt'), receipt)
+        self.assertEqual(owner_settlement.queued(self.job), [])
+
+    def test_00L_a_result_beyond_the_configured_limit_keeps_the_manager_serving_and_restarting(self):
+        """A settlement whose receipt lands beyond the configured document bound
+        is refused and exposed against its request; the manager stays alive,
+        answers an independent request, and a restart preserves the committed
+        effects without repeating any of them."""
+        from baton_v12.job_manager import owner_settlement, scheduler
+        from baton_v12.worker_manager import attempts
+        attempt = self.stopped_field()
+        real = stage_execution.StageExecution.settle_ended_attempt
+        def deep(operations, *, stage, retire_stopped=False):
+            cleanup = real(operations, stage=stage, retire_stopped=retire_stopped)
+            probe = 'beyond the configured document bound'
+            for _ in range(15):
+                probe = {'deeper': probe}
+            return dict(cleanup, probe=probe)
+        starts = len(self.engine.starts)
+        selector = self.places['instance']
+        answers = {}
+        def operator():
+            answers['refused'] = self._client('settle-attempt', '--instance', selector, '--job', 'job-a',
+                '--phase', 'review', '--attempt', attempt, '--request-id', 'oversized-receipt')
+            answers['independent'] = self._client('take-manual-control', '--instance', selector,
+                '--job', 'job-a', '--request-id', 'after-oversized')
+        with mock.patch.object(stage_execution.StageExecution, 'settle_ended_attempt', deep):
+            self._serve_beside(operator, incarnation='serving-00l-limit')
+        refused = answers['refused']
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('frozen limit', refused.stderr)
+        independent = answers['independent']
+        self.assertEqual(independent.returncode, 0, independent.stderr)
+        takeover = json.loads(independent.stdout)
+        self.assertEqual(takeover['control_mode'], 'MANUAL')
+        # The committed effects survive: custody settled, capacity released, and
+        # no settlement receipt pretends the act finished.
+        operands = dict(job_id='job-a', phase='review', attempt_id=attempt, operation_id='oversized-receipt')
+        self.assertIsNone(self.job.operation_record(owner_settlement.identity(operands)))
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'released')
+        self.assertEqual(attempts.attempt_runtime_of(self.control, attempt)['execution_runtime'], 'destroyed')
+        exposed = owner_settlement.request_answer(self.job, {'request_id': owner_settlement.identity(operands) + ':request'})
+        self.assertIn('frozen limit', exposed['refusal']['message'])
+        # Restart: the committed effects are preserved and the manager serves again.
+        replayed = {}
+        def second():
+            replayed['takeover'] = self._client('take-manual-control', '--instance', selector,
+                '--job', 'job-a', '--request-id', 'after-oversized')
+        self._serve_beside(second, incarnation='serving-00l-limit-2')
+        self.assertEqual(replayed['takeover'].returncode, 0, replayed['takeover'].stderr)
+        self.assertEqual(json.loads(replayed['takeover'].stdout), takeover)
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'released')
+        self.assertEqual(len(self.engine.starts), starts)
+
     def test_cli_start_while_manager_serves_and_lost_reply_replay(self):
         import signal
         import subprocess
@@ -3326,8 +3526,9 @@ class StartWithdrawal(unittest.TestCase):
             original(*args)
             raise RuntimeError('lost queue answer')
         with mock.patch.object(start_withdrawal, 'answer_request', side_effect=lost):
-            with self.assertRaisesRegex(RuntimeError, 'lost queue answer'):
-                command.answer_requests(self.c.job, self.c.control, clock=lambda: fixtures.NOW)
+            # 00L: the lost reply stays the request's own; the answering pass
+            # survives and the committed answer is already durable.
+            command.answer_requests(self.c.job, self.c.control, clock=lambda: fixtures.NOW)
         self.assertEqual(start_withdrawal.enqueue(self.c.job, self.c.places['instance'], operands), request)
         done = start_withdrawal.request_answer(self.c.job, request)['receipt']
         self.assertEqual(done['state'], 'withdrawn', done)

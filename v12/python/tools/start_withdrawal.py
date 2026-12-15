@@ -87,7 +87,7 @@ def answer_requests(jobs, control, *, clock):
             answer = {'refusal': dict(category='ambiguous', code='operation', message=f'Withdrawal stopped on {type(error).__name__}: {error}; its fence remains durable.')}
         else:
             answer = {'receipt': result} if result['state'] == 'withdrawn' else {'refusal': dict(category='refused', code='precondition', message=result['unresolved']['reason'])}
-        owner.answer_request(jobs, request, answer)
+        owner.start.acknowledge(jobs, request, answer, owner.answer_request, what='withdrawal')
 
 
 def main(argv, *, clock=None, stream=None):

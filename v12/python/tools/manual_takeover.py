@@ -82,7 +82,7 @@ def answer_requests(jobs, control, *, clock):
                 message=f'Takeover stopped on {type(error).__name__}: {error}; its durable state is retained.')}
         else:
             answer = {'receipt': result}
-        owner.answer_request(jobs, request, answer)
+        owner.owner_phase_start.acknowledge(jobs, request, answer, owner.answer_request, what='Takeover')
 
 
 def main(argv, *, clock=None, stream=None):

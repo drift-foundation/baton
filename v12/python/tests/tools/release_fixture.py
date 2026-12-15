@@ -21,6 +21,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -141,6 +142,8 @@ class Runner:
         self.suite = {"fail": None, "skip": None, "drift": False, "exit": 0}
         self.test_runs = 0
         self.contexts = 0
+        # 04X: each `--worker-images` plan upgrade-runtime was given, as it read it.
+        self.plans = []
 
     def __call__(self, argv, *, cwd=None, env=None, timeout=None, log=None):
         argv = [str(a) for a in argv]
@@ -160,6 +163,13 @@ class Runner:
             worker_context_fixture.write_wheels((clone / "v12/python/requirements.lock").read_text(), wheels)
             worker_image_context.write_context(clone, destination, wheels=wheels)
             return self.ok()
+        if argv[0] == sys.executable and argv[1:4] == ["-I", "-B", "-c"]:
+            # 04X: the adapter probe over a target's worker-context runs for
+            # real: it imports only that context's own `provider_policy`.
+            if "probe" in self.fail:
+                return subprocess.CompletedProcess(argv, 1, "", self.fail["probe"])
+            done = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+            return subprocess.CompletedProcess(argv, done.returncode, done.stdout, done.stderr)
         verb = next((a for a in argv[1:] if not a.startswith("-") and not a.startswith("/")), "")
         # 01L S6e: A RUNTIME SERVES ONE SPELLING. A runtime this fixture built
         # (it carries release.json) serves the new nouns; an installed
@@ -197,6 +207,18 @@ class Runner:
             iid = argv[argv.index("--iidfile") + 1]
             Path(iid).write_text("sha256:" + ("c" if "codex" in " ".join(argv) else "d") * 64 + "\n")
             return self.ok()
+        if verb == "pool" and argv[argv.index("pool") + 1] == "install-images":
+            # 04X: the target runtime's installed command, at its process
+            # boundary: the real one owner of image builds, with this runner's
+            # docker stand-in.
+            from tools import worker_image_install
+            verb = "install-images"
+            if verb in self.fail:
+                return subprocess.CompletedProcess(argv, 1, "", self.fail[verb])
+            option = {name: argv[argv.index(name) + 1] for name in ("--request-id", "--state", "--context")}
+            record = worker_image_install.install(option["--context"], option["--state"], run=self,
+                                                  request_id=option["--request-id"])
+            return self.ok(json.dumps(record, sort_keys=True) + "\n")
         if verb in self.fail:
             return subprocess.CompletedProcess(argv, 1, "", self.fail[verb])
         if verb == "identity":
@@ -225,10 +247,22 @@ class Runner:
             # is proven against a real rc.1-shaped store in test_runtime_upgrade.
             from unittest import mock
             from baton_v12.authority import Authority
+            from tools import adapter_policy_upgrade as policy
+            plan = argv[argv.index("--worker-images") + 1] if "--worker-images" in argv else None
+            if plan is not None:
+                self.plans.append(json.loads(Path(plan).read_text()))
+            # 04X: the worker configuration batch is proven with a real
+            # deployment in test_runtime_upgrade.AdapterPolicyCutover; here it
+            # is a labelled stand-in that carries the request it was given.
+            batch = mock.patch.multiple(
+                policy, prepare=lambda document, place, wanted, prior_reader=None: dict(
+                    request=wanted, before=["before"] * 2, after=[{}, {}], qualification={}, previous_adapters={}),
+                validate=lambda *_: None, publish=lambda *_: None, receipt=lambda batch: dict(request=batch["request"]))
             try:
                 with mock.patch.object(Authority, "upgrade_store_in_place",
-                                       side_effect=lambda path, **_: self.stepped.append(path)):
-                    runtime_upgrade.upgrade(place, distro, stream=stream, reader=lambda _s: self.status, identity_of=said)
+                                       side_effect=lambda path, **_: self.stepped.append(path)), batch:
+                    runtime_upgrade.upgrade(place, distro, stream=stream, reader=lambda _s: self.status, identity_of=said,
+                                            worker_images=plan)
             except Exception as failure:                     # noqa: BLE001 -- a process exits non-zero
                 return subprocess.CompletedProcess(argv, 1, stream.getvalue(), "error: " + str(failure) + "\n")
             return self.ok(stream.getvalue())

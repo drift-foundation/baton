@@ -1,0 +1,800 @@
+{
+  "purpose": "Work 028/03Q acceptance: every v12/python/verify-*.sh gate run inside the real Landlock verification boundary.",
+  "boundary": "verification_isolation.Boundary enforced via preexec_fn; adapter-shaped environment (PATH, HOME, TMPDIR); forbidden roots /run/baton/credentials, /run/baton/provider-home, ~/.claude, ~/.claude.json, ~/.codex, ~/.config/baton, ~/.config/gh, ~/.ssh, ~/.gnupg, ~/.git-credentials, ~/.netrc, ~/.docker, ~/.aws, ~/baton-instances",
+  "reader": "process-accounting reader served from the runner",
+  "host": {
+    "kernel": "6.17.0-41-generic",
+    "python": "3.13.7"
+  },
+  "command": "python3 -B v12/python/tools/landlock_sweep.py",
+  "jobs": 8,
+  "timeout_seconds": 1800,
+  "seconds": 270.081,
+  "source": {
+    "head": "b5e2f923069aab8c8a826442c4889001f5d1bded",
+    "dirty": true,
+    "change_sha256": "905c4d38e3c9deab54850738d6299233154b77205837d7822f3dadb0777207d8",
+    "changed_paths": 27
+  },
+  "applies_to": "round-3 product sources (change_sha256 above, 27 changed paths); round 4 changed only v12/python/tests/job_manager/test_admission_drain.py, v12/python/tests/manager/test_maintenance.py (sg proof skip and its sibling test_the_sg_proof_is_skipped_only_inside_the_verification_boundary), v12/python/tools/parallel_test.py (OPTIONAL_SKIPS), v12/python/verify-03Q-landlock-default.sh, v12/python/LANDLOCK-VERIFICATION.md and this file; the sweep was not rerun",
+  "gates": [
+    {
+      "gate": "verify-01F-cli-help.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 2.741,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-01F-cli-help-a6vvhm3u"
+    },
+    {
+      "gate": "verify-01l-design.sh",
+      "isolation": true,
+      "status": 1,
+      "seconds": 0.333,
+      "ok": false,
+      "cause": {
+        "category": "other",
+        "reason": "gate exited 1: [structural FAIL] complete installed CLI inventory missing installed command leaves: admin, attempt, instance, job, pool check, pool close-worker, pool install-images, pool reopen-worker, pool retire-worker, run, scheduler, snapshot, upgrade",
+        "test_ids": []
+      },
+      "stdout_tail": "[01l-design] command=sh v12/python/verify-01l-design.sh\n[01l-design] Python 3.13.7 jsonschema 4.19.2 workers=1\n[01l-design] groups=scans,tools-pure; exact IDs only; no runtime or live coverage\n[01l-design] existing docs tests do not read DESIGN.md directly; separate structural checks follow\n[structural OK] new local decision links and anchors\n[structural OK] Markdown fences and conflict markers\n--- accounting ---\ncollected 6, executed 6, passed 6, optional skipped 0, required skipped 0, failed 0, errors 0, fixture skips 0, fixture errors 0, duplicates 0, unaccounted 0\n[accounting] 6 collected: 6 passed, 0 optional skips, 0 failures, 0 errors, 0 unaccounted -> FAILED\n[01l-design] structural checks 3 elapsed 0.225 seconds; overall FAILED\n",
+      "stderr_tail": "[structural FAIL] complete installed CLI inventory missing installed command leaves: admin, attempt, instance, job, pool check, pool close-worker, pool install-images, pool reopen-worker, pool retire-worker, run, scheduler, snapshot, upgrade\n",
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-01l-design-eccnz8nj",
+      "unisolated": {
+        "status": 1,
+        "ok": false
+      },
+      "pre_existing": true
+    },
+    {
+      "gate": "verify-01l-s1.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 2.432,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-01l-s1-hk9meaa2"
+    },
+    {
+      "gate": "verify-01l-s2.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 2.782,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-01l-s2-co_z1ta6"
+    },
+    {
+      "gate": "verify-01l-s3.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 16.263,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-01l-s3-_w8uur8q"
+    },
+    {
+      "gate": "verify-01l-s4.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 52.115,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-01l-s4-h318ar5w"
+    },
+    {
+      "gate": "verify-023-cancelled-manual.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 21.545,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-023-cancelled-manual-554h17qy"
+    },
+    {
+      "gate": "verify-02H.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 3.64,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-02H-185uzw2t"
+    },
+    {
+      "gate": "verify-02T-idle-cpu.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 19.381,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-02T-idle-cpu-fkatodc8"
+    },
+    {
+      "gate": "verify-02V-upgrade.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 10.662,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-02V-upgrade-r2g1x8l9"
+    },
+    {
+      "gate": "verify-032-credential-modes.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 16.942,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-032-credential-modes-wsq2f5gc"
+    },
+    {
+      "gate": "verify-036-substring.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 4.847,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-036-substring-w15ecf3s"
+    },
+    {
+      "gate": "verify-03C.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 13.059,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-03C-9iza3l7c"
+    },
+    {
+      "gate": "verify-03M-flake.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 23.907,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-03M-flake-i5mxniib"
+    },
+    {
+      "gate": "verify-03N-flake.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 19.594,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-03N-flake-1nte0aps"
+    },
+    {
+      "gate": "verify-03Q-landlock-default.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 7.306,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-03Q-landlock-default-xgn6i4ly"
+    },
+    {
+      "gate": "verify-03R-pending-action.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 5.89,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-03R-pending-action-h4hs5dyr"
+    },
+    {
+      "gate": "verify-03T-tui-workers.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 1.135,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-03T-tui-workers-ial812z3"
+    },
+    {
+      "gate": "verify-041.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 68.035,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-041-16ea9rqd"
+    },
+    {
+      "gate": "verify-042.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 16.786,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-042-y0a9q1ti"
+    },
+    {
+      "gate": "verify-04E.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 0.834,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-04E-okf5kdjo"
+    },
+    {
+      "gate": "verify-04I.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 15.928,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-04I-xynnueak"
+    },
+    {
+      "gate": "verify-04K.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 27.11,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-04K-u5yvxkgs"
+    },
+    {
+      "gate": "verify-04N.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 6.407,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-04N-qk_l357z"
+    },
+    {
+      "gate": "verify-absolute-instance.sh",
+      "isolation": true,
+      "status": 1,
+      "seconds": 4.862,
+      "ok": false,
+      "cause": {
+        "category": "other",
+        "reason": "gate exited 1: unittest.loader._FailedTest.OwnerMarkedDoneArchive AttributeError: module 'tests.tools.test_terminal_job_archive' has no attribute 'OwnerMarkedDoneArchive'",
+        "test_ids": []
+      },
+      "stdout_tail": "[absolute-instance] Python 3.13.7 jsonschema 4.19.2\n--- accounting ---\n[UNACCOUNTED] tests.tools.test_terminal_job_archive.OwnerMarkedDoneArchive.test_owner_marked_done_archives_restores_and_open_job_refuses\n[UNCOLLECTED] unittest.loader._FailedTest.OwnerMarkedDoneArchive\n[STRAY_ERRORS] unittest.loader._FailedTest.OwnerMarkedDoneArchive\ncollected 22, executed 22, passed 22, optional skipped 0, required skipped 0, failed 0, errors 0, fixture skips 0, fixture errors 0, duplicates 0, unaccounted 1\n[accounting] 22 collected: 22 passed, 0 optional skips, 0 failures, 0 errors, 1 unaccounted -> FAILED\n[absolute-instance] elapsed 4.693 seconds\n",
+      "stderr_tail": "unittest.loader._FailedTest.OwnerMarkedDoneArchive AttributeError: module 'tests.tools.test_terminal_job_archive' has no attribute 'OwnerMarkedDoneArchive'\n\n",
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-absolute-instance-qnupz25g",
+      "unisolated": {
+        "status": 1,
+        "ok": false
+      },
+      "pre_existing": true
+    },
+    {
+      "gate": "verify-admission-drain.sh",
+      "isolation": true,
+      "status": 1,
+      "seconds": 24.536,
+      "ok": false,
+      "cause": {
+        "category": "test-failure",
+        "reason": "gate exited 1: test_authority_conversion_preserves_historical_work_and_receipts",
+        "test_ids": [
+          "test_authority_conversion_preserves_historical_work_and_receipts"
+        ]
+      },
+      "stdout_tail": "[admission-drain] design artifact checks passed\n[admission-drain] {\"collected\": 82, \"duplicates\": 0, \"errors\": 0, \"executed\": 82, \"failed\": 1, \"passed\": 81, \"skipped\": 0, \"unaccounted\": 0}\n",
+      "stderr_tail": "test_deferred_admit_neither_blocks_stop_nor_strands_resume (tests.job_manager.test_admission_drain.InstanceSafety.test_deferred_admit_neither_blocks_stop_nor_strands_resume)\nD-r field shape: an owner-Start admit deferred (busy worker, then the stop ... ok\ntest_installed_lossless_request_hands_off_to_serving_owner (tests.job_manager.test_admission_drain.InstanceSafety.test_installed_lossless_request_hands_off_to_serving_owner) ... ok\ntest_later_call_is_not_hidden_by_an_old_return_receipt (tests.job_manager.test_admission_drain.InstanceSafety.test_later_call_is_not_hidden_by_an_old_return_receipt) ... ok\ntest_lossless_changed_observation_refuses (tests.job_manager.test_admission_drain.InstanceSafety.test_lossless_changed_observation_refuses) ... ok\ntest_lossless_outstanding_offer_refuses_without_effects (tests.job_manager.test_admission_drain.InstanceSafety.test_lossless_outstanding_offer_refuses_without_effects) ... ok\ntest_lossless_request_is_durable_and_separate_from_prepare (tests.job_manager.test_admission_drain.InstanceSafety.test_lossless_request_is_durable_and_separate_from_prepare) ... ok\ntest_lossless_requires_fence_and_fresh_evidence (tests.job_manager.test_admission_drain.InstanceSafety.test_lossless_requires_fence_and_fresh_evidence) ... ok\ntest_lossless_resume_wins_before_commit (tests.job_manager.test_admission_drain.InstanceSafety.test_lossless_resume_wins_before_commit) ... ok\ntest_lossless_uncertain_runtime_and_incomplete_context_refuse (tests.job_manager.test_admission_drain.InstanceSafety.test_lossless_uncertain_runtime_and_incomplete_context_refuse) ... ok\ntest_missing_effect_ack_reconciles_only_positive_runtime_settlement (tests.job_manager.test_admission_drain.InstanceSafety.test_missing_effect_ack_reconciles_only_positive_runtime_settlement) ... ok\ntest_nested_dispatch_shares_one_intent_across_stop (tests.job_manager.test_admission_drain.InstanceSafety.test_nested_dispatch_shares_one_intent_across_stop) ... ok\ntest_stop_races (tests.job_manager.test_admission_drain.InstanceSafety.test_stop_races) ... ok\ntest_switch_retention (tests.job_manager.test_admission_drain.InstanceSafety.test_switch_retention) ... ok\ntest_two_process_stop_dispatch_serialization (tests.job_manager.test_admission_drain.InstanceSafety.test_two_process_stop_dispatch_serialization) ... ok\ntest_unobserved_launch_still_blocks_stop_and_resume (tests.job_manager.test_admission_drain.InstanceSafety.test_unobserved_launch_still_blocks_stop_and_resume) ... ok\ntest_missing_retained_generation_holds_without_a_fresh_session (tests.job_manager.test_admission_drain.ContextReuse.test_missing_retained_generation_holds_without_a_fresh_session) ... preparation refused: job=job-a stage=job-a/implementation attempt=attempt-965a8ab887c7ad695594841e7bcfa101adaca7f42f72cbff9691f55f3a2157aa kind=refusal reason=refused/precondition message=provider context: generation contains an unlisted entry\nok\ntest_same_instance_resume (tests.job_manager.test_admission_drain.ContextReuse.test_same_instance_resume) ... ok\n\n======================================================================\nFAIL: test_authority_conversion_preserves_historical_work_and_receipts (tests.job_manager.test_admission_drain.RestartRetention.test_authority_conversion_preserves_historical_work_and_receipts)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"~/src/baton/work/scratch/03Q/tree5/v12/python/tests/job_manager/test_admission_drain.py\", line 884, in test_authority_conversion_preserves_historical_work_and_receipts\n    self.assertEqual(source.read_bytes(), before)\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: b'SQL[49 chars]00\\x03\\x00\\x00\\x00m\\x00\\x00\\x00\\x03\\x00\\x00\\x0[1731791 chars]\\x00' != b'SQL[49 chars]00\\x02\\x00\\x00\\x00m\\x00\\x00\\x00\\x00\\x00\\x00\\x0[1727064 chars]\\x00'\n\n----------------------------------------------------------------------\nRan 82 tests in 24.098s\n\nFAILED (failures=1)\n[admission-drain] FAIL: ValueError: required test accounting failed\n",
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-admission-drain-acmstba5",
+      "unisolated": {
+        "status": 0,
+        "ok": true
+      },
+      "pre_existing": false
+    },
+    {
+      "gate": "verify-adopted-review-evidence.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 9.26,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-adopted-review-evidence-dq2sn5ga"
+    },
+    {
+      "gate": "verify-agent-git-history.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 8.846,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-agent-git-history-cllotwi2"
+    },
+    {
+      "gate": "verify-archive-owner-done.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 3.389,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-archive-owner-done-9lqhtxyh"
+    },
+    {
+      "gate": "verify-attempt-causes.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 0.679,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-attempt-causes-l_jz1die"
+    },
+    {
+      "gate": "verify-claude-foreground.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 1.989,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-claude-foreground-ym6f99z9"
+    },
+    {
+      "gate": "verify-clean-job-manager.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 48.058,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-clean-job-manager-s0rtwlqx"
+    },
+    {
+      "gate": "verify-clean-manager-pure.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 25.322,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-clean-manager-pure-bkqhzxbc"
+    },
+    {
+      "gate": "verify-clean-scans-engine.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 206.034,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-clean-scans-engine-koax4o88"
+    },
+    {
+      "gate": "verify-clean-tools-pure.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 49.256,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-clean-tools-pure-wfvmqh4p"
+    },
+    {
+      "gate": "verify-codex-credential-refresh.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 33.08,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-codex-credential-refresh-x8dpwiut"
+    },
+    {
+      "gate": "verify-command-refusals.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 2.193,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-command-refusals-s4mxjx1_"
+    },
+    {
+      "gate": "verify-concise-index-status.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 3.294,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-concise-index-status-_wz6itiy"
+    },
+    {
+      "gate": "verify-continuation-delivery.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 14.815,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-continuation-delivery-bro4jhuz"
+    },
+    {
+      "gate": "verify-convert-frozen.sh",
+      "isolation": true,
+      "status": 2,
+      "seconds": 0.019,
+      "ok": false,
+      "cause": {
+        "category": "other",
+        "reason": "gate exited 2: v12/python/verify-convert-frozen.sh: 8: BATON_V12_STACK_DISTRO: select a fresh host build with BATON_V12_STACK_DISTRO",
+        "test_ids": []
+      },
+      "stdout_tail": "",
+      "stderr_tail": "v12/python/verify-convert-frozen.sh: 8: BATON_V12_STACK_DISTRO: select a fresh host build with BATON_V12_STACK_DISTRO\n",
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-convert-frozen-sr5zgrlg",
+      "unisolated": {
+        "status": 2,
+        "ok": false
+      },
+      "pre_existing": true
+    },
+    {
+      "gate": "verify-convert-source.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 6.996,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-convert-source-aq8gy5m5"
+    },
+    {
+      "gate": "verify-corrupt-task-containment.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 8.14,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-corrupt-task-containment-lqppkvrb"
+    },
+    {
+      "gate": "verify-decision-status.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 22.111,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-decision-status-30stole2"
+    },
+    {
+      "gate": "verify-design-settlement.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 10.542,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-design-settlement-b_lcrxok"
+    },
+    {
+      "gate": "verify-detail-work-id.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 1.479,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-detail-work-id-c926ml6h"
+    },
+    {
+      "gate": "verify-diagnostics-nomination.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 0.934,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-diagnostics-nomination-0w8mlm95"
+    },
+    {
+      "gate": "verify-document-depth.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 4.483,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-document-depth-6dttzokz"
+    },
+    {
+      "gate": "verify-dogfood-cleanup.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 0.278,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-dogfood-cleanup-0ohrpz69"
+    },
+    {
+      "gate": "verify-exit-not-progress.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 0.328,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-exit-not-progress-u92jscfb"
+    },
+    {
+      "gate": "verify-failure-cause.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 4.134,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-failure-cause-utparoz5"
+    },
+    {
+      "gate": "verify-generation-conclude.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 22.155,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-generation-conclude-pqi0ropu"
+    },
+    {
+      "gate": "verify-held-unable-retirement.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 18.05,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-held-unable-retirement-lvwb763o"
+    },
+    {
+      "gate": "verify-inbox-catchup.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 5.541,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-inbox-catchup-n6349ufx"
+    },
+    {
+      "gate": "verify-index-integration-line.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 0.378,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-index-integration-line-v0pxok4p"
+    },
+    {
+      "gate": "verify-joinedflow-load.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 47.092,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-joinedflow-load-ie1ku43w"
+    },
+    {
+      "gate": "verify-landlock-compat.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 2.931,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-landlock-compat-1puf45uc"
+    },
+    {
+      "gate": "verify-large-tui-snapshot.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 1.98,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-large-tui-snapshot-2e6a1yrx"
+    },
+    {
+      "gate": "verify-layout-nomination.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 1.739,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-layout-nomination-jqxuz68j"
+    },
+    {
+      "gate": "verify-legacy-admission.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 45.233,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-legacy-admission-__m4x_ja"
+    },
+    {
+      "gate": "verify-manual-direction.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 0.228,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-manual-direction-y3wyvibp"
+    },
+    {
+      "gate": "verify-nomination-commit.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 5.135,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-nomination-commit-wnam2o82"
+    },
+    {
+      "gate": "verify-owner-attempt-control.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 9.94,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-owner-attempt-control-hsdywc2v"
+    },
+    {
+      "gate": "verify-pre-manifest-fault.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 27.218,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-pre-manifest-fault-pv5dai8v"
+    },
+    {
+      "gate": "verify-prelaunch-done.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 11.791,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-prelaunch-done-2o0xg7gm"
+    },
+    {
+      "gate": "verify-private-verifier.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 0.228,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-private-verifier-du9364fk"
+    },
+    {
+      "gate": "verify-project-filter-name.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 0.279,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-project-filter-name-g0mmrunz"
+    },
+    {
+      "gate": "verify-recovery-ignored-output.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 10.044,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-recovery-ignored-output-sapt04fq"
+    },
+    {
+      "gate": "verify-response-preflight.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 9.89,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-response-preflight-m0ubraxe"
+    },
+    {
+      "gate": "verify-review-attachments.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 7.09,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-review-attachments-38yirnkp"
+    },
+    {
+      "gate": "verify-review-reply-size.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 1.279,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-review-reply-size-90y9b53d"
+    },
+    {
+      "gate": "verify-row-blink.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 0.278,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-row-blink-vvxfhrya"
+    },
+    {
+      "gate": "verify-same-job-retry.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 105.351,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-same-job-retry-4gnq1xev"
+    },
+    {
+      "gate": "verify-satisfied-elsewhere.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 0.978,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-satisfied-elsewhere-ecuhylrn"
+    },
+    {
+      "gate": "verify-search-n-key.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 2.732,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-search-n-key-ugu2yk65"
+    },
+    {
+      "gate": "verify-shallow-retry.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 25.108,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-shallow-retry-hd0v3_85"
+    },
+    {
+      "gate": "verify-stable-work-id.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 2.03,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-stable-work-id-w00topb_"
+    },
+    {
+      "gate": "verify-status-snapshot.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 28.869,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-status-snapshot-eb2suex5"
+    },
+    {
+      "gate": "verify-three-char-work-index.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 11.347,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-three-char-work-index-_sk06ej6"
+    },
+    {
+      "gate": "verify-tui-header.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 0.528,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-tui-header-89ehsg77"
+    },
+    {
+      "gate": "verify-tui-refresh.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 0.328,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-tui-refresh-weimvg75"
+    },
+    {
+      "gate": "verify-tui-thread.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 7.837,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-tui-thread-_7mbrtet"
+    },
+    {
+      "gate": "verify-tui-work-search.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 1.732,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-tui-work-search-rqqcyfg7"
+    },
+    {
+      "gate": "verify-uppercase-job-status.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 13.047,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-uppercase-job-status-96q0gaaz"
+    },
+    {
+      "gate": "verify-wait-states.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 2.983,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-wait-states-9xx46xhz"
+    },
+    {
+      "gate": "verify-work-carry-design.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 0.047,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-work-carry-design-b4p7s11w"
+    },
+    {
+      "gate": "verify-work-prerequisites.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 14.85,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-work-prerequisites-ouszoe2j"
+    },
+    {
+      "gate": "verify-work-thread-delivery.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 2.936,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-work-thread-delivery-ao2zuaf4"
+    },
+    {
+      "gate": "verify-worker-credential.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 0.679,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-worker-credential-g4kz9hue"
+    },
+    {
+      "gate": "verify-worker-resource-caps.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 4.588,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-worker-resource-caps-46wl5f7q"
+    },
+    {
+      "gate": "verify-writer-trust-scope.sh",
+      "isolation": true,
+      "status": 0,
+      "seconds": 0.479,
+      "ok": true,
+      "logs": "/var/tmp/baton-03Q/sweep-b5e/landlock-sweep-6pg1na1d/verify-writer-trust-scope-5y31obwp"
+    }
+  ],
+  "excluded": [],
+  "passed": 86,
+  "failed": [
+    "verify-01l-design.sh",
+    "verify-absolute-instance.sh",
+    "verify-admission-drain.sh",
+    "verify-convert-frozen.sh"
+  ]
+}

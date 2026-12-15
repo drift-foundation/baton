@@ -106,10 +106,13 @@ class ManualTakeover(unittest.TestCase):
         request = manual_takeover.enqueue(c.job, c.places['instance'], operands)
         self.assertIsNone(manual_takeover.receipt_of(c.job, 'job-a'))
         with mock.patch.object(manual_takeover, 'answer_request', side_effect=RuntimeError('lost reply')):
-            with self.assertRaisesRegex(RuntimeError, 'lost reply'):
-                command.answer_requests(c.job, c.control, clock=lambda: fixtures.NOW)
+            # 00L: the lost reply stays the request's own. The take is
+            # committed, the manager's answering pass survives, and the
+            # unacknowledged request stays queued for the next pass.
+            command.answer_requests(c.job, c.control, clock=lambda: fixtures.NOW)
         original = manual_takeover.receipt_of(c.job, 'job-a')
         self.assertIsNotNone(original)
+        self.assertEqual([one['request_id'] for one in manual_takeover.queued(c.job)], [request['request_id']])
         with JobStore.open(c.job_path, authority_uuid=c.config['authority_uuid'], incarnation='restart', clock=lambda: fixtures.NOW) as reopened:
             command.answer_requests(reopened, c.control, clock=lambda: fixtures.NOW)
             self.assertEqual(manual_takeover.request_answer(reopened, request)['receipt'], original)

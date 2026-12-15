@@ -1201,15 +1201,6 @@ terminal phase label. Existing cancellation tests now expect the projected
 unstarted phase to be cancelled while its scheduling state remains queued;
 completed-cancellation display tests now reject stale owner actions.
 
-## Verification read isolation
-
-Task verification currently opts into Landlock with
-`BATON_VERIFICATION_ISOLATION=landlock`; `off` disables it. Default enablement
-remains gated on completing Work 028 compatibility acceptance. See [LANDLOCK-VERIFICATION.md](LANDLOCK-VERIFICATION.md)
-for admitted filesystem paths, mount probing, credential-denial guarantees and
-the plain-Python `verify-landlock-compat.sh` gate. Setting the variable alone
-does not isolate a shell: compatibility sweeps must actually enter the boundary.
-
 ### Scheduler trace judgment namespace regression (03N)
 
 `sh v12/python/verify-03N-flake.sh` uses plain worker `python3 -B` and at most
@@ -1416,3 +1407,26 @@ two `pool add-worker` calls, `pool check --instance`, catalog registration and
 `tests.tools.test_pool_apply` (`tools-pure`) covers the pool verbs in process on a
 really installed instance with a recorded stand-in `git`. None of these use Docker, a
 network or a provider; a real image build remains a host step.
+
+## Verification read isolation
+
+Task verification enforces Landlock BY DEFAULT (028/03Q); the documented
+opt-out is `BATON_VERIFICATION_ISOLATION=off`, and any other value — unset,
+the legacy `landlock`, or a typo — enforces the boundary. The boundary
+denies credentials only (owner ruling 2026-12-15): everything else, including
+`/tmp`, `/var/tmp`, `/proc`, `/sys` and the network, stays usable, so tests
+need no confinement workarounds beyond the credential roots. Where `/proc` is
+denied anyway (a stricter runtime), process accounting (`_issuing_domain`,
+`_process_started`, `stack._proc`) is answered by the narrow mediated reader
+the adapter delivers in `BATON_PROCESS_ACCOUNTING`; without one a denied read
+stays unknown and fails closed. See
+[LANDLOCK-VERIFICATION.md](LANDLOCK-VERIFICATION.md) for the exact rule set,
+mount probing, credential-denial guarantees, the mediated reader, the plain-Python `verify-landlock-compat.sh` and
+`verify-03Q-landlock-default.sh` gates and the `tools/landlock_sweep.py`
+whole-gate sweep. Setting the variable alone does not isolate a shell:
+compatibility sweeps must actually enter the boundary. Tests binding adapter
+code must not consult the live worker exchange: bind an empty
+`worker_inbox.channel` so fixtures read the same on hosts and inside confined
+worker verification. Tests that observe processes read them through
+`tools.stack._proc` (mediated when `/proc` is denied) and fail on an
+unreadable state rather than count the process gone.

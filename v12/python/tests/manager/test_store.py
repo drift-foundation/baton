@@ -255,15 +255,9 @@ class OwnershipBeforeAdoption(StoreCase):
 
         Descriptors are the fact the case is actually about.
         """
-        target = os.path.realpath(path)
-        found = 0
-        for entry in os.listdir("/proc/self/fd"):
-            try:
-                if os.path.realpath(f"/proc/self/fd/{entry}") == target:
-                    found += 1
-            except OSError:
-                continue
-        return found
+        # 03Q: identity-based census that also works where /proc is denied.
+        from tests import descriptors
+        return descriptors.open_to(path)
 
     def test_a_refused_open_leaves_no_handle_open(self):
         # A refused open that leaked a handle would hold an open descriptor on a
@@ -401,15 +395,9 @@ class OwnershipBeforeAdoption(StoreCase):
 class WalIsAPostOwnershipRequest(StoreCase):
 
     def open_descriptors(self, path):
-        target = os.path.realpath(path)
-        found = 0
-        for entry in os.listdir("/proc/self/fd"):
-            try:
-                if os.path.realpath(f"/proc/self/fd/{entry}") == target:
-                    found += 1
-            except OSError:
-                continue
-        return found
+        # 03Q: identity-based census that also works where /proc is denied.
+        from tests import descriptors
+        return descriptors.open_to(path)
 
     def test_busy_after_initialization_keeps_the_store_usable_and_a_later_open_retries(self):
         real_connect = sqlite3.connect

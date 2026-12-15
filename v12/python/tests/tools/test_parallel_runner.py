@@ -686,6 +686,17 @@ def alive(pid):
         state = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     except (FileNotFoundError, ProcessLookupError):
         return False
+    except PermissionError:
+        # 03Q: where /proc is denied (a stricter confinement); ask the narrow
+        # mediated accounting reader the adapter delivers. No answer is not
+        # "gone": the denial propagates rather than pass a leak check.
+        from tools import process_accounting
+        answer = process_accounting.mediated(f"started {int(pid)}")
+        if answer and answer.get("absent") is True:
+            return False
+        if not answer or type(answer.get("state")) is not str:
+            raise
+        return answer["state"] != "Z"
     return state.rsplit(")", 1)[-1].split()[0] != "Z"
 
 

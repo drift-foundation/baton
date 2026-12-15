@@ -110,7 +110,16 @@ def enqueue(store, instance, operands):
 def request_answer(store, request):
     import json
     record = store.operation_record(request['request_id'] + ':answer')
-    return None if record is None else json.loads(record['result'])
+    if record is None:
+        return None
+    answer = json.loads(record['result'])
+    if 'receipt_operation' in answer:
+        found, receipt = store.replay(answer['receipt_operation'], answer['receipt_signature'], kind=KIND)
+        if not found:
+            refuse('queued takeover answer has no matching committed receipt; '
+                   'retry the exact take-manual-control command for its recorded outcome')
+        return {'receipt': receipt}
+    return answer
 
 
 def queued(store):
@@ -121,5 +130,12 @@ def queued(store):
 
 
 def answer_request(store, request, answer):
+    # Job 00L, on the accepted Start receipt-reference fix: the committed
+    # receipt is journalled under its own operation, so the acknowledgment
+    # stores a bounded reference rather than re-owning the whole receipt.
+    if 'receipt' in answer:
+        receipt = answer['receipt']
+        answer = dict(receipt_operation=receipt['operation_id'],
+                      receipt_signature=job_signature(KIND, dict(job_id=receipt['job_id'], actor=receipt['actor'])))
     return store.transact(request['request_id'] + ':answer', ANSWER,
                           job_signature(ANSWER, request), lambda _: answer)

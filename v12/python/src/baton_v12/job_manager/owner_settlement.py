@@ -67,7 +67,16 @@ def enqueue(store, instance, operands, actor):
 
 def request_answer(store, request):
     record = store.operation_record(request['request_id'] + ':answer')
-    return None if record is None else json.loads(record['result'])
+    if record is None:
+        return None
+    answer = json.loads(record['result'])
+    if 'receipt_operation' in answer:
+        found, receipt = store.replay(answer['receipt_operation'], answer['receipt_signature'], kind=KIND)
+        if not found:
+            refuse('queued settlement answer has no matching committed receipt; '
+                   'retry the exact settle-attempt command for its recorded outcome')
+        return {'receipt': receipt}
+    return answer
 
 
 def queued(store):
@@ -82,6 +91,16 @@ def _queued(store):
 
 
 def answer_request(store, request, answer):
+    # Job 00L, on the accepted Start receipt-reference fix: the committed
+    # receipt is journalled under its own operation, so the acknowledgment
+    # stores a bounded reference. Re-owning the whole receipt here pushed a
+    # result at the configured document bounds over them -- a refusal while
+    # recording the acknowledgment after the committed settlement.
+    if 'receipt' in answer:
+        receipt = answer['receipt']
+        given = {key: receipt[key] for key in ('operands', 'actor', 'binding')}
+        answer = dict(receipt_operation=receipt['operation_id'],
+                      receipt_signature=job_signature(KIND, given))
     return store.transact(request['request_id'] + ':answer', KIND + '.answer',
                           job_signature(KIND + '.answer', request), lambda _: answer)
 

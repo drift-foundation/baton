@@ -62,7 +62,7 @@ LIST, DETAIL, THREAD, WORKERS = "list", "detail", "thread", "workers"
 # opens its page; `:help` (and an unknown word) list what can be opened.
 PAGES = {"jobs": LIST, "workers": WORKERS}
 
-LIST_KEYS = " : cmd   / search   L labels    ↑↓ select   Enter open   p project   a archive filter   r read now   q quit   M manual; blank automatic/no Run"
+LIST_KEYS = " ? help   : cmd   / search   L labels    ↑↓ select   Enter open   p project   a archive filter   r read now   q quit   M manual; blank automatic/no Run"
 WORKERS_KEYS = " ↑↓ PgUp/PgDn Home/End | :jobs list | Esc back | r read | q quit"
 DETAIL_KEYS = " i inbox | M manual; blank automatic/no Run | ↑↓ phase Esc back r read q quit"
 # When the selected phase has more lines than the screen: ↑↓ move through its
@@ -194,6 +194,10 @@ def occurrences(text, query):
 def search_hits(view, query):
     return [key for key, seen, record in view.jobs if (seen.get('kind') == 'work' or seen.get('work_id')) and any(
         occurrences(str(value), query) for value in (seen.get('work_name') or record.get('display_name', ''), record.get('work_id') or seen.get('work_id'), seen.get('work_display') or '', seen.get('work_alias') or (record.get('capture') or {}).get('display_id') or ''))]
+
+
+# 04W: the `?` key's answer: what the progress column means, then the keys.
+HELP = job_observation.PROGRESS_LEGEND + ". host/<phase>: a host Run and its open host phase. Blank: no phase started yet. ? marks a contradiction or damaged value. Keys:" + LIST_KEYS
 
 
 def command(state, text):
@@ -814,16 +818,18 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
                 keys = DETAIL_KEYS
                 state = dataclasses.replace(state, stage_line=0)
         state = dataclasses.replace(state, stage_top=top)
-    lines = head + body
-    lines += [""] * (rows - 1 - len(lines))
-    # 03T: the vi-style command line and its one-line answers own the bottom
-    # row while they are in play; the ordinary key hints return with any key.
+    # 03T: the vi-style command line and its answers own the bottom row(s)
+    # while they are in play; the ordinary key hints return with any key. A
+    # long answer (the `?` help) wraps upward over the body rather than cut.
     if state.editing == "command":
-        lines.append(_cut(":" + state.draft, columns))
+        bottom = [_cut(":" + state.draft, columns)]
     elif state.message:
-        lines.append(_cut(state.message, columns))
+        bottom = [_cut(line, columns) for line in textwrap.wrap(state.message, max(1, columns))[:max(1, rows - 1)]] or [""]
     else:
-        lines.append(_cut(keys, columns))
+        bottom = [_cut(keys, columns)]
+    lines = (head + body)[:max(0, rows - len(bottom))]
+    lines += [""] * (rows - len(bottom) - len(lines))
+    lines += bottom
     highlights = tuple((len(head) + row - top, start, end) for row, start, end in matches
                        if top <= row < top + len(body)) if state.screen == LIST else ()
     blinking = tuple(len(head) + row - top for row in pulsing
@@ -1029,6 +1035,8 @@ class Session:
             self.filter(choices[(current + 1) % len(choices)])
         elif name == "read":
             self.read()
+        elif name == "help":
+            self.state = dataclasses.replace(self.state, message=HELP)
         elif name is not None:
             self.state = step(self.state, name, self.view, page=page, rows=self.rows, columns=getattr(self, "columns", None))
         if self.state.screen == THREAD and previous_screen != THREAD:
@@ -1063,7 +1071,7 @@ def source_from(place, *, max_snapshot_bytes=job_viewer.MAX_SNAPSHOT_BYTES):
     return read
 
 
-_NAMED = {"i": "inbox", ":": "command", "/": "search", "L": "labels", "P": "project-filter", "a": "archive-filter", "p": "filter", "k": "up", "j": "down", "g": "home", "G": "end", "n": "next", "r": "read",
+_NAMED = {"?": "help", "i": "inbox", ":": "command", "/": "search", "L": "labels", "P": "project-filter", "a": "archive-filter", "p": "filter", "k": "up", "j": "down", "g": "home", "G": "end", "n": "next", "r": "read",
           "q": "quit", "\n": "open", "\r": "open", "l": "open", "h": "back",
           "\x1b": "back", "\x7f": "back", "\x08": "back", "\x03": "quit"}
 

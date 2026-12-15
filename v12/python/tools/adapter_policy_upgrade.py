@@ -50,20 +50,82 @@ def paths(document):
 
 
 # Run only the image's adapter constructor. No provider, credentials, mounts or network.
-IMAGE_PROBE = """import json, sys
-sys.path.insert(0, '/opt/baton')
+PROBE = """import json, sys
+sys.path.insert(0, %r)
 import provider_policy
 selection, options = json.loads(sys.argv[1])
 print(provider_policy.digest(provider_policy.adapter(selection, **options)))
 """
+IMAGE_PROBE = PROBE % "/opt/baton"
+
+
+def probe(root):
+    """IMAGE_PROBE over the `provider_policy` package under `root` (04X: a release's
+    worker-context, `python/src/baton_v12`, holds the one its images install)."""
+    return PROBE % str(root)
+
+
+def provider_workers(deployment):
+    return [w for w in deployment["workers"] if w["deployment"].get("provider_contract")]
+
+
+def probe_operand(worker):
+    """The probe's one operand: the worker's stored selection and adapter options."""
+    dep = worker["deployment"]
+    options = dict(network=dep["network"], design=worker["role"] == "design")
+    return json.dumps([dep["provider_contract"]["selection"], options])
+
+
+def changed_adapters(deployment, realize):
+    """04X: the provider workers whose stored adapter digest is not what `realize(operand)`,
+    a build's probe answer, says that build realizes for the same selection."""
+    return [w["worker_id"] for w in provider_workers(deployment)
+            if realize(probe_operand(w)) != w["deployment"]["adapter_digest"]]
+
+
+def plan(deployment, record, source):
+    """04X: the complete `--worker-images` selection moving every provider worker from its
+    current pin to the image `record` (a worker-images record) holds, at the same CLI build."""
+    rows = []
+    for worker in provider_workers(deployment):
+        dep = worker["deployment"]
+        selected = dep["provider_contract"]["selection"]
+        built = record["providers"].get(selected["provider"]) or {}
+        if not built.get("digest"):
+            raise UpgradeRefusal("the worker-images record has no built " + selected["provider"] + " image for "
+                                 + worker["worker_id"])
+        if built["cli_build"] != selected["cli_build"]:
+            raise UpgradeRefusal("the built " + selected["provider"] + " image has CLI " + built["cli_build"] + " and "
+                                 + worker["worker_id"] + " is configured for CLI " + selected["cli_build"])
+        rows.append(dict(worker=worker["worker_id"], from_image=dep["image_digest"], image=built["digest"],
+                         cli_build=selected["cli_build"]))
+    return dict(source=str(source), workers=rows)
+
+
+def qualify_plan(deployment, selected, adapters):
+    """04X: every planned row qualified before any stop, exactly as `prepare` qualifies it after.
+
+    The worker as the plan will configure it -- `replacement`'s identity for
+    the planned image and CLI build (image, content-named profile, input
+    manifest), as `prepare` composes it after the stop, with the adapter digest
+    the target build realizes for its stored selection (`adapters`) -- through
+    `qualify`: `docker image inspect` and the installed
+    tree against the source, the CLI build, the in-image adapter probe; then
+    its delivered verifier layouts, as `stale_layout` judges them.
+    """
+    from copy import deepcopy
+    for row in selected["workers"]:
+        worker = deepcopy(images.worker_in(deployment, row["worker"]))
+        dep = worker["deployment"]
+        dep.update(images.replacement(worker, row["image"], row["cli_build"]), adapter_digest=adapters[row["worker"]])
+        qualify(worker, selected["source"], row["cli_build"])
+        images.stale_layout(dep, row["from_image"])
 
 
 def qualify(worker, source, build):
     evidence = images.qualify(worker, source, build)
     dep = worker["deployment"]
-    contract = dep["provider_contract"]
-    options = dict(network=dep["network"], design=worker["role"] == "design")
-    operand = json.dumps([contract["selection"], options])
+    operand = probe_operand(worker)
     answer = images.installed_worker._docker("docker", "run", "--rm", "--pull=never", "--network=none", "--read-only",
         "--cap-drop=ALL", "--security-opt=no-new-privileges", "--entrypoint", "python3", dep["image_digest"],
         "-I", "-B", "-c", IMAGE_PROBE, operand)

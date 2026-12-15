@@ -161,6 +161,12 @@ def main():
             credential.mkdir(exist_ok=True)
             (credential/'claude').write_text('fixture-only')
             claude_agent.CREDENTIAL_ROOT = str(credential)
+            # 03Q: this simulated deployment states no verifier-layout
+            # selection of its own; it must never read the CONTAINING live
+            # deployment's /run/baton or /opt/baton documents, which confined
+            # verification correctly denies.
+            claude_agent.ClaudeAgent.LAYOUT_DOCUMENT = str(credential.parent / 'no-layout-selection')
+            claude_agent.ClaudeAgent.LAYOUT_MARKER = str(credential.parent / 'no-layout-marker')
             def provider(argv, **options):
                 if argv[0] == 'git':
                     result = git(argv, **options)

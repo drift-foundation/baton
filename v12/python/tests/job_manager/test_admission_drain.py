@@ -855,13 +855,14 @@ class RestartRetention(DocumentAcceptance):
         self.addCleanup(self.jobs.close)
 
     def test_authority_conversion_preserves_historical_work_and_receipts(self):
+        import contextlib
         import sqlite3
         from tools import admission_conversion, authority_conversion
         source = self.root / "old-authority.sqlite3"
         destination = self.root / "converted-authority.sqlite3"
         with Authority.create(str(source), authority_uuid=UUID) as authority:
             receipt = authority.create_work("0000000a-W99", "impl", operation_id="original")
-        with sqlite3.connect(source) as connection:
+        with contextlib.closing(sqlite3.connect(source)) as connection, connection:
             connection.execute("DROP TABLE admission_permits")
             connection.execute("DROP TABLE work_run_state")
             connection.execute("DROP TABLE work_run_history")
@@ -875,7 +876,7 @@ class RestartRetention(DocumentAcceptance):
         runs = self.root / "historical-runs.sqlite3"
         with JobStore.open(str(runs), authority_uuid=UUID, incarnation="conversion", clock=lambda: NOW):
             pass
-        with sqlite3.connect(runs) as connection:
+        with contextlib.closing(sqlite3.connect(runs)) as connection, connection:
             connection.execute("DROP TABLE run_lineage")
             connection.execute("UPDATE meta SET value='18' WHERE key='schema_version'")
         current = self.root / "current-authority.sqlite3"

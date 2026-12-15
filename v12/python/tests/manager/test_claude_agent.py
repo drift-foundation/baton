@@ -34,6 +34,8 @@ import time
 import unittest
 from unittest import mock
 
+from tests import descriptors
+
 WORKER = (pathlib.Path(__file__).resolve().parents[3] / "worker")
 sys.path.insert(0, str(WORKER))
 # W71917: AND THE PROFILE PACKAGE, UNDER THE NAME THE IMAGE GIVES IT.
@@ -5090,9 +5092,9 @@ class TheVerifierLayoutIsSelectedAndProved(AdapterCase):
     def test_no_descriptor_leaks_when_a_later_root_refuses(self):
         selection = self.selection()
         os.chmod(selection["roots"]["XDG_CACHE_HOME"], 0o755)
-        before = len(os.listdir("/proc/self/fd"))
+        before = descriptors.count()
         self.refusing(selection, self.facts_for(selection))
-        self.assertLessEqual(len(os.listdir("/proc/self/fd")), before)
+        self.assertLessEqual(descriptors.count(), before)
 
     # -- before the provider ------------------------------------------------
 
@@ -5155,14 +5157,14 @@ class TheVerifierLayoutIsSelectedAndProved(AdapterCase):
         """It proves and lets go; the verifier's descriptors are its own."""
         held, _scratch, _environment = self.scratch_roots()
         selection = self.selection()
-        before = len(os.listdir("/proc/self/fd"))
+        before = descriptors.count()
         with mock.patch.object(claude_agent.ClaudeAgent, "LAYOUT_DOCUMENT",
                                self.written(selection)):
             with contextlib.ExitStack() as stack:
                 for one in self.under(selection):
                     stack.enter_context(one)
                 self.assertIsNotNone(held._layout_preflight())
-        self.assertLessEqual(len(os.listdir("/proc/self/fd")), before)
+        self.assertLessEqual(descriptors.count(), before)
 
     # -- after the provider -------------------------------------------------
 
@@ -5355,7 +5357,12 @@ class TheSelectedPolicyConstants(unittest.TestCase):
 
     def test_the_real_mount_table_parses_with_every_field(self):
         """REAL mountinfo, and the fields review [R2] required kept."""
-        facts = claude_agent.ClaudeAgent._mount_facts()
+        # 03Q: inside confined verification /proc/self is denied; the
+        # boundary grants exactly its supervisor's table, in this same mount
+        # namespace, and delivers its path. Read that real table instead.
+        granted = os.environ.get("BATON_VERIFICATION_MOUNTINFO")
+        with mock.patch.object(claude_agent.ClaudeAgent, "MOUNTINFO", granted or claude_agent.ClaudeAgent.MOUNTINFO):
+            facts = claude_agent.ClaudeAgent._mount_facts()
         self.assertIn("/", facts)
         for place, one in facts.items():
             self.assertTrue(place.startswith("/"), place)

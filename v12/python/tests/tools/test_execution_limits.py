@@ -341,8 +341,14 @@ class AdmittedDefaultsReachTheProvider(job_fixtures.JobManagerCase):
         agent = claude_agent.ClaudeAgent(run=runner)
         agent._revalidated_environment = lambda scratch, env: env
         agent._seen = seen
-        agent._provider({}, "/unused-candidate", "/unused-scratch", {},
-                        prompt="deterministic timeout selection")
+        # 03Q: a fixture never consults the live worker exchange; an empty
+        # bound channel reads as "no phase-start inbox" on hosts and inside
+        # confined worker verification alike.
+        import tempfile
+        import worker_inbox
+        with tempfile.TemporaryDirectory() as empty, worker_inbox.channel(empty, empty):
+            agent._provider({}, "/unused-candidate", "/unused-scratch", {},
+                            prompt="deterministic timeout selection")
         self.assertEqual(captured, [expected])
 
     def test_new_omitted_limit_reaches_status_and_runner_after_reopen(self):
