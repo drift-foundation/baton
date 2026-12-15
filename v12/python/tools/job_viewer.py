@@ -98,12 +98,15 @@ class Snapshot:
     stale bytes get reported as fresh.
     """
 
-    def __init__(self, document, *, received_at, connected=True, failure=None, published_at=None):
+    def __init__(self, document, *, received_at, connected=True, failure=None, published_at=None, origin=None):
         self.document = document
         self.received_at = received_at
         self.connected = connected
         self.failure = failure
         self.published_at = published_at
+        # 048: where a reading came from when that is worth saying -- an
+        # instance view that fell back to its own in-process read says so.
+        self.origin = origin
 
     @property
     def observed_at(self):
@@ -212,7 +215,8 @@ def read_snapshot(source, *, received_at, max_snapshot_bytes=MAX_SNAPSHOT_BYTES)
         work_views.validate(held)
     except ValueError as exc:
         _refuse(str(exc))
-    return Snapshot(held, received_at=received_at, published_at=getattr(source, "published_at", None))
+    return Snapshot(held, received_at=received_at, published_at=getattr(source, "published_at", None),
+                    origin=getattr(source, "origin", None))
 
 
 def _shaped(held):
@@ -355,6 +359,11 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
 
 def _banner(snapshot, now, wall_now=None, stale_seconds=None):
     """The shared fifteen-second policy applies to every rendering."""
+    said = _freshness(snapshot, now, wall_now=wall_now, stale_seconds=stale_seconds)
+    return said if not snapshot.origin else said + "   [" + str(snapshot.origin) + "]"
+
+
+def _freshness(snapshot, now, wall_now=None, stale_seconds=None):
     if not snapshot.connected:
         return ("!! DISCONNECTED -- this view has not been refreshed"
                 + (" (" + str(snapshot.failure) + ")" if snapshot.failure
@@ -653,7 +662,8 @@ class JobViewer:
                                      received_at=self.snapshot.received_at,
                                      connected=False,
                                      failure=_named(failure),
-                                     published_at=self.snapshot.published_at)
+                                     published_at=self.snapshot.published_at,
+                                     origin=self.snapshot.origin)
             return self.snapshot
         self.snapshot = taken
         return self.snapshot
@@ -738,12 +748,12 @@ def main(argv=None, *, stream=sys.stdout, source=None):
         def render(snapshot, **timing):
             try:
                 if snapshot.document is not None and taken.project is not None:
-                    snapshot = Snapshot(project_views.select(snapshot.document, taken.project), received_at=snapshot.received_at, connected=snapshot.connected, failure=snapshot.failure, published_at=snapshot.published_at)
+                    snapshot = Snapshot(project_views.select(snapshot.document, taken.project), received_at=snapshot.received_at, connected=snapshot.connected, failure=snapshot.failure, published_at=snapshot.published_at, origin=snapshot.origin)
             except ValueError as exc:
                 raise ViewerRefusal(str(exc)) from exc
             if taken.job is None:
                 if snapshot.document is not None:
-                    snapshot = Snapshot(dict(snapshot.document, archive_filter=taken.archive), received_at=snapshot.received_at, connected=snapshot.connected, failure=snapshot.failure, published_at=snapshot.published_at)
+                    snapshot = Snapshot(dict(snapshot.document, archive_filter=taken.archive), received_at=snapshot.received_at, connected=snapshot.connected, failure=snapshot.failure, published_at=snapshot.published_at, origin=snapshot.origin)
                 return render_list(snapshot, todo=taken.todo, **timing)
             return render_detail(snapshot, taken.job, **timing)
         viewer.run(ticks=max(1, taken.ticks), render=render, stream=stream)

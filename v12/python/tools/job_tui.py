@@ -378,7 +378,13 @@ def _cut(text, columns):
 
 
 def banner(snapshot, now, wall_now):
-    """How old this reading is, by the shared fifteen-second rule."""
+    """How old this reading is, by the shared fifteen-second rule, and (048)
+    where it came from when that explains it."""
+    said = _freshness(snapshot, now, wall_now)
+    return said if not snapshot.origin else said + "; " + str(snapshot.origin)
+
+
+def _freshness(snapshot, now, wall_now):
     if snapshot.document is None:
         if snapshot.failure in (None, "not read yet"):
             return "not read yet"
@@ -824,7 +830,7 @@ def _refresh(viewer, previous, results, thread_source=None, thread_job=None):
         old = previous.snapshot
         snapshot = job_viewer.Snapshot(old.document, received_at=old.received_at,
                                       connected=False, failure=type(exc).__name__ + ": " + str(exc),
-                                      published_at=old.published_at)
+                                      published_at=old.published_at, origin=old.origin)
         viewer.snapshot = snapshot
         display = _Display(snapshot, previous.views)
     if thread_job is not None:

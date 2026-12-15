@@ -2411,7 +2411,14 @@ class AnInstanceIsWatchedThroughTheSharedDurableReader(unittest.TestCase):
         return mock.patch.object(job_status, "read", lambda settings: json.loads(json.dumps(self.done)))
 
     def retain_ready_export(self):
-        stack.snapshot_path(self.root).write_text(json.dumps(self.document(integrated=False)))
+        # RETAINED: written by a publisher no longer running, so it is older
+        # than the stale rule (048: a FRESH published document is read in
+        # place of the in-process read, `AnInstanceViewReadsAFreshPublishedDocument`).
+        retained = self.document(integrated=False)
+        retained["observed_at"] = "2026-11-26T18:00:00.000Z"
+        place = stack.snapshot_path(self.root)
+        place.write_text(json.dumps(retained))
+        os.utime(place, (time.time() - 3600, time.time() - 3600))
 
     def run_stack(self, *argv):
         """`stack --instance <selector> <verb>`, with the selector's own settings.
@@ -2490,6 +2497,110 @@ class AnInstanceIsWatchedThroughTheSharedDurableReader(unittest.TestCase):
         self.assertIn("--todo", seen["argv"])
         self.assertNotIn("--status", seen["argv"])
         self.assertIsNotNone(seen["source"])
+
+
+class AnInstanceViewReadsAFreshPublishedDocument(unittest.TestCase):
+    """048: `monitor --instance` and `tui --instance` read the publisher's
+    document while it is fresh, as `--root` does, and fall back to the
+    in-process durable read -- labelled, because it costs 10-20 s and a core
+    per interval -- only when there is no fresh published document. The
+    in-process read is `job_status.read`, stood in and COUNTED here."""
+
+    JOB = AnInstanceIsWatchedThroughTheSharedDurableReader.JOB
+    ENVIRON = AnInstanceIsWatchedThroughTheSharedDurableReader.ENVIRON
+    document = AnInstanceIsWatchedThroughTheSharedDurableReader.document
+    run_stack = AnInstanceIsWatchedThroughTheSharedDurableReader.run_stack
+    ARCHIVED = "job-archived-048"
+
+    def setUp(self):
+        AnInstanceIsWatchedThroughTheSharedDurableReader.setUp(self)
+        self.reads = []
+
+    def durable(self):
+        from tools import job_status
+
+        def read(settings):
+            self.reads.append(1)
+            return json.loads(json.dumps(self.done))
+        return mock.patch.object(job_status, "read", read)
+
+    def publish(self, *, age=0.0):
+        """A published READY document with one archived Job, through the
+        publisher's own writer (live document plus archive beside it)."""
+        from baton_v12.job_manager import job_archive
+        document = self.document(integrated=False)
+        document["jobs"].append(dict(document["jobs"][0], job_id=self.ARCHIVED, archived=True))
+        if age:
+            observed = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=age)
+            document["observed_at"] = observed.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        place = stack.snapshot_path(self.root)
+        job_archive.publish(place, document)
+        if age:
+            os.utime(place, (time.time() - age, time.time() - age))
+        self.assertTrue(job_archive.archive_path(place).exists())
+
+    def monitor(self):
+        code, text = self.run_stack("monitor", "--ticks", "2", "--interval", "0.01", "--archive", "all")
+        self.assertEqual(code, 0, text)
+        return text
+
+    def tui_frame(self):
+        from tools import job_tui
+        taken = {}
+        with mock.patch.object(job_tui, "main", lambda argv, source=None: taken.update(source=source) or 0):
+            self.assertEqual(stack.tui(self.root, interval=2, environ=dict(self.ENVIRON), archive="all"), 0)
+        with self.durable():
+            session = job_tui.Session(taken["source"], archive="all")
+            self.addCleanup(session.close)
+            session.read()
+            session._reader.join(5)
+            self.assertTrue(session.poll(), "TUI refresh did not complete")
+            return "\n".join(session.frame(24, 200).lines)
+
+    def test_a_fresh_published_document_is_read_and_nothing_in_process(self):
+        self.publish()
+        text = self.monitor()
+        frame = self.tui_frame()
+        self.assertEqual(self.reads, [], "no in-process read while a fresh published document exists")
+        for said in (text, frame):
+            self.assertIn("READY FOR INTEGRATION", said)
+            self.assertNotIn("in-process read", said)
+        # 046: the archive beside it is merged back in file mode.
+        self.assertIn(self.ARCHIVED, text)
+
+    def test_no_published_document_falls_back_and_says_why(self):
+        text = self.monitor()
+        self.assertEqual(len(self.reads), 2, "one in-process read per tick")
+        self.assertIn("DONE", text)
+        self.assertIn("in-process read (slow): no published status", text)
+        self.assertIn("in-process read (slow): no published status", self.tui_frame())
+
+    def test_a_stale_published_document_falls_back_and_says_why(self):
+        from tools import job_observation
+        self.publish(age=job_observation.STALE_SECONDS + 5)
+        text = self.monitor()
+        self.assertEqual(len(self.reads), 2)
+        self.assertIn("DONE", text)
+        self.assertNotIn("READY FOR INTEGRATION", text)
+        self.assertIn("the published status is stale", text)
+        self.assertIn("the published status is stale", self.tui_frame())
+
+    def test_the_fallback_read_stamps_one_instant(self):
+        """047c's pin, on the instance read path: `read_status` is handed a
+        clock that answers ONE instant however often it is called, while the
+        wall clock beneath it moves on every call."""
+        from tools import job_status
+        Path(self.ENVIRON["BATON_V12_STAGE_EXECUTION_CONFIG"]).write_text(json.dumps({"authority_store": "unused"}))
+        ticks = iter(range(1000))
+        moving = lambda: "2026-12-15T02:33:%02d.000Z" % next(ticks)
+
+        def read_status(*_args, clock, **_named):
+            return {"schema": stack.STATUS_SCHEMA, "observed_at": clock(), "canonical": True, "jobs": [],
+                    "work_read": {"observed_at": clock()}, "admission": {"evaluated_at": clock()}}
+        with mock.patch.object(job_status, "read_status", read_status), mock.patch.object(job_status, "_utc_now", moving):
+            document = json.loads(bytes(job_status.source(stack.configured(self.ENVIRON))()))
+        self.assertEqual({document["observed_at"], document["work_read"]["observed_at"],
+                          document["admission"]["evaluated_at"]}, {"2026-12-15T02:33:00.000Z"})
 
 
 class _PublisherStores(unittest.TestCase):

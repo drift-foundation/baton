@@ -1808,6 +1808,11 @@ def monitor(root, *, interval, ticks, stream=sys.stdout, todo=False, environ=Non
     running service, and a retained export never wins over a newer durable
     fact (an owner receipt read as DONE stays DONE here too). Without an
     instance configuration it replays the snapshot file, as before.
+
+    048: an instance read takes the publisher's document while it is FRESH
+    (`job_status.source`, the shared stale rule), and falls back to the
+    in-process read, labelled, only when none is: that read costs 10-20 s
+    and a core per interval.
     """
     from tools import job_viewer
     from baton_v12.job_manager import project_views, job_archive
@@ -1815,7 +1820,7 @@ def monitor(root, *, interval, ticks, stream=sys.stdout, todo=False, environ=Non
     if environ is not None and any(environ.get(name) for name in REQUIRED):
         from tools import job_status
         return job_viewer.main(["--interval", str(interval), "--ticks", str(ticks)] + (["--todo"] if todo else []) + project_views.argv(project) + job_archive.argv(archive),
-                               stream=stream, source=job_status.source(configured(environ)))
+                               stream=stream, source=job_status.source(configured(environ), published=snapshot_path(root)))
     place = snapshot_path(root)
     if not place.exists():
         raise StackRefusal(
@@ -1840,7 +1845,7 @@ def tui(root, *, interval, environ=None, project=None, archive="visible", max_sn
     if environ is None or not any(environ.get(name) for name in REQUIRED):
         return job_tui.main(["--status", str(snapshot_path(root)), "--interval", str(interval)] + project_views.argv(project) + job_archive.argv(archive) + limit_args)
     from tools import job_status
-    return job_tui.main(["--interval", str(interval)] + project_views.argv(project) + job_archive.argv(archive) + limit_args, source=job_status.source(configured(environ)))
+    return job_tui.main(["--interval", str(interval)] + project_views.argv(project) + job_archive.argv(archive) + limit_args, source=job_status.source(configured(environ), published=snapshot_path(root), **({} if max_snapshot_bytes is None else {"max_snapshot_bytes": max_snapshot_bytes})))
 
 
 def repository(document, *, stream=sys.stdout):
