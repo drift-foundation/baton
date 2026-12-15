@@ -106,6 +106,7 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     "tests.tools.test_job_store_conversion",
                     "tests.tools.test_authority_conversion",
                     "tests.authority.test_run_selection",
+                    "tests.authority.test_job_archive",
                     # W386447. The installed worker code of configured images,
                     # read through a SCRIPTED engine executable; no real
                     # Docker, network or serial resource.

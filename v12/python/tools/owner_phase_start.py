@@ -187,10 +187,9 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
             if recovered is not None:
                 failed = frozen_output_of(control, recovered['attempt_id'])
                 if stage['kind'] != 'implementation' or failed is None or failed['disposition'] != 'unable':
-                    owner.refuse('the recovered input already belongs to its selected implementation successor, so no further Start '
-                                 'resumes this line: end the Run with `manager cancel-job --instance <instance> --job <job> --reason <why>` '
-                                 'and, once its shutdown is complete, `manager replace-run --instance <instance> --job <job> '
-                                 '--expect-run <run> --request-id <fresh-uuid> --reason <why>`')
+                    owner.refuse(f"the recovered input already belongs to its selected implementation successor "
+                                 f"{recovered['attempt_id']} on Run {recovered['job_id']}, so no further Start resumes this line"
+                                 + implementation_recovery.next_action(recovered, instance=selector_path))
             candidate, evidence = _inputs(candidate, evidence, line)
             profile = stage_execution._profile_of(configuration, None)
             if candidate is not None and stage['kind'] == 'design':
@@ -281,6 +280,15 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
                                                                'to_route': route, 'expect': assigned['expect']})
             return owner.admit(jobs, control, authority, selection)
         except Exception as error:
+            from baton_v12.contracts import ContractRefusal
+            from baton_v12.checkpoint_profiles import ProfileRefusal
+            from baton_v12.worker_manager import implementation_recovery
+            if isinstance(error, implementation_recovery.RecoveryRefusal):
+                error = error.at_instance(selector_path)
+            elif stage['kind'] == 'implementation' and isinstance(error, (ContractRefusal, ProfileRefusal)) and not any(word in str(error) for word in ('manager ', 'baton-v12-stack ')):
+                message = str(error) + implementation_recovery.next_action(selection, instance=selector_path)
+                error = (ContractRefusal(error.category, error.code, message) if isinstance(error, ContractRefusal)
+                         else ProfileRefusal(message))
             # Retain direct refusals as well as serving queue answers, only
             # after owner authentication and the exact intent are established.
             from baton_v12.job_manager.store import job_signature
@@ -288,7 +296,7 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
             failure = dict(job_id=job_id, start_operation=operation, type=type(error).__name__, message=str(error))
             jobs.transact(operation + ':failure:' + digest(failure)[7:], kind, job_signature(kind, failure),
                           lambda _: dict(failure, recorded_at=clock()))
-            raise
+            raise error
 
 
 def _failed_input(configuration, jobs, control, authority, selection):

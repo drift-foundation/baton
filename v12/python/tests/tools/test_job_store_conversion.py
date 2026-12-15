@@ -297,11 +297,12 @@ class TheStoreIsCarriedForwardWhole(Fixture):
         self.assertEqual(len((Path(self.destination) / conversion.HISTORY).read_text().splitlines()), 1)
 
     def test_the_installed_command_reaches_every_step(self):
-        self.assertIn("job-store", stack_command.COMMANDS)
+        self.assertIn("admin", stack_command.COMMANDS)      # 01L S6a: `admin run-store`
+        self.assertNotIn("job-store", stack_command.COMMANDS)
         with mock.patch("tools.job_status.read", reader):
             for argv in (["convert", "--settled-status", self.settled], ["verify"], ["cutover"], ["show"]):
                 stream = io.StringIO()
-                code = stack.main(["--instance", self.places["instance"], "job-store"] + argv, stream=stream)
+                code = stack.main(["--instance", self.places["instance"], "run-store"] + argv, stream=stream)
                 self.assertEqual(code, 0, stream.getvalue())
         self.assertEqual(json.loads(stream.getvalue())["schema_version"], "19")
 
@@ -941,8 +942,8 @@ class AuthorityCutover(Fixture):
     def command(self, step):
         stream = io.StringIO()
         original = stack.main
-        with mock.patch.object(stack, "main", side_effect=lambda argv: original(argv, stream=stream)):
-            result = stack_command.main(["authority-store", "--instance", self.places["instance"], step]
+        with mock.patch.object(stack, "main", side_effect=lambda argv, **named: original(argv, **dict(named, stream=stream))):
+            result = stack_command.main(["admin", "authority-store", "--instance", self.places["instance"], step]
                                         + (["--settled-status", self.authority_status] if step == "convert" else []))
         return result, stream.getvalue()
 
@@ -1077,7 +1078,7 @@ class AuthorityCutover(Fixture):
         command = os.environ.get("BATON_TEST_AUTHORITY_COMMAND")
         prefix = [command] if command else [sys.executable, "-m", "tools.stack_command"]
         for step in ("convert", "convert", "verify", "verify", "cutover", "cutover", "show"):
-            result = subprocess.run(prefix + ["authority-store", "--instance", self.places["instance"], step]
+            result = subprocess.run(prefix + ["admin", "authority-store", "--instance", self.places["instance"], step]
                                     + (["--settled-status", self.authority_status] if step == "convert" else []),
                                     text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

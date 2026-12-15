@@ -208,9 +208,9 @@ class ServingCase(test_connected_creation.ConnectedCreationCase):
         beside.start()
         raised = None
         try:
-            code = job_manager.main(
+            code = job_manager.serve_main(
                 ["--store", self.owned["job_store"], "--incarnation", "manager-1", "--authority-uuid", self.owned["authority_uuid"],
-                 "serve", "--control", self.owned["control_store"], "--operations", FACTORY, "--interval", "1"], stream=said)
+                 "--control", self.owned["control_store"], "--operations", FACTORY, "--interval", "1"], stream=said)
         except BaseException as failure:
             raised = failure
         finally:

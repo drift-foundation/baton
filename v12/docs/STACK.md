@@ -11,10 +11,27 @@ call it Work (`work_id`). A **Run** is one bounded execution of a Job, with its
 own Run UUID; code and stored records call it a Job (`job_id`, the Job store).
 An **attempt** is one admitted phase execution inside a Run. "Instance" means
 this deployment. Lists show each Job once; its Runs and attempts appear in
-detail. Commands, flags, schema names and paths below keep their current
-spelling: most `--job` operands take a Run UUID and `--work` takes a Job,
-until the CLI realignment (01L slice S6) ships the target `job …`/`run …`
-verbs of [DESIGN section 15](DESIGN.md#15-operator-surfaces-and-durable-records).
+detail. The CLI realignment (01L slice S6) is landing in steps. Its first step
+(S6a) moved the service, instance, store, attempt and admin verbs to their
+final nouns: `scheduler serve`, `instance prepare-stop|lossless-stop|resume-execution|credential-sweep`,
+`pool close-worker|reopen-worker|retire-worker`, `admin run-store|authority-store|writer-preflight|upgrade-display-ids|recovery-manifest|recovery-check`
+and `attempt logs|diagnostics`. The second step (S6b) put every Job verb on
+`job VERB J`, where J is the Job's display ID (or full `<8 hex>-W<n>` ID) as
+the first operand: `job list|status|label|unlabel|labels|tag|untag|tags|discussion`,
+`job thread open|post`, `job prerequisite add|remove`, `job prerequisites|dependents`,
+`job record bind|read|cite|verify`, `job decisions|approve|reject|integrated|satisfied-elsewhere|close`,
+`job create --schedule|submit|schedule`, and the Run verbs that act on the Job's
+current Run: `job mark-done|cancel|cancel-status|take-manual-control|record-integration|decline-integration`.
+A Run UUID is never accepted where J goes; the refusal names the Job that owns
+it. The `work`, `record` and `disposition` families are gone. An old spelling
+is refused with the exact new command; the full map is in
+`python/COMMAND-REFUSALS.md`. Every other command, flag, schema name and path
+below keeps its current spelling for now: the remaining `manager` verbs take
+`--job` as a Run UUID, until the later S6 steps ship the target `run …` verbs of
+[DESIGN section 15](DESIGN.md#15-operator-surfaces-and-durable-records).
+Instance lifecycle (`start`, `stop`, `publish`, `repository`,
+`upgrade-runtime`, `bootstrap`) and the admission drain verbs keep their
+spelling until the owner decides how deployed justfiles and upgrades follow.
 Job archive/restore as described there is likewise target behavior until its
 slice ships; this page documents the commands installed today.
 
@@ -43,25 +60,27 @@ including parent options that must precede the verb. Use:
 ```sh
 baton-v12-stack --help
 baton-v12-stack manager --help
-baton-v12-stack work --help
+baton-v12-stack job --help
 baton-v12-stack manager start-phase --help
-baton-v12-stack manager create --help
+baton-v12-stack job create --help
 ```
 
 `manager start-phase --help` shows both ordinary owner Start (selected by
 `--operation`, with `--body`, `--candidate`, `--evidence`, `--provider` and
-`--verification`) and the research-container form. `manager create --help`
+`--verification`) and the research-container form. `job create --help`
 shows ordinary creation and `--mode manual`; help with either selector gives
 the same complete forms. No store, instance or running service is needed for help.
 
-The other command families are `disposition`, `pool`, `catalog`, `record`,
-`logs`, `job-store` and `authority-store`. `attempt-diagnostics --help` describes
-its single status-document operand. `work --help` includes `show`, discussion
-(`open-thread`, `post`, `discussion`), tags (`tag-work`, `untag-work`, `tags`),
-labels (`label-work`, `unlabel-work`, `labels`, `list`), prerequisites
-(`prerequisite add|remove`, `prerequisites`, `dependents`) and
-`upgrade-display-ids`. `manager --help` includes owner control, settlement,
-recovery, integration, admission and worker lifecycle commands. Retired
+The other command families are `pool`, `catalog`, `scheduler`, `instance`,
+`admin` and `attempt`; each noun's `--help` lists its verbs. `attempt
+diagnostics --help` describes its single status-document operand. `job --help`
+includes `status`, discussion (`thread open`, `thread post`, `discussion`),
+tags (`tag`, `untag`, `tags`), labels (`label`, `unlabel`, `labels`, `list`),
+prerequisites (`prerequisite add|remove`, `prerequisites`, `dependents`),
+records (`record bind|read|cite|verify`), owner decisions and closure, and
+creation and scheduling. `manager --help` includes owner
+control, settlement, recovery, integration and admission commands, and names
+the new spelling of every verb that moved. Retired
 `archive-job` and `restore-job` are identified as such and point to Job-wide
 `archive-work` and `restore-work`.
 
@@ -872,7 +891,7 @@ Two processes, both owned by this stack:
 
 | Process | What it is |
 | --- | --- |
-| `manager` | `job_manager serve` over your stores, with `tools.stage_execution:factory` — the accepted scheduler, not a stand-in |
+| `manager` | `scheduler serve` over your stores, with `tools.stage_execution:factory` — the accepted scheduler, not a stand-in |
 | `publisher` | writes `status.json` under the state root every few seconds, atomically and compact; archived Jobs with their Runs and Job rows go to `status-archive.json` beside it, which every file reader merges back (046) |
 
 The publisher exists because the viewer reads a **document**, and
@@ -1103,17 +1122,17 @@ A="--authority-store /srv/baton-v12/db/authority.sqlite3 --authority-uuid $UUID"
 
 # add or remove labels. --label is repeatable; --operation-id makes the
 # request replayable, and reusing it for a different request is refused.
-"$S" work label-work   $A --participant baton.slaw --work 19b4f145-W1 \
+"$S" job label   19b4f145-W1 $A --participant baton.slaw \
                           --operation-id labels-1 --label v12 --label release-foo
-"$S" work unlabel-work $A --participant baton.slaw --work 19b4f145-W1 \
+"$S" job unlabel 19b4f145-W1 $A --participant baton.slaw \
                           --operation-id labels-2 --label release-foo
 
 # read one Job's live set and the journal that produced it
-"$S" work labels $A --work 19b4f145-W1
+"$S" job labels 19b4f145-W1 $A
 
 # which Job carries all of one set and none of another
-"$S" work list $A --label v12
-"$S" work list $A --label v12 --without-label archived
+"$S" job list $A --label v12
+"$S" job list $A --label v12 --without-label archived
 ```
 
 ### Job prerequisite edges
@@ -1121,11 +1140,11 @@ A="--authority-store /srv/baton-v12/db/authority.sqlite3 --authority-uuid $UUID"
 The instance-selected owner commands use the existing Authority prerequisite API:
 
 ```sh
-"$S" work prerequisites --instance /srv/baton-v12/instance.json --work 00P
-"$S" work prerequisite add --instance /srv/baton-v12/instance.json \
-    --work 00P --requires 00R --operation-id "$ADD_UUID"
-"$S" work prerequisite remove --instance /srv/baton-v12/instance.json \
-    --edge "$EDGE_UUID" --operation-id "$REMOVE_UUID"
+"$S" job prerequisites 00P --instance /srv/baton-v12/instance.json
+"$S" job prerequisite add 00P --instance /srv/baton-v12/instance.json \
+    --requires 00R --operation-id "$ADD_UUID"
+"$S" job prerequisite remove 00P --instance /srv/baton-v12/instance.json \
+    --edge "$EDGE_UUID" --operation-id "$REMOVE_UUID"   # 00P: the edge's dependent Job
 ```
 
 Use your installed instance selector path. Generate and retain a UUIDv4 for each
@@ -1145,9 +1164,9 @@ admission and status see the released gate without restarting services. Other
 unsatisfied prerequisites and admission gates still apply. This operation neither
 nominates nor launches a Run, and requires no direct store access.
 
-Every `--work` operand above also accepts the **compact operator-facing Job
-ID** the Job was assigned at capture (shown first in the TUI and in `work
-list`'s `display` member), e.g. `--work W1846`. It resolves by exact match to
+Every Job operand J above also accepts the **compact operator-facing Job
+ID** the Job was assigned at capture (shown first in the TUI and in `job
+list`'s `display` member), e.g. `0AB`. It resolves by exact match to
 the one full canonical identity; receipts and journals always carry the full
 identity, so retries converge whichever spelling they used.
 
@@ -1156,13 +1175,13 @@ instance-selected verbs (`--instance`, installed owner authentication for
 mutations; no verb here nominates or schedules anything):
 
 ```sh
-"$S" work open-thread --instance I --work W1846 --thread main --operation-id "$(uuidgen)"
-"$S" work post        --instance I --work W1846 --thread main --body "scope question" \
+"$S" job thread open 0AB --instance I --thread main --operation-id "$(uuidgen)"
+"$S" job thread post 0AB --instance I --thread main --body "scope question" \
                       --operation-id "$(uuidgen)"
-"$S" work discussion  --instance I --work W1846            # read-only, ordered posts
-"$S" work tag-work    --instance I --work W1846 --tag release=2026.12 --operation-id "$(uuidgen)"
-"$S" work untag-work  --instance I --work W1846 --tag release --operation-id "$(uuidgen)"
-"$S" work tags        --instance I --work W1846            # read-only, current set
+"$S" job discussion  0AB --instance I            # read-only, ordered posts
+"$S" job tag         0AB --instance I --tag release=2026.12 --operation-id "$(uuidgen)"
+"$S" job untag       0AB --instance I --tag release --operation-id "$(uuidgen)"
+"$S" job tags        0AB --instance I            # read-only, current set
 ```
 
 A tag is `key=value` -- the one place that spelling is taken apart; a label
@@ -1193,7 +1212,7 @@ execution, completion and archive, without being copied or reattached.
   revoked grant too, because the answer is the committed result of the
   request's own acts: its `labels` member is the set the request's last act
   left, as committed, never a fresh read. What the Job carries *now* is
-  `work labels`'s answer. The same identity with a different verb, Job,
+  `job labels`'s answer. The same identity with a different verb, Job,
   participant or label set is refused, and nothing is done.
 - Repeated labels are **separate authority acts** under identities derived
   from that one, performed in sorted order. A request refused part-way — at
@@ -1215,9 +1234,9 @@ spelled `label-work` and `unlabel-work`. The Worker Manager's own `labels` are
 OCI runtime labels, the container execution identity a runtime is discovered
 and fenced by. Neither is reachable from this subcommand.
 
-### `manager create` on a running instance
+### `job create --schedule` on a running instance
 
-The same `manager create` command works whether the instance's manager is
+The same `job create --schedule` command works whether the instance's manager is
 stopped or serving. Do not stop the stack to submit a Run.
 
 While a manager serves, it is the instance's only owner, so the command does not
@@ -1252,9 +1271,9 @@ Every ordinary Run is created under **its own Job**, named from the instance's
 Authority and the Run identity. Two Runs on one instance never share a Job.
 `binding.job_work_id` in the answer names it.
 
-### `manager create --label` — a Job's create-time labels
+### `job create --schedule --label` — a Job's create-time labels
 
-`manager create` takes the same repeatable `--label`, and it applies **only
+`job create --schedule` takes the same repeatable `--label`, and it applies **only
 when that creation makes the Job**, in the act that makes it — so a reader
 never sees the Job for an instant without the labels it was created with.
 
@@ -1273,7 +1292,7 @@ already, such as one created before per-Run Jobs.
 
 If the Run's Job **already exists**, a creation that states
 labels is **refused by name** — whether the Job carries none of them, some,
-all of them or more — and the refusal says to use `work label-work` instead
+all of them or more — and the refusal says to use `job label` instead
 and then to repeat the creation without `--label`: that Job is shared by
 every Run bound to it, and a creation neither relabels Job it did not make
 nor reports labels it did not apply. The refusal reserves nothing, so the same
@@ -1297,8 +1316,8 @@ which it is and what actually works next:
   interrupted creation finishes;
 - the creation's own minted Job relabelled since by an authorized act: the
   refusal says so, names the minted and the carried sets and the exact acts
-  that restore the minted set — the `work unlabel-work` of the extra labels
-  first, then the `work label-work` of the missing ones, in that order
+  that restore the minted set — the `job unlabel` of the extra labels
+  first, then the `job label` of the missing ones, in that order
   because a Job holds at most 32 labels and the Authority refuses an
   addition at that limit until a label is removed — after which the same
   request finishes; or create under a new Run identity without `--label`.
@@ -1393,7 +1412,7 @@ manifest declares exactly the `/3` role contract's own output descriptors —
 type, media and limits, none required — and whose role-instructions identity
 names `/3`. A worker composed without the selection (the default, `/1`, byte
 for byte what the verb has always written: `proposal` alone) cannot be given a
-`/3` Run: `manager create --template …/3` holds every configured lane's
+`/3` Run: `job create --schedule --template …/3` holds every configured lane's
 declarations to the selected contract BEFORE the reservation, the Job and the
 binding, and refuses with nothing durable left behind; the deployment holds the
 same compatibility again when it selects a worker for a `/3` stage. `/1` and
@@ -1401,7 +1420,7 @@ same compatibility again when it selects a worker for a `/3` stage. `/1` and
 name before anything is written.
 
 **100 MiB proposals.** Select `baton.v12.job-template.implementation-review/4`
-for both `pool compose-worker --template` and `manager create --template`.
+for both `pool compose-worker --template` and `job create --schedule --template`.
 Its descriptor is
 `baton.v12.development-role-contract.native-handoff.proposal100m/1`.
 It preserves `/3`'s workflow and increases only the proposal output's total byte
@@ -1617,7 +1636,7 @@ whose profiles differ therefore never share a name, and two identical ones
 share one name and one digest.
 
 **Remove.** Drop the worker from the copy of `install-inputs.json` and raise
-`pool_generation`. To stop new Runs reaching it first, `manager close-worker
+`pool_generation`. To stop new Runs reaching it first, `pool close-worker
 <worker-id> --instance … --operation-id … --reason …`. W02X: only LIVE Runs
 pin a worker. A Run that is done, closed or declined (as its Run store records
 it) keeps its binding and history, still naming the removed worker as its
@@ -1705,7 +1724,7 @@ listed in the Job's detail. Closing the Job is a separate owner disposition.
 To abandon the Run, the existing owner cancellation is sufficient:
 
 ```sh
-baton-v12-stack manager cancel-job --instance /absolute/instance.json --job JOB --reason 'abandon failed attempt'
+baton-v12-stack job cancel J --instance /absolute/instance.json --reason 'abandon failed attempt'   # J: the Run's Job
 ```
 
 The serving manager finishes retirement when exact custody, retained output,

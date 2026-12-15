@@ -119,13 +119,199 @@ class OwnerCommentedClosure(unittest.TestCase):
         # 03H: a closed Run is not archivable on its own; its Job has no terminal outcome yet.
         with self.assertRaisesRegex(ContractRefusal, 'Runs are never archived.*archive-work'):
             self.command('archive-job', '--operation', 'archive')
-        with self.assertRaisesRegex(ContractRefusal, 'no terminal outcome.*disposition close'):
+        with self.assertRaisesRegex(ContractRefusal, 'no terminal outcome.*baton-v12-stack job close '):
             job_manager.main(['archive-work', '--instance', self.c.places['instance'], '--job', c.work, '--operation', 'archive'], clock=lambda: fixtures.NOW, stream=io.StringIO())
         self.assertFalse(self.status()['jobs'][0]['archived'])
         self.assertEqual(self.close(), receipt)
         self.assertEqual(self.status()['jobs'][0]['stages'], job['stages'])
         for old in receipts:
             self.assertEqual(c.job._connection.execute('SELECT * FROM operations WHERE operation_id=?', (old['operation_id'],)).fetchone(), old)
+
+    # -- 01L S6b: `job close J` composes the Run closure and the Job closure --
+
+    CLOSE_OP = '7d0f3a52-1c7e-4f43-9b0e-2f1e64c8a4d1'
+
+    def job(self, *argv):
+        import contextlib
+        from tools import stack_command
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = stack_command.cli(['job', *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def job_close(self, operation=None, outcome='cancelled'):
+        return self.job('close', self.c.work, '--instance', self.c.places['instance'], '--participant', 'baton.slaw',
+                        '--operation-id', operation or self.CLOSE_OP, '--outcome', outcome, '--rationale', COMMENT)
+
+    def display(self):
+        with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
+            return authority.work_display_id(self.c.work) or self.c.work
+
+    def work_status(self):
+        with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
+            return authority.project_work(self.c.work)
+
+    def test_job_close_refuses_a_live_run_and_names_its_exits(self):
+        c = self.c
+        c.reconnect()
+        c.drive(c.job, c.ops, 'implementation', 'waiting')
+        c.ops.close()
+        code, out, err = self.job_close()
+        self.assertEqual((code, out), (2, ''), err)
+        self.assertEqual(len(err.splitlines()), 1, err)
+        display = self.display()
+        for text in ('Run ' + JOB + ' is live', 'nothing was done', 'baton-v12-stack job cancel ' + display,
+                     'baton-v12-stack job take-manual-control ' + display):
+            self.assertIn(text, err)
+        self.assertIsNone(owner_closure.receipt_in(c.job._connection, JOB))
+        self.assertEqual(self.work_status()['status'], 'open')
+
+    def test_job_close_closes_an_owner_held_run_then_the_job_and_replays(self):
+        from tools import job_command
+        c = self.c
+        self.failed()
+        # `job take-manual-control J` acts on the Job's pinned current Run.
+        code, out, err = self.job('take-manual-control', c.work, '--instance', c.places['instance'], '--operation', 'take')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)['job_id'], JOB)
+        code, out, err = self.job_close()
+        self.assertEqual(code, 0, err)
+        answer = json.loads(out)
+        [closed] = answer['runs']
+        self.assertEqual((closed['run'], closed['run_state']), (JOB, 'held'))
+        self.assertEqual(closed['run_closure']['comment'], COMMENT)
+        self.assertEqual(closed['run_closure']['operation_id'], job_command.run_closure_operation(self.CLOSE_OP, JOB))
+        self.assertEqual(owner_closure.receipt_in(c.job._connection, JOB), closed['run_closure'])
+        work = self.work_status()
+        # The outcome is recorded as given: a cancellation is never DONE.
+        self.assertEqual((work['status'], work['outcome']), ('closed', 'cancelled'))
+        # The same request replays both steps and changes nothing.
+        operations = list(c.job._connection.execute('SELECT * FROM operations ORDER BY rowid'))
+        code, again, err = self.job_close()
+        self.assertEqual(code, 0, err)
+        again, first = json.loads(again), dict(answer)
+        replay, original = again.pop('job_closure'), first.pop('job_closure')
+        self.assertEqual((replay.pop('replayed'), original.pop('replayed')), (True, False))
+        # The Run closure replays to the same receipt; the Job closure answers
+        # as a replay of the same operation (its report reads the Work as it is now).
+        self.assertEqual(again, first)
+        self.assertEqual(replay.get('operation_id', self.CLOSE_OP), original.get('operation_id', self.CLOSE_OP))
+        self.assertEqual(self.work_status()['status'], 'closed')
+        self.assertEqual(list(c.job._connection.execute('SELECT * FROM operations ORDER BY rowid')), operations)
+
+    def test_job_close_keeps_an_ended_runs_own_closure(self):
+        c = self.c
+        self.failed()
+        self.take()
+        receipt = self.close()
+        code, out, err = self.job_close()
+        self.assertEqual(code, 0, err)
+        answer = json.loads(out)
+        self.assertEqual([(one['run_state'], one['run_closure']) for one in answer['runs']], [('ended', None)])
+        self.assertEqual(owner_closure.receipt_in(c.job._connection, JOB), receipt)
+        self.assertEqual(self.work_status()['status'], 'closed')
+
+    def manager(self, verb, *args):
+        out = io.StringIO()
+        self.assertEqual(job_manager.main([verb, '--instance', self.c.places['instance'], *args],
+                                         clock=lambda: fixtures.NOW, stream=out), 0)
+        return json.loads(out.getvalue())
+
+    def host_only_job(self):
+        """A captured Job whose only Run is an open 045 host Run with an open phase."""
+        import uuid
+        from tools import project_catalog
+        c = self.c
+        owner = project_catalog._authenticate(instance.read(c.places['instance']), c.places['instance'])
+        team, project = str(uuid.uuid4()), str(uuid.uuid4())
+        with Authority.open(c.authority_path, expected_authority_uuid=c.config['authority_uuid']) as authority:
+            authority.register_team(owner, team, 'Baton', operation_id=str(uuid.uuid4()))
+            authority.register_project(owner, project, 'Baton-v12', team, owner.sources[0], operation_id=str(uuid.uuid4()))
+            work = authority.capture_work(owner, project_uuid=project, source=owner.sources[0], display_name='Host only',
+                                          objective='A Job managed entirely on the host.', operation_id=str(uuid.uuid4()))['work_id']
+            authority.grant_capability('baton.slaw', 'close', scope=authority.project_work(work)['scope'])
+        run = self.manager('open-host-run', '--work', work, '--operation', str(uuid.uuid4()), '--statement', 'Host fix',
+                           '--phase', 'implementation')['run']['job_id']
+        return work, run
+
+    def test_job_close_of_a_host_only_job_refuses_an_open_phase_then_closes_both(self):
+        from baton_v12.job_manager import host_phases
+        work, run = self.host_only_job()
+        close = ['close', work, '--instance', self.c.places['instance'], '--participant', 'baton.slaw',
+                 '--operation-id', self.CLOSE_OP, '--outcome', 'non-satisfying', '--rationale', COMMENT]
+        code, out, err = self.job(*close)
+        self.assertNotEqual(code, 0)
+        self.assertIn('host phase implementation of Run ' + run + ' is still open', err)
+        self.assertIn('manager finish-host-phase', err)
+        with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
+            self.assertEqual(authority.project_work(work)['status'], 'open')
+        self.manager('finish-host-phase', '--job', run, '--phase', 'implementation', '--outcome', 'abandoned',
+                     '--evidence', 'commit ' + 'b' * 40, '--note', 'Finished on the host')
+        code, out, err = self.job(*close)
+        self.assertEqual(code, 0, err)
+        [closed] = json.loads(out)['runs']
+        self.assertEqual((closed['run'], closed['run_state'], closed['run_closure']['comment']), (run, 'held', COMMENT))
+        self.assertTrue(host_phases._all(self.c.job, host_phases.CLOSE).get(run))
+        with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
+            self.assertEqual((authority.project_work(work)['status'], authority.project_work(work)['outcome']),
+                             ('closed', 'non-satisfying'))
+        # Replay changes nothing and answers the same Run closure.
+        code, again, err = self.job(*close)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(again)['runs'][0]['run_closure'], closed['run_closure'])
+
+    def test_run_verbs_never_act_on_a_stage_run_behind_an_open_host_run(self):
+        import uuid
+        from baton_v12.job_manager import cancellation
+        c = self.c
+        self.failed()
+        self.take()
+        host = self.manager('open-host-run', '--work', c.work, '--operation', str(uuid.uuid4()), '--statement', 'Host review',
+                            '--phase', 'review')['run']['job_id']
+        for verb in (['cancel', '--reason', 'stop'], ['mark-done', '--request', str(uuid.uuid4()), '--reason', 'done']):
+            code, out, err = self.job(verb[0], c.work, '--instance', c.places['instance'], *verb[1:])
+            self.assertEqual((code, out), (2, ''), err)
+            for text in ('Run ' + host + " is Job", 'host Run', 'manager finish-host-phase', '--job ' + host,
+                         'job close ' + self.display(), '--run ' + JOB):
+                self.assertIn(text, err)
+        self.assertIsNone(cancellation.requests_of(c.job).get(JOB))
+        # `job close` closes no Run while the host phase is open.
+        code, out, err = self.job_close()
+        self.assertNotEqual(code, 0)
+        self.assertIn('host phase review of Run ' + host + ' is still open', err)
+        self.assertEqual(self.work_status()['status'], 'open')
+
+    def test_a_job_closure_it_would_refuse_closes_no_run(self):
+        c = self.c
+        self.failed()
+        self.take()
+        for outcome, participant, rationale, text in (
+                ('bogus', 'baton.slaw', COMMENT, "'bogus' is not a Job closing outcome"),
+                ('satisfied-elsewhere', 'baton.slaw', COMMENT, 'job satisfied-elsewhere'),
+                ('cancelled', 'baton.slaw', '   ', '--rationale must say why'),
+                ('cancelled', 'baton.nobody', COMMENT, 'does not hold the close capability')):
+            code, out, err = self.job('close', c.work, '--instance', c.places['instance'], '--participant', participant,
+                                      '--operation-id', self.CLOSE_OP, '--outcome', outcome, '--rationale', rationale)
+            self.assertEqual((code, out), (2, ''), err)
+            self.assertIn(text, err)
+            self.assertIn('nothing was closed', err)
+            self.assertIsNone(owner_closure.receipt_in(c.job._connection, JOB))
+            self.assertEqual(self.work_status()['status'], 'open')
+
+    def test_old_close_job_spelling_names_the_job_not_the_run(self):
+        code, out, err = self.job('close', JOB, '--instance', self.c.places['instance'])
+        self.assertNotEqual(code, 0)
+        self.assertTrue(err.startswith('refused: ') and len(err.splitlines()) == 1, err)
+        self.assertIn('is a Run identity', err)
+        self.assertIn('belongs to Job ' + self.display(), err)
+        from tools import stack_command
+        import contextlib
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            self.assertEqual(stack_command.cli(['manager', 'close-job', '--instance', self.c.places['instance'], '--job', JOB,
+                                                '--comment', 'c', '--operation', 'o']), 2)
+        self.assertIn('use `baton-v12-stack job close ' + self.display() + ' --instance', said.getvalue())
+        self.assertNotIn('job close ' + JOB, said.getvalue())
 
     def test_running_and_pending_cleanup_refuse_without_receipt(self):
         c = self.c

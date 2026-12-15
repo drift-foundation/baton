@@ -62,6 +62,9 @@ hidden = [
     # The validator's own dynamic selection.
     "jsonschema", "jsonschema_specifications", "referencing", "rpds",
 ]
+# 01L S6: every owning module the rename table resolves by `module:function`.
+from tools import cli_renames as _renames                    # noqa: E402
+hidden += _renames.handler_modules()
 
 analysis = Analysis(
     [os.path.join(HERE, "tools", "stack_command.py")],

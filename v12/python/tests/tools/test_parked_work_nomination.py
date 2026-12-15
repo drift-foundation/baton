@@ -251,6 +251,81 @@ class NominationCase(test_connected_creation.ConnectedCreationCase):
         self.parked(1)
 
 
+    # -- 01L S6b: the Job noun over the same owning parser and receipts ------
+
+    def router(self, argv):
+        import contextlib
+        from tools import stack_command
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = stack_command.cli(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def display(self, work):
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            return authority.work_display_id(work)
+
+    def schedule_argv(self, item, **changes):
+        """`job schedule J` with exactly the operands `start_argv` gives `start-work`."""
+        old = self.start_argv(**changes)
+        at = old.index('--work')
+        return ['job', 'schedule', item] + old[1:at] + old[at + 2:]
+
+    def test_job_schedule_replays_an_old_start_work_receipt_to_its_original_run(self):
+        """The receipt is written through the owning parser the old installed
+        `manager start-work` dispatched to (job_manager.main), exactly as that
+        CLI wrote it; `job schedule J` with the same operands replays it."""
+        work = self.captures[1]['work_id']
+        receipt = self.start()
+        self.assertEqual(receipt['job_id'], self.job)
+        store, _ = self.rows()
+        before = submission.job_rows(store)
+        for item in (self.display(work), work):
+            with self.subTest(item=item):
+                code, out, err = self.router(self.schedule_argv(item))
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(out), receipt)
+        self.assertEqual(submission.job_rows(store), before)
+        # A different request under the same identities is the owner's refusal.
+        code, out, err = self.router(self.schedule_argv(self.display(work), task='Changed task'))
+        self.assertNotEqual(code, 0)
+        self.assertTrue(err.startswith('refused: '), err)
+        self.assertEqual(submission.job_rows(store), before)
+        # The old spelling is refused naming the new one with J in place.
+        code, out, err = self.router(['manager', *self.start_argv()])
+        self.assertEqual((code, out), (2, ''))
+        self.assertIn('use `baton-v12-stack job schedule ' + work + ' --instance ' + self.selector, err)
+
+    def test_run_verbs_on_a_job_pin_its_selected_run_and_refuse_a_stale_pin(self):
+        from tools import item_selector, job_cancellation
+        work = self.captures[1]['work_id']
+        receipt = self.start()
+        display = self.display(work)
+        code, out, err = self.router(['job', 'status', display, '--instance', self.selector])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)['work_id'], work)
+        # `job cancel-status J` reads the Job's pinned current Run.
+        code, out, err = self.router(['job', 'cancel-status', display, '--instance', self.selector])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)['job_id'], receipt['job_id'])
+        # A selection that changed after the pin refuses before the owning act.
+        real = item_selector.job
+        stale = lambda authority, value: real(authority, value)._replace(revision=0, selected_run=None)
+        with mock.patch.object(item_selector, 'job', stale), mock.patch.object(job_cancellation, 'main') as act:
+            code, out, err = self.router(['job', 'cancel', display, '--instance', self.selector, '--reason', 'stop'])
+        self.assertNotEqual(code, 0)
+        self.assertIn('selection changed after it was read', err)
+        act.assert_not_called()
+        # A Run identity in the Job slot names the Job that owns it.
+        code, out, err = self.router(['job', 'status', receipt['job_id'], '--instance', self.selector])
+        self.assertNotEqual(code, 0)
+        self.assertIn('belongs to Job ' + display, err)
+        # The old Run-addressed spelling is refused naming that Job, never reusing R as J.
+        code, out, err = self.router(['manager', 'cancel-status', '--instance', self.selector, '--job', receipt['job_id']])
+        self.assertEqual(code, 2)
+        self.assertIn('use `baton-v12-stack job cancel-status ' + display + ' --run ' + receipt['job_id'] + ' --instance ' + self.selector + '`', err)
+
+
 from tests.tools import test_connected_startup
 
 

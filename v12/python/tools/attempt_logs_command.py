@@ -8,12 +8,12 @@ readable whether its container is running, stopped or long gone, which is the
 whole reason the delivery is a manager-owned directory rather than something
 asked of an engine after the fact.
 
-    baton-v12-stack logs --logs <launch-home>/logs --attempt <id> locators
-    baton-v12-stack logs --logs <launch-home>/logs --attempt <id> \\
+    baton-v12-stack attempt logs --logs <launch-home>/logs --attempt <id> locators
+    baton-v12-stack attempt logs --logs <launch-home>/logs --attempt <id> \\
                          read --stream provider.stderr
-    baton-v12-stack logs --logs <launch-home>/logs --attempt <id> \\
+    baton-v12-stack attempt logs --logs <launch-home>/logs --attempt <id> \\
                          follow --stream provider.stdout
-    baton-v12-stack logs --logs <launch-home>/logs --attempt <id> \\
+    baton-v12-stack attempt logs --logs <launch-home>/logs --attempt <id> \\
                          follow --stream provider.stdout --once --from-byte 4096
 
 THE OPERAND ORDER IS THE ONE ARGPARSE ACCEPTS, and it was wrong here. Review
@@ -157,10 +157,10 @@ def _pending(found):
     return found["state"] == "absent"
 
 
-def main(argv=None, *, stream=None):
+def main(argv=None, *, stream=None, prog="baton-v12-stack attempt logs"):
     stream = sys.stdout if stream is None else stream
     parser = command_errors.ArgumentParser(
-        prog="baton-v12-stack logs",
+        prog=prog,
         description="Read one attempt's retained raw output. Opens no store "
                     "and reaches no engine.")
     parser.add_argument("--logs", required=True,

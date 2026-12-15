@@ -17,6 +17,7 @@ from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import scheduler, submission, successful_done, work_dependencies
 from tools import prerequisite_command, job_manager
 from tests.tools import test_parked_work_nomination as nomination
+from tests.tools.test_command_refusals import installed  # 01L S6b: old argv -> job VERB J
 
 
 class Dependencies(nomination.NominationCase):
@@ -42,12 +43,25 @@ class Dependencies(nomination.NominationCase):
     def nominate_a(self):
         return self.start(work=self.captures[0]['work_id'], job_id=str(uuid4()), request_file=str(Path(self.root, 'a-start.json')))
 
+    def with_job(self, argv):
+        """01L S6b: `job prerequisite remove J --edge E` names the edge's Job."""
+        argv = list(argv)
+        if argv[:2] == ['prerequisite', 'remove'] and '--work' not in argv:
+            edge = argv[argv.index('--edge') + 1]
+            with Authority.open_readonly(self.owned['authority_store']) as authority:
+                try:
+                    owner = authority.prerequisite_edge(edge)['work_id']
+                except Refusal:
+                    owner = self.captures[1]['work_id']
+            argv += ['--work', owner]
+        return argv
+
     def stack(self, *argv):
         from contextlib import redirect_stdout
         from tools import stack_command
         out = io.StringIO()
         with redirect_stdout(out):
-            self.assertEqual(stack_command.main(['work', *argv, '--instance', self.selector]), 0)
+            self.assertEqual(stack_command.main(installed(['work', *self.with_job(argv), '--instance', self.selector])), 0)
         return json.loads(out.getvalue())
 
     def test_operation_id_round_trip_display_and_refusals(self):
@@ -74,7 +88,8 @@ class Dependencies(nomination.NominationCase):
             self.stack('prerequisite', 'add', '--work', a, '--requires', b, '--operation-id', request)
         with self.assertRaises(Refusal):
             self.stack('prerequisite', 'add', '--work', b, '--requires', 'unknown-work', '--operation-id', str(uuid4()))
-        with self.assertRaisesRegex(Refusal, 'unknown prerequisite edge'):
+        from tools.command_errors import CommandRefusal
+        with self.assertRaisesRegex((Refusal, CommandRefusal), 'unknown prerequisite edge'):
             self.stack('prerequisite', 'remove', '--edge', str(uuid4()), '--operation-id', str(uuid4()))
         removal = str(uuid4())
         args = ('prerequisite', 'remove', '--edge', edge['edge_id'], '--operation-id', removal)
@@ -194,8 +209,8 @@ class Dependencies(nomination.NominationCase):
 
     def test_concurrent_opposite_edges(self):
         def argv(left, right):
-            return [sys.executable, '-m', 'tools.stack_command', 'work', 'prerequisite', 'add', '--instance', self.selector,
-                    '--work', self.captures[left]['work_id'], '--requires', self.captures[right]['work_id'], '--request', str(uuid4())]
+            return [sys.executable, '-m', 'tools.stack_command', 'job', 'prerequisite', 'add', self.captures[left]['work_id'],
+                    '--instance', self.selector, '--requires', self.captures[right]['work_id'], '--request', str(uuid4())]
         children = [subprocess.Popen(argv(a, b), cwd=Path(__file__).resolve().parents[2], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for a, b in ((0, 1), (1, 0))]
         outcomes = []
         try:
@@ -375,7 +390,7 @@ class Dependencies(nomination.NominationCase):
                 display_name='C', objective='Parked C', operation_id=str(uuid4())))
         parked = self.add(dependent=2)
         request = str(uuid4())
-        children = [subprocess.Popen([sys.executable, '-m', 'tools.stack_command', 'work', 'prerequisite', 'remove',
+        children = [subprocess.Popen([sys.executable, '-m', 'tools.stack_command', 'job', 'prerequisite', 'remove', edge['work_id'],
             '--instance', self.selector, '--edge', edge['edge_id'], '--request', request],
             cwd=Path(__file__).resolve().parents[2], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for edge in (nominated, parked)]
         try:
@@ -411,6 +426,7 @@ class JoinedDependencies(nomination.JoinedNomination):
     mark = Dependencies.mark
 
     stack = Dependencies.stack
+    with_job = Dependencies.with_job
 
     def test_owner_removal_releases_running_scheduler_without_restart(self):
         from baton_v12.job_manager import reading
@@ -520,8 +536,8 @@ class JoinedDependencies(nomination.JoinedNomination):
         children = []
         for args in commands:
             route = 'manager' if args[0] == 'mark-done' else 'work'
-            children.append(subprocess.Popen([sys.executable, '-m', 'tools.stack_command', route, *args,
-                '--instance', self.selector, '--request', str(uuid4())], cwd=Path(__file__).resolve().parents[2], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+            children.append(subprocess.Popen([sys.executable, '-m', 'tools.stack_command', *installed([route, *self.with_job(args),
+                '--instance', self.selector, '--request', str(uuid4())])], cwd=Path(__file__).resolve().parents[2], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         try:
             out, err = children[0].communicate(timeout=45)
             self.assertEqual(children[0].returncode, 0, err)
@@ -645,8 +661,8 @@ class JoinedDependencies(nomination.JoinedNomination):
                 triggered = True
                 # A second installed owner process commits between disposition
                 # preflight and compare-and-commit. All receipt APIs stay real.
-                child = subprocess.run([sys.executable, '-m', 'tools.stack_command', 'manager', 'mark-done',
-                    '--instance', self.selector, '--job', a, '--request', str(uuid4()), '--reason', 'Successful report'],
+                child = subprocess.run([sys.executable, '-m', 'tools.stack_command', *installed(['manager', 'mark-done',
+                    '--instance', self.selector, '--job', a, '--request', str(uuid4()), '--reason', 'Successful report'])],
                     cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=45)
                 self.assertEqual(child.returncode, 0, child.stderr)
             return answer

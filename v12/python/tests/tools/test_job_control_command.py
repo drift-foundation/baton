@@ -23,6 +23,7 @@ from tests.job_manager import fixtures
 from tests.job_manager.test_job_control import PROFILE, at
 from tests.tools import test_job_cancellation_command as cancel_tests
 from tests.tools import test_stage_execution as composed_tests
+from tests.tools.test_command_refusals import installed  # 01L S6b: old argv -> job VERB J
 
 STAGE_SECONDS = 4800
 JOB_SECONDS = 9960
@@ -60,7 +61,7 @@ class InstalledControl(cancel_tests.InstalledCancellation):
         self.submission["jobs"][0]["control"] = {"profile": PROFILE}
         self.jobs, self.control, self.composed = self.serving()
         submit(self.jobs, self.submission)
-        self.stage_id = "job-a/implementation"
+        self.stage_id = self.RUN_UUID + "/implementation"
 
     def stores(self, incarnation):
         from tests.tools.test_single_worker import AUTHORITY_UUID
@@ -99,7 +100,8 @@ class InstalledControl(cancel_tests.InstalledCancellation):
         self.fail(f"the {kind} stage never reached {want!r}: "
                   f"{self.states(job, composed)}")
 
-    def call(self, verb, reason=None, job_id="job-a", at=None):
+    def call(self, verb, reason=None, job_id=None, at=None):
+        job_id = self.RUN_UUID if job_id is None else job_id
         return command.execute(verb, self.places["instance"], job_id=job_id,
                                reason=reason,
                                clock=lambda: self.now if at is None else at)
@@ -158,7 +160,7 @@ class TheDeadlineWhileServing(InstalledControl):
         # through the accepted owner -- one stop, one journalled intent.
         report = self.tick(STAGE_SECONDS)
         self.assertEqual(report["expired"],
-                         [{"job_id": "job-a", "outcome": "fenced",
+                         [{"job_id": self.RUN_UUID, "outcome": "fenced",
                            "trigger": "stage-deadline",
                            "stage_id": self.stage_id,
                            "deadline_at": at(STAGE_SECONDS)}])
@@ -204,7 +206,7 @@ class TheDeadlineWhileServing(InstalledControl):
         from baton_v12.job_manager import job_of
         with self.assertRaises(ContractRefusal):
             self.composed.launch(self.attempting(self.jobs, self.stage_id),
-                                 job_of(self.jobs, "job-a"))
+                                 job_of(self.jobs, self.RUN_UUID))
         self.tick(STAGE_SECONDS + 5)
         self.assertEqual(self.engine.starts, [])
         self.assertEqual(self.report()["targets"][0]["state"],
@@ -246,7 +248,7 @@ class TheDeadlineWhileServing(InstalledControl):
         self.drive(self.jobs, self.composed, "implementation", "waiting")
         report = self.tick(100)
         self.assertEqual(report["expired"],
-                         [{"job_id": "job-a", "outcome": "held",
+                         [{"job_id": self.RUN_UUID, "outcome": "held",
                            "detail": {"category": "uncertain",
                                       "code": "timing",
                                       "watermark": at(300),
@@ -341,9 +343,9 @@ class TheCorrectionAndTheCommand(InstalledControl):
         with mock.patch.object(job_manager, "_utc_clock",
                                return_value=lambda: self.now), \
                 mock.patch("sys.stdout", output):
-            self.assertEqual(stack_command.main(
+            self.assertEqual(stack_command.main(installed(
                 ["manager", "cancel-status", "--instance",
-                 self.places["instance"], "--job", "job-a"]), 0)
+                 self.places["instance"], "--job", self.RUN_UUID])), 0)
         self.assertEqual(json.loads(output.getvalue())["control"]["profile"],
                          PROFILE)
 

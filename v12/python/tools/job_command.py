@@ -1,0 +1,505 @@
+"""`baton-v12-stack job VERB J` -- the Job noun (01L slice S6b).
+
+Every row whose new spelling starts with `job` in tools/cli_renames.py is
+served here. J is the positional right after the verb: an exact display ID
+(`0AB`) or the full `<8 hex>-W<n>` identity, resolved in the Authority the
+command names (`--instance`, or `--authority-store`/`--authority-uuid` for
+the verbs whose owning parser takes those). Names are never identifiers.
+
+How the owning parser receives J is the row's `slot`:
+
+* `work`  -- the resolved full Work ID, as `--work`;
+* `run`   -- the Job's CURRENTLY SELECTED Run, as `--job`. The selection is
+  read once and pinned (revision and Run); the pin is checked again
+  immediately before the owning act, which itself acts on that exact Run, so a
+  concurrent replacement refuses instead of retargeting the effect;
+* `edge`  -- J is checked to own the `--edge` named;
+* `pin`   -- the composite `job close` below.
+
+The owning parsers keep their wire operands (`--work`, `--job R`): retained
+request documents and receipts written under the old spellings replay
+unchanged, because the same owning call receives the same operands.
+"""
+import argparse
+import contextlib
+import io
+import json
+import sys
+import uuid
+
+from tools import cli_renames, command_errors, item_selector
+
+# Operands a composition supplies itself; hidden from the new leaf's help.
+_SUPPLIED = {("job", "schedule"): {"--work", "--authority", "--control", "--statement"},
+             ("job", "create"): {"--work"}}
+# The owning parser's subcommand path, when it is not the row's words.
+_HELP_PATH = {("job", "schedule"): ("start-work",)}
+
+
+def _refuse(message):
+    raise command_errors.CommandRefusal(message)
+
+
+def _named(row):
+    named = dict(row.extra)
+    return list(named.pop("words", ())), named
+
+
+def _opened(rest):
+    """(read-only Authority, instance context or None) the operands select."""
+    from baton_v12.authority import Authority
+    place, _ = cli_renames._take(rest, "--instance")
+    if place:
+        from tools import instance
+        path = instance.selector_path(place)
+        selector = instance.read(path)
+        places = instance.layout(selector["destination"])
+        return (Authority.open_readonly(places["authority_store"], expected_authority_uuid=selector["authority_uuid"]),
+                dict(selector, path=path, authority_store=places["authority_store"]))
+    store, _ = cli_renames._take(rest, "--authority-store")
+    if store:
+        expected, _ = cli_renames._take(rest, "--authority-uuid")
+        return Authority.open_readonly(store, expected_authority_uuid=expected), None
+    _refuse("a Job action needs the instance that owns the Job: add --instance <instance.json>")
+
+
+def run(row, rest):
+    """Serve one `job` row: resolve and pin J, recheck, call the owning parser."""
+    words, named = _named(row)
+    said = cli_renames.spelled(row.new)
+    if any(word in ("-h", "--help") for word in rest):
+        return _help(row)
+    if row.new == ("job", "create"):
+        if "--schedule" not in rest:
+            _refuse("`" + said + "` without --schedule (create with zero Runs) is not installed in this release; "
+                    "create the Job and schedule its first Run with `" + said + " --schedule ...` (see `" + said + " --help`)")
+        rest = [word for word in rest if word != "--schedule"]
+    if row.slot is None:
+        return cli_renames.resolve(row)(words + rest, **named)
+    for flag in ("--work", "--job"):
+        if any(word == flag or word.startswith(flag + "=") for word in rest):
+            _refuse("`" + said + "` takes the Job as its first operand (J), not " + flag + ": use `" + said + " J ...`"
+                    + ("; a Run identity is never a Job identity" if flag == "--job" else ""))
+    if row.slot == "work?" and (not rest or rest[0].startswith("-")):
+        return cli_renames.resolve(row)(words + rest, **named)
+    if not rest or rest[0].startswith("-"):
+        _refuse("`" + said + "` needs the Job ID first: `" + said + " J ...` (a display ID such as 0AB, or the full "
+                "<8 hex>-W<n> identity). List Jobs with `" + cli_renames.spelled(["status", "--instance", "<instance.json>"]) + "`")
+    item, rest = rest[0], rest[1:]
+    opened, selector = _opened(rest)
+    if item_selector.looks_like_run(item) and selector is not None:
+        owner = cli_renames._job_of_run(["--instance", selector["path"]], item)
+        if owner:
+            _refuse(item + " is a Run identity, and `" + said + "` takes a Job ID; that Run belongs to Job " + owner
+                    + ": retry with `" + cli_renames.spelled([*row.new, owner]) + " ...`")
+    with opened as authority, _selector_refusals():
+        pin = item_selector.job(authority, item)
+        if row.slot == "pin":
+            return cli_renames.resolve(row)(pin, rest, authority=authority, selector=selector)
+        if row.slot in ("work", "work?"):
+            argv = words + rest + ["--work", pin.work_id]
+        elif row.slot == "run":
+            explicit, rest = cli_renames._take(rest, "--run")
+            selected = current_run(pin, selector, verb=row.new, explicit=explicit, authority=authority)
+            if selected is None:
+                _refuse("Job " + (pin.display_id or pin.work_id) + " has no Run yet, so `" + said + "` has nothing to act on; "
+                        "schedule its first Run with `" + cli_renames.spelled(["job", "schedule", pin.display_id or pin.work_id])
+                        + " --instance <instance.json> ...`")
+            runs = runs_of(pin, selector) if selector is not None else dict(stage=[], host=[])
+            if selected in runs["host"]:
+                _host_run_refusal(pin, selected, row.new, selector, others=runs["stage"])
+            argv = words + rest + ["--job", selected]
+        else:
+            edge, _ = cli_renames._take(rest, "--edge")
+            if edge:
+                from baton_v12.authority import Refusal
+                try:
+                    owner = authority.prerequisite_edge(edge).get("work_id")
+                except Refusal as refusal:
+                    _refuse(str(refusal) + "; list Job " + item + "'s edges with `"
+                            + cli_renames.spelled(["job", "prerequisites", item]) + " --instance <instance.json>`")
+                if owner != pin.work_id:
+                    _refuse("prerequisite edge " + edge + " belongs to Job " + str(authority.work_display_id(owner) or owner)
+                            + ", not " + item + "; nothing was removed")
+            argv = words + rest
+        # The selection read above is the one this act was decided on.
+        item_selector.recheck(authority, pin)
+    return cli_renames.resolve(row)(argv, **named)
+
+
+@contextlib.contextmanager
+def _selector_refusals():
+    """J resolution and the pin check refuse like any other usage refusal (exit 2)."""
+    from baton_v12.contracts import ContractRefusal
+    try:
+        yield
+    except ContractRefusal as refusal:
+        raise command_errors.CommandRefusal(refusal.message) from None
+
+
+def runs_of(pin, selector, *, clock=None):
+    """Every Run of the pinned Job: `stage` (scheduled Runs, from their stages),
+    `host` (045 host Runs opened for it) and `open_host` (those not closed)."""
+    from baton_v12.job_manager import JobStore, host_phases
+    from baton_v12.records import read_rows
+    from tools.job_manager import _utc_clock
+    with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
+                                incarnation="job-run-reader", clock=clock or _utc_clock()) as jobs:
+        stage = sorted({row[0] for row in read_rows(jobs._connection, "stages", columns=("job_id",),
+                                                    equal=(("work_id", pin.work_id),))})
+        host = sorted(run for run in host_phases.host_run_ids(jobs)
+                      if (host_phases.host_run_of(jobs, run) or {}).get("work_id") == pin.work_id)
+        closed = host_phases._all(jobs, host_phases.CLOSE)
+        open_host = [run for run in host if not closed.get(run)]
+    return dict(stage=stage, host=host, open_host=open_host)
+
+
+def _run_choices(pin, verb, runs):
+    job = pin.display_id or pin.work_id
+    return "; act on one by naming it: " + " or ".join(
+        "`" + cli_renames.spelled([*verb, job, "--run", run, "--instance", "<instance.json>"]) + " ...`" for run in runs)
+
+
+def current_run(pin, selector, *, clock=None, verb=("job", "cancel"), explicit=None, authority=None):
+    """The Run a Job action acts on, by the same rule the status list shows as
+    current (job_archive.current_runs): an open host Run of the Job, else the
+    Authority's pinned selection, else the Job's one scheduled Run. `--run R`
+    names one Run of this Job explicitly. More than one candidate is never
+    chosen between: that refuses, naming each choice."""
+    if selector is None:
+        return explicit or pin.selected_run
+    runs = runs_of(pin, selector, clock=clock)
+    job = pin.display_id or pin.work_id
+    if explicit is not None:
+        from baton_v12.job_manager import JobStore
+        from tools.job_manager import _utc_clock
+        if explicit not in runs["host"]:
+            with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
+                                        incarnation="job-run-reader", clock=clock or _utc_clock()) as jobs:
+                item_selector.run(explicit, authority=authority, jobs=jobs)
+        if explicit not in runs["stage"] + runs["host"]:
+            _refuse("Run " + explicit + " is not a Run of Job " + job + "; nothing was done. Its Runs are "
+                    + (", ".join(runs["stage"] + runs["host"]) or "none") + " (see `"
+                    + cli_renames.spelled(["job", "status", job, "--instance", "<instance.json>"]) + "`)")
+        return explicit
+    if len(runs["open_host"]) > 1:
+        _refuse("Job " + job + " has " + str(len(runs["open_host"])) + " open host Runs (" + ", ".join(runs["open_host"])
+                + "), so no single current Run is chosen; nothing was done" + _run_choices(pin, verb, runs["open_host"]))
+    if runs["open_host"]:
+        return runs["open_host"][0]
+    if pin.selected_run is not None:
+        return pin.selected_run
+    if len(runs["stage"]) > 1:
+        _refuse("Job " + job + " has " + str(len(runs["stage"])) + " Runs (" + ", ".join(runs["stage"])
+                + ") and no recorded Run selection, so no Run is chosen for it; nothing was done"
+                + _run_choices(pin, verb, runs["stage"]))
+    return runs["stage"][0] if runs["stage"] else None
+
+
+def _host_run_refusal(pin, run_, verb, selector, *, others=()):
+    """A Run verb on a 045 host Run: it has no stages to cancel, mark or integrate."""
+    job = pin.display_id or pin.work_id
+    _refuse("Run " + run_ + " is Job " + job + "'s host Run (MANUAL, no scheduled stages), so `" + cli_renames.spelled(list(verb))
+            + "` has nothing to act on; nothing was done. Finish its open host phase with `baton-v12-stack manager finish-host-phase "
+            "--instance " + selector["path"] + " --job " + run_ + " --phase <phase> --outcome <success|failure|abandoned> "
+            "--evidence <locator> --note <text>`, then end it with `" + cli_renames.spelled(
+                ["job", "close", job, "--instance", selector["path"], "--participant", "<owner-participant>",
+                 "--operation-id", "<new-uuid>", "--outcome", "<outcome>", "--rationale", "<text>"]) + "`"
+            + (_run_choices(pin, verb, others) if others else ""))
+
+
+def run_main(argv):
+    """`run close R`: close a Run that belongs to no Job (a MANUAL research
+    container), with the old close-job's operands and semantics: optional
+    comment and operation (the owning API refuses ordinary closure operands on
+    a container), the 045 open-phase refusal, and exact replay. A Run that has
+    a Job closes through `job close J`, so this refuses it, naming that."""
+    parser = command_errors.ArgumentParser(prog=cli_renames.spelled(["run"]),
+                                           description="Act on one Run (R) that belongs to no Job.")
+    verbs = parser.add_subparsers(dest="verb", metavar="{close}", required=True)
+    closing = verbs.add_parser("close", prog=cli_renames.spelled(["run", "close"]),
+                               help="Close a MANUAL Run that belongs to no Job (a research container).",
+                               description=run_main.__doc__.split("\n\n")[0])
+    closing.add_argument("R", help="the Run: its full UUID")
+    closing.add_argument("--instance", required=True, help="installed instance.json selector")
+    closing.add_argument("--comment", help="exact nonblank owner comment, where the Run's closure takes one")
+    closing.add_argument("--operation", help="request identity retained for exact retries, where the Run's closure takes one")
+    args = parser.parse_args(argv)
+    owner = cli_renames._job_of_run(["--instance", args.instance], args.R)
+    if owner:
+        _refuse("Run " + args.R + " belongs to Job " + owner + ", which closes as a whole with `" + cli_renames.spelled(
+            ["job", "close", owner, "--instance", args.instance, "--participant", "<owner-participant>", "--operation-id",
+             "<new-uuid>", "--outcome", "<outcome>", "--rationale", "<text>"]) + "`; nothing was done")
+    from tools import manual_job
+    argv = ["close-job", "--instance", args.instance, "--job", args.R]
+    for flag, value in (("--comment", args.comment), ("--operation", args.operation)):
+        if value is not None:
+            argv += [flag, value]
+    return manual_job.main(argv)
+
+
+# -- help -------------------------------------------------------------------
+
+class _Captured(Exception):
+    pass
+
+
+def _captured(call):
+    """The first parser `call` parses with; a help epilog built from another
+    parser (cli_help.form) is not consulted while capturing."""
+    captured = []
+
+    def capture(parser, *args, **kw):
+        captured.append(parser)
+        raise _Captured
+
+    from unittest import mock
+    from tools import cli_help
+    with mock.patch.object(argparse.ArgumentParser, "parse_known_args", capture), \
+            mock.patch.object(cli_help, "form", lambda *args, **kw: ""), \
+            contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            call()
+        except _Captured:
+            pass
+    return captured[0] if captured else None
+
+
+def _remove(parser, action):
+    parser._remove_action(action)
+    for group in parser._action_groups:
+        if action in group._group_actions:
+            group._group_actions.remove(action)
+    for option in action.option_strings:
+        parser._option_string_actions.pop(option, None)
+
+
+def owning_parser(row):
+    """The parser that serves this new leaf, as its help shows it: the owning
+    parser's operands, minus the item flag and supplied operands, plus J."""
+    if row.slot == "pin":
+        parser = command_errors.ArgumentParser(prog=cli_renames.spelled(row.new), description=close.__doc__.split("\n\n")[0])
+        _close_options(parser)
+        parser.add_argument("J", help="the Job: display ID such as 0AB, or full <8 hex>-W<n>")
+        return parser
+    words, named = _named(row)
+    parser = _captured(lambda: cli_renames.resolve(row)(words + ["--help"], **named))
+    if parser is None:
+        return None
+    for word in _HELP_PATH.get(row.new, words):
+        for action in list(parser._actions):
+            if isinstance(action, argparse._SubParsersAction) and word in action.choices:
+                parser = action.choices[word]
+                break
+            if not action.option_strings and action.choices is not None and word in action.choices:
+                _remove(parser, action)
+                break
+    hidden = set(_SUPPLIED.get(row.new, ())) | ({row.flag} if row.flag else set())
+    for action in list(parser._actions):
+        if set(action.option_strings) & hidden:
+            _remove(parser, action)
+    parser.prog = cli_renames.spelled(row.new)
+    if row.slot:
+        parser.add_argument("J", nargs="?" if row.slot == "work?" else None,
+                            help="the Job: display ID such as 0AB, or full <8 hex>-W<n>"
+                                 + ("; the action pins the Job's current Run" if row.slot == "run" else ""))
+    if row.slot == "run":
+        parser.add_argument("--run", metavar="R", help="act on this Run of the Job instead of its current Run "
+                                                       "(required when the Job has more than one candidate Run)")
+    if row.new == ("job", "create"):
+        parser.add_argument("--schedule", action="store_true", required=True,
+                            help="create the Job and schedule its first Run (required in this release)")
+    return parser
+
+
+def manual_create_parser():
+    """`job create --schedule --mode manual`: the MANUAL Run form."""
+    from tools import manual_job
+    parser = _captured(lambda: manual_job.main(["create", "--help"]))
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            parser = action.choices["create"]
+            break
+    parser.prog = cli_renames.spelled(["job", "create", "--schedule"])
+    parser.description = "MANUAL Run creation (selected by --mode manual)."
+    return parser
+
+
+def _help(row):
+    parser = owning_parser(row)
+    if parser is None:
+        _refuse("no help for " + cli_renames.spelled(row.new))
+    parser.print_help(sys.stdout)
+    if row.new == ("job", "create"):
+        print()
+        manual_create_parser().print_help(sys.stdout)
+    return 0
+
+
+# -- job close ----------------------------------------------------------------
+
+def _close_options(parser):
+    parser.add_argument("--instance", required=True, help="installed instance.json selector")
+    parser.add_argument("--participant", required=True, help="the owner participant closing the Job")
+    parser.add_argument("--operation-id", required=True,
+                        help="retained identity; the Run closure step derives its own from it, so a retry replays both")
+    parser.add_argument("--outcome", required=True, help="the Job's closing outcome, recorded as given (never converted to DONE)")
+    parser.add_argument("--rationale", required=True, help="the owner's reason; also the Run closure comment")
+    parser.add_argument("--proposal", default=None)
+    parser.add_argument("--expect-candidate-digest", default=None)
+    parser.add_argument("--root", default=None)
+    parser.add_argument("--expect-assignment", default=None,
+                        help="a JSON document holding the exact assignment identity this close ends, when one is live")
+
+
+def run_closure_operation(operation_id, run_id):
+    """One Run closure's own retained identity, derived from the Job close's."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "baton-v12:job-close:run:" + operation_id + ":" + run_id))
+
+
+def run_state(selector, run_id, *, clock):
+    """none | ended | cancelled | held | live -- what `job close` may do with the Run."""
+    if run_id is None:
+        return "none"
+    from baton_v12.job_manager import JobStore, admission_drain, host_phases, manual_takeover
+    with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
+                                incarnation="job-close-reader", clock=clock) as jobs:
+        if admission_drain.job_terminal(jobs, run_id):
+            return "ended"
+        manual = jobs._connection.execute("SELECT closed_at FROM manual_jobs WHERE job_id=?", (run_id,)).fetchone()
+        if manual is not None:
+            return "ended" if manual[0] else "held"
+        if host_phases.host_run_of(jobs, run_id) is not None:
+            return "ended" if host_phases._all(jobs, host_phases.CLOSE).get(run_id) else "held"
+        if manual_takeover.receipt_of(jobs, run_id) is not None:
+            return "held"
+    from tools import job_cancellation
+    with contextlib.redirect_stdout(io.StringIO()):
+        report = job_cancellation.execute("cancel-status", selector["path"], job_id=run_id, clock=clock).get("cancellation")
+    if report and report.get("shutdown") == "complete":
+        return "cancelled"
+    return "live"
+
+
+def _job_closure_refusal(pin, args, authority):
+    """The Job closure's own operand checks, made before any Run is closed, so
+    a request the Job closure would refuse never leaves an ended Run under an
+    open Job. The Job closure re-checks all of them when it runs."""
+    from baton_v12.authority.core import INTAKE_OUTCOMES
+    from tools import disposition_command
+    job = pin.display_id or pin.work_id
+    if args.outcome == "satisfied-elsewhere":
+        return ("a satisfied-elsewhere ending needs typed delivering evidence: use `"
+                + cli_renames.spelled(["job", "satisfied-elsewhere", job, "--help"]) + "`")
+    if args.outcome not in INTAKE_OUTCOMES:
+        return (repr(args.outcome) + " is not a Job closing outcome; use --outcome one of "
+                + ", ".join(sorted(set(INTAKE_OUTCOMES) - {"satisfied-elsewhere"})))
+    if not args.rationale.strip():
+        return "--rationale must say why the Job closes (it is also every Run closure's comment)"
+    if disposition_command.ACCEPTANCE_MARKER in args.rationale:
+        return "a rationale may not contain " + repr(disposition_command.ACCEPTANCE_MARKER) + "; the Job closure composes that line"
+    named = [name for name in ("proposal", "expect_candidate_digest", "root") if getattr(args, name) is not None]
+    if args.outcome == disposition_command.SATISFYING and len(named) != 3:
+        return "a satisfying closure names the candidate it accepts: --proposal, --expect-candidate-digest and --root are required"
+    if args.outcome != disposition_command.SATISFYING and named:
+        return ("a " + repr(args.outcome) + " closure does not take " + ", ".join("--" + one.replace("_", "-") for one in named))
+    scope = authority.project_work(pin.work_id)["scope"]
+    if not args.participant.strip() or not authority.holds_capability(args.participant, "close", scope=scope):
+        return ("participant " + repr(args.participant) + " does not hold the close capability in Job " + job
+                + "'s scope; name the owner participant that does with --participant")
+    return None
+
+
+def close(pin, rest, *, authority, selector, clock=None):
+    """Close a Job, composing the closure of each of its Runs that needs one.
+
+    The Job closure's operands are checked first; a request it would refuse
+    closes nothing. Every Run of the Job is then read (scheduled Runs and 045
+    host Runs). A Run that already ended (owner closure, successful DONE,
+    declined integration, a closed MANUAL or host Run) or whose cancellation
+    completed keeps its own ending. A Run under owner control (explicit
+    take-manual-control, a MANUAL or open host Run) is closed first through the
+    owning API, with the rationale as its comment and an identity derived from
+    --operation-id and the Run; an open host phase refuses there, naming
+    finish-host-phase. A live Run is never guessed about: the command refuses
+    and names the exits. The outcome is recorded exactly as given; no closure
+    here turns a cancellation or a satisfied-elsewhere into DONE.
+    """
+    from tools.job_manager import _utc_clock
+    clock = clock or _utc_clock()
+    if selector is None:
+        _refuse("`job close` needs --instance <instance.json>: it composes the Run closure from that instance")
+    parser = command_errors.ArgumentParser(prog=cli_renames.spelled(["job", "close"]) + " J")
+    _close_options(parser)
+    args = parser.parse_args(rest)
+    job = pin.display_id or pin.work_id
+    said = _job_closure_refusal(pin, args, authority)
+    if said is not None:
+        _refuse(said + "; nothing was closed")
+    runs = runs_of(pin, selector, clock=clock)
+    states = [(run_, run_state(selector, run_, clock=clock)) for run_ in runs["stage"] + runs["host"]]
+    live = [run_ for run_, state in states if state == "live"]
+    if live:
+        named = ["--run", live[0]] if len(live) > 1 or len(states) > 1 else []
+        _refuse("Job " + job + "'s Run" + ("s " + ", ".join(live) + " are" if len(live) > 1 else " " + live[0] + " is")
+                + " live, so closing the Job now would leave it running; nothing was done. Stop it with `"
+                + cli_renames.spelled(["job", "cancel", job, *named, "--instance", args.instance, "--reason", "<text>"])
+                + "` and rerun this close once `job cancel-status` reports shutdown complete, or put it under owner control with `"
+                + cli_renames.spelled(["job", "take-manual-control", job, *named, "--instance", args.instance, "--operation", "<new-uuid>"])
+                + "` and rerun this close")
+    from baton_v12.job_manager import JobStore, owner_closure
+    from tools import manual_job
+    answer = dict(job=job, work_id=pin.work_id, runs=[], job_closure=None)
+    for run_, state in states:
+        entry = dict(run=run_, run_state=state, run_closure=None)
+        answer["runs"].append(entry)
+        with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
+                                    incarnation="job-close-reader", clock=clock) as jobs:
+            mine = owner_closure.receipt_in(jobs._connection, run_)
+            container = jobs._connection.execute("SELECT 1 FROM manual_jobs WHERE job_id=?", (run_,)).fetchone()
+            from baton_v12.job_manager import host_phases
+            hosted = (host_phases._all(jobs, host_phases.CLOSE).get(run_) or [None])[0] if run_ in runs["host"] else None
+        if state == "ended":
+            # This close's own Run closure, already recorded: a retry reports it.
+            # (A host Run's closure is keyed by the Run; its comment is this close's rationale.)
+            if mine is not None and mine.get("operation_id") == run_closure_operation(args.operation_id, run_):
+                entry.update(run_state="held", run_closure=mine)
+            elif hosted is not None and hosted.get("comment") == args.rationale:
+                entry.update(run_state="held", run_closure=json.loads(json.dumps(hosted)))
+            continue
+        if state != "held":
+            continue
+        argv = ["close-job", "--instance", selector["path"], "--job", run_]
+        if not container:
+            argv += ["--comment", args.rationale, "--operation", run_closure_operation(args.operation_id, run_)]
+        item_selector.recheck(authority, pin)
+        out = io.StringIO()
+        try:
+            manual_job.main(argv, clock=clock, stream=out)
+        except Exception:
+            if any(one["run_closure"] for one in answer["runs"]):
+                print(json.dumps(answer, sort_keys=True))
+                command_errors.diagnostic("the Run closures above are recorded; fix the refusal below and rerun the same "
+                                          "`job close` (every step replays)", file=sys.stderr)
+            raise
+        entry["run_closure"] = json.loads(out.getvalue())
+    from tools import disposition_command
+    argv = ["close", "--authority-store", selector["authority_store"], "--authority-uuid", selector["authority_uuid"],
+            "--participant", args.participant, "--work", pin.work_id, "--operation-id", args.operation_id,
+            "--outcome", args.outcome, "--rationale", args.rationale]
+    for name in ("proposal", "expect_candidate_digest", "root", "expect_assignment"):
+        if getattr(args, name) is not None:
+            argv += ["--" + name.replace("_", "-"), getattr(args, name)]
+    item_selector.recheck(authority, pin)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = disposition_command.main(argv)
+    if code != 0:
+        if any(one["run_closure"] for one in answer["runs"]):
+            print(json.dumps(answer, sort_keys=True))
+            command_errors.diagnostic("the Run closures above are recorded; fix the Job closure refusal and rerun the same "
+                                      "`job close` (every step replays)", file=sys.stderr)
+        return code
+    answer["job_closure"] = json.loads(out.getvalue())
+    print(json.dumps(answer, sort_keys=True))
+    return 0

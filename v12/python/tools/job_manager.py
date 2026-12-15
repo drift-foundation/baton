@@ -1845,8 +1845,81 @@ DELEGATED_HELP = {
 }
 
 
+def _store_options(parser):
+    """The Job store triple every store-addressed verb takes."""
+    parser.add_argument("--store", required=True,
+                        help="the Job store's path; there is no default, and "
+                             "one inside the checkout is what the external "
+                             "state root exists to prevent")
+    parser.add_argument("--incarnation", required=True,
+                        help="this process's incarnation, which is what "
+                             "restart recovery distinguishes managers by")
+    # W83781: REQUIRED ON EVERY COMMAND, and deliberately not defaulted. Every
+    # episode identity this store ever opens is derived in this Authority's
+    # namespace; a default would be one operator's store deriving identities
+    # in a namespace nobody chose, which is the collision this operand exists
+    # to remove.
+    parser.add_argument("--authority-uuid", required=True,
+                        help="the 32-lowercase-hex Authority this Job store "
+                             "belongs to; it namespaces every episode "
+                             "identity the store derives, is persisted on "
+                             "first open, and a later open naming another one "
+                             "refuses without changing the store")
+
+
+def _serve_options(serving):
+    serving.add_argument("--control", required=True,
+                         help="the Worker Manager control store; each act is "
+                              "proved against this Job store's own intent, so "
+                              "one already driving another Job store refuses "
+                              "instead of being adopted")
+    serving.add_argument("--operations", required=True,
+                         help="module:attribute of the deployment factory "
+                              "called with (job_store, control_store)")
+    serving.add_argument("--interval", type=int, default=5,
+                         help="seconds between ticks")
+    serving.add_argument("--once", action="store_true",
+                         help="recover and sweep exactly once, then stop")
+    serving.add_argument("--engine", default="docker",
+                         help="the OCI engine this deployment's expiry pass asks "
+                              "to stop and inspect an overdue runtime")
+    serving.add_argument("--custodian-image", default=None,
+                         help="the custodian image digest the expiry pass normalizes "
+                              "a reclaimed attempt's roots with; without it a "
+                              "reclaimed resource is revoked and stopped but its "
+                              "roots are not accounted for, so it stays held")
+
+
+def serve_main(argv, *, clock=None, stream=None, prog="baton-v12-stack scheduler serve"):
+    """`scheduler serve` (01L S6a; formerly `manager ... serve`): the persistent control loop."""
+    parser = command_errors.ArgumentParser(prog=prog, description="Run the persistent scheduler control loop.")
+    _store_options(parser)
+    _serve_options(parser)
+    taken = parser.parse_args(argv)
+    return _serve(taken, clock or _utc_clock(), stream if stream is not None else sys.stdout)
+
+
+def job_main(argv, *, clock=None, stream=None):
+    """`job create --schedule` / `job submit` (01L S6b): the owning parser takes
+    the Run store triple before its verb, so it is moved there."""
+    verb, operands = argv[0], list(argv[1:])
+    if verb == "create" and any(word == "--mode" or word.startswith("--mode=") for word in operands):
+        return main(argv, clock=clock, stream=stream)
+    front = []
+    for flag in ("--store", "--incarnation", "--authority-uuid"):
+        from tools import cli_renames
+        value, operands = cli_renames._take(operands, flag)
+        if value is not None:
+            front += [flag, value]
+    return main(front + [verb] + operands, clock=clock, stream=stream)
+
+
 def main(argv, *, clock=None, stream=None):
-    from tools import admission_control, cli_help
+    from tools import admission_control, cli_help, cli_renames
+    # 01L S6a: a verb the rename table moved is refused naming its new spelling.
+    said = cli_renames.refusal(["manager", *argv], moved_only=True) if argv else None
+    if said is not None:
+        raise command_errors.CommandRefusal(said)
     if argv and any(word in ("-h", "--help") for word in argv):
         if argv[0] == "start-phase":
             from tools import owner_phase_start, manual_job
@@ -1939,29 +2012,17 @@ def main(argv, *, clock=None, stream=None):
         prog="job_manager",
         description="Submit Jobs, inspect status, or run the control loop.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Delegated commands (put the verb first, then --help):\n" + cli_help.listing(DELEGATED_HELP))
-    parser.add_argument("--store", required=True,
-                        help="the Job store's path; there is no default, and "
-                             "one inside the checkout is what the external "
-                             "state root exists to prevent")
-    parser.add_argument("--incarnation", required=True,
-                        help="this process's incarnation, which is what "
-                             "restart recovery distinguishes managers by")
-    # W83781: REQUIRED ON EVERY COMMAND, and deliberately not defaulted. Every
-    # episode identity this store ever opens is derived in this Authority's
-    # namespace; a default would be one operator's store deriving identities
-    # in a namespace nobody chose, which is the collision this operand exists
-    # to remove.
-    parser.add_argument("--authority-uuid", required=True,
-                        help="the 32-lowercase-hex Authority this Job store "
-                             "belongs to; it namespaces every episode "
-                             "identity the store derives, is persisted on "
-                             "first open, and a later open naming another one "
-                             "refuses without changing the store")
-    commands = parser.add_subparsers(dest="command", required=True)
+        epilog="Delegated commands (put the verb first, then --help):\n" + cli_help.listing(
+            {**{verb: purpose for verb, purpose in DELEGATED_HELP.items() if verb not in cli_renames.moved("manager")},
+             **cli_renames.moved_help("manager")}))
+    _store_options(parser)
+    # 01L S6b: `create`, `start-work` and `submit` are served publicly as
+    # `job create --schedule`, `job schedule J` and `job submit`; this parser
+    # keeps them (with their wire operands) for that composition only.
+    commands = parser.add_subparsers(dest="command", required=True, metavar="{fresh-attempt,status}")
 
     submitting = commands.add_parser(
-        "submit", help="record one versioned multi-Job submission")
+        "submit", help=argparse.SUPPRESS)
     submitting.add_argument("--document", required=True,
                             help="the submission JSON, or - for stdin")
     submitting.add_argument("--request-id", help="client-retained UUIDv4 for a new document")
@@ -2024,7 +2085,7 @@ def main(argv, *, clock=None, stream=None):
     # operator to configure the pool from a Job.
     creating = commands.add_parser(
         "create", aliases=["start-work"],
-        help="create one ordinary Job from a versioned template")
+        help=argparse.SUPPRESS, description="Create one ordinary Job from a versioned template.")
     creating.add_argument("--source-commit", help="required exact Git commit for start-work (no refs or defaults)")
     creating.add_argument("--work", help="captured Work selected by start-work")
     creating.add_argument("--instance", required=True,
@@ -2190,29 +2251,6 @@ def main(argv, *, clock=None, stream=None):
                               "(the publisher's warm reader)")
     reading.set_defaults(run=_status)
 
-    serving = commands.add_parser(
-        "serve", help="run the persistent control loop")
-    serving.add_argument("--control", required=True,
-                         help="the Worker Manager control store; each act is "
-                              "proved against this Job store's own intent, so "
-                              "one already driving another Job store refuses "
-                              "instead of being adopted")
-    serving.add_argument("--operations", required=True,
-                         help="module:attribute of the deployment factory "
-                              "called with (job_store, control_store)")
-    serving.add_argument("--interval", type=int, default=5,
-                         help="seconds between ticks")
-    serving.add_argument("--once", action="store_true",
-                         help="recover and sweep exactly once, then stop")
-    serving.add_argument("--engine", default="docker",
-                         help="the OCI engine this deployment's expiry pass asks "
-                              "to stop and inspect an overdue runtime")
-    serving.add_argument("--custodian-image", default=None,
-                         help="the custodian image digest the expiry pass normalizes "
-                              "a reclaimed attempt's roots with; without it a "
-                              "reclaimed resource is revoked and stopped but its "
-                              "roots are not accounted for, so it stays held")
-    serving.set_defaults(run=_serve)
 
     from tools.creation_ports import ImplementationWorkerRequired
 

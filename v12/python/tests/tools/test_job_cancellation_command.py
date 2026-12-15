@@ -23,6 +23,7 @@ from tools import instance, job_manager, stack_command
 from tools import job_cancellation as command
 from tests.job_manager import fixtures
 from tests.tools import test_stage_execution as composed_tests
+from tests.tools.test_command_refusals import installed  # 01L S6b: old argv -> job VERB J
 
 REASON = "the operator ends this Job before its deadline"
 SOON = "2026-09-02T00:00:30.000Z"
@@ -30,6 +31,8 @@ MUCH_LATER = "2026-09-02T00:02:01.000Z"
 
 
 class InstalledCancellation(composed_tests.ComposedOneJobCase):
+    # A real Run identity: the installed `job cancel J --run R` checks its shape.
+    RUN_UUID = "a0000000-0000-4000-8000-00000000000a"
 
     def setUp(self):
         super().setUp()
@@ -56,11 +59,12 @@ class InstalledCancellation(composed_tests.ComposedOneJobCase):
         self.addCleanup(self.patch_checkout.stop)
         self.jobs, self.control, self.composed = self.serving()
         submit(self.jobs, self.submission)
-        self.stage_id = "job-a/implementation"
+        self.stage_id = self.RUN_UUID + "/implementation"
 
     # -- the two commands, and the serving ticks beside them -----------------
 
-    def call(self, verb, reason=None, job_id="job-a", at=fixtures.NOW):
+    def call(self, verb, reason=None, job_id=None, at=fixtures.NOW):
+        job_id = self.RUN_UUID if job_id is None else job_id
         return command.execute(verb, self.places["instance"], job_id=job_id,
                                reason=reason, clock=lambda: at)
 
@@ -120,7 +124,7 @@ class TheRequestWhileServing(InstalledCancellation):
         starts = len(self.engine.starts)
         answer = self.cancel()
         self.assertEqual(answer["schema"], command.SCHEMA)
-        self.assertEqual(answer["request"]["job_id"], "job-a")
+        self.assertEqual(answer["request"]["job_id"], self.RUN_UUID)
         self.assertEqual(answer["request"]["requested_at"], fixtures.NOW)
         # REQUESTED, NOT YET ACTED: the command placed no order itself.
         self.assertEqual(answer["cancellation"]["targets"][0]["state"],
@@ -147,7 +151,7 @@ class TheRequestWhileServing(InstalledCancellation):
         self.tick()
         self.assertEqual(self.journalled("attempt.cancel"), 1)
         self.assertEqual(len(self.engine.starts), starts)
-        self.assertEqual(len(cancellation.targets_of(self.jobs, "job-a")), 1)
+        self.assertEqual(len(cancellation.targets_of(self.jobs, self.RUN_UUID)), 1)
         # AND ORDERED IS NOT CEASED: the bound keeps running from the
         # request until an owner proves cessation.
         self.assertEqual(self.report(at=MUCH_LATER)["shutdown"], "unresolved")
@@ -181,7 +185,7 @@ class TheRequestWhileServing(InstalledCancellation):
         attempt = self.attempting(self.jobs, self.stage_id)
         from baton_v12.job_manager import job_of
         with self.assertRaises(ContractRefusal):
-            self.composed.launch(attempt, job_of(self.jobs, "job-a"))
+            self.composed.launch(attempt, job_of(self.jobs, self.RUN_UUID))
         self.assertEqual(self.engine.starts, [])
         for _ in range(2):
             self.tick()
@@ -213,7 +217,7 @@ class TheRequestWhileServing(InstalledCancellation):
         # The pass finds the owner's axis already ordered and places no
         # second order of its own; the report reads the axis, not a record.
         self.assertEqual(self.journalled("attempt.cancel"), 1)
-        self.assertEqual(cancellation.targets_of(self.jobs, "job-a"), [])
+        self.assertEqual(cancellation.targets_of(self.jobs, self.RUN_UUID), [])
         self.assertEqual(self.report()["targets"][0]["state"], "ordered")
         self.assertEqual(len(self.stops()), 1)
 
@@ -392,7 +396,7 @@ class TheRequestWhileServing(InstalledCancellation):
         self.tick()
         self.tick()
         self.assertEqual(self.journalled("attempt.cancel"), 1)
-        self.assertEqual(len(cancellation.targets_of(self.jobs, "job-a")), 1)
+        self.assertEqual(len(cancellation.targets_of(self.jobs, self.RUN_UUID)), 1)
         # The restarted composition re-observes the runtime it did not start;
         # an uncertain observation is an honest hold, never cessation.
         status = self.report()
@@ -416,7 +420,7 @@ class TheCommandBoundary(InstalledCancellation):
             self.cancel(job_id="job-nobody")
         with self.assertRaises(ContractRefusal):
             self.call("cancel-status", job_id="job-nobody")
-        self.assertEqual(cancellation.fence_of(self.jobs, "job-a"),
+        self.assertEqual(cancellation.fence_of(self.jobs, self.RUN_UUID),
                          first["request"])
 
     def test_a_blank_reason_and_a_foreign_instance_refuse_before_writes(self):
@@ -433,7 +437,7 @@ class TheCommandBoundary(InstalledCancellation):
         with self.assertRaises(instance.InstanceRefusal):
             self.cancel()
         self.assertEqual(self.logical(), before)
-        self.assertIsNone(cancellation.fence_of(self.jobs, "job-a"))
+        self.assertIsNone(cancellation.fence_of(self.jobs, self.RUN_UUID))
 
     def test_cancel_status_opens_nothing_writable_and_changes_nothing(self):
         self.drive(self.jobs, self.composed, "implementation", "waiting")
@@ -455,23 +459,23 @@ class TheCommandBoundary(InstalledCancellation):
         with mock.patch.object(job_manager, "_utc_clock",
                                return_value=lambda: fixtures.NOW), \
                 mock.patch("sys.stdout", output):
-            self.assertEqual(stack_command.main(
+            self.assertEqual(stack_command.main(installed(
                 ["manager", "cancel-status", "--instance",
-                 self.places["instance"], "--job", "job-a"]), 0)
+                 self.places["instance"], "--job", self.RUN_UUID])), 0)
             self.assertIsNone(json.loads(output.getvalue())["cancellation"])
             output.seek(0)
             output.truncate()
-            self.assertEqual(stack_command.main(
+            self.assertEqual(stack_command.main(installed(
                 ["manager", "cancel-job", "--instance",
-                 self.places["instance"], "--job", "job-a", "--reason",
-                 REASON]), 0)
+                 self.places["instance"], "--job", self.RUN_UUID, "--reason",
+                 REASON])), 0)
         answer = json.loads(output.getvalue())
         self.assertEqual(answer["request"]["reason"], REASON)
         self.assertEqual(answer["cancellation"]["targets"][0]["state"],
                          "retired-before-admission")
         with self.assertRaises(SystemExit):
-            stack_command.main(["manager", "cancel-job", "--instance",
-                                self.places["instance"], "--job", "job-a"])
+            stack_command.main(installed(["manager", "cancel-job", "--instance",
+                                          self.places["instance"], "--job", self.RUN_UUID]))
 
 
 class ManualOperatorCommands(InstalledCancellation):
@@ -534,7 +538,14 @@ class ManualOperatorCommands(InstalledCancellation):
                              '--project', project, '--source-commit', commit, '--route', fixtures.ROUTE)
             output = io.StringIO()
             with redirect_stdout(output), mock.patch.object(job_manager, "_utc_clock", return_value=lambda: fixtures.NOW):
-                code = stack_command.main(["manager", command, "--instance", self.places["instance"], *operands])
+                if command == "close-job":
+                    # 01L S6b: a research container belongs to no Job, so it
+                    # closes with the installed `run close R`.
+                    job = operands[operands.index("--job") + 1]
+                    rest = [one for one in operands if one not in ("--job", job)]
+                    code = stack_command.main(["run", "close", job, "--instance", self.places["instance"], *rest])
+                else:
+                    code = stack_command.main(installed(["manager", command, "--instance", self.places["instance"], *operands]))
             self.assertEqual(code, 0, output.getvalue())
             return json.loads(output.getvalue())
 
@@ -636,4 +647,19 @@ class ManualOperatorCommands(InstalledCancellation):
         # exercises closure after a real retained result.
         document.write_text(json.dumps({"job_id": "empty-research", "scope": ["src"], "wall_seconds": 60}))
         run("create", "--mode", "manual", "--document", str(document))
-        self.assertEqual(run("close-job", "--job", "empty-research")["action"], "close-job")
+        # 01L S6b: the old spelling names `run close R` for a Run with no Job,
+        # and `job close J` for a Run that has one.
+        from tools import command_errors
+        with self.assertRaisesRegex(command_errors.CommandRefusal, "belongs to no Job is now `run close R`; use "
+                                    "`baton-v12-stack run close empty-research --instance "):
+            stack_command.main(["manager", "close-job", "--instance", self.places["instance"], "--job", "empty-research"])
+        with self.assertRaisesRegex(command_errors.CommandRefusal, "is now `job close J`; use `baton-v12-stack job close (?!<)"):
+            stack_command.main(["manager", "close-job", "--instance", self.places["instance"], "--job", self.RUN_UUID,
+                                "--comment", "c", "--operation", "o"])
+        closed = run("close-job", "--job", "empty-research")
+        self.assertEqual(closed["action"], "close-job")
+        self.assertEqual(run("close-job", "--job", "empty-research"), closed)
+        # `run close` never closes a Run that has a Job: that is `job close J`.
+        with self.assertRaisesRegex(command_errors.CommandRefusal, "Run " + self.RUN_UUID + " belongs to Job .*`baton-v12-stack job close "):
+            stack_command.main(["run", "close", self.RUN_UUID, "--instance", self.places["instance"], "--comment", "c",
+                                "--operation", "o"])

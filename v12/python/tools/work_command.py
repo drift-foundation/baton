@@ -322,12 +322,15 @@ DELEGATED_HELP = {
     "tag-work": "Set key=value tags on a Work.",
     "untag-work": "Remove tag keys from a Work.",
     "tags": "Read current Work tags.",
-    "upgrade-display-ids": "Assign stable display references to existing Works.",
 }
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    from tools import cli_renames
+    said = cli_renames.refusal(["work", *argv], moved_only=True)
+    if said:
+        raise command_errors.CommandRefusal(said)
     if argv and argv[0] in ("prerequisite", "prerequisites", "dependents"):
         from tools import prerequisite_command
         return prerequisite_command.main(argv)
@@ -335,15 +338,15 @@ def main(argv=None):
         from tools import work_show
         return work_show.main(argv[1:])
     if argv and argv[0] in ("open-thread", "post", "discussion",
-                            "tag-work", "untag-work", "tags", "upgrade-display-ids"):
+                            "tag-work", "untag-work", "tags"):
         from tools import work_annotations
         return work_annotations.main(argv)
-    from tools import cli_help
+    from tools import cli_help, cli_renames
     import argparse
     parser = command_errors.ArgumentParser(
         prog="baton-v12-stack work",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Other Work commands:\n" + cli_help.listing(DELEGATED_HELP),
+        epilog="Other Work commands:\n" + cli_help.listing({**DELEGATED_HELP, **cli_renames.moved_help("work")}),
         description="Inspect Works, discuss them, manage prerequisites, tags and labels. Labels are plain cross-cutting "
                     "values carried by a Work. A label is one opaque key, "
                     "never a name=value tag; these verbs are not v11's "

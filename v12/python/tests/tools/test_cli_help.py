@@ -99,28 +99,37 @@ class InstalledHelp(unittest.TestCase):
         for verb in stack_command.COMMANDS:
             with self.subTest(family='stack', verb=verb):
                 self.assert_purpose(top, verb)
-        families = {'manager': 'job_manager', 'work': 'work_command',
-                    'disposition': 'disposition_command', 'pool': 'pool',
-                    'catalog': 'project_catalog', 'logs': 'attempt_logs_command',
-                    'record': 'dossier_command'}
+        # 01L S6b: `work`, `disposition` and `record` verbs are `job` verbs,
+        # checked with the other table nouns below.
+        families = {('manager',): 'job_manager', ('pool',): 'pool',
+                    ('catalog',): 'project_catalog', ('attempt', 'logs'): 'attempt_logs_command'}
         for family, name in families.items():
             module = importlib.import_module('tools.' + name)
             parser = capture(module)
             expected = verbs(parser) | set(getattr(module, "VERBS", {}))
-            if family in ('manager', 'work'):
+            if family in (('manager',), ('work',)):
                 expected |= early_verbs(module)
+            from tools import cli_renames
+            expected -= cli_renames.moved(family[0])
             for verb in expected:
                 with self.subTest(family=family, verb=verb):
-                    self.assert_purpose(self.help([family]), verb)
+                    self.assert_purpose(self.help(list(family)), verb)
+        # 01L S6a: every verb of every new noun has a purpose in that noun's help.
+        from tools import cli_renames
+        for noun, table in cli_renames.nouns().items():
+            for verb in table:
+                with self.subTest(noun=noun, verb=verb):
+                    self.assert_purpose(self.help([noun]), verb)
+                    if ' ' in verb:
+                        self.assert_purpose(self.help([noun, verb.split(' ')[0]]), verb.split(' ', 1)[1])
         # These families share stack's parser; their children are actual parsers.
         stack = capture(importlib.import_module('tools.stack'))
         for path, parser, ancestors in trees(stack):
-            if path and path[0] in ('job-store', 'authority-store'):
+            if path and path[0] in ('run-store', 'authority-store'):
                 for verb in verbs(parser):
                     with self.subTest(path=path, verb=verb):
-                        self.assert_purpose(self.help(list(path)), verb)
-        for prefix, name in ((['manager', 'thread'], 'job_thread'),
-                             (['work'], 'prerequisite_command')):
+                        self.assert_purpose(self.help(['admin', *path]), verb)
+        for prefix, name in ((['manager', 'thread'], 'job_thread'),):
             for path, parser, ancestors in trees(capture(importlib.import_module('tools.' + name))):
                 if name == 'prerequisite_command' and path != ('prerequisite',):
                     continue
@@ -128,12 +137,15 @@ class InstalledHelp(unittest.TestCase):
                     self.assert_purpose(self.help(prefix + list(path)), verb)
 
     def test_all_parser_operands_are_visible_in_installed_leaf_help(self):
+        from tools import cli_renames
         for name, (prefix, extra) in parsers.MODULES.items():
             parser = capture(importlib.import_module('tools.' + name))
             for path, child, ancestors in trees(parser):
                 if any(isinstance(action, argparse._SubParsersAction) for action in child._actions):
                     continue
                 selected = prefix + list(path)
+                if name == 'stack' and path and path[0] in ('run-store', 'authority-store'):
+                    selected = ['admin', *path]
                 if name == 'job_manager':
                     selected = ['manager', '--store', '/unused/jobs', '--incarnation', 'help', '--authority-uuid', '0' * 32, *path]
                 if name == 'prerequisite_command' and path == ('mark-done',):
@@ -141,6 +153,8 @@ class InstalledHelp(unittest.TestCase):
                 # Positional command choices share a single parser.
                 commands = next((a.choices for a in child._actions if not a.option_strings and a.choices), None)
                 variants = [selected + [verb] for verb in commands] if commands else [selected]
+                # A moved verb is checked against its new owner's parser below.
+                variants = [argv for argv in variants if cli_renames.match(argv) is None]
                 for argv in variants:
                     with self.subTest(module=name, argv=argv):
                         help_text = self.help(argv)
@@ -150,6 +164,25 @@ class InstalledHelp(unittest.TestCase):
                                     self.assertIn(option, help_text, (argv, option))
                                 if not action.option_strings and not isinstance(action, argparse._SubParsersAction):
                                     self.assertIn(action.metavar or action.dest if not action.choices else str(next(iter(action.choices))), help_text)
+
+    def test_renamed_leaves_show_their_owning_parser_operands(self):
+        """01L S6a: each new spelling's help shows every operand its handler parses."""
+        from tools import cli_renames
+        for row in cli_renames.RENAMES:
+            parser = parsers.handler_parser(row)
+            if parser is None:      # a document reader with no argparse tree (attempt diagnostics)
+                self.assertIn('usage: ' + cli_renames.spelled(row.new), self.help(list(row.new)))
+                continue
+            for path, child, ancestors in trees(parser):
+                if any(isinstance(action, argparse._SubParsersAction) for action in child._actions):
+                    continue
+                argv = list(row.new) + list(path)
+                with self.subTest(argv=argv):
+                    help_text = self.help(argv)
+                    for owner in (*ancestors, child):
+                        for action in owner._actions:
+                            for option in action.option_strings:
+                                self.assertIn(option, help_text, (argv, option))
 
     def test_option_selected_forms_show_both_parsers(self):
         from tools import owner_phase_start, manual_job, job_manager
@@ -162,11 +195,15 @@ class InstalledHelp(unittest.TestCase):
         for verb, forms, selector in cases:
             for selection in ([], selector, [selector[0] + '=' + selector[1]]):
                 with self.subTest(verb=verb, selection=selection):
-                    text = self.help(['manager', verb, *selection])
+                    # S6b: ordinary and MANUAL creation are `job create --schedule`.
+                    from tools import job_command
+                    text = self.help(['job', 'create', *selection] if verb == 'create' else ['manager', verb, *selection])
+                    hidden = job_command._SUPPLIED[('job', 'create')] if verb == 'create' else set()
                     for parser in forms:
                         for action in parser._actions:
                             for option in action.option_strings:
-                                self.assertIn(option, text)
+                                if option not in hidden:
+                                    self.assertIn(option, text)
 
     def test_every_top_level_command_answers_help_without_an_instance(self):
         for verb in stack_command.COMMANDS:

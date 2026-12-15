@@ -20,8 +20,8 @@ MODULES = {
  'work_show': (['work','show'], []), 'work_annotations': (['work'], []),
  'prerequisite_command': (['work'], []), 'pool': (['pool'], []),
  'disposition_command': (['disposition'], []), 'dossier_command': (['record'], []),
- 'project_catalog': (['catalog'], []), 'attempt_logs_command': (['logs'], []),
- 'job_viewer': (['view'], []), 'writer_preflight': (['writer-preflight'], []),
+ 'project_catalog': (['catalog'], []), 'attempt_logs_command': (['attempt', 'logs'], []),
+ 'job_viewer': (['view'], []), 'writer_preflight': (['admin', 'writer-preflight'], []),
  'owner_phase_start': (['manager','start-phase'], ['--operation','fixture']),
  'owner_settlement': (['manager','settle-attempt'], []),
  'job_thread': (['manager','thread'], []), 'manual_job': (['manager'], []),
@@ -54,18 +54,55 @@ def leaves(parser, path):
     return [path]
 
 
+def installed(argv):
+    """01L S6b: an old argv in its current installed spelling, J looked up from
+    the `--instance` it names (for callers that still compose old argv)."""
+    from tools import cli_renames
+    found = cli_renames.match(list(argv), lookup=cli_renames._job_of_run)
+    return found[1] if found else list(argv)
+
+
+def _captured(call):
+    parsers = []
+    def capture(parser, *args, **kw):
+        parsers.append(parser)
+        raise Captured
+    with mock.patch.object(argparse.ArgumentParser, 'parse_known_args', capture), \
+            contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+        try:
+            call()
+        except Captured:
+            pass
+    return parsers
+
+
+def handler_parser(row):
+    """The parser that serves one renamed spelling, or None (no argparse).
+
+    A handler that keeps its verb as a subcommand is descended into, so the
+    tree starts at the new leaf rather than at the owning module's root."""
+    from tools import cli_renames
+    if row.new[0] == 'job':
+        from tools import job_command
+        return job_command.owning_parser(row)
+    parsers = _captured(lambda: cli_renames.call(row, []))
+    if not parsers:
+        return None
+    parser = parsers[0]
+    verb = dict(row.extra).get('verb') or dict(row.extra).get('command')
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction) and verb in action.choices:
+            return action.choices[verb]
+    return parser
+
+
 def inventory():
+    """Every installed leaf, in its CURRENT spelling (01L S6a: an old spelling
+    is never an entry point; tools/cli_renames.py translates it)."""
+    from tools import cli_renames
     result = []
     for name, (prefix, extra) in MODULES.items():
-        parsers = []
-        def capture(parser, *args, **kw):
-            parsers.append(parser)
-            raise Captured
-        with mock.patch.object(argparse.ArgumentParser, 'parse_known_args', capture):
-            try:
-                importlib.import_module('tools.' + name).main([])
-            except Captured:
-                pass
+        parsers = _captured(lambda: importlib.import_module('tools.' + name).main([]))
         assert len(parsers) == 1, (name, parsers)
         for path in leaves(parsers[0], []):
             argv = prefix + path + extra
@@ -75,8 +112,30 @@ def inventory():
                 argv += ['--mode', 'manual']
             if name == 'job_manager':
                 argv = ['manager', '--store', '/missing/jobs', '--incarnation', 'refusal-test', '--authority-uuid', '0' * 32] + path
-            result.append(dict(module=name, argv=argv))
-    result.append(dict(module='attempt_diagnostics', argv=['attempt-diagnostics']))
+            if name == 'stack' and path[0] in ('run-store', 'authority-store'):
+                argv = ['admin'] + path
+            moved = cli_renames.match(argv)
+            if moved and moved[0].new[0] == 'job':
+                # A Job verb's leaf is its new words; J and the owning
+                # parser's operands are supplied per invocation.
+                argv = list(moved[0].new) + (extra + (['--mode', 'manual'] if '--mode' in argv else [])
+                                             if moved[0].flag is None else [])
+            elif moved:
+                argv = moved[1]
+            if argv not in [one['argv'] for one in result]:
+                result.append(dict(module=name, argv=argv))
+    for row in cli_renames.RENAMES:
+        parser = handler_parser(row)
+        module = row.handler.split(':')[0].split('.')[-1]
+        paths = leaves(parser, []) if parser is not None else [[]]
+        for path in paths:
+            entry = dict(module=module, argv=list(row.new) + path)
+            if entry['argv'] not in [one['argv'] for one in result]:
+                result.append(entry)
+    # `run close R`: the Run-addressed closure of a Run that belongs to no Job.
+    from tools import job_command
+    [parser] = _captured(lambda: job_command.run_main([]))
+    result += [dict(module='job_command', argv=['run'] + path) for path in leaves(parser, [])]
     return result
 
 
@@ -114,6 +173,13 @@ class InstalledErrors(CommandAssertions, unittest.TestCase):
         self.assertEqual({one['argv'][0] for one in entries} | {'identity'}, set(stack_command.COMMANDS))
         spec = Path(__file__).resolve().parents[2] / 'packaging' / 'stack.spec'
         self.assertIn('stack_command.py', spec.read_text())
+        # The table's handlers are imported by name: the bundle carries each.
+        self.assertIn('hidden += _renames.handler_modules()', spec.read_text())
+        import importlib
+        from tools import cli_renames
+        for module in cli_renames.handler_modules():
+            self.assertTrue(callable(getattr(importlib.import_module(module), 'main', None))
+                            or module == 'tools.job_command', module)
         # No independent wheel-installed console entry can evade the boundary.
         import tomllib
         project = tomllib.loads((spec.parent.parent / 'pyproject.toml').read_text())['project']
@@ -172,8 +238,10 @@ class InstalledErrors(CommandAssertions, unittest.TestCase):
             (['repository'], None),
             (['view', '--status', '/missing/status', '--artifact', 'x'], None),
             (['manager', 'drain-status', '--instance', '/missing/instance'], None),
-            (['writer-preflight', '--configuration', '/missing/config'], None),
-            (['attempt-diagnostics', '/missing/status'], None),
+            (['admin', 'writer-preflight', '--configuration', '/missing/config'], None),
+            (['attempt', 'diagnostics', '/missing/status'], None),
+            (['instance', 'prepare-stop', '--instance', '/missing/instance', '--operation-id', 'op'], None),
+            (['pool', 'close-worker', 'impl-a', '--instance', '/missing/instance', '--operation-id', 'op'], None),
             (['manager', 'credential-recovery-withdraw', '--control', '/missing/control', '--attempt', 'a', '--receipt', 'r', '--decision', 'd'], None),
         ]
         for argv, _ in cases:
@@ -184,6 +252,101 @@ class InstalledErrors(CommandAssertions, unittest.TestCase):
 
     def test_unknown_command(self):
         self.refused(self.invoke(['not-a-command']))
+        self.refused(self.invoke(['scheduler', 'not-a-verb']), 'serves serve')
+
+    def test_every_old_spelling_is_refused_naming_the_exact_new_one(self):
+        """01L S6a, owner 2026-12-15: no aliases and no dead ends."""
+        from tools import cli_renames
+        run = '11111111-1111-4111-8111-111111111111'
+        for row in cli_renames.RENAMES:
+            common = ['--instance', '/missing/i.json', '--operation-id', 'op-1']
+            old = list(row.old) + ([row.flag, '0AB' if row.flag == '--work' else run] if row.flag else []) + common
+            # S6b: J follows the verb; an old --job R is never reused as J (the
+            # instance is missing, so the refusal names the Job of that Run).
+            # A Run-acting verb keeps naming that Run as `--run R` (J alone is
+            # J's current Run); `job close` closes the whole Job.
+            item = {'--work': ['0AB'], '--job': ['<Job-of-Run-' + run + '>'] + (['--run', run] if row.slot == 'run' else []), None: []}[row.flag]
+            adds = [word for before, after in row.say if before == '+' for word in after]
+            new = list(row.new) + item + common + adds
+            with self.subTest(old=row.old):
+                self.refused(self.invoke(old), 'use `' + cli_renames.spelled(new) + '`')
+                code, out, err = self.invoke(old + ['--help'])
+                self.assertEqual(code, 2, (row.old, out, err))
+                self.assertIn('is now `' + ' '.join(row.new) + (' J' if row.slot else '') + '`', err)
+                code, out, err = self.invoke(list(row.new) + ['--help'])
+                self.assertEqual((code, err), (0, ''), row.new)
+        # Operands keep their order, and a verb after the manager's store
+        # triple is found where it stands.
+        self.refused(self.invoke(['manager', '--store', '/s', '--incarnation', 'i', '--authority-uuid', 'u',
+                                  'serve', '--control', 'c', '--operations', 'm:f']),
+                     'use `baton-v12-stack scheduler serve --store /s --incarnation i --authority-uuid u '
+                     '--control c --operations m:f`')
+        self.refused(self.invoke(['logs', '--logs', '/l', '--attempt', 'a', 'read', '--stream', 'provider.stderr']),
+                     'use `baton-v12-stack attempt logs --logs /l --attempt a read --stream provider.stderr`')
+        self.refused(self.invoke(['--debug', 'job-store', '--instance', '/i.json', 'convert', '--settled-status', 's']),
+                     'use `baton-v12-stack admin run-store --instance /i.json convert --settled-status s`')
+        # The module boundary refuses too, not only the installed router.
+        from tools import job_manager
+        with self.assertRaises(command_errors.CommandRefusal) as raised:
+            job_manager.main(['prepare-stop', '--instance', '/missing/i.json'])
+        self.assertIn('instance prepare-stop', str(raised.exception))
+
+    def test_an_old_run_operand_keeps_naming_that_run(self):
+        """Release 31 review: J alone acts on J's CURRENT Run, so a rewrite of
+        an old `--job R` names R as `--run R` for every Run-acting verb."""
+        from tools import cli_renames
+        run, job = '20000000-0000-4000-8000-000000000009', '0000000a-W7'
+        rows = [row for row in cli_renames.RENAMES if row.flag == '--job' and row.slot == 'run']
+        self.assertGreaterEqual({row.old[1] for row in rows}, {'cancel-job', 'cancel-status', 'mark-done', 'take-manual-control',
+                                                              'record-integration', 'decline-integration'})
+        for row in rows:
+            with self.subTest(old=row.old):
+                old = [*row.old, '--instance', '/i.json', '--job', run]
+                for lookup in (lambda rest, item: job, None):
+                    found, new = cli_renames.match(old, lookup=lookup)
+                    self.assertEqual(new[new.index('--run') + 1], run)
+                    self.assertIn('--run ' + run, cli_renames.spelled(new))
+                    self.assertNotIn('--job', new)
+                self.assertEqual(cli_renames.match(old, lookup=lambda rest, item: job)[1][len(row.new)], job)
+        # `job close` closes the whole Job and has no --run operand.
+        found, new = cli_renames.match(['manager', 'close-job', '--instance', '/i.json', '--job', run],
+                                       lookup=lambda rest, item: job)
+        self.assertNotIn('--run', new)
+
+    def test_held_renames_are_not_applied(self):
+        from tools import cli_renames
+        for row in cli_renames.HELD:
+            with self.subTest(old=row.old):
+                self.assertIsNone(cli_renames.match(list(row.old) + ['--instance', '/missing/i.json']))
+        # The drain trio keeps its spelling until the owner selects; it still works.
+        code, out, err = self.invoke(['manager', 'drain-status', '--instance', '/missing/instance'])
+        self.assertNotIn('renamed', err)
+        self.refused((code, out, err), 'there is no instance at')
+
+    def test_help_and_map_come_from_the_one_table(self):
+        from tools import cli_renames
+        refusals = Path(__file__).resolve().parents[2] / 'COMMAND-REFUSALS.md'
+        text = refusals.read_text()
+        for line in cli_renames.map_lines():
+            self.assertIn(line, text)
+        for line in cli_renames.map_lines(cli_renames.HELD):
+            self.assertIn(line, text)
+        # S6b: the whole `work`, `disposition` and `record` families moved;
+        # their bare names refuse naming where their verbs went.
+        for family in ('work', 'disposition', 'record'):
+            self.refused(self.invoke([family, '--help']), '`baton-v12-stack job --help`')
+        code, out, err = self.invoke(['job', '--help'])
+        for verb, row in cli_renames.nouns()['job'].items():
+            self.assertIn(verb + '  ' + row.purpose, out)
+        for family in ('manager',):
+            code, out, err = self.invoke([family, '--help'])
+            self.assertEqual(code, 0, err)
+            for verb, said in cli_renames.moved_help(family).items():
+                self.assertIn(said, out.replace('\n', ' '), (family, verb))
+        code, out, err = self.invoke(['--help'])
+        for old, said in cli_renames.top_level_moved().items():
+            self.assertIn(old, out)
+            self.assertIn(said, out)
 
     def test_source_and_frozen_script_exit_without_bootloader_exception(self):
         # The spec uses this exact script. Execute it as __main__ with the

@@ -4,8 +4,10 @@ Terminology (01L, owner 2026-12-15): a **Job** is the durable backlog item
 (code and wire: Work, `work_id`); a **Run** is one execution of a Job (code and
 wire: Job, `job_id`, the Job store and the Job Manager); an **attempt** is one
 admitted phase execution inside a Run. "Instance" means the deployment.
-Commands, flags, schema names and file paths below keep their current spelling
-until the CLI slice (S6) renames them.
+The CLI slice S6 renames commands in steps; S6a moved the scheduler, instance,
+store-conversion, attempt and admin verbs (map: `COMMAND-REFUSALS.md`). Other
+commands, flags, schema names and file paths below keep their current spelling
+until the later S6 steps rename them.
 
 ## Running the persistent manager with one implementation worker
 
@@ -500,7 +502,7 @@ recovery left it for an operator to look at.
 A build serves exactly one Authority and one Job store format and refuses an
 older store, unchanged, with a message that names the converter. Stores move
 forward once, while the instance is stopped, by the new build's
-`authority-store` and `job-store` converters, Authority first: the Authority
+`admin authority-store` and `admin run-store` converters, Authority first: the Authority
 9-to-10 conversion derives Run history from the schema-18 Job store, so it
 refuses a Job store already converted. There is no rollback after cutover:
 once the new manager writes, the converted stores are authoritative. `I` below
@@ -515,15 +517,15 @@ are historical and not runtime fallbacks.
    `baton-v12-stack status --instance I --json --archive all > settled.json`.
    The complete view is required: the default `--archive visible` and a
    `--project` selection leave Jobs out, and convert refuses them.
-3. Authority: `NEW/baton-v12-stack authority-store --instance I convert --settled-status settled.json`,
-   then `... authority-store --instance I verify`, then `... authority-store --instance I cutover`.
+3. Authority: `NEW/baton-v12-stack admin authority-store --instance I convert --settled-status settled.json`,
+   then `... admin authority-store --instance I verify`, then `... admin authority-store --instance I cutover`.
    The original is kept as `authority.sqlite3.schema-9`.
-4. Job store: `NEW/baton-v12-stack job-store --instance I convert --settled-status settled.json`.
+4. Run (Job) store: `NEW/baton-v12-stack admin run-store --instance I convert --settled-status settled.json`.
    This writes `jobs.sqlite3.to-19` and its record beside the store.
-5. Verify: `NEW/baton-v12-stack job-store --instance I verify`. The new engine
+5. Verify: `NEW/baton-v12-stack admin run-store --instance I verify`. The new engine
    checks the converted file's shape, rows and rowids, receipts, indexed
    dependency reads, admission lineage, and a status equal to `settled.json`.
-6. Cut over: `NEW/baton-v12-stack job-store --instance I cutover`. The
+6. Cut over: `NEW/baton-v12-stack admin run-store --instance I cutover`. The
    schema-18 file is kept as `jobs.sqlite3.schema-18` and the conversion is
    recorded in `job-store-conversions.jsonl`.
 7. Install the runtime: `NEW/baton-v12-stack upgrade-runtime --instance I --distro NEW`.
@@ -533,8 +535,8 @@ are historical and not runtime fallbacks.
 8. Start: `baton-v12-stack start --instance I`. Never start between steps 3
    and 6.
 9. Confirm: `baton-v12-stack status --instance I`,
-   `baton-v12-stack authority-store --instance I show` and
-   `baton-v12-stack job-store --instance I show`.
+   `baton-v12-stack admin authority-store --instance I show` and
+   `baton-v12-stack admin run-store --instance I show`.
 
 A WAL LEFT BY A CLEAN STOP IS FOLDED, NOT REFUSED. A reader that closes after
 the manager, or a manager killed after the stop grace, can leave a nonempty
@@ -1545,7 +1547,7 @@ allocation. An empty listing never counts as absence. An engine that cannot
 describe the exact container refuses, says UNCERTAIN, asks you to check the host
 and names the exact preview command to run again.
 
-Stopping the manager for these commands does not need `lossless-stop`, which
+Stopping the manager for these commands does not need `instance lossless-stop`, which
 refuses while any runtime is uncertain. Use supervisor control:
 `baton-v12-stack stop` (or the host's service stop) sends SIGTERM, the tick in
 flight finishes, and serving exits.
@@ -2279,7 +2281,7 @@ its source observation time. Missing or unreadable stores are not replaced by
 an old export. `status.json` remains the periodic publisher's atomic export,
 with its existing readiness checks. Use `status --snapshot`, `monitor`, or
 `python3 -m tools.job_tui --status export.json` for explicit file diagnostics
-and replay. Ordinary `manager create` can queue a Run while the manager is
+and replay. Ordinary `job create --schedule` can queue a Run while the manager is
 stopped; submitting and reading do not start it.
 
 ### Settle an exact ended attempt without starting another phase
@@ -2339,7 +2341,7 @@ the Run, attempt and preview digest (02U, above).
 
 ### Run role assignment (SCH-3a)
 
-Ordinary `manager create` and `manager start-work` accept repeated
+Ordinary `job create --schedule` and `job schedule` accept repeated
 `--implementation-profile NAME` and `--review-profile NAME` operands. Names must
 be installed for that role. The admission freezes their exact profile digests;
 when omitted, the existing single-profile requirement is unchanged. Use
@@ -2395,7 +2397,7 @@ semantics; pool expansion does not reassign them or move their contexts.
 Use the installed owner account and its canonical instance selector:
 
 ```sh
-baton-v12-stack manager take-manual-control --instance /path/to/instance.json --job JOB_UUID --operation TAKEOVER_ID
+baton-v12-stack job take-manual-control J --instance /path/to/instance.json --operation TAKEOVER_ID
 baton-v12-stack manager start-phase --instance /path/to/instance.json --job JOB_UUID --phase implementation --operation START_ID --body "Optional instructions"
 baton-v12-stack manager start-phase --instance /path/to/instance.json --job JOB_UUID --phase review --operation REVIEW_ID
 ```
@@ -2434,8 +2436,21 @@ Takeover is not closure. After execution and runtime cleanup have ended, the
 installed owner can explicitly close an ordinary Run under manual control:
 
 ```sh
-baton-v12-stack manager close-job --instance /path/to/instance.json --job JOB_UUID --operation CLOSE_ID --comment "Candidate landed via independent offline review."
+baton-v12-stack job close J --instance /path/to/instance.json --participant OWNER --operation-id CLOSE_ID \
+  --outcome satisfying --rationale "Candidate landed via independent offline review."
 ```
+
+`job close J` first checks the Job closure's own operands (outcome, participant
+capability, rationale), so a request it would refuse closes nothing. It then
+closes each of the Job's Runs that is under owner control, including an open
+host Run (an open host phase refuses, naming `manager finish-host-phase`); the
+rationale is each Run closure's comment and its operation identity is derived
+from `--operation-id`. Finally it closes the Job with the stated outcome;
+replaying the same operands returns every receipt. It refuses, naming `job
+cancel J` and `job take-manual-control J`, while any Run is still live, and
+never turns a cancellation or SATISFIED into DONE. Run verbs such as `job cancel
+J` act on the Job's current Run (an open host Run, else the selected Run); `--run
+R` names another Run of the same Job, and more than one candidate refuses.
 
 The owner needs `close` capability in the Job scope. Direct early closure on an
 automatic Run refuses without taking control implicitly. Running attempts,
@@ -2477,14 +2492,14 @@ Authority and project. Retain a fresh UUIDv4 request and its operands before
 invoking a mutation; retry with exactly those operands after an interrupted reply.
 
 ```text
-baton-v12-stack work prerequisite add --instance I --work B --requires A --request UUID
-baton-v12-stack work prerequisites --instance I --work B
-baton-v12-stack work dependents --instance I --work A
-baton-v12-stack work prerequisite remove --instance I --edge EDGE_UUID --request UUID
-baton-v12-stack manager mark-done --instance I --job JOB_UUID --request UUID --reason "Successful owner disposition"
+baton-v12-stack job prerequisite add B --instance I --requires A --request UUID
+baton-v12-stack job prerequisites B --instance I
+baton-v12-stack job dependents A --instance I
+baton-v12-stack job prerequisite remove B --instance I --edge EDGE_UUID --request UUID
+baton-v12-stack job mark-done A --instance I --request UUID --reason "Successful owner disposition"
 ```
 
-Add edges before nominating B with `manager start-work`. Every remaining
+Add edges before nominating B with `job schedule B`. Every remaining
 prerequisite must have a selected, fully admitted Run with canonical successful
 DONE. Accepted review, manual closure, cancellation, archive and failure alone
 are insufficient. A blocked nominated Run consumes no worker allocation. The
@@ -2513,8 +2528,8 @@ or reviewer rerun is needed. Missing or ambiguous evidence, live attempts,
 `blocked-on-intake` or failed cleanup, and unsettled other episodes still refuse.
 This records only the owner's successful Run disposition; it does not change the
 attempt's failure, cleanup axis, retained custody or independent review evidence.
-Use the existing `manager mark-done --instance I --job JOB_UUID --request UUID
---reason "Owner disposition"` with a retained UUIDv4 request; exact retries return
+Use the existing `job mark-done J --instance I --request UUID
+--reason "Owner disposition"` (J: the Run's Job) with a retained UUIDv4 request; exact retries return
 the original receipt.
 
 
@@ -2634,7 +2649,7 @@ and request file, selecting `baton.v12.job-template.design-code/2`, installed
 Codex design/implementation profiles and an independent Claude review profile:
 
 ```sh
-<installed-command> manager create <ordinary-instance-and-task-operands> \
+<installed-command> job create --schedule <ordinary-instance-and-task-operands> \
   --template baton.v12.job-template.design-code/2 \
   --design-profile CODEX_DESIGN_PROFILE \
   --implementation-profile CODEX_IMPLEMENTATION_PROFILE \
@@ -2775,7 +2790,7 @@ Under a separately selected installation/qualification, run the read-only
 preflight as the actual manager UID with its normal Docker context:
 
 ```sh
-<distro>/baton-v12-stack writer-preflight --configuration /absolute/writer-trust.json
+<distro>/baton-v12-stack admin writer-preflight --configuration /absolute/writer-trust.json
 ```
 
 From source, use the prepared interpreter with `-m tools.stack_command` in place

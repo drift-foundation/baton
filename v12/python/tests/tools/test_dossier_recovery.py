@@ -62,9 +62,16 @@ class Fixture(unittest.TestCase):
         return path
 
     def record(self, *operands):
+        # 01L S6a: the recovery verbs moved from `record` to `admin`;
+        # S6b: the others are `job record VERB J`.
+        from tools import cli_renames
         out, err = io.StringIO(), io.StringIO()
+        if operands and operands[0] in ("recovery-manifest", "recovery-check"):
+            argv = ["admin", *operands]
+        else:
+            argv = cli_renames.match(["record", *operands])[1]
         with redirect_stdout(out), redirect_stderr(err):
-            code = stack_command.main(["record", *operands])
+            code = stack_command.cli(argv)
         return code, out.getvalue(), err.getvalue()
 
 

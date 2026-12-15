@@ -4369,6 +4369,11 @@ class ComposedOneJobCase(ServingCase):
     no network, no live model and no live credential.
     """
 
+    # The Run identity (not RUN: subclasses use RUN for other ids). A subclass
+    # that drives installed `job VERB J --run R`
+    # commands uses a real lowercase Run UUID (item_selector refuses others).
+    RUN_UUID = "job-a"
+
     def setUp(self):
         super().setUp()
         from tests.manager import test_claude_agent as adapter
@@ -4438,15 +4443,15 @@ class ComposedOneJobCase(ServingCase):
         self.config["input_manifest"] = manifest
         self.manifest = manifest
         self.submission = fixtures.submission(jobs=[fixtures.job(
-            "job-a", input_digest=job_input_identity(manifest),
+            self.RUN_UUID, input_digest=job_input_identity(manifest),
             policy_digest=fixtures.POLICY_DIGEST,
             stages=[
                 fixtures.stage("implementation", self.work),
                 fixtures.stage("review", self.work,
-                               depends_on=[{"job_id": "job-a",
+                               depends_on=[{"job_id": self.RUN_UUID,
                                             "kind": "implementation"}]),
                 fixtures.stage("integration", self.work,
-                               depends_on=[{"job_id": "job-a",
+                               depends_on=[{"job_id": self.RUN_UUID,
                                             "kind": "review"}])])])
 
     # -- real version control, composed environment -------------------------

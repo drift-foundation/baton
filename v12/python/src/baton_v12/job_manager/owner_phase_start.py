@@ -234,7 +234,7 @@ def admit(store, custody, authority, selection):
             or prepared is None or prepared['state'] != 'committed' or routed is None):
         refuse('Start has no exact committed selection, custody preparation and Authority routing')
     from ..worker_manager import implementation_recovery
-    recovered = implementation_recovery.of_operation(custody, operation)
+    recovered = implementation_recovery.of_operation(custody, operation, selection=selection)
 
     from . import manual_direction
     adoption = None

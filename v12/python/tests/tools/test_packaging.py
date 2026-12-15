@@ -108,6 +108,24 @@ class TheSpecCarriesEveryPackagedResource(unittest.TestCase):
         self.assertIn('(INSTRUCTIONS, os.path.join("baton_v12", "provider_policy"))', spec)
 
 
+class EveryRenamedVerbAnswersFromTheBundle(Fixture):
+    """01L S6: the rename table resolves its owning modules by name, which a
+    frozen build cannot see; packaging/stack.spec bundles them. Every new
+    spelling's help must therefore answer from the BUILT bundle."""
+
+    def test_every_new_spelling_prints_its_help(self):
+        from tools import cli_renames
+        spellings = sorted({row.new for row in cli_renames.RENAMES} | {("run", "close")})
+        self.assertTrue(spellings)
+        for words in spellings:
+            with self.subTest(spelling=" ".join(words)):
+                done = self.ran(*words, "--help")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("usage:", done.stdout)
+                for failure in ("ModuleNotFoundError", "No module named", "Traceback"):
+                    self.assertNotIn(failure, done.stdout + done.stderr)
+
+
 class WhatTheBundleSaysItIs(Fixture):
     def test_it_answers_for_itself_with_nothing_from_this_checkout(self):
         done = self.ran("identity")

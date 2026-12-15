@@ -371,7 +371,7 @@ def withdrawal_inventory(store, *, selection, attempt_ids):
     from ..contracts import digest
     from . import implementation_recovery
     adoption = store.operation_record(implementation_recovery.REVIEW_KIND + ':' + selection['operation_id'])
-    if implementation_recovery.of_operation(store, selection['operation_id']) is not None:
+    if implementation_recovery.of_operation(store, selection['operation_id'], selection=selection) is not None:
         refuse('withdrawal held: retained implementation successor input requires custody settlement')
     adopted_checkpoint = None
     if adoption is not None:

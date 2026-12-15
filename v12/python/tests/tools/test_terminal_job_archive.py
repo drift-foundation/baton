@@ -4,6 +4,7 @@ The installer fixture supplies an inert runtime; no provider or engine runs.
 Capture, nomination and mark-done are the real owner operations.
 """
 import io
+import unittest
 import json
 from pathlib import Path
 from uuid import uuid4
@@ -129,8 +130,8 @@ class ArchiveWork(JobArchiveCase):
         self.start()
         said = self.refused("archive-work", self.display(1), "archive-open")
         self.assertIn("no terminal outcome", said)
-        self.assertIn("manager mark-done", said)
-        self.assertIn("disposition close", said)
+        self.assertIn("baton-v12-stack job mark-done " + self.display(1) + " --run " + self.job, said)
+        self.assertIn("baton-v12-stack job close " + self.display(1), said)
         self.assertIn("archive-work", said)
         store, _ = self.rows()
         self.assertIsNone(store.operation_record("archive-open"))
@@ -141,7 +142,8 @@ class ArchiveWork(JobArchiveCase):
         self.close_work(1, outcome="non-satisfying")
         said = self.refused("archive-work", self.display(1), "archive-unfinished")
         self.assertIn("Run " + self.job + " has not ended", said)
-        self.assertIn("manager cancel-job --instance INSTANCE --job " + self.job, said)
+        self.assertIn("baton-v12-stack job cancel " + self.display(1) + " --run " + self.job + " --instance INSTANCE", said)
+        self.assertIn("baton-v12-stack job cancel-status " + self.display(1) + " --run " + self.job, said)
         store, _ = self.rows()
         self.assertIsNone(store.operation_record("archive-unfinished"))
         self.assertFalse(self.row(self.read(), self.job)["archived"])
@@ -212,16 +214,16 @@ class NoRunLevelArchive(JobArchiveCase):
 
 
 class LegacyRunArchiveMigration(JobArchiveCase):
-    def test_legacy_run_receipts_keep_their_job_hidden_until_restored(self):
+    def test_legacy_run_receipts_do_not_archive_their_job(self):
         job = self.done_run()
         store, _ = self.rows()
         legacy_archive(store, self.job, "legacy-archive")
         doc = self.read()
-        self.assertTrue(self.row(doc, self.job)["archived"])
-        self.assertTrue(self.work_row(doc, 1).get("archived"))  # the Job is hidden with its Run, nothing reappears
-        self.assertEqual(self.work_row(doc, 1)["archive_receipt"]["migrated_from"][0]["operation_id"], "legacy-archive")
-        self.assertNotIn(self.job, self.ids(doc, "visible"))
-        self.assertIn(self.job, self.ids(doc, "archived"))
+        self.assertFalse(self.row(doc, self.job)["archived"])
+        self.assertFalse(self.work_row(doc, 1).get("archived"))
+        self.assertIsNone(self.work_row(doc, 1).get("archive_receipt"))
+        self.assertIn(self.job, self.ids(doc, "visible"))
+        self.assertNotIn(self.job, self.ids(doc, "archived"))
         # The Job-level decision wins over the legacy one, which stays untouched.
         self.cli("restore-work", job, "restore-b")
         doc = self.read()
@@ -238,6 +240,221 @@ class LegacyRunArchiveMigration(JobArchiveCase):
         self.assertFalse(self.row(doc, self.job)["archived"])
         self.assertFalse(self.work_row(doc, 1).get("archived"))
         self.assertIn(self.job, self.ids(doc, "visible"))
+
+
+class AuthorityArchive(JobArchiveCase):
+    def change(self, index, operation='archive', archived=True):
+        from baton_v12.worker_manager import ControlStore
+        from baton_v12.job_manager.reading import _ReadOnly
+        store, _ = self.rows()
+        with Authority.open(self.owned['authority_store']) as authority, ControlStore.open_readonly(self.owned['control_store'], incarnation='archive', clock=lambda: NOW) as control:
+            return authority.change_job_archive(self.owner, work=self.display(index), archived=archived,
+                operation_id=operation, store=store, operations=_ReadOnly(control), control=control)
+
+    def test_zero_run_archive_restore_and_restart_keep_closure(self):
+        self.close_work(0)
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            before = authority.project_work(self.captures[0]['work_id'])
+        receipt = self.change(0)
+        self.assertEqual(receipt, self.change(0))
+        key = (self.owned['authority_uuid'], self.captures[0]['work_id'])
+        self.assertNotIn(key, self.ids(self.read(), 'visible'))
+        self.assertIn(key, self.ids(self.read(), 'archived'))
+        self.assertIn(key, self.ids(self.read(), 'all'))
+        restored = self.change(0, 'restore', False)
+        self.assertEqual(restored, self.change(0, 'restore', False))
+        self.assertEqual(receipt, self.change(0))
+        self.assertIn(key, self.ids(self.read(), 'visible'))
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            self.assertEqual(before, authority.project_work(self.captures[0]['work_id']))
+            self.assertEqual(authority.job_archive(self.display(0)), restored)
+        from baton_v12.authority import Refusal
+        with self.assertRaisesRegex(Refusal, 'different operands'):
+            self.change(0, 'archive', False)
+
+    def test_crash_after_authority_commit_heals_mirror_without_reordering(self):
+        from unittest import mock
+        self.close_work(0)
+        with mock.patch.object(job_archive, '_mirror', side_effect=RuntimeError('crash cut')):
+            with self.assertRaisesRegex(RuntimeError, 'crash cut'):
+                self.change(0)
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            receipt = authority.job_archive(self.display(0))
+        self.assertTrue(receipt['archived'])
+        self.assertEqual(receipt, self.change(0))
+        self.assertTrue(self.work_row(self.read(), 0)['archived'])
+        # Another unmirrored archive is replayed only AFTER restore committed.
+        with mock.patch.object(job_archive, '_mirror', side_effect=RuntimeError('crash cut')):
+            with self.assertRaises(RuntimeError):
+                self.change(0, 'archive-later')
+        self.change(0, 'restore', False)
+        self.change(0, 'archive-later')
+        self.assertFalse(self.work_row(self.read(), 0)['archived'])
+
+    def test_closed_ended_run_preserves_every_existing_receipt(self):
+        self.done_run()
+        self.close_work(1, 'non-satisfying')
+        store, _ = self.rows()
+        before = list(store._connection.execute('SELECT * FROM operations ORDER BY rowid'))
+        receipt = self.change(1)
+        self.assertEqual(receipt['runs'], [self.job])
+        self.assertNotIn(self.job, self.ids(self.read(), 'visible'))
+        self.assertIn(self.job, self.ids(self.read(), 'archived'))
+        self.change(1, 'restore', False)
+        self.assertEqual([tuple(row) for row in before], [tuple(row) for row in store._connection.execute('SELECT * FROM operations ORDER BY rowid').fetchall()[:len(before)]])
+
+    def test_open_and_unfinished_jobs_refuse_with_resolving_commands(self):
+        from baton_v12.authority import Refusal
+        with self.assertRaisesRegex(Refusal, 'baton-v12-stack job close .* before `baton-v12-stack manager archive-work'):
+            self.change(0)
+        self.start()
+        self.close_work(1, 'non-satisfying')
+        with self.assertRaisesRegex(ContractRefusal, 'job cancel .* --run ' + self.job):
+            self.change(1)
+
+    def test_owner_start_and_resource_obligations_cannot_hide_behind_done(self):
+        from unittest import mock
+        from baton_v12.job_manager import admission_drain, ending, owner_phase_start
+        from baton_v12.worker_manager import attempts
+        self.done_run()
+        self.close_work(1, 'non-satisfying')
+        with mock.patch.object(owner_phase_start, 'pending', return_value=[{'operation_id': 'start'}]):
+            with self.assertRaisesRegex(ContractRefusal, 'withdraw-start'):
+                self.change(1)
+        with mock.patch.object(admission_drain, 'pending_effects', return_value=[dict(job_id=self.job, operation_id='launch')]):
+            with self.assertRaisesRegex(ContractRefusal, 'launch.*serving scheduler must finish it .*status --instance INSTANCE'):
+                self.change(1)
+        with mock.patch.object(ending, 'pending_endings', return_value=[dict(job_id=self.job, attempt_id='ending', stage_id='old-stage', episode=1)]):
+            with self.assertRaisesRegex(ContractRefusal, 'unfinished ending.*serving scheduler must finish it'):
+                self.change(1)
+        record = dict(attempt_id='runtime', token=None, runtime=dict(assignment=dict(work_ref=dict(authority_uuid=self.owned['authority_uuid'], work_id=self.captures[1]['work_id'])), execution_runtime='unknown', cleanup='pending', runtime_id='runtime'))
+        from baton_v12.job_manager import scheduler
+        stage = submission.stages_of(self.rows()[0], self.job)[0]['stage_id']
+        # The attempt's own Run (from its allocation), never the Job, is the
+        # settlement selector.
+        with mock.patch.object(attempts, 'runtime_recovery_inventory', return_value=[record]), \
+                mock.patch.object(scheduler, 'allocation_of', return_value=dict(stage_id=stage)):
+            with self.assertRaisesRegex(ContractRefusal, 'live or uncertain runtime.*manager settlement-preview --instance INSTANCE --job '
+                                        + self.job + ' --attempt runtime'):
+                self.change(1)
+        with mock.patch.object(attempts, 'runtime_recovery_inventory', return_value=[record]):
+            with self.assertRaisesRegex(ContractRefusal, 'live or uncertain runtime.*serving scheduler must finish it'):
+                self.change(1)
+
+
+    def test_pending_integration_refuses_even_with_a_terminal_run(self):
+        from unittest import mock
+        from baton_v12.worker_manager import ControlStore
+        from baton_v12.job_manager import scheduler
+        self.done_run()
+        self.close_work(1, 'non-satisfying')
+        store, _ = self.rows()
+        stage = dict(submission.stages_of(store, self.job)[0], kind='integration')
+        # Deterministic integration-owner observation; no target or engine I/O.
+        with ControlStore.open_readonly(self.owned['control_store'], incarnation='integration-check', clock=lambda: NOW) as control:
+            with mock.patch.object(submission, 'stages_of', return_value=[stage]), mock.patch.object(scheduler, 'allocation_of', return_value={'allocation_state': 'released'}):
+                with self.assertRaisesRegex(ContractRefusal, 'pending or uncertain integration.*serving scheduler must finish it'):
+                    job_archive._archive_safety(store, control, self.captures[1]['work_id'], [{'job_id': self.job}], lambda attempt: {'committed': False})
+                job_archive._archive_safety(store, control, self.captures[1]['work_id'], [{'job_id': self.job}], lambda attempt: {'committed': True})
+
+
+class RefusalCommandsParse(unittest.TestCase):
+    """Release 31 review: every command an archive refusal names is an
+    installed spelling that the release router parses with those operands."""
+
+    MODULES = ('baton_v12.job_manager.job_archive', 'baton_v12.authority.job_archive')
+    SAMPLE = dict(job='0AB', run='20000000-0000-4000-8000-000000000009', attempt='30000000-0000-4000-8000-000000000001', outcome='cancelled')
+
+    def parses(self, command):
+        import contextlib, shlex
+        from tools import cli_renames, job_command, stack_command
+        argv = shlex.split(command.replace('INSTANCE', '/missing/i.json').replace('NEW_UUID', str(uuid4())))
+        self.assertEqual(argv[0], 'baton-v12-stack')
+        argv = argv[1:]
+        self.assertIsNone(cli_renames.refusal(argv), command)
+        self.assertIn(argv[0], stack_command.COMMANDS, command)
+        if argv[0] == 'job':
+            row = max((row for row in cli_renames.RENAMES if tuple(argv[:len(row.new)]) == row.new), key=lambda row: len(row.new))
+            parser = job_command.owning_parser(row)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    parser.parse_args(argv[len(row.new):])
+                except SystemExit as stopped:
+                    self.assertEqual((stopped.code, '--help' in argv), (0, True), command)
+            return
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = stack_command.cli(argv)
+        # Parsed in full, then refused only for the missing instance.
+        self.assertNotEqual(code, 0)
+        self.assertIn('there is no instance at /missing/i.json', err.getvalue(), command)
+
+    def test_every_named_command_parses_through_the_release_router(self):
+        import importlib
+        for name in self.MODULES:
+            module = importlib.import_module(name)
+            for key, template in module.STEPS.items():
+                with self.subTest(module=name, step=key):
+                    self.parses(template.format(**self.SAMPLE))
+
+    def test_refusals_name_commands_only_through_steps(self):
+        import ast, importlib, re
+        for name in self.MODULES:
+            source = Path(importlib.import_module(name).__file__).read_text()
+            tree = ast.parse(source)
+            steps = next(node for node in tree.body if isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', None) == 'STEPS')
+            inside = {id(node) for node in ast.walk(steps)}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in inside:
+                    with self.subTest(module=name, text=node.value[:60]):
+                        self.assertIsNone(re.search(r'`(baton-v12-stack|manager|job|disposition|status)\b', node.value))
+
+
+class MultiRunArchive(unittest.TestCase):
+    def setUp(self):
+        from tests.job_manager import test_run_replacement
+        from baton_v12.worker_manager import ControlStore
+        self.case = test_run_replacement.Replacement('runTest')
+        self.addCleanup(self.case.doCleanups)
+        self.case.setUp()
+        self.store, self.authority = self.case.store, self.case.authority
+        self.control = ControlStore.open_readonly(self.case.fixture.owned['control_store'], incarnation='archive', clock=lambda: NOW)
+        self.addCleanup(self.control.close)
+        self.binding = self.case.accept(self.case.operands(retained=None))
+
+    def close(self):
+        self.authority.session('baton.slaw').close(dict(work_id=self.case.work, operation_id='close', outcome='non-satisfying', rationale='Ended'))
+
+    def change(self, operation='archive', archived=True):
+        from baton_v12.job_manager.reading import _ReadOnly
+        return self.authority.change_job_archive(self.case.owner, work=self.case.work, archived=archived,
+            operation_id=operation, store=self.store, operations=_ReadOnly(self.control), control=self.control)
+
+    def test_closed_pending_replacement_refuses_then_names_withdrawal(self):
+        self.close()
+        with self.assertRaisesRegex(ContractRefusal, 'pending replacement.*withdraw-replacement'):
+            self.change()
+        self.assertIsNone(self.authority.job_archive(self.case.work))
+
+    def test_closed_superseded_and_done_runs_archive_and_restore_together(self):
+        from baton_v12.job_manager import scheduler
+        self.assertEqual(scheduler.resume_replacements(self.store, self.authority, self.control)[0]['holds'], [])
+        actor = {key: getattr(self.case.owner, key) for key in ('authority_uuid', 'participant', 'principal', 'uid')}
+        successful_done.mark(self.store, self.authority, self.control, self.binding['job_id'], operation_id=str(uuid4()), reason='Owner confirms success', actor=actor)
+        self.close()
+        before = self.authority.job_runs(self.case.work)
+        receipt = self.change()
+        self.assertEqual(receipt['runs'], sorted([self.case.prior, self.binding['job_id']]))
+        from baton_v12.job_manager import projection
+        from baton_v12.job_manager.reading import _ReadOnly
+        document = projection.status(self.store, _ReadOnly(self.control), observed_at=NOW)
+        self.assertEqual({row['job_id'] for row in job_archive.select(document, 'archived')['jobs']}, set(receipt['runs']))
+        self.assertEqual(job_archive.select(document, 'visible')['jobs'], [])
+        self.assertEqual(len(job_archive.select(document, 'all')['jobs']), 2)
+        self.change('restore', False)
+        self.assertEqual(before, self.authority.job_runs(self.case.work))
+        self.assertEqual(receipt, self.change())
+        self.assertFalse(job_archive.states(self.store)[self.case.work]['archived'])
 
 
 del JobArchiveCase

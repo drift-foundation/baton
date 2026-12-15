@@ -5,6 +5,9 @@ Checkpoint publication remains with review_cycles; this owner grants no verdict.
 """
 import json
 import os
+import shlex
+from functools import wraps
+from uuid import NAMESPACE_URL, uuid5
 
 from ..contracts import ContractRefusal, digest, digest_of_bytes
 from ..records import read_rows
@@ -19,12 +22,75 @@ def refuse(message):
     raise ContractRefusal('refused', 'precondition', message)
 
 
-def of_operation(store, operation):
+# 01L S6a: the installed spellings. `job cancel` and `job cancel-status` take
+# the Job J and the exact Run as `--run R`; `manager replace-run` keeps its
+# name. This package cannot import `tools.cli_renames`, so the words are fixed
+# here and tests/tools/test_owner_phase_start.py proves they are what that
+# table derives from the old spellings (a later rename fails that test).
+STACK = 'baton-v12-stack'
+CANCEL = ('job', 'cancel')
+CANCEL_STATUS = ('job', 'cancel-status')
+REPLACE = ('manager', 'replace-run')
+CANCEL_REASON = 'Abandon blocked implementation recovery'
+REPLACE_REASON = 'Replace blocked implementation recovery'
+
+
+def _recovery_commands(record, instance):
+    """(cancel, cancel-status, replace) argv for this binding, without the stack word."""
+    work, run = record['work_id'], record['job_id']
+    request = str(uuid5(NAMESPACE_URL, 'baton:failed-input-replacement:' + run))
+    # `--run R`: J alone is J's CURRENT Run, which after a replacement or
+    # beside an open host Run is not the Run this record names.
+    return ([*CANCEL, work, '--run', run, '--instance', instance, '--reason', CANCEL_REASON],
+            [*CANCEL_STATUS, work, '--run', run, '--instance', instance],
+            [*REPLACE, '--instance', instance, '--job', work, '--expect-run', run,
+             '--request-id', request, '--reason', REPLACE_REASON])
+
+
+def next_action(record, *, instance=None):
+    """Name the retained Run, never a guessed successor or a new Start.
+
+    The custody store has no installed-instance selector. Installed callers
+    supply it; library diagnostics explicitly leave that one deployment operand
+    to the caller. All Run, Work and request operands come from this binding.
+    """
+    placeholder = '<instance>'
+    cancel, status, replace = (shlex.join([STACK, *one]).replace(shlex.quote(placeholder), placeholder)
+                               for one in _recovery_commands(record, placeholder if instance is None else str(instance)))
+    return (f"; if Run {record['job_id']} of Job {record['work_id']} is not already cancelled, end it with `{cancel}`; "
+            f"the serving manager must finish shutdown (check `{status}`), then request a fresh Run with `{replace}`. "
+            "Cancellation preserves retained evidence; it does not accept the failed candidate")
+
+
+class RecoveryRefusal(ContractRefusal):
+    """A refusal whose installed caller can supply its deployment selector."""
+    def __init__(self, category, code, reason, record, *, instance=None):
+        super().__init__(category, code, reason + next_action(record, instance=instance))
+        self.reason = reason
+        self.record = record
+
+    def at_instance(self, instance):
+        # `instance` is the installed selector path, the same declared operand
+        # `next_action` takes (tests/manager/test_dependencies.py OPERANDS).
+        return RecoveryRefusal(self.category, self.code, self.reason, self.record, instance=instance)
+
+
+def _actionable_prepare(function):
+    @wraps(function)
+    def wrapped(store, *, selection, **kwargs):
+        try:
+            return function(store, selection=selection, **kwargs)
+        except ContractRefusal as error:
+            raise RecoveryRefusal(error.category, error.code, error.message, selection) from error
+    return wrapped
+
+
+def of_operation(store, operation, *, selection):
     row = store.operation_record(KIND + ':' + operation)
     if row is None:
         return None
     if row['kind'] != KIND or row['state'] != 'committed':
-        refuse('implementation input has no committed custody binding')
+        raise RecoveryRefusal('refused', 'precondition', 'implementation input has no committed custody binding for Start ' + operation, selection)
     return store.replay(row['operation_id'], row['signature'], kind=KIND)[1]
 
 
@@ -40,7 +106,7 @@ def current(store, line):
 def writer_input(store, line, attempt_id):
     record = current(store, line)
     if record is not None and record['attempt_id'] != attempt_id:
-        refuse('recovered implementation input belongs to another successor')
+        raise RecoveryRefusal('refused', 'precondition', f"recovered implementation input belongs to another successor: attempt {record['attempt_id']} on Run {record['job_id']}; requested attempt {attempt_id} cannot consume it", record)
     return record
 
 
@@ -69,6 +135,7 @@ def protocol_residue(store, adapter, original, manifest):
     return residue
 
 
+@_actionable_prepare
 def prepare(store, *, selection, failure, authorization, profile, adapter, retention_policy_digest):
     original = failure['attempt_id']
     review = selection['stage_kind'] == 'review' and (selection.get('candidate') or {}).get('correction', False) is None

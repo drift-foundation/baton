@@ -76,7 +76,7 @@ SOURCE_DIAGNOSTIC_SCHEMA = "baton.v12.attempt-failure-cause/1"
 # THE SUPPORTED RETAINED-OUTPUT READ, and the one operand it needs that this
 # report cannot supply. `<launch-home>` is a DEPLOYMENT fact; resolving it
 # would make this a reader that can be pointed at a store.
-LOCATOR_COMMAND = ("baton-v12-stack logs --logs <launch-home>/logs "
+LOCATOR_COMMAND = ("baton-v12-stack attempt logs --logs <launch-home>/logs "
                    "--attempt <attempt-id> locators")
 LOCATOR_OPERAND = "<launch-home>"
 LOCATOR_WHY = ("the delivery root is a deployment fact and this report "
@@ -882,7 +882,7 @@ def report(document):
             # bundle that predates the command will not find the subcommand,
             # and that is a deployment step rather than a defect here.
             "deployment_obligation":
-                "tools/stack_command.COMMANDS serves 'attempt-diagnostics' in "
+                "tools/stack_command.COMMANDS serves 'attempt diagnostics' in "
                 "source; an installed bundle must be rebuilt before the "
                 "deployed command carries it, and this report rebuilds "
                 "nothing",
@@ -914,21 +914,22 @@ def report(document):
             "rows": rows_of(document)}
 
 
-def main(argv=None, *, stream=sys.stdout):
-    """`baton-v12-stack attempt-diagnostics <status.json>` -- and nothing else.
+def main(argv=None, *, stream=None, prog="baton-v12-stack attempt diagnostics"):
+    """`baton-v12-stack attempt diagnostics <status.json>` -- and nothing else.
 
     One positional operand, read as a file. No store path, no instance name
     and no engine operand, because accepting one would make this a reader that
     can be pointed at something other than a document.
     """
+    stream = sys.stdout if stream is None else stream
     operands = list(sys.argv[1:] if argv is None else argv)
     if operands in (["--help"], ["-h"]):
-        print("usage: baton-v12-stack attempt-diagnostics <status-document.json>\n\nReport attempt diagnostics from one retained status document; no stores or services are opened.", file=stream)
+        print("usage: " + prog + " <status-document.json>\n\nReport attempt diagnostics from one retained status document; no stores or services are opened.", file=stream)
         return 0
     if len(operands) != 1:
         if command_errors.active():
-            raise command_errors.CommandRefusal("expected attempt-diagnostics <status-document.json>")
-        print("usage: attempt-diagnostics <status-document.json>; this report "
+            raise command_errors.CommandRefusal("expected " + prog + " <status-document.json>")
+        print("usage: " + prog + " <status-document.json>; this report "
               "is a pure projection over one status document and takes no "
               "store, instance or engine operand", file=sys.stderr)
         return 2

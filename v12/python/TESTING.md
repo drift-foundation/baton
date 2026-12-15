@@ -1303,3 +1303,23 @@ collections), independently of the help descriptions. It checks purpose lines,
 nested verbs, accepted leaf operands and both option-selected Start/create
 forms. A deliberately undocumented dispatch entry proves the guard fails.
 The installed source entry is exercised without building a distribution.
+
+### Failed implementation recovery refusal exits (03C)
+
+`sh v12/python/verify-03C.sh` uses plain worker `python3 -B` and at most four
+runner workers. It selects six individual IDs in the existing
+`tests.tools.test_owner_phase_start` module (`tools-pure`), including the changed
+regression and new pending-Start cancellation case. No whole slow class, group,
+scans, live engine/provider, prepared interpreter or frozen build is selected.
+The gate covers the touched tests and focused retry/replay regressions on the
+final candidate only; reuse its evidence rather than rerunning those IDs.
+
+Real stores and cancellation owners prove that a stale input binding names its
+bound successor attempt and Run, refuses foreign consumption, and retains its
+evidence. Installed Start diagnostics supply the exact instance selector; the
+tests execute the named cancel-job and cancel-status commands and observe complete
+shutdown and no pending Start. Engine/provider I/O is deterministic simulation.
+Other failed-input custody refusals retain their category/code and gain the same
+cancel/shutdown/replace guidance. Existing rejection expectations are preserved.
+Set `BATON_03C_SUMMARY` to an external JSON path to retain accounting, environment,
+duration and before/after source identities; keep the console log beside them.

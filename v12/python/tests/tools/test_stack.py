@@ -243,8 +243,7 @@ class Lifecycle(Fixture):
         # `-m` means nothing to it, so the dispatch goes through
         # `stack_command`, whose argv is the same program either way.
         self.assertIn("tools.stack_command", manager)
-        self.assertIn("manager", manager)
-        self.assertIn("serve", manager)
+        self.assertEqual(manager[manager.index("tools.stack_command") + 1:][:2], ["scheduler", "serve"])
         self.assertIn("tools.stage_execution:factory", manager)
         self.assertIn(self.environ["BATON_V12_JOB_STORE"], manager)
         # AND NO JOB IS SUBMITTED BY STARTING.

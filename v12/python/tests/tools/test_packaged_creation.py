@@ -148,11 +148,11 @@ class PackagedCreationCase(connected.ConnectedCreationCase):
 
     def packaged_argv(self, task=None, statement=None, *extra):
         """The operator's ordinary operands. NO DIGEST IS AMONG THEM."""
-        return ["manager",
+        # 01L S6b: `manager create` is installed as `job create --schedule`.
+        return ["job", "create", "--schedule",
                 "--store", self.owned["job_store"],
                 "--incarnation", "cli-1",
                 "--authority-uuid", self.owned["authority_uuid"],
-                "create",
                 "--instance", self.state,
                 "--control", self.owned["control_store"],
                 "--authority", self.owned["authority_store"],

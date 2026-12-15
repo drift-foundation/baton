@@ -50,7 +50,7 @@ def availability(document):
     return 'Jobs observed ' + str(envelope.get('observed_at', 'unknown'))
 
 
-PARKED_HINT = 'Run cancelled; Job open: resume with `manager replace-run --job <job> --expect-run <run>` (or `start-work`), or close it with `baton-v12-stack disposition close`'
+PARKED_HINT = 'Run cancelled; Job open: resume with `manager replace-run --job <job> --expect-run <run>` (or `job schedule <job>`), or close it with `baton-v12-stack job close <job>`'
 
 
 def run_cancelled(run):

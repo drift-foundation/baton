@@ -258,7 +258,7 @@ class FollowDRAINSBeforeItDecidesAnything(OperatorCase):
             else:
                 self.declared("provider.stderr", "finished")
 
-        self.assertIn("logs", stack_command.COMMANDS)
+        self.assertIn("attempt", stack_command.COMMANDS)    # 01L S6a: `attempt logs`
         code, got, note = self.driven("provider.stderr", then)
         self.assertEqual(code, 0)
         self.assertEqual(got, "first\nsecond\n")

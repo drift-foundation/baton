@@ -914,7 +914,7 @@ class DecisionCommandAdmission(unittest.TestCase):
         self.assertEqual(job_observation.job_view(document, run)['headline'], 'READY FOR INTEGRATION')
         if category == 'cleanup':
             from baton_v12.job_manager import successful_done
-            self.command('manager mark-done --instance <instance> --job job-a --request <uuid> --reason <text>')
+            self.command('job mark-done ' + job_observation.run_work_id(run) + ' --instance <instance> --request <uuid> --reason <text>')
             self.assertEqual(successful_done.receipt_of(self.case.job, self.case.JOB_ID)['kind'], 'owner-marked')
             document = job_status.read(instance.settings(instance.read(self.case.places['instance'])))
             run = next(one for one in document['jobs'] if one['job_id'] == self.case.JOB_ID)
@@ -1043,7 +1043,7 @@ class DecisionCommandAdmission(unittest.TestCase):
         [action] = row['next_actions']
         resume, cancel = action['command'].split('; ')
         self.assertTrue(resume.startswith('manager start-phase '), row)
-        self.assertTrue(cancel.startswith('manager cancel-job '), row)
+        self.assertTrue(cancel.startswith('job cancel '), row)  # 01L S6b: the Job verb, run as shown below
         self.assertIn('preparation failure', json.dumps(row['causes']))
         self.command(cancel.replace('<reason>', '<text>'))
 

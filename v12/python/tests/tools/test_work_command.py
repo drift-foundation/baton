@@ -140,11 +140,12 @@ class TheCommandIsBundledAndItsVocabularyIsItsOwn(WorkCommandCase):
     they are not somebody else's label verbs."""
 
     def test_the_installed_command_serves_work(self):
-        self.assertIn("work", stack_command.COMMANDS)
+        """01L S6b: the label verbs are `job` verbs over the same owning parser."""
+        self.assertNotIn("work", stack_command.COMMANDS)
         with mock.patch.object(work_command, "main",
                                lambda operands: ("reached", operands)):
-            self.assertEqual(stack_command.COMMANDS["work"](["labels"]),
-                             ("reached", ["labels"]))
+            self.assertEqual(stack_command.COMMANDS["job"](["list", "--label", "a"]),
+                             ("reached", ["list", "--label", "a"]))
 
     def test_the_existing_subcommands_are_untouched_and_work_is_additive(self):
         """The original commands remain beside the explicitly added public tools."""
@@ -152,7 +153,13 @@ class TheCommandIsBundledAndItsVocabularyIsItsOwn(WorkCommandCase):
         # W386447 added `upgrade-runtime`, the owner-run in-place runtime upgrade.
         # Project catalog, writer preflight and store conversion commands are public too.
         # 02V adds online snapshots and forward-only upgrade orchestration.
-        self.assertEqual(set(stack_command.COMMANDS) - {"work", "tui", "upgrade-runtime", "snapshot", "upgrade", "catalog", "writer-preflight", "authority-store", "job-store"}, BEFORE)
+        # 01L S6a moved `logs` and `attempt-diagnostics` under `attempt`, and the
+        # store conversions and writer preflight under `admin`; the new nouns
+        # are the only additions.
+        # 01L S6b moved `record` and `disposition` (and `work` itself) to `job`.
+        self.assertEqual(set(stack_command.COMMANDS) - {"tui", "upgrade-runtime", "snapshot", "upgrade", "catalog",
+                                                        "scheduler", "instance", "admin", "attempt", "job", "run"},
+                         BEFORE - {"logs", "attempt-diagnostics", "record", "disposition"})
 
     def test_the_four_verbs_are_the_whole_surface(self):
         self.assertEqual(sorted(work_command.VERBS),
@@ -800,6 +807,97 @@ class TheStoreSelectionIsCompared(WorkCommandCase):
                     with self.assertRaises(SystemExit):
                         work_command.main([verb] + rest)
                 self.assertIn("--authority-store", err.getvalue())
+
+
+class JobAndRunSelectors(unittest.TestCase):
+    """01L S6a: the shared typed J/R selector over a real replaced Job.
+
+    The S2 replacement fixture supplies one Job with an activated first Run;
+    a real `run_replacement.replace_run` moves its selection to revision 2.
+    Nothing is mocked; every read goes through the Authority's own API."""
+
+    def setUp(self):
+        from tests.job_manager import test_run_replacement
+        self.case = test_run_replacement.Replacement("accept")
+        self.addCleanup(self.case.doCleanups)
+        self.case.setUp()
+        self.authority = self.case.authority
+        self.display = self.authority.work_display_id(self.case.work)
+
+    def refused(self, call, *needles):
+        from baton_v12.contracts import ContractRefusal
+        with self.assertRaises(ContractRefusal) as raised:
+            call()
+        for needle in needles:
+            self.assertIn(needle, raised.exception.message)
+        return raised.exception.message
+
+    def test_a_job_resolves_exactly_by_display_or_full_id_and_pins_its_selection(self):
+        from tools import item_selector
+        by_full = item_selector.job(self.authority, self.case.work)
+        by_display = item_selector.job(self.authority, self.display)
+        self.assertEqual(by_full, by_display)
+        self.assertEqual((by_full.work_id, by_full.revision, by_full.selected_run),
+                         (self.case.work, 1, self.case.prior))
+        self.assertEqual(item_selector.pinned_operands(by_full),
+                         {"work_id": self.case.work, "selection_revision": 1, "selected_run": self.case.prior})
+        # Names and prefixes are not identifiers; an unknown display ID refuses.
+        self.refused(lambda: item_selector.job(self.authority, "One item"), "is not a Job ID")
+        self.refused(lambda: item_selector.job(self.authority, "ZZZ"), "ZZZ", "List Jobs with")
+
+    def test_a_foreign_authority_job_is_refused(self):
+        from tools import item_selector
+        foreign = ("f" if self.authority.authority_uuid[0] != "f" else "e") * 8 + "-W1"
+        self.refused(lambda: item_selector.job(self.authority, foreign), "is not in this Authority", "another Authority's", "--instance")
+
+    def test_a_run_in_the_job_slot_and_a_job_in_the_run_slot_refuse_naming_the_right_one(self):
+        from tools import item_selector
+        self.refused(lambda: item_selector.job(self.authority, self.case.prior),
+                     "is a Run identity", "belongs to Job " + self.display, "retry with " + self.display)
+        self.refused(lambda: item_selector.run(self.display, authority=self.authority),
+                     "is a Job ID", "its selected Run is " + self.case.prior, "`baton-v12-stack job status " + self.display + " --instance <instance.json>`")
+        self.refused(lambda: item_selector.run(self.case.work), "is a Job ID")
+        self.assertEqual(item_selector.run(self.case.prior), self.case.prior)
+
+    def test_a_run_identity_is_checked_for_shape_existence_and_authority(self):
+        """Review 02G-a: R is a canonical UUID the Run store holds, of this Authority."""
+        import uuid as uuids
+        from baton_v12.authority import Authority as Fresh
+        from tools import item_selector
+        jobs = self.case.store
+        self.refused(lambda: item_selector.run("abc"), "is not a Run identity", "full lowercase UUID", "status --instance")
+        self.refused(lambda: item_selector.run(self.case.prior.upper()), "is not a Run identity")
+        self.refused(lambda: item_selector.run(self.case.prior[:8]), "is not a Run identity")
+        absent = str(uuids.uuid4())
+        self.refused(lambda: item_selector.run(absent, authority=self.authority, jobs=jobs),
+                     "no Run " + absent + " in this instance's Run store", "--instance")
+        self.refused(lambda: item_selector.run(absent, authority=self.authority),
+                     "no Job of this Authority", "--instance")
+        self.assertEqual(item_selector.run(self.case.prior, authority=self.authority, jobs=jobs), self.case.prior)
+        with tempfile.TemporaryDirectory() as place:
+            other = Fresh.create(os.path.join(place, "other.sqlite3"), authority_uuid=uuids.uuid4().hex)
+            self.addCleanup(other.dispose)
+            self.refused(lambda: item_selector.run(self.case.prior, authority=other, jobs=jobs),
+                         "belongs to a Job of another Authority", "--instance")
+
+    def test_a_replacement_after_the_pin_refuses_and_the_changed_pin_cannot_replay(self):
+        from tools import item_selector
+        pin = item_selector.job(self.authority, self.display)
+        self.assertEqual(item_selector.recheck(self.authority, pin), pin)
+        operands = self.case.operands()
+        self.case.accept(operands)
+        successor = operands["resolution"]["task"]["job_id"]
+        said = self.refused(lambda: item_selector.recheck(self.authority, pin),
+                            "selection changed after it was read", "revision 1", "revision 2", successor,
+                            "nothing was done", "new operation ID")
+        self.assertNotIn("Traceback", said)
+        fresh = item_selector.job(self.authority, self.display)
+        self.assertEqual((fresh.revision, fresh.selected_run), (2, successor))
+        self.assertEqual(item_selector.recheck(self.authority, fresh), fresh)
+        # An operation signed over the first pin cannot replay over the second.
+        self.assertNotEqual(item_selector.pinned_operands(pin), item_selector.pinned_operands(fresh))
+        # The original start receipt is unchanged by the replacement (data compatibility).
+        self.assertEqual(self.authority.job_runs(self.case.work)["first_selection"]["job_id"], self.case.prior)
 
 
 if __name__ == "__main__":                                  # pragma: no cover

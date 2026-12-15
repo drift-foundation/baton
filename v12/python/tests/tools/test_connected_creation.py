@@ -602,6 +602,24 @@ class TheInstallerInputIsOwnedOrRefused(ConnectedCreationCase):
 class TheConnectedCreation(ConnectedCreationCase):
     """The milestone: the real command, the real install, one Job."""
 
+    def test_the_installed_job_create_schedule_spelling_creates_the_same_job(self):
+        """01L S6b: `job create --schedule` (Run store triple after the verb,
+        as an operator types it) is the installed creation; `manager create`
+        is refused naming it, and nothing is created by the refusal."""
+        from tools import command_errors, stack_command
+        self.installed()
+        argv = self.argv()
+        verb = argv.index("create")
+        with self.assertRaisesRegex(command_errors.CommandRefusal, "is now `job create`; use `baton-v12-stack job create .*--schedule"):
+            stack_command.main(["manager", *argv])
+        said = io.StringIO()
+        with mock.patch("sys.stdout", said):
+            code = stack_command.main(["job", "create", "--schedule", *argv[:verb], *argv[verb + 1:]])
+        self.assertEqual(code, 0, said.getvalue())
+        held = json.loads(said.getvalue())
+        self.assertEqual(held["job_id"], fixture_job_id("job-cli-first"))
+        self.assertEqual(held["work_id"], self.job_work())
+
     def test_the_command_creates_binds_and_submits_one_job(self):
         self.installed()
         held = self.answered()

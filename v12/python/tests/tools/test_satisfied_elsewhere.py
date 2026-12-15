@@ -25,9 +25,23 @@ COMMIT = 'a' * 40
 
 
 def invoke(arguments):
+    # 01L S6b: installed as `job satisfied-elsewhere J` / `job decisions J`;
+    # `close` is the owning parser (`job close` composes it with the Run).
+    # A repeated --work is resolved as argparse did: the last one wins.
+    from tools import cli_renames, command_errors, disposition_command
+    arguments = list(arguments)
+    while arguments.count('--work') > 1:
+        at = arguments.index('--work')
+        del arguments[at:at + 2]
+    found = cli_renames.match(['disposition', *arguments])
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
-        code = stack_command.main(['disposition', *arguments])
+        try:
+            code = (disposition_command.main(arguments) if found[0].new == ('job', 'close')
+                    else stack_command.main(found[1]))
+        except command_errors.CommandRefusal as refusal:
+            command_errors.diagnostic('refused: ' + str(refusal))
+            code = 2
     return code, json.loads(out.getvalue()) if out.getvalue() else None, err.getvalue()
 
 
@@ -196,9 +210,8 @@ class SatisfiedElsewhere(unittest.TestCase):
 
     def test_help_documents_verb_and_required_evidence_without_store(self):
         output = io.StringIO()
-        with redirect_stdout(output), self.assertRaises(SystemExit) as stopped:
-            stack_command.main(['disposition', 'satisfied-elsewhere', '--help'])
-        self.assertEqual(stopped.exception.code, 0)
+        with redirect_stdout(output):
+            self.assertEqual(stack_command.main(['job', 'satisfied-elsewhere', '--help']), 0)
         for text in ('--evidence-kind', '--evidence-reference', '--rationale', 'main-commit', 'owner citation'):
             self.assertIn(text, output.getvalue())
 

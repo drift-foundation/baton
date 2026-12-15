@@ -15,12 +15,23 @@ from tools import instance, project_catalog
 COMMANDS = ("drain-admissions", "resume-admissions", "drain-status", "prepare-stop", "lossless-stop", "resume-execution", "close-worker", "reopen-worker", "retire-worker")
 
 
-def main(argv, *, stream=None, clock=None):
+def main(argv, *, stream=None, clock=None, prog=None, command=None):
+    """`command` fixes the verb when the CLI rename table serves it under a new
+    noun (`instance prepare-stop`, `pool close-worker`, 01L S6a); otherwise
+    the verb is the first operand (`manager drain-admissions`)."""
     from tools.job_manager import _utc_clock
     from tools.fresh_attempt_ports import InstanceOwnership, instance_identity, DeploymentBinding
-    parser = command_errors.ArgumentParser(prog="manager")
-    parser.add_argument("command", choices=COMMANDS)
-    parser.add_argument("worker_id", nargs="?")
+    parser = command_errors.ArgumentParser(prog=prog or "manager")
+    if command is None:
+        parser.add_argument("command", choices=COMMANDS)
+    else:
+        if command not in COMMANDS:
+            raise ValueError("no admission control verb named " + repr(command))
+        parser.set_defaults(command=command)
+    if command is None or command in ("close-worker", "reopen-worker", "retire-worker"):
+        parser.add_argument("worker_id", nargs="?")
+    else:
+        parser.set_defaults(worker_id=None)
     parser.add_argument("--instance", required=True)
     parser.add_argument("--operation-id")
     parser.add_argument("--reason")

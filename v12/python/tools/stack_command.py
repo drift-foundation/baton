@@ -33,7 +33,7 @@ COMMAND = "baton-v12-stack"
 # The children the supervisor starts. `manager` is `job_manager`, whose OWN
 # verb (`serve` or `status`) is one of its operands -- naming the subcommand
 # after one of those verbs would have made the other one read as a lie.
-CHILDREN = ("manager", "publish", "view", "logs")
+CHILDREN = ("scheduler", "manager", "publish", "view")
 
 
 def frozen():
@@ -83,40 +83,14 @@ def _manager(operands):
     return job_manager.main(operands)
 
 
+def _run(operands):
+    from tools import job_command
+    return job_command.run_main(list(operands))
+
+
 def _view(operands):
     from tools import job_viewer
     return job_viewer.main(operands)
-
-
-def _logs(operands):
-    """W198667: one attempt's retained raw output, from the DEPLOYED command.
-
-    Review 2026-09-18T02-31-51Z [5]: the module advertised a
-    `baton-attempt-logs` program that nothing installed, and it lives outside
-    the packaged `src` tree so a console script could not reach it either. An
-    operator reading evidence after an incident has the DEPLOYED bundle, not a
-    checkout -- so the supported invocation is this bundle's own subcommand,
-    which is the same surface `status` and `monitor` are reached by.
-    """
-    from tools import attempt_logs_command
-    return attempt_logs_command.main(operands)
-
-
-def _attempt_diagnostics(operands):
-    """W333486: the READ-ONLY attempt diagnostic report, from this bundle.
-
-    Served here for the reason `logs`, `record` and `disposition` are: an
-    operator reading evidence after an incident holds the DEPLOYED bundle and
-    not a checkout, so the supported invocation is this bundle's own
-    subcommand. The report itself opens no store and spawns nothing.
-
-    AND A SOURCE-LEVEL ENTRY IS NOT A DEPLOYED ONE. This table is the source
-    of truth for what the command serves; an installed bundle built before
-    this entry existed does not carry it until it is rebuilt, which this Work
-    does not do.
-    """
-    from tools import attempt_diagnostics
-    return attempt_diagnostics.main(operands)
 
 
 def _stack(subcommand):
@@ -153,54 +127,6 @@ def _stack(subcommand):
 def _bootstrap(operands):
     from tools import bootstrap
     return bootstrap.main(operands)
-
-
-def _record(operands):
-    """W321688: the canonical dossier binding and the recovery set.
-
-    READ-ONLY BY DEFAULT and part of the installed command for the reason
-    `logs` is: the question "where does this Work's record live, and is the
-    evidence it cites still intact" is asked OF A DEPLOYMENT, by an operator
-    holding the bundle rather than a checkout. The pilot assessment found no
-    such verb here at all, which is why standing a new v12 Work up had no
-    supported way to say where its record is.
-    """
-    from tools import dossier_command
-    return dossier_command.main(operands)
-
-
-def _disposition(operands):
-    """W321689: the owner's disposition and the delivery's closure.
-
-    PART OF THE INSTALLED COMMAND for the reason `record` is, one step further
-    on. The question `record` answers is where a Work's record lives; this one
-    answers what the HUMAN owes on it -- is a reviewed candidate waiting for a
-    decision, was it approved, was the approved result actually integrated and
-    by whom -- and the pilot assessment found no such verb anywhere in this
-    table. An owner holding the deployed bundle could reach `Session.approve`
-    and `Session.close` only by writing Python against the package.
-    """
-    from tools import disposition_command
-    return disposition_command.main(operands)
-
-
-def _work(operands):
-    """W29401: this deployment's Work LABELS -- plain cross-cutting values.
-
-    PART OF THE INSTALLED COMMAND for the reason `record` and `disposition`
-    are: W29400's label API has been accepted authority behaviour, and this
-    table exposed none of it -- so "which Work here carries this label", and
-    every mutation of one, was reachable only by writing Python against the
-    package. W29401 was parked because v12 had no CLI; this is the Work-label
-    part of that remainder.
-
-    AND IT IS ITS OWN VOCABULARY. `work label-work` is not v11's `baton
-    label`, which binds a THREAD to a Work, and not the Worker Manager's OCI
-    runtime labels, which are container execution identity. The spelling of
-    the verb is what keeps the three apart at this table.
-    """
-    from tools import work_command
-    return work_command.main(operands)
 
 
 def _identity(operands):
@@ -267,10 +193,11 @@ def _identity(operands):
     return 0
 
 
-def _pool(operands):
+def _pool_verbs(operands):
     """W202663 / W321608: compose and admit workers of an installed instance."""
     from tools import pool
     return pool.main(operands)
+
 
 
 def _catalog(operands):
@@ -278,13 +205,45 @@ def _catalog(operands):
     return project_catalog.main(operands)
 
 
-def _writer_preflight(operands):
-    from tools import writer_preflight
-    return writer_preflight.main(operands)
+def _noun(name, fallback=None):
+    """01L S6a: a new noun whose verbs the rename table owns.
+
+    `fallback` serves a family that kept its other verbs (`pool`)."""
+    def running(operands):
+        from tools import cli_help, cli_renames
+        verbs = cli_renames.nouns().get(name, {})
+        if len(operands) > 1 and " ".join(operands[:2]) in verbs:
+            return cli_renames.call(verbs[" ".join(operands[:2])], operands[2:])
+        if operands and operands[0] in verbs:
+            return cli_renames.call(verbs[operands[0]], operands[1:])
+        if fallback is not None:
+            return fallback(operands)
+        groups = {key.split(" ")[0] for key in verbs if " " in key}
+        if operands and operands[0] in groups:
+            inner = {key.split(" ", 1)[1]: row.purpose for key, row in verbs.items() if key.startswith(operands[0] + " ")}
+            if len(operands) == 1 or operands[1] in ("-h", "--help"):
+                print("usage: " + cli_renames.spelled([name, operands[0]]) + " VERB J ...\n\n"
+                      + cli_renames.GROUP_HELP[(name, operands[0])] + "\n\nVerbs:\n" + cli_help.listing(dict(sorted(inner.items())))
+                      + "\n\nPut the verb first, then --help.")
+                return 0
+            raise command_errors.CommandRefusal(
+                "no " + name + " " + operands[0] + " verb named " + repr(operands[1]) + "; "
+                + cli_renames.spelled([name, operands[0]]) + " serves " + ", ".join(sorted(inner)))
+        if not operands or operands[0] in ("-h", "--help"):
+            print("usage: " + cli_renames.spelled([name]) + " VERB ...\n\n" + cli_renames.NOUN_HELP[name]
+                  + "\n\nVerbs:\n" + cli_help.listing({verb: row.purpose for verb, row in sorted(verbs.items())})
+                  + "\n\nPut the verb first, then --help.")
+            return 0
+        raise command_errors.CommandRefusal(
+            "no " + name + " verb named " + repr(operands[0]) + "; " + cli_renames.spelled([name])
+            + " serves " + ", ".join(sorted(verbs)))
+    return running
+
+
+_pool = _noun("pool", fallback=_pool_verbs)
 
 
 COMMANDS = {
-    "writer-preflight": _writer_preflight,
     "catalog": _catalog,
     "bootstrap": _bootstrap,
     "start": _stack("start"), "stop": _stack("stop"),
@@ -305,36 +264,26 @@ COMMANDS = {
     "upgrade-runtime": _stack("upgrade-runtime"),
     "snapshot": _stack("snapshot"),
     "upgrade": _stack("upgrade"),
-    # THE ONE-TIME JOB STORE CONVERSION (schema 16 -> 17) of a stopped
-    # instance, run from the NEW runtime before `upgrade-runtime`:
-    # `job-store --instance X convert|verify|cutover|show`.
-    "job-store": _stack("job-store"),
-    "authority-store": _stack("authority-store"),
-    "manager": _manager, "view": _view, "logs": _logs,
-    # THE CANONICAL RECORD SURFACE. W321688; read-only verbs take a read-only
-    # authority handle, so asking a serving deployment where a record lives
-    # takes no write lock on it.
-    "record": _record,
-    # THE OWNER'S OWN SURFACE. W321689; `pending` is read-only like `record
-    # read`, and the three acts open the authority writably and perform every
-    # durable transition through a participant-bound session.
-    "disposition": _disposition,
-    # W29401: THE WORK-LABEL SURFACE. `labels` and `list` are read-only like
-    # `record read` and take a read-only authority handle; the two mutations
-    # perform every durable act through a participant-bound session.
-    "work": _work,
+    # The one-time Run (Job) store and Authority store conversions are
+    # `admin run-store` / `admin authority-store` (01L S6a).
+    "manager": _manager, "view": _view,
+    # 01L S6a: THE NEW NOUNS. Their verbs come from tools/cli_renames.py.
+    "scheduler": _noun("scheduler"), "instance": _noun("instance"),
+    "admin": _noun("admin"), "attempt": _noun("attempt"),
+    # 01L S6b: THE JOB NOUN. The former `work`, `record` (W321688) and
+    # `disposition` (W321689) families and the manager's Job-level verbs are
+    # `job VERB J`; read-only verbs still take a read-only authority handle.
+    "job": _noun("job"),
+    "run": _run,
     "identity": _identity,
     # W321608: THE POOL VERBS -- composing a worker document for THIS
     # instance and admitting one -- are installation tooling (OBS-0a), so an
     # operator holding the bundle reaches them without a checkout.
     "pool": _pool,
-    # W333486: READ-ONLY, and a pure projection over one status document.
-    "attempt-diagnostics": _attempt_diagnostics,
 }
 
 
 COMMAND_HELP = {
-    "writer-preflight": "Qualify a selected writer-trust manifest.",
     "catalog": "Inspect and maintain registered projects and teams.",
     "bootstrap": "Install or validate an instance from explicit inputs.",
     "start": "Start instance services.",
@@ -347,17 +296,16 @@ COMMAND_HELP = {
     "upgrade-runtime": "Replace a stopped instance runtime.",
     "snapshot": "Capture or verify an instance backup.",
     "upgrade": "Drain, stop and upgrade an instance forward.",
-    "job-store": "Convert, verify or inspect the Job store.",
-    "authority-store": "Convert, verify or inspect the Authority store.",
     "manager": "Submit and control Jobs, Runs and phases.",
     "view": "Render a retained status document.",
-    "logs": "Read retained attempt logs.",
-    "record": "Bind and inspect Work records and recovery evidence.",
-    "disposition": "Record owner acceptance, integration and closure.",
-    "work": "Inspect Works, discussions, prerequisites, labels and tags.",
+    "job": "Create, schedule, inspect, discuss, decide and close Jobs (J).",
+    "run": "Close a MANUAL Run that belongs to no Job (R).",
     "identity": "Report this runtime build and its resources.",
-    "pool": "Compose, check and admit configured workers.",
-    "attempt-diagnostics": "Report diagnostics from a retained status document.",
+    "pool": "Compose, check and admit configured workers; close, reopen and retire them.",
+    "scheduler": "Run and control the scheduler service.",
+    "instance": "Instance execution lifecycle and credential cleanup.",
+    "admin": "Store conversion, display IDs, recovery sets and writer qualification.",
+    "attempt": "Read one attempt's logs and diagnostics.",
 }
 
 
@@ -384,10 +332,13 @@ def main(argv=None):
     if argv and argv[0] in ("-V", "--version"):
         return _version()
     from tools import cli_help
+    from tools import cli_renames
     parser = command_errors.ArgumentParser(
         prog=COMMAND, add_help=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Commands:\n" + cli_help.listing(COMMAND_HELP),
+        epilog="Commands:\n" + cli_help.listing(COMMAND_HELP)
+        + "\n\nRenamed (the old spelling is refused, naming the new one):\n"
+        + cli_help.listing(cli_renames.top_level_moved()),
         description="The deployed v12 stack: one command, several subcommands.")
     parser.add_argument("subcommand", nargs="?", choices=sorted(COMMANDS))
     if not argv or argv[0] in ("-h", "--help"):
@@ -398,6 +349,11 @@ def main(argv=None):
         print("--version (-V) says what this build is and needs nothing else.",
               file=sys.stdout)
         return 0
+    # 01L S6a: AN OLD SPELLING IS REFUSED WITH THE EXACT NEW ONE, never
+    # served under its old name and never a dead end.
+    said = cli_renames.refusal(argv)
+    if said is not None:
+        raise command_errors.CommandRefusal(said)
     subcommand, operands = argv[0], argv[1:]
     if subcommand not in COMMANDS:
         command_errors.diagnostic("refused: no subcommand named " + repr(subcommand)

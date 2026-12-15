@@ -62,9 +62,12 @@ class CommandCase(unittest.TestCase):
         because the gap the assessment recorded was that the DEPLOYED command
         had no such verb -- so the dispatch table is part of what is proved.
         """
+        # 01L S6b: installed as `job record VERB J`.
+        from tools import cli_renames
+        found = cli_renames.match(["record", *operands])
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
-            code = stack_command.main(["record", *operands])
+            code = stack_command.cli(found[1] if found else ["record", *operands])
         return code, out.getvalue(), err.getvalue()
 
     def said(self, out):
@@ -91,20 +94,22 @@ class CommandCase(unittest.TestCase):
 class TheRecordVerbIsPartOfTheInstalledCommand(CommandCase):
 
     def test_record_is_a_subcommand_of_the_deployed_command(self):
-        """The finding was that it was not."""
-        self.assertIn("record", stack_command.COMMANDS)
+        """The finding was that it was not. 01L S6b: it is `job record`."""
+        self.assertIn("job", stack_command.COMMANDS)
+        self.assertNotIn("record", stack_command.COMMANDS)
 
     def test_it_is_reachable_the_same_way_from_a_frozen_build(self):
         """`bundled_argv` is how the supervisor starts a child in either form;
         a verb it cannot name is a verb a deployment cannot run."""
-        argv = stack_command.bundled_argv("record", ["read"])
-        self.assertIn("record", argv)
+        argv = stack_command.bundled_argv("job", ["record", "read"])
+        self.assertEqual(argv[-3:], ["job", "record", "read"])
 
     def test_the_help_lists_it(self):
         out = io.StringIO()
         with redirect_stdout(out):
-            stack_command.main([])
-        self.assertIn("record", out.getvalue())
+            stack_command.main(["job", "--help"])
+        for verb in ("record bind", "record read", "record cite", "record verify"):
+            self.assertIn(verb, out.getvalue())
 
 
 class ItBindsAndReadsThroughTheCommand(CommandCase):

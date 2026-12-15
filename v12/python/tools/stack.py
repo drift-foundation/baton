@@ -408,11 +408,12 @@ def _child(subcommand, operands):
 
 
 def manager_argv(settings, named):
-    return _child("manager", [
+    # 01L S6a: the control loop is `scheduler serve` (formerly `manager ... serve`).
+    return _child("scheduler", [
+            "serve",
             "--store", settings["BATON_V12_JOB_STORE"],
             "--incarnation", named,
             "--authority-uuid", settings["BATON_V12_AUTHORITY_UUID"],
-            "serve",
             "--control", settings["BATON_V12_CONTROL_STORE"],
             "--operations", "tools.stage_execution:factory"])
 
@@ -2172,9 +2173,28 @@ def _repository_place(named, places, *, owned=True):
     return " -- ".join(said)
 
 
-def main(argv=None, *, stream=sys.stdout, environ=None):
+def admin_main(argv, *, prog=None, verb, stream=None, environ=None):
+    """`admin run-store|authority-store` (01L S6a; formerly top-level
+    `job-store` / `authority-store`). `--instance`/`--root` may precede the step."""
+    operands = list(argv)
+    head = []
+    while operands:
+        if operands[0] in ("--instance", "--root") and len(operands) > 1:
+            head += operands[:2]
+            operands = operands[2:]
+            continue
+        if operands[0].startswith(("--instance=", "--root=")):
+            head.append(operands[0])
+            operands = operands[1:]
+            continue
+        break
+    prefix = prog.rsplit(" ", 1)[0] if prog else "baton-v12-stack admin"
+    return main(head + [verb] + operands, stream=sys.stdout if stream is None else stream, environ=environ, prog=prefix)
+
+
+def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack"):
     parser = command_errors.ArgumentParser(
-        prog="stack", description="Lifecycle for the persistent v12 stack.")
+        prog=prog, description="Lifecycle for the persistent v12 stack.")
     parser.add_argument("--instance", default=None,
                         help="the instance.json a bootstrap emitted; it names "
                              "the destination and every path is derived from it")
@@ -2205,7 +2225,7 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
     release.add_argument("--worker-images", help="complete provider worker image selection JSON")
     release.add_argument("--wait-seconds", type=float, default=600)
     converting = commands.add_parser(
-        "job-store",
+        "run-store",
         help="convert a STOPPED instance's Job store forward, once, from "
              "schema 17 to 18: convert, verify, cutover, show")
     steps = converting.add_subparsers(dest="step", required=True)
@@ -2292,7 +2312,8 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
         from tools import authority_conversion, instance as instances
         import sqlite3
         if not taken.instance:
-            command_errors.diagnostic("refused: authority-store requires --instance", file=stream)
+            command_errors.diagnostic("refused: `admin authority-store` requires --instance: baton-v12-stack admin "
+                                      "authority-store --instance <instance.json> " + taken.step, file=stream)
             return 2
         try:
             if taken.step == "convert":
@@ -2302,15 +2323,15 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
                 StackRefusal, ValueError, OSError, sqlite3.Error) as refusal:
             command_errors.diagnostic("refused: " + str(refusal), file=stream)
             return 2
-    if taken.command == "job-store":
+    if taken.command == "run-store":
         # BEFORE `instance_settings`, for `upgrade-runtime`'s reason: the
         # converter is the NEW build, run before that build is installed.
         from baton_v12.contracts import ContractRefusal
         from tools import instance as instances, job_store_conversion as conversion
 
         if not taken.instance:
-            command_errors.diagnostic("refused: `job-store` converts an instance's Job store, so it "
-                  "needs --instance", file=stream)
+            command_errors.diagnostic("refused: `admin run-store` converts an instance's Run store, so it "
+                  "needs --instance: baton-v12-stack admin run-store --instance <instance.json> " + taken.step, file=stream)
             return 2
         try:
             if taken.step == "convert":

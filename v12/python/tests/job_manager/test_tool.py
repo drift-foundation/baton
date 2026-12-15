@@ -1013,18 +1013,30 @@ class TheFactoryHandleIsReleased(ToolCase):
         store.close()
 
     def serve_with(self, attribute):
-        return self.run_tool(
+        # 01L S6a: `manager serve` is refused as renamed; the loop is entered
+        # through its own parser, `scheduler serve` (`job_manager.serve_main`).
+        stream = io.StringIO()
+        with mock.patch.object(job_manager, "submit", submit):
+            code = job_manager.serve_main(self._serve_argv(attribute), clock=self.clock, stream=stream)
+        self.assertEqual(code, 0)
+        return json.loads(stream.getvalue())
+
+    def _serve_argv(self, attribute):
+        return [
             "--store", self.job_path, "--authority-uuid", UUID,
-                          "--incarnation", "jobs-1", "serve",
+            "--incarnation", "jobs-1",
             "--control", self.control_path, "--once",
             # THIS MODULE, BY THE NAME IT IS ACTUALLY RUNNING UNDER. Naming
             # it literally imported a SECOND copy under discovery -- the
             # package path and the top-level path are two module objects with
             # two `_ACQUIRED` lists, so the case observed the wrong one.
-            "--operations", f"{__name__}:{attribute}")
+            "--operations", f"{__name__}:{attribute}"]
 
     def test_a_returned_operations_object_is_always_released(self):
-        with self.assertRaises(Exception):
+        # `_Released` carries none of the operations, so the first act raises
+        # AttributeError; a refusal or a failed exit code inside `serve_with`
+        # is not that.
+        with self.assertRaises(AttributeError):
             # `_Released` refuses every act, so the run fails -- which is the
             # point: the release must happen however the block is left.
             self.serve_with("releasing_factory")

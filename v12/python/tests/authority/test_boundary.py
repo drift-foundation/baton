@@ -302,6 +302,13 @@ class ExportedSurface(unittest.TestCase):
                     "resolve_work", "work_display_id",
                     "open_work_thread", "post_work_discussion",
                     "work_discussion", "tag_work", "untag_work", "work_tags",
+                    # 01L S7 (02H): the owner's Job archive. `change_job_archive`
+                    # is an owner-authenticated visibility change journalled in
+                    # the operation journal -- archive metadata with no
+                    # nomination, scheduling or runtime effect, like the tag
+                    # verbs above -- and `job_archive` is its read, asked by
+                    # operators who hold no claim.
+                    "job_archive", "change_job_archive",
                     # W321688 review: what a store FILE says it is, read-only,
                     # without opening it for use. A static probe of a path the
                     # caller names -- a retained or restored file -- so it is

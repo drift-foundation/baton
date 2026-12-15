@@ -186,6 +186,17 @@ class Authority:
         from . import run_selection
         return run_selection.read(self._core, work_id)
 
+    def job_archive(self, work):
+        """Latest explicit Job visibility receipt, or None (visible)."""
+        from . import job_archive
+        return job_archive.read(self._core, work)
+
+    def change_job_archive(self, owner, *, work, archived, operation_id, store, operations, control, integration_account=None):
+        """Trusted owner composition; S6 supplies authenticated owner and stores."""
+        from ..job_manager import job_archive
+        return job_archive.change_authorized(store, self, owner, work=work, archived=archived,
+            operation_id=operation_id, operations=operations, control=control, integration_account=integration_account)
+
     def work_selection(self, work_id):
         from . import nomination
         return nomination.work_selection(self._core, work_id)

@@ -1282,8 +1282,15 @@ def check(place, *, stream=sys.stdout):
 
 
 def main(argv=None, *, stream=sys.stdout):
+    import argparse
+    from tools import cli_help, cli_renames
     parser = command_errors.ArgumentParser(
-        prog="pool",
+        prog="baton-v12-stack pool",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        # 01L S6a: worker lifecycle moved here from `manager`; the rename
+        # table serves these verbs and owns their purposes.
+        epilog="Worker lifecycle (put the verb first, then --help):\n" + cli_help.listing(
+            {verb: row.purpose for verb, row in sorted(cli_renames.nouns().get("pool", {}).items())}),
         description="Compose a worker document for an installed instance, "
                     "or admit one into its pool.")
     verbs = parser.add_subparsers(dest="verb", required=True)

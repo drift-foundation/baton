@@ -48,6 +48,15 @@ class StableWorkIdCase(test_connected_creation.ConnectedCreationCase):
         self.assertEqual(code, expected, errors.getvalue())
         return json.loads(output.getvalue()) if expected == 0 else errors.getvalue()
 
+    def admin(self, argv):
+        """01L S6a: `admin upgrade-display-ids` (formerly a `work` verb)."""
+        from tools import work_annotations
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = work_annotations.main(argv, verb="upgrade-display-ids", prog="baton-v12-stack admin upgrade-display-ids")
+        self.assertEqual(code, 0)
+        return json.loads(output.getvalue())
+
     def annotate(self, verb, *extra, work=None, expected=0):
         return self.command([verb, "--instance", self.selector,
                              "--work", work or self.compact, *extra],
@@ -344,6 +353,18 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
                     requires=self.captures[5]['work_id'], operation_id='30000000-0000-4000-8000-000000000001')
         self.before = self.snapshot_document()
 
+    def owner_archive(self, work_id):
+        from tools import disposition_command, job_manager
+        closing = ['close', '--authority-store', self.owned['authority_store'], '--authority-uuid', self.owned['authority_uuid'],
+                   '--participant', 'baton.slaw', '--work', work_id, '--operation-id', 'legacy-job-close',
+                   '--outcome', 'cancelled', '--rationale', 'Historical Job archived by its owner']
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(disposition_command.main(closing), 0, said.getvalue())
+        out = io.StringIO()
+        argv = ['archive-work', '--instance', self.selector, '--job', work_id, '--operation', 'legacy-job-archive']
+        self.assertEqual(job_manager.main(argv, stream=out), 0, out.getvalue())
+        return json.loads(out.getvalue())
+
     def owner_command(self, verb, **options):
         from tools import job_manager
         argv = [verb, '--instance', self.selector, '--job', self.job]
@@ -378,8 +399,8 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
         old_receipts = json.loads(json.dumps(self.captures))
         # Read-only publication left the old store unmigrated.
         self.assertIsNone(self.before['works'][0]['display_id'])
-        upgraded = self.command(['upgrade-display-ids', '--instance', self.selector])
-        self.assertEqual(self.command(['upgrade-display-ids', '--instance', self.selector]), upgraded)
+        upgraded = self.admin(['--instance', self.selector])
+        self.assertEqual(self.admin(['--instance', self.selector]), upgraded)
         with Authority.open(self.owned['authority_store']) as authority:
             assigned = {one['work_id']: authority.work_display_id(one['work_id']) for one in self.captures}
             self.assertEqual(len(set(assigned.values())), len(assigned))
@@ -400,6 +421,10 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
         replayed = subprocess.run([sys.executable, '-c', code, self.owned['authority_store'], json.dumps(list(assigned))],
                                   check=True, text=True, capture_output=True)
         self.assertEqual(json.loads(replayed.stdout), assigned)
+        # 01L S7 (02H), OBS-J2: the legacy Run receipt above is history only
+        # and no longer hides its Job, so the owner closes the Job and archives
+        # it with the Job-level act; the archived-Job assertions below hold.
+        self.owner_archive(self.captures[1]['work_id'])
         after = self.snapshot_document()
         # Exercise the publisher command/dispatcher too, against these stores.
         # Only runtime observation is simulated: there are no admitted attempts.
@@ -436,7 +461,12 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
             for line, (_, seen, record) in zip(lines, session.view.jobs):
                 self.assertEqual(line[2:5], seen['work_display'])
                 title = seen.get('work_name') or record.get('display_name')
-                self.assertTrue(line[6:].startswith(title), line)
+                # The title, or -- when a wider status column (the archived
+                # Job's closed outcome) leaves too little room -- its elided
+                # prefix ending in an ellipsis; never another Job's name.
+                shown = line[6:].split('  ')[0]
+                self.assertTrue(line[6:].startswith(title)
+                                or (shown.endswith('…') and len(shown) > 1 and title.startswith(shown[:-1])), line)
                 self.assertNotIn('Historical reason', line)
                 self.assertNotIn(self.archived_job, line)
                 self.assertNotIn(record.get('work_id', self.archived_job), line)

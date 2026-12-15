@@ -68,6 +68,8 @@ def decision_actions(job, phases):
     actions = []
     job_id = shlex.quote(str(job.get("job_id", "unknown")))
     common = " --instance <instance> --job " + job_id
+    # 01L S6b: Job-level acts name the Job (J); they pin its current Run.
+    cancel = "job cancel " + shlex.quote(str(run_work_id(job) or "<job>")) + " --instance <instance> --reason <reason>"
     def add(phase, reason, command):
         action = dict(phase=phase, reason=reason, command=command)
         if action not in actions:
@@ -84,7 +86,7 @@ def decision_actions(job, phases):
                        + " --request-id <fresh-uuid> --reason <reason>")
             if type(job.get("cancellation")) is not dict:
                 add(failed_review["stage_id"], "Review failed and still holds its review attachment, which no Start replaces; cancel the Run, then replace it",
-                    "manager cancel-job" + common + " --reason <reason>; " + replace)
+                    cancel + "; " + replace)
             elif _mapping(job.get("cancellation")).get("shutdown") == "complete":
                 add(failed_review["stage_id"], "Review failed and the Run is cancelled; replace the Run", replace)
         # SCH-2h: a host-managed Run is progressed by host phases; its worker
@@ -177,7 +179,7 @@ def decision_actions(job, phases):
             # retries from its last frozen checkpoint) or cancels the Job.
             add(identity, refused + "; correct the cause, then answer to retry from the line's checkpoint, or cancel the Run",
                 "manager start-phase" + common + " --phase " + kind + " --operation <stable-operation-id> --body <answer>"
-                + "; manager cancel-job" + common + " --reason <reason>")
+                + "; " + cancel)
         if phase["state"] in TERMINAL_STATES:
             continue
         hold = _owner_hold(stage)
@@ -2431,6 +2433,7 @@ def recovery_actions(row, run, phases):
     """
     actions = decision_actions(run, phases)
     common = ' --instance <instance> --job ' + shlex.quote(str(run['job_id']))
+    on_job = ' ' + shlex.quote(str(run_work_id(run) or '<job>')) + ' --instance <instance>'
     for stage in _rows(run.get('stages')):
         attempt = stage.get('attempt_id')
         if not attempt:
@@ -2482,7 +2485,7 @@ def recovery_actions(row, run, phases):
             # checkpoint, cancel completes) when the stage already offers it;
             # otherwise cancellation is supported on this admitted Run.
             actions.append(dict(phase=stage['stage_id'], reason='Preparation failed before launch; owner may cancel',
-                                command='manager cancel-job' + common + ' --reason <text>'))
+                                command='job cancel' + on_job + ' --reason <text>'))
         elif ending in ('verification-failed', 'provider-failed') or runtime.get('provider_failure'):
             # The verification recovery owner requires an explicit settlement
             # receipt even when the runtime was already retained by cleanup.
@@ -2552,6 +2555,7 @@ def shared_job_view(document, row, *, now=None):
         if not special_recovery and (unable or stage.get('state') == 'awaiting-answer' or held_ending(stage)):
             decisions.append(stage)
     common = ' --instance <instance> --job ' + shlex.quote(str(run['job_id']))
+    on_job = ' ' + shlex.quote(str(run_work_id(run) or '<job>')) + ' --instance <instance>'
     if decisions:
         # Exactly the three owner choices. The original phase/Run identifiers
         # occur only in detail and commands, never in the index words.
@@ -2562,8 +2566,8 @@ def shared_job_view(document, row, *, now=None):
                         if pending_decision_settlement(stage) else '')
         actions = [dict(choice='answer', command=(prerequisite.removesuffix('; ') if _held_code(stage).startswith('cleanup/') and prerequisite
                         else prerequisite + 'manager start-phase' + common + ' --phase ' + shlex.quote(phase) + ' --operation <uuid> --body <answer>')),
-                   dict(choice='success', command=prerequisite + 'manager mark-done' + common + ' --request <uuid> --reason <text>'),
-                   dict(choice='failed', command='manager cancel-job' + common + ' --reason <text>')]
+                   dict(choice='success', command=prerequisite + 'job mark-done' + on_job + ' --request <uuid> --reason <text>'),
+                   dict(choice='failed', command='job cancel' + on_job + ' --reason <text>')]
     else:
         actions = recovery_actions(row, run, phases)
     for stage in stages:

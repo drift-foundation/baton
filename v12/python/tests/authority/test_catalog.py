@@ -147,7 +147,13 @@ class TheMigrationChecklistIsRead(unittest.TestCase):
                                  # host had no record binding at all, which is
                                  # the gap the pilot assessment recorded.
                                  "test_dossier.py",
-                                 "test_identity.py", "test_operations.py",
+                                 "test_identity.py",
+                                 # 01L S7 (02H): the owner's Job archive, its
+                                 # journal receipts and its read. No frozen
+                                 # Node counterpart: the frozen host has no
+                                 # Job archive to port.
+                                 "test_job_archive.py",
+                                 "test_operations.py",
                                  # W16821's correction: the principal/scope
                                  # seam and the schema-2 initialization
                                  # boundary.  It carries no frozen Node

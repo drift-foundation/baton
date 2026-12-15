@@ -139,7 +139,7 @@ class TheReportIsAPureProjection(unittest.TestCase):
         row = attempt_diagnostics.report(
             json.dumps(document()).encode())["rows"][0]
         supported = row["locators"]["supported_read"]
-        self.assertIn("baton-v12-stack logs", supported["command"])
+        self.assertIn("baton-v12-stack attempt logs", supported["command"])
         self.assertEqual(supported["operator_must_supply"], "<launch-home>")
         self.assertIn("deployment fact", supported["why"])
 
@@ -153,14 +153,16 @@ class TheReportIsAPureProjection(unittest.TestCase):
 class TheCommandTableServesAndDispatchesIt(unittest.TestCase):
 
     def test_COMMANDS_carries_the_subcommand_in_SOURCE(self):
-        self.assertIn("attempt-diagnostics", stack_command.COMMANDS)
+        # 01L S6a: served as `attempt diagnostics`; the old spelling refuses.
+        self.assertIn("attempt", stack_command.COMMANDS)
+        self.assertNotIn("attempt-diagnostics", stack_command.COMMANDS)
 
     def test_the_entry_DISPATCHES_to_this_module(self):
         called = []
         original = attempt_diagnostics.main
         attempt_diagnostics.main = lambda operands: called.append(operands) or 0
         try:
-            answer = stack_command.COMMANDS["attempt-diagnostics"](["a.json"])
+            answer = stack_command.COMMANDS["attempt"](["diagnostics", "a.json"])
         finally:
             attempt_diagnostics.main = original
         self.assertEqual(answer, 0)

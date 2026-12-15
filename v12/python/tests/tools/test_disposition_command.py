@@ -99,9 +99,22 @@ class Fixture(unittest.TestCase):
         assessment was that the DEPLOYED command had no such verb -- so the
         dispatch table is part of what these prove.
         """
+        # 01L S6b: the installed spelling is `job VERB J`; `close` is the
+        # owning parser here (its `job close` composition is proved in
+        # test_owner_commented_closure).
+        from tools import cli_renames, disposition_command
+        found = cli_renames.match(["disposition", *operands])
         out, err = io.StringIO(), io.StringIO()
+        from tools import command_errors
         with redirect_stdout(out), redirect_stderr(err):
-            code = stack_command.main(["disposition", *operands])
+            if found is None or found[0].new == ("job", "close"):
+                code = disposition_command.main(list(operands))
+            else:
+                try:
+                    code = stack_command.main(found[1])
+                except command_errors.CommandRefusal as refusal:
+                    command_errors.diagnostic("refused: " + str(refusal))
+                    code = 2
         return code, out.getvalue(), err.getvalue()
 
     def said(self, out):
@@ -1891,17 +1904,19 @@ class TheInstalledSurface(Fixture):
     """That the deployed command is where this lives."""
 
     def test_the_subcommand_is_registered_and_its_help_needs_no_store(self):
-        self.assertIn("disposition", stack_command.COMMANDS)
+        # 01L S6b: the disposition verbs are `job` verbs.
+        self.assertNotIn("disposition", stack_command.COMMANDS)
         out = io.StringIO()
         with redirect_stdout(out):
-            with self.assertRaises(SystemExit) as caught:
-                stack_command.main(["disposition", "--help"])
-        self.assertEqual(caught.exception.code, 0)
+            self.assertEqual(stack_command.main(["job", "--help"]), 0)
         said = out.getvalue()
-        for verb in ("pending", "approve", "deny", "integrated", "close"):
+        for verb in ("decisions", "approve", "reject", "integrated", "close", "satisfied-elsewhere"):
             self.assertIn(verb, said)
-        # And it says what it will not do, where an operator reads it.
-        self.assertIn("runs no Git command", said)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(stack_command.main(["job", "approve", "--help"]), 0)
+        for operand in ("--proposal", "--expect-candidate-digest", "--expect-review", "--approval-id", " J"):
+            self.assertIn(operand, out.getvalue())
 
     def test_a_verb_is_required_rather_than_defaulted(self):
         with self.assertRaises(SystemExit):

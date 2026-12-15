@@ -1766,12 +1766,20 @@ class StageComposition:
             # ending tick, which is what makes the grant replay.
             # W285465: THE FRESH IMPLEMENTATION CARRIES IT TOO, which is the hop the
             # consumer's fresh positive reaches. Forwarded, never interpreted here.
-            prepared = review_driver.prepare_implementation(
-                control, line_id=line["line_id"], attempt_id=attempt_id,
-                generation=generation, worker_id=self.worker_id,
-                profile=deployment.profile,
-                based_checkpoint_id=line["current_checkpoint_id"],
-                preparing=preparing)
+            from baton_v12.worker_manager import implementation_recovery
+            try:
+                prepared = review_driver.prepare_implementation(
+                    control, line_id=line["line_id"], attempt_id=attempt_id,
+                    generation=generation, worker_id=self.worker_id,
+                    profile=deployment.profile,
+                    based_checkpoint_id=line["current_checkpoint_id"],
+                    preparing=preparing)
+            except implementation_recovery.RecoveryRefusal as error:
+                # The installed layout is owned by this composition; custody
+                # must not guess a selector from its store's filesystem path.
+                from tools import instance
+                selector = instance.layout(os.path.dirname(deployment.given['state_root']))['instance']
+                raise error.at_instance(selector) from error
         else:
             # W285465: THE REVIEW STAGE FORWARDS THE CAPABILITY TOO. The implementation
             # branch above has done so since the chain was threaded; this branch did not,

@@ -27,6 +27,7 @@ from tests.job_manager import fixtures
 from tests.tools import test_design_approval as design_fixture
 from tests.tools import test_native_handoffs as native
 from tools import job_manager, stage_execution
+from tests.tools.test_command_refusals import installed  # 01L S6b: old argv -> job VERB J
 
 
 class OwnerAttemptControlCase(design_fixture.DedicatedDesignCase):
@@ -48,7 +49,12 @@ class OwnerAttemptControlCase(design_fixture.DedicatedDesignCase):
         stream = io.StringIO()
         with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), \
                 redirect_stdout(stream):
-            self.assertEqual(stack_command.main(['manager', *argv]), expect)
+            if argv[0] == 'close-job':
+                # 01L S6b: the Run closure step `job close J` composes (that
+                # composition is proved in test_owner_commented_closure).
+                self.assertEqual(job_manager.main(list(argv)), expect)
+            else:
+                self.assertEqual(stack_command.main(installed(['manager', *argv])), expect)
         return json.loads(stream.getvalue()) if expect == 0 else stream.getvalue()
 
     def settle(self, attempt, phase='design', operation='settle-00k'):

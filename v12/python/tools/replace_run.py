@@ -77,7 +77,7 @@ def live_reason(jobs, control, authority, *, work_id, run):
             # 03P: an in-flight launch whose runtime may still act; no owner
             # command settles it, the serving manager does from positive evidence.
             reason += ("; the serving manager settles it from the runtime owner's positive ending -- follow it with "
-                       "`manager view` and inspect the attempt with `manager attempt-diagnostics`, then rerun this "
+                       "`manager view` and inspect the attempt with `attempt diagnostics`, then rerun this "
                        "replace-run with the same --request-id")
         elif hold["kind"] in ("offer requires settlement", "allocation requires settlement", "custody resource requires release",
                               "runtime custody requires positive cessation and returned resources"):
@@ -86,7 +86,7 @@ def live_reason(jobs, control, authority, *, work_id, run):
             # manager through the worker that holds their claim.
             reason += ("; the serving manager settles it through the worker that holds the attempt's claim once the Run is "
                        "cancelled -- if it is not, run `manager cancel-job`; follow it with `manager cancel-status` "
-                       "and `manager attempt-diagnostics`, then rerun this replace-run with the same --request-id")
+                       "and `attempt diagnostics`, then rerun this replace-run with the same --request-id")
         return reason
     return None
 

@@ -673,7 +673,7 @@ class InstalledWriterPreflight(TestCase):
             writer_trust.unknown()
         stream = io.StringIO()
         with mock.patch.object(writer_trust, 'load', return_value=configuration), mock.patch.object(writer_trust.Proof, 'observe', observe), mock.patch('sys.stdout', stream):
-            self.assertEqual(stack_command.main(['writer-preflight', '--configuration', '/selected-manifest']), 1)
+            self.assertEqual(stack_command.main(['admin', 'writer-preflight', '--configuration', '/selected-manifest']), 1)
         self.assertEqual(seen, [(os.geteuid(), 'selected-instance', ['/managed'], writer_trust.LinuxMetadata)])
         self.assertEqual(json.loads(stream.getvalue())['outcome'], 'unknown')
         self.assertNotIn('/managed', stream.getvalue())
@@ -685,5 +685,5 @@ class InstalledWriterPreflight(TestCase):
         configuration = dict(managed_roots={'selected-instance': ['/managed']})
         stream = io.StringIO()
         with mock.patch.object(writer_trust, 'load', return_value=configuration), mock.patch.object(writer_trust, 'governed'), mock.patch.object(writer_trust.LinuxMetadata, 'path'), mock.patch.object(writer_trust, 'prospective_regions', return_value=[]), mock.patch.object(writer_trust, 'root_pins', return_value=[]), mock.patch.object(writer_trust.LinuxMetadata, 'service', side_effect=PermissionError), mock.patch('sys.stdout', stream):
-            self.assertEqual(stack_command.main(['writer-preflight', '--configuration', '/selected-manifest']), 1)
+            self.assertEqual(stack_command.main(['admin', 'writer-preflight', '--configuration', '/selected-manifest']), 1)
         self.assertEqual(json.loads(stream.getvalue())['outcome'], 'unknown')

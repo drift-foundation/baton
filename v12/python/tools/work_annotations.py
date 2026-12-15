@@ -40,13 +40,21 @@ def _derived(operation_id, suffix):
     return held
 
 
-def main(argv=None, *, stream=None):
+def main(argv=None, *, stream=None, prog=None, verb=None):
+    """`verb` is set when the CLI rename table serves `admin upgrade-display-ids`
+    (01L S6a); the `work` family no longer offers that verb."""
     from baton_v12.authority import Authority
     from baton_v12.authority.errors import Refusal
     from tools import instance, project_catalog
 
-    parser = command_errors.ArgumentParser(prog="baton-v12-stack work", description=__doc__)
+    admin = verb == "upgrade-display-ids"
+    parser = command_errors.ArgumentParser(
+        prog=(prog.rsplit(" ", 1)[0] if prog else "baton-v12-stack admin") if admin else "baton-v12-stack work",
+        description=__doc__)
     verbs = parser.add_subparsers(dest="verb", required=True)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if admin:
+        argv = [verb, *argv]
 
     def shared(one, *, acting):
         one.add_argument("--instance", required=True)
@@ -57,9 +65,16 @@ def main(argv=None, *, stream=None):
                              help="retained UUIDv4 operation identity; an exact "
                                   "retry replays, changed operands collide")
 
-    upgrade = verbs.add_parser("upgrade-display-ids", help="assign stable three-character references to the existing backlog")
-    upgrade.add_argument("--instance", required=True)
+    if admin:
+        upgrade = verbs.add_parser("upgrade-display-ids", help="assign stable three-character references to the existing backlog")
+        upgrade.add_argument("--instance", required=True)
+    else:
+        _work_verbs(verbs, shared)
+    taken = parser.parse_args(argv)
+    return _perform(taken, stream)
 
+
+def _work_verbs(verbs, shared):
     opening = verbs.add_parser("open-thread", help="open one named discussion thread on one Work")
     shared(opening, acting=True)
     opening.add_argument("--thread", required=True)
@@ -86,7 +101,12 @@ def main(argv=None, *, stream=None):
     asking = verbs.add_parser("tags", help="one Work's current tags")
     shared(asking, acting=False)
 
-    taken = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
+
+def _perform(taken, stream):
+    from baton_v12.authority import Authority
+    from baton_v12.authority.errors import Refusal
+    from tools import instance, project_catalog
+
     selector = instance.read(taken.instance)
     instance.verify(selector)
     places = instance.layout(selector["destination"])

@@ -232,14 +232,14 @@ class TheSweepRemovesOnlyWhatTheStoreShowsEnded(_StoreCase):
         self.assertIsNone(credential_sweep.serving_sweep(self.store, {}, stream=Stream()))
         with mock.patch.object(credential_sweep, "sweep", side_effect=OSError("denied")):
             self.assertIsNone(credential_sweep.serving_sweep(self.store, configuration, stream=Stream()))
-        self.assertIn("manager credential-sweep", "".join(lines))
+        self.assertIn("instance credential-sweep", "".join(lines))
 
 
 class TheOwnerCommandNamesItsEffect(_StoreCase):
 
     def test_the_command_removes_ended_slots_and_prints_paths_only(self):
         import io
-        from tools import instance, job_manager
+        from tools import credential_sweep, instance
         self.delivered("attempt-live", state=["running"])
         self.delivered("attempt-ended", state=["running", "destroyed"])
         deployment = os.path.join(self._root.name, "deployment.json")
@@ -247,7 +247,7 @@ class TheOwnerCommandNamesItsEffect(_StoreCase):
             json.dump({"workers": [], "result_judgment_workers": {"judge": {"w": {"deployment": {"credential_home": self.place}}}}}, writing)
         stream = io.StringIO()
         with mock.patch.object(instance, "read", return_value={"deployment": deployment, "control_store": self.path}):
-            code = job_manager.main(["credential-sweep", "--instance", "/instance.json"], stream=stream)
+            code = credential_sweep.main(["--instance", "/instance.json"], stream=stream, command="credential-sweep")
         self.assertEqual(code, 0)
         report = json.loads(stream.getvalue())
         self.assertEqual(sorted(report["removed"]), sorted([self.home.volatile_root("attempt-ended"),

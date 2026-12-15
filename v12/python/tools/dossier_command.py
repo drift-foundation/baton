@@ -1088,10 +1088,23 @@ VERBS = {"bind": _bind, "read": _read, "cite": _cite, "verify": _verify,
          "recovery-manifest": _manifest, "recovery-check": _check}
 
 
-def main(argv=None):
+def main(argv=None, *, prog=None, verb=None):
+    """`verb` is set when the CLI rename table serves `admin recovery-manifest`
+    or `admin recovery-check` (01L S6a); the `record` family keeps only the
+    Work-record verbs and lists the moved ones as renamed."""
+    from tools import cli_help, cli_renames
+    import argparse
     argv = list(sys.argv[1:] if argv is None else argv)
+    said = None if verb else cli_renames.refusal(["record", *argv], moved_only=True)
+    if said:
+        raise command_errors.CommandRefusal(said)
+    admin = verb in ("recovery-manifest", "recovery-check")
+    if admin:
+        argv = [verb, *argv]
     parser = command_errors.ArgumentParser(
-        prog="baton-v12-stack record",
+        prog=(prog.rsplit(" ", 1)[0] if prog else "baton-v12-stack admin") if admin else "baton-v12-stack record",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=None if admin else "Renamed:\n" + cli_help.listing(cli_renames.moved_help("record")),
         description="The canonical dossier binding and the retained-instance "
                     "recovery set. Reads are read-only; nothing here migrates, "
                     "copies or restores a live instance.")
@@ -1102,6 +1115,26 @@ def main(argv=None):
         if uuid:
             one.add_argument("--authority-uuid", required=True)
 
+    if not admin:
+        _record_verbs(verbs, store_operands)
+    else:
+        _recovery_verbs(verbs)
+    taken = parser.parse_args(argv)
+    if taken.verb == "read" and (taken.work is None) == (taken.locator is None):
+        return _refused("read names exactly one of --work or --locator")
+    from baton_v12.authority.errors import Refusal
+
+    try:
+        return VERBS[taken.verb](taken)
+    except Refusal as refusal:
+        # THE AUTHORITY'S OWN SENTENCE, not a traceback. Every refusal this
+        # command can reach is a contract answer an operator is meant to read.
+        return _refused(str(refusal))
+    except OSError as failure:
+        return _refused(f"{type(failure).__name__}: {failure}")
+
+
+def _record_verbs(verbs, store_operands):
     bind = verbs.add_parser("bind", help="bind one Work to one flat dossier")
     store_operands(bind)
     bind.add_argument("--work", required=True)
@@ -1125,6 +1158,8 @@ def main(argv=None):
     verify.add_argument("--work", required=True)
     verify.add_argument("--root", required=True)
 
+
+def _recovery_verbs(verbs):
     manifest = verbs.add_parser("recovery-manifest",
                                 help="the recovery set of a retained instance")
     manifest.add_argument("--instance", required=True)
@@ -1136,20 +1171,6 @@ def main(argv=None):
     check.add_argument("--flat", action="store_true",
                        help="members were restored side by side under --root "
                             "rather than at their recorded absolute paths")
-
-    taken = parser.parse_args(argv)
-    if taken.verb == "read" and (taken.work is None) == (taken.locator is None):
-        return _refused("read names exactly one of --work or --locator")
-    from baton_v12.authority.errors import Refusal
-
-    try:
-        return VERBS[taken.verb](taken)
-    except Refusal as refusal:
-        # THE AUTHORITY'S OWN SENTENCE, not a traceback. Every refusal this
-        # command can reach is a contract answer an operator is meant to read.
-        return _refused(str(refusal))
-    except OSError as failure:
-        return _refused(f"{type(failure).__name__}: {failure}")
 
 
 if __name__ == "__main__":                                  # pragma: no cover

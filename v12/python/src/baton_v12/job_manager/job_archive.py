@@ -7,11 +7,8 @@ view together; `--archive archived|all` shows them and restore brings them
 back. Nothing is deleted. A superseded, cancelled or failed Run is history
 under its Job and is never archived on its own.
 
-MIGRATION. Receipts written by the retired Run-level `archive-job` verb
-(`LEGACY_KIND`) are honoured READ-ONLY and never written again: a Run with no
-Job keeps its last legacy decision, and a Job none of whose own decisions
-exists is archived when every Run it has was legacy-archived, so nothing that
-was hidden before reappears. A Job-level receipt always wins.
+Historical Run receipts remain read-only detail. They never imply a Job-level
+act, even when all its Runs were hidden by the retired command (OBS-J2).
 """
 
 from ..records import read_rows
@@ -30,8 +27,30 @@ ALWAYS_LOADED = (KIND, LEGACY_KIND)
 ENDED_STAGE_STATES = ("changes-requested", "completed", "exceptional", "cancelled")
 FAILED_STAGE_STATES = ("exceptional", "changes-requested")
 WAITING_BEHIND_FAILURE = ("blocked", "planned")
-COMMAND = "manager archive-work --instance INSTANCE --job {job} --operation NEW_UUID"
-RESTORE = "manager restore-work --instance INSTANCE --job {job} --operation NEW_UUID"
+# Release 31 review: every command an archive refusal names is an installed
+# spelling with its exact operands (J is the Job, R a Run, A an attempt). This
+# package cannot import `tools.cli_renames`, so STEPS is the one list, and
+# tests/tools/test_terminal_job_archive.py parses each entry through the router.
+STEPS = dict(
+    archive="baton-v12-stack manager archive-work --instance INSTANCE --job {job} --operation NEW_UUID",
+    restore="baton-v12-stack manager restore-work --instance INSTANCE --job {job} --operation NEW_UUID",
+    status="baton-v12-stack status --instance INSTANCE",
+    view="baton-v12-stack job status {job} --instance INSTANCE",
+    mark_done="baton-v12-stack job mark-done {job} --run {run} --instance INSTANCE --operation-id NEW_UUID --reason REASON",
+    replace="baton-v12-stack manager replace-run --instance INSTANCE --job {job} --expect-run {run} --request-id NEW_UUID --reason TEXT",
+    close="baton-v12-stack job close {job} --instance INSTANCE --participant OWNER --operation-id NEW_UUID --outcome {outcome} --rationale TEXT",
+    elsewhere="baton-v12-stack job satisfied-elsewhere --help",
+    withdraw_replacement="baton-v12-stack manager withdraw-replacement --instance INSTANCE --job {job} --expect-run {run} --reason REASON",
+    withdraw_start="baton-v12-stack manager withdraw-start --instance INSTANCE --job {run} --start-operation START --operation NEW_UUID --reason REASON",
+    cancel="baton-v12-stack job cancel {job} --run {run} --instance INSTANCE --reason REASON",
+    cancel_status="baton-v12-stack job cancel-status {job} --run {run} --instance INSTANCE",
+    removal="baton-v12-stack manager settlement-preview --instance INSTANCE --job {run} --attempt {attempt}",
+)
+
+
+def step(name, **operands):
+    """One named command, quoted for a refusal."""
+    return "`" + STEPS[name].format(**operands) + "`"
 
 
 def _refuse(message):
@@ -48,7 +67,15 @@ def _latest(store, kind, key):
 
 def states(store):
     """Journal order, not wall time, decides the latest visibility of each Job."""
-    return _latest(store, KIND, "work_id")
+    result = {}
+    for row in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', KIND), ('state', 'committed')), order=('rowid',)):
+        receipt = json.loads(row[0])
+        previous = result.get(receipt['work_id'])
+        # A delayed mirror/replay must not undo a newer Authority decision.
+        if previous and previous.get('authority_revision', 0) > receipt.get('authority_revision', 0):
+            continue
+        result[receipt['work_id']] = receipt
+    return result
 
 
 def legacy_states(store):
@@ -74,24 +101,18 @@ def run_work(job):
 def decide(jobs, decisions, legacy, complete=True):
     """`{work_id: receipt}` of Job decisions, and the visibility of each Run.
 
-    The migration rule needs every Run of a Job; a status read scoped to some
-    Runs (`complete=False`) falls back to each Run's own legacy decision.
+    Scoped reads obey the same explicit Job decisions as complete reads.
+    Legacy flags only apply to unbound historical Runs.
     """
     runs = {}
     for job in jobs:
         runs.setdefault(run_work(job), []).append(job["job_id"])
     works = {work: receipt for work, receipt in decisions.items()}
-    for work, members in runs.items():
-        if work is None or work in works:
-            continue
-        old = [legacy.get(job_id) for job_id in members]
-        if complete and members and all(receipt and receipt["archived"] for receipt in old):
-            works[work] = dict(work_id=work, archived=True, migrated_from=old)
     archived = {work: receipt for work, receipt in works.items() if receipt["archived"]}
     visibility = {}
     for work, members in runs.items():
         for job_id in members:
-            if work is None or (not complete and work not in works):
+            if work is None:
                 receipt = legacy.get(job_id)
                 visibility[job_id] = (bool(receipt and receipt["archived"]), receipt)
             else:
@@ -138,27 +159,24 @@ def check(work, display, runs, selection, unknown=()):
     job = display or work["work_id"]
     if terminal_outcome(work, runs, selection) is None:
         current = (selection or {}).get("acting_job_id") or (selection or {}).get("selected_job_id")
-        how = ("record its outcome first: `manager mark-done --instance INSTANCE --job " + current + " --request NEW_UUID --reason REASON` "
+        how = ("record its outcome first: " + step("mark_done", job=job, run=current) + " "
                "when its Run delivered, or ") if current else "record its outcome first: "
         if work.get("status") == "open" and current and any(one.get("job_id") == current and (one.get("cancellation") or {}).get("shutdown") == "complete" for one in runs):
-            _refuse("Job " + job + " cannot be archived: it is PARKED (Work open; its Run " + current + " was cancelled); resume it with "
-                    "`manager replace-run --instance INSTANCE --job " + job + " --expect-run " + current + " --request-id NEW_UUID --reason TEXT` (or `start-work`), or close it with "
-                    "`baton-v12-stack disposition close --participant OWNER --work " + job + " --operation-id NEW_UUID --outcome cancelled --rationale TEXT`, "
-                    "then rerun `" + COMMAND.format(job=job) + "`")
+            _refuse("Job " + job + " cannot be archived: it is PARKED (Job open; its Run " + current + " was cancelled); resume it with "
+                    + step("replace", job=job, run=current) + ", or close it with "
+                    + step("close", job=job, outcome="cancelled") + ", then rerun " + step("archive", job=job))
         _refuse("Job " + job + " cannot be archived: it has no terminal outcome (status " + str(work.get("status")) + ", phase "
-                + str(work.get("phase")) + "); " + how + "close it with `baton-v12-stack disposition close --participant OWNER --work "
-                + job + " --operation-id NEW_UUID --outcome OUTCOME --rationale TEXT` or `baton-v12-stack disposition satisfied-elsewhere ...`, "
-                "then rerun `" + COMMAND.format(job=job) + "`")
+                + str(work.get("phase")) + "); " + how + "close it with " + step("close", job=job, outcome="OUTCOME")
+                + " or record delivery elsewhere (" + step("elsewhere") + "), then rerun " + step("archive", job=job))
     for run in unknown:
         _refuse("Job " + job + " cannot be archived: Run " + run + " is reserved but was never admitted; withdraw it with "
-                "`manager withdraw-replacement --instance INSTANCE --job " + job + " --expect-run " + run + " --reason REASON`, "
-                "then rerun `" + COMMAND.format(job=job) + "`")
+                + step("withdraw_replacement", job=job, run=run) + ", then rerun " + step("archive", job=job))
     for one in runs:
         if not run_ended(one):
             states_ = sorted({str(stage.get("state")) for stage in one.get("stages") or []}) or ["not started"]
             _refuse("Job " + job + " cannot be archived: Run " + one["job_id"] + " has not ended (" + ", ".join(states_) + "); stop it with "
-                    "`manager cancel-job --instance INSTANCE --job " + one["job_id"] + " --reason REASON`, wait until `baton-v12-stack status` "
-                    "shows it CANCELLED, then rerun `" + COMMAND.format(job=job) + "`")
+                    + step("cancel", job=job, run=one["job_id"]) + ", wait until " + step("cancel_status", job=job, run=one["job_id"])
+                    + " reports shutdown complete, then rerun " + step("archive", job=job))
 
 
 def run_set(store, work_id):
@@ -223,17 +241,118 @@ def change(store, work, *, display, archived, operation_id, actor, operations, s
         check(work, display, runs, selection, unknown)
         for run in before[2]:
             _refuse("Job " + job + " cannot be archived: Run " + run + " has an owner Start pending; withdraw it with "
-                    "`manager withdraw-start --instance INSTANCE --job " + run + " --start-operation START --operation NEW_UUID --reason REASON`, "
-                    "then rerun `" + COMMAND.format(job=job) + "`")
+                    + step("withdraw_start", run=run) + ", then rerun " + step("archive", job=job))
 
     def apply(connection):
         if _identity(store, work_id) != before:
             _refuse("Job " + job + " changed while it was being archived (a Run was bound, reserved, admitted or changed phase); "
-                    "check it with `baton-v12-stack status`, then rerun `" + (COMMAND if archived else RESTORE).format(job=job) + "` with a new operation")
+                    "check it with " + step("status") + ", then rerun " + step("archive" if archived else "restore", job=job) + " with a new operation")
         return dict(work_id=work_id, display_id=display, archived=archived, operation_id=operation_id,
                     runs=sorted(known | {run for run, _ in before[0]}), recorded_at=store._now(), recorded_by=actor)
 
     return store.transact(operation_id, KIND, signature, apply)
+
+
+def _archive_safety(store, control, work_id, runs, integration_account):
+    """Positive cessation from the actual resource owners, including old episodes."""
+    from . import admission_drain, ending, episodes, scheduler, submission
+    from ..worker_manager import attempts, owner_phase_start as custody
+    members = {run['job_id'] for run in runs}
+    def refuse(condition, identity, how):
+        _refuse('Job ' + work_id + ' cannot be archived: ' + condition + ' ' + identity + '; ' + how + ', then retry ' + step('archive', job=work_id))
+    # The serving scheduler (a daemon, not an operator step) owns these.
+    scheduled = 'the serving scheduler must finish it (' + step('status') + ' shows it)'
+    def removal(attempt, run=None):
+        # The attempt's own removal (02U): the preview is read-only and, with
+        # the manager stopped, prints the `manager settlement-remove` that
+        # settles the runtime, its allocation and any review custody.
+        if run is None:
+            allocation = scheduler.allocation_of(store, attempt)
+            stage = allocation and submission.stage_row(store, allocation['stage_id'])
+            run = stage['job_id'] if stage else None
+        if run is None:
+            return scheduled
+        return 'preview its removal with ' + step('removal', run=run, attempt=attempt) + ' and run the removal it prints'
+    for effect in admission_drain.pending_effects(store):
+        if effect['job_id'] in members:
+            refuse('outstanding launch', effect['operation_id'], scheduled)
+    for pending in ending.pending_endings(store):
+        if pending['job_id'] in members:
+            refuse('unfinished ending', pending['attempt_id'], scheduled)
+    for run in runs:
+        for stage in submission.stages_of(store, run['job_id']):
+            for allocation in scheduler.allocation_rows(store, stage['stage_id']):
+                if allocation['allocation_state'] != 'released' or scheduler.settlement_pending(store, allocation['assignment_id']):
+                    refuse('unsettled allocation', allocation['assignment_id'], removal(allocation['assignment_id'], run['job_id']))
+            if stage['kind'] == 'integration':
+                for episode in episodes.episodes_of(store, stage['stage_id']):
+                    if scheduler.allocation_of(store, episode['attempt_id']) is None:
+                        continue
+                    account = None if integration_account is None else integration_account(episodes.attempting(stage, episode))
+                    if integration_account is None or account is not None and not account.get('committed'):
+                        refuse('pending or uncertain integration', episode['attempt_id'], scheduled)
+    runtimes = attempts.runtime_recovery_inventory(control)
+    for record in runtimes:
+        fixed = record['runtime']['assignment']
+        if fixed['work_ref'] == dict(authority_uuid=store.authority_uuid, work_id=work_id):
+            if not (admission_drain._settled_runtime(record) or custody._ceased(control, record)):
+                refuse('live or uncertain runtime', record['attempt_id'], removal(record['attempt_id']))
+    for offer in admission_drain._unsettled_offers(control, runtimes):
+        if offer['work_id'] == work_id and offer['authority_uuid'] == store.authority_uuid:
+            refuse('unsettled offer', offer['offer_id'], scheduled)
+    for line in read_rows(control._connection, 'review_lines', columns=('line_id',), equal=(('authority_uuid', store.authority_uuid), ('work_id', work_id))):
+        for table, key in (('line_writers', 'writer_id'), ('review_attachments', 'attachment_id')):
+            for active in read_rows(control._connection, table, columns=(key, 'runtime_attempt_id'), equal=(('line_id', line['line_id']), ('state', 'active'))):
+                refuse('unreleased custody', active[0], removal(active[1]))
+
+
+def _mirror(store, receipt):
+    """The exact Authority receipt, with Authority order independent of mirror order."""
+    from ..contracts import digest
+    operation = 'authority-archive:' + digest(dict(operation=receipt['operation_id']))[7:]
+    return store.transact(operation, KIND, job_signature(KIND, receipt), lambda connection: receipt)
+
+
+def change_authorized(store, authority, owner, *, work, archived, operation_id, operations, control, integration_account=None):
+    """S7 owner API; S6 wires the CLI after this slice. No cross-store locks.
+
+    Commit at Authority, then mirror its immutable receipt. Exact retry heals
+    the crash cut without rechecking old eligibility or undoing a later restore.
+    """
+    from ..authority import job_archive as archive, Refusal
+    from . import projection
+    core = authority._core
+    work_id, actor, signature = archive.intent(core, owner, work, archived, operation_id)
+    if store.authority_uuid != authority.authority_uuid:
+        raise Refusal('archive stores belong to different Authorities')
+    receipt = archive.replay(core, operation_id, signature)
+    if receipt is not None:
+        _mirror(store, receipt)
+        return receipt
+    expected = core._store.read_snapshot(lambda: dict(work=authority.project_work(work_id), selection=authority.job_runs(work_id), archive=authority.job_archive(work_id)))
+    from . import admission_drain
+    versions = (admission_drain.revision(store), admission_drain.revision(control))
+    before = _identity(store, work_id)
+    if archived and expected['work']['status'] != 'closed':
+        raise Refusal('Job is open; close it with ' + step('close', job=work_id, outcome='OUTCOME') + ' before ' + step('archive', job=work_id))
+    document = projection.status(store, operations, observed_at=store._now())
+    runs = [one for one in document['jobs'] if run_work(one) == work_id]
+    known = {one['job_id'] for one in runs}
+    if archived:
+        pending = archive.pending(core, expected['selection'])
+        if pending:
+            _refuse('pending replacement Run ' + pending[-1]['job_id'] + '; withdraw it with ' + step('withdraw_replacement', job=work_id, run=pending[-1]['job_id']))
+        required = {row['job_id'] for row in expected['selection']['history'] if row['disposition'] != 'replacement-withdrawn'}
+        unknown = sorted(required - known | {run for run, state in before[0] if state == 'reserved'})
+        if before[2]:
+            _refuse('pending owner Start for Run ' + before[2][0] + '; withdraw it with ' + step('withdraw_start', run=before[2][0]))
+        _archive_safety(store, control, work_id, runs, integration_account)
+        check(expected['work'], authority.work_display_id(work_id), runs, expected['selection'], unknown)
+    if _identity(store, work_id) != before or versions != (admission_drain.revision(store), admission_drain.revision(control)):
+        _refuse('Run state changed; inspect ' + step('view', job=work_id) + ' and retry with a new operation id')
+    receipt = archive.record(core, owner, work=work_id, archived=archived, operation_id=operation_id, expected=expected, runs=known)
+    _mirror(store, receipt)
+    return receipt
 
 
 def select(document, mode="visible"):

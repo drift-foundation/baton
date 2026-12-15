@@ -24,7 +24,7 @@ root before record. No bearer byte is ever opened or reported; the answer
 names paths only. Idempotent: a second sweep finds nothing to remove.
 
 Run by the serving manager at startup and after each between-sweeps round of
-owner requests, and by the owner as `manager credential-sweep --instance
+owner requests, and by the owner as `instance credential-sweep --instance
 <instance.json>`.
 """
 import json
@@ -119,24 +119,27 @@ def serving_sweep(control, configuration, stream=None):
     try:
         report = sweep(control, homes)
     except (ContractRefusal, OSError) as failure:
-        print(f"credential sweep refused: {type(failure).__name__}; run `manager credential-sweep "
+        print(f"credential sweep refused: {type(failure).__name__}; run `instance credential-sweep "
               f"--instance <instance.json>` to retry and see what is held", file=stream or sys.stderr, flush=True)
         return None
     for path in report["removed"]:
         print(f"credential sweep removed {path}", file=stream or sys.stderr, flush=True)
     for one in report["failed"]:
         print(f"credential sweep could not prove {one['path']} gone ({one['why']}); remove it by hand "
-              f"after checking no container mounts it, then run `manager credential-sweep`",
+              f"after checking no container mounts it, then run `instance credential-sweep`",
               file=stream or sys.stderr, flush=True)
     return report
 
 
-def main(argv, *, clock=None, stream=None):
+def main(argv, *, clock=None, stream=None, prog=None, command=None):
     parser = command_errors.ArgumentParser(
-        prog="manager credential-sweep",
+        prog=prog or "baton-v12-stack instance credential-sweep",
         description="Remove credential slots and lifecycle records of attempts the control store shows ended; "
                     "keeps every slot whose runtime may still hold it. Prints removed, kept and failed paths.")
-    parser.add_argument("command", choices=COMMANDS)
+    if command is None:
+        parser.add_argument("command", choices=COMMANDS)
+    else:
+        parser.set_defaults(command=command)
     parser.add_argument("--instance", required=True, help="installed instance.json selector")
     args = parser.parse_args(argv)
     from datetime import datetime, timezone
