@@ -1,58 +1,100 @@
 # Installing a Baton release
 
-A release archive cut after 04T carries the frozen runtime, the worker image
-build inputs and this guide. Its installed command builds the worker images on
-your machine and records what each worker needs. Releases cut before 04T
-(12.0.0-rc.1 and 12.0.0-rc.2) are runtime-only: they carry no `worker-context/`,
-so `pool install-images` refuses there and their images must be built from a
-checkout. Two further limits are stated plainly:
+This guide takes a new Linux machine, with nothing Baton-related on it, to an
+installed instance running its first Run. Everything it uses ships in the
+release archive: the frozen runtime (`distro/`), the worker image build inputs
+(`worker-context/`), this guide and the documentation in `docs/`. No Baton
+source checkout, development environment or `just` is needed.
 
-- The **clean-install gate** (a fresh container that installs the archive and
-  completes one Job) is not yet part of `just release`. Its plan and runner
-  contract exist (`python/tools/clean_install_gate.py`), tested only with a
-  simulated runner. A release is certified by its full `just test-all`, not by a
-  real end-to-end installation.
-- `pool compose-worker` still needs the image fields named explicitly;
-  `pool add-worker` (Job 04S, below) reads them from the record as defaults.
+The one thing you may already have is a **credential broker** in
+`~/.config/baton/broker`, holding provider accounts another Baton instance on
+this machine uses. Both cases are covered under
+[Provider accounts and the broker](#provider-accounts-and-the-broker): with no
+broker, you create it; with one, you reuse it and never recreate or copy it.
+
+## Documentation in this release
+
+All of it is in this archive, beside this guide:
+
+- [Effective Baton](docs/EFFECTIVE-BATON.md): the copilot and owner guide. Start
+  here once the instance runs: how owners and copilots work with Baton, with a
+  section to paste into your project's `AGENTS.md`.
+- [Using Baton effectively](docs/effective_baton/README.md): step-by-step pages
+  for common operator tasks.
+- [Operator README](README.md): the installation steps at a glance, and a
+  second instance on the same machine.
+- [Broker accounts](docs/BROKER-ACCOUNTS.md): provider accounts, the broker root,
+  its contract and the custody guard.
+- [Worker instructions](../docs/V12-WORKER-INSTRUCTIONS.md): the instructions every
+  worker receives with its Run, exactly as delivered.
+
+Every command also answers `--help` with its exact operands.
 
 ## Prerequisites
 
-Use Linux x86-64, a Docker daemon accessible to the installing account, Git for
-your project's repositories, tar, and Python 3 (one JSON read in the first-Run
-commands below). The frozen runtime itself needs no host Python environment, pip
-or Baton checkout. Allow disk space for two worker
-images, their build cache and each instance's workspaces. Image builds need
-network access for the recipes' base image, apt and npm inputs. The Python
-wheels are shipped inside the archive and pinned by hash; this does not pin the
-upstream base/apt/npm supply chain or promise identical image IDs across machines.
+Check each item, and install what is missing. The commands shown are for
+Debian or Ubuntu; use your distribution's equivalents elsewhere.
 
-Select an existing nonzero **workspace group** the account can use; configure its
-numeric gid in the worker pool. There is no required gid 1001. Provision writable,
-disk-backed instance/workspace roots outside the unpacked release and project
-checkout. Select a private **broker root** for credential sources. Instances using
-the same provider account must use the same broker root and one refresher; use
-private credential files owned by the installing account. Never copy another
-machine's credentials into the release. After bootstrap, log each account into
-the broker and register it with the instance using
-`baton-v12-stack account add <claude-|codex-account> --instance <instance.json> --request-id <new-uuid>`,
-then `baton-v12-stack account check --instance <instance.json>` (Job 04S; see
-[Broker accounts](docs/BROKER-ACCOUNTS.md)); the registry is written for you.
+- **Linux on x86-64.** Check: `uname -m` prints `x86_64`.
+- **Docker, usable without sudo.** The worker images are built and run with
+  Docker. Check: `docker info` succeeds as your own user. If `docker` is
+  missing, install Docker Engine (`sudo apt install docker.io`, or Docker's own
+  packages). If `docker info` says permission denied, add yourself to the
+  `docker` group, `sudo usermod -aG docker "$USER"`, then log out and in again;
+  `id -nG | grep -qw docker && echo ok` checks it.
+- **Shell tools:** `tar`, `sha256sum`, `uuidgen`, `git` and `python3` (one JSON
+  read in the first-Run commands). Check: `command -v tar sha256sum uuidgen git python3`
+  prints five paths. Install: `sudo apt install tar coreutils uuid-runtime git python3`.
+  The frozen runtime brings its own interpreter: it needs no Python environment,
+  pip or virtualenv.
+- **Provider CLIs, for logging in.** Logging a provider account into the broker
+  runs that provider's CLI on this machine: `claude` for a Claude account and
+  `codex` for a Codex account. You need only the ones you will log in with, and
+  only when a login is required (an existing broker account that is logged in
+  needs none). Check: `claude --version`, `codex --version`. Install with Node.js
+  and npm (`sudo apt install nodejs npm`, Node.js 18 or newer):
+  `npm install -g @anthropic-ai/claude-code` and `npm install -g @openai/codex`
+  (with a user-writable npm prefix, or with sudo). The workers use their own
+  pinned CLIs inside the worker images, not these.
+- **A workspace group.** Workers write their workspaces through a dedicated,
+  nonzero group that your account holds and nothing else uses. Create it once:
+  `sudo groupadd --system baton-workspace && sudo usermod -aG baton-workspace "$USER"`,
+  then log out and in again. Check: `id -nG | grep -qw baton-workspace && echo ok`.
+- **A worker network.** Workers reach their provider through a Docker network
+  you name. Create a dedicated one once: `docker network create baton-workers`.
+  Check: `docker network inspect baton-workers`. (Docker's default `bridge`
+  network also gives outbound access; a network that limits egress to the
+  providers is better, if your site provides one.)
+- **Network access and disk space.** Building the worker images downloads the
+  recipes' base image, apt and npm inputs (the Python wheels ship in the archive,
+  pinned by hash). Allow disk space for two worker images, their build cache and
+  each instance's repositories and workspaces.
 
-Prepare your operator-selected `inputs.json` (`baton.v12.stack-bootstrap/1`):
-owner/receipt participants, retention and integration policy, worker pool and
-workspace group, credential-source registry with `broker_root`, and provider
-settings. These are installation selections, not release test fixtures. Use the
-bootstrap and pool help in the shipped executable for the supported options and
-[the stack reference](docs/STACK.md#just-bootstrap--the-deployment-itself) for the
-input schema. An empty pool installs an idle instance but cannot run a Job.
+## Where state goes
+
+Pick the locations once; the commands below use these variables. All of them are
+yours to choose, outside the unpacked release, on disk-backed storage:
+
+| What | Where (as below) | Holds |
+| --- | --- | --- |
+| Unpacked release | `$HOME/baton/release-<version>` | `distro/`, `worker-context/`, `INSTALL.md`, `docs/`; read-only use |
+| Image state | `$HOME/baton/images` | `worker-images.json` and the build logs; the images themselves live in Docker |
+| Inputs document | `$HOME/baton/config/inputs.json` | your bootstrap selections |
+| Instance | `$HOME/baton-instances/<name>/instance` | `instance.json`, its copy of the runtime, stores (`db/`), configuration (`config/`, including the credential-source registry), logs, the cloned project repositories and the workspaces |
+| Broker root | `~/.config/baton/broker` (the default) | one directory per provider account (`claude-<name>`, `codex-<name>`); shared by every instance on this machine |
+
+Keeping instances under `~/baton-instances` lets every instance's account checks
+find a stray second copy of an account's login. Provider logins never go
+anywhere else, including the CLIs' own `~/.claude` and `~/.codex`.
 
 ## What a release ships
 
-`~/opt/baton/releases/<version>/` holds the archive, `MANIFEST.json`,
-`evidence.json` and `SHA256SUMS`. The archive unpacks to:
+A release is published as a directory holding the archive,
+`MANIFEST.json`, `evidence.json` and `SHA256SUMS`. The archive unpacks to:
 
 ```
-INSTALL.md                       this guide, from the released commit
+INSTALL.md                       this guide
+docs/                            the documentation listed above
 distro/                          the frozen runtime and its one executable
 distro/_internal/                its interpreter and pinned libraries (no host Python)
 distro/release.json              the release label `identity` reports
@@ -65,24 +107,23 @@ worker-context/wheels/           the locked Python wheels, used offline
 `MANIFEST.json` names the `CONTEXT.json` digest (`worker_context`) and each
 provider's image record (`worker_images`); `distro/worker-images.json` is bound
 by the runtime digest. Image IDs in the release's record are the release
-machine's build results. On another machine, use the record your own
+machine's build results. On your machine, use the record your own
 installation writes (below).
 
 ## Unpack and install the worker images
 
-Verify the release's published SHA256SUMS before unpacking. Replace `<version>`
-with a release cut after 04T (one whose archive lists `worker-context/`). Set the
-absolute paths for your release, image state, instance, input document and
-**your project** repository (the project need not be Baton):
+In the directory holding the release files, verify them, then unpack. Replace
+`<version>` with the release's version and `<name>` with a name for your
+instance, and set **your project** repository (the project need not be Baton):
 
 ```sh
 sha256sum -c SHA256SUMS
-release_dir=/srv/baton-release
-image_state=/srv/baton-images
-instance_dir=/srv/baton-instance
-inputs_file=/srv/baton-config/inputs.json
-project_repo=/srv/my-project
-mkdir -p "$release_dir"
+release_dir="$HOME/baton/release-<version>"
+image_state="$HOME/baton/images"
+instance_dir="$HOME/baton-instances/<name>/instance"
+inputs_file="$HOME/baton/config/inputs.json"
+project_repo=/abs/path/to/your-project
+mkdir -p "$release_dir" "$(dirname "$inputs_file")"
 tar -xzf "baton-<version>-linux-x86_64.tar.gz" -C "$release_dir"
 baton="$release_dir/distro/baton-v12-stack"
 "$baton" pool install-images --request-id "$(uuidgen)" --state "$image_state"
@@ -123,17 +164,20 @@ them is typed. Only the expert `pool compose-worker` takes them explicitly
 `"$release_dir/worker-context/worker/verifier-layout-marker.json"` as
 `--verifier-layout`).
 
-## Bootstrap, register the project and create the first Run
+## Bootstrap the instance
 
 These are the installed command spellings of this release. `job create` takes
 the instance directory; lifecycle and catalog take the `instance.json` selector.
-No `just`, source tree or prepared venv is used. Install with an empty pool:
+Install with an empty pool:
 `"$baton" instance bootstrap --example-inputs > "$inputs_file"` writes the
-minimal document. Bootstrap records the project's HEAD commit as the revision
-new Jobs start from and prints it (`base`); name `line_declared_base` and
-`canonical_target_id` in the inputs to choose another. Bootstrap clones the project into the instance; it does not
-create a Job or silently choose provider credentials. Workers are added after
-installation (below), with defaults from the image record above.
+minimal document. Edit `owner_participant` and the receipt participants to the
+names you want; the other members are installation selections, explained by
+`"$baton" instance bootstrap --help`. Bootstrap records the project's HEAD commit
+as the revision new Jobs start from and prints it (`base`); name
+`line_declared_base` and `canonical_target_id` in the inputs to choose another.
+Bootstrap clones the project into the instance; it does not create a Job or
+choose provider credentials. Workers are added after installation (below), with
+defaults from the image record above.
 
 ```sh
 "$baton" instance bootstrap \
@@ -144,20 +188,91 @@ selector="$instance_dir/instance.json"
 "$baton" status --instance "$selector"
 ```
 
-Register a provider account (it runs `claude auth login` or
-`codex login --device-auth` only when the broker needs it), then add one
-implementation and one review worker. The first worker names the image state,
-the worker network, the workspace group and the default verification command;
-later workers inherit them. Each worker is applied on its own by the bootstrap
-repeat; no role or number of workers is required per account. `pool check`
-then says whether the pool is ready to schedule (for example, "no review
-worker: Runs cannot complete review"):
+## Provider accounts and the broker
+
+Workers never hold a provider login. Each account's login lives once, in the
+broker root (`~/.config/baton/broker` by default), and the broker hands workers
+short-lived access tokens only. An instance registers the accounts it uses in
+its credential-source registry (`$instance_dir/config/credential-sources.json`);
+`account add` writes it, so never edit it by hand. Account names are
+`claude-<label>` or `codex-<label>`. First see what exists:
+
+```sh
+"$baton" account list --instance "$selector"
+```
+
+It prints the broker root it uses, the root's contract, and one line per account
+already there: its token timing, whether it is registered with this instance and
+whether it needs a login. "no accounts under ..." means there is no broker yet.
+
+**(a) No broker yet.** Add each account you will use. `account add` creates the
+broker root (0700), runs the provider's login once in a private staging
+directory, installs the result in the broker and registers it with this
+instance:
 
 ```sh
 "$baton" account add claude-team --instance "$selector" --request-id "$(uuidgen)"
+```
+
+A `claude-*` account runs `claude auth login`; a `codex-*` account runs
+`codex login --device-auth`. Complete the login in your browser or terminal as
+the CLI asks.
+
+**(b) A broker already exists** in `~/.config/baton/broker` (another instance on
+this machine uses it). Do not create a second root, and do not copy any
+`.credentials.json` or `auth.json`. Register each existing account you want with
+the same command, naming the account exactly as `account list` printed it:
+
+```sh
+"$baton" account add claude-team --instance "$selector" --request-id "$(uuidgen)"
+```
+
+For an account that is present and logged in, `account add` only registers it:
+it runs no login and changes nothing in the broker. If your broker root is not
+the default, name it on the first `account add` with `--broker-root <root>`
+(one instance uses one root). Instances sharing a root share its accounts: size
+their worker pools together, and never log in to these accounts anywhere else.
+
+**Check, in both cases:**
+
+```sh
+"$baton" account check --instance "$selector"
+```
+
+It prints the broker root and contract, any second copy of a login it finds
+(`CUSTODY`, with its path and fix) and each registered account's token timing;
+exit status 1 names every fix.
+
+**An account whose login has lapsed.** An access token that is merely old is
+refreshed by the broker when a worker needs it, or now with
+`"$baton" account refresh --instance "$selector" --request-id "$(uuidgen)"`. An
+account the provider no longer accepts (its refresh was rejected, or a refresh
+was interrupted) is reported as `needs login` by `account list` and
+`account check`. Log it in again in place, which replaces only that account's
+login in the broker, for every instance that shares it:
+
+```sh
+"$baton" account login claude-team --instance "$selector"
+```
+
+Stop the instances that use the account first, or accept that their deliveries
+for it refuse until the login completes. See
+[Broker accounts](docs/BROKER-ACCOUNTS.md) for the root's layout, contract and
+custody guard.
+
+## Add workers
+
+Add one implementation and one review worker. The first worker names the image
+state, the worker network, the workspace group and the default verification
+command; later workers inherit them. Each worker is applied on its own by the
+bootstrap repeat; no role or number of workers is required per account.
+`pool check` then says whether the pool is ready to schedule (for example, "no
+review worker: Runs cannot complete review"):
+
+```sh
 "$baton" pool add-worker claude-team-impl --instance "$selector" --request-id "$(uuidgen)" \
   --role implementation --account claude-team --images "$image_state" \
-  --network <worker network> --workspace-group <workspace group> --verification 'sh tests/verify.sh'
+  --network baton-workers --workspace-group baton-workspace --verification 'sh tests/verify.sh'
 "$baton" pool add-worker claude-team-review --instance "$selector" --request-id "$(uuidgen)" \
   --role review --account claude-team
 "$baton" pool check --instance "$selector"
@@ -166,12 +281,21 @@ worker: Runs cannot complete review"):
 A Codex worker also names `--model` and `--reported-identity`. Each refusal
 names its fix; a serving instance refuses with `instance stop`.
 
-Select and retain fresh UUIDv4 values for `team_id` and `project_id`. Set
-`source_dir` to the exact implementation worker `nominated_source` from the
-installed `deployment.json` (normally `repo/source-<worker_id>`), not the original
-project path. Register with stable request IDs so a retry is the same request:
+## Register the project and create the first Run
+
+Select fresh UUIDv4 values for `team_id` and `project_id`, and keep them: the
+catalog knows your team and project by them. `source_dir` is the implementation
+worker's `nominated_source` in the instance's deployment,
+`$instance_dir/deployment.json` (normally `<instance>/repo/source-<worker_id>`),
+not the original project path. Register with stable request IDs so a retry is
+the same request:
 
 ```sh
+team_id=$(uuidgen -r)
+project_id=$(uuidgen -r)
+echo "team_id=$team_id project_id=$project_id" >> "$HOME/baton/config/ids.txt"
+source_dir=$(python3 -c 'import json,sys; print(next(w["deployment"]["nominated_source"] for w in json.load(open(sys.argv[1]))["workers"] if w["worker_id"] == sys.argv[2]))' \
+  "$instance_dir/deployment.json" claude-team-impl)
 "$baton" catalog register-team --instance "$selector" \
   --team "$team_id" --name 'My team' --request-id first-team
 "$baton" catalog register-project --instance "$selector" \
@@ -190,7 +314,7 @@ authority_uuid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))
   --acceptance 'The agreed behavior is implemented and verified.' \
   --work-scope src --test-scope tests \
   --verification 'sh tests/verify.sh' \
-  --request-file /srv/baton-config/first-run-request.json
+  --request-file "$HOME/baton/config/first-run-request.json"
 "$baton" status --instance "$selector"
 "$baton" tui --instance "$selector"
 ```
@@ -200,23 +324,12 @@ project's actual task and runnable check before submission. Retain the creation
 reply's Job and Run IDs; `job status J --instance "$selector"` reads that Job.
 A successful submission is not completion or acceptance; the TUI shows execution,
 review and any required owner action. Repeat the original request file/operands
-if the creation reply is lost.
+if the creation reply is lost. From here, [Effective Baton](docs/EFFECTIVE-BATON.md)
+covers working with Baton day to day.
 
-## Release qualification and tester-only inputs
+## Known limits of this release
 
-The clean-install gate's injected runner must create a fresh container and private
-Docker daemon, transfer only the archive bytes (no bind mounts), unpack, run
-`pool install-images`, bootstrap a deterministic fake provider, complete one Job,
-and read status and TUI. It must clean up its own container and fail on any failed
-step. Today only its plan is tested, with a simulated runner; it does **not**
-prove a real end-to-end install, and `just release` does not run it. The packaged
-test `tests.tools.test_packaged_worker_images` installs from a release-shaped
-tarball with the real frozen command and a **simulated** engine; it proves the
-command and the record, not a Docker build.
-
-`baton-w32577-reference:20260913`, the private-line image
-`baton-w71917-provider-gate:20260905`, and workspace gid **1001** are test-host
-setup, **never installation prerequisites**. Engine tests separately select their
-image digests and local group through the variables documented in
-[TESTING.md](python/TESTING.md). Do not copy those selections into user inputs,
-image installation or this clean-install gate.
+- `pool compose-worker` still needs the image fields named explicitly;
+  `pool add-worker` reads them from the image record as defaults.
+- A release is certified by its full test suite, not yet by a real end-to-end
+  installation on a fresh machine.

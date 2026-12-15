@@ -5,6 +5,7 @@ import contextlib
 import importlib
 import inspect
 import io
+import os
 import re
 from pathlib import Path
 import subprocess
@@ -465,8 +466,11 @@ class EveryDocumentedCommandIsInstalled(unittest.TestCase):
     def documents(self):
         """04M: every maintained page under v12/, recursively; development
         records (work/) and build output are not maintained documentation."""
-        return sorted(path for path in V12.rglob("*.md")
-                      if not {"work", "build", "__pycache__"} & set(path.relative_to(V12).parts[:-1]))
+        # 04Z: and every page a release ships, wherever it lives in the source tree.
+        from tools import release
+        shipped = {(V12.parent / page).resolve() for page, _ in release.SHIPPED_DOCS}
+        return sorted({path for path in V12.rglob("*.md")
+                       if not {"work", "build", "__pycache__"} & set(path.relative_to(V12).parts[:-1])} | shipped)
 
     def test_every_quoted_command_parses_through_the_router(self):
         leaves = installed_leaves()
@@ -476,29 +480,33 @@ class EveryDocumentedCommandIsInstalled(unittest.TestCase):
                 seen += 1
                 why = "; ".join(invocation_problems(doc_argv(placeholders_whole(text)), leaves)) or None
                 if why is not None and not marked:
-                    problems.append("%s:%d: %s :: %s" % (document.relative_to(V12), number, why, text.strip()))
+                    problems.append("%s:%d: %s :: %s" % (os.path.relpath(document, V12), number, why, text.strip()))
                 elif why is None and marked:
                     problems.append("%s:%d: marked, yet the router serves it as written :: %s"
-                                    % (document.relative_to(V12), number, text.strip()))
+                                    % (os.path.relpath(document, V12), number, text.strip()))
         self.assertGreater(seen, 50)
         nouns = stack_nouns()
         for document in self.documents():
             for number, name, text in unassigned_invocations(document, nouns):
                 problems.append("%s:%d: $%s invokes a stack noun but this document never assigns %s a path ending in "
                                 "baton-v12-stack, so the command cannot be checked :: %s"
-                                % (document.relative_to(V12), number, name, name, text))
+                                % (os.path.relpath(document, V12), number, name, name, text))
         self.assertEqual(problems, [], "\n".join(problems))
 
     def test_no_bare_quote_names_a_refused_spelling(self):
-        problems = ["%s:%d: %s" % (document.relative_to(V12), number, quoted)
+        problems = ["%s:%d: %s" % (os.path.relpath(document, V12), number, quoted)
                     for document in self.documents() for number, quoted, marked in doc_bare_refusals(document)
                     if not marked]
         self.assertEqual(problems, [], "\n".join(problems))
 
     def test_the_scan_reaches_nested_and_top_level_pages(self):
-        found = {path.relative_to(V12).as_posix() for path in self.documents()}
+        found = {os.path.relpath(path, V12) for path in self.documents()}
         for page in ("README.md", "docs/effective_baton/README.md", "docs/EFFECTIVE-BATON.md"):
             self.assertIn(page, found)
+        # 04Z: the scan covers every page the release ships (the archive's copies differ only in links).
+        from tools import release
+        for page, _ in release.SHIPPED_DOCS:
+            self.assertIn(os.path.relpath(V12.parent / page, V12), found)
         self.assertFalse([one for one in found if one.startswith(("work/", "python/build/"))])
 
     def test_the_bare_check_flags_old_spellings_and_honours_markers_and_rename_lines(self):
@@ -811,7 +819,8 @@ def just_quotes(path):
 
 
 class TheReadmeQuotesJustRecipes(unittest.TestCase):
-    """04M: v12/README.md quotes the source checkout's recipes as v12/justfile
+    """04M: v12/docs/RELEASING.md (the developer page that took v12/README.md's
+    source recipes in 04Z) quotes the source checkout's recipes as v12/justfile
     declares them: the recipe exists, and a quote with operands gives at least
     the required ones and no more than the recipe takes. A bare `just NAME`
     names the recipe in prose."""
@@ -820,8 +829,8 @@ class TheReadmeQuotesJustRecipes(unittest.TestCase):
         recipes = just_recipes(V12 / "justfile")
         self.assertEqual(recipes["bootstrap"], (1, 4))
         self.assertEqual(recipes["release"], (1, None))
-        self.assertGreater(len(list(just_quotes(V12 / "README.md"))), 10)
-        problems = just_problems(V12 / "README.md", recipes)
+        self.assertGreater(len(list(just_quotes(V12 / "docs" / "RELEASING.md"))), 10)
+        problems = just_problems(V12 / "docs" / "RELEASING.md", recipes)
         self.assertEqual(problems, [], "\n".join(problems))
 
     def test_the_check_flags_an_unknown_recipe_and_extra_operands(self):

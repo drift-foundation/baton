@@ -7,8 +7,8 @@ what applies to it.
 
 The guide works through common situations and the reasoning behind them. It
 suggests ways of working; it does not prescribe an organization. Exact
-operands live in each command's `--help`, and the operator reference is
-[STACK](STACK.md). Normative behavior is in [DESIGN](DESIGN.md).
+operands live in each command's `--help`; installing and operating an instance
+are in [INSTALL.md](../INSTALL.md) and the [operator README](../README.md).
 
 Step-by-step pages for common operator tasks live beside this guide in
 [effective_baton](effective_baton/README.md):

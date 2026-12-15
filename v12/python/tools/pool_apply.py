@@ -306,7 +306,7 @@ def composition(instance, worker_id, args, document, settings, runner):
     if not network or group is None:
         raise PoolRefusal(
             "the first worker names the host's worker network and workspace group: --network <docker network> "
-            "and --workspace-group <group name or id> (DEPLOYMENT.md, host provisioning); later workers inherit "
+            "and --workspace-group <group name or id> (INSTALL.md, Prerequisites); later workers inherit "
             "them. Nothing was changed.")
     group = _group(group)
     participant = args.participant or "worker." + worker_id

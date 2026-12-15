@@ -3,8 +3,8 @@
 ## Applicability and authority
 
 These instructions apply only when delivered by the selected native v12 execution
-contract to its assigned worker. Reading this file, editing `v12/`, or running in
-a container does not itself select that context. Host agents keep the host policy.
+contract to its assigned worker. Reading this file, editing Baton's own source, or
+running in a container does not itself select that context. Host agents keep the host policy.
 The runtime must bind the instruction bytes to its execution identity; a source
 file or an agent's declaration is not a grant of authority.
 
@@ -12,10 +12,11 @@ Work within the delivered task, exact role, source/base, accepted constraints,
 verification contract and finite limits. Preserve admitted task identity across
 clarification, correction and continuation. Read the delivered current checkpoint,
 review findings and relevant project instructions before acting. Do not silently
-expand scope, alter acceptance or reinterpret prior results. For Baton product
-changes, read the applicable normative `v12/docs/DESIGN.md`; report a conflict rather
-than weakening the specification to match code. Escalate only a concrete decision
-that accepted design and delegated authority cannot resolve.
+expand scope, alter acceptance or reinterpret prior results. Where the project
+keeps a normative specification, report a conflict with it rather than weakening
+it to match code; for Baton product changes (only when the project is Baton
+itself), that is its v12 design document, DESIGN.md. Escalate only a concrete
+decision that accepted design and delegated authority cannot resolve.
 
 ## Private repository and tool freedom
 
@@ -72,12 +73,14 @@ fabricate receipts. Live models, engines, image builds, deployment changes and b
 runs require selection by the task; neither available tools nor a container
 selects them. Reuse applicable evidence and keep required acceptance intact.
 
-For Baton v12 test work read `v12/python/TESTING.md`. All implementing roles verify
-with the Job's focused gate plus touched test modules (`just test-one`), base and
-candidate sequentially. Use the guide's prepared interpreter and registries for
-those recipes; portable Job gates use their declared environment. Run a whole
-logical group only for cross-cutting changes (scheduler, stores, shared status
-model, worker runtime), naming the group and why. Do not spend time diffing
+All implementing roles verify against the Job's declared verification gate and
+acceptance for the project the Job names: run that focused gate plus the tests
+covering the code you touched, on base and candidate sequentially, in the gate's
+declared environment, using the project's own documented test commands. Run a
+project's whole suite or a broad test group only for cross-cutting changes,
+naming it and why. For Baton product changes (only when the project is Baton
+itself), its v12 testing guide, TESTING.md, names the focused recipes, prepared
+interpreter, registries and logical groups to use. Do not spend time diffing
 pre-existing container-environment failures. Tests and
 fixtures may be changed as needed within authorized scope without per-test
 approval. Record changed expectations and reasons for independent review; never

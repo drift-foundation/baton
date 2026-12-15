@@ -60,10 +60,12 @@ class ReleaseTarballInstall(packaging.Fixture):
         shutil.copytree(self.distro, distro, symlinks=True)
         (distro / worker_image_install.RECORD).write_text(json.dumps(self.shipped, indent=1, sort_keys=True) + "\n")
         release_label.write(distro, release_label.released("12.0.0-rc.99", "f" * 40))
-        (stage / release.INSTALL).write_text("# fixture guide\n")
+        # 04Z: the user documentation this tree ships, as `just build` writes it.
+        release.ship_docs(Path(__file__).resolve().parents[4], stage)
         self.archive = self.root / "baton-12.0.0-rc.99-linux-x86_64.tar.gz"
         release._deterministic_tar({"distro": distro, release.WORKER_CONTEXT: context,
-                                    release.INSTALL: stage / release.INSTALL}, self.archive, 0)
+                                    release.INSTALL: stage / release.INSTALL, release.DOCS: stage / release.DOCS},
+                                   self.archive, 0)
         shutil.rmtree(stage)
         shutil.rmtree(source)
         self.unpacked = self.root / "unpacked"
@@ -71,6 +73,8 @@ class ReleaseTarballInstall(packaging.Fixture):
         with tarfile.open(self.archive, "r:gz") as held:
             self.assertEqual({m.name.split("/")[0] for m in held.getmembers()}, set(release.ARCHIVED))
             held.extractall(self.unpacked, filter="data")
+        # Self-contained: every shipped link resolves inside the unpacked release.
+        self.assertEqual(release.check_docs(self.unpacked), [])
         self.bin = self.root / "bin"
         self.bin.mkdir()
         (self.bin / "docker").write_text(ENGINE)

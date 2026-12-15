@@ -17,11 +17,7 @@ and says so. No output carries credential contents.
 `--request-id O` is a fresh UUID you generate: the same id with the same
 arguments prints the original result and changes nothing, the same id with
 other arguments refuses, and a refused request keeps no receipt (receipts live
-under `<destination>/config/account-requests/`). The source recipes
-`just broker-accounts` and `just provider-checks` are retired and name these
-commands. `python3 v12/python/tools/broker_accounts.py` remains a source-only
-tool operating on a root rather than an instance; its subcommands are described
-below.
+under `<destination>/config/account-requests/`).
 
 ## Root and accounts
 
@@ -46,9 +42,9 @@ atomic, proved whole before it is published); do not hand-edit it:
 
 ```json
 {"schema": "baton.user-credential-sources/1",
- "broker_root": "/home/<user>/.config/baton/broker",
+ "broker_root": "<your home>/.config/baton/broker",
  "sources": [{"provider": "operator-file", "reference": "claude-main",
-              "path": "/home/<user>/.config/baton/broker/claude-main/.credentials.json",
+              "path": "<your home>/.config/baton/broker/claude-main/.credentials.json",
               "format": "claude-oauth-broker", "token_endpoint": "https://...", "client_id": "..."}]}
 ```
 
@@ -56,9 +52,13 @@ With `broker_root` named, every brokered source must be exactly
 `<broker_root>/<claude-*|codex-*>/<provider file>`; otherwise delivery and
 `bootstrap` preflight refuse. A registry written before 049 may omit it, but its
 brokered sources must still share one root. `account check` prints the
-root and where it came from ([Provider checks](PROVIDER-CHECKS.md)).
+root and where it came from.
 
-## Subcommands
+## What the verbs do
+
+`account check` runs `check` and `status` below for the instance's registered
+accounts, `account list` runs `status` for every account in the root, and
+`account refresh` and `account login` run `refresh` and `login`.
 
 - `check`: the root's contract and the custody guard only. Exit 1 when a second
   copy is found (each `CUSTODY` line names its path and fix), 0 otherwise.
@@ -89,8 +89,8 @@ root and where it came from ([Provider checks](PROVIDER-CHECKS.md)).
   any failure the source and both markers stay as they were. The staging
   directory is always removed.
 
-  Stop the stack (`just stop`) before logging in, or accept that deliveries for
-  that account refuse until the login completes.
+  Stop the stack (`baton-v12-stack instance stop --instance I`) before logging
+  in, or accept that deliveries for that account refuse until the login completes.
 
 The default endpoints and client ids were read from the installed CLIs
 (Claude Code 2.1.346, Codex 0.174.0). The owner's live check (03B rollout,
@@ -114,8 +114,7 @@ I=~/baton-instances/<ts>/instance/instance.json
 ## The broker root contract
 
 Several instances, possibly running different releases, share one root, so the
-root is a versioned contract: `credential_broker.BROKER_CONTRACT_VERSION`
-(`v12/python/tools/credential_broker.py`), currently **2**. A release's
+root is a versioned contract, currently **2**. A release's
 `MANIFEST.json` records it as its broker contract.
 
 What the contract covers:
@@ -157,8 +156,9 @@ Rules every release follows:
 2. A root whose `compatible_with` > `N` is a **newer, incompatible contract**:
    delivery and the `account` verbs refuse, before the source is
    opened, with the fix: upgrade that instance to a release whose broker contract
-   is at least `compatible_with` (`just releases`, then
-   `just deploy <instance> <version>`). The refusing release never writes the
+   is at least `compatible_with` (unpack that release and run its
+   `baton-v12-stack instance upgrade-runtime --instance I --distro <its distro>`
+   with the stack stopped). The refusing release never writes the
    source, the markers or the contract file.
 3. Before it writes a source (a refresh or a login), a release stamps the
    contract file, only ever raising `version` to its own and `compatible_with`
@@ -175,7 +175,7 @@ Rules every release follows:
 Subscription refresh tokens rotate on every refresh, so a second copy of an
 account's login is a second refresher, and either side's first refresh logs the
 other out. Every `account` verb runs the
-guard (`v12/python/tools/broker_custody.py`) and name each copy with its path and
+guard and names each copy with its path and
 fix. It reads only these **known locations** and never crawls a home directory:
 
 - The instances root `~/baton-instances` (`BATON_INSTANCES_ROOT` overrides it):
@@ -215,7 +215,7 @@ never log in to a broker account there.
 ## Adding a second instance on this box
 
 For another team's instance beside ours, same Unix user, same broker root and
-accounts (see also the v12 README, "A second instance on the same machine").
+accounts (see also the [operator README](../README.md#a-second-instance-on-the-same-machine)).
 
 1. **Check the root first.** From our instance:
    `baton-v12-stack account check --instance <our instance.json>` must show

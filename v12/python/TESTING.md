@@ -304,7 +304,7 @@ tree) and certifies only when every group in `GROUPS` is green, the ledger is
 OK, no skip falls outside `OPTIONAL_SKIPS` (the required engine cases
 included), and the log's source-identity header names that commit with zero
 changed files and an unchanged content digest. The five-group integration
-batch is not release evidence. See `v12/README.md`, "Installation and releases".
+batch is not release evidence. See `v12/docs/RELEASING.md`, "Installation and releases".
 
 ### Disk syncs are disabled for test runs
 

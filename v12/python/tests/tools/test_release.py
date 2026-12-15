@@ -3,7 +3,7 @@
 DETERMINISTIC AND OFFLINE. A disposable Git repository made here stands in for
 the protected checkout; the bundle build, `identity` and `docker build` are
 answered by an injected runner (`tests/tools/release_fixture.py`). What is proved
-is the contract in v12/README.md "Installation and releases": where a build
+is the contract in v12/docs/RELEASING.md "Installation and releases": where a build
 lands, what a release refuses and names as the fix, that the archive is
 deterministic and read-only, what MANIFEST.json and SHA256SUMS hold, that the
 tag command is printed and never run, and what `identity` reports.
@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -143,8 +144,11 @@ class TheBuildShipsWorkerImages(Fixture):
             self.assertEqual(argv[:3] + argv[4:5] + argv[6:], ["docker", "build", "-f", "--iidfile", "-t",
                                                                argv[7], "."])
         self.assertEqual(self.run.contexts, 1)
-        self.assertEqual((target / release.INSTALL).read_text(), "# Installing the fixture release\n")
+        # 04Z: the commit's own guide, its links rewritten to the archive's layout.
+        self.assertEqual((target / release.INSTALL).read_text().splitlines()[0], "# Installing a Baton release")
         self.assertIn(release.INSTALL, release.verify_sums(target))
+        record = json.loads((target / "BUILD.json").read_text())
+        self.assertEqual(sorted(record["docs"]), sorted(p for _, p in release.SHIPPED_DOCS if p != release.INSTALL))
 
     def test_the_staged_context_is_verified_against_the_build_record(self):
         target = self.build()
@@ -347,7 +351,7 @@ class OneReleaseCommand(Fixture):
         with tarfile.open(target / archive) as held:
             members = held.getmembers()
             names = [m.name for m in members]
-            self.assertEqual({n.split("/")[0] for n in names}, {"distro", "worker-context", "INSTALL.md"})
+            self.assertEqual({n.split("/")[0] for n in names}, {"distro", "worker-context", "INSTALL.md", "docs"})
             self.assertEqual(names, sorted(names))
             context = held.extractfile("worker-context/CONTEXT.json").read()
             self.assertEqual(manifest["worker_context"], {"context_sha256": hashlib.sha256(context).hexdigest(),
@@ -463,6 +467,143 @@ class OneReleaseCommand(Fixture):
                              str(self.repository)], stream=stream, run=self.run)
         self.assertEqual(code, 0)
         self.assertIn("tag -a v12.0.0-rc.1 " + self.commit, stream.getvalue())
+
+
+class TheReleaseIsSelfContained(Fixture):
+    """Job 04Z: a team using a release never needs, or is pointed at, Baton's
+    source tree. The archive carries the user documentation (`SHIPPED_DOCS`)
+    with links rewritten to its own layout; certification refuses a shipped
+    page whose link leaves the archive or that names a host or source path."""
+
+    ARCHIVE = "baton-12.0.0-rc.1-linux-x86_64.tar.gz"
+
+    def unpacked(self, target):
+        into = self.top / "unpacked"
+        with tarfile.open(target / self.ARCHIVE) as held:
+            held.extractall(into, filter="data")
+        return into
+
+    def change(self, page, text):
+        place = self.repository / page
+        place.write_text(place.read_text() + text)
+        release_fixture.git(self.repository, "commit", "--quiet", "-am", "doc change")
+        self.commit = release_fixture.git(self.repository, "rev-parse", "HEAD")
+        self.tree = release_fixture.git(self.repository, "rev-parse", "HEAD^{tree}")
+
+    def test_the_archive_lists_and_resolves_every_shipped_doc(self):
+        into = self.unpacked(self.release())
+        shipped = sorted(place for _, place in release.SHIPPED_DOCS)
+        found = sorted(p.relative_to(into).as_posix() for p in [into / release.INSTALL, *(into / "docs").rglob("*")]
+                       if p.is_file())
+        self.assertEqual(found, shipped)
+        self.assertIn("docs/EFFECTIVE-BATON.md", shipped)
+        self.assertIn("docs/V12-WORKER-INSTRUCTIONS.md", shipped)
+        self.assertIn("docs/README.md", shipped)
+        # Every relative link resolves inside the archive, and no page names the source tree.
+        self.assertEqual(release.check_docs(into), [])
+        links = [(page, link) for page in found for link in release.LINK.findall((into / page).read_text())]
+        self.assertGreater(len(links), 20)
+        # A link between shipped pages is rewritten to the archive's layout.
+        self.assertIn("](../INSTALL.md#prerequisites)", (into / "docs/README.md").read_text())
+        self.assertIn("](BROKER-ACCOUNTS.md)", (into / "docs/README.md").read_text())
+        # The worker instructions ship byte for byte: every adapter embeds them.
+        self.assertEqual((into / "docs/V12-WORKER-INSTRUCTIONS.md").read_bytes(),
+                         (self.repository / "docs/V12-WORKER-INSTRUCTIONS.md").read_bytes())
+
+    def test_install_lists_the_copilot_guide_first(self):
+        into = self.unpacked(self.release())
+        text = (into / release.INSTALL).read_text()
+        section = text.split("## Documentation in this release", 1)[1].split("\n## ", 1)[0]
+        listed = [link for _, link, _ in release.LINK.findall(section)]
+        self.assertEqual(listed[0], "docs/EFFECTIVE-BATON.md")
+        self.assertIn("copilot", section.split("\n- ")[1])
+        self.assertEqual(sorted(listed), ["docs/BROKER-ACCOUNTS.md", "docs/EFFECTIVE-BATON.md", "docs/README.md",
+                                          "docs/V12-WORKER-INSTRUCTIONS.md", "docs/effective_baton/README.md"])
+        # And every shipped page is reachable from INSTALL.md by links.
+        reached, todo = set(), [release.INSTALL]
+        while todo:
+            page = todo.pop()
+            if page in reached:
+                continue
+            reached.add(page)
+            for _, link, _ in release.LINK.findall((into / page).read_text()):
+                target = release._doc_target(page, link)
+                if target is not None and target[0].endswith(".md"):
+                    todo.append(target[0])
+        self.assertEqual(sorted(reached), sorted(place for _, place in release.SHIPPED_DOCS))
+
+    def test_a_broken_link_refuses_naming_the_page_and_link(self):
+        self.change("v12/docs/EFFECTIVE-BATON.md", "\nSee [the stack](STACK.md).\n")
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.release()
+        said = str(refused.exception)
+        self.assertIn("docs/EFFECTIVE-BATON.md:", said)
+        self.assertIn("(source-tree-only/v12/docs/STACK.md) does not resolve to a file inside the release", said)
+        self.assertIn("SHIPPED_DOCS", said)
+        self.assertFalse((self.base / "releases" / "12.0.0-rc.1").exists())
+
+    def test_a_doc_naming_a_home_path_refuses(self):
+        self.change("v12/docs/BROKER-ACCOUNTS.md", "\nThe root is /home/someone/.config/baton/broker.\n")
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.release()
+        said = str(refused.exception)
+        self.assertIn("docs/BROKER-ACCOUNTS.md:", said)
+        self.assertIn("names a home directory path ('/home/')", said)
+        self.assertFalse((self.base / "releases" / "12.0.0-rc.1").exists())
+
+    def test_source_tree_phrases_are_named(self):
+        for line, what in (("cd ~/src/baton", "a source directory path"),
+                           ("git clone https://example.invalid/baton.git", "a clone of Baton"),
+                           ("Start from a clone of Baton.", "a clone of Baton"),
+                           ("run python3 v12/python/tools/provider_checks.py", "a path into Baton's source tree"),
+                           ("then `just build <sha>`", "a source-only recipe")):
+            with self.subTest(line=line):
+                root = self.top / ("check-" + str(abs(hash(line))))
+                (root / "docs").mkdir(parents=True)
+                (root / release.INSTALL).write_text("# Guide\n" + line + "\n")
+                problems = release.check_docs(root)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("INSTALL.md:2: names " + what, problems[0])
+
+    def test_the_worker_instructions_are_checked_like_every_page(self):
+        # Job 051: no exemption; shipped verbatim still means checked.
+        root = self.top / "check-verbatim"
+        (root / "docs").mkdir(parents=True)
+        (root / "docs" / "V12-WORKER-INSTRUCTIONS.md").write_text("# W\nVerify with `just test-one`.\n")
+        problems = release.check_docs(root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("docs/V12-WORKER-INSTRUCTIONS.md:2: names a source-only recipe", problems[0])
+
+
+class TheWorkerInstructionsAreProjectNeutral(unittest.TestCase):
+    """Job 051: every worker adapter embeds these bytes, for any project (a
+    pushcoin trial as much as Baton itself). A worker verifies with its Job's
+    declared gate and acceptance; Baton-product guidance is only conditional."""
+
+    BATON_ONLY = re.compile(r"TESTING\.md|DESIGN\.md|\bjust [a-z]|\bv12/|baton_v12|PYTHONPATH|-m tools\.")
+    CONDITION = "For Baton product changes (only when the project is Baton itself)"
+
+    def text(self):
+        canonical = (Path(__file__).resolve().parents[4] / "docs/V12-WORKER-INSTRUCTIONS.md").read_bytes()
+        packaged = (Path(__file__).resolve().parents[2] / "src/baton_v12/provider_policy/worker_instructions.md")
+        self.assertEqual(packaged.read_bytes(), canonical)
+        return canonical.decode()
+
+    def test_no_unconditional_baton_only_command_or_path(self):
+        text = self.text()
+        for number, line in enumerate(text.splitlines(), 1):
+            for what, pattern in release.HOST_PATHS:
+                self.assertIsNone(pattern.search(line), "line " + str(number) + " names " + what)
+        sentences = re.split(r"(?<=[.;])\s+", " ".join(text.split()))
+        named = [sentence for sentence in sentences if self.BATON_ONLY.search(sentence)]
+        self.assertGreater(len(named), 1)
+        for sentence in named:
+            self.assertIn(self.CONDITION.lower(), sentence.lower(), sentence)
+
+    def test_verification_is_the_jobs_declared_gate_and_acceptance(self):
+        text = " ".join(self.text().split())
+        self.assertIn("verify against the Job's declared verification gate and acceptance for the project the Job names",
+                      text)
 
 
 class TheListing(Fixture):

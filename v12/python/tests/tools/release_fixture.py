@@ -72,6 +72,11 @@ def write_sources(checkout, schemas=SCHEMAS, broker=2):
     place.write_text("BROKER_CONTRACT_VERSION = %d\n" % broker)
     (Path(checkout) / "v12" / "justfile").write_text("# fixture\n")
     (Path(checkout) / "v12" / release.INSTALL).write_text("# Installing the fixture release\n")
+    # 04Z: the user documentation the commit ships, copied from this tree (INSTALL.md included).
+    source = Path(__file__).resolve().parents[4]
+    for page, _ in release.SHIPPED_DOCS:
+        (Path(checkout) / page).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / page, Path(checkout) / page)
     worker_context_fixture.write_sources(Path(checkout) / "v12")
     # The commit's own context writer: its presence marks a commit made after 04T.
     place = Path(checkout) / release.CONTEXT_WRITER

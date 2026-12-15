@@ -1,6 +1,6 @@
 """Builds, certified releases and deploys of the v12 runtime. Job 04A.
 
-v12/README.md, "Installation and releases", is the target this implements:
+v12/docs/RELEASING.md, "Installation and releases", is the target this implements:
 
     <root>/staged/snapshots/<ts>-baton-<sha8>/   `just build <sha>`: every build
         distro/            the frozen one-folder runtime (release.json: "staged <id>",
@@ -8,9 +8,10 @@ v12/README.md, "Installation and releases", is the target this implements:
         worker-context/    the worker image build inputs, pinned by CONTEXT.json (04T)
         BUILD.json         commit, tree, identity, runtime digest, store schema
                            versions, broker contract version, worker images and context
-        INSTALL.md, build.log, SHA256SUMS
+        INSTALL.md, docs/  the user documentation the commit ships (04Z, SHIPPED_DOCS)
+        build.log, SHA256SUMS
     <root>/releases/<version>/                   `just release <version>`, read-only
-        baton-<version>-linux-x86_64.tar.gz      distro/, worker-context/, INSTALL.md;
+        baton-<version>-linux-x86_64.tar.gz      distro/, worker-context/, INSTALL.md, docs/;
                                                  sorted entries, fixed mtimes
         MANIFEST.json, evidence.json, SHA256SUMS
     <root>/releases/current -> <version>         the highest certified version
@@ -85,7 +86,45 @@ WORKER_IMAGES = (("codex", "worker/Dockerfile.codex"), ("claude", "worker/Docker
 # builds WORKER_CONTEXT; INSTALL.md is the commit's own installation guide.
 WORKER_CONTEXT = "worker-context"
 INSTALL = "INSTALL.md"
-ARCHIVED = ("distro", WORKER_CONTEXT, INSTALL)
+DOCS = "docs"
+ARCHIVED = ("distro", WORKER_CONTEXT, INSTALL, DOCS)
+# 04Z: A RELEASE IS SELF-CONTAINED. The user documentation it ships, as (page in
+# the commit, place in the archive). Read from the BUILT commit's own copy of
+# this file by `ast`, like STORE_SOURCES; `just build` copies these pages and
+# rewrites their relative links to the archive's layout, and `just release`
+# refuses a page whose link leaves the archive or that names Baton's source tree
+# (`check_docs`). INSTALL.md lists them for the user, the copilot guide first.
+SHIPPED_DOCS = (
+    ("v12/INSTALL.md", "INSTALL.md"),
+    ("v12/docs/EFFECTIVE-BATON.md", "docs/EFFECTIVE-BATON.md"),
+    ("v12/docs/effective_baton/README.md", "docs/effective_baton/README.md"),
+    ("v12/docs/effective_baton/queue-work.md", "docs/effective_baton/queue-work.md"),
+    ("v12/docs/effective_baton/choose-pool-capacity.md", "docs/effective_baton/choose-pool-capacity.md"),
+    ("v12/docs/effective_baton/take-manual-control.md", "docs/effective_baton/take-manual-control.md"),
+    ("v12/docs/effective_baton/finish-and-archive.md", "docs/effective_baton/finish-and-archive.md"),
+    ("v12/README.md", "docs/README.md"),
+    ("v12/docs/BROKER-ACCOUNTS.md", "docs/BROKER-ACCOUNTS.md"),
+    ("docs/V12-WORKER-INSTRUCTIONS.md", "docs/V12-WORKER-INSTRUCTIONS.md"),
+)
+# Shipped byte for byte: the instruction text every worker adapter embeds (its
+# digest is part of each adapter), so its links are never rewritten. It is checked
+# like every other page (051): it is project-neutral, for any project's workers.
+VERBATIM_DOCS = ("docs/V12-WORKER-INSTRUCTIONS.md",)
+SHIPPED_DOCS_SOURCE = "v12/python/tools/release.py"
+LINK = re.compile(r"(\]\()([^)\s]+)(\))")
+# What a release user must never be pointed at: this machine's or the developer's
+# paths, a clone or checkout of Baton, a path into the source tree, source recipes.
+HOST_PATHS = (
+    ("a home directory path", re.compile(r"/home/")),
+    ("a source directory path", re.compile(r"~/src\b")),
+    ("a clone of Baton", re.compile(r"(?i)\bgit clone\b[^\n]*\bbaton\b|\b(clone|checkout) of (the )?baton\b|"
+                                    r"\bbaton (clone|checkout|source tree)\b|\bfrom a clone\b")),
+    ("a path into Baton's source tree", re.compile(
+        r"(?<![\w./-])(v12/|python/(tools|src|tests)/|src/baton_v12\b|tools/[a-z_]+\.py\b|"
+        r"tests/(tools|manager|job_manager|integration|authority|scenarios)/|-m tools\.|PYTHONPATH=)")),
+    ("a source-only recipe", re.compile(r"\bjust (setup|build|release|deploy|releases|channel|test[a-z-]*|"
+                                        r"bootstrap|promote|batch-evidence)\b")),
+)
 # A commit's own worker-context writer; a commit without it predates 04T.
 CONTEXT_WRITER = "v12/python/tools/worker_image_context.py"
 
@@ -277,6 +316,89 @@ def _owner_umask(function):
     return guarded
 
 
+def _doc_target(page, target):
+    """(file, anchor) of a relative link `target` written in `page`, both repository-relative; None for others."""
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target) or target.startswith("#"):
+        return None
+    path, _, anchor = target.partition("#")
+    return os.path.normpath(os.path.join(os.path.dirname(page), path)), anchor
+
+
+def ship_docs(checkout, into, shipped=None):
+    """04Z: the commit's shipped pages under `into`, links rewritten to the archive; {archive path: sha256}.
+
+    A link to another shipped page is rewritten to that page's place in the
+    archive; any other relative link is rewritten to `source-tree-only/<its page
+    in the commit>`, which no archive holds, so `check_docs` refuses it by name. A page listed but missing refuses, naming it.
+    """
+    checkout, into = Path(checkout), Path(into)
+    shipped = SHIPPED_DOCS if shipped is None else shipped
+    places = dict(shipped)
+    written = {}
+    for page, place in shipped:
+        try:
+            text = (checkout / page).read_text()
+        except OSError as failure:
+            raise ReleaseRefusal("the shipped page " + page + " cannot be read from the commit (" + type(failure).__name__
+                                 + "); add it, or drop it from SHIPPED_DOCS in " + SHIPPED_DOCS_SOURCE)
+
+        def moved(found, page=page, place=place):
+            target = _doc_target(page, found.group(2))
+            if target is None:
+                return found.group(0)
+            if target[0] not in places:
+                # Not shipped: named by its place in the source tree, which no archive holds.
+                return found.group(1) + "source-tree-only/" + target[0] + found.group(3)
+            rewritten = os.path.relpath(places[target[0]], os.path.dirname(place) or ".")
+            return found.group(1) + rewritten + ("#" + target[1] if target[1] else "") + found.group(3)
+        if place not in VERBATIM_DOCS:
+            text = LINK.sub(moved, text)
+        (into / place).parent.mkdir(parents=True, exist_ok=True)
+        (into / place).write_text(text)
+        written[place] = _sha256(into / place)
+    return written
+
+
+def check_docs(root):
+    """04Z: every problem of the shipped documentation under `root` (an unpacked or staged release), as text.
+
+    Every relative link of INSTALL.md and every page under docs/ must name a file
+    inside `root`; no page may name a host path, a clone of Baton, a path into the
+    source tree or a source-only recipe.
+    """
+    root = Path(root).resolve()
+    pages = ([root / INSTALL] if (root / INSTALL).is_file() else []) + sorted((root / DOCS).rglob("*.md"))
+    problems = []
+    for page in pages:
+        name = page.relative_to(root).as_posix()
+        for number, line in enumerate(page.read_text().splitlines(), 1):
+            for found in LINK.finditer(line):
+                target = _doc_target(name, found.group(2))
+                if target is None:
+                    continue
+                place = (root / target[0]).resolve()
+                if not place.is_relative_to(root) or not place.is_file():
+                    problems.append(name + ":" + str(number) + ": the link (" + found.group(2)
+                                    + ") does not resolve to a file inside the release")
+            for what, pattern in HOST_PATHS:
+                found = pattern.search(line)
+                if found:
+                    problems.append(name + ":" + str(number) + ": names " + what + " (" + repr(found.group(0))
+                                    + "); a release user never needs Baton's source tree")
+    return problems
+
+
+def _refuse_docs(root, commit):
+    problems = check_docs(root)
+    if problems:
+        raise ReleaseRefusal(
+            "the release documentation is not self-contained: " + "; ".join(problems[:20])
+            + ("; and " + str(len(problems) - 20) + " more" if len(problems) > 20 else "")
+            + ". Fix those pages in the commit (each shipped page is listed in SHIPPED_DOCS in "
+            + SHIPPED_DOCS_SOURCE + "), commit to main and rerun the release; nothing was released from "
+            + commit[:8] + ".")
+
+
 @_owner_umask
 def build(sha, *, base, repository, stream, run=_run, now=_now, images=True):
     """Build exactly `sha` into <root>/staged/snapshots/<ts>-baton-<sha8>/."""
@@ -329,7 +451,13 @@ def build(sha, *, base, repository, stream, run=_run, now=_now, images=True):
         if context is not None:
             os.rename(context, assembling / WORKER_CONTEXT)
         sums = ["BUILD.json", "build.log"]
-        if (clone / "v12" / INSTALL).is_file():
+        # 04Z: the commit's own shipped pages, when it declares them; before 04Z only INSTALL.md.
+        shipped = _constant(clone / SHIPPED_DOCS_SOURCE, "SHIPPED_DOCS")
+        if shipped:
+            record["docs"] = ship_docs(clone, assembling, [tuple(one) for one in shipped])
+            sums.append(INSTALL)
+            del record["docs"][INSTALL]
+        elif (clone / "v12" / INSTALL).is_file():
             shutil.copyfile(clone / "v12" / INSTALL, assembling / INSTALL)
             sums.append(INSTALL)
         shutil.copyfile(log, assembling / "build.log")
@@ -422,6 +550,10 @@ def verify_staged(directory):
     if held["digest"] != record["runtime"]["digest"]:
         raise ReleaseRefusal(str(directory / "distro") + " no longer digests as BUILD.json records; it was "
                              "changed after the build. Rebuild with `just build " + record["commit"] + "`.")
+    for place, digest in (record.get("docs") or {}).items():
+        if not (directory / place).is_file() or _sha256(directory / place) != digest:
+            raise ReleaseRefusal(str(directory / place) + " is not the page BUILD.json records; it was changed after "
+                                 "the build. Rebuild with `just build " + record["commit"] + "`.")
     if record.get("worker_context") is not None:
         try:
             worker_image_context.verify(directory / WORKER_CONTEXT)
@@ -792,7 +924,7 @@ def release(version, *, base, repository, stream, run=_run, retest=False, images
         stamp = (record.get("identity") or {}).get("build_stamp") or {}
         # A build from before 04T carries no worker-context, so a release cannot ship one: rebuild.
         if record.get("tree") == tree and stamp.get("commit") == commit and stamp.get("dirty") is False \
-                and record.get("worker_context") is not None:
+                and record.get("worker_context") is not None and record.get("docs") is not None:
             build_id = candidate
             print("reusing  staged build " + build_id, file=stream)
             break
@@ -819,6 +951,10 @@ def release(version, *, base, repository, stream, run=_run, retest=False, images
         members = {"distro": distro, WORKER_CONTEXT: staged / WORKER_CONTEXT}
         if (staged / INSTALL).is_file():
             members[INSTALL] = staged / INSTALL
+        if (staged / DOCS).is_dir():
+            members[DOCS] = staged / DOCS
+        # 04Z: certification refuses documentation that leaves the archive or names the source tree.
+        _refuse_docs(staged, commit)
         _deterministic_tar(members, assembling / archive, int(record.get("commit_time") or 0))
         shutil.copyfile(evidence_path, assembling / "evidence.json")
         manifest = {
