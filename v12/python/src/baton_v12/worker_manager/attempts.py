@@ -306,8 +306,13 @@ def _ended_memo(store, attempt_id, key, compute):
     preparation failure, removal terminal, frozen output, artifacts,
     retained manifest), covered by the store watermark.
     """
-    from ..records import watermark_memo
+    from ..records import Records, watermark_memo
     from .failure_cause import _custody_identity
+    if isinstance(getattr(store, "_connection", None), Records):
+        # 047c: a DETACHED snapshot never memoizes a file-keyed answer
+        # (`watermark_memo`, `also`), so its file identities would be stat'ed
+        # and thrown away: 26% of the publisher's status read. Derive.
+        return compute(store)
     axes = runtime_axes_of(store, attempt_id)
     if axes is None or axes["execution_runtime"] not in ENDED_RUNTIMES:
         return compute(store)

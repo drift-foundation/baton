@@ -1221,8 +1221,13 @@ def _status(taken, clock, stream):
 
     from baton_v12.job_manager import project_views
     factory = None if taken.observe is None else lambda jobs, control: _observation_from(taken.observe, jobs, control)
+    # 047c: ONE INSTANT FOR THE WHOLE READ. Every stamp the document carries
+    # (its own `observed_at`, the catalog's, the admission report's, each
+    # store's `_now()`) is this one, so the publisher's re-render of an
+    # unchanged store can move them all to its new instant together.
+    instant = clock()
     document = read_status(taken.store, authority_uuid=taken.authority_uuid,
-                            incarnation=taken.incarnation, clock=clock,
+                            incarnation=taken.incarnation, clock=lambda: instant,
                             control_store=taken.control, observation_factory=factory, authority_store=taken.authority_store)
     try:
         return _emit(project_views.select(document, taken.project), stream)

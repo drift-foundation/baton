@@ -2475,3 +2475,200 @@ class AnInstanceIsWatchedThroughTheSharedDurableReader(unittest.TestCase):
         self.assertIn("--todo", seen["argv"])
         self.assertNotIn("--status", seen["argv"])
         self.assertIsNotNone(seen["source"])
+
+
+class _PublisherStores(unittest.TestCase):
+    """047c: real Job and control stores, a fake clock and a counted child."""
+
+    def setUp(self):
+        from tests.job_manager import fixtures
+        from baton_v12.worker_manager import ControlStore
+        self.temp = tempfile.TemporaryDirectory(prefix="v12-047c-")
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        self.root = base / "state"
+        self.root.mkdir()
+        self.instants = ["2026-12-14T18:00:00.000Z"]
+        self.ticks = [0.0]
+        self.jobs_path, self.control_path = str(base / "jobs.sqlite3"), str(base / "control.sqlite3")
+        jobs = fixtures.JobStore.open(self.jobs_path, authority_uuid=fixtures.UUID, incarnation="fixture",
+                                      clock=lambda: fixtures.NOW)
+        self.addCleanup(jobs.close)
+        from tests.job_manager.test_job_control import controlled
+        # A CONTROLLED Job (deadlines, elapsed time): its control evaluation
+        # is clock-derived, so the re-render must recompute it.
+        fixtures.admitted_submit(jobs, controlled("job-a"))
+        self.job_id = jobs._connection.execute("SELECT job_id FROM jobs").fetchall()[0][0]
+        ControlStore.open(self.control_path, incarnation="fixture", clock=lambda: fixtures.NOW).close()
+        self.settings = {"BATON_V12_JOB_STORE": self.jobs_path, "BATON_V12_CONTROL_STORE": self.control_path,
+                         "BATON_V12_AUTHORITY_UUID": fixtures.UUID}
+        self.gate = stack.PublisherGate(clock=lambda: self.instants[-1], monotonic=lambda: self.ticks[-1])
+        self.addCleanup(self.gate.close)
+        self.reads = []
+
+    def child(self, *_args, **_kwargs):
+        self.reads.append(self.instants[-1])
+        now = self.instants[-1]
+        token = {"expired": {"known": True, "value": False, "source": "tokens.token_of"},
+                 "expires_at": {"known": True, "value": "2026-12-14T18:00:20.000Z", "source": "tokens.token_of"},
+                 "expiry_judged_at": {"known": False, "value": None, "why": "none judged"}}
+        document = {"schema": stack.STATUS_SCHEMA, "observed_at": now, "work_read": {"observed_at": now},
+                    "jobs": [{"job_id": self.job_id, "control": None, "stages": [{"attempt_diagnostics": {"token": token}}],
+                              "cancellation": {"requested_at": "2026-12-14T17:59:50.000Z", "shutdown": "within-bound",
+                                               "shutdown_bound_seconds": 60, "elapsed_seconds": 10}}]}
+        return subprocess.CompletedProcess([], 0, stdout=json.dumps(document), stderr="")
+
+    def cycle(self, *, at=None, seconds=5.0):
+        self.ticks.append(self.ticks[-1] + seconds)
+        if at is not None:
+            self.instants.append(at)
+        self.assertTrue(stack.publish_once(self.root, self.settings, runner=self.child, gate=self.gate))
+        return json.loads(stack.snapshot_path(self.root).read_bytes())
+
+    def commit_from_another_process(self):
+        # Two REAL commits that leave the content as it was: SQLite moves
+        # `data_version` only for a commit that changed a page, and a no-op
+        # UPDATE changes none (which is exactly "nothing changed").
+        subprocess.run([sys.executable, "-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
+                        "was = c.execute(\"SELECT value FROM meta WHERE key = 'schema_version'\").fetchone()[0]; "
+                        "c.execute(\"UPDATE meta SET value = 'moved' WHERE key = 'schema_version'\"); c.commit(); "
+                        "c.execute(\"UPDATE meta SET value = ? WHERE key = 'schema_version'\", (was,)); c.commit()",
+                        self.jobs_path], check=True)
+
+
+
+class TheIdlePublisherReRendersAnUnchangedStore(_PublisherStores):
+    """047c: the publisher's idle cycle does not re-read an unchanged store.
+
+    SIMULATION LABEL: the status child is a fake runner answering a fixed
+    document (the real read is the cost being avoided); the Job and control
+    stores, the publisher's held read-only connections, `PRAGMA
+    data_version`, the Job control evaluation and a second process
+    committing to the store are all real.
+    """
+
+    def test_an_idle_cycle_runs_no_full_read_and_still_advances_every_clock_field(self):
+        from baton_v12.job_manager import JobStore, job_control
+        first = self.cycle()
+        self.assertEqual(len(self.reads), 1)
+        self.assertIn("data_version", first)
+        later = self.cycle(at="2026-12-14T18:00:30.000Z")
+        later = self.cycle(at="2026-12-14T18:01:10.000Z")
+        self.assertEqual(len(self.reads), 1, "an unchanged store is not re-read")
+        self.assertEqual(self.gate.renders, 2)
+        self.assertEqual(later["data_version"], first["data_version"])
+        # Clock fields: the observation instants, the token's expiry, the
+        # cancellation's elapsed shutdown time and the Job control evaluation.
+        self.assertEqual((later["observed_at"], later["work_read"]["observed_at"]), ("2026-12-14T18:01:10.000Z",) * 2)
+        job = later["jobs"][0]
+        self.assertIs(job["stages"][0]["attempt_diagnostics"]["token"]["expired"]["value"], True)
+        self.assertEqual((job["cancellation"]["elapsed_seconds"], job["cancellation"]["shutdown"]), (80, "unresolved"))
+        with JobStore.open_readonly(self.jobs_path, authority_uuid=self.settings["BATON_V12_AUTHORITY_UUID"],
+                                    incarnation="check", clock=lambda: "2026-12-14T18:01:10.000Z") as store:
+            self.assertEqual(job["control"], job_control.report(store, self.job_id, now="2026-12-14T18:01:10.000Z"))
+        # The archive (none here) and the stores were not written.
+        self.assertFalse((self.root / "status-archive.json").exists())
+
+    def test_a_commit_by_another_process_is_on_the_next_cycle(self):
+        first = self.cycle()
+        self.cycle()
+        self.assertEqual(len(self.reads), 1)
+        self.commit_from_another_process()
+        moved = self.cycle()
+        self.assertEqual(len(self.reads), 2)
+        self.assertNotEqual(moved["data_version"], first["data_version"])
+        self.cycle()
+        self.assertEqual(len(self.reads), 2, "and the store is quiet again")
+
+    def test_the_periodic_full_read_backstop_fires(self):
+        # Owner ruling (best effort): a disk-only change may lag up to 5 minutes.
+        self.assertEqual(stack.FULL_READ_SECONDS, 300.0)
+        self.cycle()
+        self.cycle(seconds=stack.FULL_READ_SECONDS - 6)
+        self.assertEqual(len(self.reads), 1)
+        self.cycle(seconds=6)
+        self.assertEqual(len(self.reads), 2)
+
+    def test_a_live_runtime_disables_the_skip(self):
+        import sqlite3
+        self.cycle()
+        held = sqlite3.connect(self.control_path)
+        held.execute("INSERT INTO attempts (runtime_attempt_id, adapter_name, adapter_digest, profile_digest, created_at, "
+                     "execution_runtime) VALUES ('attempt-live', 'a', 'sha256:' || hex(zeroblob(32)), "
+                     "'sha256:' || hex(zeroblob(32)), '2026-12-14T18:00:00.000Z', 'running')")
+        held.commit()
+        self.cycle()
+        self.cycle()
+        self.assertEqual(len(self.reads), 3, "a live runtime's exchange files move without a store write")
+        held.execute("UPDATE attempts SET execution_runtime = 'destroyed'")
+        held.commit()
+        held.close()
+        self.cycle()
+        self.cycle()
+        self.assertEqual(len(self.reads), 4)
+
+    def test_a_replaced_store_file_is_reopened_and_read(self):
+        import shutil
+        self.cycle()
+        shutil.copy(self.jobs_path, self.jobs_path + ".restored")
+        os.replace(self.jobs_path + ".restored", self.jobs_path)
+        self.cycle()
+        self.assertEqual(len(self.reads), 2)
+
+
+class TheReRenderEqualsAFullReadAtTheSameInstant(_PublisherStores):
+    """047c review: on an unchanged store, the skip path's document at T2 is
+    the document a REAL full read at T2 publishes, field for field, except
+    `data_version` (the publisher's own mark, set beside the read). The read
+    is the real status command (`tools.job_manager status`) over the real
+    Job, control and Authority stores, run in-process with a fake clock."""
+
+    def full_read(self, now):
+        from tools import job_manager
+        argv = ["--store", self.jobs_path, "--incarnation", "v12-stack-publisher",
+                "--authority-uuid", self.settings["BATON_V12_AUTHORITY_UUID"], "status",
+                "--control", self.control_path]
+        authority = sorted(Path(self.jobs_path).parent.glob("document-admission-fixture-*/project-authority.sqlite3"))
+        if authority:
+            argv += ["--authority-store", str(authority[0])]
+        ticks = iter(range(1000))
+        # A clock that moves on EVERY call: the read must pin one instant.
+        clock = lambda: now[:-4] + "%03dZ" % next(ticks)
+        out = io.StringIO()
+        self.assertEqual(job_manager.main(argv, clock=clock, stream=out), 0)
+        return out.getvalue()
+
+    def child(self, *_args, **_kwargs):
+        self.reads.append(self.instants[-1])
+        return subprocess.CompletedProcess([], 0, stdout=self.full_read(self.instants[-1]), stderr="")
+
+    def test_one_instant_stamps_the_whole_read(self):
+        document = json.loads(self.full_read("2026-12-14T18:00:00.000Z"))
+        later = {"2026-12-14T18:00:00.%03dZ" % one for one in range(1, 1000)}
+        stamped = []
+
+        def walk(value):
+            if isinstance(value, dict):
+                for one in value.values():
+                    walk(one)
+            elif isinstance(value, list):
+                for one in value:
+                    walk(one)
+            elif isinstance(value, str) and value in later:
+                stamped.append(value)
+        walk(document)
+        self.assertEqual(stamped, [], "every stamp is the read's one instant")
+        self.assertEqual(document["observed_at"], "2026-12-14T18:00:00.000Z")
+
+    def test_render_at_t2_is_a_full_read_at_t2_except_data_version(self):
+        from baton_v12.job_manager import job_archive
+        self.cycle()
+        rendered = self.cycle(at="2026-12-14T18:04:00.000Z")
+        self.assertEqual(len(self.reads), 1, "the second cycle re-rendered")
+        expected, _archived = job_archive.split(json.loads(self.full_read("2026-12-14T18:04:00.000Z")))
+        expected = json.loads(job_archive.compact(expected))
+        for document in (rendered, expected):
+            # The publisher's own mark of the stores, set beside the read.
+            document.pop("data_version", None)
+        self.assertIsNotNone(rendered["jobs"][0]["control"], "the fixture Job is controlled")
+        self.assertEqual(rendered, expected)

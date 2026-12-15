@@ -1273,7 +1273,196 @@ def status(root, *, stream=sys.stdout, environ=None, now=None, reader=None, as_j
 # -- the publisher ------------------------------------------------------------
 
 
-def publish_once(root, settings, *, runner=subprocess.run, environ=None):
+# 047c: an UNCHANGED store is re-rendered, not re-read, but never for longer
+# than this. The full read also refreshes what only files can move (a log
+# finalized after quiescence, retained custody, provider-home evidence).
+FULL_READ_SECONDS = 300.0
+# The execution-runtime axis values no live process can advance: anything else
+# is a runtime whose exchange files move without a store write.
+QUIET_RUNTIMES = ("not-started", "quiescent", "destroyed")
+
+
+def _utc_now():
+    import datetime
+    return (datetime.datetime.now(datetime.timezone.utc)
+            .isoformat(timespec="milliseconds").replace("+00:00", "Z"))
+
+
+class PublisherGate:
+    """047c: the publisher's idle cycle, near-free on an unchanged store.
+
+    THE MARK. One LONG-LIVED read-only SQLite connection per store (Job,
+    control, Authority and, when configured, integration), each answering
+    `PRAGMA data_version`, which moves whenever ANOTHER connection commits
+    to that database -- and only then, so an idle store keeps it still. It
+    compares only within one connection, so the connections are held for the
+    gate's life; a store file REPLACED under the same path (a different
+    device or inode) is reopened, and every (re)open bumps a generation in
+    the mark so a fresh connection's counter can never equal a stale one.
+    An unreadable store answers no mark: the full read runs.
+
+    WHEN THE FULL READ IS SKIPPED. Every mark equals the one read just before
+    the last full read, no attempt's runtime is live (`QUIET_RUNTIMES`), no
+    Job is under manual control (its budgets are clock-evaluated inside the
+    projection), and that full read is younger than `FULL_READ_SECONDS`.
+
+    WHAT THE SKIP STILL REFRESHES (`render`): every value the read derives
+    from the clock -- the document's observation instants, each live Job's
+    control evaluation (deadlines, elapsed time, timing) re-read from the
+    Job store's durable rows at the new instant, an unsettled cancellation's
+    elapsed shutdown time, and every attempt token's `expired` (judged, or
+    the clock at or past `expires_at`). The archive is not touched.
+    """
+
+    def __init__(self, *, clock=_utc_now, monotonic=time.monotonic,
+                 full_read_seconds=FULL_READ_SECONDS):
+        self._clock, self._monotonic = clock, monotonic
+        self._full_read_seconds = full_read_seconds
+        self._held = {}
+        self._generation = 0
+        self._jobs = None
+        self._cached = None
+        self.full_reads = 0
+        self.renders = 0
+
+    def close(self):
+        for _identity, connection in self._held.values():
+            connection.close()
+        self._held = {}
+        if self._jobs is not None:
+            self._jobs[1].close()
+            self._jobs = None
+
+    def _connection(self, path):
+        import sqlite3
+        from urllib.parse import quote
+        held = os.stat(path)
+        identity = (held.st_dev, held.st_ino)
+        found = self._held.get(path)
+        if found is not None and found[0] == identity:
+            return found[1]
+        if found is not None:
+            found[1].close()
+        connection = sqlite3.connect("file:" + quote(str(path)) + "?mode=ro", uri=True,
+                                     isolation_level=None, check_same_thread=False)
+        self._held[path] = (identity, connection)
+        self._generation += 1
+        return connection
+
+    def marks(self, paths):
+        """Every store's `(name, path, data_version)` plus the open generation, or None."""
+        import sqlite3
+        try:
+            # `fetchall`, never `fetchone`: an unfinished statement would keep
+            # a read transaction (and its snapshot) open on the held connection.
+            found = tuple((name, path, self._connection(path).execute("PRAGMA data_version").fetchall()[0][0])
+                          for name, path in paths)
+        except (OSError, sqlite3.Error):
+            self.close()
+            return None
+        return (self._generation, found)
+
+    def _live(self, control):
+        import sqlite3
+        quiet = ", ".join("?" for _ in QUIET_RUNTIMES)
+        try:
+            return self._connection(control).execute(
+                "SELECT 1 FROM attempts WHERE execution_runtime NOT IN (%s) LIMIT 1" % quiet,
+                QUIET_RUNTIMES).fetchall() != []
+        except (OSError, sqlite3.Error):
+            return True
+
+    def reusable(self, marks, settings):
+        held = self._cached
+        if held is None or marks is None or marks != held["marks"]:
+            return False
+        if self._monotonic() - held["at"] >= self._full_read_seconds:
+            return False
+        if any(job.get("control_mode") == "MANUAL" for job in held["live"].get("jobs") or ()):
+            return False
+        return not self._live(settings["BATON_V12_CONTROL_STORE"])
+
+    def remember(self, marks, live):
+        self.full_reads += 1
+        self._cached = None if marks is None or not isinstance(live, dict) else {
+            "marks": marks, "live": live, "at": self._monotonic(),
+            "observed_at": live.get("observed_at")}
+
+    def _job_store(self, settings):
+        from baton_v12.job_manager import JobStore
+        path = settings["BATON_V12_JOB_STORE"]
+        held = os.stat(path)
+        identity = (held.st_dev, held.st_ino)
+        if self._jobs is None or self._jobs[0] != identity:
+            if self._jobs is not None:
+                self._jobs[1].close()
+            self._jobs = (identity, JobStore.open_readonly(
+                path, authority_uuid=settings["BATON_V12_AUTHORITY_UUID"],
+                incarnation="v12-stack-publisher", clock=self._clock))
+        return self._jobs[1]
+
+    def render(self, settings):
+        """The cached live document at THIS instant; the stores are not re-read."""
+        from baton_v12.job_manager import job_control
+        held = self._cached
+        live, previous, now = held["live"], held["observed_at"], self._clock()
+        _restamp(live, previous, now)
+        held["observed_at"] = now
+        store = self._job_store(settings)
+        for job in live.get("jobs") or ():
+            if isinstance(job, dict) and isinstance(job.get("job_id"), str):
+                job["control"] = job_control.report(store, job["job_id"], now=now)
+                _recount_cancellation(job.get("cancellation"), now)
+        _rejudge_tokens(live, now)
+        self.renders += 1
+        return live
+
+
+def _restamp(value, previous, now):
+    """Every observation instant equal to the read's own becomes `now`."""
+    if isinstance(value, dict):
+        for key, one in value.items():
+            if key in ("observed_at", "jobs_observed_at") and previous is not None and one == previous:
+                value[key] = now
+            else:
+                _restamp(one, previous, now)
+    elif isinstance(value, list):
+        for one in value:
+            _restamp(one, previous, now)
+
+
+def _recount_cancellation(cancellation, now):
+    """`cancellation.reported`'s clock half: an unsettled shutdown's elapsed time."""
+    if not isinstance(cancellation, dict) or cancellation.get("shutdown") == "complete":
+        return
+    started, observed = _instant(cancellation.get("requested_at")), _instant(now)
+    if started is None or observed is None:
+        return
+    elapsed = int(observed - started)
+    if elapsed < 0:
+        cancellation.update(shutdown="unknown-time", elapsed_seconds=None)
+    else:
+        cancellation.update(elapsed_seconds=elapsed, shutdown="unresolved" if elapsed >= cancellation.get("shutdown_bound_seconds", 0) else "within-bound")
+
+
+def _rejudge_tokens(value, now):
+    """`tokens.token_of`'s clock half: expired when judged or when `now >= expires_at`."""
+    if isinstance(value, dict):
+        expired, expires, judged = value.get("expired"), value.get("expires_at"), value.get("expiry_judged_at")
+        if all(isinstance(one, dict) for one in (expired, expires, judged)) and expired.get("known") and expires.get("known"):
+            ends, observed = _instant(expires.get("value")), _instant(now)
+            if judged.get("value") is not None:
+                expired["value"] = True
+            elif ends is not None and observed is not None:
+                expired["value"] = observed >= ends
+        for one in value.values():
+            _rejudge_tokens(one, now)
+    elif isinstance(value, list):
+        for one in value:
+            _rejudge_tokens(one, now)
+
+
+def publish_once(root, settings, *, runner=subprocess.run, environ=None, gate=None):
     """One status document, written atomically.
 
     ATOMIC because `JOB-VIEWER.md` requires it: a viewer that reads a partially
@@ -1292,6 +1481,15 @@ def publish_once(root, settings, *, runner=subprocess.run, environ=None):
         except (OSError, ValueError, KeyError) as exc:
             print("status catalog configuration unreadable: " + str(exc), file=sys.stderr)
             return False
+    from baton_v12.job_manager import job_archive
+    marks = None
+    if gate is not None:
+        # 047c: READ BEFORE THE READ, so a commit landing during it moves the
+        # live mark past this one and the next cycle reads again.
+        marks = gate.marks(_gated_stores(settings, config_path))
+        if gate.reusable(marks, settings):
+            job_archive.write_live(snapshot_path(root), gate.render(settings))
+            return True
     done = runner(_child("manager", [
                    "--store", settings["BATON_V12_JOB_STORE"],
                    "--incarnation", "v12-stack-publisher",
@@ -1311,20 +1509,52 @@ def publish_once(root, settings, *, runner=subprocess.run, environ=None):
     # go to the archive document beside it (`job_archive.publish`), so the
     # live document stays within the TUI's view bound however much history
     # accumulates. A reader that needs them reads that file explicitly.
-    from baton_v12.job_manager import job_archive
     try:
         document = json.loads(done.stdout)
     except ValueError:
+        if gate is not None:
+            gate.remember(None, None)
         temporary = snapshot_path(root).with_suffix(".json.tmp")
         temporary.write_text(done.stdout)
         os.replace(temporary, snapshot_path(root))
         return True
-    job_archive.publish(snapshot_path(root), document)
+    if gate is not None and isinstance(document, dict) and marks is not None:
+        document["data_version"] = _published_mark(marks)
+    live, _archived = job_archive.publish(snapshot_path(root), document)
+    if gate is not None:
+        gate.remember(marks, live)
     return True
 
 
+def _gated_stores(settings, config_path):
+    """Every store the status read consults: Job, control, and the Authority
+    and integration stores the deployment configuration names."""
+    paths = [("jobs", settings["BATON_V12_JOB_STORE"]), ("control", settings["BATON_V12_CONTROL_STORE"])]
+    if config_path:
+        try:
+            configured_paths = json.loads(Path(config_path).read_text())
+        except (OSError, ValueError):
+            configured_paths = {}
+        paths += [(name.split("_")[0], configured_paths[name]) for name in ("authority_store", "integration_store")
+                  if isinstance(configured_paths.get(name), str)]
+    return paths
+
+
+def _published_mark(marks):
+    """047c: the four-store mark a document was derived at, as `data_version`.
+
+    Each store's `PRAGMA data_version` on the publisher's held connection and
+    the connection generation; comparable only between documents of one
+    publisher process (a restarted publisher opens new connections).
+    """
+    if marks is None:
+        return None
+    generation, found = marks
+    return dict({"generation": generation}, **{name: version for name, _path, version in found})
+
+
 def publish(root, *, environ=None, interval=PUBLISH_SECONDS, should_continue=None,
-            sleep=time.sleep, runner=subprocess.run):
+            sleep=time.sleep, runner=subprocess.run, gate=None):
     settings = configured(environ)
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
@@ -1340,11 +1570,15 @@ def publish(root, *, environ=None, interval=PUBLISH_SECONDS, should_continue=Non
             except ValueError:                              # pragma: no cover
                 pass
         should_continue = lambda: running[0]
-    while should_continue():
-        publish_once(root, settings, runner=runner, environ=environ)
-        if not should_continue():
-            break
-        sleep(interval)
+    gate = PublisherGate() if gate is None else gate
+    try:
+        while should_continue():
+            publish_once(root, settings, runner=runner, environ=environ, gate=gate)
+            if not should_continue():
+                break
+            sleep(interval)
+    finally:
+        gate.close()
     return 0
 
 

@@ -916,6 +916,19 @@ class AnEndedAttemptsCustodyIsReMeasuredOnEveryRead(AnalysisCase):
             pathlib.Path(place).write_bytes(review)
             self.assertTrue(report()["known"])
 
+    def test_a_detached_snapshot_builds_no_cache_key(self):
+        """047c: a `Records` snapshot never keeps a file-keyed answer, so the
+        ended memo derives directly and stats no log room or custody file."""
+        from types import SimpleNamespace
+        from unittest import mock
+        from baton_v12.records import Records
+        from baton_v12.worker_manager import attempts
+        detached = SimpleNamespace(_connection=Records({}))
+        with mock.patch.object(attempts, "_log_room_identity", side_effect=AssertionError("keyed")), \
+             mock.patch.object(failure_cause, "_custody_identity", side_effect=AssertionError("keyed")), \
+             mock.patch.object(attempts, "runtime_axes_of", side_effect=AssertionError("keyed")):
+            self.assertEqual(attempts._ended_memo(detached, "writer-attempt-1", "k", lambda one: "derived"), "derived")
+
     def test_a_refusal_is_raised_every_time_and_never_kept(self):
         from unittest import mock
         failed = self.failed_attempt()

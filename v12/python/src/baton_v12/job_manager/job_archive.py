@@ -449,6 +449,18 @@ def read_archive(place, marker, *, limit=MAX_ARCHIVE_BYTES):
     return archived
 
 
+def write_live(place, live):
+    """Write only the live status document, compact and atomically (sibling
+    temporary, then rename). 047c: the publisher's re-render of an unchanged
+    store rewrites this alone; the archive beside it is left byte-for-byte."""
+    import os
+    from pathlib import Path
+    place = Path(place)
+    temporary = place.with_suffix(".json.tmp")
+    temporary.write_bytes(compact(live) + b"\n")
+    os.replace(temporary, place)
+
+
 def publish(place, document):
     """Write `document` as the live status document at `place` and its archive beside it.
 
@@ -474,9 +486,7 @@ def publish(place, document):
             temporary = beside.with_suffix(".json.tmp")
             temporary.write_bytes(data)
             os.replace(temporary, beside)
-    temporary = place.with_suffix(".json.tmp")
-    temporary.write_bytes(compact(live) + b"\n")
-    os.replace(temporary, place)
+    write_live(place, live)
     if archived is None:
         try:
             beside.unlink()
