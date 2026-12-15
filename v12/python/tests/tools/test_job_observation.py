@@ -43,6 +43,26 @@ def views(doc):
 
 
 class SharedObservation(unittest.TestCase):
+    def test_provider_failure_relabels_only_its_own_attribution_deferral(self):
+        doc = document()
+        stage = doc["jobs"][0]["stages"][0]
+        stage["runtime"].update(provider_failure="credential", model_attribution_hold="model-attribution-missing")
+        row = dict(act="conclude", attempt_id="attempt-a", outstanding=True, episode=1,
+                   category="held", code="attribution/model-attribution-missing", message="model-attribution-missing")
+        stage["deferral"] = [row]
+        before = copy.deepcopy(doc)
+        self.assertEqual(model.outstanding_refusals(stage), ["provider failure: credential"])
+        self.assertIn("provider failure: credential", model.deferral_lines(stage)[0])
+        self.assertIn("conclude: provider failure: credential", model.job_view(doc, doc["jobs"][0])["wait_reasons"])
+        self.assertEqual(doc, before)
+        for changes in (dict(attempt_id="earlier"), dict(code="cleanup/pending"), dict(act="dispatch")):
+            with self.subTest(changes=changes):
+                stage["deferral"] = [dict(row, **changes)]
+                self.assertIn("model-attribution-missing", model.deferral_lines(stage)[0])
+        stage["deferral"] = [row]
+        del stage["runtime"]["provider_failure"]
+        self.assertIn("ending held (attribution/model-attribution-missing)", model.outstanding_refusals(stage)[0])
+
     def test_attribution_holds_name_typed_cause_and_owner_action_on_all_views(self):
         for cause in ("model-attribution-missing", "model-attribution-conflicting", "model-attribution-invalid"):
             doc = document()

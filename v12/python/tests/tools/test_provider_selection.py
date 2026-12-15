@@ -21,6 +21,21 @@ from tests.tools import test_stage_execution as existing
 from tools import single_worker
 
 
+def assert_provider_failure_views(case, control, attempt, document, kind):
+    """The frozen attribution assessment is history, not a second failure."""
+    from tests.tools import test_job_observation as observations
+    before = model_attribution.assessment_of(control, attempt)
+    diagnostic = model_attribution.diagnostic_of(control, attempt)
+    case.assertIn("Provider failure: " + kind, diagnostic)
+    case.assertIn("Requested: ", diagnostic)
+    for text in (diagnostic, *observations.views(document)):
+        case.assertIn("provider failure: " + kind, text.lower())
+        for misleading in ("model attribution held", "model-attribution-missing", "host acceptance: held",
+                           "attribution: missing", "accept-unconfirmed-attribution", "configured model accepted"):
+            case.assertNotIn(misleading, text.lower())
+    case.assertEqual(model_attribution.assessment_of(control, attempt), before)
+
+
 class SelectedBase(existing.ComposedOneJobCase):
     """Selected-provider composition and helpers; no test of its own."""
     def setUp(self):
@@ -706,6 +721,7 @@ class SelectedCase(SelectedBase):
         self.assertNotIn("model-attribution", reason)
         self.assertNotIn("accept-unconfirmed", reason)
         self.assertTrue(model_attribution.diagnostic_of(control, attempt).startswith("Provider failure: credential"))
+        assert_provider_failure_views(self, control, attempt, status(job, composed, observed_at=fixtures.NOW), "credential")
         operands = {"job_id": self.submission["jobs"][0]["job_id"], "phase": "implementation", "attempt_id": attempt,
                     "operation_id": "accept-auth-failure", "accept_attribution": "unconfirmed"}
         with self.assertRaisesRegex(ContractRefusal, "provider failure: credential"):
@@ -2860,6 +2876,10 @@ class ProviderFailureRetry(unittest.TestCase):
         from tools import job_observation
         case.reconnect()
         document = status(case.job, case.ops, observed_at=fixtures.NOW)
+        attempt = episodes_live(case.job)['attempt_id']
+        failure = model_attribution.provider_failure(case.control, attempt)
+        if failure is not None:
+            assert_provider_failure_views(self, case.control, attempt, document, failure['kind'])
         job = document['jobs'][0]
         view = job_observation.job_view(document, job)
         actions = [one for one in job_observation.decision_actions(job, view['phases']) if one['phase'] == 'job-a/implementation']

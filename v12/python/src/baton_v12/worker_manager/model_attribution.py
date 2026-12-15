@@ -411,7 +411,11 @@ def diagnostic_of(control, attempt):
             diagnostic = _accepted_text(account) + "; " + diagnostic
     failure = provider_failure(control, attempt)
     if failure is not None:
-        diagnostic = "Provider failure: " + failure["kind"] + " (" + failure["detail"] + "); " + diagnostic
+        # A failed invocation has no acceptable work to attribute. Keep the
+        # frozen assessment for recovery, but do not project it as another
+        # hold (or an acceptance) beside the provider's actual failure.
+        requested = selected["delivery"]["contract"]["selection"]["requested_model"]
+        diagnostic = "Provider failure: " + failure["kind"] + " (" + failure["detail"] + "); Requested: " + requested
     return diagnostic + image_text + context + "; Provider home: " + state["state"] + "; worker: " + state["worker_id"] + "; holder: " + (state["holder"] or "unknown")
 
 

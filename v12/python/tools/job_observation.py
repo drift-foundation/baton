@@ -1487,6 +1487,21 @@ def held_ending(stage):
     return next((one for one in outstanding_refusals(stage) if one.startswith("ending held (")), "")
 
 
+def _provider_deferral(stage, row):
+    """Present this attempt's attribution deferral as its provider failure.
+
+    The recorded row stays intact; foreign attempts and other blockers keep
+    their own reasons. Match the typed code, never the free-text message.
+    """
+    runtime = _mapping(stage.get("runtime"))
+    cause = runtime.get("model_attribution_hold")
+    if (runtime.get("provider_failure") and cause and row.get("act") == "conclude"
+            and stage.get("attempt_id") and row.get("attempt_id") == stage.get("attempt_id")
+            and row.get("code") in (cause, "attribution/" + cause)):
+        return "provider failure: " + _status_text(runtime["provider_failure"])
+    return None
+
+
 def outstanding_refusals(stage):
     """The published outstanding reasons this stage's CURRENT attempt's owed
     acts did not happen (W197661's deferral axis), as bounded sentences.
@@ -1507,6 +1522,10 @@ def outstanding_refusals(stage):
             continue
         act, message = row.get("act"), row.get("message")
         if type(act) is not str or not act or type(message) is not str or not message:
+            continue
+        provider = _provider_deferral(stage, row)
+        if provider:
+            sentences.append(provider)
             continue
         text = "".join(ch if ch.isprintable() else " " for ch in message[:512])
         if row.get("category") == "held" and act == "conclude":
@@ -1531,7 +1550,7 @@ def deferral_lines(stage):
             if row.get("code") == "unreadable":
                 lines.append("Deferrals unavailable: " + _status_text(row.get("message")))
             continue
-        lines.append("Deferral: " + _status_text(row.get("act")) + ": " + _status_text(row.get("message"))
+        lines.append("Deferral: " + _status_text(row.get("act")) + ": " + (_provider_deferral(stage, row) or _status_text(row.get("message")))
                      + " [attempt " + _status_text(row.get("attempt_id")) + "; episode " + str(row.get("episode")) + "]")
     return lines
 
@@ -2289,7 +2308,7 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
     for stage in _rows(job.get("stages")):
         for row in _rows(stage.get("deferral")):
             if row.get("outstanding") is True:
-                wait_reasons.append(_status_text(row.get("act")) + ": " + _status_text(row.get("message")))
+                wait_reasons.append(_status_text(row.get("act")) + ": " + (_provider_deferral(stage, row) or _status_text(row.get("message"))))
     if headline == "WAITING" and not wait_reasons:
         wait_reasons.append("Waiting for worker capacity")
     label = ""
