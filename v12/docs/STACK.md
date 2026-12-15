@@ -831,7 +831,7 @@ Two processes, both owned by this stack:
 | Process | What it is |
 | --- | --- |
 | `manager` | `job_manager serve` over your stores, with `tools.stage_execution:factory` — the accepted scheduler, not a stand-in |
-| `publisher` | writes `status.json` under the state root every few seconds, atomically |
+| `publisher` | writes `status.json` under the state root every few seconds, atomically and compact; archived Jobs with their Runs and Job rows go to `status-archive.json` beside it, which every file reader merges back (046) |
 
 The publisher exists because the viewer reads a **document**, and
 `JOB-VIEWER.md` requires atomic snapshot publication for refresh. It belongs to

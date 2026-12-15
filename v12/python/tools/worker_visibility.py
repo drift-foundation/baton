@@ -78,7 +78,7 @@ import datetime
 import json
 import sys
 
-from baton_v12.job_manager import documents
+from baton_v12.job_manager import documents, job_archive
 
 from tools import job_viewer
 
@@ -441,6 +441,14 @@ def _document(source):
                 "declares another schema (" + type(held.get("schema")).__name__
                 + "); an unsupported version is refused rather than partly "
                 "read")
+    fetch = getattr(source, "archive", None)
+    if fetch is not None and isinstance(held.get(job_archive.ARCHIVE_MARKER), dict):
+        # 046: archived Jobs are published beside the live document.
+        try:
+            held = job_archive.merge(held, fetch(held[job_archive.ARCHIVE_MARKER]))
+        except ValueError:
+            _refuse("the archive document published beside this status "
+                    "document could not be read as the one it names")
     _envelope(held)
     try:
         job_viewer.read_snapshot(held, received_at=None)
@@ -964,8 +972,15 @@ def read_status(place):
     visibility view that went looking at them would be reading whatever those
     name rather than reporting what this document says.
     """
+    class PublishedBytes(bytes):
+        pass
+
     with open(place, "rb") as handle:
-        return handle.read(MAX_SNAPSHOT_BYTES + 1)
+        taken = PublishedBytes(handle.read(MAX_SNAPSHOT_BYTES + 1))
+    # 046: the one sibling read is the archive document the publisher writes
+    # beside this file, and only when the document names it.
+    taken.archive = lambda marker: job_archive.read_archive(place, marker)
+    return taken
 
 
 def main(argv=None, *, stream=sys.stdout):

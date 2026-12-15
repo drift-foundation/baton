@@ -1007,6 +1007,7 @@ def source_from(place, *, max_snapshot_bytes=job_viewer.MAX_SNAPSHOT_BYTES):
         with open(place, "rb") as handle:
             taken = PublishedBytes(handle.read(limit + 1))
             taken.published_at = os.fstat(handle.fileno()).st_mtime
+            taken.archive = lambda marker: job_archive.read_archive(place, marker)
             return taken
     return read
 

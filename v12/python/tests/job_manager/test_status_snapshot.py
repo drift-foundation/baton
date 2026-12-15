@@ -657,3 +657,89 @@ class JobRowsReferenceTheirRuns(TestCase):
         # Runs once plus small rows, well under the TUI's bound.
         self.assertLess(self.size(live), 1.6 * runs)
         self.assertLess(self.size(live), 0.75 * self.TUI_BOUND)
+
+    def live_scale(self, live, archived):
+        """046: `live` open Jobs at the live median Run size (40 kB) with five
+        700 kB outliers, as the live instance has, plus `archived` archived
+        Jobs whose Runs, Works and Job rows carry their archive decision."""
+        from baton_v12.job_manager import documents
+        document = self.document(live + archived, 6)
+        for run in document['jobs'][:5]:
+            for stage in run['stages']:
+                stage['detail'] = 'x' * 120_000
+        archives = {}
+        for n, (run, work) in enumerate(zip(document['jobs'], document['works'])):
+            done = n >= live
+            run['archived'] = work['archived'] = done
+            if done:
+                archives[work['work_id']] = run['archive_receipt'] = work['archive_receipt'] = dict(work_id=work['work_id'], archived=True)
+        for row in document['job_rows']:
+            row['archived'] = False         # the projection's Job rows do not carry the decision
+        from baton_v12.job_manager import project_views
+        from baton_v12.job_manager import work_views
+        for one in document['jobs'] + document['works']:
+            one['project_binding'] = dict(schema=project_views.SCHEMA, state='unassigned', project_id=None)
+        for work in document['works']:
+            work['authority_uuid'] = 'authority'
+        return dict(document, schema=documents.STATUS_SCHEMA, incarnation='test', canonical=True, work_archives=archives,
+                    work_read=dict(schema=work_views.SCHEMA, state='available', observed_at=document['observed_at']))
+
+    def test_archived_jobs_are_published_beside_the_live_document_and_do_not_count_toward_the_tui_bound(self):
+        document = self.live_scale(150, 300)
+        whole = job_archive.compact(document)
+        self.assertGreater(len(whole), self.TUI_BOUND)          # what one document would have been
+        live, archived = job_archive.split(document)
+        self.assertEqual(len(live['jobs']), 150)
+        self.assertEqual((len(archived['jobs']), len(archived['works']), len(archived['job_rows'])), (300, 300, 300))
+        self.assertFalse(any(job['archived'] for job in live['jobs']))
+        # 150 live Jobs with realistic stage history stay well within the bound,
+        # however many archived Jobs accumulate beside them.
+        self.assertLess(len(job_archive.compact(live)), 0.75 * self.TUI_BOUND)
+        more, _ = job_archive.split(self.live_scale(150, 600))
+        self.assertLess(abs(len(job_archive.compact(more)) - len(job_archive.compact(live))), 64 * 1024)
+        # Nothing is lost: merging gives the original document back, in order.
+        self.assertEqual(job_archive.merge(json.loads(job_archive.compact(live)), json.loads(job_archive.compact(archived))), document)
+
+    def test_the_published_pair_is_compact_and_every_file_reader_merges_it(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from tools import job_tui, worker_visibility
+        document = self.live_scale(20, 30)
+        with tempfile.TemporaryDirectory() as root:
+            place = Path(root) / 'status.json'
+            job_archive.publish(place, document)
+            published = place.read_bytes()
+            self.assertNotIn(b'\n ', published)
+            self.assertNotIn(b'": ', published)
+            beside = job_archive.archive_path(place)
+            self.assertTrue(beside.exists())
+            self.assertEqual(len(json.loads(published)['jobs']), 20)
+            mark = beside.stat().st_mtime_ns
+            job_archive.publish(place, document)       # an unchanged archive is not rewritten
+            self.assertEqual(beside.stat().st_mtime_ns, mark)
+            ids = [job['job_id'] for job in document['jobs']]
+            for source in (job_tui.source_from(place), job_viewer._source_from(place)):
+                held = job_viewer.read_snapshot(source(), received_at=0).document
+                self.assertEqual([job['job_id'] for job in held['jobs']], ids)
+                self.assertEqual(held, document)
+            visible = job_archive.select(job_viewer.read_snapshot(job_tui.source_from(place)(), received_at=0).document, 'visible')
+            self.assertEqual(len(visible['jobs']), 20)
+            self.assertEqual(len(job_archive.select(held, 'archived')['jobs']), 30)
+            self.assertEqual(stack.snapshot(root, now=0)['document'], document)
+            raw = worker_visibility.read_status(place)
+            self.assertEqual(len(worker_visibility._document(raw)['jobs']), 50)
+            # A live document paired with another archive refuses rather than
+            # showing an unknown subset; the next publication pairs them again.
+            job_archive._archive_cache.clear()
+            beside.write_bytes(job_archive.compact(dict(json.loads(beside.read_bytes()), jobs=[])))
+            with self.assertRaises(job_viewer.ViewerRefusal):
+                job_viewer.read_snapshot(job_tui.source_from(place)(), received_at=0)
+            self.assertEqual(stack.snapshot(root, now=0)['state'], 'unreadable')
+            # Nothing archived: the archive file goes, and the document is the whole one.
+            restored = dict(document, jobs=[dict(job, archived=False) for job in document['jobs']],
+                            works=[dict(work, archived=False) for work in document['works']], work_archives={})
+            job_archive.publish(place, restored)
+            self.assertFalse(beside.exists())
+            self.assertEqual(json.loads(place.read_bytes()), restored)
+            self.assertFalse(os.path.exists(str(place) + '.tmp'))

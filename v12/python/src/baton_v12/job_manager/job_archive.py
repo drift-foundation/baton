@@ -287,3 +287,199 @@ def arguments(parser):
 
 def argv(mode):
     return [] if mode == "visible" else ["--archive", mode]
+
+
+# 046: archived Jobs and their Runs are published BESIDE the live status
+# document, not in it. Live, 74 archived Runs were 7.9 MB of a 12 MB compact
+# document and pushed it over the TUI's 16 MiB view bound. `split` takes them
+# out; `merge` puts them back, so every reader that needs them (`--archive
+# archived|all`, `view --job <archived Run>`, `status --snapshot`) sees the
+# same document as before through an explicit second read.
+ARCHIVE_SCHEMA = "baton.v12.status-archive/1"
+ARCHIVE_MARKER = "archive_document"
+_ARCHIVED_MEMBERS = ("jobs", "works", "job_rows")
+_ARCHIVED_TABLES = ("recovery_endings", "recovery_outputs")
+
+
+def _archived_works(document):
+    works = {work.get("work_id") for work in document.get("works") or [] if isinstance(work, dict) and work.get("archived")}
+    works.update(work for work, receipt in (document.get("work_archives") or {}).items() if isinstance(receipt, dict) and receipt.get("archived"))
+    return works - {None}
+
+
+def split(document):
+    """`(live, archived)`: the live document without archived Jobs, their Runs, Job rows and attempt recovery facts.
+
+    `archived` is None when nothing is archived; then `live` is `document`
+    itself, unchanged. Otherwise `live` carries `archive_document` naming what
+    left it (counts; the publisher adds the archive's digest) and the full
+    `known_job_ids`, so a Run's Job is never mistaken for backlog when the
+    archive is not read.
+    """
+    works = _archived_works(document)
+    archived_jobs = [job for job in document.get("jobs") or [] if isinstance(job, dict) and job.get("archived") is True]
+    if not archived_jobs and not works:
+        return document, None
+    archived = {"schema": ARCHIVE_SCHEMA, "jobs": archived_jobs,
+                "works": [work for work in document.get("works") or [] if isinstance(work, dict) and work.get("work_id") in works],
+                "job_rows": [row for row in document.get("job_rows") or [] if isinstance(row, dict) and row.get("work_id") in works]}
+    live = dict(document)
+    archived["positions"] = {}
+    for member in _ARCHIVED_MEMBERS:
+        if member in document:
+            moved = {id(one) for one in archived[member]}
+            live[member] = [one for one in document[member] if id(one) not in moved]
+            archived["positions"][member] = [index for index, one in enumerate(document[member]) if id(one) in moved]
+    # A Job row repeats the document's `observed_at`; held out of the archive
+    # (and restored by `merge`) so an unchanged archive keeps its bytes and is
+    # neither rewritten nor re-read on every publication.
+    observed = document.get("observed_at")
+    if archived["job_rows"] and all(row.get("observed_at") == observed for row in archived["job_rows"]):
+        archived["job_rows"] = [{key: value for key, value in row.items() if key != "observed_at"} for row in archived["job_rows"]]
+        archived["job_rows_observed_at"] = "document"
+    # The instance-wide recovery tables are keyed by attempt; an archived
+    # Run's attempts go with it.
+    attempts = {stage.get("attempt_id") for job in archived_jobs for stage in job.get("stages") or [] if isinstance(stage, dict)} - {None}
+    for member in _ARCHIVED_TABLES:
+        table = document.get(member)
+        if isinstance(table, dict):
+            archived[member] = {key: value for key, value in table.items() if key in attempts}
+            live[member] = {key: value for key, value in table.items() if key not in attempts}
+    added = "known_job_ids" not in document
+    if added:
+        live["known_job_ids"] = [job.get("job_id") for job in document.get("jobs") or [] if isinstance(job, dict)]
+    live[ARCHIVE_MARKER] = dict(schema=ARCHIVE_SCHEMA, jobs=len(archived["jobs"]), works=len(archived["works"]),
+                                job_rows=len(archived["job_rows"]), known_job_ids_added=added)
+    return live, archived
+
+
+def merge(live, archived):
+    """The whole document again: `live` with the archived members it names restored.
+
+    Each archived entry returns to its original position, so list order is
+    the order of the document `split` was given; an id present in both (a Job
+    restored between the two publications) keeps its live entry.
+    """
+    marker = live.get(ARCHIVE_MARKER)
+    if not isinstance(marker, dict):
+        return live
+    if not isinstance(archived, dict) or archived.get("schema") != ARCHIVE_SCHEMA:
+        raise ValueError("the archive document beside this status document is not " + ARCHIVE_SCHEMA)
+    document = {key: value for key, value in live.items() if key != ARCHIVE_MARKER}
+    if marker.get("known_job_ids_added"):
+        document.pop("known_job_ids", None)
+    keys = {"jobs": "job_id", "works": "work_id", "job_rows": "work_id"}
+    for member, key in keys.items():
+        extra = archived.get(member) or []
+        if not isinstance(extra, list) or not all(isinstance(one, dict) for one in extra):
+            raise ValueError("the archive document's " + member + " are a list of documents")
+        if member not in live and not extra:
+            continue
+        present = {one.get(key) for one in live.get(member) or [] if isinstance(one, dict)}
+        positions = (archived.get("positions") or {}).get(member) or []
+        if not isinstance(positions, list) or len(positions) != len(extra) or not all(type(index) is int for index in positions):
+            positions = [len(live.get(member) or []) + len(extra)] * len(extra)
+        if member == "job_rows" and archived.get("job_rows_observed_at") == "document":
+            extra = [dict(one, observed_at=live.get("observed_at")) for one in extra]
+        merged = list(live.get(member) or [])
+        for index, one in sorted(zip(positions, extra), key=lambda pair: pair[0]):
+            if one.get(key) not in present:
+                merged.insert(min(index, len(merged)), one)
+        document[member] = merged
+    for member in _ARCHIVED_TABLES:
+        extra = archived.get(member)
+        if extra is None:
+            continue
+        if not isinstance(extra, dict) or not isinstance(live.get(member), dict):
+            raise ValueError("the archive document's " + member + " are a table by attempt")
+        document[member] = dict(extra, **live[member])
+    return document
+
+
+# The published pair: `status.json` (live) and `status-archive.json` beside it.
+ARCHIVE_FILE = "status-archive.json"
+MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
+_archive_cache = {}
+
+
+def compact(document):
+    """The published serialization: no indentation, no padding (046)."""
+    return json.dumps(document, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def archive_path(place):
+    """The archive document published beside the status document at `place`."""
+    from pathlib import Path
+    return Path(place).with_name(ARCHIVE_FILE)
+
+
+def digest(data):
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_archive(place, marker, *, limit=MAX_ARCHIVE_BYTES):
+    """The archive beside status document `place` that `marker` names, verified by digest.
+
+    Read on demand and held by digest: an unchanged archive is parsed once,
+    not on every refresh. Raises ValueError when it is missing, oversized or
+    not the one the live document names (a publication in between; the next
+    read pairs them again).
+    """
+    wanted = marker.get("sha256") if isinstance(marker, dict) else None
+    path = archive_path(place)
+    held = _archive_cache.get(str(path))
+    if wanted is not None and held is not None and held[0] == wanted:
+        return held[1]
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(limit + 1)
+    except OSError as failure:
+        raise ValueError("the archive document " + str(path) + " could not be read (" + type(failure).__name__ + ")") from failure
+    if len(data) > limit:
+        raise ValueError("the archive document " + str(path) + " is over " + str(limit) + " bytes")
+    found = digest(data)
+    if wanted is not None and found != wanted:
+        raise ValueError("the archive document " + str(path) + " is not the one this status document names; it was republished in between")
+    try:
+        archived = json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as failure:
+        raise ValueError("the archive document " + str(path) + " is not one JSON document") from failure
+    _archive_cache[str(path)] = (found, archived)
+    return archived
+
+
+def publish(place, document):
+    """Write `document` as the live status document at `place` and its archive beside it.
+
+    Both are written compact and atomically (sibling temporary, then rename).
+    The archive goes first, and only when its bytes changed, so a live
+    document never names an archive that is not yet there; with nothing
+    archived the archive file is removed after the live document no longer
+    names it.
+    """
+    import os
+    from pathlib import Path
+    place = Path(place)
+    live, archived = split(document) if isinstance(document, dict) else (document, None)
+    beside = archive_path(place)
+    if archived is not None:
+        data = compact(archived)
+        live[ARCHIVE_MARKER]["sha256"] = digest(data)
+        try:
+            current = beside.read_bytes() if beside.stat().st_size == len(data) else None
+        except FileNotFoundError:
+            current = None
+        if current != data:
+            temporary = beside.with_suffix(".json.tmp")
+            temporary.write_bytes(data)
+            os.replace(temporary, beside)
+    temporary = place.with_suffix(".json.tmp")
+    temporary.write_bytes(compact(live) + b"\n")
+    os.replace(temporary, place)
+    if archived is None:
+        try:
+            beside.unlink()
+        except FileNotFoundError:
+            pass
+    return live, archived

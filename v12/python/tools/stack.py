@@ -1070,6 +1070,15 @@ def snapshot(root, now):
         return {"state": "unreadable", "path": str(place),
                 "published_age_seconds": round(published, 3),
                 "detail": "this file is not one JSON document"}
+    if isinstance(document, dict) and isinstance(document.get("archive_document"), dict):
+        # 046: archived Jobs are published beside this document; read them back.
+        from baton_v12.job_manager import job_archive
+        try:
+            document = job_archive.merge(document, job_archive.read_archive(place, document["archive_document"]))
+        except ValueError as failure:
+            return {"state": "unreadable", "path": str(place),
+                    "published_age_seconds": round(published, 3),
+                    "detail": str(failure)}
     problem = _malformed(document)
     if problem is not None:
         return {"state": "unreadable", "path": str(place),
@@ -1298,9 +1307,19 @@ def publish_once(root, settings, *, runner=subprocess.run, environ=None):
         print("status refused (returncode %d):\n%s%s"
               % (done.returncode, done.stderr, done.stdout), file=sys.stderr)
         return False
-    temporary = snapshot_path(root).with_suffix(".json.tmp")
-    temporary.write_text(done.stdout)
-    os.replace(temporary, snapshot_path(root))
+    # 046: published COMPACT, and archived Jobs with their Runs and Job rows
+    # go to the archive document beside it (`job_archive.publish`), so the
+    # live document stays within the TUI's view bound however much history
+    # accumulates. A reader that needs them reads that file explicitly.
+    from baton_v12.job_manager import job_archive
+    try:
+        document = json.loads(done.stdout)
+    except ValueError:
+        temporary = snapshot_path(root).with_suffix(".json.tmp")
+        temporary.write_text(done.stdout)
+        os.replace(temporary, snapshot_path(root))
+        return True
+    job_archive.publish(snapshot_path(root), document)
     return True
 
 

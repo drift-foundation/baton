@@ -193,6 +193,19 @@ def read_snapshot(source, *, received_at, max_snapshot_bytes=MAX_SNAPSHOT_BYTES)
         # PARTS IT RECOGNISES OUT OF.
         _refuse("this view reads " + documents.STATUS_SCHEMA + " and " + documents.MANUAL_STATUS_SCHEMA + "; this is "
                 + repr(schema))
+    marker = held.get(job_archive.ARCHIVE_MARKER)
+    if isinstance(marker, dict):
+        # 046: the bound above is the LIVE document's; archived Jobs and
+        # their Runs are read from the source's archive, on demand, and
+        # merged back so every view and filter sees the whole document.
+        # A source with no archive (an already-parsed document) is read as
+        # the live document it is.
+        fetch = getattr(source, "archive", None)
+        if fetch is not None:
+            try:
+                held = job_archive.merge(held, fetch(marker))
+            except ValueError as exc:
+                _refuse(str(exc))
     _shaped(held)
     try:
         project_views.validate(held)
@@ -678,6 +691,7 @@ def _source_from(place):
         with open(place, "rb") as handle:
             source = PublishedBytes(handle.read(MAX_SNAPSHOT_BYTES + 1))
             source.published_at = os.fstat(handle.fileno()).st_mtime
+            source.archive = lambda marker: job_archive.read_archive(place, marker)
             return source
     return read
 

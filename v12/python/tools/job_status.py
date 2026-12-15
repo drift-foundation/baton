@@ -25,8 +25,18 @@ def read(settings, *, clock=None):
 
 def source(settings):
     """The bounded viewers accept serialized documents from any read source."""
+    from baton_v12.job_manager import job_archive
+
+    class Read(bytes):
+        pass
+
     def snapshot():
-        return json.dumps(read(settings)).encode('utf-8')
+        # 046: the view's bound applies to the live document; archived Jobs and
+        # their Runs travel beside it and are merged back by the reader.
+        live, archived = job_archive.split(read(settings))
+        taken = Read(job_archive.compact(live))
+        taken.archive = lambda marker: archived
+        return taken
     snapshot.read_thread = lambda job_id: read_thread(settings, job_id)
     return snapshot
 

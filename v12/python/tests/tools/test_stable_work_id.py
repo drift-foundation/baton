@@ -363,7 +363,7 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
             self.assertIn('status', argv)
             return subprocess.CompletedProcess(argv, 0, json.dumps(document), '')
         self.assertTrue(stack.publish_once(self.root, settings, runner=manager_status))
-        session = job_tui.Session(lambda: stack.snapshot_path(self.root).read_bytes())
+        session = job_tui.Session(job_tui.source_from(stack.snapshot_path(self.root)))  # 046: merges the archive beside it
         self.addCleanup(session.close)
         test_job_tui.read(session)
         session.key('archive-filter')
@@ -417,7 +417,7 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
                 code = stack_command.main(argv[argv.index('manager'):])
             return subprocess.CompletedProcess(argv, code, out.getvalue(), errors.getvalue())
         self.assertTrue(stack.publish_once(self.root, settings, runner=manager_command))
-        actual = json.loads(stack.snapshot_path(self.root).read_text())
+        actual = stack.snapshot(self.root, now=0)['document']  # 046: the live document plus the archive beside it
         self.assertEqual({work['work_id']: work['display_id'] for work in actual['works']}, assigned)
         live_reader = job_tui.Session(job_tui.source_from(stack.snapshot_path(self.root)))
         self.addCleanup(live_reader.close)

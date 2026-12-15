@@ -907,8 +907,15 @@ def main(argv=None, *, stream=sys.stdout):
               "store, instance or engine operand", file=sys.stderr)
         return 2
     try:
+        class Published(bytes):
+            pass
+
         with open(operands[0], "rb") as handle:
-            source = handle.read()
+            source = Published(handle.read())
+        # 046: archived Jobs are read from the archive document the publisher
+        # writes beside a published status document, when it names one.
+        from baton_v12.job_manager import job_archive
+        source.archive = lambda marker: job_archive.read_archive(operands[0], marker)
         result = report(source)
     except (OSError, ValueError, TypeError, KeyError, job_viewer.ViewerRefusal):
         if command_errors.active():
