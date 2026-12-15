@@ -219,7 +219,7 @@ class Fixture(unittest.TestCase):
                     "--expect-review": "rev-" + proposal,
                     "--policy-generation": str(self.generation()),
                     "--approval-id": "app-1",
-                    "--operation-id": "op-approve-1"}
+                    "--request-id": "op-approve-1"}
         operands.update(changed)
         flat = []
         for name, value in operands.items():
@@ -250,7 +250,7 @@ class Fixture(unittest.TestCase):
                     "--expect-candidate-digest": CANDIDATE,
                     "--root": self.repo, "--reference": reference,
                     "--commit": COMMIT, "--integration-id": "int-1",
-                    "--operation-id": "op-integrated-1",
+                    "--request-id": "op-integrated-1",
                     "--evidence-operation-id": "op-cite-1"}
         operands.update(changed)
         flat = []
@@ -262,7 +262,7 @@ class Fixture(unittest.TestCase):
     def close(self, outcome="satisfying", **changed):
         operands = {"--participant": OWNER, "--work": WORK,
                     "--outcome": outcome, "--rationale": "pilot delivered",
-                    "--operation-id": "op-close-1"}
+                    "--request-id": "op-close-1"}
         if outcome == "satisfying":
             operands.update({"--proposal": "proposal-1",
                              "--expect-candidate-digest": CANDIDATE,
@@ -525,7 +525,7 @@ class TheOwnerDecision(Fixture):
             "--proposal", "proposal-1", "--expect-candidate-digest", CANDIDATE,
             "--expect-review", "rev-proposal-1",
             "--policy-generation", str(was),
-            "--approval-id", "app-1", "--operation-id", "op-approve-1")
+            "--approval-id", "app-1", "--request-id", "op-approve-1")
         self.assertEqual(code, 2)
         self.assertIn("stale generation refuses", err)
         self.assertIsNone(self.receipt("approval"))
@@ -786,7 +786,7 @@ class TheHumanIntegration(Fixture):
         code, _out, err = self.run_verb(
             "close", *self.base(), "--participant", OWNER, "--work", WORK,
             "--outcome", "satisfying", "--rationale", "no",
-            "--operation-id", "op-close-x", "--proposal", "proposal-1",
+            "--request-id", "op-close-x", "--proposal", "proposal-1",
             "--expect-candidate-digest", CANDIDATE, "--root", self.repo)
         self.assertEqual(code, 2)
         self.assertIn("integration-due", err)
@@ -1258,7 +1258,7 @@ class WhatOneIdentityMEANS(Fixture):
         # Not a replay and not a collision: the Work is terminal, and that is
         # the authority's own sentence rather than this command's.
         self.delivered_and_closed()
-        code, _out, err = self.close(**{"--operation-id": "op-close-2"})
+        code, _out, err = self.close(**{"--request-id": "op-close-2"})
         self.assertEqual(code, 2)
         self.assertIn("already closed", err)
 
@@ -1428,7 +1428,7 @@ class WhatTheREQUESTBindingDecides(Fixture):
         code, _out, err = self.approve()
         self.assertEqual(code, 0, err)
         self.write_record()
-        code, _out, err = self.integrated(**{"--operation-id": "o" * 158})
+        code, _out, err = self.integrated(**{"--request-id": "o" * 158})
         self.assertEqual(code, 2)
         self.assertIn("at most 160 characters", err)
         self.assertEqual(self.citations(), [])
@@ -1532,7 +1532,7 @@ class WhatJUSTIFIESSkippingValidation(Fixture):
         beside = "work/records/2026/10/finding-pilot/INTEGRATION-2.json"
         self.write_record(reference=beside)
         code, out, err = self.integrated(
-            reference=beside, **{"--operation-id": "op-integrated-2",
+            reference=beside, **{"--request-id": "op-integrated-2",
                                  "--evidence-operation-id": "op-cite-2"})
         self.assertEqual(code, 0, err)
         self.assertEqual(self.said(out)["cited"]["reference"], beside)

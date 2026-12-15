@@ -33,7 +33,7 @@ def main(argv, *, stream=None, clock=None, prog=None, command=None):
     else:
         parser.set_defaults(worker_id=None)
     parser.add_argument("--instance", required=True)
-    parser.add_argument("--operation-id")
+    command_errors.request_id(parser, dest="operation_id")
     parser.add_argument("--reason")
     parser.add_argument("--epoch", type=int)
     parser.add_argument("--target-file", help="explicit same-instance target format, stores, pool and context profiles")
@@ -47,7 +47,7 @@ def main(argv, *, stream=None, clock=None, prog=None, command=None):
         paths = instance.layout(root)
         readonly = args.command == "drain-status"
         if not readonly and not args.operation_id:
-            raise ValueError("retain an operation ID before dispatch and supply --operation-id")
+            raise ValueError("retain an operation ID before dispatch and supply --request-id")
         owner = None if readonly else project_catalog._authenticate(selector, args.instance)
         with ExitStack() as stack:
             authority = stack.enter_context((Authority.open_readonly if readonly else Authority.open)(paths["authority_store"], expected_authority_uuid=selector["authority_uuid"]))

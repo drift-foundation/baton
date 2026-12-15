@@ -130,6 +130,8 @@ class ADeployRefusesBeforeStopping(DeployFixture):
         said = self.refused(place, VERSION)
         self.assertIn("job-a/implementation is running", said)
         self.assertIn("manager drain-admissions --instance " + str(place), said)
+        # 035: the rc.1 runtime still takes its former retry operand.
+        self.assertIn(" --operation-id deploy-", said)
         self.assertIn("just deploy " + str(place.parent) + " " + VERSION, said)
 
     def test_an_unreadable_status_is_refused(self):
@@ -316,6 +318,10 @@ class EachRuntimeInItsOwnSpelling(DeployFixture):
         said = self.refused(place, self.staged.name)
         self.assertIn("scheduler drain --instance " + str(place), said)
         self.assertNotIn("manager drain-admissions", said)
+        # 035: this fixture's installed runtime reports `cli_spelling` 2: the
+        # S6 nouns with the former operand; spelling 3 takes `--request-id`.
+        self.assertIn(" --operation-id deploy-", said)
+        self.assertNotIn("--request-id", said)
 
 
 class TheChannel(DeployFixture):

@@ -120,7 +120,7 @@ def _derived(operation_id, suffix):
         raise Refusal(
             f"this command derives the operation identity {held!r} for its "
             f"{suffix} act, and a durable identity is at most "
-            f"{MAX_OPERATION_ID} characters; supply a shorter --operation-id")
+            f"{MAX_OPERATION_ID} characters; supply a shorter --request-id")
     return held
 
 
@@ -139,7 +139,7 @@ def _request(taken, verb, wanted):
 def _bind(authority, taken, request):
     """THE ONE ARBITER of whether this invocation is the same act as before.
 
-    A mutation under one `--operation-id` carries operands no single
+    A mutation under one `--request-id` carries operands no single
     transition takes: a label SET, where each act's own signature is one
     label. So two different requests could otherwise share an identity and
     each act would replay or commit on its own -- `label-work --label a` and
@@ -198,7 +198,7 @@ def _mutate(taken, *, adding):
     """
     verb = "label-work" if adding else "unlabel-work"
     # THE OPERANDS FIRST, before the store is opened at all: a malformed
-    # label, two operands that are one key, or an `--operation-id` too long to
+    # label, two operands that are one key, or an `--request-id` too long to
     # derive from are all facts about the REQUEST, and a correctable mistake
     # must not reach the journal.
     wanted = _canonical(taken.label)
@@ -364,14 +364,14 @@ def main(argv=None):
         `--participant` AND NO `--actor`, as `disposition` takes them: the
         session is minted for this participant and the authority resolves the
         decision's principal from that binding, so there is nothing for a
-        caller to name. `--operation-id` makes the request replayable -- the
+        caller to name. `--request-id` makes the request replayable -- the
         same identity with the same operands replays, and with different
         operands it collides.
         """
         store_operands(one)
         one.add_argument("--participant", required=True)
         one.add_argument("--work", required=True)
-        one.add_argument("--operation-id", required=True)
+        command_errors.request_id(one, dest="operation_id", required=True)
         one.add_argument(
             "--label", required=True, action="append", metavar="LABEL",
             help="one plain label value, repeatable. 1 to 64 characters, "

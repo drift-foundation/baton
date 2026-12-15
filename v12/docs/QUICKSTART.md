@@ -130,18 +130,21 @@ Prepare one JSON document per assignment. Omit `work_id` to give each assignment
 }
 ```
 
+Every command below that changes something takes `--request-id`: a fresh UUID you generate (`python3 -c 'import uuid; print(uuid.uuid4())'`). The same id with the same arguments replays the original result; the same id with different arguments refuses. The receipt names it `request_id`.
+
 Use a second document with its own statement and scope for the storage assignment. An empty `depends_on` allows independent selection. To require a previous phase’s completed result, list its phase name, such as `["routing"]`. All scope paths must fall within the Job’s declared scope.
 
 ```sh
 stack="$DEST/distro/baton-v12-stack"
 instance="$DEST/instance.json"
-job=project-survey
 # Set request_id to a retained UUIDv4, project to the registered project UUID,
 # source_commit to its exact commit, and route to the implementation route.
-"$stack" job create --schedule --instance "$instance" --mode manual --document research-job.json \
+created=$("$stack" job create --schedule --instance "$instance" --mode manual --document research-job.json \
   --request-id "$request_id" --request-file research-request.json \
-  --project "$project" --source-commit "$source_commit" --route "$route"
-# The receipt names the new Job (J, kept below as $work) and its MANUAL Run ($job).
+  --project "$project" --source-commit "$source_commit" --route "$route")
+# The creation receipt names the MANUAL research Run it made: the document's
+# job_id (here project-survey). An exact retry returns the same receipt.
+job=$(printf '%s' "$created" | jq -r .job_id)
 "$stack" run add-phase "$job" --instance "$instance" --phase routing --document routing.json
 "$stack" run add-phase "$job" --instance "$instance" --phase storage --document storage.json
 "$stack" run start-phase "$job" --instance "$instance" --phase routing
@@ -159,12 +162,11 @@ If a selected phase freezes a result under an attribution hold, inspect its evid
 
 The receipt records the configured participant, Authority principal, local UID, chosen outcome and frozen evidence. An exact retry returns the receipt. A conflicting decision is refused. The phase detail keeps the worker’s original uncertainty visible. Time spent waiting for this decision after a verified freeze consumes no Job budget.
 
-After both assignments complete, the to-do list shows **MANUAL OPEN   AWAITING ASSIGNMENT** and **All 2 planned phases finished.** Open the detail view for phase outcomes and retained result locators. Add another named phase or explicitly close the Job. Closure waits for every selected phase to settle. You can leave never-selected phases unrun, for example after a prerequisite fails. Their history preserves that disposition. Closed Jobs leave the to-do list. Status and monitor history show **MANUAL · CLOSED**, the counts of finished, failed and never-selected phases, and each phase’s retained results.
+After both assignments complete, the to-do list shows **MANUAL OPEN   AWAITING ASSIGNMENT** and **All 2 planned phases finished.** Open the detail view for phase outcomes and retained result locators. Add another named phase or explicitly close the research container with `run close`: it is a MANUAL Run that belongs to no Job, so `job close` does not apply. Closure waits for every selected phase to settle. You can leave never-selected phases unrun, for example after a prerequisite fails. Their history preserves that disposition. Closed Jobs leave the to-do list. Status and monitor history show **MANUAL · CLOSED**, the counts of finished, failed and never-selected phases, and each phase’s retained results.
 
 ```sh
 "$stack" view --status "$DEST/state/status.json" --job "$job"
-"$stack" job close "$work" --instance "$instance" --participant <owner-participant> \
-  --operation-id <new-uuid> --outcome <outcome> --rationale "<why>"
+"$stack" run close "$job" --instance "$instance"
 ```
 
 ## Execution is not acceptance
@@ -306,7 +308,7 @@ An honest ending is a closure that claims nothing:
         --instance $DEST/instance.json \
         --participant baton.slaw \
         --outcome non-satisfying --rationale "<the operator's own reason>" \
-        --operation-id <yours> [--expect-assignment <file>]
+        --request-id <yours> [--expect-assignment <file>]
 
 The ordinary `close` outcomes are `satisfying`, `non-satisfying`, `rejected` and
 `cancelled`, and only `satisfying` records a reviewed-candidate acceptance. A non-satisfying
@@ -336,7 +338,7 @@ objective, including a captured Work with no Job or candidate:
 baton-v12-stack job satisfied-elsewhere <full-work-id> \
     --authority-store /absolute/instance/stores/authority.sqlite3 \
     --authority-uuid <authority-uuid> --participant <owner-participant> \
-    --operation-id <unique-operation-id> \
+    --request-id <unique-operation-id> \
     --evidence-kind main-commit --evidence-reference <full-commit-hash> \
     --rationale "The consolidated change delivered this objective"
 ```
@@ -463,7 +465,7 @@ The installed command accepts an explicit instance selector and the exact Job,
 stage and episode. Preview is read-only and does not reserve eligibility:
 
 ```sh
-"$DEST/distro/baton-v12-stack" run settlement-preview JOB --instance "$DEST/instance.json" --stage JOB/implementation --episode 1 --operation-id OPERATION > preview.json
+"$DEST/distro/baton-v12-stack" run settlement-preview JOB --instance "$DEST/instance.json" --stage JOB/implementation --episode 1 --request-id OPERATION > preview.json
 ```
 
 Save the `request` object from that response as `request.json`, then select the

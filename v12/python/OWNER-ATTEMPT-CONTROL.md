@@ -70,7 +70,7 @@ directly when it is stopped.
 exact container through the engine:
 
 ```sh
-baton-v12-stack job take-manual-control J --run JOB --instance I --operation TAKE_ID
+baton-v12-stack job take-manual-control J --run JOB --instance I --request-id TAKE_ID
 docker stop <runtime-id>     # or docker kill; the owner's own engine act
 ```
 
@@ -89,7 +89,7 @@ reservation:
 
 ```sh
 baton-v12-stack run settle-attempt JOB --instance I \
-    --phase design --attempt ATTEMPT --operation SETTLE_ID
+    --phase design --attempt ATTEMPT --request-id SETTLE_ID
 ```
 
 `--phase` is the declared template phase name, stage ID or an unambiguous kind — `implementation`,

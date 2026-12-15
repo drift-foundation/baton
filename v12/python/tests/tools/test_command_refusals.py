@@ -22,7 +22,7 @@ MODULES = {
  'disposition_command': (['disposition'], []), 'dossier_command': (['record'], []),
  'project_catalog': (['catalog'], []), 'attempt_logs_command': (['attempt', 'logs'], []),
  'job_viewer': (['view'], []), 'writer_preflight': (['admin', 'writer-preflight'], []),
- 'owner_phase_start': (['manager','start-phase'], ['--operation','fixture']),
+ 'owner_phase_start': (['manager','start-phase'], ['--request-id','fixture']),
  'owner_settlement': (['manager','settle-attempt'], []),
  'job_thread': (['manager','thread'], []), 'manual_job': (['manager'], []),
  'admission_control': (['manager'], []), 'job_archive_command': (['manager'], []),
@@ -240,8 +240,8 @@ class InstalledErrors(CommandAssertions, unittest.TestCase):
             (['scheduler', 'drain-status', '--instance', '/missing/instance'], None),
             (['admin', 'writer-preflight', '--configuration', '/missing/config'], None),
             (['attempt', 'diagnostics', '/missing/status'], None),
-            (['instance', 'prepare-stop', '--instance', '/missing/instance', '--operation-id', 'op'], None),
-            (['pool', 'close-worker', 'impl-a', '--instance', '/missing/instance', '--operation-id', 'op'], None),
+            (['instance', 'prepare-stop', '--instance', '/missing/instance', '--request-id', 'op'], None),
+            (['pool', 'close-worker', 'impl-a', '--instance', '/missing/instance', '--request-id', 'op'], None),
             (['manager', 'credential-recovery-withdraw', '--control', '/missing/control', '--attempt', 'a', '--receipt', 'r', '--decision', 'd'], None),
         ]
         for argv, _ in cases:
@@ -283,7 +283,7 @@ class InstalledErrors(CommandAssertions, unittest.TestCase):
         from tools import cli_renames
         run = '11111111-1111-4111-8111-111111111111'
         for row in cli_renames.RENAMES:
-            common = ['--instance', '/missing/i.json', '--operation-id', 'op-1']
+            common = ['--instance', '/missing/i.json', '--request-id', 'op-1']
             job_valued = row.flag == '--work' or row.slot == 'work'
             old = list(row.old) + ([row.flag, '0AB' if job_valued else run] if row.flag else []) + common
             # S6b: J follows the verb; an old --job R is never reused as J (the
@@ -304,7 +304,7 @@ class InstalledErrors(CommandAssertions, unittest.TestCase):
             if row.old == ('manager', 'close-job'):
                 # A Job-owned Run closes with its Job: `job close J`'s own operands, not the old ones.
                 new = ['job', 'close', '<J>', '--instance', '/missing/i.json', '--participant', '<owner-participant>',
-                       '--operation-id', '<new-uuid>', '--outcome', '<outcome>', '--rationale', '<text>']
+                       '--request-id', '<new-uuid>', '--outcome', '<outcome>', '--rationale', '<text>']
             with self.subTest(old=row.old):
                 self.refused(self.invoke(old), 'use `' + cli_renames.spelled(new) + '`')
                 code, out, err = self.invoke(old + ['--help'])
@@ -425,7 +425,7 @@ with mock.patch.object(job_manager, 'main', side_effect=ContractRefusal('refused
         for verb, module, function, extra in (
             ('start-phase', owner_phase_start, 'start', []),
             ('settle-attempt', owner_settlement, 'settle', ['--attempt', 'attempt-a'])):
-            argv = ['run', verb, 'job-a', '--instance', fixture.places['instance'], '--phase', 'implementation', '--operation', 'stable-operation', *extra]
+            argv = ['run', verb, 'job-a', '--instance', fixture.places['instance'], '--phase', 'implementation', '--request-id', 'stable-operation', *extra]
             with self.subTest(verb=verb), mock.patch.object(module, function, side_effect=refusal('precondition held')) as owner:
                 self.refused(self.invoke(argv), 'precondition held')
                 owner.assert_called_once()
@@ -444,7 +444,7 @@ with mock.patch.object(job_manager, 'main', side_effect=ContractRefusal('refused
             for verb, module, function, extra in (
                 ('start-phase', owner_phase_start, 'start', []),
                 ('settle-attempt', owner_settlement, 'settle', ['--attempt', 'attempt-a'])):
-                argv = ['run', verb, 'job-a', '--instance', selector, '--phase', 'implementation', '--operation', 'stable-operation', *extra]
+                argv = ['run', verb, 'job-a', '--instance', selector, '--phase', 'implementation', '--request-id', 'stable-operation', *extra]
                 with self.subTest(verb=verb), mock.patch.object(module, function) as owner:
                     self.refused(self.invoke(argv), 'there is no instance at ' + selector)
                     owner.assert_not_called()

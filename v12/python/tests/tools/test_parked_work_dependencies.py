@@ -28,13 +28,13 @@ class Dependencies(nomination.NominationCase):
 
     def add(self, dependent=1, prerequisite=0, request=None):
         return self.command('prerequisite', 'add', '--work', self.captures[dependent]['work_id'],
-                            '--requires', self.captures[prerequisite]['work_id'], '--request', request or str(uuid4()))
+                            '--requires', self.captures[prerequisite]['work_id'], '--request-id', request or str(uuid4()))
 
     def remove(self, edge, request=None):
-        return self.command('prerequisite', 'remove', '--edge', edge['edge_id'], '--request', request or str(uuid4()))
+        return self.command('prerequisite', 'remove', '--edge', edge['edge_id'], '--request-id', request or str(uuid4()))
 
     def mark(self, job, request=None, reason='Owner confirms successful completion'):
-        return self.command('mark-done', '--job', job, '--request', request or str(uuid4()), '--reason', reason)
+        return self.command('mark-done', '--job', job, '--request-id', request or str(uuid4()), '--reason', reason)
 
     def refresh(self, store):
         with Authority.open(self.owned['authority_store']) as authority:
@@ -68,11 +68,11 @@ class Dependencies(nomination.NominationCase):
         with Authority.open_readonly(self.owned['authority_store']) as authority:
             a, b = [authority.work_display_id(c['work_id']) for c in self.captures]
         request = str(uuid4())
-        args = ('prerequisite', 'add', '--work', b, '--requires', a, '--operation-id', request)
+        args = ('prerequisite', 'add', '--work', b, '--requires', a, '--request-id', request)
         edge = self.stack(*args)
         self.assertEqual(edge, self.stack(*args))
         self.assertEqual(edge, self.stack('prerequisite', 'add', '--work', self.captures[1]['work_id'],
-            '--requires', self.captures[0]['work_id'], '--operation-id', request))
+            '--requires', self.captures[0]['work_id'], '--request-id', request))
         view = self.stack('prerequisites', '--work', b)
         self.assertEqual(view['display_id'], b)
         self.assertFalse(view['ready'])
@@ -83,16 +83,16 @@ class Dependencies(nomination.NominationCase):
         self.assertEqual(detail['state'], 'parked')
         self.assertEqual(detail['reason'], 'has no nominated Job')
         with self.assertRaisesRegex(Refusal, 'cycle'):
-            self.stack('prerequisite', 'add', '--work', a, '--requires', b, '--operation-id', str(uuid4()))
+            self.stack('prerequisite', 'add', '--work', a, '--requires', b, '--request-id', str(uuid4()))
         with self.assertRaises(Refusal):
-            self.stack('prerequisite', 'add', '--work', a, '--requires', b, '--operation-id', request)
+            self.stack('prerequisite', 'add', '--work', a, '--requires', b, '--request-id', request)
         with self.assertRaises(Refusal):
-            self.stack('prerequisite', 'add', '--work', b, '--requires', 'unknown-work', '--operation-id', str(uuid4()))
+            self.stack('prerequisite', 'add', '--work', b, '--requires', 'unknown-work', '--request-id', str(uuid4()))
         from tools.command_errors import CommandRefusal
         with self.assertRaisesRegex((Refusal, CommandRefusal), 'unknown prerequisite edge'):
-            self.stack('prerequisite', 'remove', '--edge', str(uuid4()), '--operation-id', str(uuid4()))
+            self.stack('prerequisite', 'remove', '--edge', str(uuid4()), '--request-id', str(uuid4()))
         removal = str(uuid4())
-        args = ('prerequisite', 'remove', '--edge', edge['edge_id'], '--operation-id', removal)
+        args = ('prerequisite', 'remove', '--edge', edge['edge_id'], '--request-id', removal)
         receipt = self.stack(*args)
         self.assertEqual(receipt, self.stack(*args))
         view = self.stack('prerequisites', '--work', b)
@@ -100,12 +100,12 @@ class Dependencies(nomination.NominationCase):
         self.assertEqual(view['prerequisites'], [])
         replacement = self.add()
         with self.assertRaises((Refusal, ContractRefusal)):
-            self.stack('prerequisite', 'remove', '--edge', replacement['edge_id'], '--operation-id', removal)
+            self.stack('prerequisite', 'remove', '--edge', replacement['edge_id'], '--request-id', removal)
         with mock.patch('tools.project_catalog._authenticate', side_effect=Refusal('owner authentication refused')):
             for argv in (('prerequisite', 'add', '--work', b, '--requires', a),
                          ('prerequisite', 'remove', '--edge', replacement['edge_id'])):
                 with self.assertRaisesRegex(Refusal, 'owner authentication'):
-                    self.stack(*argv, '--operation-id', str(uuid4()))
+                    self.stack(*argv, '--request-id', str(uuid4()))
 
     def test_graph_replay_cycle_removal_readd_and_parked_preservation(self):
         request = str(uuid4())
@@ -210,7 +210,7 @@ class Dependencies(nomination.NominationCase):
     def test_concurrent_opposite_edges(self):
         def argv(left, right):
             return [sys.executable, '-m', 'tools.stack_command', 'job', 'prerequisite', 'add', self.captures[left]['work_id'],
-                    '--instance', self.selector, '--requires', self.captures[right]['work_id'], '--request', str(uuid4())]
+                    '--instance', self.selector, '--requires', self.captures[right]['work_id'], '--request-id', str(uuid4())]
         children = [subprocess.Popen(argv(a, b), cwd=Path(__file__).resolve().parents[2], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for a, b in ((0, 1), (1, 0))]
         outcomes = []
         try:
@@ -391,7 +391,7 @@ class Dependencies(nomination.NominationCase):
         parked = self.add(dependent=2)
         request = str(uuid4())
         children = [subprocess.Popen([sys.executable, '-m', 'tools.stack_command', 'job', 'prerequisite', 'remove', edge['work_id'],
-            '--instance', self.selector, '--edge', edge['edge_id'], '--request', request],
+            '--instance', self.selector, '--edge', edge['edge_id'], '--request-id', request],
             cwd=Path(__file__).resolve().parents[2], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for edge in (nominated, parked)]
         try:
             answers = []
@@ -433,13 +433,13 @@ class JoinedDependencies(nomination.JoinedNomination):
         held = self.deployment()
         self.capture_pair()
         edge = self.stack('prerequisite', 'add', '--work', self.captures[1]['work_id'],
-            '--requires', self.captures[0]['work_id'], '--operation-id', str(uuid4()))
+            '--requires', self.captures[0]['work_id'], '--request-id', str(uuid4()))
         self.start()
         self.adopted(held)
         self.ticked(held, rounds=3)
         self.assertEqual(self.engine.starts, [])
         self.assertIn('has no nominated Job', work_dependencies.gate(held['jobs'], self.job)['state'])
-        self.stack('prerequisite', 'remove', '--edge', edge['edge_id'], '--operation-id', str(uuid4()))
+        self.stack('prerequisite', 'remove', '--edge', edge['edge_id'], '--request-id', str(uuid4()))
         self.assertTrue(work_dependencies.gate(held['jobs'], self.job)['open'])
         self.assertNotIn(self.captures[0]['work_id'], work_dependencies.gate(held['jobs'], self.job)['state'])
         document = reading.read_status(self.owned['job_store'], authority_uuid=self.owned['authority_uuid'],
@@ -537,7 +537,7 @@ class JoinedDependencies(nomination.JoinedNomination):
         for args in commands:
             route = 'manager' if args[0] == 'mark-done' else 'work'
             children.append(subprocess.Popen([sys.executable, '-m', 'tools.stack_command', *installed([route, *self.with_job(args),
-                '--instance', self.selector, '--request', str(uuid4())])], cwd=Path(__file__).resolve().parents[2], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+                '--instance', self.selector, '--request-id', str(uuid4())])], cwd=Path(__file__).resolve().parents[2], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         try:
             out, err = children[0].communicate(timeout=45)
             self.assertEqual(children[0].returncode, 0, err)
@@ -662,7 +662,7 @@ class JoinedDependencies(nomination.JoinedNomination):
                 # A second installed owner process commits between disposition
                 # preflight and compare-and-commit. All receipt APIs stay real.
                 child = subprocess.run([sys.executable, '-m', 'tools.stack_command', *installed(['manager', 'mark-done',
-                    '--instance', self.selector, '--job', a, '--request', str(uuid4()), '--reason', 'Successful report'])],
+                    '--instance', self.selector, '--job', a, '--request-id', str(uuid4()), '--reason', 'Successful report'])],
                     cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=45)
                 self.assertEqual(child.returncode, 0, child.stderr)
             return answer

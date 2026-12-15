@@ -165,7 +165,7 @@ def decision_actions(job, phases):
         settled = _mapping(stage.get("settlement")).get("attempt_id") == stage.get("attempt_id") and bool(stage.get("settlement"))
         if stop == "stopped" and not settled and settled_removal(stage) is None:
             add(identity, "Stopped attempt needs settlement", "run settle-attempt" + common + " --phase " + kind
-                + " --attempt " + shlex.quote(str(stage.get("attempt_id"))) + " --operation <stable-operation-id>")
+                + " --attempt " + shlex.quote(str(stage.get("attempt_id"))) + " --request-id <stable-operation-id>")
         target = _mapping(stage.get("integration_hold"))
         if target.get("state") == "blocked" and target.get("attempt_id") == stage.get("attempt_id") and stage.get("attempt_id"):
             detail = _mapping(target.get("detail"))
@@ -179,7 +179,7 @@ def decision_actions(job, phases):
             # Work 030: nothing ran, so the owner either answers (the same line
             # retries from its last frozen checkpoint) or cancels the Job.
             add(identity, refused + "; correct the cause, then answer to retry from the line's checkpoint, or cancel the Run",
-                "run start-phase" + common + " --phase " + kind + " --operation <stable-operation-id> --body <answer>"
+                "run start-phase" + common + " --phase " + kind + " --request-id <stable-operation-id> --body <answer>"
                 + "; " + cancel)
         if phase["state"] in TERMINAL_STATES:
             continue
@@ -190,15 +190,15 @@ def decision_actions(job, phases):
             # runtime as non-work and retries, so it is the one command named.
             # A runtime not yet stopped offers nothing Start would refuse.
             if _mapping(stage.get("runtime")).get("execution_runtime") in ("quiescent", "destroyed"):
-                add(identity, hold + "; " + _hold_action(stage, job), "run start-phase" + common + " --phase " + kind + " --operation <stable-operation-id>")
+                add(identity, hold + "; " + _hold_action(stage, job), "run start-phase" + common + " --phase " + kind + " --request-id <stable-operation-id>")
         elif hold and phase["live_attempt"] and not _owner_decision(stage, job):
-            add(identity, hold + "; " + _hold_action(stage, job), "run settle-attempt" + common + " --phase " + kind + " --attempt " + shlex.quote(str(stage.get("attempt_id"))) + " --operation <stable-operation-id>"
+            add(identity, hold + "; " + _hold_action(stage, job), "run settle-attempt" + common + " --phase " + kind + " --attempt " + shlex.quote(str(stage.get("attempt_id"))) + " --request-id <stable-operation-id>"
                 + (" --accept-unconfirmed-attribution" if _acceptable_hold(stage, job) else ""))
         elif phase["live_attempt"] and held_ending(stage):
             # 02K: A HELD ENDING NAMES ITS REASON AND THE OWNER'S ACTION.
             add(identity, held_ending(stage) + "; " + _held_ending_action(stage),
-                "run settle-attempt" + common + " --phase " + kind + " --attempt " + shlex.quote(str(stage.get("attempt_id"))) + " --operation <stable-operation-id>"
-                + ("" if _held_code(stage).startswith("cleanup/") else "; run start-phase" + common + " --phase " + kind + " --operation <stable-operation-id>"))
+                "run settle-attempt" + common + " --phase " + kind + " --attempt " + shlex.quote(str(stage.get("attempt_id"))) + " --request-id <stable-operation-id>"
+                + ("" if _held_code(stage).startswith("cleanup/") else "; run start-phase" + common + " --phase " + kind + " --request-id <stable-operation-id>"))
         closed = [gate for gate in _rows(stage.get("gates")) if gate.get("open") is False]
         manual = any(gate.get("state") == "manual-control" for gate in closed)
         unselected = (job.get("mode") == "MANUAL" and job.get("lifecycle") == "open"
@@ -206,7 +206,7 @@ def decision_actions(job, phases):
         # Do not propose Start for a dependent phase whose prerequisite is shut,
         # or for a Start already queued with the serving manager.
         if phase["state"] in (*HELD_STATES, "awaiting-answer", "answered") and not _mapping(job.get("budget")).get("expired") and (manual or unselected or stage.get("owner_start_required") is True) and not stage.get("owner_start_pending") and all(gate.get("state") == "manual-control" for gate in closed):
-            add(identity, "Owner Start required", "run start-phase" + common + " --phase " + kind + " --operation <stable-operation-id>")
+            add(identity, "Owner Start required", "run start-phase" + common + " --phase " + kind + " --request-id <stable-operation-id>")
     return review_replacement()
 
 
@@ -1942,8 +1942,28 @@ def _row_position(position, stage, held, job):
 _CLAIM_ENDINGS = ("declined", "expired", "abandoned-after-restart", "claim-refused", "settlement-expired")
 
 
+def attempt_log_lines(stage):
+    """Current attempt paths from the published snapshot only; no log I/O."""
+    logs = _mapping(_diagnostic(stage, stage.get("attempt_id")).get("log_files"))
+    if not logs:
+        return []
+    root = _declared_fact(logs, "root")
+    if type(root) is not str:
+        return ["Raw log paths unavailable (no retained absolute log locator)"]
+    lines = ["Log root: " + visible_line(root)]
+    for stream in _rows(logs.get("streams")):
+        name, state = _declared_fact(stream, "stream"), _declared_fact(stream, "state")
+        path, follow = _declared_fact(stream, "path"), _declared_fact(stream, "follow")
+        lines.append("Log " + _status_text(name) + ": " + _status_text(state)
+                     + (" — " + visible_line(path) if type(path) is str else ""))
+        if type(follow) is str:
+            lines.append("Follow: " + visible_line(follow))
+    return lines
+
+
 def _facts(stage, held, observed_at):
     facts = ["result recorded: " + _status_text(artifact.get("output_name")) for artifact in _rows(stage.get("artifacts"))]
+    facts.extend(attempt_log_lines(stage))
     for entry in _rows(stage.get("owner_start_history")):
         selection = _mapping(entry.get("selection"))
         if selection.get("stage_id") != stage.get("stage_id"):
@@ -2037,7 +2057,7 @@ def attempt_cause_lines(stage, attempt, fault_sentence=None):
         lines.append(said)
         raw_logs = _declared_fact(held, "raw_logs")
         if type(raw_logs) is str and raw_logs:
-            lines.append(_status_text(raw_logs))
+            lines.append(visible_line(raw_logs))
     if attempt == stage.get("attempt_id"):
         terminal = _mapping(_mapping(stage.get("exchange")).get("terminal"))
         if terminal.get("ending") == "faulted":
@@ -2479,7 +2499,7 @@ def recovery_actions(row, run, phases):
                         and item.get('attempt_id') == attempt and item.get('category') == 'refused' for item in _rows(stage.get('deferral')))):
             actions = [action for action in actions if action.get('phase') != stage['stage_id']]
             actions.append(dict(phase=stage['stage_id'], reason='Finishing step refused; settle stopped custody and re-evaluate the retained ending',
-                                command='run settle-attempt' + exact + ' --operation <uuid>'))
+                                command='run settle-attempt' + exact + ' --request-id <uuid>'))
         elif (_declared_fact(diagnostic, 'preparation_failure_recorded') is True and runtime.get('execution_runtime') == 'not-started'
                 and not any(action.get('phase') == stage['stage_id'] for action in actions)):
             # 030 owns this recovery (answer resumes from the line's
@@ -2491,8 +2511,8 @@ def recovery_actions(row, run, phases):
             # The verification recovery owner requires an explicit settlement
             # receipt even when the runtime was already retained by cleanup.
             settle = ending == 'verification-failed' or pending_decision_settlement(stage)
-            command = ('run settle-attempt' + exact + ' --operation <uuid>; ' if settle else '')
-            command += 'run start-phase' + target + ' --operation <uuid> --body <answer>'
+            command = ('run settle-attempt' + exact + ' --request-id <uuid>; ' if settle else '')
+            command += 'run start-phase' + target + ' --request-id <uuid> --body <answer>'
             actions.append(dict(phase=stage['stage_id'], reason='Provider failure: ' + str(runtime['provider_failure']) if runtime.get('provider_failure') else ending or 'Failure before launch', command=command))
     if row.get('review_uncertainty'):
         actions.append(dict(phase='review', reason='Read the delivered review uncertainty item; no automatic acceptance or retry',
@@ -2563,11 +2583,11 @@ def shared_job_view(document, row, *, now=None):
         stage = decisions[0]
         phase = str(stage.get('kind', stage['stage_id']))
         prerequisite = ('run settle-attempt' + common + ' --phase ' + shlex.quote(phase)
-                        + ' --attempt ' + shlex.quote(str(stage['attempt_id'])) + ' --operation <uuid>; '
+                        + ' --attempt ' + shlex.quote(str(stage['attempt_id'])) + ' --request-id <uuid>; '
                         if pending_decision_settlement(stage) else '')
         actions = [dict(choice='answer', command=(prerequisite.removesuffix('; ') if _held_code(stage).startswith('cleanup/') and prerequisite
-                        else prerequisite + 'run start-phase' + common + ' --phase ' + shlex.quote(phase) + ' --operation <uuid> --body <answer>')),
-                   dict(choice='success', command=prerequisite + 'job mark-done' + on_job + ' --request <uuid> --reason <text>'),
+                        else prerequisite + 'run start-phase' + common + ' --phase ' + shlex.quote(phase) + ' --request-id <uuid> --body <answer>')),
+                   dict(choice='success', command=prerequisite + 'job mark-done' + on_job + ' --request-id <uuid> --reason <text>'),
                    dict(choice='failed', command='job cancel' + on_job + ' --reason <text>')]
     else:
         actions = recovery_actions(row, run, phases)

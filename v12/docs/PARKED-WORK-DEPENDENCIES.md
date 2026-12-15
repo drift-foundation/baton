@@ -279,10 +279,10 @@ Notifications are hints; persisted state and repeated scans decide eligibility.
 Illustrative proposed owner commands (not currently runnable syntax):
 
 ```text
-job prerequisite add B --instance I --requires A --request R
-job prerequisite remove J --instance I --edge E --request R
+job prerequisite add B --instance I --requires A --request-id R
+job prerequisite remove J --instance I --edge E --request-id R
 job prerequisites B --instance I
-job mark-done B --instance I --request R
+job mark-done B --instance I --request-id R
 ```
 
 R identifies the retained operation UUID and operands. Removal of a nominated

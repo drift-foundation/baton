@@ -93,8 +93,9 @@ def answer_requests(jobs, control, *, clock):
 def main(argv, *, clock=None, stream=None):
     from tools.job_manager import _utc_clock
     parser = command_errors.ArgumentParser(description=__doc__)
-    for name in ('instance', 'job', 'start-operation', 'operation', 'reason'):
+    for name in ('instance', 'job', 'start-operation', 'reason'):
         parser.add_argument('--' + name, required=True)
+    command_errors.request_id(parser, dest='operation', required=True)
     args = parser.parse_args(argv)
     args.instance = instance.selector_path(args.instance)
     result = withdraw(args.instance, job_id=args.job, start_operation=args.start_operation,

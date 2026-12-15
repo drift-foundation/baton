@@ -35,7 +35,7 @@ def _threads(authority, work_id, names, selector_path):
         if not seen["threads"]:
             raise ContractRefusal("refused", "precondition", "Work " + work_id + " has no thread " + name
                                   + "; open it first: baton-v12-stack job thread open " + work_id + " --instance " + str(selector_path)
-                                  + " --thread " + name + " --operation-id <uuid>")
+                                  + " --thread " + name + " --request-id <uuid>")
         linked.append(dict(work_id=work_id, thread=seen["threads"][0]["thread"],
                            through=max((post["seq"] for post in seen["posts"]), default=0)))
     return linked
@@ -53,7 +53,7 @@ def main(argv, *, clock=None, stream=None):
         sub.add_argument("--instance", required=True, help="installed instance.json selector")
         if command == "open-host-run":
             sub.add_argument("--work", required=True, help="existing Work (compact or full identity)")
-            sub.add_argument("--operation", required=True, help="retained operation identity; the Run UUID derives from it")
+            command_errors.request_id(sub, dest="operation", required=True)
             sub.add_argument("--phase", help="also start this host phase (e.g. implementation)")
             sub.add_argument("--phase-statement", help="the started phase's statement (default: --statement)")
         else:
@@ -63,16 +63,16 @@ def main(argv, *, clock=None, stream=None):
             sub.add_argument("--statement", required=command != "start-host-phase", help="what this Run or phase does")
             sub.add_argument("--thread", action="append", default=[], help="link this Work thread (repeatable), e.g. host")
         if command in ("start-host-phase", "add-host-phase"):
-            sub.add_argument("--operation", help="client retry identity (accepted; replay is keyed by Run and phase)")
+            command_errors.request_id(sub, dest="operation")
         if command == "note-host-phase":
             sub.add_argument("--body", required=True)
             sub.add_argument("--kind", choices=host_phases.NOTE_KINDS, default="note")
-            sub.add_argument("--operation", required=True, help="retained identity of this note; exact retry replays")
+            command_errors.request_id(sub, dest="operation", required=True)
         if command == "finish-host-phase":
             sub.add_argument("--outcome", required=True, choices=host_phases.OUTCOMES)
             sub.add_argument("--evidence", required=True, action="append", help="path, commit or digest (repeatable)")
             sub.add_argument("--note", required=True)
-            sub.add_argument("--operation", help="client retry identity (accepted; replay is keyed by Run and phase)")
+            command_errors.request_id(sub, dest="operation")
     args = parser.parse_args(argv)
     args.instance = instance.selector_path(args.instance)
     selector = instance.read(args.instance)

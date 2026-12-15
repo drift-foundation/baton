@@ -1796,7 +1796,7 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
             "baton.slaw", "manage-work-labels")
         code, said = self.work_verb(
             "label-work", "--participant", "baton.slaw",
-            "--work", self.minted, "--operation-id", "labels-1",
+            "--work", self.minted, "--request-id", "labels-1",
             "--label", "V12")
         self.assertEqual(code, 0, said)
         answer = json.loads(said)
@@ -1887,7 +1887,7 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
             "baton.slaw", "manage-work-labels")
         code, said = self.work_verb(
             "label-work", "--participant", "baton.slaw",
-            "--work", self.minted, "--operation-id", "labels-1",
+            "--work", self.minted, "--request-id", "labels-1",
             "--label", "hot")
         self.assertEqual(code, 0, said)
         again = self.stopped(self.labelled("v12"))
@@ -1904,7 +1904,7 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         self.assertIn("DIFFERENT intent", str(collided))
         code, said = self.work_verb(
             "unlabel-work", "--participant", "baton.slaw",
-            "--work", self.minted, "--operation-id", "labels-2",
+            "--work", self.minted, "--request-id", "labels-2",
             "--label", "hot")
         self.assertEqual(code, 0, said)
         self.assertEqual(self.authority().labels_of(self.minted), ["v12"])
@@ -1941,7 +1941,7 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
 
         def act(verb, operation_id, *labels):
             operands = [verb, "--participant", "baton.slaw",
-                        "--work", self.minted, "--operation-id", operation_id]
+                        "--work", self.minted, "--request-id", operation_id]
             for one in labels:
                 operands += ["--label", one]
             return self.work_verb(*operands)
@@ -1975,7 +1975,7 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
             said = io.StringIO()
             with mock.patch("sys.stdout", said):
                 code = stack_command.main(operands + [
-                    "--participant", "baton.slaw", "--operation-id", f"restore-{index}",
+                    "--participant", "baton.slaw", "--request-id", f"restore-{index}",
                     "--authority-store", self.owned["authority_store"],
                     "--authority-uuid", self.owned["authority_uuid"]])
             self.assertEqual(code, 0, (command, said.getvalue()))
@@ -2065,7 +2065,7 @@ class AFreshInstallNeedsNoManualStep(ConnectedCreationCase):
 
     def register_team(self, team, expected=0):
         return self.catalog("register-team", "--team", team, "--name", "Fresh",
-                            "--operation-id", "fresh-team-" + team,
+                            "--request-id", "fresh-team-" + team,
                             expected=expected)
 
     def writable(self):
@@ -2093,7 +2093,7 @@ class AFreshInstallNeedsNoManualStep(ConnectedCreationCase):
         self.catalog("register-project", "--project", PROJECT, "--name",
                      "Fresh project", "--team", team, "--source",
                      source["deployment"]["nominated_source"],
-                     "--operation-id", "fresh-project")
+                     "--request-id", "fresh-project")
         self.assertIn(team, self.catalog("list-teams"))
         self.assertIn(PROJECT, self.catalog("list-projects"))
         # THE JOB STORE IS THE INSTALL'S, initialized by its owning opener.

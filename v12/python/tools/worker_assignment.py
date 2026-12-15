@@ -58,8 +58,9 @@ def reassign(selector_path, *, job_id, role, worker_id, expected_worker_id, oper
 def main(argv, *, clock=None, stream=None):
     from tools.job_manager import _utc_clock
     parser = command_errors.ArgumentParser(description=__doc__)
-    for name in ('instance', 'job', 'role', 'worker', 'expected-worker', 'operation'):
+    for name in ('instance', 'job', 'role', 'worker', 'expected-worker'):
         parser.add_argument('--' + name, required=True)
+    command_errors.request_id(parser, dest='operation', required=True)
     args = parser.parse_args(argv)
     receipt = reassign(args.instance, job_id=args.job, role=args.role, worker_id=args.worker,
                        expected_worker_id=args.expected_worker, operation_id=args.operation, clock=clock or _utc_clock())

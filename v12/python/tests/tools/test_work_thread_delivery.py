@@ -177,12 +177,12 @@ class RunningWorkPost(composed_fixture.HandoffJobCase):
             def run(argv, **options):
                 if argv[0] == 'claude' and '--version' not in argv and not posted:
                     command(['thread', 'note', '--instance', places['instance'], '--job', 'job-a',
-                             '--operation', 'live-main', '--body', 'main while running'])
+                             '--request-id', 'live-main', '--body', 'main while running'])
                     held.composed._inbox_tick()
                     delivery = self.worker_of(held.composed, 'implementation')._adopted(dict(live, job_id='job-a', kind='implementation')).exchange
                     first = confined.fetch(0, command_root=delivery.command_root, event_root=delivery.event_root)
-                    command(['work', 'open-thread', '--instance', places['instance'], '--work', work_id, '--thread', 'owner', '--operation-id', 'live-open'])
-                    command(['work', 'post', '--instance', places['instance'], '--work', work_id, '--thread', 'owner', '--operation-id', 'live-post', '--body', 'Work while running'])
+                    command(['work', 'open-thread', '--instance', places['instance'], '--work', work_id, '--thread', 'owner', '--request-id', 'live-open'])
+                    command(['work', 'post', '--instance', places['instance'], '--work', work_id, '--thread', 'owner', '--request-id', 'live-post', '--body', 'Work while running'])
                     posted.append(True)
                     held.composed._inbox_tick()
                     self.assertEqual(episodes.live_of(held.job, 'job-a/implementation'), live)

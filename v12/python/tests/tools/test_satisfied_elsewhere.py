@@ -65,7 +65,7 @@ class SatisfiedElsewhere(unittest.TestCase):
         argv = ['satisfied-elsewhere', *self.base()]
         for key, value in operands.items():
             if value is not None:
-                argv += ['--' + key.replace('_', '-'), value]
+                argv += ['--request-id' if key == 'operation_id' else '--' + key.replace('_', '-'), value]
         return invoke(argv)
 
     def read(self):
@@ -133,7 +133,7 @@ class SatisfiedElsewhere(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertEqual(self.close(**change)[0], 2)
                 self.assertEqual(self.read(), before)
-        code, _, _ = invoke(['close', *self.base(), '--participant', OWNER, '--operation-id', 'elsewhere',
+        code, _, _ = invoke(['close', *self.base(), '--participant', OWNER, '--request-id', 'elsewhere',
                              '--outcome', 'cancelled', '--rationale', 'different decision'])
         self.assertEqual(code, 2)
 
@@ -153,7 +153,7 @@ class SatisfiedElsewhere(unittest.TestCase):
             self.assertEqual(stopped.exception.code, 2)
         with Authority.open(self.store) as authority, self.assertRaisesRegex(Refusal, 'typed delivering evidence'):
             authority.session(OWNER).close(dict(work_id=WORK, operation_id='raw', outcome='satisfied-elsewhere', rationale='no evidence'))
-        self.assertEqual(invoke(['close', *self.base(), '--participant', OWNER, '--operation-id', 'raw-cli',
+        self.assertEqual(invoke(['close', *self.base(), '--participant', OWNER, '--request-id', 'raw-cli',
                                  '--outcome', 'satisfied-elsewhere', '--rationale', 'no evidence'])[0], 2)
 
     def test_authorization_and_exact_assignment_are_required_and_ending_settles(self):
@@ -198,7 +198,7 @@ class SatisfiedElsewhere(unittest.TestCase):
             with Authority.open(self.store) as authority:
                 authority.create_work(work, 'impl', contract=V12, operation_id='create-' + outcome)
             args = ['close', *self.base(), '--work', work, '--participant', OWNER,
-                    '--operation-id', 'close-' + outcome, '--outcome', outcome, '--rationale', 'Original reason']
+                    '--request-id', 'close-' + outcome, '--outcome', outcome, '--rationale', 'Original reason']
             code, first, error = invoke(args)
             self.assertEqual(code, 0, error)
             self.assertEqual(invoke(args)[1]['closed'], first['closed'])
@@ -227,7 +227,7 @@ class CapturedWork(test_connected_creation.ConnectedCreationCase):
             authority.grant_capability(OWNER, 'close', scope=authority.project_work(work)['scope'])
         args = ['satisfied-elsewhere', '--authority-store', self.owned['authority_store'],
                 '--authority-uuid', self.owned['authority_uuid'], '--participant', OWNER, '--work', work,
-                '--operation-id', 'captured-close', '--rationale', 'Objective delivered in the shared change',
+                '--request-id', 'captured-close', '--rationale', 'Objective delivered in the shared change',
                 '--evidence-kind', 'work', '--evidence-reference', self.captures[1]['work_id']]
         code, result, error = invoke(args)
         self.assertEqual(code, 0, error)

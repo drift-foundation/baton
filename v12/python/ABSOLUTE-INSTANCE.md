@@ -12,7 +12,7 @@ exact absolute-request replay and collision checks.
 | Commands | Persistence boundary |
 | --- | --- |
 | `settle-attempt` | `owner_settlement.enqueue`, including direct execution's initial reservation |
-| `start-phase --operation` | `owner_phase_start.enqueue` |
+| `start-phase --request-id` | `owner_phase_start.enqueue` |
 | `take-manual-control` | `manual_takeover.enqueue` |
 | `withdraw-start` | `start_withdrawal.enqueue` |
 | `mark-done` | `successful_done.mark`; authenticated actor, no raw selector stored |

@@ -522,7 +522,7 @@ def main(argv, *, clock=None, stream=None):
     parser.add_argument("--digest", help="settlement-remove: the digest printed by settlement-preview --attempt")
     parser.add_argument("--stage")
     parser.add_argument("--episode", type=int)
-    parser.add_argument("--operation-id")
+    command_errors.request_id(parser, dest="operation_id")
     parser.add_argument("--reason", help="settlement-remove: the operator's own reason")
     args = parser.parse_args(argv)
     removal = (args.attempt, args.phase, args.digest)
@@ -546,7 +546,7 @@ def main(argv, *, clock=None, stream=None):
         parser.error("--attempt and --phase select a removal preview or settlement-remove")
     if args.command == "settlement-preview":
         if args.document is not None or any(value is None for value in (args.job, args.stage, args.episode, args.operation_id)):
-            parser.error("preview needs --job, --stage, --episode and --operation-id, without --document (or --job and --attempt for a removal preview)")
+            parser.error("preview needs --job, --stage, --episode and --request-id, without --document (or --job and --attempt for a removal preview)")
     elif args.document is None or any(value is not None for value in (args.job, args.stage, args.episode, args.operation_id)):
         parser.error("settlement and status need --document, without selection overrides")
     answer = execute(args.command, args.instance, document=_document(args.document) if args.document else None,

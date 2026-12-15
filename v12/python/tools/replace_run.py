@@ -118,7 +118,7 @@ def retained_input(jobs, control, *, work_id, run, base):
             (carried['producing_attempt'], jobs.authority_uuid, work_id)).fetchone()
         if line is None:
             _refuse("the retained input of Run " + run + " names a producer whose line is gone; replace Run " + run
-                    + " is not possible with its candidate -- close the Job with `job close " + work_id + " --instance INSTANCE --participant OWNER --operation-id NEW_UUID --outcome OUTCOME --rationale TEXT` or submit a successor Job")
+                    + " is not possible with its candidate -- close the Job with `job close " + work_id + " --instance INSTANCE --participant OWNER --request-id NEW_UUID --outcome OUTCOME --rationale TEXT` or submit a successor Job")
     elif line is not None and scope is not None and line["current_checkpoint_id"] is None:
         # 03X: this Run's line froze nothing of its own (an `unable` ending
         # checkpoints nothing), so its only candidate is the input it was
@@ -242,9 +242,7 @@ def main(argv, *, clock=None, stream=None):
     parser.add_argument("--instance", required=True, help="installed instance.json selector")
     parser.add_argument("--job", required=True, help="the Job: its display id (e.g. 02M) or full Work id")
     parser.add_argument("--expect-run", required=True, help="the full UUID of the Job's current Run; a stale Run refuses with no effects")
-    parser.add_argument("--request-id", required=True,
-                        help="a fresh UUID you generate; the same id with the same arguments replays the original result; "
-                             "the same id with different arguments is refused")
+    command_errors.request_id(parser, required=True)
     parser.add_argument("--reason", required=True, help="why the Run is replaced")
     args = parser.parse_args(argv)
     try:

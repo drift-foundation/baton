@@ -44,6 +44,30 @@ class ArgumentParser(argparse.ArgumentParser):
         super().error(message)
 
 
+# 035 (owner RULINGS 2026-12-13): ONE idempotency operand on every owner and
+# operator command. The CLI spells it `--request-id`; the owners keep their
+# parameter names and every stored identity, so this is spelling only. The
+# former names are not aliases: each refuses, naming `--request-id`.
+REQUEST_ID = "--request-id"
+REQUEST_ID_HELP = ("a fresh UUID you generate; the same id with the same arguments replays the original result; "
+                   "the same id with different arguments refuses")
+RETIRED_REQUEST_OPERANDS = ("--operation", "--operation-id", "--request")
+
+
+class _RetiredOperand(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        parser.error("renamed: `" + option_string + "` is now `" + REQUEST_ID + "`; use `" + REQUEST_ID + " "
+                     + str(values) + "` (" + REQUEST_ID_HELP + ")")
+
+
+def request_id(parser, *, dest="request_id", required=False, retired=RETIRED_REQUEST_OPERANDS):
+    """Add `--request-id` (stored under `dest`, the owner's own name) and refuse the retired spellings."""
+    parser.add_argument(REQUEST_ID, dest=dest, required=required, metavar="ID", help=REQUEST_ID_HELP)
+    for old in retired:
+        parser.add_argument(old, action=_RetiredOperand, dest="retired_" + old.lstrip("-").replace("-", "_"),
+                            default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+
+
 # Explicit exception identities, not a suffix/name heuristic. Reading the MRO
 # avoids importing every deployment component while handling an import failure.
 _EXPECTED = {

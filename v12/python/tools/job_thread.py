@@ -20,8 +20,8 @@ def main(argv=None, *, clock=None, stream=None):
     parser.add_argument("--job", required=True)
     parser.add_argument("--thread", default="main", choices=("main",))
     parser.add_argument("--body")
-    parser.add_argument("--operation")
-    parser.add_argument("--request")
+    command_errors.request_id(parser, dest="operation", retired=("--operation", "--operation-id"))
+    parser.add_argument("--request", help="answer: the phase request being answered (its id), not a retry identity")
     parser.add_argument("--phase")
     parser.add_argument("--checkpoint")
     parser.add_argument("--standing", action="store_true", help="designate a targeted answer as a standing ruling")
@@ -34,7 +34,7 @@ def main(argv=None, *, clock=None, stream=None):
     if args.action not in ("read", "withdraw") and not args.body:
         parser.error("note, ruling and answer require --body")
     if args.action in ("note", "ruling", "withdraw") and not args.operation:
-        parser.error("note and ruling require a stable --operation for safe retries")
+        parser.error("note, ruling and withdraw require --request-id for safe retries")
     if args.action == "answer" and not all((args.request, args.phase, args.checkpoint)):
         parser.error("answer requires --request, --phase and --checkpoint")
     selector = instance.read(args.instance)

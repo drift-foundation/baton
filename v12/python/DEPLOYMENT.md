@@ -2291,7 +2291,7 @@ Use the installing owner's OS account and the canonical installed selector:
 ```sh
 <installed-command> run settle-attempt <run-id> --instance <instance.json> \
     --phase <declared-phase-or-stage-id> \
-    --attempt <exact-attempt-id> --operation <stable-owner-operation-id>
+    --attempt <exact-attempt-id> --request-id <stable-owner-operation-id>
 ```
 
 This action works while the manager serves. It requests settlement through that
@@ -2364,7 +2364,7 @@ allocations have settled:
 ```sh
 baton-v12-stack run reassign-worker RUN_UUID --instance /absolute/instance.json \
   --role review --expected-worker OLD_WORKER \
-  --worker NEW_WORKER --operation UNIQUE_OPERATION_ID
+  --worker NEW_WORKER --request-id UNIQUE_OPERATION_ID
 ```
 
 Retain these operands before dispatch. Exact retries authenticate again and
@@ -2397,9 +2397,9 @@ semantics; pool expansion does not reassign them or move their contexts.
 Use the installed owner account and its canonical instance selector:
 
 ```sh
-baton-v12-stack job take-manual-control J --instance /path/to/instance.json --operation TAKEOVER_ID
-baton-v12-stack run start-phase RUN_UUID --instance /path/to/instance.json --phase implementation --operation START_ID --body "Optional instructions"
-baton-v12-stack run start-phase RUN_UUID --instance /path/to/instance.json --phase review --operation REVIEW_ID
+baton-v12-stack job take-manual-control J --instance /path/to/instance.json --request-id TAKEOVER_ID
+baton-v12-stack run start-phase RUN_UUID --instance /path/to/instance.json --phase implementation --request-id START_ID --body "Optional instructions"
+baton-v12-stack run start-phase RUN_UUID --instance /path/to/instance.json --phase review --request-id REVIEW_ID
 ```
 
 Retain each operation ID for retries. The command authenticates the installing
@@ -2436,7 +2436,7 @@ Takeover is not closure. After execution and runtime cleanup have ended, the
 installed owner can explicitly close an ordinary Run under manual control:
 
 ```sh
-baton-v12-stack job close J --instance /path/to/instance.json --participant OWNER --operation-id CLOSE_ID \
+baton-v12-stack job close J --instance /path/to/instance.json --participant OWNER --request-id CLOSE_ID \
   --outcome satisfying --rationale "Candidate landed via independent offline review."
 ```
 
@@ -2445,7 +2445,7 @@ capability, rationale), so a request it would refuse closes nothing. It then
 closes each of the Job's Runs that is under owner control, including an open
 host Run (an open host phase refuses, naming `run finish-host-phase R`); the
 rationale is each Run closure's comment and its operation identity is derived
-from `--operation-id`. Finally it closes the Job with the stated outcome;
+from `--request-id`. Finally it closes the Job with the stated outcome;
 replaying the same operands returns every receipt. It refuses, naming `job
 cancel J` and `job take-manual-control J`, while any Run is still live, and
 never turns a cancellation or SATISFIED into DONE. Run verbs such as `job cancel
@@ -2468,8 +2468,8 @@ Jobs (code: Works), never to Runs: an archived Job and all of its Runs leave the
 default view together and appear with `--archive archived` or `--archive all`.
 
 ```sh
-baton-v12-stack manager archive-work --instance /path/to/instance.json --job JOB --operation ARCHIVE_ID
-baton-v12-stack manager restore-work --instance /path/to/instance.json --job JOB --operation RESTORE_ID
+baton-v12-stack manager archive-work --instance /path/to/instance.json --job JOB --request-id ARCHIVE_ID
+baton-v12-stack manager restore-work --instance /path/to/instance.json --job JOB --request-id RESTORE_ID
 ```
 
 `JOB` is the display id (e.g. `037`) or the full Job id. A Job is archivable
@@ -2492,11 +2492,11 @@ Authority and project. Retain a fresh UUIDv4 request and its operands before
 invoking a mutation; retry with exactly those operands after an interrupted reply.
 
 ```text
-baton-v12-stack job prerequisite add B --instance I --requires A --request UUID
+baton-v12-stack job prerequisite add B --instance I --requires A --request-id UUID
 baton-v12-stack job prerequisites B --instance I
 baton-v12-stack job dependents A --instance I
-baton-v12-stack job prerequisite remove B --instance I --edge EDGE_UUID --request UUID
-baton-v12-stack job mark-done A --instance I --request UUID --reason "Successful owner disposition"
+baton-v12-stack job prerequisite remove B --instance I --edge EDGE_UUID --request-id UUID
+baton-v12-stack job mark-done A --instance I --request-id UUID --reason "Successful owner disposition"
 ```
 
 Add edges before nominating B with `job schedule B`. Every remaining
@@ -2528,7 +2528,7 @@ or reviewer rerun is needed. Missing or ambiguous evidence, live attempts,
 `blocked-on-intake` or failed cleanup, and unsettled other episodes still refuse.
 This records only the owner's successful Run disposition; it does not change the
 attempt's failure, cleanup axis, retained custody or independent review evidence.
-Use the existing `job mark-done J --instance I --request UUID
+Use the existing `job mark-done J --instance I --request-id UUID
 --reason "Owner disposition"` (J: the Run's Job) with a retained UUIDv4 request; exact retries return
 the original receipt.
 
@@ -2566,7 +2566,7 @@ Exact operator invocation, with `INSTANCE` and `JOB` set to the selected install
 instance path and full Run UUID, and the two files prepared above:
 
 ```sh
-baton-v12-stack run start-phase "$RUN" --instance "$INSTANCE" --phase review --operation manual-review-20261205 --provider claude --body "Adopt the retained candidate and supplied verification; review independently against the original acceptance criteria." --candidate /srv/baton/manual/candidate.json --verification /srv/baton/manual/verification.json
+baton-v12-stack run start-phase "$RUN" --instance "$INSTANCE" --phase review --request-id manual-review-20261205 --provider claude --body "Adopt the retained candidate and supplied verification; review independently against the original acceptance criteria." --candidate /srv/baton/manual/candidate.json --verification /srv/baton/manual/verification.json
 ```
 
 Select a provider that the installed pool declares for this phase. Provider
@@ -2626,7 +2626,7 @@ From the installed command (or the prepared interpreter's `tools.pool` module):
 ```sh
 <installed-command> pool policy-identity --deployment /absolute/deployment.json
 <installed-command> pool transition-policy --instance /absolute/instance.json \
-  --operation pool-two-hours-001 --expected-configuration PRINTED_IDENTITY
+  --request-id pool-two-hours-001 --expected-configuration PRINTED_IDENTITY
 ```
 
 Retain the identity and exact command before the second invocation. The command
@@ -2678,7 +2678,7 @@ After explicit `take-manual-control`, an authenticated owner may use:
 
 ```text
 run withdraw-start RUN_UUID --instance /absolute/instance.json \
-  --start-operation ORIGINAL_CALLER_OPERATION --operation RECOVERY_OPERATION \
+  --start-operation ORIGINAL_CALLER_OPERATION --request-id RECOVERY_OPERATION \
   --reason 'Diagnosis no longer needed; retain the original refusal and history.'
 ```
 
@@ -2692,7 +2692,7 @@ actor conflicts. Admitted Starts must use their ordinary ending paths.
 
 Withdrawal preserves candidate, verdict, refusal and routing history and creates
 no attempt. Once its receipt is complete and other guards are settled, use the
-existing `close-job --operation ... --comment '...'`, then `archive-work` on its Job once the Job has a terminal outcome.
+existing `close-job --request-id ... --comment '...'`, then `archive-work` on its Job once the Job has a terminal outcome.
 Closure remains a separate delivery statement and does not assert execution
 success. Status and monitor detail expose pending/withdrawn selections and reasons
 without retrying them. This procedure does not authorize operations on a field Run.

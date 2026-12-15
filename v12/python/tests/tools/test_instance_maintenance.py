@@ -67,14 +67,18 @@ class Fixture(test_runtime_upgrade.Fixture):
         else:
             self.assertNotIn(operands[0], ('scheduler', 'instance'), 'the rc.1 runtime refuses ' + str(operands))
         self.calls.append(list(operands))
+        # 035: the new runtime (spelling 3) takes `--request-id`; the rc.1
+        # runtime still takes `--operation-id` and would refuse the other.
+        retry, other = ('--request-id', '--operation-id') if new else ('--operation-id', '--request-id')
+        self.assertNotIn(other, operands, 'this runtime refuses ' + str(operands))
         if operands[0] == 'manager':
             with JobStore.open(self.places['job_store'], authority_uuid=self.authority_uuid, incarnation='test', clock=lambda: fixtures.NOW) as jobs:
                 if operands[1] == 'drain-admissions':
                     result = admission_drain.drain_admissions(jobs, self.owner, instance_id=self.destination,
-                        operation_id=operands[operands.index('--operation-id') + 1], reason='forward runtime upgrade')
+                        operation_id=operands[operands.index(retry) + 1], reason='forward runtime upgrade')
                 elif operands[1] == 'resume-admissions':
                     result = admission_drain.resume_admissions(jobs, self.owner, instance_id=self.destination,
-                        operation_id=operands[operands.index('--operation-id') + 1],
+                        operation_id=operands[operands.index(retry) + 1],
                         epoch=int(operands[operands.index('--epoch') + 1]))
                 else:
                     result = dict(drain=admission_drain.drain_state(jobs))
@@ -324,7 +328,7 @@ class ForwardUpgrade(Fixture):
         line = next(l for l in self.said.getvalue().splitlines() if l.startswith('Next: '))
         argv = shlex.split(line[len('Next: '):])
         self.assertEqual(argv[1:3], ['scheduler', 'resume'])
-        argv[argv.index('--operation-id') + 1] = 'owner-resume-1'
+        argv[argv.index('--request-id') + 1] = 'owner-resume-1'
         self.command(argv[0], argv[1:])
         self.assertEqual(self.spoken[-1][1], True)
         with JobStore.open(self.places['job_store'], authority_uuid=self.authority_uuid, incarnation='test', clock=lambda: fixtures.NOW) as jobs:

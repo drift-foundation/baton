@@ -141,11 +141,11 @@ unittest.main()
         self.assertTrue(launch.discard(str(launch_root)))
         self.assertIn('AssertionError', attempt_logs.read(self.delivery, 'verification.stderr')['text'])
         with mock.patch.object(model_attribution, 'selection_of', return_value={'logs_root': str(self.logs)}):
-            self.assertIn('unavailable or incomplete', failure_cause.raw_logs_of(None, sealed.ATTEMPT))
+            self.assertIn('raw logs partly readable', failure_cause.raw_logs_of(None, sealed.ATTEMPT))
             shutil.rmtree(self.delivery.log_root)
             line = failure_cause.raw_logs_of(None, sealed.ATTEMPT)
             self.assertIn('FileNotFoundError', line)
-            self.assertLessEqual(len(line), 512)
+            self.assertIn('--logs ' + str(self.logs), line)
 
     def test_timeout_is_distinct_from_a_test_failure(self):
         record = self.run_turn("import time\nprint('started verification', flush=True)\ntime.sleep(5)\n", timeout=True)
@@ -528,3 +528,154 @@ class ResponseContract(unittest.TestCase):
                 self.assertIn(state, line)
                 if state == 'inaccessible':
                     self.assertIn('PermissionError', line)
+
+
+class RawLogGuidance(unittest.TestCase):
+    def test_partial_capture_names_present_and_absent_streams_and_exact_command(self):
+        import shlex
+        root = "/scratch/instance with ' quotes/state/launch/worker/logs"
+        streams = [dict(stream=prefix + suffix, state=state) for prefix, state in
+                   (("worker", "absent"), ("provider", "captured"), ("verification", "captured"))
+                   for suffix in (".stdout", ".stderr")]
+        with mock.patch.object(model_attribution, 'selection_of', return_value={'logs_root': root}), mock.patch.object(
+                attempt_logs, 'locators', return_value=dict(streams=streams, native=dict(state='present'))):
+            line = failure_cause.raw_logs_of(None, 'attempt-fixture')
+        self.assertIn('raw logs partly readable', line)
+        for stream in streams:
+            self.assertIn(stream['stream'] + ': ' + stream['state'], line)
+        self.assertEqual(shlex.split(line.split('; inspect: ')[1]),
+                         ['baton-v12-stack', 'attempt', 'logs', '--logs', root, '--attempt', 'attempt-fixture', 'locators'])
+
+    def test_long_manager_log_root_reaches_composed_status_without_truncation(self):
+        holder = sealed.TheWorkerDeclaredAxisIsComposedFromSEALEDEVIDENCE()
+        holder.setUp()
+        self.addCleanup(holder.doCleanups)
+        holder.freeze(holder.candidate(holder.result_document()))
+        root = '/scratch/' + '/'.join(['long-component' * 8] * 6) + '/logs'
+        with mock.patch.object(model_attribution, 'selection_of', return_value={'logs_root': root}):
+            diagnostic = holder.composed()
+        known, line = failure_cause.decode(diagnostic['worker_declaration']['raw_logs'])
+        self.assertTrue(known)
+        self.assertIn('--logs ' + root, line)
+        self.assertIn('--attempt ' + sealed.ATTEMPT + ' locators', line)
+        doc = observation.document()
+        stage = doc['jobs'][0]['stages'][0]
+        stage.update(state='exceptional', attempt_id=sealed.ATTEMPT, attempt_diagnostics=diagnostic,
+                     episodes=[{'episode': 1, 'attempt_id': sealed.ATTEMPT}],
+                     allocation={'episode': 1, 'assignment_id': sealed.ATTEMPT})
+        for rendered in observation.views(doc):
+            self.assertIn('--logs ' + root, rendered)
+
+    def test_successful_capture_still_names_its_root(self):
+        with mock.patch.object(model_attribution, 'selection_of', return_value={'logs_root': '/scratch/logs'}), mock.patch.object(
+                attempt_logs, 'locators', return_value=dict(streams=[dict(stream='verification.stdout', state='captured')], native=dict(state='present'))):
+            line = failure_cause.raw_logs_of(None, 'attempt-fixture')
+        self.assertIn('raw logs readable', line)
+        self.assertIn('baton-v12-stack attempt logs --logs /scratch/logs --attempt attempt-fixture locators', line)
+
+    def test_missing_selection_never_guesses_a_root(self):
+        with mock.patch.object(model_attribution, 'selection_of', return_value=None):
+            self.assertEqual(failure_cause.raw_logs_of(None, 'attempt-fixture'),
+                             'raw logs availability unknown: no retained log delivery locator')
+
+
+class PublishedLogPaths(unittest.TestCase):
+    def room(self):
+        fixture = log_fixture.LogRoom()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        return fixture, fixture.made(sealed.ATTEMPT)
+
+    def test_current_phase_paths_reach_snapshot_status_viewer_and_tui_without_contents(self):
+        fixture, delivery = self.room()
+        for stream in ('provider.stdout', 'provider.stderr', 'verification.stdout', 'verification.stderr'):
+            fixture.wrote(delivery, stream, b'private transcript must not reach snapshot')
+            attempt_logs.record_capture(delivery, stream, 'finished')
+        holder = sealed.TheWorkerDeclaredAxisIsComposedFromSEALEDEVIDENCE()
+        holder.setUp()
+        self.addCleanup(holder.doCleanups)
+        holder.attempt()
+        with mock.patch.object(model_attribution, 'selection_of', return_value={'logs_root': fixture.root}), mock.patch.object(
+                attempt_logs, 'read', side_effect=AssertionError('status must not read stream contents')):
+            diagnostic = holder.composed()
+        self.assertNotIn('private transcript', json.dumps(diagnostic))
+        doc = observation.document()
+        stage = doc['jobs'][0]['stages'][0]
+        stage.update(attempt_id=sealed.ATTEMPT, attempt_diagnostics=diagnostic,
+                     episodes=[{'episode': 1, 'attempt_id': sealed.ATTEMPT}],
+                     allocation={'episode': 1, 'assignment_id': sealed.ATTEMPT})
+        # Published snapshot round trip: consumers have no access to the room.
+        doc = json.loads(json.dumps(doc))
+        with mock.patch.object(attempt_logs, 'locators', side_effect=AssertionError('snapshot consumer performed log I/O')):
+            rendered = list(observation.views(doc))
+            screen = tui.Case()
+            self.addCleanup(screen.doCleanups)
+            session = screen.session(doc)
+            tui.read(session)
+            session.key('open')
+            rendered.append(screen.text(session, rows=100, columns=1000))
+        for text in rendered:
+            for stream in ('provider.stdout', 'provider.stderr', 'verification.stdout', 'verification.stderr'):
+                self.assertIn(delivery.place(stream), text)
+                self.assertIn('attempt logs --logs ' + fixture.root + ' --attempt ' + sealed.ATTEMPT + ' follow --stream ' + stream, text)
+            for stream in ('worker.stdout', 'worker.stderr'):
+                self.assertIn('Log ' + stream + ': absent', text)
+                self.assertNotIn(delivery.place(stream), text)
+        stage['attempt_id'] = 'another-attempt'
+        self.assertEqual(observation.model.attempt_log_lines(stage), [])
+
+    def test_retained_selection_and_paths_survive_store_restart(self):
+        import shlex
+        from tests.manager import test_attempts
+        fixture, delivery = self.room()
+        holder = test_attempts.AttemptCase()
+        holder.setUp()
+        self.addCleanup(holder.doCleanups)
+        holder.recorded()
+        model_attribution.select(holder.store, {'attempt_id': sealed.ATTEMPT}, phase='implementation', logs_root=fixture.root)
+        fixture.wrote(delivery, 'verification.stderr', b'failed check: exit 1\n')
+        attempt_logs.record_capture(delivery, 'verification.stderr', 'finished')
+        before = failure_cause.log_files_of(holder.store, sealed.ATTEMPT)
+        with test_attempts.ControlStore.open_readonly(holder.path, incarnation='restarted', clock=lambda: test_attempts.NOW) as restarted:
+            self.assertEqual(before, failure_cause.log_files_of(restarted, sealed.ATTEMPT))
+        stream = next(one for one in before['streams'] if failure_cause.decode(one['stream'])[1] == 'verification.stderr')
+        command = shlex.split(failure_cause.decode(stream['follow'])[1])
+        self.assertEqual(command, ['baton-v12-stack', 'attempt', 'logs', '--logs', fixture.root, '--attempt', sealed.ATTEMPT, 'follow', '--stream', 'verification.stderr'])
+        self.assertEqual(failure_cause.decode(stream['path']), (True, delivery.place('verification.stderr')))
+
+    def test_absent_symlink_failed_and_empty_files_have_honest_paths(self):
+        fixture, delivery = self.room()
+        Path(delivery.place('provider.stdout')).touch()
+        Path(delivery.place('provider.stderr')).symlink_to('/not/a/credential/to/read')
+        fixture.wrote(delivery, 'verification.stderr', b'partial output')
+        attempt_logs.record_capture(delivery, 'verification.stderr', 'failed')
+        with mock.patch.object(model_attribution, 'selection_of', return_value={'logs_root': fixture.root}):
+            streams = failure_cause.log_files_of(None, sealed.ATTEMPT)['streams']
+        by_name = {failure_cause.decode(one['stream'])[1]: one for one in streams}
+        for name, state, present in [('worker.stdout', 'absent', False), ('provider.stderr', 'inaccessible', False),
+                                     ('provider.stdout', 'empty', True), ('verification.stderr', 'failed', True)]:
+            self.assertEqual(failure_cause.decode(by_name[name]['state']), (True, state))
+            self.assertEqual(failure_cause.decode(by_name[name]['path'])[0], present)
+            self.assertEqual(failure_cause.decode(by_name[name]['follow'])[0], present)
+
+    def test_unknown_or_relative_root_never_invents_absolute_paths(self):
+        for selection in (None, {'logs_root': 'relative/logs'}):
+            with mock.patch.object(model_attribution, 'selection_of', return_value=selection):
+                observed = failure_cause.log_files_of(None, 'attempt-fixture')
+            self.assertFalse(observed['root']['known'])
+            self.assertEqual(observed['streams'], [])
+
+    def test_display_preserves_shell_quoting_in_runnable_follow_command(self):
+        import shlex
+        root = "/scratch/instance with ' quotes and \\slashes/logs"
+        command = shlex.join(['baton-v12-stack', 'attempt', 'logs', '--logs', root,
+                              '--attempt', 'attempt-a', 'follow', '--stream', 'provider.stdout'])
+        wrap = lambda value: dict(known=True, value=value, source='fixture')
+        stage = dict(attempt_id='attempt-a', attempt_diagnostics={
+            'schema': 'baton.v12.attempt-failure-cause/1', 'attempt_id': 'attempt-a',
+            'log_files': {'root': wrap(root), 'streams': [{'stream': wrap('provider.stdout'),
+                'state': wrap('live'), 'path': wrap(root + '/attempt-a/provider.stdout.log'), 'follow': wrap(command)}]}})
+        lines = observation.model.attempt_log_lines(stage)
+        rendered = next(line.removeprefix('Follow: ') for line in lines if line.startswith('Follow: '))
+        self.assertEqual(shlex.split(rendered), shlex.split(command))
+        self.assertIn(root + '/attempt-a/provider.stdout.log', '\n'.join(lines))

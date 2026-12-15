@@ -22,7 +22,7 @@ RETIRED = {"archive-job": "archive-work", "restore-job": "restore-work"}
 
 def retired(verb):
     raise ContractRefusal("refused", "precondition", "`manager " + verb + "` is retired: Runs are never archived, only Jobs, and a Job's Runs go with it; run `manager "
-                          + RETIRED[verb] + " --instance INSTANCE --job JOB --operation NEW_UUID` with the Job's display id (e.g. 037) or full Work id")
+                          + RETIRED[verb] + " --instance INSTANCE --job JOB --request-id NEW_UUID` with the Job's display id (e.g. 037) or full Work id")
 
 
 def main(argv, *, clock=None, stream=None):
@@ -37,7 +37,7 @@ def main(argv, *, clock=None, stream=None):
     parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("--instance", required=True)
     parser.add_argument("--job", required=True, help="the Job: its display id (e.g. 037) or full Work id")
-    parser.add_argument("--operation", required=True, help="unique request identity; retain for exact retries")
+    command_errors.request_id(parser, dest="operation", required=True)
     args = parser.parse_args(argv)
     args.instance = instance.selector_path(args.instance)
     selector = instance.read(args.instance)

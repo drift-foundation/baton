@@ -499,7 +499,7 @@ class SharedJobDisplay(unittest.TestCase):
         row = self.view(document)
         self.assertEqual(row['run_word'], 'DECISION')
         self.assertEqual([action['choice'] for action in row['next_actions']], ['answer', 'success', 'failed'])
-        self.assertIn('run start-phase job-a --instance <instance> --phase implementation --operation <uuid> --body <answer>', row['next_actions'][0]['command'])
+        self.assertIn('run start-phase job-a --instance <instance> --phase implementation --request-id <uuid> --body <answer>', row['next_actions'][0]['command'])
         self.assertNotIn('fresh-attempt', json.dumps(row))
 
     def test_pending_cancellation_and_ready_are_separate_from_job_closure(self):
@@ -914,7 +914,7 @@ class DecisionCommandAdmission(unittest.TestCase):
         self.assertEqual(job_observation.job_view(document, run)['headline'], 'READY FOR INTEGRATION')
         if category == 'cleanup':
             from baton_v12.job_manager import successful_done
-            self.command('job mark-done ' + job_observation.run_work_id(run) + ' --instance <instance> --request <uuid> --reason <text>')
+            self.command('job mark-done ' + job_observation.run_work_id(run) + ' --instance <instance> --request-id <uuid> --reason <text>')
             self.assertEqual(successful_done.receipt_of(self.case.job, self.case.JOB_ID)['kind'], 'owner-marked')
             document = job_status.read(instance.settings(instance.read(self.case.places['instance'])))
             run = next(one for one in document['jobs'] if one['job_id'] == self.case.JOB_ID)

@@ -11,10 +11,10 @@ client-generated UUIDv4 values and operation IDs before dispatch:
 
 ```sh
 baton-v12-stack catalog register-team --instance /absolute/instance.json \
-  --team TEAM_UUID --name Baton --operation-id team-registration
+  --team TEAM_UUID --name Baton --request-id team-registration
 baton-v12-stack catalog register-project --instance /absolute/instance.json \
   --project PROJECT_UUID --name Baton-v12 --team TEAM_UUID \
-  --source /absolute/installed/source --operation-id project-registration
+  --source /absolute/installed/source --request-id project-registration
 ```
 
 Supply `--project PROJECT_UUID` with the existing create operands (`--task`,

@@ -6,9 +6,9 @@ operation ID and its operands before dispatch; retry the same ID after a lost
 reply. These examples describe operator actions, not actions performed by tests.
 
 ```sh
-baton-v12-stack scheduler drain --instance /instance/instance.json --operation-id maintenance-drain --reason maintenance
+baton-v12-stack scheduler drain --instance /instance/instance.json --request-id maintenance-drain --reason maintenance
 baton-v12-stack scheduler drain-status --instance /instance/instance.json
-baton-v12-stack instance prepare-stop --instance /instance/instance.json --operation-id maintenance-stop --reason maintenance
+baton-v12-stack instance prepare-stop --instance /instance/instance.json --request-id maintenance-stop --reason maintenance
 ```
 
 A committed drain receipt acknowledges the first-dispatch fence immediately.
@@ -24,7 +24,7 @@ A read-only safety answer is an observation, never reusable shutdown authority.
 After observing an open stop epoch, select lossless stop separately:
 
 ```sh
-baton-v12-stack instance lossless-stop --instance /instance/instance.json --operation-id maintenance-lossless --epoch 1
+baton-v12-stack instance lossless-stop --instance /instance/instance.json --request-id maintenance-lossless --epoch 1
 ```
 
 This operation revalidates runtime, preparation, context and journal evidence
@@ -42,11 +42,11 @@ supervisor records it owns, and its runtime-boundary report describes what is
 unresolved. It neither creates a stop fence nor produces a lossless receipt.
 
 ```sh
-baton-v12-stack instance resume-execution --instance /instance/instance.json --operation-id maintenance-execute --epoch 1
-baton-v12-stack scheduler resume --instance /instance/instance.json --operation-id maintenance-admit --epoch 1
-baton-v12-stack pool close-worker worker-id --instance /instance/instance.json --operation-id worker-close --reason maintenance
-baton-v12-stack pool reopen-worker worker-id --instance /instance/instance.json --operation-id worker-open
-baton-v12-stack pool retire-worker worker-id --instance /instance/instance.json --operation-id worker-retire
+baton-v12-stack instance resume-execution --instance /instance/instance.json --request-id maintenance-execute --epoch 1
+baton-v12-stack scheduler resume --instance /instance/instance.json --request-id maintenance-admit --epoch 1
+baton-v12-stack pool close-worker worker-id --instance /instance/instance.json --request-id worker-close --reason maintenance
+baton-v12-stack pool reopen-worker worker-id --instance /instance/instance.json --request-id worker-open
+baton-v12-stack pool retire-worker worker-id --instance /instance/instance.json --request-id worker-retire
 ```
 
 Execution resume also hands off to the serving owner when its instance guard is

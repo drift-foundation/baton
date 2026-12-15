@@ -889,7 +889,7 @@ class ReplaceRunCommand(TestCase):
         message = raised.exception.message
         self.assertIn('no longer verifies (the retained checkpoint reference moved)', message)
         self.assertIn('run start-phase ' + answer['run_id'] + ' --instance <instance.json>'
-                      + ' --phase implementation --operation <new-uuid> --body <answer>', message)
+                      + ' --phase implementation --request-id <new-uuid> --body <answer>', message)
 
     def test_03I_replacing_a_run_refused_before_its_line_carries_the_retained_input(self):
         """The live shape of 1b8146b1/1d4ed2ce: a replacement refused while

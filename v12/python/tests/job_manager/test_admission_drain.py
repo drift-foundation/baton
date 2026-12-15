@@ -519,7 +519,7 @@ class InstanceSafety(_DrainCase):
         selector = instance.layout(fixture.state)["instance"]
         out = io.StringIO()
         self.assertEqual(admission_control.main(["prepare-stop", "--instance", selector,
-            "--operation-id", "stop", "--reason", "maintenance"], stream=out), 0, out.getvalue())
+            "--request-id", "stop", "--reason", "maintenance"], stream=out), 0, out.getvalue())
         deployment = DeploymentBinding(fixture.state, identity=fixture.owned)
         ownership = InstanceOwnership.of(control, deployment.configuration(), identity=fixture.owned)
         ctx = multiprocessing.get_context("fork")
@@ -540,7 +540,7 @@ class InstanceSafety(_DrainCase):
         # The direct installed spelling replays the same committed receipt.
         out = io.StringIO()
         self.assertEqual(admission_control.main(["lossless-stop", "--instance", selector,
-            "--operation-id", "lossless", "--epoch", "1"], stream=out), 0, out.getvalue())
+            "--request-id", "lossless", "--epoch", "1"], stream=out), 0, out.getvalue())
         self.assertEqual(json.loads(out.getvalue())["schema"], "baton.v12.lossless-stop/1")
         with ownership.held():
             child = ctx.Process(target=_installed_lossless_request, args=(selector, answer, "resume-execution", "resume"))
@@ -1489,5 +1489,5 @@ def _installed_lossless_request(selector, answer, command="lossless-stop", opera
     from tools import admission_control
     out = io.StringIO()
     code = admission_control.main([command, "--instance", selector,
-        "--operation-id", operation, "--epoch", "1"], stream=out)
+        "--request-id", operation, "--epoch", "1"], stream=out)
     answer.put((code, out.getvalue()))

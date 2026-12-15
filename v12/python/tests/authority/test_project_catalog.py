@@ -43,7 +43,7 @@ class ProjectCatalog(unittest.TestCase):
     def call(self, verb, *, expected=0, **operands):
         argv = [verb, '--instance', self.places['instance']]
         for key, value in operands.items():
-            argv.extend(['--' + key.replace('_', '-'), value])
+            argv.extend(['--request-id' if key == 'operation_id' else '--' + key.replace('_', '-'), value])
         output = io.StringIO()
         self.assertEqual(project_catalog.main(argv, stream=output), expected, output.getvalue())
         return json.loads(output.getvalue()) if expected == 0 else output.getvalue()
@@ -133,7 +133,7 @@ class ProjectCatalog(unittest.TestCase):
         with redirect_stdout(io.StringIO()), mock.patch('sys.stderr', io.StringIO()):
             with self.assertRaises(SystemExit):
                 project_catalog.main(['register-team', '--instance', self.places['instance'], '--team', self.team,
-                                      '--name', 'Baton', '--operation-id', 'team', '--actor', 'baton.slaw'])
+                                      '--name', 'Baton', '--request-id', 'team', '--actor', 'baton.slaw'])
         from baton_v12.authority.session import Session
         self.assertFalse(hasattr(Session, 'register_project'))
         self.assertFalse(hasattr(Session, 'register_team'))
@@ -190,7 +190,7 @@ class ProjectCatalog(unittest.TestCase):
         self.team_register()
         command = [sys.executable, '-B', '-m', 'tools.stack_command', 'catalog', 'register-project',
                    '--instance', self.places['instance'], '--project', self.first, '--name', 'Baton-v12',
-                   '--team', self.team, '--source', self.source, '--operation-id']
+                   '--team', self.team, '--source', self.source, '--request-id']
         children = [subprocess.Popen(command + [operation], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                     for operation in ('racer-a', 'racer-b')]
         try:

@@ -37,10 +37,10 @@ class OwnerCommentedClosure(unittest.TestCase):
         return json.loads(out.getvalue())
 
     def take(self):
-        return self.command('take-manual-control', '--operation', 'take')
+        return self.command('take-manual-control', '--request-id', 'take')
 
     def close(self, comment=COMMENT, operation='close'):
-        return self.command('close-job', '--operation', operation, '--comment', comment)
+        return self.command('close-job', '--request-id', operation, '--comment', comment)
 
     def status(self):
         return projection.status(self.c.job, self.c.ops, observed_at=fixtures.NOW)
@@ -118,9 +118,9 @@ class OwnerCommentedClosure(unittest.TestCase):
         self.assertFalse(job['archived'])
         # 03H: a closed Run is not archivable on its own; its Job has no terminal outcome yet.
         with self.assertRaisesRegex(ContractRefusal, 'Runs are never archived.*archive-work'):
-            self.command('archive-job', '--operation', 'archive')
+            self.command('archive-job', '--request-id', 'archive')
         with self.assertRaisesRegex(ContractRefusal, 'no terminal outcome.*baton-v12-stack job close '):
-            job_manager.main(['archive-work', '--instance', self.c.places['instance'], '--job', c.work, '--operation', 'archive'], clock=lambda: fixtures.NOW, stream=io.StringIO())
+            job_manager.main(['archive-work', '--instance', self.c.places['instance'], '--job', c.work, '--request-id', 'archive'], clock=lambda: fixtures.NOW, stream=io.StringIO())
         self.assertFalse(self.status()['jobs'][0]['archived'])
         self.assertEqual(self.close(), receipt)
         self.assertEqual(self.status()['jobs'][0]['stages'], job['stages'])
@@ -141,7 +141,7 @@ class OwnerCommentedClosure(unittest.TestCase):
 
     def job_close(self, operation=None, outcome='cancelled'):
         return self.job('close', self.c.work, '--instance', self.c.places['instance'], '--participant', 'baton.slaw',
-                        '--operation-id', operation or self.CLOSE_OP, '--outcome', outcome, '--rationale', COMMENT)
+                        '--request-id', operation or self.CLOSE_OP, '--outcome', outcome, '--rationale', COMMENT)
 
     def display(self):
         with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
@@ -171,7 +171,7 @@ class OwnerCommentedClosure(unittest.TestCase):
         c = self.c
         self.failed()
         # `job take-manual-control J` acts on the Job's pinned current Run.
-        code, out, err = self.job('take-manual-control', c.work, '--instance', c.places['instance'], '--operation', 'take')
+        code, out, err = self.job('take-manual-control', c.work, '--instance', c.places['instance'], '--request-id', 'take')
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)['job_id'], JOB)
         code, out, err = self.job_close()
@@ -230,7 +230,7 @@ class OwnerCommentedClosure(unittest.TestCase):
             work = authority.capture_work(owner, project_uuid=project, source=owner.sources[0], display_name='Host only',
                                           objective='A Job managed entirely on the host.', operation_id=str(uuid.uuid4()))['work_id']
             authority.grant_capability('baton.slaw', 'close', scope=authority.project_work(work)['scope'])
-        run = self.manager('open-host-run', '--work', work, '--operation', str(uuid.uuid4()), '--statement', 'Host fix',
+        run = self.manager('open-host-run', '--work', work, '--request-id', str(uuid.uuid4()), '--statement', 'Host fix',
                            '--phase', 'implementation')['run']['job_id']
         return work, run
 
@@ -238,7 +238,7 @@ class OwnerCommentedClosure(unittest.TestCase):
         from baton_v12.job_manager import host_phases
         work, run = self.host_only_job()
         close = ['close', work, '--instance', self.c.places['instance'], '--participant', 'baton.slaw',
-                 '--operation-id', self.CLOSE_OP, '--outcome', 'non-satisfying', '--rationale', COMMENT]
+                 '--request-id', self.CLOSE_OP, '--outcome', 'non-satisfying', '--rationale', COMMENT]
         code, out, err = self.job(*close)
         self.assertNotEqual(code, 0)
         self.assertIn('host phase implementation of Run ' + run + ' is still open', err)
@@ -266,9 +266,9 @@ class OwnerCommentedClosure(unittest.TestCase):
         c = self.c
         self.failed()
         self.take()
-        host = self.manager('open-host-run', '--work', c.work, '--operation', str(uuid.uuid4()), '--statement', 'Host review',
+        host = self.manager('open-host-run', '--work', c.work, '--request-id', str(uuid.uuid4()), '--statement', 'Host review',
                             '--phase', 'review')['run']['job_id']
-        for verb in (['cancel', '--reason', 'stop'], ['mark-done', '--request', str(uuid.uuid4()), '--reason', 'done']):
+        for verb in (['cancel', '--reason', 'stop'], ['mark-done', '--request-id', str(uuid.uuid4()), '--reason', 'done']):
             code, out, err = self.job(verb[0], c.work, '--instance', c.places['instance'], *verb[1:])
             self.assertEqual((code, out), (2, ''), err)
             for text in ('Run ' + host + " is Job", 'host Run', 'run finish-host-phase ' + host,
@@ -291,7 +291,7 @@ class OwnerCommentedClosure(unittest.TestCase):
                 ('cancelled', 'baton.slaw', '   ', '--rationale must say why'),
                 ('cancelled', 'baton.nobody', COMMENT, 'does not hold the close capability')):
             code, out, err = self.job('close', c.work, '--instance', c.places['instance'], '--participant', participant,
-                                      '--operation-id', self.CLOSE_OP, '--outcome', outcome, '--rationale', rationale)
+                                      '--request-id', self.CLOSE_OP, '--outcome', outcome, '--rationale', rationale)
             self.assertEqual((code, out), (2, ''), err)
             self.assertIn(text, err)
             self.assertIn('nothing was closed', err)
@@ -309,7 +309,7 @@ class OwnerCommentedClosure(unittest.TestCase):
         said = io.StringIO()
         with contextlib.redirect_stderr(said):
             self.assertEqual(stack_command.cli(['manager', 'close-job', '--instance', self.c.places['instance'], '--job', JOB,
-                                                '--comment', 'c', '--operation', 'o']), 2)
+                                                '--comment', 'c', '--request-id', 'o']), 2)
         self.assertIn('use `baton-v12-stack job close ' + self.display() + ' --instance', said.getvalue())
         self.assertNotIn('job close ' + JOB, said.getvalue())
 
@@ -408,7 +408,7 @@ class OwnerCommentedClosure(unittest.TestCase):
         self.take()
         code = 'from tools import job_manager; from tests.job_manager import fixtures; import sys; raise SystemExit(job_manager.main(sys.argv[1:], clock=lambda: fixtures.NOW))'
         args = [sys.executable, '-B', '-c', code, 'close-job', '--instance', self.c.places['instance'],
-                '--job', JOB, '--operation', 'close', '--comment', COMMENT]
+                '--job', JOB, '--request-id', 'close', '--comment', COMMENT]
         children = [subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
         for child in children:
             self.addCleanup(lambda child=child: child.poll() is None and child.kill())

@@ -5,7 +5,7 @@ The authenticated installed host CLI accepts:
 ```sh
 /absolute/instance/distro/baton-v12-stack run start-phase JOB \
   --instance /absolute/instance/instance.json \
-  --phase implementation --operation OWNER-UNIQUE-REQUEST-ID \
+  --phase implementation --request-id OWNER-UNIQUE-REQUEST-ID \
   --body 'Apply the prepared correction and retain concise evidence.'
 ```
 
@@ -14,7 +14,7 @@ Use the installed stack command. The equivalent prepared-source entry point is
 `implementation`, `review`, `design` or `design-review` kind. Omit `--body` to use
 the normal role, inputs, process and output contract. Ordinary thread notes never
 schedule execution.
-The existing MANUAL `start-phase` command without `--operation` remains available.
+The existing MANUAL `start-phase` command without `--request-id` remains available.
 
 The installed owner must have the scoped `start-phase` capability; new bootstrap
 owner grants include it. Existing installations require their normal explicit
@@ -119,7 +119,7 @@ attempt reservation. Reservation release is not proof of provider eligibility.
 Adding that quarantine and its owner release policy requires separate work.
 
 An obsolete unadmitted selection can be permanently fenced with authenticated
-`withdraw-start --start-operation ORIGINAL --operation RECOVERY --reason TEXT`
+`withdraw-start --start-operation ORIGINAL --request-id RECOVERY --reason TEXT`
 after explicit ordinary manual takeover. See [the installed recovery procedure](DEPLOYMENT.md#abandon-an-unadmitted-ordinary-start).
 Incomplete reconciliation continues to block scheduling and closure; completed
 withdrawal permits ordinary commented closure and archive, without restoring

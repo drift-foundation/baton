@@ -482,7 +482,7 @@ class AdmissionDrainServing(ServingCase):
         # Drain, still stopped; the exact retry returns the same identity.
         out = io.StringIO()
         self.assertEqual(admission_control.main(['drain-admissions', '--instance', selector,
-            '--operation-id', 'drain-stopped', '--reason', 'maintenance'], stream=out), 0, out.getvalue())
+            '--request-id', 'drain-stopped', '--reason', 'maintenance'], stream=out), 0, out.getvalue())
         again = self.command('queued-one', 'Queued while stopped')
         self.assertEqual(again.code, 0, again.err)
         self.assertEqual(again.out, first.out)
@@ -519,7 +519,7 @@ class AdmissionDrainServing(ServingCase):
             # exactly once.
             said = io.StringIO()
             self.assertEqual(admission_control.main(['resume-admissions', '--instance', selector,
-                '--operation-id', 'resume-serving', '--epoch', '1'], stream=said), 0, said.getvalue())
+                '--request-id', 'resume-serving', '--epoch', '1'], stream=said), 0, said.getvalue())
             wait_for(lambda: any(launching(one) for one in self.engine.vectors),
                      'the queued Job never dispatched after resume')
             self.assertEqual(sum(launching(one) for one in self.engine.vectors), 1)
@@ -1035,8 +1035,8 @@ class AddingOrRemovingASubscription(ServingCase):
         actor = _owner_actor(instance.read(selector), selector)
         with Authority.open(self.owned["authority_store"]) as authority:
             authority.grant_capability(actor["participant"], "close", scope=authority.project_work(self.bindings()[job_id]["job_work_id"])["scope"])
-        self.owner("take-manual-control", "--job", job_id, "--operation", "take-" + job_id)
-        return self.owner("close-job", "--job", job_id, "--operation", "close-" + job_id, "--comment", "Settled elsewhere.")
+        self.owner("take-manual-control", "--job", job_id, "--request-id", "take-" + job_id)
+        return self.owner("close-job", "--job", job_id, "--request-id", "close-" + job_id, "--comment", "Settled elsewhere.")
 
     def without(self, worker_id, **changes):
         document = dict(self.install_document(), pool_generation=2, **changes)

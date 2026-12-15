@@ -155,7 +155,7 @@ class InstalledSettlement(ServingCase, Home):
         from tools import stack_command
         output = io.StringIO()
         with mock.patch.object(stack_command, 'frozen', return_value=True), mock.patch.object(stack_command, 'executable', return_value=self.places['command']), mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), mock.patch('sys.stdout', output):
-            self.assertEqual(stack_command.main(installed(['manager', 'settlement-preview', '--instance', self.places['instance'], '--job', 'job-a', '--stage', self.stage['stage_id'], '--episode', '1', '--operation-id', 'installed-argv'])), 0)
+            self.assertEqual(stack_command.main(installed(['manager', 'settlement-preview', '--instance', self.places['instance'], '--job', 'job-a', '--stage', self.stage['stage_id'], '--episode', '1', '--request-id', 'installed-argv'])), 0)
             preview = json.loads(output.getvalue())
             self.assertEqual(preview['eligibility']['eligibility'], 'eligible')
             path = Path(self.root) / 'argv-request.json'

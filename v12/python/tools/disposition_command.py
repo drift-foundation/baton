@@ -504,7 +504,7 @@ def _derived(operation_id, suffix):
         raise Refusal(
             f"this command derives the operation identity {held!r} for its "
             f"{suffix} act, and a durable identity is at most 160 characters; "
-            f"supply a shorter --operation-id")
+            f"supply a shorter --request-id")
     return held
 
 
@@ -952,7 +952,7 @@ def _integrated(taken):
                 return _refused(
                     why + ". An integration records its own evidence under its "
                     "own identities; nothing was cited, nothing was changed, "
-                    "and a fresh --operation-id with a fresh "
+                    "and a fresh --request-id with a fresh "
                     "--evidence-operation-id is how a different act is "
                     "performed")
         replayed = cited is not None and said is not None
@@ -1275,14 +1275,14 @@ def main(argv=None):
 
         `--participant` AND NO `--actor`. The session is minted for this
         participant and the authority takes the receipt's actor from that
-        binding, so there is nothing for a caller to name. `--operation-id`
+        binding, so there is nothing for a caller to name. `--request-id`
         makes the act replayable: the same identity with the same operands
         replays the committed answer, and with different operands it collides.
         """
         store_operands(one)
         one.add_argument("--participant", required=True)
         one.add_argument("--work", required=True)
-        one.add_argument("--operation-id", required=True)
+        command_errors.request_id(one, dest="operation_id", required=True)
 
     pending = verbs.add_parser(
         "pending", help="what owner act is due on one Work")

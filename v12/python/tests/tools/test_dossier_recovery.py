@@ -97,7 +97,7 @@ class ContainedEvidence(Fixture):
     def cite(self, reference, operation_id="op-ev"):
         return self.record("cite", *self.base(), "--work", self.work,
                            "--root", self.repo, "--reference", reference,
-                           "--operation-id", operation_id)
+                           "--request-id", operation_id)
 
     def verify(self):
         return self.record("verify", *self.base(), "--work", self.work,

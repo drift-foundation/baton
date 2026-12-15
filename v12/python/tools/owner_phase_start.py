@@ -406,8 +406,9 @@ def answer_requests(jobs, control, *, clock):
 def main(argv, *, clock=None, stream=None):
     from tools.job_manager import _utc_clock
     parser = command_errors.ArgumentParser(description=__doc__)
-    for name in ('instance', 'job', 'phase', 'operation'):
+    for name in ('instance', 'job', 'phase'):
         parser.add_argument('--' + name, required=True)
+    command_errors.request_id(parser, dest='operation', required=True)
     parser.add_argument('--body')
     parser.add_argument('--provider', help='eligible configured provider for this declared phase')
     parser.add_argument('--candidate', help='JSON exact retained attempt/base/head; correction null adopts into review')

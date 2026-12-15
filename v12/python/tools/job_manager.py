@@ -1857,7 +1857,7 @@ DELEGATED_HELP = {
     "note-host-phase": "Append an attributed note or finding to an open host phase.",
     "finish-host-phase": "Finish a host phase with outcome, evidence locators and a note.",
     "settle-attempt": "Settle an ended attempt through its original owners.",
-    "start-phase": "Start an ordinary phase (--operation) or a research-container phase.",
+    "start-phase": "Start an ordinary phase (--request-id) or a research-container phase.",
     "withdraw-start": "Withdraw an unadmitted owner Start.",
     "add-phase": "Add a phase to a manual research container.",
     "finish-phase": "Record a manual phase outcome.",
@@ -1977,8 +1977,8 @@ def main(argv, *, clock=None, stream=None):
     if argv and any(word in ("-h", "--help") for word in argv):
         if argv[0] == "start-phase":
             from tools import owner_phase_start, manual_job
-            print(cli_help.form("Ordinary owner Start (selected by --operation):", owner_phase_start.main, ["--help"]))
-            print(cli_help.form("Research-container Start (without --operation):", manual_job.main, ["start-phase", "--help"]))
+            print(cli_help.form("Ordinary owner Start (selected by --request-id):", owner_phase_start.main, ["--help"]))
+            print(cli_help.form("Research-container Start (without --request-id):", manual_job.main, ["start-phase", "--help"]))
             return 0
         if argv[0] == "create" and any(word == "--mode" or word.startswith("--mode=") for word in argv):
             return main(["create", "--help"], clock=clock, stream=stream)
@@ -2013,7 +2013,7 @@ def main(argv, *, clock=None, stream=None):
     if argv and argv[0] == "withdraw-start":
         from tools import start_withdrawal
         return start_withdrawal.main(argv[1:], clock=clock, stream=stream)
-    if argv and argv[0] == "start-phase" and any(word == "--operation" or word.startswith("--operation=") for word in argv):
+    if argv and argv[0] == "start-phase" and any(word in ("--request-id", "--operation") or word.startswith(("--request-id=", "--operation=")) for word in argv):
         from tools import owner_phase_start
         return owner_phase_start.main(argv[1:], clock=clock, stream=stream)
     if argv and argv[0] == "thread":
@@ -2079,7 +2079,7 @@ def main(argv, *, clock=None, stream=None):
         "submit", help=argparse.SUPPRESS)
     submitting.add_argument("--document", required=True,
                             help="the submission JSON, or - for stdin")
-    submitting.add_argument("--request-id", help="client-retained UUIDv4 for a new document")
+    command_errors.request_id(submitting)
     submitting.add_argument("--project", help="explicit registered project UUID")
     submitting.add_argument("--source-commit", help="exact retained source commit")
     submitting.add_argument("--instance")

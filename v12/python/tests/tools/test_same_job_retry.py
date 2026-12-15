@@ -455,7 +455,7 @@ class DesignRetry(design_fixture.DedicatedDesignCase):
                 self.assertEqual(stack_command.main(installed(
                     ['manager', 'start-phase', '--instance', self.places['instance'],
                      '--job', self.job_id, '--phase', 'design',
-                     '--operation', operation,
+                     '--request-id', operation,
                      '--body', 'Resume the retained draft against the original brief.'])), 0)
             return json.loads(stream.getvalue())
 

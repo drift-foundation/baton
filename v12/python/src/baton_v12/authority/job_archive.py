@@ -20,10 +20,10 @@ KIND = 'job-archive'
 # each entry through the router. (The archive itself is `manager
 # archive-work` until 01L S7 exposes a Job spelling.)
 STEPS = dict(
-    archive='baton-v12-stack manager archive-work --instance INSTANCE --job {job} --operation NEW_UUID',
+    archive='baton-v12-stack manager archive-work --instance INSTANCE --job {job} --request-id NEW_UUID',
     view='baton-v12-stack job status {job} --instance INSTANCE',
     status='baton-v12-stack status --instance INSTANCE',
-    close='baton-v12-stack job close {job} --instance INSTANCE --participant OWNER --operation-id NEW_UUID --outcome OUTCOME --rationale TEXT',
+    close='baton-v12-stack job close {job} --instance INSTANCE --participant OWNER --request-id NEW_UUID --outcome OUTCOME --rationale TEXT',
     withdraw_replacement='baton-v12-stack job withdraw-replacement {job} --instance INSTANCE --expect-run {run} --reason REASON',
 )
 

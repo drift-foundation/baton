@@ -26,7 +26,7 @@ def main(argv, *, stream=None):
     for command in (add, remove, read, inverse, done):
         command.add_argument('--instance', required=True)
     for command in (add, remove, done):
-        command.add_argument('--operation-id', '--request', dest='request', required=True, help='retained UUIDv4 operation identity (--request is an alias)')
+        command_errors.request_id(command, dest='request', required=True)
     for command in (add, read, inverse):
         command.add_argument('--work', required=True)
     add.add_argument('--requires', required=True)

@@ -38,7 +38,7 @@ unselected named phases still use the same action classifier. Detail shows:
 
 ```
 Owner Start required
-run start-phase JOB --instance <instance> --phase implementation --operation <stable-operation-id>
+run start-phase JOB --instance <instance> --phase implementation --request-id <stable-operation-id>
 ```
 
 Substitute the installed instance, exact Job/phase and a fresh stable operation

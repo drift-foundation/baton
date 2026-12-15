@@ -32,16 +32,16 @@ WAITING_BEHIND_FAILURE = ("blocked", "planned")
 # package cannot import `tools.cli_renames`, so STEPS is the one list, and
 # tests/tools/test_terminal_job_archive.py parses each entry through the router.
 STEPS = dict(
-    archive="baton-v12-stack manager archive-work --instance INSTANCE --job {job} --operation NEW_UUID",
-    restore="baton-v12-stack manager restore-work --instance INSTANCE --job {job} --operation NEW_UUID",
+    archive="baton-v12-stack manager archive-work --instance INSTANCE --job {job} --request-id NEW_UUID",
+    restore="baton-v12-stack manager restore-work --instance INSTANCE --job {job} --request-id NEW_UUID",
     status="baton-v12-stack status --instance INSTANCE",
     view="baton-v12-stack job status {job} --instance INSTANCE",
-    mark_done="baton-v12-stack job mark-done {job} --run {run} --instance INSTANCE --operation-id NEW_UUID --reason REASON",
+    mark_done="baton-v12-stack job mark-done {job} --run {run} --instance INSTANCE --request-id NEW_UUID --reason REASON",
     replace="baton-v12-stack job replace-run {job} --instance INSTANCE --expect-run {run} --request-id NEW_UUID --reason TEXT",
-    close="baton-v12-stack job close {job} --instance INSTANCE --participant OWNER --operation-id NEW_UUID --outcome {outcome} --rationale TEXT",
+    close="baton-v12-stack job close {job} --instance INSTANCE --participant OWNER --request-id NEW_UUID --outcome {outcome} --rationale TEXT",
     elsewhere="baton-v12-stack job satisfied-elsewhere --help",
     withdraw_replacement="baton-v12-stack job withdraw-replacement {job} --instance INSTANCE --expect-run {run} --reason REASON",
-    withdraw_start="baton-v12-stack run withdraw-start {run} --instance INSTANCE --start-operation START --operation NEW_UUID --reason REASON",
+    withdraw_start="baton-v12-stack run withdraw-start {run} --instance INSTANCE --start-operation START --request-id NEW_UUID --reason REASON",
     cancel="baton-v12-stack job cancel {job} --run {run} --instance INSTANCE --reason REASON",
     cancel_status="baton-v12-stack job cancel-status {job} --run {run} --instance INSTANCE",
     removal="baton-v12-stack run settlement-preview {run} --instance INSTANCE --attempt {attempt}",

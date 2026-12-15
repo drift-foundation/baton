@@ -104,8 +104,9 @@ def answer_requests(jobs, control, *, clock):
 def main(argv, *, clock=None, stream=None):
     from tools.job_manager import _utc_clock
     parser = command_errors.ArgumentParser(description=__doc__)
-    for name in ('instance', 'job', 'phase', 'attempt', 'operation'):
+    for name in ('instance', 'job', 'phase', 'attempt'):
         parser.add_argument('--' + name, required=True)
+    command_errors.request_id(parser, dest='operation', required=True)
     # Work 02P: explicit owner acceptance of a held result whose model use is
     # unconfirmed (attribution incomplete/missing). Never for a provider failure.
     parser.add_argument('--accept-unconfirmed-attribution', action='store_true')

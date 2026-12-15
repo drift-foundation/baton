@@ -132,7 +132,7 @@ integration and competing recovery through the respective owners. An already
 admitted attempt is not stopped by this fence. If any attempt is unsettled, retain
 an actionable hold identifying Job, phase, attempt, runtime/token and unresolved
 fact. Use the supported owner `manager settle-attempt --instance INSTANCE --job JOB
---phase PHASE --attempt ATTEMPT --operation SETTLEMENT_UUID` when its stopped-attempt
+--phase PHASE --attempt ATTEMPT --request-id SETTLEMENT_UUID` when its stopped-attempt
 preconditions hold. Deployment supplies the executable and instance. Settlement
 is a separate owner operation, not an implicit carry effect. Unknown create/start
 or runtime state requires reconciliation; a stop request or worker exit alone is

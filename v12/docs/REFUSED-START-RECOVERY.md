@@ -61,7 +61,7 @@ Proposed installed interface (syntax to implement, not an available command):
 
 ```text
 run withdraw-start UUID --instance INSTANCE
-  --start-operation ORIGINAL_CALLER_OPERATION --operation RECOVERY_OPERATION
+  --start-operation ORIGINAL_CALLER_OPERATION --request-id RECOVERY_OPERATION
   --reason NONBLANK_REASON
 ```
 

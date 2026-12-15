@@ -421,8 +421,8 @@ class Broker:
         project = template['project']
         selector = str(Path(initial['state_root']) / 'instance.json')
         commands = [
-            ['register-team', '--team', project['team_uuid'], '--name', project['team_name'], '--operation-id', 'managed-team'],
-            ['register-project', '--project', project['project_uuid'], '--team', project['team_uuid'], '--name', project['project_name'], '--source', selected['source_root'], '--operation-id', 'managed-project']]
+            ['register-team', '--team', project['team_uuid'], '--name', project['team_name'], '--request-id', 'managed-team'],
+            ['register-project', '--project', project['project_uuid'], '--team', project['team_uuid'], '--name', project['project_name'], '--source', selected['source_root'], '--request-id', 'managed-project']]
         for command in commands:
             output = io.StringIO()
             if project_catalog.main([*command, '--instance', selector], stream=output):

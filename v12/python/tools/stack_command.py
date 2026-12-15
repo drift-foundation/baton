@@ -351,6 +351,9 @@ def main(argv=None):
     # 01L S6a: AN OLD SPELLING IS REFUSED WITH THE EXACT NEW ONE, never
     # served under its old name and never a dead end.
     said = cli_renames.refusal(argv)
+    if said is None and not any(word in ("-h", "--help") for word in argv):
+        # 035: `--request-id` is the one retry operand; a former one refuses.
+        said = cli_renames.former_request(argv)
     if said is not None:
         raise command_errors.CommandRefusal(said)
     subcommand, operands = argv[0], argv[1:]
@@ -359,7 +362,47 @@ def main(argv=None):
               + "; this command serves " + ", ".join(sorted(COMMANDS)),
               file=sys.stderr)
         return 2
-    return COMMANDS[subcommand](operands)
+    given = _request_id(operands)
+    if given is None:
+        return COMMANDS[subcommand](operands)
+    return _receipt_spelling(given, lambda: COMMANDS[subcommand](operands))
+
+
+def _request_id(operands):
+    """The `--request-id` an acting command was given, or None (help and reads keep their output)."""
+    if any(word in ("-h", "--help") for word in operands):
+        return None
+    for index, word in enumerate(operands):
+        if word == "--request-id" and index + 1 < len(operands):
+            return operands[index + 1]
+        if word.startswith("--request-id="):
+            return word.split("=", 1)[1]
+    return None
+
+
+def _receipt_spelling(given, act):
+    """035: ONE RECEIPT FIELD NAME. The receipt an acting command prints names
+    the caller's id `request_id`, as the operand is spelled. Display only: an
+    owner's stored receipt keeps `operation_id`, an id the owner derived is
+    never relabelled, and nested historical receipts are shown as recorded."""
+    import contextlib
+    import io
+    import json
+    held = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(held):
+            return act()
+    finally:
+        text = held.getvalue()
+        try:
+            shown = json.loads(text)
+        except ValueError:
+            shown = None
+        if type(shown) is dict and shown.get("operation_id") == given and "request_id" not in shown:
+            shown["request_id"] = shown.pop("operation_id")
+            text = json.dumps(shown, sort_keys=True) + "\n"
+        sys.stdout.write(text)
+        sys.stdout.flush()
 
 
 def cli(argv=None):

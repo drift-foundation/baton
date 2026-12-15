@@ -161,6 +161,10 @@ class InstalledHelp(unittest.TestCase):
                         for owner in (*ancestors, child):
                             for action in owner._actions:
                                 for option in action.option_strings:
+                                    if action.help == argparse.SUPPRESS:
+                                        # 035: a retired operand is refused, not offered.
+                                        self.assertNotIn(option + ' ', help_text, (argv, option))
+                                        continue
                                     self.assertIn(option, help_text, (argv, option))
                                 if not action.option_strings and not isinstance(action, argparse._SubParsersAction):
                                     self.assertIn(action.metavar or action.dest if not action.choices else str(next(iter(action.choices))), help_text)
@@ -182,6 +186,9 @@ class InstalledHelp(unittest.TestCase):
                     for owner in (*ancestors, child):
                         for action in owner._actions:
                             for option in action.option_strings:
+                                if action.help == argparse.SUPPRESS:
+                                    self.assertNotIn(option + ' ', help_text, (argv, option))
+                                    continue
                                 self.assertIn(option, help_text, (argv, option))
 
     def test_option_selected_forms_show_both_parsers(self):
@@ -190,7 +197,7 @@ class InstalledHelp(unittest.TestCase):
         ordinary = capture(job_manager)
         nodes = {path: parser for path, parser, _ in trees(manual)}
         ordinary_create = next(parser for path, parser, _ in trees(ordinary) if path == ('create',))
-        cases = [('start-phase', [capture(owner_phase_start), nodes[('start-phase',)]], ['--operation', 'op']),
+        cases = [('start-phase', [capture(owner_phase_start), nodes[('start-phase',)]], ['--request-id', 'op']),
                  ('create', [ordinary_create, nodes[('create',)]], ['--mode', 'manual'])]
         for verb, forms, selector in cases:
             for selection in ([], selector, [selector[0] + '=' + selector[1]]):
@@ -202,7 +209,7 @@ class InstalledHelp(unittest.TestCase):
                     for parser in forms:
                         for action in parser._actions:
                             for option in action.option_strings:
-                                if option not in hidden:
+                                if option not in hidden and action.help != argparse.SUPPRESS:
                                     self.assertIn(option, text)
 
     def test_every_top_level_command_answers_help_without_an_instance(self):
@@ -284,6 +291,28 @@ def doc_quotes(path):
         index = last + 1
 
 
+def stack_nouns():
+    """Every first word the router serves or refuses by name: installed nouns and retired ones."""
+    from tools import cli_renames
+    return {leaf[0] for leaf in installed_leaves()} | {row.old[0] for row in cli_renames.RENAMES}
+
+
+VARIABLE_COMMAND = re.compile(r"(?:^|[\s`(;|&])(?:\$\s+)?[\"']?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?[\"']?\s+([a-z][a-z-]*)")
+
+
+def unassigned_invocations(path, nouns):
+    """(line number, variable, text) of each `"$X" noun ...` whose X this document never assigns the stack.
+
+    A command through a shell variable is checked only when the document says
+    what the variable names; one it cannot resolve fails rather than going unchecked."""
+    lines = path.read_text().splitlines()
+    assigned = {m.group(1) for m in map(ASSIGNED.match, lines) if m}
+    for number, line in enumerate(lines, 1):
+        for found in VARIABLE_COMMAND.finditer(line):
+            if found.group(2) in nouns and found.group(1) not in assigned:
+                yield number, found.group(1), line.strip()
+
+
 def doc_argv(text, invoked=None):
     """The operands after the command word, up to a shell operator or comment."""
     import shlex
@@ -353,6 +382,29 @@ def doc_problem(argv, leaves):
     return "no installed command " + " ".join(words)
 
 
+class TheItemComesFirstInUsage(unittest.TestCase):
+    """035 review: the router takes J or R only directly after the verb, so
+    every positional-J/R leaf's usage line prints it there; a usage line
+    copied as written must not be refused for J/R's position."""
+
+    def test_every_positional_item_leaf_prints_it_right_after_the_verb(self):
+        from tools import cli_renames
+        leaves = {row.new: row.slot for row in cli_renames.RENAMES if row.slot and row.purpose is not None}
+        leaves[('run', 'close')] = 'R'
+        self.assertGreater(len(leaves), 40)
+        for new, slot in sorted(leaves.items()):
+            with self.subTest(leaf=new):
+                text = InstalledHelp.help(self, list(new))
+                usage = next(line for line in text.splitlines() if line.startswith('usage: '))
+                item = 'R' if slot in ('R', 'R?') else 'J'
+                if slot in ('R?', 'work?'):
+                    item = '[' + item + ']'
+                self.assertTrue(usage.startswith('usage: ' + cli_renames.spelled(list(new)) + ' ' + item + ' '), usage)
+                # Nowhere else: the item is printed once, first.
+                words = ' '.join(text[text.index('usage: '):].split('\n\n')[0].split()).split(' ')
+                self.assertEqual(words.count(item), 1, usage)
+
+
 class EveryDocumentedCommandIsInstalled(unittest.TestCase):
     """01L S6d: a maintained doc quoting `baton-v12-stack ...` quotes a command
     the installed router serves as written: never a refused (renamed) or
@@ -374,6 +426,12 @@ class EveryDocumentedCommandIsInstalled(unittest.TestCase):
                     problems.append("%s:%d: marked, yet the router serves it as written :: %s"
                                     % (document.relative_to(V12), number, text.strip()))
         self.assertGreater(seen, 50)
+        nouns = stack_nouns()
+        for document in self.documents():
+            for number, name, text in unassigned_invocations(document, nouns):
+                problems.append("%s:%d: $%s invokes a stack noun but this document never assigns %s a path ending in "
+                                "baton-v12-stack, so the command cannot be checked :: %s"
+                                % (document.relative_to(V12), number, name, name, text))
         self.assertEqual(problems, [], "\n".join(problems))
 
     def test_the_check_refuses_old_and_unknown_spellings_and_honours_markers(self):
@@ -392,6 +450,13 @@ class EveryDocumentedCommandIsInstalled(unittest.TestCase):
             page.write_text('`baton-v12-stack start` <!-- historical -->\n```\nstack="$D/distro/baton-v12-stack"\n'
                             '$ baton-v12-stack stop  # refused-example\n"$stack" instance stop \\\n  --instance I\n'
                             '$stack job list\n$other job list\n```\n`${stack} run close R`\n')
+            # 01L S8 review note: a variable the page never assigns the stack is not skipped.
+            nouns = stack_nouns()
+            self.assertEqual([(number, name) for number, name, _ in unassigned_invocations(page, nouns)], [(8, "other")])
+            loose = Path(held) / "loose.md"
+            loose.write_text('```sh\n"$X" manager create --instance I\n$ $Y job list\necho "$X" done\n```\nrun `${Z} run close R`\n')
+            self.assertEqual([(number, name) for number, name, _ in unassigned_invocations(loose, nouns)],
+                             [(2, "X"), (3, "Y"), (6, "Z")])
             self.assertEqual([(text, marked) for _, text, marked in doc_quotes(page)],
                              [("baton-v12-stack start", True), ("$ baton-v12-stack stop  # refused-example", True),
                               ('"$stack" instance stop    --instance I', False), ("$stack job list", False),

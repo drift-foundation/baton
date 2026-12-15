@@ -658,13 +658,13 @@ class ManualOperatorCommands(InstalledCancellation):
                                     "`baton-v12-stack run close empty-research --instance "):
             stack_command.main(["manager", "close-job", "--instance", self.places["instance"], "--job", "empty-research"])
         with self.assertRaisesRegex(command_errors.CommandRefusal, "a Run that a Job owns closes with its Job.*use `baton-v12-stack job close [^'<]+ "
-                                    "--instance .* --participant '<owner-participant>' --operation-id '<new-uuid>' --outcome '<outcome>' --rationale c`"):
+                                    "--instance .* --participant '<owner-participant>' --request-id '<new-uuid>' --outcome '<outcome>' --rationale c`"):
             stack_command.main(["manager", "close-job", "--instance", self.places["instance"], "--job", self.RUN_UUID,
-                                "--comment", "c", "--operation", "o"])
+                                "--comment", "c", "--request-id", "o"])
         closed = run("close-job", "--job", "empty-research")
         self.assertEqual(closed["action"], "close-job")
         self.assertEqual(run("close-job", "--job", "empty-research"), closed)
         # `run close` never closes a Run that has a Job: that is `job close J`.
         with self.assertRaisesRegex(command_errors.CommandRefusal, "Run " + self.RUN_UUID + " belongs to Job .*`baton-v12-stack job close "):
             stack_command.main(["run", "close", self.RUN_UUID, "--instance", self.places["instance"], "--comment", "c",
-                                "--operation", "o"])
+                                "--request-id", "o"])

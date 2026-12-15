@@ -56,7 +56,7 @@ class HostPhases(unittest.TestCase):
             self.assertEqual(scheduler.allocation_rows(c.job, row['stage_id']), [])
 
     def take(self):
-        return self.manager('take-manual-control', '--job', 'job-a', '--operation', 'take')
+        return self.manager('take-manual-control', '--job', 'job-a', '--request-id', 'take')
 
     def test_takeover_run_add_start_note_finish_without_any_allocation(self):
         c = self.case
@@ -69,19 +69,19 @@ class HostPhases(unittest.TestCase):
         self.assertEqual(self.manager('add-host-phase', '--job', 'job-a', '--phase', 'review', '--statement', 'Host review'), added)
         self.refused('already declared.*another --phase', 'add-host-phase', '--job', 'job-a', '--phase', 'review', '--statement', 'Other')
         self.refused('planned, not open.*start-host-phase', 'note-host-phase', '--job', 'job-a', '--phase', 'review',
-                     '--body', 'early', '--operation', 'n0')
+                     '--body', 'early', '--request-id', 'n0')
         self.refused('planned, not open.*start-host-phase', 'finish-host-phase', '--job', 'job-a', '--phase', 'review',
                      '--outcome', 'success', '--evidence', 'x', '--note', 'early')
         started = self.manager('start-host-phase', '--job', 'job-a', '--phase', 'implementation', '--statement', 'Fix on the host')
         self.assertEqual(self.manager('start-host-phase', '--job', 'job-a', '--phase', 'implementation', '--statement', 'Fix on the host'), started)
         self.refused('already started.*note-host-phase', 'start-host-phase', '--job', 'job-a', '--phase', 'implementation',
                      '--statement', 'Something else')
-        note = self.manager('note-host-phase', '--job', 'job-a', '--phase', 'implementation', '--body', 'Edited manual.py', '--operation', 'n1')
+        note = self.manager('note-host-phase', '--job', 'job-a', '--phase', 'implementation', '--body', 'Edited manual.py', '--request-id', 'n1')
         self.assertEqual(note['actor']['participant'], start_fixture.native.OWNER)
-        self.assertEqual(self.manager('note-host-phase', '--job', 'job-a', '--phase', 'implementation', '--body', 'Edited manual.py', '--operation', 'n1'), note)
+        self.assertEqual(self.manager('note-host-phase', '--job', 'job-a', '--phase', 'implementation', '--body', 'Edited manual.py', '--request-id', 'n1'), note)
         self.manager('note-host-phase', '--job', 'job-a', '--phase', 'implementation', '--kind', 'finding',
-                     '--body', 'start-phase reserves an allocation', '--operation', 'n2')
-        self.refused('new --operation', 'note-host-phase', '--job', 'job-a', '--phase', 'implementation', '--body', 'changed', '--operation', 'n1')
+                     '--body', 'start-phase reserves an allocation', '--request-id', 'n2')
+        self.refused('new --request-id', 'note-host-phase', '--job', 'job-a', '--phase', 'implementation', '--body', 'changed', '--request-id', 'n1')
         self.no_allocation()
         open_view = self.view(self.status(), 'job-a')
         self.assertEqual(open_view['headline'], 'HOST')
@@ -100,7 +100,7 @@ class HostPhases(unittest.TestCase):
         self.refused('already finished success.*start-host-phase', 'finish-host-phase', '--job', 'job-a', '--phase', 'implementation',
                      '--outcome', 'failure', '--evidence', 'x', '--note', 'changed my mind')
         self.refused('finished success.*new phase', 'note-host-phase', '--job', 'job-a', '--phase', 'implementation',
-                     '--body', 'late', '--operation', 'n3')
+                     '--body', 'late', '--request-id', 'n3')
         self.no_allocation()
         done = self.view(self.status(), 'job-a')
         self.assertEqual(done['headline'], 'HOST')
@@ -111,11 +111,11 @@ class HostPhases(unittest.TestCase):
         c = self.case
         self.take()  # nothing automatic remains, so any start would be the host Run's
         before = submission.job_rows(c.job)
-        opened = self.manager('open-host-run', '--work', c.work, '--operation', OPERATION, '--statement', 'Host-managed 045',
+        opened = self.manager('open-host-run', '--work', c.work, '--request-id', OPERATION, '--statement', 'Host-managed 045',
                               '--phase', 'implementation')
         run = opened['run']['job_id']
         self.assertEqual(run, host_phases.run_id_for(OPERATION))
-        self.assertEqual(self.manager('open-host-run', '--work', c.work, '--operation', OPERATION, '--statement', 'Host-managed 045',
+        self.assertEqual(self.manager('open-host-run', '--work', c.work, '--request-id', OPERATION, '--statement', 'Host-managed 045',
                                       '--phase', 'implementation'), opened)
         self.assertEqual(submission.job_rows(c.job), before)
         self.assertEqual(opened['phase']['phase'], 'implementation')
@@ -156,17 +156,17 @@ class HostPhases(unittest.TestCase):
             with redirect_stdout(out), unittest.mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW):
                 self.assertEqual(stack_command.main(list(argv)), 0)
             return json.loads(out.getvalue())
-        opened = self.manager('open-host-run', '--work', c.work, '--operation', OPERATION, '--statement', 'Host-managed',
+        opened = self.manager('open-host-run', '--work', c.work, '--request-id', OPERATION, '--statement', 'Host-managed',
                               '--phase', 'implementation')
         run = opened['run']['job_id']
-        self.assertEqual(new('job', 'open-host-run', display, '--instance', instance, '--operation', OPERATION,
+        self.assertEqual(new('job', 'open-host-run', display, '--instance', instance, '--request-id', OPERATION,
                              '--statement', 'Host-managed', '--phase', 'implementation'), opened)
         planned = new('run', 'add-host-phase', run, '--instance', instance, '--phase', 'review', '--statement', 'Review on host')
         self.assertEqual(self.manager('add-host-phase', '--job', run, '--phase', 'review', '--statement', 'Review on host'), planned)
         noted = new('run', 'note-host-phase', run, '--instance', instance, '--phase', 'implementation', '--body', 'Edited',
-                    '--operation', 'note-1')
+                    '--request-id', 'note-1')
         self.assertEqual(self.manager('note-host-phase', '--job', run, '--phase', 'implementation', '--body', 'Edited',
-                                      '--operation', 'note-1'), noted)
+                                      '--request-id', 'note-1'), noted)
         err = io.StringIO()
         with redirect_stderr(err):
             self.assertEqual(stack_command.cli(['run', 'finish-host-phase', display, '--instance', instance, '--phase',
@@ -183,20 +183,20 @@ class HostPhases(unittest.TestCase):
             stack_command.main(['manager', 'start-host-phase', '--instance', instance, '--job', run, '--phase', 'review'])
         with self.assertRaisesRegex(command_errors.CommandRefusal, 'is now `job open-host-run J`; use `baton-v12-stack '
                                     'job open-host-run ' + c.work + ' --instance '):
-            stack_command.main(['manager', 'open-host-run', '--instance', instance, '--work', c.work, '--operation', OPERATION,
+            stack_command.main(['manager', 'open-host-run', '--instance', instance, '--work', c.work, '--request-id', OPERATION,
                                 '--statement', 'Host-managed'])
 
     def test_declared_host_run_without_phase_and_thread_link(self):
         c = self.case
-        refusal = self.refused('no thread host.*job thread open', 'open-host-run', '--work', c.work, '--operation', OPERATION,
+        refusal = self.refused('no thread host.*job thread open', 'open-host-run', '--work', c.work, '--request-id', OPERATION,
                                '--statement', 'Host work', '--thread', 'host')
         self.assertIn('baton-v12-stack job thread open ' + c.work, refusal)
         from tools import work_annotations
         self.assertEqual(work_annotations.main(['open-thread', '--instance', c.places['instance'], '--work', c.work,
-                                                '--thread', 'host', '--operation-id', str(uuid.uuid4())], stream=io.StringIO()), 0)
+                                                '--thread', 'host', '--request-id', str(uuid.uuid4())], stream=io.StringIO()), 0)
         self.assertEqual(work_annotations.main(['post', '--instance', c.places['instance'], '--work', c.work, '--thread', 'host',
-                                                '--body', 'Owner: work this on the host', '--operation-id', str(uuid.uuid4())], stream=io.StringIO()), 0)
-        opened = self.manager('open-host-run', '--work', c.work, '--operation', OPERATION, '--statement', 'Host work', '--thread', 'host')
+                                                '--body', 'Owner: work this on the host', '--request-id', str(uuid.uuid4())], stream=io.StringIO()), 0)
+        opened = self.manager('open-host-run', '--work', c.work, '--request-id', OPERATION, '--statement', 'Host work', '--thread', 'host')
         self.assertEqual(opened['threads'][0]['thread'], 'host')
         self.assertGreaterEqual(opened['threads'][0]['through'], 1)
         document = self.status()
@@ -213,7 +213,7 @@ class HostPhases(unittest.TestCase):
         self.assertIn('Owner Start required', decided['headline_reason'])
         self.assertEqual(self.decision_count(document), 1)
         self.manager('start-host-phase', '--job', 'job-a', '--phase', 'implementation', '--statement', 'Host implementation')
-        self.manager('note-host-phase', '--job', 'job-a', '--phase', 'implementation', '--body', 'Halfway', '--operation', 'n1')
+        self.manager('note-host-phase', '--job', 'job-a', '--phase', 'implementation', '--body', 'Halfway', '--request-id', 'n1')
         document = self.status()
         hosted = self.view(document, 'job-a')
         self.assertEqual(hosted['headline'], 'HOST')
@@ -341,10 +341,10 @@ class HostPhases(unittest.TestCase):
                                              objective='Setup works before the first manager start.', operation_id=str(uuid.uuid4()))
             work, display = capture['work_id'], authority.work_display_id(capture['work_id'])
         self.assertTrue(display)
-        opened = self.manager('open-host-run', '--work', display, '--operation', OPERATION,
+        opened = self.manager('open-host-run', '--work', display, '--request-id', OPERATION,
                               '--statement', 'Fresh install: register-team works on a fresh bootstrap', '--phase', 'implementation')
         run = opened['run']['job_id']
-        self.manager('note-host-phase', '--job', run, '--phase', 'implementation', '--body', 'Repro captured', '--operation', 'n1')
+        self.manager('note-host-phase', '--job', run, '--phase', 'implementation', '--body', 'Repro captured', '--request-id', 'n1')
         raw = self.status()
         # The Job store alone never claims the host Run is unassigned.
         self.assertEqual(self.job(raw, run)['project_binding']['state'], 'unavailable')
@@ -407,7 +407,7 @@ class HostPhases(unittest.TestCase):
                                              objective=objective, operation_id=str(uuid.uuid4()))
             ordinary_objective = authority.work_snapshot()
         ordinary_objective = next(one for one in ordinary_objective['works'] if one['work_id'] == c.work).get('objective')
-        run = self.manager('open-host-run', '--work', capture['work_id'], '--operation', OPERATION, '--statement', 'Host fix',
+        run = self.manager('open-host-run', '--work', capture['work_id'], '--request-id', OPERATION, '--statement', 'Host fix',
                            '--phase', 'implementation')['run']['job_id']
         document = project_views.catalog(self.status(), c.authority_path, c.config['authority_uuid'], jobs=c.job)
         # Host Run.
@@ -455,7 +455,7 @@ class HostPhases(unittest.TestCase):
             authority.register_project(owner, project, 'Baton-v12', team, owner.sources[0], operation_id=str(uuid.uuid4()))
             capture = authority.capture_work(owner, project_uuid=project, source=owner.sources[0], display_name='Escapes',
                                              objective='a\n\nb\x1b[2J', operation_id=str(uuid.uuid4()))
-        run = self.manager('open-host-run', '--work', capture['work_id'], '--operation', OPERATION, '--statement', 'Host fix',
+        run = self.manager('open-host-run', '--work', capture['work_id'], '--request-id', OPERATION, '--statement', 'Host fix',
                            '--phase', 'implementation')['run']['job_id']
         document = project_views.catalog(self.status(), c.authority_path, c.config['authority_uuid'], jobs=c.job)
         snapshot = job_viewer.Snapshot(document, received_at=0.0)
@@ -493,8 +493,8 @@ class HostPhases(unittest.TestCase):
         c = self.case
         self.take()
         self.manager('start-host-phase', '--job', 'job-a', '--phase', 'review', '--statement', 'Host review')
-        self.manager('note-host-phase', '--job', 'job-a', '--phase', 'review', '--kind', 'finding', '--body', 'F1', '--operation', 'f1')
-        opened = self.manager('open-host-run', '--work', c.work, '--operation', OPERATION, '--statement', 'Run', '--phase', 'research')
+        self.manager('note-host-phase', '--job', 'job-a', '--phase', 'review', '--kind', 'finding', '--body', 'F1', '--request-id', 'f1')
+        opened = self.manager('open-host-run', '--work', c.work, '--request-id', OPERATION, '--statement', 'Run', '--phase', 'research')
         before = self.status()
         c.ops.close()
         c.job.close()
@@ -529,7 +529,7 @@ class HostPhaseDone(start_fixture.design_fixture.DedicatedDesignCase):
     def test_mark_done_refused_while_host_phase_open(self):
         from baton_v12.job_manager import successful_done
         held, _ = self.failed_review(ordinary=True)
-        self.manager('take-manual-control', '--operation', 'take')
+        self.manager('take-manual-control', '--request-id', 'take')
         self.manager('start-host-phase', '--phase', 'review', '--statement', 'Independent review on the host')
         request = str(uuid.uuid4())
         with self.assertRaisesRegex(ContractRefusal, 'host phase review of Run ' + self.job_id + ' is still open.*run finish-host-phase ' + self.job_id):

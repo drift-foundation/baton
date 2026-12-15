@@ -616,7 +616,7 @@ class PoolPolicyTransition(design_fixture.NineWorkerCase):
         self.assertEqual(pool_policy.transition(args), receipt)
         import io
         output = io.StringIO()
-        self.assertEqual(pool.main(['transition-policy', '--instance', args.instance, '--operation', args.operation,
+        self.assertEqual(pool.main(['transition-policy', '--instance', args.instance, '--request-id', args.operation,
             '--expected-configuration', args.expected_configuration], stream=output), 0)
         self.assertEqual(json.loads(output.getvalue()), receipt)
         self.assertFalse(Path(self.places['destination'], pool_policy.INTENT).exists())

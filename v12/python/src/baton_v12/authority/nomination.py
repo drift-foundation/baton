@@ -108,6 +108,11 @@ def activate_work_job(core, owner, selection):
         core._store.run('UPDATE work_job_selection SET activation=? WHERE work_id=?', json.dumps(receipt, sort_keys=True), selection['work_id'])
         core._store.run('UPDATE work_run_state SET acting_job_id=? WHERE work_id=? AND revision=1 AND selected_job_id=?',
                         selection['job_id'], selection['work_id'], selection['job_id'])
+        # 02I (01L S8): the first entry records the activation, as the
+        # conversion and `run_selection.original_entry` derive it from these
+        # same receipts; a live store and a converted one keep one history.
+        core._store.run("UPDATE work_run_history SET disposition='activated' WHERE work_id=? AND revision=1 AND job_id=? AND disposition='reserved'",
+                        selection['work_id'], selection['job_id'])
         return receipt
     return core._store.replay(operation, signature_of('work-job-activate', dict(selection=selection, actor=actor)), act, at=at)
 

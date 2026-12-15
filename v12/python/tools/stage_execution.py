@@ -4753,7 +4753,7 @@ class StageDeployment:
                     phase = next(one['kind'] for one in submission.stages_of(self.jobs, job_id) if one['kind'] in ('implementation', 'design'))
                     _refuse(f"retained replacement input checkpoint no longer verifies ({refused}); once its reference "
                             f"is restored, retry with `run start-phase {job_id} --instance <instance.json> "
-                            f"--phase {phase} --operation <new-uuid> --body <answer>`")
+                            f"--phase {phase} --request-id <new-uuid> --body <answer>`")
                 source = source_boundary.nominate_source(prior_line['line_path'])
                 base = reserved['original_review_base']
         created = review_cycles.create_line(

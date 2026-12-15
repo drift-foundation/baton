@@ -3162,14 +3162,14 @@ def _cleaned_review(store, attachment, attempt, result, verdict):
                                   "historical review has no committed positive cleanup; settle the stopped "
                                   "attempt with `run settle-attempt <run> --instance <instance> "
                                   "--phase review --attempt " + attempt["runtime_attempt_id"]
-                                  + " --operation <uuid>`, then the serving manager commits the ending")
+                                  + " --request-id <uuid>`, then the serving manager commits the ending")
         if settled["cleanup"] != "retained" or settled["state"] != "absent":
             raise ContractRefusal("refused", "precondition",
                                   "historical review cleanup does not prove positive absence and its retained material; "
                                   "inspect it with `run settlement-preview <run> --instance <instance> --attempt "
                                   + attempt["runtime_attempt_id"] + "`, then settle it with `run settle-attempt "
                                   "<run> --instance <instance> --phase review --attempt "
-                                  + attempt["runtime_attempt_id"] + " --operation <uuid>`")
+                                  + attempt["runtime_attempt_id"] + " --request-id <uuid>`")
         return
     if record["kind"] != "runtime.destroy" or record["state"] != "committed":
         raise ContractRefusal("refused", "precondition",

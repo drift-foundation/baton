@@ -44,7 +44,7 @@ Status is multi-axis: projected phase state, design approval, runtime, allocatio
 manual control, pending operations and final dispositions. A headline alone is
 insufficient. The following covers `documents.STAGE_STATES` and the additional
 owner-visible gates. All actions require authenticated installed-owner authority.
-`start-phase --operation` is ordinary owner Start; the older MANUAL research
+`start-phase --request-id` is ordinary owner Start; the older MANUAL research
 container command without that option is a different contract.
 
 | Current state or overlay | Existing owner path and limits |
@@ -59,22 +59,22 @@ container command without that option is a different contract.
 | Awaiting clarification/finding, or an answered handoff | `thread answer` binds request, phase and checkpoint and resumes the native continuation when eligible. A note is discussion only. Start is not a substitute for answering an unresolved obligation or approving scope. |
 | Awaiting design approval | Inspect the proposed assignment and use `approve-design` for the exact reviewed design/current epoch. Manual control does not grant code approval. Recovery of failed code retains the approved design and its implementation assignment. |
 | Pending/refused Start | Retry identical operation and operands. A queued request, refusal answer, durable intent and committed Start are distinct. A pending intent excludes other Starts, integration and closure. The recovery below resolves the selected failure on that same intent. No supported general Start withdrawal was found. |
-| Stopped runtime / unsettled allocation | `settle-attempt --phase … --attempt … --operation …` owns settlement of that exact execution. Unknown cessation, unsettled create/start, conflicting mounts or `recovery-required` allocations refuse and retain the hold. Worker release alone is insufficient. |
+| Stopped runtime / unsettled allocation | `settle-attempt --phase … --attempt … --request-id …` owns settlement of that exact execution. Unknown cessation, unsettled create/start, conflicting mounts or `recovery-required` allocations refuse and retain the hold. Worker release alone is insufficient. |
 | Expired, cancelled, fenced, provider-ineligible | Read the concrete gate; settlement can finish runtime obligations but cannot remove eligibility holds or extend clocks. Start refuses. Reasoned closure requires takeover and settled execution, and still cannot bypass a pending Start. |
-| MANUAL ordinary Job | Later attempts require deliberate Start; already admitted attempts may finish. Directed coder work is `start-phase --phase implementation --operation … --body …`, with optional bounded evidence. There is no implicit scheduling from thread notes. |
+| MANUAL ordinary Job | Later attempts require deliberate Start; already admitted attempts may finish. Directed coder work is `start-phase --phase implementation --request-id … --body …`, with optional bounded evidence. There is no implicit scheduling from thread notes. |
 | MANUAL research container | `add-phase`, `start-phase`, `finish-phase` and `close-job` retain their existing research-only semantics. It is not an ordinary coding Job conversion. Closure preserves never-selected phases as unrun. |
 | Owner CLOSED | Read evidence, archive/restore visibility as supported; Start cannot reopen it. Closure records reason separately from failure/success and is not acceptance. |
 | Integrated/DONE or declined integration | Final disposition is immutable. Start cannot undo it. Archive/restore changes visibility only. New work requires a separately authorized Job. |
 
 `take-manual-control` is a scheduling fence, not a stop, settlement, approval or
-closure. `close-job --operation … --comment …` requires prior takeover and settled
+closure. `close-job --request-id … --comment …` requires prior takeover and settled
 execution. A pending intent with no possible eligible retry currently has no
 complete owner escape path; this is a real remaining control gap, not permission
 to delete journal rows or pretend closure is available from every state.
 
 ## Proposed recovery contract
 
-Use the existing owner `start-phase --phase implementation --operation ID` action.
+Use the existing owner `start-phase --phase implementation --request-id ID` action.
 No automatic retry and no new Job is selected. With no explicit candidate, resolve
 only the unique latest failed implementation in the intent's pinned `prior`
 episodes. Never scan for whichever Git head happens to work. An existing candidate
@@ -242,14 +242,14 @@ instance=/absolute/instance/instance.json
 2. If automatic continuation must be fenced, run:
 
    ```sh
-   "$stack" job take-manual-control "$work" --run "$job" --instance "$instance" --operation "$takeover"
+   "$stack" job take-manual-control "$work" --run "$job" --instance "$instance" --request-id "$takeover"
    ```
 
    Read the receipt's in-flight attempts. Let them settle. For an exact stopped
    attempt still holding a reservation, use:
 
    ```sh
-   "$stack" run settle-attempt "$job" --instance "$instance" --phase implementation --attempt "$failed_attempt" --operation "$settlement"
+   "$stack" run settle-attempt "$job" --instance "$instance" --phase implementation --attempt "$failed_attempt" --request-id "$settlement"
    ```
 
    Read back positive settlement; do not turn uncertainty into a stop claim.
@@ -258,7 +258,7 @@ instance=/absolute/instance/instance.json
    no pending Start, deliberately select:
 
    ```sh
-   "$stack" run start-phase "$job" --instance "$instance" --phase implementation --operation "$start" --body 'Resume the exact retained verification-failed producer; preserve the reviewed checkpoint and failure evidence, correct the failure and verify.'
+   "$stack" run start-phase "$job" --instance "$instance" --phase implementation --request-id "$start" --body 'Resume the exact retained verification-failed producer; preserve the reviewed checkpoint and failure evidence, correct the failure and verify.'
    ```
 
 4. Read the receipt/status: same Job and Work, original failed producer and both
@@ -270,7 +270,7 @@ instance=/absolute/instance/instance.json
    or unsafe writers, preserve evidence and report the named refusal. Do not reset
    the line, edit stores or copy a verdict. For deliberate abandonment with no
    unresolved intent and settled execution, take manual control and use
-   `close-job --instance "$instance" --job "$job" --operation "$closure" --comment '…'`.
+   `close-job --instance "$instance" --job "$job" --request-id "$closure" --comment '…'`.
    If a pending intent blocks closure, report the general withdrawal gap above.
 
 ## Focused verification and delivery evidence

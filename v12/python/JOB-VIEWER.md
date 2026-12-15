@@ -596,7 +596,7 @@ back into a store for them.
 
 Every Job has an implicit `main` conversation. `manager thread --instance
 /path/to/instance.json --job JOB` reads it without starting services. Use `thread
-note --body TEXT --operation ID` to append a note, or `thread answer --request
+note --body TEXT --request-id ID` to append a note, or `thread answer --request
 REQUEST --phase PHASE --checkpoint CHECKPOINT --body TEXT` to answer one open
 owner question (with the same instance and Job options). Notes do not schedule
 work. Answers remain recorded awaiting delivery until the manager resumes the
@@ -624,7 +624,7 @@ To withdraw a standing ruling through the owner CLI:
 
 ```sh
 baton-v12-stack run thread withdraw JOB_UUID --instance /absolute/instance/instance.json \
-  --operation stable-withdrawal-id --supersedes RULING_MESSAGE_ID
+  --request-id stable-withdrawal-id --supersedes RULING_MESSAGE_ID
 ```
 
 Each replacement/withdrawal event has its own stable operation identity. Retrying

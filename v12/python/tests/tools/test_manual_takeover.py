@@ -21,7 +21,7 @@ class ManualTakeover(unittest.TestCase):
     def take(self, operation='take'):
         out = io.StringIO()
         self.assertEqual(job_manager.main(['take-manual-control', '--instance', self.case.places['instance'],
-            '--job', 'job-a', '--operation', operation], clock=lambda: fixtures.NOW, stream=out), 0)
+            '--job', 'job-a', '--request-id', operation], clock=lambda: fixtures.NOW, stream=out), 0)
         return json.loads(out.getvalue())
 
     def test_idle_replay_restart_explicit_start_and_instructions(self):
@@ -249,7 +249,7 @@ class ManualTakeover(unittest.TestCase):
             guard.release()
         code = 'from tools import job_manager; from tests.job_manager import fixtures; import sys; raise SystemExit(job_manager.main(sys.argv[1:], clock=lambda: fixtures.NOW))'
         args = [sys.executable, '-B', '-c', code, 'take-manual-control', '--instance', c.places['instance'],
-                '--job', 'job-a', '--operation', 'race']
+                '--job', 'job-a', '--request-id', 'race']
         children = [subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
         answers = []
         for child in children:
@@ -268,7 +268,7 @@ class ManualTakeover(unittest.TestCase):
         c.reconnect()
         code = 'from tools import job_manager; from tests.job_manager import fixtures; import sys; raise SystemExit(job_manager.main(sys.argv[1:], clock=lambda: fixtures.NOW))'
         child = subprocess.Popen([sys.executable, '-B', '-c', code, 'take-manual-control', '--instance', c.places['instance'],
-                '--job', 'job-a', '--operation', 'dispatch-race'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                '--job', 'job-a', '--request-id', 'dispatch-race'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: child.poll() is None and child.kill())
         until = time.monotonic() + 10
         while not manual_takeover.queued(c.job) and time.monotonic() < until:
@@ -370,7 +370,7 @@ class ManualDirection(unittest.TestCase):
         candidate_file.write_text(json.dumps(candidate))
         output = io.StringIO()
         self.assertEqual(job_manager.main(['start-phase', '--instance', c.places['instance'], '--job', 'job-a',
-            '--phase', 'review', '--operation', operands['operation_id'], '--body', operands['body'],
+            '--phase', 'review', '--request-id', operands['operation_id'], '--body', operands['body'],
             '--candidate', str(candidate_file), '--verification', str(evidence)],
             clock=lambda: fixtures.NOW, stream=output), 0)
         selected = json.loads(output.getvalue())

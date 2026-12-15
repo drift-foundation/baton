@@ -268,7 +268,7 @@ def _host_run_refusal(pin, run_, verb, selector, *, others=()):
             + run_ + " --instance " + selector["path"] + " --phase <phase> --outcome <success|failure|abandoned> "
             "--evidence <locator> --note <text>`, then end it with `" + cli_renames.spelled(
                 ["job", "close", job, "--instance", selector["path"], "--participant", "<owner-participant>",
-                 "--operation-id", "<new-uuid>", "--outcome", "<outcome>", "--rationale", "<text>"]) + "`"
+                 "--request-id", "<new-uuid>", "--outcome", "<outcome>", "--rationale", "<text>"]) + "`"
             + (_run_choices(pin, verb, others) if others else ""))
 
 
@@ -284,19 +284,20 @@ def run_main(argv):
     closing = verbs.add_parser("close", prog=cli_renames.spelled(["run", "close"]),
                                help="Close a MANUAL Run that belongs to no Job (a research container).",
                                description=run_main.__doc__.split("\n\n")[0])
-    closing.add_argument("R", help="the Run: its full UUID")
+    item = closing.add_argument("R", help="the Run: its full UUID")
     closing.add_argument("--instance", required=True, help="installed instance.json selector")
     closing.add_argument("--comment", help="exact nonblank owner comment, where the Run's closure takes one")
-    closing.add_argument("--operation", help="request identity retained for exact retries, where the Run's closure takes one")
+    command_errors.request_id(closing, dest="operation")
+    _item_first(closing, item)
     args = parser.parse_args(argv)
     owner = cli_renames._job_of_run(["--instance", args.instance], args.R)
     if owner:
         _refuse("Run " + args.R + " belongs to Job " + owner + ", which closes as a whole with `" + cli_renames.spelled(
-            ["job", "close", owner, "--instance", args.instance, "--participant", "<owner-participant>", "--operation-id",
+            ["job", "close", owner, "--instance", args.instance, "--participant", "<owner-participant>", "--request-id",
              "<new-uuid>", "--outcome", "<outcome>", "--rationale", "<text>"]) + "`; nothing was done")
     from tools import manual_job
     argv = ["close-job", "--instance", args.instance, "--job", args.R]
-    for flag, value in (("--comment", args.comment), ("--operation", args.operation)):
+    for flag, value in (("--comment", args.comment), ("--request-id", args.operation)):
         if value is not None:
             argv += [flag, value]
     return manual_job.main(argv)
@@ -342,6 +343,30 @@ def _remove(parser, action):
         parser._option_string_actions.pop(option, None)
 
 
+def _item_first(parser, item):
+    """Print J or R first in the usage line, exactly where the router takes it
+    (directly after the verb): argparse puts positionals last, and a usage line
+    copied as written must run."""
+    import re
+    parser._actions.remove(item)
+    try:
+        rest = " ".join(parser.format_usage().split())[len("usage: " + parser.prog):].strip()
+    finally:
+        parser._actions.append(item)
+    word = item.metavar or item.dest
+    # One unit per usage element, never split: `[--flag VALUE]`, `--flag VALUE`, `(a | b)`.
+    units = re.findall(r"\[[^\]]*\]|\([^)]*\)|--?[^\s\[(]+(?: (?![-\[(])[^\s\[(]+)?|\S+", rest)
+    indent = " " * (len("usage: " + parser.prog) + 1)
+    lines = ["usage: " + parser.prog + " " + ("[" + word + "]" if item.nargs == "?" else word)]
+    for unit in units:
+        if len(lines[-1]) + 1 + len(unit) > 79 and lines[-1].strip():
+            lines.append(indent + unit)
+        else:
+            lines[-1] += " " + unit
+    parser.usage = "\n".join(lines)[len("usage: "):]
+    return parser
+
+
 def owning_parser(row):
     """The parser that serves this new leaf, as its help shows it: the owning
     parser's operands, minus the item flag and supplied operands, plus J."""
@@ -350,11 +375,10 @@ def owning_parser(row):
     if row.slot == "pin":
         parser = command_errors.ArgumentParser(prog=cli_renames.spelled(row.new), description=close.__doc__.split("\n\n")[0])
         _close_options(parser)
-        parser.add_argument("J", help="the Job: display ID such as 0AB, or full <8 hex>-W<n>")
-        return parser
+        return _item_first(parser, parser.add_argument("J", help="the Job: display ID such as 0AB, or full <8 hex>-W<n>"))
     words, named = _named(row)
     if row.new == ("run", "start-phase"):
-        # Two forms, selected by --operation: the ordinary owner Start here,
+        # Two forms, selected by --request-id: the ordinary owner Start here,
         # the research-container form beside it (`_help`).
         from tools import owner_phase_start
         return _adapted(_captured(lambda: owner_phase_start.main(["--help"])), row, ())
@@ -380,11 +404,12 @@ def _adapted(parser, row, path):
         if set(action.option_strings) & hidden:
             _remove(parser, action)
     parser.prog = cli_renames.spelled(row.new)
+    item = None
     if row.slot in ("R", "R?"):
-        parser.add_argument("R", nargs="?" if row.slot == "R?" else None,
+        item = parser.add_argument("R", nargs="?" if row.slot == "R?" else None,
                             help="the Run: its full UUID" + ("; or name the attempt by --document" if row.slot == "R?" else ""))
     elif row.slot:
-        parser.add_argument("J", nargs="?" if row.slot == "work?" else None,
+        item = parser.add_argument("J", nargs="?" if row.slot == "work?" else None,
                             help="the Job: display ID such as 0AB, or full <8 hex>-W<n>"
                                  + ("; the action pins the Job's current Run" if row.slot == "run" else ""))
     if row.slot == "run":
@@ -393,7 +418,7 @@ def _adapted(parser, row, path):
     if row.new == ("job", "create"):
         parser.add_argument("--schedule", action="store_true", required=True,
                             help="create the Job and schedule its first Run (required in this release)")
-    return parser
+    return parser if item is None else _item_first(parser, item)
 
 
 def manual_create_parser():
@@ -415,9 +440,9 @@ def _help(row):
         _refuse("no help for " + cli_renames.spelled(row.new))
     if row.new == ("run", "start-phase"):
         from tools import manual_job
-        print("Ordinary owner Start (selected by --operation):")
+        print("Ordinary owner Start (selected by --request-id):")
         parser.print_help(sys.stdout)
-        print("\nResearch-container Start (without --operation):")
+        print("\nResearch-container Start (without --request-id):")
         _adapted(_captured(lambda: manual_job.main(["start-phase", "--help"])), row, ("start-phase",)).print_help(sys.stdout)
         return 0
     parser.print_help(sys.stdout)
@@ -432,8 +457,7 @@ def _help(row):
 def _close_options(parser):
     parser.add_argument("--instance", required=True, help="installed instance.json selector")
     parser.add_argument("--participant", required=True, help="the owner participant closing the Job")
-    parser.add_argument("--operation-id", required=True,
-                        help="retained identity; the Run closure step derives its own from it, so a retry replays both")
+    command_errors.request_id(parser, dest="operation_id", required=True)
     parser.add_argument("--outcome", required=True, help="the Job's closing outcome, recorded as given (never converted to DONE)")
     parser.add_argument("--rationale", required=True, help="the owner's reason; also the Run closure comment")
     parser.add_argument("--proposal", default=None)
@@ -511,7 +535,7 @@ def close(pin, rest, *, authority, selector, clock=None):
     completed keeps its own ending. A Run under owner control (explicit
     take-manual-control, a MANUAL or open host Run) is closed first through the
     owning API, with the rationale as its comment and an identity derived from
-    --operation-id and the Run; an open host phase refuses there, naming
+    --request-id and the Run; an open host phase refuses there, naming
     finish-host-phase. A live Run is never guessed about: the command refuses
     and names the exits. The outcome is recorded exactly as given; no closure
     here turns a cancellation or a satisfied-elsewhere into DONE.
@@ -536,7 +560,7 @@ def close(pin, rest, *, authority, selector, clock=None):
                 + " live, so closing the Job now would leave it running; nothing was done. Stop it with `"
                 + cli_renames.spelled(["job", "cancel", job, *named, "--instance", args.instance, "--reason", "<text>"])
                 + "` and rerun this close once `job cancel-status` reports shutdown complete, or put it under owner control with `"
-                + cli_renames.spelled(["job", "take-manual-control", job, *named, "--instance", args.instance, "--operation", "<new-uuid>"])
+                + cli_renames.spelled(["job", "take-manual-control", job, *named, "--instance", args.instance, "--request-id", "<new-uuid>"])
                 + "` and rerun this close")
     from baton_v12.job_manager import JobStore, owner_closure
     from tools import manual_job
@@ -562,7 +586,7 @@ def close(pin, rest, *, authority, selector, clock=None):
             continue
         argv = ["close-job", "--instance", selector["path"], "--job", run_]
         if not container:
-            argv += ["--comment", args.rationale, "--operation", run_closure_operation(args.operation_id, run_)]
+            argv += ["--comment", args.rationale, "--request-id", run_closure_operation(args.operation_id, run_)]
         item_selector.recheck(authority, pin)
         out = io.StringIO()
         try:
@@ -576,7 +600,7 @@ def close(pin, rest, *, authority, selector, clock=None):
         entry["run_closure"] = json.loads(out.getvalue())
     from tools import disposition_command
     argv = ["close", "--authority-store", selector["authority_store"], "--authority-uuid", selector["authority_uuid"],
-            "--participant", args.participant, "--work", pin.work_id, "--operation-id", args.operation_id,
+            "--participant", args.participant, "--work", pin.work_id, "--request-id", args.operation_id,
             "--outcome", args.outcome, "--rationale", args.rationale]
     for name in ("proposal", "expect_candidate_digest", "root", "expect_assignment"):
         if getattr(args, name) is not None:

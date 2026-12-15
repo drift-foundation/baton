@@ -73,6 +73,7 @@ ROOT = HERE.parents[1]
 PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     "tests.tools.test_command_refusals",
                     "tests.tools.test_cli_help",
+                    "tests.tools.test_request_id",            # 035: one --request-id
                     "tests.job_manager.test_status_snapshot",
                     # 02T: the change-keyed projection caches; deterministic
                     # fake provider/engine, no daemon or shared resource.
@@ -540,6 +541,12 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     # resource. The tests.tools package assigns this module to tools-pure.
     "tests.tools.test_credential_sweep",
     "tests.tools.test_terminal_job_archive",
+    # 02I (01L S8) the worked 00H Job/Run flow end to end: one installed
+    # fixture instance in a case-owned temporary root, the deterministic
+    # engine/provider seams of test_connected_startup, the installed
+    # dispatcher and store conversions; no engine, provider, network or shared
+    # resource. The tests.tools package assigns this module to tools-pure.
+    "tests.tools.test_job_runs_workflow",
     "tests.tools.test_live_ab",
     "tests.tools.test_managed_integration",
     "tests.tools.test_managed_preparation",
@@ -1519,6 +1526,50 @@ class Run:
 # -- collection ---------------------------------------------------------------
 
 
+def _report_read(path, returncode, *, collection=False):
+    """Refuse incomplete child evidence without losing other shard outcomes."""
+    size = "unknown"
+    try:
+        size = path.stat().st_size
+        answer = json.loads(path.read_text(encoding="utf-8"))
+        if type(answer) is not dict:
+            raise ValueError("report is not an object")
+        lists = ("ids",) if collection else ("ids", "loaded", "executed", "expected_failures", "unexpected_successes")
+        for name in lists:
+            if type(answer.get(name)) is not list or any(type(one) is not str for one in answer[name]):
+                raise ValueError("invalid " + name)
+        if collection:
+            if "error" not in answer or (answer["error"] is not None and type(answer["error"]) is not str):
+                raise ValueError("invalid collection error")
+        else:
+            if type(answer.get("ok")) is not bool or type(answer.get("ran")) is not int or answer["ran"] < 0:
+                raise ValueError("invalid outcome/count")
+            for name, detail in (("failures", "trace"), ("errors", "trace"), ("skipped", "reason")):
+                if type(answer.get(name)) is not list:
+                    raise ValueError("invalid " + name)
+                for one in answer[name]:
+                    if (type(one) is not dict or type(one.get("id")) is not str or type(one.get(detail)) is not str
+                            or ("parent" in one and one["parent"] is not None and type(one["parent"]) is not str)
+                            or ("fixture" in one and type(one["fixture"]) is not bool)):
+                        raise ValueError("invalid " + name + " entry")
+        return answer
+    except (OSError, ValueError, RecursionError) as error:
+        raise RunnerRefusal(f"invalid child report {path} (size={size} bytes, rc={returncode}): {type(error).__name__}: {error}") from error
+
+
+def _report_write(path, answer):
+    """Publish only closed, complete JSON; a failed write leaves no report."""
+    path = pathlib.Path(path)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=path.name + ".", delete=False) as stream:
+        staged = pathlib.Path(stream.name)
+        try:
+            stream.write(json.dumps(answer))
+            stream.close()
+            staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
 def collect(run, jobs, modules=None, label="collect"):
     """Exact test ids for every parallel module, gathered by child processes.
 
@@ -1538,13 +1589,12 @@ def collect(run, jobs, modules=None, label="collect"):
     for item in sorted(done, key=lambda one: one["label"]):
         # The child's own recorded reason first: it names the import that
         # failed, where a returncode and a stderr tail often name nothing.
-        if item["out"].exists():
-            answer = json.loads(item["out"].read_text(encoding="utf-8"))
-            if answer.get("error"):
-                raise RunnerRefusal(f"collecting {item['label']} failed: {answer['error']}")
-            if item["returncode"] == 0:
-                ids.extend(answer["ids"])
-                continue
+        answer = _report_read(item["out"], item["returncode"], collection=True)
+        if answer.get("error"):
+            raise RunnerRefusal(f"collecting {item['label']} failed: {answer['error']}")
+        if item["returncode"] == 0:
+            ids.extend(answer["ids"])
+            continue
         raise RunnerRefusal(f"collecting {item['label']} failed "
                             f"(rc={item['returncode']}): {item['stderr'].strip()[:500]}")
     return ids
@@ -1572,8 +1622,13 @@ def harvest(item):
     report as an absence of failures is how a runner reports green for tests it
     never actually ran.
     """
-    if item["report"].exists():
-        answer = json.loads(item["report"].read_text(encoding="utf-8"))
+    try:
+        answer = _report_read(item["report"], item["returncode"])
+    except RunnerRefusal as error:
+        trace = str(error)
+        if item["stderr"].strip():
+            trace += "\n" + item["stderr"].strip()
+    else:
         answer["label"] = item["label"]
         answer["returncode"] = item["returncode"]
         if item["returncode"] != 0 and answer.get("ok"):
@@ -1581,7 +1636,6 @@ def harvest(item):
             answer["errors"] = list(answer.get("errors", [])) + [
                 {"id": item["label"], "trace": f"shard reported success but exited {item['returncode']}"}]
         return answer
-    trace = item["stderr"].strip() or f"the shard process exited {item['returncode']} without a report"
     return {"label": item["label"], "ids": item["ids"], "ran": 0, "ok": False,
             "failures": [], "skipped": [], "expected_failures": [], "unexpected_successes": [],
             "errors": [{"id": item["label"], "trace": trace}],
@@ -2038,7 +2092,7 @@ def collect_one(module, out):
                                 f"twice; import their module instead: {foreign}")
     except Exception as trouble:
         answer["error"] = f"{type(trouble).__name__}: {trouble}"
-    pathlib.Path(out).write_text(json.dumps(answer), encoding="utf-8")
+    _report_write(out, answer)
     return 0 if answer["error"] is None else 1
 
 
@@ -2101,7 +2155,7 @@ def run_shard(plan_path):
               "skipped": [dict(subject_of(test), reason=why) for test, why in result.skipped],
               "expected_failures": [subject_of(test)["parent"] or test.id() for test, _ in result.expectedFailures],
               "unexpected_successes": [subject_of(test)["parent"] or test.id() for test in result.unexpectedSuccesses]}
-    pathlib.Path(plan["report"]).write_text(json.dumps(answer), encoding="utf-8")
+    _report_write(plan["report"], answer)
     return 0 if answer["ok"] else 1
 
 

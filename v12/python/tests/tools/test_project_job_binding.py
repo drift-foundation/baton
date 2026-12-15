@@ -39,7 +39,7 @@ class ProjectJobBinding(test_connected_creation.ConnectedCreationCase):
     def catalog(self, command, **operands):
         argv = [command, "--instance", self.selector]
         for name, value in operands.items():
-            argv += ["--" + name.replace("_", "-"), str(value)]
+            argv += ["--request-id" if name == "operation_id" else "--" + name.replace("_", "-"), str(value)]
         stream = io.StringIO()
         self.assertEqual(project_catalog.main(argv, stream=stream), 0, stream.getvalue())
         return json.loads(stream.getvalue())

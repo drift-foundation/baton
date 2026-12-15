@@ -79,7 +79,7 @@ INTENT = 'pool-policy-transition.json'
 def arguments(verbs):
     parser = verbs.add_parser('transition-policy', help='authorize two-hour admissions and preserve historical one-hour Jobs')
     parser.add_argument('--instance', required=True)
-    parser.add_argument('--operation', required=True)
+    command_errors.request_id(parser, dest='operation', required=True)
     parser.add_argument('--expected-configuration', required=True, help='canonical JSON SHA256 of deployment.json (pool policy-identity)')
     identity = verbs.add_parser('policy-identity', help='read the canonical configuration identity without changing it')
     identity.add_argument('--deployment', required=True)

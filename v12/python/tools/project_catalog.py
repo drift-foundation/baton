@@ -1,8 +1,8 @@
 """Installed owner catalog commands (no services or Jobs are started).
 
-baton-v12-stack catalog register-team --instance I --team UUID --name NAME --operation-id OP
-baton-v12-stack catalog register-project --instance I --project UUID --name NAME --team UUID --source PATH --operation-id OP
-baton-v12-stack catalog rename-project --instance I --project UUID --name NAME --operation-id OP
+baton-v12-stack catalog register-team --instance I --team UUID --name NAME --request-id OP
+baton-v12-stack catalog register-project --instance I --project UUID --name NAME --team UUID --source PATH --request-id OP
+baton-v12-stack catalog rename-project --instance I --project UUID --name NAME --request-id OP
 baton-v12-stack catalog list-projects|list-teams --instance I
 baton-v12-stack catalog show-project --instance I --project UUID
 
@@ -72,7 +72,7 @@ def main(argv=None, *, stream=None):
         sub = commands.add_parser(verb, help=HELP[verb])
         sub.add_argument("--instance", required=True)
         if verb in WRITES:
-            sub.add_argument("--operation-id", required=True)
+            command_errors.request_id(sub, dest="operation_id", required=True)
             sub.add_argument("--name", required=True)
         if verb in ("show-project", "register-project", "rename-project"):
             sub.add_argument("--project", required=True)

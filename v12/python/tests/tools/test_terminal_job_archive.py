@@ -54,18 +54,18 @@ class JobArchiveCase(test_connected_creation.ConnectedCreationCase):
             return exit_.code, out.getvalue(), "exit " + str(exit_.code)
 
     def cli(self, verb, job, operation):
-        code, out, said = self.outcome(verb, "--instance", self.selector, "--job", job, "--operation", operation)
+        code, out, said = self.outcome(verb, "--instance", self.selector, "--job", job, "--request-id", operation)
         self.assertEqual(code, 0, said)
         return json.loads(out)
 
     def refused(self, verb, job, operation):
-        code, out, said = self.outcome(verb, "--instance", self.selector, "--job", job, "--operation", operation)
+        code, out, said = self.outcome(verb, "--instance", self.selector, "--job", job, "--request-id", operation)
         self.assertNotEqual(code, 0, out)
         return said
 
     def mark(self, job):
         out = io.StringIO()
-        self.assertEqual(prerequisite_command.main(["mark-done", "--job", job, "--request", str(uuid4()), "--reason", "Owner confirms successful completion",
+        self.assertEqual(prerequisite_command.main(["mark-done", "--job", job, "--request-id", str(uuid4()), "--reason", "Owner confirms successful completion",
                                                     "--instance", self.selector], stream=out), 0)
 
     def display(self, index):

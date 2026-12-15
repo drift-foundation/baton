@@ -104,7 +104,7 @@ class WorkCommandCase(unittest.TestCase):
         if work is not None:
             argv += ["--work", work]
         if operation_id is not None:
-            argv += ["--operation-id", operation_id]
+            argv += ["--request-id", operation_id]
         for one in labels:
             argv += ["--label", one]
         for one in without:
@@ -290,7 +290,7 @@ class TheGrammarAndCardinalityAreTheAuthoritys(WorkCommandCase):
             code = work_command.main(
                 ["label-work", "--authority-store", self.store,
                  "--authority-uuid", UUID, "--participant", SLAW,
-                 "--work", WORK, "--operation-id", "op-dash",
+                 "--work", WORK, "--request-id", "op-dash",
                  "--label=-leading"])
         self.assertEqual(code, 2)
         self.assertIn("'-leading'", err.getvalue())
@@ -372,7 +372,7 @@ class MutationsAreAuthorizedOrTheyDoNotHappen(WorkCommandCase):
                     ["label-work", "--authority-store", self.store,
                      "--authority-uuid", UUID, "--participant", SLAW,
                      "--actor", CLAUDE, "--work", WORK,
-                     "--operation-id", "op-actor", "--label", "v12"])
+                     "--request-id", "op-actor", "--label", "v12"])
         self.assertIn("unrecognized arguments", err.getvalue())
         self.assertEqual(self.live(), [])
 
@@ -799,10 +799,10 @@ class TheStoreSelectionIsCompared(WorkCommandCase):
         for verb, rest in (("labels", ["--work", WORK]),
                            ("list", []),
                            ("label-work", ["--participant", SLAW, "--work",
-                                           WORK, "--operation-id", "op-1",
+                                           WORK, "--request-id", "op-1",
                                            "--label", "v12"]),
                            ("unlabel-work", ["--participant", SLAW, "--work",
-                                             WORK, "--operation-id", "op-1",
+                                             WORK, "--request-id", "op-1",
                                              "--label", "v12"])):
             with self.subTest(verb=verb):
                 out, err = io.StringIO(), io.StringIO()

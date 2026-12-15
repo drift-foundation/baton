@@ -1343,3 +1343,52 @@ Managed apply now explicitly checks credential absence for ended members.
 Set `BATON_04I_SUMMARY` to retain the ledger, environment, measured time and
 before/after content identities beside the console log. Run on the final
 candidate only; reuse its focused evidence during review.
+
+### Attempt log paths and damaged shard reports (04K)
+
+`sh v12/python/verify-04K.sh` uses plain `python3 -B` and at most four workers.
+It selects individual IDs from the touched failure-cause and parallel-runner
+modules (`tools-pure`), plus four boundary owner inventory IDs and focused
+log retention/credential-symlink regressions. No whole group, live provider,
+engine or frozen distribution is selected. `BATON_04K_SUMMARY` retains the
+JSON ledger and adjacent before/after source identities; retain console output
+alongside them. Run the final candidate only and reuse that evidence.
+
+The snapshot tests exercise real log rooms and diagnostic composition, retained
+provider selection across a reopened control store, and JSON snapshot consumers
+(status, viewer and TUI detail). They require absolute paths only for observed
+regular files, closed absence/inaccessibility states otherwise, and per-stream
+shell-quoted follow commands. Consumers perform no log reads. No TUI index-row
+change is needed: shared phase facts already feed the detail view. Shard tests
+inject empty, malformed and unreadable reports after child completion, preserve
+successful sibling accounting and check atomic report publication. Existing
+credential isolation and failed-verification regressions remain selected.
+
+### Worked Job/Run flow (02I, 01L S8)
+
+`tests.tools.test_job_runs_workflow` drives one Job through the 00H shape on
+the installed nouns: a reviewed Run held after its worker declared `unable`,
+Authority and Run store conversion and cutover by the installed `admin`
+steps, `job replace-run` while `scheduler drain` holds admissions, one launch
+after `scheduler resume`, the inherited review history and a fresh reviewer,
+`job mark-done` naming the satisfying Run, the dependent Job's readiness, and
+archive and restore. Every owner act goes through `tools.stack_command`, the
+status read is the installed `status --json`, and the list and rows are the
+TUI's and viewer's own. Simulated, and nothing else: the container engine, the
+provider, the checkpoint profile, the installed runtime and the pre-01L stores
+(the conversion suites' dropped-table shapes). No live qualification is
+claimed. The module belongs to `tools-pure`; `tests.authority.test_run_selection`
+(`authority`) gains the activation-history case the flow found.
+
+### One retry operand (035)
+
+`tests.tools.test_request_id` (`tools-pure`) holds every installed leaf to one
+idempotency operand, `--request-id`, with one help text; the former
+`--operation`, `--operation-id` and `--request` stay registered only to refuse,
+naming `--request-id` (`run thread answer --request` names the phase request
+answered and is kept). It also checks the cross-runtime spelling levels
+(`cli_spelling` 2: S6 nouns with the former operand; 3: `--request-id`) and the
+printed receipt's `request_id` field. The help and docs suites
+(`test_cli_help`, `test_command_refusals`) skip a retired operand's hidden
+action rather than require it in help. A test that drives an owner command
+passes `--request-id`.

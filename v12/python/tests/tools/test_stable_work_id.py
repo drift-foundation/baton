@@ -85,13 +85,13 @@ class CapturedAnnotationsSurviveNomination(StableWorkIdCase):
         # The Work is discussed, tagged and labelled BY ITS COMPACT ID while
         # parked, before any Job exists.
         opened = self.annotate("open-thread", "--thread", "main",
-                               "--operation-id", str(uuid.uuid4()))
+                               "--request-id", str(uuid.uuid4()))
         self.assertEqual(opened["work_id"], receipt["work_id"])
         for body in ("scope question", "owner note"):
             self.annotate("post", "--thread", "main", "--body", body,
-                          "--operation-id", str(uuid.uuid4()))
+                          "--request-id", str(uuid.uuid4()))
         tagged = self.annotate("tag-work", "--tag", "release=2026.12",
-                               "--operation-id", str(uuid.uuid4()))
+                               "--request-id", str(uuid.uuid4()))
         self.assertEqual(tagged["display_id"], self.compact)
         with Authority.open(self.owned["authority_store"]) as authority:
             authority.grant_capability("baton.slaw", "manage-work-labels")
@@ -99,7 +99,7 @@ class CapturedAnnotationsSurviveNomination(StableWorkIdCase):
                                  "--authority-store", self.owned["authority_store"],
                                  "--authority-uuid", self.owned["authority_uuid"],
                                  "--participant", "baton.slaw", "--work", self.compact,
-                                 "--operation-id", "op-roadmap", "--label", "roadmap"])
+                                 "--request-id", "op-roadmap", "--label", "roadmap"])
         self.assertEqual(labelled["work_id"], receipt["work_id"])
         before_posts, before_threads = self.discussion_rows()
         self.assertEqual(len(before_posts), 2)
@@ -129,7 +129,7 @@ class CapturedAnnotationsSurviveNomination(StableWorkIdCase):
         prerequisite_command.main(["prerequisite", "add", "--instance", self.selector,
                                    "--work", self.captures[0]["display_id"],
                                    "--requires", self.compact,
-                                   "--request", str(uuid.uuid4())], stream=output)
+                                   "--request-id", str(uuid.uuid4())], stream=output)
         edge = json.loads(output.getvalue())
         self.assertEqual(edge["work_id"], self.captures[0]["work_id"])
         self.assertEqual(edge["requires"], receipt["work_id"])
@@ -162,7 +162,7 @@ class CapturedAnnotationsSurviveNomination(StableWorkIdCase):
         self.assertIn("roadmap", read_back["labels"])
         self.assertEqual(read_back["display_id"], self.compact)
         posted = self.annotate("post", "--thread", "main", "--body", "post-nomination",
-                               "--operation-id", str(uuid.uuid4()))
+                               "--request-id", str(uuid.uuid4()))
         self.assertEqual(posted["seq"], 3)
 
     def test_restart_replay_and_unknown_compact_references(self):
@@ -356,12 +356,12 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
     def owner_archive(self, work_id):
         from tools import disposition_command, job_manager
         closing = ['close', '--authority-store', self.owned['authority_store'], '--authority-uuid', self.owned['authority_uuid'],
-                   '--participant', 'baton.slaw', '--work', work_id, '--operation-id', 'legacy-job-close',
+                   '--participant', 'baton.slaw', '--work', work_id, '--request-id', 'legacy-job-close',
                    '--outcome', 'cancelled', '--rationale', 'Historical Job archived by its owner']
         with contextlib.redirect_stdout(io.StringIO()) as said:
             self.assertEqual(disposition_command.main(closing), 0, said.getvalue())
         out = io.StringIO()
-        argv = ['archive-work', '--instance', self.selector, '--job', work_id, '--operation', 'legacy-job-archive']
+        argv = ['archive-work', '--instance', self.selector, '--job', work_id, '--request-id', 'legacy-job-archive']
         self.assertEqual(job_manager.main(argv, stream=out), 0, out.getvalue())
         return json.loads(out.getvalue())
 
@@ -369,7 +369,7 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
         from tools import job_manager
         argv = [verb, '--instance', self.selector, '--job', self.job]
         for key, value in options.items():
-            argv.extend(['--' + key.replace('_', '-'), value])
+            argv.extend(['--request-id' if key in ('operation', 'operation_id', 'request') else '--' + key.replace('_', '-'), value])
         out = io.StringIO()
         self.assertEqual(job_manager.main(argv, stream=out), 0, out.getvalue())
         return json.loads(out.getvalue())

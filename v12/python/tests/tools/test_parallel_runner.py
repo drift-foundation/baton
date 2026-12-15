@@ -1500,3 +1500,92 @@ class TheDeclaredInputsCoverWhatTheTestsRead(unittest.TestCase):
             self.assertTrue(entry["path"].startswith("work/records/20"), entry["path"])
             self.assertGreaterEqual(entry["path"].count("/"), 5, f"{entry['path']} is a whole dossier, not the consumed file or import path")
         self.assertEqual(len({entry["path"] for entry in CONSUMED_INPUTS}), len(CONSUMED_INPUTS), "declared twice")
+
+
+class DamagedChildReports(unittest.TestCase):
+    def test_empty_partial_unreadable_and_invalid_reports_preserve_other_shards(self):
+        from tools import parallel_test as runner
+        with tempfile.TemporaryDirectory() as directory:
+            report = pathlib.Path(directory, 'report.json')
+            good = dict(ids=['good'], loaded=['good'], executed=['good'], ran=1, ok=True,
+                        failures=[], errors=[], skipped=[], expected_failures=[], unexpected_successes=[])
+            item = dict(label='broken', ids=['broken.test'], report=report, returncode=0, stderr='')
+            for payload in (b'', b'{"ids":', b'null', b'{}', b'[]', b'\xff'):
+                with self.subTest(payload=payload):
+                    report.write_bytes(payload)
+                    broken = runner.harvest(item)
+                    self.assertFalse(broken['ok'])
+                    self.assertIn(str(report), broken['errors'][0]['trace'])
+                    self.assertIn('size=' + str(len(payload)), broken['errors'][0]['trace'])
+                    self.assertIn('rc=0', broken['errors'][0]['trace'])
+                    ledger = runner.account(['good', 'broken.test'], [dict(good, label='good'), broken])
+                    self.assertFalse(ledger['ok'])
+                    self.assertEqual(ledger['passed'], ['good'])
+                    self.assertEqual(ledger['unaccounted'], ['broken.test'])
+            with mock.patch.object(pathlib.Path, 'read_text', side_effect=PermissionError('blocked')):
+                self.assertIn('PermissionError', runner.harvest(item)['errors'][0]['trace'])
+            report.unlink()
+            self.assertIn('FileNotFoundError', runner.harvest(item)['errors'][0]['trace'])
+
+    def test_normal_report_and_nonzero_exit_are_preserved(self):
+        from tools import parallel_test as runner
+        with tempfile.TemporaryDirectory() as directory:
+            report = pathlib.Path(directory, 'report.json')
+            good = dict(ids=['test'], loaded=['test'], executed=['test'], ran=1, ok=True,
+                        failures=[], errors=[], skipped=[], expected_failures=[], unexpected_successes=[])
+            runner._report_write(report, good)
+            item = dict(label='test', ids=['test'], report=report, returncode=0, stderr='')
+            self.assertEqual(runner.harvest(item), dict(good, label='test', returncode=0))
+            self.assertTrue(runner.account(['test'], [runner.harvest(item)])['ok'])
+            self.assertFalse(runner.harvest(dict(item, returncode=1))['ok'])
+            self.assertEqual(list(pathlib.Path(directory).iterdir()), [report])
+
+    def test_failed_publication_keeps_previous_complete_report_and_removes_staging(self):
+        from tools import parallel_test as runner
+        with tempfile.TemporaryDirectory() as directory:
+            report = pathlib.Path(directory, 'report.json')
+            report.write_text('{"previous":true}')
+            def refuse(staged, target):
+                self.assertEqual(json.loads(staged.read_text()), {'new': True})
+                self.assertEqual(json.loads(target.read_text()), {'previous': True})
+                raise OSError('publication refused')
+            with mock.patch.object(pathlib.Path, 'replace', refuse):
+                with self.assertRaisesRegex(OSError, 'publication refused'):
+                    runner._report_write(report, {'new': True})
+            self.assertEqual(json.loads(report.read_text()), {'previous': True})
+            self.assertEqual(list(pathlib.Path(directory).iterdir()), [report])
+
+    def test_collection_refuses_damaged_report_with_path_size_and_exit(self):
+        from tools import parallel_test as runner
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            def drive(work, jobs, label):
+                work[0]['out'].write_text('')
+                return [dict(work[0], returncode=0, stderr='')]
+            run = mock.Mock(result_root=root, drive=drive)
+            with self.assertRaisesRegex(RunnerRefusal, r'invalid child report .*size=0 bytes, rc=0'):
+                runner.collect(run, 1, modules=['tests.fake'])
+
+
+class EmptyReportAfterSuccessfulExit(FakeTreeCase):
+    def test_main_retains_the_ledger_when_one_successful_child_report_is_empty(self):
+        write_tree(self.root, {'test_good': case_source(self.marks, 'Good', ['test_a']),
+                               'test_empty': case_source(self.marks, 'Empty', ['test_a'])})
+        original = Run.drive
+        def drive(run, work, jobs, label):
+            done = original(run, work, jobs, label)
+            for item in done:
+                if 'report' in item and 'Empty' in item['label']:
+                    self.assertEqual(item['returncode'], 0)
+                    item['report'].write_text('')
+            return done
+        summary = self.root / 'ledger.json'
+        with mock.patch.object(Run, 'drive', drive):
+            code, output = self.run_suite(self.suite(('tests.test_good', 'tests.test_empty')),
+                                          ['--jobs', '1', '--account', '--summary', str(summary)])
+        self.assertEqual(code, 1)
+        self.assertIn('size=0 bytes, rc=0', output)
+        ledger = json.loads(summary.read_text())
+        self.assertEqual(ledger['passed'], ['tests.test_good.Good.test_a'])
+        self.assertEqual(ledger['unaccounted'], ['tests.test_empty.Empty.test_a'])
+        self.assertFalse(ledger['ok'])

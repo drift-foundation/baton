@@ -130,7 +130,7 @@ def main(argv, *, clock=None, stream=None):
         sub.add_argument("--instance", required=True, help="installed instance.json selector")
         if command == "create":
             sub.add_argument("--mode", choices=["manual"], required=True)
-            sub.add_argument("--request-id", required=True, help="client-retained UUIDv4")
+            command_errors.request_id(sub, required=True)
             sub.add_argument("--request-file", required=True, help="retain exact operands before dispatch")
             sub.add_argument("--project", required=True)
             sub.add_argument("--source-commit", required=True)
@@ -141,7 +141,7 @@ def main(argv, *, clock=None, stream=None):
             sub.add_argument("--phase", required=True)
         if command == "close-job":
             sub.add_argument("--comment", help="exact nonblank owner comment for ordinary Job closure")
-            sub.add_argument("--operation", help="request identity retained for exact retries")
+            command_errors.request_id(sub, dest="operation")
         if command == "finish-phase":
             sub.add_argument("--outcome", required=True, choices=["success", "failure"])
         if command in ("create", "add-phase"):

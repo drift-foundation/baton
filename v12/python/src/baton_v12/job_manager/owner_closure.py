@@ -45,7 +45,7 @@ def close(store, authority, control, job_id, *, operation_id, comment, actor):
     run_replacement.require_unfenced(store._connection, job_id)
     if manual_takeover.receipt_of(store, job_id) is None:
         refuse('ordinary Job closure requires explicit take-manual-control first: run `job take-manual-control <job> --run '
-               + job_id + ' --instance INSTANCE --operation NEW-UUID`, then close the Job with `job close <job> --instance INSTANCE --participant OWNER --operation-id NEW_UUID --outcome OUTCOME --rationale TEXT`')
+               + job_id + ' --instance INSTANCE --request-id NEW-UUID`, then close the Job with `job close <job> --instance INSTANCE --participant OWNER --request-id NEW_UUID --outcome OUTCOME --rationale TEXT`')
     identity = job_integration._phase_identity(store, job_id)
     # Observe other owners only outside our transaction. All attempts, including
     # replaced ones, must have settled their runtime obligations. Admission is

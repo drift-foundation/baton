@@ -2598,7 +2598,7 @@ parser at this base. No new behavior may be inferred from a renamed parser.
 
 Notation: **J** = existing full Work ID or its exact stable display ID;
 **R** = existing Job UUID; **A** = exact attempt ID; **P** = admitted phase name;
-**O** = retained operation/request ID; **I** = installed instance selector.
+**O** = retained request ID, spelled `--request-id O` on every command (035); **I** = installed instance selector.
 Every mutation still requires its authenticated authority and replay identity.
 A display ID resolves exactly in the selected Authority; ambiguous/foreign IDs
 refuse, never prefix-select a Run. Names are not identifiers. Target Job actions
@@ -2617,6 +2617,21 @@ host-run verbs are `job open-host-run J` and `run add-/start-/note-/finish-host-
 requires R; there is no `run retry-attempt`; `run fresh-attempt R` keeps every
 current operand; and the instance lifecycle and admission drain have no
 exception (`instance VERB`, `scheduler drain|resume|drain-status`).
+
+**One retry identity, 2026-12-15 (Job 035; owner RULINGS 2026-12-13).** Every
+owner and operator command that takes O spells it `--request-id O`, with one
+help text: a fresh UUID you generate; the same id with the same arguments
+replays the original result; the same id with different arguments refuses. The
+former operands `--operation`, `--operation-id` and `--request` are not aliases;
+each refuses naming `--request-id`. `run thread answer --request` keeps its
+name: it names the phase request answered, not O. A printed receipt names O
+`request_id` (shown from the owner's `operation_id` when it is the caller's
+id); stored receipts, identities and derived operation ids are unchanged. A
+runtime's `identity` reports `cli_spelling` 3; tooling speaks each runtime's
+own spelling (2: the S6 nouns with the former operands). `job integrated
+--evidence-operation-id` names a separate citation act and is unchanged. Every J/R verb's
+`--help` usage line prints J or R directly after the verb, the only place the
+router takes it.
 
 | Former command(s), each leaf included (refused, naming the installed line) | Noun acted on; identity | Installed command and identity (01L S6) |
 | --- | --- | --- |
@@ -2641,7 +2656,7 @@ exception (`instance VERB`, `scheduler drain|resume|drain-status`).
 | `manager cancel-job`, `manager cancel-status` | Run cancellation and its exact episodes; R | `job cancel J`, `job cancel-status J`; pin selected R/episodes and await all required endings before closed outcome |
 | `manager take-manual-control` | Run advancement mode; R and O | `job take-manual-control J`; pin selected R and fence automatic admission |
 | `manager add-phase`, `manager finish-phase` | MANUAL Run plan/phase; R, P and O | `run add-phase R`, `run finish-phase R`; explicit detail/advanced control |
-| `manager start-phase` (ordinary owner `--operation` route and MANUAL route) | Attempt in Run; R, P, O and retained candidate/evidence | `run start-phase R`; there is no `run retry-attempt` (owner RULINGS 2026-12-15) |
+| `manager start-phase` (ordinary owner `--request-id` route and MANUAL route) | Attempt in Run; R, P, O and retained candidate/evidence | `run start-phase R`; there is no `run retry-attempt` (owner RULINGS 2026-12-15) |
 | `manager settle-attempt` | Attempt ending; R, P, A and O | `run settle-attempt R --phase P --attempt A`; never settle another Run by current-pointer lookup |
 | `manager withdraw-start` | Unadmitted selection; R, original Start O and withdrawal O | `run withdraw-start R`; exact operation tombstone retained |
 | `manager reassign-worker` | Sticky Run role assignment; R, role, worker ID, O | `run reassign-worker R`; existing independence and settlement gates |

@@ -2874,7 +2874,7 @@ class ProviderFailureRetry(unittest.TestCase):
         self.assertEqual(model_attribution.provider_failure(case.control, attempt)['kind'], kind)
         actions = self.decided(case)
         self.assertEqual([one['command'] for one in actions],
-                         ['run start-phase job-a --instance <instance> --phase implementation --operation <stable-operation-id>'])
+                         ['run start-phase job-a --instance <instance> --phase implementation --request-id <stable-operation-id>'])
         self.assertIn('provider failure: ' + kind, actions[0]['reason'])
         launches = len(case.engine.starts)
         # Online: no stack stop, no settlement-remove; the one named command.
@@ -2953,7 +2953,7 @@ class ProviderFailureRetry(unittest.TestCase):
         actions = self.decided(case)
         # Status offers settle-attempt and start-phase; start-phase alone must
         # finish the settlement (no dead end behind the re-answered hold).
-        self.assertIn('run start-phase job-a --instance <instance> --phase implementation --operation <stable-operation-id>',
+        self.assertIn('run start-phase job-a --instance <instance> --phase implementation --request-id <stable-operation-id>',
                       [one['command'] for one in actions])
         try:
             selected = case.select('implementation', 'retry-after-reclaimed-failure')
@@ -3185,7 +3185,7 @@ class CodexCredentialFaultRetry(unittest.TestCase):
         self.stop(case, attempt)
         actions = ProviderFailureRetry.decided(self, case)
         self.assertEqual([one['command'] for one in actions],
-                         ['run start-phase job-a --instance <instance> --phase implementation --operation <stable-operation-id>'])
+                         ['run start-phase job-a --instance <instance> --phase implementation --request-id <stable-operation-id>'])
         self.assertIn('provider failure: credential', actions[0]['reason'])
         self.assertIn('re-seeds the retained provider credential from the current source and retries the phase', actions[0]['reason'])
 

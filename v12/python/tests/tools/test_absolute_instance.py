@@ -37,7 +37,7 @@ class AbsoluteInstance(unittest.TestCase):
             with self.subTest(already_stored=seeded):
                 operation = operands['operation_id'] + ('-stored' if seeded else '-new')
                 arguments = list(extra)
-                arguments[arguments.index('--operation') + 1] = operation
+                arguments[arguments.index('--request-id') + 1] = operation
                 self.queue_case(module, command, perform, dict(operands, operation_id=operation), arguments, seeded)
 
     def queue_case(self, module, command, perform, operands, extra, seeded):
@@ -83,21 +83,21 @@ class AbsoluteInstance(unittest.TestCase):
     def test_settle_attempt_relative_and_absolute_replay(self):
         self.queued(owner_settlement, 'settle-attempt', '_perform',
             dict(job_id='job-a', phase='implementation', attempt_id='attempt-a', operation_id='settle'),
-            ['--phase', 'implementation', '--attempt', 'attempt-a', '--operation', 'settle'])
+            ['--phase', 'implementation', '--attempt', 'attempt-a', '--request-id', 'settle'])
 
     def test_start_phase_relative_and_absolute_replay(self):
         self.queued(owner_phase_start, 'start-phase', '_start',
             dict(job_id='job-a', phase='implementation', operation_id='start', body=None, candidate=None, evidence=[]),
-            ['--phase', 'implementation', '--operation', 'start'])
+            ['--phase', 'implementation', '--request-id', 'start'])
 
     def test_take_manual_control_relative_and_absolute_replay(self):
         self.queued(manual_takeover, 'take-manual-control', '_start',
-            dict(job_id='job-a', operation_id='take'), ['--operation', 'take'])
+            dict(job_id='job-a', operation_id='take'), ['--request-id', 'take'])
 
     def test_withdraw_start_relative_and_absolute_replay(self):
         self.queued(start_withdrawal, 'withdraw-start', '_withdraw',
             dict(job_id='job-a', start_operation='start', operation_id='withdraw', reason='owner request'),
-            ['--start-operation', 'start', '--operation', 'withdraw', '--reason', 'owner request'])
+            ['--start-operation', 'start', '--request-id', 'withdraw', '--reason', 'owner request'])
 
     def test_take_manual_control_current_symlink_is_refused(self):
         link = Path(self.cwd, 'current')
@@ -105,7 +105,7 @@ class AbsoluteInstance(unittest.TestCase):
         errors = io.StringIO()
         with chdir(self.cwd), redirect_stderr(errors):
             status = command_errors.run(job_manager.main, ['take-manual-control', '--instance',
-                'current/instance.json', '--job', 'job-a', '--operation', 'take'])
+                'current/instance.json', '--job', 'job-a', '--request-id', 'take'])
         self.assertEqual(status, 1)
         self.assertTrue(errors.getvalue().startswith('refused: '), errors.getvalue())
         self.assertIn('canonical selector', errors.getvalue())
@@ -115,7 +115,7 @@ class AbsoluteInstance(unittest.TestCase):
         from baton_v12.job_manager import successful_done
         with mock.patch.object(successful_done, 'mark', return_value={'recorded': True}) as record, \
                 mock.patch.object(manual_job, '_owner_actor', wraps=manual_job._owner_actor) as actor:
-            self.assertEqual(self.invoke('mark-done', ['--operation-id', '11111111-1111-4111-8111-111111111111',
+            self.assertEqual(self.invoke('mark-done', ['--request-id', '11111111-1111-4111-8111-111111111111',
                 '--reason', 'delivered']), {'recorded': True})
         record.assert_called_once()
         self.assertEqual(actor.call_args.args[1], self.selector)
@@ -129,7 +129,7 @@ class AbsoluteInstance(unittest.TestCase):
             with self.subTest(command=command), mock.patch.object(job_archive, 'change', return_value={'recorded': True}) as record, \
                     mock.patch.object(job_archive_command.Authority, 'open_readonly', return_value=authority), \
                     mock.patch.object(manual_job, '_owner_actor', wraps=manual_job._owner_actor) as actor:
-                self.assertEqual(self.invoke(command, ['--operation', command]), {'recorded': True})
+                self.assertEqual(self.invoke(command, ['--request-id', command]), {'recorded': True})
                 record.assert_called_once()
                 self.assertEqual(actor.call_args.args[1], self.selector)
 
@@ -145,12 +145,12 @@ class AbsoluteInstance(unittest.TestCase):
         with mock.patch.object(owner_settlement.owner, 'enqueue') as enqueue:
             with self.assertRaises(instance.InstanceRefusal):
                 self.invoke('settle-attempt', ['--phase', 'implementation', '--attempt', 'attempt-a',
-                    '--operation', 'settle'], selector='bad.json')
+                    '--request-id', 'settle'], selector='bad.json')
         enqueue.assert_not_called()
 
     def test_changed_runtime_refuses_before_enqueue(self):
         Path(self.case.places['command']).write_text('changed runtime')
         with mock.patch.object(owner_phase_start.owner, 'enqueue') as enqueue:
             with self.assertRaisesRegex(instance.InstanceRefusal, 'not the one'):
-                self.invoke('start-phase', ['--phase', 'implementation', '--operation', 'start'])
+                self.invoke('start-phase', ['--phase', 'implementation', '--request-id', 'start'])
         enqueue.assert_not_called()

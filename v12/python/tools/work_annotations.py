@@ -36,7 +36,7 @@ def _derived(operation_id, suffix):
         raise Refusal(
             f"this command derives the operation identity {held!r} for its "
             f"{suffix} act, and a durable identity is at most "
-            f"{MAX_OPERATION_ID} characters; supply a shorter --operation-id")
+            f"{MAX_OPERATION_ID} characters; supply a shorter --request-id")
     return held
 
 
@@ -61,9 +61,7 @@ def main(argv=None, *, stream=None, prog=None, verb=None):
         one.add_argument("--work", required=True,
                          help="the compact Work ID (W1846) or the full canonical identity")
         if acting:
-            one.add_argument("--operation-id", required=True,
-                             help="retained UUIDv4 operation identity; an exact "
-                                  "retry replays, changed operands collide")
+            command_errors.request_id(one, dest="operation_id", required=True)
 
     if admin:
         upgrade = verbs.add_parser("upgrade-display-ids", help="assign stable three-character references to the existing backlog")

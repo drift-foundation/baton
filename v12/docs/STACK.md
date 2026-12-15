@@ -42,6 +42,18 @@ an unadmitted replacement is withdrawn with `job withdraw-replacement J --expect
 Instance lifecycle is `instance start|stop|publish|repository|upgrade-runtime|bootstrap`
 and the admission drain is `scheduler drain|resume|drain-status` (01L S6e);
 deployed justfiles are rewritten for the runtime each upgrade or deploy installs.
+
+**One retry identity: `--request-id` (035; owner RULINGS 2026-12-13).** Every
+owner and operator command that changes something takes `--request-id ID`: a
+fresh UUID you generate; the same id with the same arguments replays the
+original result; the same id with different arguments refuses. The former
+spellings `--operation`, `--operation-id` and `--request` are not aliases: each
+refuses, naming `--request-id` (`run thread answer --request` still names the
+phase request being answered, which is not a retry identity). The receipt a
+command prints names your id `request_id`. Stored receipts and identities are
+unchanged; this is spelling only. A runtime's `identity` reports
+`cli_spelling: 3` once it takes `--request-id`; deploys and upgrades speak each
+runtime's own spelling, so a drain sent to an older runtime keeps its operand.
 Job archive/restore as described there is likewise target behavior until its
 slice ships; this page documents the commands installed today.
 
@@ -76,7 +88,7 @@ baton-v12-stack job create --help
 ```
 
 `run start-phase --help` shows both ordinary owner Start (selected by
-`--operation`, with `--body`, `--candidate`, `--evidence`, `--provider` and
+`--request-id`, with `--body`, `--candidate`, `--evidence`, `--provider` and
 `--verification`) and the research-container form. `job create --help`
 shows ordinary creation and `--mode manual`; help with either selector gives
 the same complete forms. No store, instance or running service is needed for help.
@@ -1130,12 +1142,12 @@ UUID=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["authority
        /srv/baton-v12/authority-identity.json)
 A="--authority-store /srv/baton-v12/db/authority.sqlite3 --authority-uuid $UUID"
 
-# add or remove labels. --label is repeatable; --operation-id makes the
+# add or remove labels. --label is repeatable; --request-id makes the
 # request replayable, and reusing it for a different request is refused.
 "$S" job label   19b4f145-W1 $A --participant baton.slaw \
-                          --operation-id labels-1 --label v12 --label release-foo
+                          --request-id labels-1 --label v12 --label release-foo
 "$S" job unlabel 19b4f145-W1 $A --participant baton.slaw \
-                          --operation-id labels-2 --label release-foo
+                          --request-id labels-2 --label release-foo
 
 # read one Job's live set and the journal that produced it
 "$S" job labels 19b4f145-W1 $A
@@ -1152,14 +1164,14 @@ The instance-selected owner commands use the existing Authority prerequisite API
 ```sh
 "$S" job prerequisites 00P --instance /srv/baton-v12/instance.json
 "$S" job prerequisite add 00P --instance /srv/baton-v12/instance.json \
-    --requires 00R --operation-id "$ADD_UUID"
+    --requires 00R --request-id "$ADD_UUID"
 "$S" job prerequisite remove 00P --instance /srv/baton-v12/instance.json \
-    --edge "$EDGE_UUID" --operation-id "$REMOVE_UUID"   # 00P: the edge's dependent Job
+    --edge "$EDGE_UUID" --request-id "$REMOVE_UUID"   # 00P: the edge's dependent Job
 ```
 
 Use your installed instance selector path. Generate and retain a UUIDv4 for each
 mutation before dispatch (`python3 -c 'import uuid; print(uuid.uuid4())'`).
-`--request` remains an alias for `--operation-id`. Exact retries return the
+`--request-id` is the retry identity (the former `--request` and `--operation-id` refuse). Exact retries return the
 committed receipt; changed operands under that identity refuse. Mutations
 require installed owner authentication. Cycles, unknown Jobs and unknown edges
 return the Authority's refusal. Additions follow the existing parked-Job rule;
@@ -1185,12 +1197,12 @@ instance-selected verbs (`--instance`, installed owner authentication for
 mutations; no verb here nominates or schedules anything):
 
 ```sh
-"$S" job thread open 0AB --instance I --thread main --operation-id "$(uuidgen)"
+"$S" job thread open 0AB --instance I --thread main --request-id "$(uuidgen)"
 "$S" job thread post 0AB --instance I --thread main --body "scope question" \
-                      --operation-id "$(uuidgen)"
+                      --request-id "$(uuidgen)"
 "$S" job discussion  0AB --instance I            # read-only, ordered posts
-"$S" job tag         0AB --instance I --tag release=2026.12 --operation-id "$(uuidgen)"
-"$S" job untag       0AB --instance I --tag release --operation-id "$(uuidgen)"
+"$S" job tag         0AB --instance I --tag release=2026.12 --request-id "$(uuidgen)"
+"$S" job untag       0AB --instance I --tag release --request-id "$(uuidgen)"
 "$S" job tags        0AB --instance I            # read-only, current set
 ```
 
@@ -1217,7 +1229,7 @@ execution, completion and archive, without being copied or reattached.
   binding. The act needs the `manage-work-labels` capability **in the Job's
   own scope**; holding the Job, handling its route or being its claimant
   authorizes nothing.
-- `--operation-id` is the operator's one handle on the whole request. An exact
+- `--request-id` is the operator's one handle on the whole request. An exact
   retry replays and prints the same bytes — after an intervening change or a
   revoked grant too, because the answer is the committed result of the
   request's own acts: its `labels` member is the set the request's last act
@@ -1609,7 +1621,7 @@ hold verification for investigation rather than reporting success.
 
 On success, admissions remain drained. The report prints the observed epoch and
 an actionable `scheduler resume --instance ... --epoch ...
---operation-id OWNER-NEW-ID` command. The owner selects a fresh operation ID and
+--request-id OWNER-NEW-ID` command. The owner selects a fresh operation ID and
 resumes explicitly. The lower-level `instance upgrade-runtime` and store conversion
 commands remain available for diagnosis and separately selected maintenance.
 
@@ -1647,7 +1659,7 @@ share one name and one digest.
 
 **Remove.** Drop the worker from the copy of `install-inputs.json` and raise
 `pool_generation`. To stop new Runs reaching it first, `pool close-worker
-<worker-id> --instance … --operation-id … --reason …`. W02X: only LIVE Runs
+<worker-id> --instance … --request-id … --reason …`. W02X: only LIVE Runs
 pin a worker. A Run that is done, closed or declined (as its Run store records
 it) keeps its binding and history, still naming the removed worker as its
 `source_worker_id`, and status, the viewer and archive/restore still render it;
@@ -1707,8 +1719,8 @@ Select the digest from the answered exchange and the full commit from the retain
 
 Use the installed manager's thread commands with the same `--instance` and `--job` as a thread read.
 
-    run thread ruling RUN --instance INSTANCE --operation KEY --body 'Full rule'
-    run thread ruling RUN --instance INSTANCE --operation NEW_KEY --supersedes MESSAGE_ID --body 'Full replacement rule'
+    run thread ruling RUN --instance INSTANCE --request-id KEY --body 'Full rule'
+    run thread ruling RUN --instance INSTANCE --request-id NEW_KEY --supersedes MESSAGE_ID --body 'Full replacement rule'
     run thread answer RUN --instance INSTANCE --request REQUEST --phase STAGE --checkpoint CHECKPOINT --standing --body 'Decision and standing rule'
 
 Repeat `--supersedes` for multiple earlier rulings. The thread read lists their message IDs, text and current status under `rulings`. A standalone ruling has no scheduling effect. A plain targeted answer retains its original scope. Use the same operation key and operands to retry a standalone ruling.
@@ -1750,8 +1762,8 @@ To retry a failed review, first settle its exact stopped execution, then explici
 start the review again on the same Run:
 
 ```sh
-baton-v12-stack run settle-attempt RUN --instance /absolute/instance.json --phase review --attempt ATTEMPT --operation settle-review-1
-baton-v12-stack run start-phase RUN --instance /absolute/instance.json --phase review --operation retry-review-1
+baton-v12-stack run settle-attempt RUN --instance /absolute/instance.json --phase review --attempt ATTEMPT --request-id settle-review-1
+baton-v12-stack run start-phase RUN --instance /absolute/instance.json --phase review --request-id retry-review-1
 ```
 
 Settlement requires an exited or absent exact runtime; it does not stop a running

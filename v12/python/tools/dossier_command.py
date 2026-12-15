@@ -1139,7 +1139,7 @@ def _record_verbs(verbs, store_operands):
     store_operands(bind)
     bind.add_argument("--work", required=True)
     bind.add_argument("--locator", required=True)
-    bind.add_argument("--operation-id", required=True)
+    command_errors.request_id(bind, dest="operation_id", required=True)
 
     read = verbs.add_parser("read", help="resolve a Work or a locator")
     store_operands(read)
@@ -1151,7 +1151,7 @@ def _record_verbs(verbs, store_operands):
     cite.add_argument("--work", required=True)
     cite.add_argument("--root", required=True)
     cite.add_argument("--reference", required=True)
-    cite.add_argument("--operation-id", required=True)
+    command_errors.request_id(cite, dest="operation_id", required=True)
 
     verify = verbs.add_parser("verify", help="resolve every citation")
     store_operands(verify)

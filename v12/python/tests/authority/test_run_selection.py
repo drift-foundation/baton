@@ -68,6 +68,25 @@ class RunSelection(unittest.TestCase):
             self.assertEqual(reopened.job_runs(work)['first_selection'], receipt)
             self.assertEqual(reopened.work_selection(work)['selection'], receipt)
 
+    def test_02I_activation_records_the_entry_the_conversion_derives(self):
+        """01L S8: a live store and a converted one keep one history. Activation
+        marks the first entry `activated`, which is what `original_entry` (the
+        conversion's and the history-less read's derivation) makes of the same receipts."""
+        from baton_v12.authority import run_selection
+        receipt, _ = reserve(self.authority, self.owner, self.capture)
+        work = receipt['work_id']
+        self.assertEqual(self.authority.job_runs(work)['history'][0]['disposition'], 'reserved')
+        activation = self.authority.activate_work_job(self.owner, receipt)
+        live = self.authority.job_runs(work)['history']
+        self.assertEqual([row['disposition'] for row in live], ['activated'])
+        with sqlite3.connect(self.path) as db:
+            db.row_factory = sqlite3.Row
+            derived = run_selection.original_entry(db, work)
+            stored = dict(db.execute('SELECT * FROM work_run_history WHERE work_id=?', (work,)).fetchone())
+        self.assertEqual(stored, derived)
+        self.assertEqual(self.authority.activate_work_job(self.owner, receipt), activation)
+        self.assertEqual(self.authority.job_runs(work)['history'], live)
+
     def test_original_start_replays_after_later_selection_without_reinterpretation(self):
         receipt, operands = reserve(self.authority, self.owner, self.capture)
         self.authority.activate_work_job(self.owner, receipt)

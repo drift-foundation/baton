@@ -247,7 +247,7 @@ raise SystemExit(job_manager.main(sys.argv[1:]))
     def test_case_4_stopped_fresh_clients_default_cli_and_library(self):
         held, _ = self.escalation()
         places = self.install_stopped()
-        noted = self.client(places, ['note', '--operation', 'offline-note', '--body', 'retain candidate'])
+        noted = self.client(places, ['note', '--request-id', 'offline-note', '--body', 'retain candidate'])
         self.assertEqual(noted['requests'][0]['state'], 'open')
         decided = self.client(places, ['answer', '--request', held['message']['message_id'], '--phase', 'job-a/implementation',
                                      '--checkpoint', held['checkpoint_id'], '--body', ANSWER])
@@ -263,7 +263,7 @@ raise SystemExit(job_manager.main(sys.argv[1:]))
         held, _ = self.escalation()
         places = self.install_stopped()
         def publish(key):
-            return self.client(places, ['ruling', '--operation', key, '--body', key])['rulings'][-1]['message_id']
+            return self.client(places, ['ruling', '--request-id', key, '--body', key])['rulings'][-1]['message_id']
         one = publish('one')
         two = publish('two')
         args = ['answer', '--standing', '--request', held['message']['message_id'], '--phase', 'job-a/implementation',

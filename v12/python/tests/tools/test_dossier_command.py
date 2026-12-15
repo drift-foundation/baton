@@ -79,7 +79,7 @@ class CommandCase(unittest.TestCase):
     def bind(self, locator=LOCATOR, operation_id="op-bind"):
         code, out, err = self.record("bind", *self.base(), "--work", self.work,
                                      "--locator", locator,
-                                     "--operation-id", operation_id)
+                                     "--request-id", operation_id)
         self.assertEqual(code, 0, err)
         return self.said(out)
 
@@ -87,7 +87,7 @@ class CommandCase(unittest.TestCase):
         code, out, err = self.record("cite", *self.base(), "--work", self.work,
                                      "--root", self.repo,
                                      "--reference", reference,
-                                     "--operation-id", operation_id)
+                                     "--request-id", operation_id)
         return code, out, err
 
 
@@ -149,7 +149,7 @@ class ItBindsAndReadsThroughTheCommand(CommandCase):
         code, _out, err = self.record(
             "bind", *self.base(), "--work", self.work,
             "--locator", "operator-quickstart-0b1c2d3e",
-            "--operation-id", "op-bind-2")
+            "--request-id", "op-bind-2")
         self.assertEqual(code, 2)
         self.assertIn("refused:", err)
         self.assertIn("keeps one address", err)
@@ -157,7 +157,7 @@ class ItBindsAndReadsThroughTheCommand(CommandCase):
     def test_a_MALFORMED_locator_refuses_through_the_command_too(self):
         code, _out, err = self.record(
             "bind", *self.base(), "--work", self.work,
-            "--locator", "nested/record-7f3a91c2", "--operation-id", "op-x")
+            "--locator", "nested/record-7f3a91c2", "--request-id", "op-x")
         self.assertEqual(code, 2)
         self.assertIn("ONE FLAT SEGMENT", err)
 

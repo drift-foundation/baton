@@ -1139,7 +1139,7 @@ def _unknown(why):
     return {"known": False, "value": None, "why": why}
 
 
-def _known(value, source):
+def _known(value, source, *, bound=FIELD_BOUND):
     """One established leaf, and THE BOUND IS APPLIED WHERE THE LEAF IS EMITTED.
 
     `FIELD_BOUND` is declared above as the backstop for "every emitted string
@@ -1149,7 +1149,8 @@ def _known(value, source):
     document eight times over the bound -- the walking case could not catch it
     because it walks a document built from this manager's own short
     identities. So the backstop is applied here, at the one place a known leaf
-    is built, rather than restated at each member.
+    is built, rather than restated at each member. The raw-log observation
+    explicitly selects a larger bound for its complete manager-owned command.
 
     AN UNBOUNDED IDENTITY IS NOT A KNOWN IDENTITY, so it becomes an UNKNOWN
     WITH A REASON in the vocabulary this file already has. That answer and not
@@ -1164,10 +1165,10 @@ def _known(value, source):
     * THE REASON CARRIES NO VALUE, only its length, so an over-long field is
       not the one door a secret rides out of.
     """
-    if isinstance(value, str) and len(value) > FIELD_BOUND:
+    if isinstance(value, str) and len(value) > bound:
         return _unknown(
             f"this attempt records a {len(value)}-character value for a "
-            f"member bounded at {FIELD_BOUND}; an identity that long is not "
+            f"member bounded at {bound}; an identity that long is not "
             f"one this manager can own, and it is reported unknown rather "
             f"than shortened into a different identity")
     return {"known": True, "value": value, "source": source}
@@ -1785,7 +1786,9 @@ def _worker_declaration(store, attempt_id):
                       _unknown("this manager stamped no instant on the "
                                "freeze of this result")),
     }
-    answer["raw_logs"] = _known(raw_logs_of(store, attempt_id), "attempt log storage observation")
+    # The diagnostic includes a shell-quoted manager-owned absolute path.
+    # Preserve the complete command; the ordinary identity-field bound is too small.
+    answer["raw_logs"] = _known(raw_logs_of(store, attempt_id), "attempt log storage observation", bound=16384)
     answer["review_report"] = review_report_of(store, attempt_id)
     document, why = _retained_declaration(store, attempt_id, frozen)
     if document is None and answer["review_report"]["known"]:
@@ -1819,10 +1822,13 @@ def retained_cause_of(store, attempt_id):
 def raw_logs_of(store, attempt_id):
     """Observe the persisted provider selection's log room, never recreate it."""
     from . import model_attribution, attempt_logs
+    import shlex
+    command = ""
     try:
         selected = model_attribution.selection_of(store, attempt_id)
         if not selected or not selected.get("logs_root"):
             return "raw logs availability unknown: no retained log delivery locator"
+        command = "; inspect: " + shlex.join(["baton-v12-stack", "attempt", "logs", "--logs", selected["logs_root"], "--attempt", attempt_id, "locators"])
         found = attempt_logs.locators(attempt_logs.AttemptLogs(root=selected["logs_root"], attempt_id=attempt_id))
         unavailable = [one for one in found["streams"] if one["state"] in ("absent", "inaccessible", "failed", "corrupt")]
         native = found["native"]
@@ -1839,11 +1845,47 @@ def raw_logs_of(store, attempt_id):
                 error = next((name for name in errors if name in one.get("why", "")), None)
                 if error:
                     reason += ": " + error
-            return ("raw logs unavailable or incomplete: " + one["stream"] + ": " + one["state"] + " (" + reason + ")"
-                    + (f"; {len(unavailable) - 1} other unavailable streams; use logs locators" if len(unavailable) > 1 else ""))
-        return "raw logs readable in retained attempt storage (capture completeness remains per stream)"
+            available = [one for one in found["streams"] if one["state"] not in ("absent", "inaccessible", "failed", "corrupt")]
+            summary = "raw logs partly readable" if available else "raw logs unavailable"
+            if available:
+                summary += ": " + ", ".join(one["stream"] + ": " + one["state"] for one in available)
+            summary += "; " + one["stream"] + ": " + one["state"] + " (" + reason + ")"
+            summary += "".join("; " + entry["stream"] + ": " + entry["state"] for entry in unavailable[1:])
+            return summary + command
+        return "raw logs readable in retained attempt storage (capture completeness remains per stream)" + command
     except (OSError, ValueError, KeyError, TypeError, ContractRefusal):
-        return "raw logs unavailable: retained log delivery could not be read"
+        return "raw logs unavailable: retained log delivery could not be read" + command
+
+
+def log_files_of(store, attempt_id):
+    """Publish manager-owned paths and closed states, never stream contents.
+
+    This observation is independent of a worker declaration: running and
+    successful attempts need the same locators as failed ones. File presence
+    comes from the no-follow log owner, not from a constructed filename.
+    """
+    from . import model_attribution, attempt_logs
+    import shlex
+    source = "attempt log storage observation"
+    try:
+        selected = model_attribution.selection_of(store, attempt_id)
+        root = selected.get("logs_root") if selected else None
+        if not root or not os.path.isabs(root):
+            return {"root": _unknown("no retained absolute log delivery locator"), "streams": []}
+        delivery = attempt_logs.AttemptLogs(root=root, attempt_id=attempt_id)
+        found = attempt_logs.locators(delivery)
+        command = ["baton-v12-stack", "attempt", "logs", "--logs", root, "--attempt", attempt_id]
+        streams = []
+        for one in found["streams"]:
+            present = one.get("file") == "present"
+            streams.append({"stream": _known(one["stream"], source),
+                            "state": _known(one["state"], source),
+                            "path": (_known(one["place"], source, bound=16384) if present else _unknown(one["state"])),
+                            "follow": (_known(shlex.join(command + ["follow", "--stream", one["stream"]]), source, bound=32768)
+                                       if present else _unknown(one["state"]))})
+        return {"root": _known(root, source, bound=16384), "streams": streams}
+    except (OSError, ValueError, KeyError, TypeError, ContractRefusal):
+        return {"root": _unknown("retained log delivery could not be inspected"), "streams": []}
 
 
 def worker_fault_of(store, attempt_id):
@@ -2015,6 +2057,7 @@ def _attempt_failure_cause_of(store, attempt_id):
         # the choice is written down rather than left to be inferred.
         "worker_declaration": _worker_declaration(store, attempt_id),
         "worker_fault": worker_fault_of(store, attempt_id),
+        "log_files": log_files_of(store, attempt_id),
         # EVERY LEAF BELOW IS A WRAPPED SCALAR, which is what makes one shape
         # possible on all three sides. The owners' DOCUMENTS are deliberately
         # not forwarded: a status member that carried somebody else's whole

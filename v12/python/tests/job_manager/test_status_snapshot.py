@@ -216,7 +216,7 @@ class Snapshot(fixtures.JobManagerCase):
         actor = dict(authority_uuid=fixtures.UUID, principal='owner', participant='owner')
         import re
         rerun = ('check it with `baton-v12-stack status --instance INSTANCE`, then rerun `baton-v12-stack manager '
-                 + ('archive' if archived else 'restore') + '-work --instance INSTANCE --job 0W1 --operation NEW_UUID` with a new operation')
+                 + ('archive' if archived else 'restore') + '-work --instance INSTANCE --job 0W1 --request-id NEW_UUID` with a new operation')
         with mock.patch.object(projection, 'status', side_effect=raced), self.assertRaisesRegex(ContractRefusal, 'changed while it was being archived.*' + re.escape(rerun)):
             job_archive.change(self.jobs, work, display='0W1', archived=archived, operation_id='race', actor=actor, operations=self.reads)
         self.assertIsNone(self.jobs.operation_record('race'))
@@ -492,9 +492,9 @@ class SharedJobProjection(TestCase):
         self.assertIn('(Job open; its Run ' + acting + ' was cancelled)', str(refused.exception))
         self.assertIn('`baton-v12-stack job replace-run 03Q --instance INSTANCE --expect-run ' + acting
                       + ' --request-id NEW_UUID --reason TEXT`', str(refused.exception))
-        self.assertIn('`baton-v12-stack job close 03Q --instance INSTANCE --participant OWNER --operation-id NEW_UUID '
+        self.assertIn('`baton-v12-stack job close 03Q --instance INSTANCE --participant OWNER --request-id NEW_UUID '
                       '--outcome cancelled --rationale TEXT`, then rerun `baton-v12-stack manager archive-work --instance INSTANCE '
-                      '--job 03Q --operation NEW_UUID`', str(refused.exception))
+                      '--job 03Q --request-id NEW_UUID`', str(refused.exception))
 
 
 class RecoveryEvidenceReads(TestCase):

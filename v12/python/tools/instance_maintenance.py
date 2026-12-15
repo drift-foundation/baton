@@ -465,8 +465,9 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
                 _require(_ids(paths) == record["identities"], "Job/Work/Run identity sets or counts changed; investigate concurrent creation before retrying upgrade")
                 drain = json.loads(command(installed["command"], spoken(installed, ["manager", "drain-status", *common])))
                 _require(drain["drain"]["open"] is not None, "admissions were resumed during upgrade; run "
-                         + shlex.join([installed["command"], *spoken(installed, ["manager", "drain-admissions", *common])])
-                         + " --operation-id NEW-ID --reason REASON before retrying")
+                         + shlex.join([installed["command"], *spoken(installed, ["manager", "drain-admissions", *common,
+                                                                                 "--operation-id", "NEW-ID", "--reason", "REASON"])])
+                         + " before retrying")
                 record["identity"] = installed["identity"]
                 advance("complete")
                 print("upgrade complete; identity " + json.dumps(installed["identity"], sort_keys=True) + "; admissions remain drained", file=stream)

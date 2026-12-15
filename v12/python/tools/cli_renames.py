@@ -145,7 +145,7 @@ _JOB = tuple(Rename(old, new, purpose, handler, extra, slot, "--work" if slot el
            "tools.job_command:close", (), "pin", "--work",
            (("--authority-store", None), ("--authority-uuid", None), ("+", ("--instance", "<instance.json>")))),
     Rename(("manager", "close-job"), ("job", "close"), None, "tools.job_command:close", (), "pin", "--job",
-           (("--comment", "--rationale"), ("--operation", "--operation-id"),
+           (("--comment", "--rationale"), ("--operation", "--request-id"),
             ("+", ("--participant", "<owner-participant>", "--outcome", "<outcome>")))),
     Rename(("manager", "create"), ("job", "create"),
            "Create a Job and schedule its first Run from a template (--schedule; --mode manual for a MANUAL Run).",
@@ -184,7 +184,7 @@ _RUN = (
     _run_row(("manager", "add-phase"), ("run", "add-phase"), "Add a phase to a MANUAL research container Run.",
              "tools.manual_job:main", ("add-phase",)),
     _run_row(("manager", "start-phase"), ("run", "start-phase"),
-             "Start a phase: ordinary owner Start (--operation) or a research-container phase.",
+             "Start a phase: ordinary owner Start (--request-id) or a research-container phase.",
              "tools.job_manager:main", ("start-phase",)),
     _run_row(("manager", "finish-phase"), ("run", "finish-phase"), "Record a MANUAL research container phase outcome.",
              "tools.manual_job:main", ("finish-phase",)),
@@ -307,13 +307,53 @@ HELD = ()
 # (`cli_spelling`). A runtime that does not say is older than 01L S6e and
 # still serves the lifecycle and drain verbs under their old names. Every
 # other renamed verb is not used across versions.
-SPELLING = 2
+SPELLING = 3
+# 035: spelling 3 also takes the one idempotency operand `--request-id`; a
+# spelling-2 runtime (01L S6e) serves the new verbs with the former operands.
+VERBS_SPELLING = 2
 
 
-def speaks_new(identity):
-    """True when the runtime that answered `identity` serves 01L S6e names."""
+def speaks_new(identity, at=VERBS_SPELLING):
+    """True when the runtime that answered `identity` serves 01L S6e names
+    (`at` 3: and `--request-id`)."""
     held = (identity or {}).get("cli_spelling")
-    return type(held) is int and held >= SPELLING
+    return type(held) is int and held >= at
+
+
+# THE FORMER IDEMPOTENCY OPERANDS (035). Every owner and operator command
+# takes `--request-id`; `run thread answer --request` names the phase request
+# being answered, not a retry identity, so it is kept there.
+_FORMER_REQUEST = ("--operation", "--operation-id", "--request")
+_KEEPS_REQUEST = (("run", "thread"),)
+
+
+def former_request(argv):
+    """The refusal for a former idempotency operand on an installed line, or None.
+
+    Checked by the router before any instance is read, so the answer is the
+    same with or without a running stack."""
+    for before, after in zip(argv, request_spelling(argv)):
+        if before != after:
+            flag, _, value = before.partition("=")
+            if not value:
+                at = argv.index(before) + 1
+                value = argv[at] if at < len(argv) else "ID"
+            return ("renamed: `" + flag + "` is now `--request-id`; use `--request-id " + value + "` ("
+                    + "a fresh UUID you generate; the same id with the same arguments replays the original result; "
+                    "the same id with different arguments refuses)")
+    return None
+
+
+def request_spelling(argv):
+    """`argv` with every former idempotency operand spelled `--request-id`."""
+    keep = tuple(argv[:2]) in _KEEPS_REQUEST or tuple(argv[1:3]) in _KEEPS_REQUEST
+    out = []
+    for word in argv:
+        flag, eq, value = word.partition("=")
+        if flag in _FORMER_REQUEST and not (keep and flag == "--request"):
+            word = "--request-id" + eq + value
+        out.append(word)
+    return out
 
 
 def spoken_by(identity, argv):
@@ -325,7 +365,8 @@ def spoken_by(identity, argv):
     if not speaks_new(identity):
         return argv
     found = match(argv)
-    return list(found[1]) if found else argv
+    argv = list(found[1]) if found else argv
+    return request_spelling(argv) if speaks_new(identity, SPELLING) else argv
 
 
 NOUN_HELP = {
@@ -461,10 +502,10 @@ def _jobless_run(rest, run):
 def run_close_spelling(rest, run):
     """`run close R` with the old close-job operands it keeps."""
     kept = []
-    for flag in ("--instance", "--comment", "--operation"):
+    for flag, said in (("--instance", "--instance"), ("--comment", "--comment"), ("--operation", "--request-id"), ("--request-id", "--request-id")):
         value, _ = _take(rest, flag)
         if value is not None:
-            kept += [flag, value]
+            kept += [said, value]
     return spelled(["run", "close", run, *kept])
 
 
@@ -475,7 +516,7 @@ def _close_job_refusal(operands, run):
     job = _job_of_run(operands, run) if run else None
     comment, _ = _take(operands, "--comment")
     line = spelled(["job", "close", job or "<J>", "--instance", _take(operands, "--instance")[0] or "<instance.json>",
-                    "--participant", "<owner-participant>", "--operation-id", "<new-uuid>", "--outcome", "<outcome>",
+                    "--participant", "<owner-participant>", "--request-id", "<new-uuid>", "--outcome", "<outcome>",
                     "--rationale", comment or "<text>"])
     said = ("renamed: `manager close-job` is now `job close J`: a Run that a Job owns closes with its Job (its ended or "
             "owner-held Runs first, then the Job), with the operands below; use `" + line + "`")
@@ -550,7 +591,7 @@ def refusal(argv, moved_only=False):
             return ("renamed: `manager close-job` of a Run that belongs to no Job is now `run close R`; use `"
                     + run_close_spelling(operands, run) + "`")
         return _close_job_refusal(operands, run)
-    said = "renamed: `" + " ".join(row.old) + "` is now `" + " ".join(row.new) + _item(row) + "`; use `" + spelled(new) + "`"
+    said = "renamed: `" + " ".join(row.old) + "` is now `" + " ".join(row.new) + _item(row) + "`; use `" + spelled(request_spelling(new)) + "`"
     if row.flag in ("--job", "--prior-job") and any(word.startswith("<Job-of-Run-") for word in new):
         said += ("; J is the Job that owns that Run, which this refusal could not read: list Jobs with their Runs with `"
                  + spelled(["status", "--instance", "<instance.json>"]) + "`")

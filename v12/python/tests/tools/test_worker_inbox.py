@@ -232,7 +232,7 @@ class SameTurnInbox(composed_fixture.HandoffJobCase):
                     for action in ('note', 'ruling'):
                         output = io.StringIO()
                         self.assertEqual(job_manager.main(['thread', action, '--instance', places['instance'], '--job', 'job-a',
-                            '--operation', 'live-' + action, '--body', 'posted while running: ' + action],
+                            '--request-id', 'live-' + action, '--body', 'posted while running: ' + action],
                             clock=lambda: composed_fixture.fixtures.NOW, stream=output), 0)
                         posted.append(action)
                     # Normal serving tick publishes into the still-running

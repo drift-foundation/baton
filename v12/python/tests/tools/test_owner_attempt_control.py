@@ -60,7 +60,7 @@ class OwnerAttemptControlCase(design_fixture.DedicatedDesignCase):
     def settle(self, attempt, phase='design', operation='settle-00k'):
         return self.owner_cli(['settle-attempt', '--instance', self.places['instance'],
                                '--job', self.job_id, '--phase', phase,
-                               '--attempt', attempt, '--operation', operation])
+                               '--attempt', attempt, '--request-id', operation])
 
     # -- fixture plumbing ------------------------------------------------------
 
@@ -182,11 +182,11 @@ class OwnerInterruption(OwnerAttemptControlCase):
 
     def manual(self, operation):
         return self.owner_cli(['take-manual-control', '--instance', self.places['instance'],
-                               '--job', self.job_id, '--operation', operation])
+                               '--job', self.job_id, '--request-id', operation])
 
     def start_phase(self, phase, operation):
         return self.owner_cli(['start-phase', '--instance', self.places['instance'],
-                               '--job', self.job_id, '--phase', phase, '--operation', operation])
+                               '--job', self.job_id, '--phase', phase, '--request-id', operation])
 
     def test_stale_running_record_holds_on_ambiguity_and_settles_the_exact_container(self):
         from baton_v12.worker_manager import attempts
@@ -321,7 +321,7 @@ class DesignSettlement(OwnerAttemptControlCase):
         with self.assertRaisesRegex(ContractRefusal, 'faulted file exchange'):
             self.owner_cli(['settlement-preview', '--instance', self.places['instance'],
                             '--job', self.job_id, '--stage', self.job_id + '/design',
-                            '--episode', '1', '--operation-id', 'preview-00k'])
+                            '--episode', '1', '--request-id', 'preview-00k'])
         # A foreign attempt is refused by name; the reserved allocation is kept.
         with self.assertRaises(ContractRefusal):
             self.settle('attempt-of-another-line', operation='settle-foreign')
@@ -356,10 +356,10 @@ class DesignSettlement(OwnerAttemptControlCase):
         # Superseded closure: MANUAL control fences automatic continuation and
         # the owner dismisses the Job beside its recorded interruption.
         taken = self.owner_cli(['take-manual-control', '--instance', self.places['instance'],
-                                '--job', self.job_id, '--operation', 'manual-00k'])
+                                '--job', self.job_id, '--request-id', 'manual-00k'])
         self.assertEqual(taken['control_mode'], 'MANUAL')
         closure = self.owner_cli(['close-job', '--instance', self.places['instance'],
-                                  '--job', self.job_id, '--operation', 'close-00k',
+                                  '--job', self.job_id, '--request-id', 'close-00k',
                                   '--comment', 'Superseded: the design episode was interrupted and is retired.'])
         self.assertEqual(closure['job_id'], self.job_id)
         # A different eligible Job actually claims that same worker.
@@ -397,7 +397,7 @@ class DesignSettlement(OwnerAttemptControlCase):
         # MANUAL control first, then the owner kills the runtime mid-write:
         # no provider answer exists and none is fabricated.
         taken = self.owner_cli(['take-manual-control', '--instance', self.places['instance'],
-                                '--job', self.job_id, '--operation', 'manual-kill'])
+                                '--job', self.job_id, '--request-id', 'manual-kill'])
         self.assertIn(attempt, {one['attempt_id'] for one in taken['in_flight']})
         self.engine.stopped = True
         self.reconnected(held)
@@ -532,7 +532,7 @@ class EngineRuntimeLoss(OwnerAttemptControlCase):
         attempt = held.attempt_id
         # Settlement and Start refuse, and settlement names the supported recovery.
         self.refused(['settle-attempt', '--instance', self.places['instance'], '--job', self.job_id,
-                      '--phase', 'design', '--attempt', attempt, '--operation', 'settle-lost'],
+                      '--phase', 'design', '--attempt', attempt, '--request-id', 'settle-lost'],
                      'recovery-required.*run settlement-preview ' + self.job_id + ' --attempt ' + attempt)
         # The engine answers again: the exact container is exited.
         self.engine.stopped = True
@@ -570,7 +570,7 @@ class EngineRuntimeLoss(OwnerAttemptControlCase):
         receipt = self.settle(attempt, operation='settle-after-loss')
         self.assertEqual(receipt['attempt_id'], attempt)
         selected = self.owner_cli(['start-phase', '--instance', self.places['instance'],
-                                   '--job', self.job_id, '--phase', 'design', '--operation', 'retry-after-loss'])
+                                   '--job', self.job_id, '--phase', 'design', '--request-id', 'retry-after-loss'])
         self.assertEqual(episodes.live_of(held.job, self.job_id + '/design')['episode'], 2)
         self.assertNotEqual(selected['opened'][self.job_id + '/design']['attempt_id'], attempt)
 
@@ -642,7 +642,7 @@ class EngineRuntimeLoss(OwnerAttemptControlCase):
         self.assertEqual(self.engine.vectors, effects)
         self.assertEqual(self.settle(attempt, operation='settle-after-absent')['attempt_id'], attempt)
         self.owner_cli(['start-phase', '--instance', self.places['instance'],
-                        '--job', self.job_id, '--phase', 'design', '--operation', 'retry-after-absent'])
+                        '--job', self.job_id, '--phase', 'design', '--request-id', 'retry-after-absent'])
         self.assertEqual(episodes.live_of(held.job, self.job_id + '/design')['episode'], 2)
 
     def test_an_empty_listing_without_a_by_id_answer_is_not_absence(self):
