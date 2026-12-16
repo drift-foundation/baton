@@ -55,7 +55,7 @@ def backfill(connection):
         alias = aliases.get(work_id)
         chosen = alias if alias is not None and len(alias) == 3 else next(candidates, None)
         if chosen is None:
-            raise Refusal("three-character Work ID space exhausted; no IDs were reassigned")
+            raise Refusal("three-character Job ID space exhausted; no IDs were reassigned")
         connection.execute("INSERT INTO work_short_id (work_id, display_id) VALUES (?, ?)", (work_id, chosen))
 
 
@@ -69,7 +69,7 @@ def assign(core, work_id, at):
         taken.update(row["display_id"] for row in core._store.all("SELECT display_id FROM work_short_id"))
     chosen = next(_available(taken), None)
     if chosen is None:
-        raise Refusal("three-character Work ID space exhausted; no IDs were reassigned")
+        raise Refusal("three-character Job ID space exhausted; no IDs were reassigned")
     core._store.run("INSERT INTO work_display (work_id, display_id, at) VALUES (?, ?, ?)", work_id, chosen, at)
     if _short_table(core):
         core._store.run("INSERT INTO work_short_id (work_id, display_id) VALUES (?, ?)", work_id, chosen)
@@ -101,9 +101,9 @@ def resolve(core, reference):
         return reference
     if type(reference) is not str or not (_COMPACT.fullmatch(reference) or re.fullmatch(r"[A-Z0-9]{3}", reference)):
         raise Refusal(
-            f"a Work reference is {name_of(reference)}; it is either the full "
+            f"a Job reference is {name_of(reference)}; it is either the full "
             f"canonical <8 hex>-W<positive> identity or an assigned compact "
-            f"Work ID such as W1846")
+            f"Job ID such as W1846")
     if _short_table(core):
         row = core._store.get("SELECT work_id FROM work_short_id WHERE display_id=?", reference)
         if row is not None:
@@ -114,6 +114,6 @@ def resolve(core, reference):
         if row is not None:
             return row["work_id"]
     raise Refusal(
-        f"no Work carries the compact Work ID {name_of(reference)}; compact "
+        f"no Job carries the compact Job ID {name_of(reference)}; compact "
         f"IDs resolve by exact match against assignments this authority has "
-        f"made, and a Work from an earlier store keeps only its full identity")
+        f"made, and a Job from an earlier store keeps only its full identity")

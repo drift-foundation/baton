@@ -8,8 +8,8 @@ a synonym for a busy pool.
 | Display state | Meaning |
 | --- | --- |
 | WAITING | Eligible workers exist, but their effective capacity is reserved. No owner Start is needed. |
-| QUEUED | Admission is owed; no capacity-only wait has been established. The existing scheduling meaning is unchanged. |
-| DECISION | A named external action is needed. Detail includes the action and command; Owner Start also appears on the index line. |
+| QUEUED | Admission is owed and a worker that exists can take it: waiting only for a resource that can become available (owner ruling 2026-12-16, Job 05B). The existing scheduling meaning is unchanged. |
+| DECISION | A named external action is needed. Detail includes the action and command; Owner Start also appears on the index line. A ready phase that can never be admitted with its frozen inputs is a DECISION, never QUEUED (below). |
 | BLOCKED | A dependency or recorded hold requires action; not ordinary capacity contention. |
 | ADMITTED / PROGRESS | Recorded admission / execution evidence takes priority over waiting work. |
 | UNKNOWN | The available observations do not establish a more specific state. |
@@ -29,6 +29,24 @@ closed worker or recovery-required allocation is not proof of a capacity-only
 wait. Read observations authorize no dispatch; reservation still revalidates
 under its transaction. The scheduler's `queued` state and owed `admit` act are
 unchanged. Older exports without these facts retain their existing interpretation.
+
+Job 05B (owner ruling 2026-12-16): QUEUED means one thing, waiting for a
+resource that exists and can free up. A ready phase whose candidate set the
+scheduler's frozen filters leave empty can never be admitted as frozen, so the
+status read carries an optional `admission_impossible`
+(`{state: "DECISION", filter, stage_id, cause, fixes, message}`) from
+`scheduler.admission_impossible`, and the shared classifier makes it an owner
+DECISION. `filter` names what emptied the set: `profile` (no pool worker
+carries the frozen profile), `independence`, `nominated-provider`,
+`provider-diversity` (required diversity against the producer's provider),
+`answer-destination`, `bound-worker` (the Run's bound worker left the pool or
+was retired), `closed-workers` or `retired-workers`. Busy capacity, including a
+busy bound worker, stays WAITING. It is derived on read from the frozen stage
+and the active pool, so Runs stored before this build are classified with no
+migration. Detail shows the cause and the fix commands that exist on this
+build; the index reads `never admitted: <filter>`. The scheduler's own admit
+refusal says the same sentence. Creation and `job schedule` refuse the same
+shape before any effect (`creation_ports._admissible_review`).
 
 A MANUAL implementation that yielded a finding/clarification and has a matching
 reviewer answer can need a new owner Start even when its *old* attempt was allowed.

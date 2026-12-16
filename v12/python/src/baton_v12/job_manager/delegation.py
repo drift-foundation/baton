@@ -912,6 +912,11 @@ class ManagerOperations:
         from .run_progress import review_rounds
         return review_rounds(store, self.control, job_id, stages, gathered=gathered)
 
+    def superseded_attempts(self, store, job_id, stages):
+        """Job 055: why each superseded implementation attempt ended."""
+        from .run_progress import superseded_attempts
+        return superseded_attempts(store, self.control, job_id, stages)
+
     def canonical_operation(self, act, offer_id):
         return canonical_operation(act, offer_id)
 

@@ -189,11 +189,11 @@ class CapturedAnnotationsSurviveNomination(StableWorkIdCase):
             self.assertEqual(authority.work_display_id(receipt["work_id"]),
                              receipt["display_id"])
         said = self.annotate("tags", work="W99999999999", expected=2)
-        self.assertIn("no Work carries the compact Work ID", said)
+        self.assertIn("no Job carries the compact Job ID", said)
         missing = self.start_argv(work="W99999999999")
         from baton_v12.contracts import ContractRefusal
         from tools import job_manager
-        with self.assertRaisesRegex((Refusal, ContractRefusal), "no Work carries"):
+        with self.assertRaisesRegex((Refusal, ContractRefusal), "no Job carries"):
             job_manager.main(missing)
 
 

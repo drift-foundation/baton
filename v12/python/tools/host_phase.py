@@ -1,6 +1,6 @@
 """SCH-2h host phases: MANUAL Run work done on the host, outside every worker.
 
-  open-host-run      open a MANUAL host Run for an existing Work (no stages,
+  open-host-run      open a MANUAL host Run for an existing Job (no stages,
                      no dispatch window); with --phase, also start that phase
   add-host-phase     declare a planned host phase on a MANUAL Run
   start-host-phase   start a host phase (declare it too with --statement);
@@ -10,7 +10,7 @@
 
 A host phase may be added to a host Run, to an ordinary Run under manual
 control (`manager take-manual-control` first) and to an open MANUAL research
-container. `--thread NAME` links the Run's Work thread (for example `host`)
+container. `--thread NAME` links the Run's Job thread (for example `host`)
 through its latest post. Every act is one journalled Job Store operation:
 an exact retry replays its receipt and a conflicting one refuses.
 """
@@ -28,12 +28,12 @@ COMMANDS = ("open-host-run", "add-host-phase", "start-host-phase", "note-host-ph
 def _threads(authority, work_id, names, selector_path):
     """Link each named Work thread through its latest post; refuse a missing one with its fix."""
     if names and work_id is None:
-        raise ContractRefusal("refused", "precondition", "a MANUAL research container spans no single Work; rerun run start-host-phase without --thread")
+        raise ContractRefusal("refused", "precondition", "a MANUAL research container spans no single Job; rerun run start-host-phase without --thread")
     linked = []
     for name in names or ():
         seen = authority.work_discussion(work_id, name)
         if not seen["threads"]:
-            raise ContractRefusal("refused", "precondition", "Work " + work_id + " has no thread " + name
+            raise ContractRefusal("refused", "precondition", "Job " + work_id + " has no thread " + name
                                   + "; open it first: baton-v12-stack job thread open " + work_id + " --instance " + str(selector_path)
                                   + " --thread " + name + " --request-id <uuid>")
         linked.append(dict(work_id=work_id, thread=seen["threads"][0]["thread"],
@@ -61,7 +61,7 @@ def main(argv, *, clock=None, stream=None):
             sub.add_argument("--phase", required=True, help="host phase name, any word (implementation, review, research, ...)")
         if command in ("open-host-run", "add-host-phase", "start-host-phase"):
             sub.add_argument("--statement", required=command != "start-host-phase", help="what this Run or phase does")
-            sub.add_argument("--thread", action="append", default=[], help="link this Work thread (repeatable), e.g. host")
+            sub.add_argument("--thread", action="append", default=[], help="link this Job thread (repeatable), e.g. host")
         if command in ("start-host-phase", "add-host-phase"):
             command_errors.request_id(sub, dest="operation")
         if command == "note-host-phase":
@@ -87,7 +87,7 @@ def main(argv, *, clock=None, stream=None):
                 work_id = authority.resolve_work(args.work)
                 authority.project_work(work_id)
             except Exception as error:
-                raise ContractRefusal("refused", "precondition", "no such Work " + args.work + " (" + str(error)
+                raise ContractRefusal("refused", "precondition", "no such Job " + args.work + " (" + str(error)
                                       + "); list Jobs with `baton-v12-stack job list --instance " + str(args.instance) + "`") from error
             threads = _threads(authority, work_id, args.thread, args.instance)
             job_id = host_phases.run_id_for(args.operation)

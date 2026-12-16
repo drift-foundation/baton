@@ -394,8 +394,8 @@ class JobUuidColumn(Case):
         for columns in (60, 100, 160):
             lines = self.painted(session, columns=columns).lines
             for index, identity in enumerate(ids):
-                self.assertEqual(lines[3 + index][2:6], identity[:3] + " ")
-                self.assertTrue(lines[3 + index][6:].startswith(jobs[index]["display_name"]))
+                self.assertEqual(lines[5 + index][2:6], identity[:3] + " ")
+                self.assertTrue(lines[5 + index][6:].startswith(jobs[index]["display_name"]))
         for identity in ids:
             self.assertEqual(session.state.job_id, identity)
             session.key("open")
@@ -448,11 +448,11 @@ class RecordedNames(creation_tests.CreationCase, Case):
         lines = self.painted(session).lines
         for index, job_id in enumerate(ordered):
             headline = job_observation.index_status(next(job for job in doc["jobs"] if job["job_id"] == job_id), seen(doc, job_id))[0]
-            self.assertEqual(lines[3 + index][2:6], job_id[:3] + " ")
-            self.assertIn(name, lines[3 + index])
-            self.assertNotIn("(" + job_id[:8] + ")", lines[3 + index])
-            self.assertTrue(lines[3 + index].endswith(headline))
-            self.assertIn("Fixture project", lines[3 + index])
+            self.assertEqual(lines[5 + index][2:6], job_id[:3] + " ")
+            self.assertIn(name, lines[5 + index])
+            self.assertNotIn("(" + job_id[:8] + ")", lines[5 + index])
+            self.assertTrue(lines[5 + index].endswith(headline))
+            self.assertIn("Fixture project", lines[5 + index])
             self.assertNotIn(job_id, self.text(session))
 
         for index, job_id in enumerate(ordered):
@@ -467,7 +467,7 @@ class RecordedNames(creation_tests.CreationCase, Case):
         publish(doc)
         read(session)
         self.assertEqual(session.state.job_id, ordered[-1])
-        self.assertEqual(self.painted(session).selected, 3)
+        self.assertEqual(self.painted(session).selected, 5)  # beneath the 05D header and rule
         session.key("open")
         self.assertIn(ordered[-1][:8], self.painted(session).lines[0])
         read(session)
@@ -522,8 +522,8 @@ class TheList(Case):
         session = self.session(doc)
         read(session)
         listed = self.painted(session, columns=120).lines
-        self.assertIn(view["labelled_headline"], listed[3])
-        self.assertEqual(listed[4], "")
+        self.assertIn(view["labelled_headline"], listed[5])
+        self.assertEqual(listed[6], "")
         session.key("open")
         detail = self.painted(session, rows=30, columns=160).lines
         self.assertEqual(detail[0], "job-w385263-a1 | Binding unavailable   " + view["labelled_headline"])
@@ -2283,9 +2283,10 @@ class LayoutNomination(unittest.TestCase):
 
     def shown_rows(self, columns, rows=24):
         """The painted Work and Job rows, in the view's own order: body lines
-        that are not reason or Work-id continuations (content at column 4)."""
+        that are not reason or Work-id continuations (content at column 4),
+        beneath the pinned column header and its rule (05D)."""
         painted = self.session.frame(rows, columns)
-        body = painted.lines[3:rows - 1]
+        body = painted.lines[5:rows - 1]
         shown = [line for line in body
                  if line.strip() and not (line.startswith('    ') and line[4] != ' ')]
         return painted, shown
@@ -3535,6 +3536,79 @@ class JobRunWording(Case):
                         self.assertFalse(line.rstrip().endswith('  ' + word), line)
                         self.assertIn('%d need' % waiting, painted.lines[0])
 
+    def test_a_closed_job_row_shows_only_its_outcome_and_evidence(self):
+        """05A (owner ruling 2026-12-16): 03Q's shape -- closed satisfied-elsewhere
+        at a main commit, its old Run's accepted candidate declined -- reads
+        `SATISFIED · <commit>` in the row and the decline only in the detail;
+        an integrated Job shows the commit it was integrated at."""
+        commit, landed = 'ef0e36a49' + 'a' * 31, '2357e7c3' + 'b' * 32
+        candidate = dict(head_object='f2cbc535' + 'c' * 32, checkpoint_id='checkpoint-a')
+        actor = dict(participant='baton.slaw')
+
+        def declined(run_id):
+            job = dict(settled_run(run_id), integration_declined=dict(job_id=run_id, candidate=candidate, reason='superseded by a host fix',
+                                                                       recorded_by=actor, recorded_at=NOW))
+            job['stages'][0]['state'] = 'completed'
+            return job
+
+        def integrated(run_id):
+            job = dict(settled_run(run_id), integration=dict(job_id=run_id, candidate=candidate, recorded_by=actor, recorded_at=NOW,
+                                                              target=dict(repository='/r', reference='refs/heads/main', revision=landed)))
+            job['stages'][0]['state'] = 'completed'
+            return job
+
+        for name, outcome, shape, evidence, word in (('03Q', 'satisfied-elsewhere', declined, commit, 'SATISFIED'),
+                                                     ('integrated', 'satisfying', integrated, None, 'DONE')):
+            for columns in (60, 200):
+                with self.subTest(name=name, columns=columns):
+                    doc = self.doc(('run-1', NOW), outcome=outcome, shape=shape)
+                    if evidence:
+                        doc['works'][0]['delivery_evidence'] = dict(kind='main-commit', reference=evidence)
+                    session = self.session(doc)
+                    self.addCleanup(session.close)
+                    read(session)
+                    line = self.selected_line(session, columns=columns)
+                    self.assertTrue(line.rstrip().endswith('  ' + word + ' · ' + (evidence or landed)[:8]), line)
+                    self.assertNotIn('NOT INTEGRATED', line)
+                    session.key('open')
+                    detail = self.text(session, rows=40, columns=200)
+                    if name == '03Q':
+                        self.assertIn('NOT INTEGRATED', detail)
+                        self.assertIn('Owner declined to integrate accepted candidate ' + candidate['head_object'], detail)
+
+        # 05A review: a closed Job whose Run still owes an owner decision, or
+        # whose worker phase has an uncertain ending, keeps the Run's headline
+        # in the row; an accepted candidate's integration decision is moot.
+        def owes_recovery(run_id):
+            job = settled_run(run_id)
+            job['owner_decisions'] = [dict(kind='recovery', phase=run_id + '/implementation', state='held', failure_key='failure-1')]
+            job.pop('cancellation')
+            job['stages'][0]['state'] = 'exceptional'
+            return job
+
+        def uncertain(run_id):
+            job = settled_run(run_id)
+            job['stages'][0]['state'] = 'unknown'
+            return job
+
+        def ready(run_id):
+            job = settled_run(run_id)
+            job.pop('cancellation')
+            job['stages'][0]['state'] = 'completed'
+            return job
+
+        for name, shape, settled in (('recovery', owes_recovery, False), ('uncertain', uncertain, False), ('ready', ready, True)):
+            with self.subTest(name=name):
+                doc = self.doc(('run-1', NOW), outcome='satisfied-elsewhere', shape=shape)
+                doc['works'][0]['delivery_evidence'] = dict(kind='main-commit', reference=commit)
+                session = self.session(doc)
+                self.addCleanup(session.close)
+                read(session)
+                line = self.selected_line(session, columns=200).rstrip()
+                self.assertEqual(line.endswith('  SATISFIED · ' + commit[:8]), settled, line)
+                if not settled:
+                    self.assertIn('SATISFIED · ', line)
+
     def test_selection_and_search_follow_the_job_across_run_replacement(self):
         session = self.session(self.doc(('run-1', '2026-11-26T11:00:00.000Z')))
         self.addCleanup(session.close)
@@ -3564,3 +3638,92 @@ class JobRunWording(Case):
         # Refreshing the same snapshot keeps the selection where it is.
         read(session)
         self.assertEqual(session.state.job_id, 'run-2')
+
+
+class ColumnHeader(unittest.TestCase):
+    """05D (owner, 2026-12-16): a header line of short column titles and a
+    rule beneath it lead the Job index rows, aligned with the columns at every
+    width, pinned while the rows scroll; a dropped column drops its title. The
+    detail view's phase rows get the same. Meanings stay in `?` help."""
+
+    LONG = LayoutNomination.LONG
+    setUp = LayoutNomination.setUp
+    shown_rows = LayoutNomination.shown_rows
+
+    def test_the_header_and_rule_lead_the_rows_aligned_at_every_width(self):
+        view = self.session.view
+        for columns in (200, 120, 80, 60):
+            with self.subTest(columns=columns):
+                painted, shown = self.shown_rows(columns)
+                header, rule = painted.lines[3], painted.lines[4]
+                self.assertEqual(rule, '-' * columns)
+                self.assertLessEqual(len(header), columns)
+                self.assertTrue(header.startswith('  ID '), header)
+                self.assertEqual(len(shown), len(view.jobs), painted.lines)
+                for line, (job_id, seen, record) in zip(shown, view.jobs):
+                    # The titles sit over their columns: the name, the
+                    # `project | team` separator, P/A/R, M and the status.
+                    self.assertEqual(header[8], 'J', header)
+                    self.assertEqual(header.index(' | '), line.index(' | '), (header, line))
+                    status = job_observation.index_status(record, seen)[0]
+                    start = len(line) - len(status)
+                    self.assertEqual(header.index(' STATE') + 1, start, (header, line))
+                    self.assertEqual(header[start - 2], 'M', header)
+                    if seen.get('progress'):
+                        at = line.index(seen['progress'], line.index(' | '))
+                        self.assertTrue(header.startswith(('P/A/R', 'PAR'), at), (header, line))
+                # No explanation: the titles are short words, never sentences.
+                self.assertNotIn(':', header)
+                self.assertNotIn(';', header)
+        self.assertEqual(self.doc, self.original)
+
+    def test_narrow_titles_are_abbreviated_and_a_dropped_column_drops_its_title(self):
+        painted, _ = self.shown_rows(200)
+        self.assertIn('PROJECT', painted.lines[3])
+        self.assertIn('P/A/R', painted.lines[3])
+        painted, shown = self.shown_rows(60)
+        header = painted.lines[3]
+        sep = header.index(' | ')
+        project = len(header[:sep]) - len(header[:sep].rstrip('ABCDEFGHIJKLMNOPQRSTUVWXYZ'))
+        self.assertLess(project, len('PROJECT'), header)
+        self.assertEqual(sep, shown[0].index(' | '))
+        # With no Run on any row there is no progress cell, so no P/A/R title.
+        self.fed.next = dict(self.doc, jobs=[])
+        read(self.session)
+        self.assertFalse(any(seen.get('progress') for _, seen, _ in self.session.view.jobs))
+        painted, shown = self.shown_rows(120)
+        header = painted.lines[3]
+        self.assertNotIn('P/A/R', header)
+        self.assertNotIn('PAR', header)
+        # (The selection the reading no longer has keeps its ABSENT line.)
+        shown = [line for line in shown if not line.endswith(job_tui.ABSENT)]
+        self.assertEqual(len(shown), 3, painted.lines)
+        for line in shown:
+            self.assertEqual(header.index(' | '), line.index(' | '), (header, line))
+
+    def test_the_header_and_rule_stay_pinned_while_the_rows_scroll(self):
+        self.fed.next = dict(self.doc, jobs=[queued_job('scroll-%02d-0000-4000-8000-000000000000' % one) for one in range(30)])
+        read(self.session)
+        for _ in range(29):
+            self.session.key('down')
+        painted = self.session.frame(14, 100)
+        self.assertTrue(painted.lines[3].startswith('  ID '), painted.lines)
+        self.assertEqual(painted.lines[4], '-' * 100)
+        self.assertGreater(painted.selected, 5)
+        self.assertNotIn('scroll-00', painted.lines[5])
+        self.assertIn('scroll-', painted.lines[painted.selected])
+
+    def test_the_detail_phase_rows_have_their_titles_and_rule(self):
+        self.session.filter('proj-b')
+        while not isinstance(self.session.state.job_id, str):
+            self.session.key('down')
+        self.session.key('open')
+        lines = self.session.frame(40, 120).lines
+        at = next(index for index, line in enumerate(lines) if line.startswith('  PHASE '))
+        self.assertEqual(lines[at + 1], '-' * 120)
+        state = lines[at].index(' STATE') + 1
+        phases = [line for line in lines[at + 2:] if line[:2] in ('> ', '  ') and len(line) > state and line[2] != ' ']
+        self.assertTrue(phases, lines)
+        for line in phases:
+            self.assertEqual(line[state - 1], ' ', (lines[at], line))
+            self.assertNotEqual(line[state], ' ', (lines[at], line))

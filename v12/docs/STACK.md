@@ -124,7 +124,7 @@ creation and scheduling. `manager --help` includes owner
 control, settlement, recovery, integration and admission commands, and names
 the new spelling of every verb that moved. Retired
 `archive-job` and `restore-job` are identified as such and point to Job-wide
-`archive-work` and `restore-work`.
+`job archive J` and `job restore J`.
 
 A host-fixed Job (one whose only Runs are MANUAL host Runs) closes with one
 owner command, which finishes any open host phase as `superseded`, ends the
@@ -138,8 +138,40 @@ A closed Job then archives with one command, which also ends a host Run the
 Job still has open; only a Run with live worker stages blocks it:
 
 ```sh
-baton-v12-stack manager archive-work --instance <instance.json> --job <J> --request-id <new-uuid>
+baton-v12-stack job archive <J>
 ```
+
+The owner's usual command once a fix is committed on main is `job finish`,
+which takes only the Job ID (owner ruling 2026-12-16). It records the outcome
+main proves and archives the Job: an accepted Baton candidate found on the
+Job's source branch (also inside a batch commit) is recorded integrated; a host
+fix closes satisfied-elsewhere with the commit its host phase recorded, or the
+newest commit whose subject ends with a list naming the Job, e.g. `(057, 058)`;
+an already closed Job just archives. Main is looked for in the repository
+this instance recorded, else the Job's source mirror and each local-path
+`origin` behind it, all read only; `--repository <path>` names it instead and,
+once a finish succeeds, is remembered for the instance. Anything main cannot
+prove refuses and changes nothing, naming where it looked and the fix,
+`--repository <path>` or `--commit C`. When main names the Job
+but holds other bytes than the reviewed candidate (a host fix or an edited
+batch), the refusal names `job finish <J> --commit <C> --repository <R>`: the
+owner's named commit declines the candidate, closes the Job
+`satisfied-elsewhere` with that commit and archives it. The commands:
+
+```sh
+baton-v12-stack job finish <J>
+baton-v12-stack job finish <J> --commit <commit>
+baton-v12-stack job finish <J> --repository <path-to-the-repository-holding-main>
+```
+
+`job finish`, `job archive`, `job restore` and `job decisions` default the
+instance to the command's own installed instance, the participant to the
+installed owner binding, the request id to a new one (printed on stderr) and
+the rationale. Reruns answer `already ...` and exit 0. `job decisions J`
+names the owner act due on one Job and agrees with its status: a Run READY FOR
+INTEGRATION is `integration-due`. `job create` takes its control and Authority stores from its
+instance (the command's own by default); `--control` and `--authority` are
+optional, and a value naming another store refuses.
 
 Ask any installed command what it is, with nothing else available at all:
 

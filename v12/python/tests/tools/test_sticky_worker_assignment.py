@@ -1,6 +1,7 @@
 """SCH-3a deterministic admission, allocation and correction proofs. No live providers."""
 from tests.job_manager.fixtures import admitted_submit as admitted_document
 import copy
+import os
 import json
 import threading
 import time
@@ -187,6 +188,48 @@ class Admission(serving.ServingCase):
         self.assertEqual(len(submission.job_rows(store)), 1)
         denied = self.command('Mixed', 'Changed intent', *self.options(profiles))
         self.assertNotEqual(denied.code, 0)
+
+    def test_required_diversity_refuses_a_review_profile_of_the_implementers_provider(self):
+        """05B: the 04D pairing (a review profile running only the
+        implementer's provider, with diversity required) is refused before
+        any effect, naming every exit; a mixed selection is admitted."""
+        self.mixed_pool()
+        reviewers = {w['worker_id']: w['deployment']['profile_name'] for w in self.configuration()['workers'] if w['role'] == 'review'}
+        same = ['--implementation-worker', 'impl-a', '--review-profile', reviewers['review-b'], '--provider-diversity', 'required']
+        refused = self.command('Same provider', 'Review on the implementer provider', *same)
+        self.assertNotEqual(refused.code, 0)
+        for words in ("--provider-diversity required cannot be met", "implementation worker 'impl-a' runs codex",
+                      "runs codex", "change or drop --review-profile", "pool add-worker", "--role review",
+                      "--provider-diversity preferred", "nothing was created"):
+            self.assertIn(words, refused.err)
+        store, _ = self.rows()
+        self.assertEqual(len(submission.job_rows(store)), 0)
+        # The installed router (`baton-v12-stack job create ... --schedule`)
+        # prints the refusal as one `refused:` line, never a traceback.
+        import subprocess, sys
+        from tests.tools.test_creation_while_serving import PYTHON_ROOT
+        held = self.argv(task='Installed same provider', statement='Review on the implementer provider', project=self.creation_projects['impl-a'])
+        at = held.index('create')
+        # The installed router takes the user spellings (05A: `--run-id`, `--job-scope`).
+        user = {'--job-id': '--run-id', '--work-scope': '--job-scope'}
+        held = [user.get(one, one) for one in held]
+        installed = subprocess.run([sys.executable, '-B', '-m', 'tools.stack_command', 'job', 'create', *held[:at], *held[at + 1:], *same, '--schedule'],
+                                   cwd=str(PYTHON_ROOT), capture_output=True, text=True, timeout=120,
+                                   env=dict(os.environ, PYTHONPATH=os.pathsep.join(['src', '.']), PYTHONDONTWRITEBYTECODE='1'))
+        self.assertEqual(installed.returncode, 1, installed.stderr)
+        self.assertNotIn('Traceback', installed.stderr)
+        refusals = [line for line in installed.stderr.splitlines() if line.startswith('refused:')]
+        self.assertEqual(len(refusals), 1, installed.stderr)
+        self.assertTrue(refusals[0].startswith('refused: --provider-diversity required cannot be met'), installed.stderr)
+        self.assertEqual(installed.stdout, '')
+        self.installed_refusal = installed.stderr
+        mixed = ['--implementation-worker', 'impl-a', '--review-profile', reviewers['review-a'], '--review-profile', reviewers['review-b'],
+                 '--provider-diversity', 'required']
+        admitted = self.command('Mixed required', 'Review on another provider', *mixed)
+        self.assertEqual(admitted.code, 0, admitted.err)
+        preferred = self.command('Same preferred', 'Same provider is allowed when preferred',
+                                 '--implementation-worker', 'impl-a', '--review-profile', reviewers['review-b'], '--provider-diversity', 'preferred')
+        self.assertEqual(preferred.code, 0, preferred.err)
 
     def test_shared_subscription_allows_concurrent_distinct_workers(self):
         self.pool(two_codex=True)

@@ -704,7 +704,7 @@ class Core:
         _text(contract, "a contract")
         if type(phase) is not str or phase not in UNCLAIMED_PHASES:
             raise Refusal(
-                f"a Work is created unclaimed, so its phase is one of "
+                f"a Job is created unclaimed, so its phase is one of "
                 f"{', '.join(sorted(UNCLAIMED_PHASES))}; {name_of(phase)} is "
                 f"not reachable without a Handler")
         self._assert_phase_gate(phase, gate)
@@ -721,7 +721,7 @@ class Core:
         wanted = canonical_label_set(labels, what="the Work's labels")
         if len(wanted) > MAX_LABELS:
             raise Refusal(
-                f"a Work holds at most {MAX_LABELS} labels and this creation "
+                f"a Job holds at most {MAX_LABELS} labels and this creation "
                 f"names {len(wanted)}")
 
         # ONE INSTANT FOR ONE ATOMIC ACT. Review [P1]: the Work row, the
@@ -734,7 +734,7 @@ class Core:
         def body():
             if self._store.get("SELECT 1 AS ok FROM work WHERE work_id = ?",
                                work_id) is not None:
-                raise Refusal(f"Work {name_of(work_id)} already exists")
+                raise Refusal(f"Job {name_of(work_id)} already exists")
             self._store.run(
                 "INSERT INTO work (work_id, route, status, phase, gate, "
                 "contract, scope, created_at) "
@@ -876,7 +876,7 @@ class Core:
                     # better than a collision message about the Work itself.
                     return self._dossier_document(held)
                 raise Refusal(
-                    f"Work {name_of(work_id)} is already bound to dossier "
+                    f"Job {name_of(work_id)} is already bound to dossier "
                     f"{name_of(held['locator'])} and a canonical record keeps "
                     f"one address for its whole life; rebinding it would break "
                     f"every reference that cites the old one. Nothing was "
@@ -885,7 +885,7 @@ class Core:
                 "SELECT * FROM work_dossier WHERE locator = ?", locator)
             if taken is not None:
                 raise Refusal(
-                    f"dossier {name_of(locator)} is already bound to Work "
+                    f"dossier {name_of(locator)} is already bound to Job "
                     f"{name_of(taken['work_id'])}; in a flat record set no "
                     f"parent disambiguates two records with one name, so this "
                     f"is refused rather than resolved. Choose another "
@@ -963,7 +963,7 @@ class Core:
                     "SELECT 1 AS ok FROM work_dossier WHERE work_id = ?",
                     work_id) is None:
                 raise Refusal(
-                    f"Work {name_of(work_id)} has no canonical dossier, so "
+                    f"Job {name_of(work_id)} has no canonical dossier, so "
                     f"there is nothing for this evidence to be cited from; "
                     f"bind the dossier first. Nothing was changed")
             held = self._store.get(
@@ -1152,7 +1152,7 @@ class Core:
             # add an unproven value to a diagnostic to say something the
             # constant beside it already says.
             raise Refusal(
-                f"Work {name_of(work_id)} already holds the maximum "
+                f"Job {name_of(work_id)} already holds the maximum "
                 f"{MAX_LABELS} labels; a label is removed before another is "
                 f"added")
         # ONE INSTANT for the row and its event, and it is the CALLER's when
@@ -1319,7 +1319,7 @@ class Core:
         if both:
             raise Refusal(
                 f"the filter requires and excludes {name_of(both[0])}; a "
-                f"Work cannot both carry and not carry one label")
+                f"Job cannot both carry and not carry one label")
         return self._store.read_snapshot(
             lambda: self._matching(set(wanted), set(unwanted)))
 
@@ -1349,13 +1349,13 @@ class Core:
         if gate is None:
             if phase == "block":
                 raise Refusal(
-                    "a blocked Work must name the one gate holding it")
+                    "a blocked Job must name the one gate holding it")
             return
         if type(gate) is not str:
             raise Refusal(f"a gate token is text; this is {name_of(gate)}")
         if phase != "block":
             raise Refusal(
-                f"a gate is what holds a Work in block; it cannot be installed "
+                f"a gate is what holds a Job in block; it cannot be installed "
                 f"with phase {name_of(phase)}")
         parsed = parse_gate(gate)
         if parsed is None or parsed["kind"] not in GATE_KINDS \
@@ -1368,7 +1368,7 @@ class Core:
         check_work_id(work_id)
         row = read_rows(self._store._db, 'work', equal=(('work_id', work_id),)).fetchone()
         if row is None:
-            raise Refusal(f"no such Work {name_of(work_id)}")
+            raise Refusal(f"no such Job {name_of(work_id)}")
         return row
 
     # -- projections ---------------------------------------------------------
@@ -1689,17 +1689,17 @@ class Core:
         def body():
             work = self._work(work_id)
             if work["status"] != "open":
-                raise Refusal("Work is not claimable")
+                raise Refusal("Job is not claimable")
             if work["phase"] in UNCLAIMABLE_PHASES:
                 raise Refusal(
-                    f"Work is blocked by {name_of(work['gate'])}; blocked work "
+                    f"Job is blocked by {name_of(work['gate'])}; blocked work "
                     f"cannot be claimed" if work["gate"] is not None
-                    else f"Work is {name_of(work['phase'])}; blocked and parked work "
+                    else f"Job is {name_of(work['phase'])}; blocked and parked work "
                          f"cannot be claimed")
             if work["handler"] is not None:
-                raise Refusal("Work is already claimed")
+                raise Refusal("Job is already claimed")
             # W16821 item 3: THROUGH THE SEAM, which answers with the decision
-            # rather than with a boolean.  The scope comes off the Work's own
+            # rather than with a boolean.  The scope comes off the Job's own
             # row -- the authority-owned value written at creation -- and never
             # from the caller, so no operand can select the scope an act is
             # authorized in.
@@ -1721,7 +1721,7 @@ class Core:
                 # refusal rather than a number nobody can use.
                 if generation > MAX_SAFE_INTEGER:
                     raise Refusal(
-                        f"this Work has minted every generation the frozen "
+                        f"this Job has minted every generation the frozen "
                         f"range allows (up to {MAX_SAFE_INTEGER}); the counter "
                         f"is never reused, so there is no next assignment")
             self._take_slot(decision, work_id, generation)
@@ -1864,17 +1864,17 @@ class Core:
         _text(to_route, "the selected phase route")
         expect = normalize_assignment(expect)
         if expect is not None and expect["work_ref"]["work_id"] != work_id:
-            raise Refusal("Start assignment belongs to another Work")
+            raise Refusal("Start assignment belongs to another Job")
 
         def body():
             work = self._work(work_id)
             from .nomination import work_selection
             selection = work_selection(self, work_id)
             if work["phase"] == "parked" or (selection is not None and selection["activation"] is None):
-                raise Refusal("parked Work requires owner nomination, not Start phase")
+                raise Refusal("parked Job requires owner nomination, not Start phase")
             decision = self._require_capability(actor, "start-phase", "start-phase", scope=work["scope"])
             if work["status"] != "open" or work["gate"] is not None:
-                raise Refusal("Start requires open ungated Work")
+                raise Refusal("Start requires open ungated Job")
             if self.assignment_of(work_id) != expect:
                 raise Refusal("Start's exact prior assignment changed")
             if expect is not None:
@@ -2042,7 +2042,7 @@ class Core:
                     f"the supplied assignment names "
                     f"{name_of(expect['work_ref']['work_id'])} and this gate "
                     f"arrival is for {name_of(work_id)}; an identity is "
-                    f"compared against the Work "
+                    f"compared against the Job "
                     f"it belongs to or not at all")
 
         def body():
@@ -2059,7 +2059,7 @@ class Core:
                 return {"gate": gate, "phase": "block", "assignment": None}
             if expect is ABSENT:
                 raise Refusal(
-                    "this Work has a live assignment; a gate arrival that ends "
+                    "this Job has a live assignment; a gate arrival that ends "
                     "it must supply the exact assignment identity")
             return self._end_assignment(
                 expect, phase="block", gate=gate, cause="gate-arrival",
@@ -2085,7 +2085,7 @@ class Core:
         def body():
             work = self._work(work_id)
             if work["gate"] is None or work["gate"] != gate:
-                raise Refusal("that gate is not the one holding this Work")
+                raise Refusal("that gate is not the one holding this Job")
             parsed = parse_gate(gate)
             kind = evidence.get("kind") if type(evidence) is dict else None
             # Review [P1]: every one of these used TRUTHINESS, so a list stood
@@ -2828,7 +2828,7 @@ class Core:
             decision = self._require_capability(actor, "close", "close",
                                                 scope=work["scope"])
             if work["status"] != "open":
-                raise Refusal("Work is already closed")
+                raise Refusal("Job is already closed")
             if outcome not in INTAKE_OUTCOMES:
                 raise Refusal(f"unknown outcome {name_of(outcome)}")
             live = self.assignment_of(work_id)

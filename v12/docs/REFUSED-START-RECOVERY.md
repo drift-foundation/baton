@@ -144,7 +144,7 @@ second manager. No store transaction encloses another store call or external I/O
    intent, unchanged episode identity and absence of Start admission/allocation.
    Bind the effect observations and owning receipts/generations. Clear only this
    effective pending Start. The same Job remains manually controlled and open.
-6. Owner invokes ordinary `close-job` with a delivery comment, then `archive-work` on its Job once the Job has a terminal outcome.
+6. Owner invokes ordinary `close-job` with a delivery comment, then `job archive J` once the Job has a terminal outcome.
    Neither operation is bundled into withdrawal or automatically performed by it.
 
 Every Start cross-owner step and pending replay must run under the same instance

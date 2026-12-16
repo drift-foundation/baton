@@ -148,7 +148,7 @@ class Resolution(DisplayCase):
         self.assertEqual(self.authority.resolve_work(receipt["work_id"]),
                          receipt["work_id"])
         self.assertEqual(self.authority.resolve_work("000"), receipt["work_id"])
-        with self.assertRaisesRegex(Refusal, "no Work carries the compact"):
+        with self.assertRaisesRegex(Refusal, "no Job carries the compact"):
             self.authority.resolve_work("W9999999")
         # Exact match, never prefix search: a shorter spelling of an assigned
         # ID is an unknown reference, not an abbreviation of one.

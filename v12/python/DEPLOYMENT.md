@@ -2500,8 +2500,8 @@ Jobs (code: Works), never to Runs: an archived Job and all of its Runs leave the
 default view together and appear with `--archive archived` or `--archive all`.
 
 ```sh
-baton-v12-stack manager archive-work --instance /path/to/instance.json --job JOB --request-id ARCHIVE_ID
-baton-v12-stack manager restore-work --instance /path/to/instance.json --job JOB --request-id RESTORE_ID
+baton-v12-stack job archive JOB --instance /path/to/instance.json
+baton-v12-stack job restore JOB --instance /path/to/instance.json
 ```
 
 `JOB` is the display id (e.g. `037`) or the full Job id. A Job is archivable
@@ -2724,7 +2724,7 @@ actor conflicts. Admitted Starts must use their ordinary ending paths.
 
 Withdrawal preserves candidate, verdict, refusal and routing history and creates
 no attempt. Once its receipt is complete and other guards are settled, use the
-existing `close-job --request-id ... --comment '...'`, then `archive-work` on its Job once the Job has a terminal outcome.
+existing `close-job --request-id ... --comment '...'`, then `job archive J` once the Job has a terminal outcome.
 Closure remains a separate delivery statement and does not assert execution
 success. Status and monitor detail expose pending/withdrawn selections and reasons
 without retrying them. This procedure does not authorize operations on a field Run.

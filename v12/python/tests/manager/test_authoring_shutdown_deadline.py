@@ -42,6 +42,48 @@ class FastContract(unittest.TestCase):
             self.assertEqual(budget.deadline, deadline)
             self.assertEqual(packet['bounds'], {'total_seconds': 100, 'cleanup_seconds': 60})
 
+    def test_a_request_written_after_begin_bounds_the_reported_deadline(self):
+        """Job 050 (rc.4 cut, absent_cleanup): the outer computed its deadline
+        microseconds before this budget began on its own clock and wrote the
+        request after it; the progress reported a deadline 210 us LATER than
+        the one requested. An injected clock reproduces that order exactly."""
+        now = [time.monotonic()]
+        clock = lambda: now[0]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            packet = {'run_id': 'one', 'submission': {'job_id': 'job-one'},
+                      'bounds': {'total_seconds': 100, 'cleanup_seconds': 30}}
+            requested = now[0] + 30 - 12
+            now[0] += 0.000210312
+            budget = Shutdown(packet, path / 'request', path / 'progress', clock=clock)
+            budget.begin()
+            self.assertGreater(budget.deadline, requested)
+            (path / 'request').write_text(json.dumps({'run_id': 'one', 'deadline': requested}))
+            now[0] += 0.001
+            calls = []
+            budget.call('guard-stop', 'guard stop/join', lambda: calls.append(budget.until('guard-stop')))
+            progress = json.loads((path / 'progress').read_text())
+            self.assertLessEqual(progress['deadline'], requested)
+            self.assertLess(progress['step_deadline'], requested)
+            self.assertLess(calls[0], requested)
+            # A LATER request never raises the deadline, and the reserve fixed
+            # for it is not re-derived from a later instant.
+            reserve = budget.reserve
+            (path / 'request').write_text(json.dumps({'run_id': 'one', 'deadline': requested + 50}))
+            now[0] += 1
+            budget.call('guard-publication', 'final publication', lambda: None)
+            self.assertEqual((budget.deadline, budget.reserve), (requested, reserve))
+
+    def test_the_controller_report_never_states_a_deadline_after_its_request(self):
+        from tools.authoring_enforcement import requested_progress
+        progress = {'step': 'final enforcement publication', 'deadline': 77256.579975081, 'step_deadline': 77256.0}
+        self.assertEqual(requested_progress(progress, 77256.579764769),
+                         dict(progress, deadline=77256.579764769, manager_deadline=77256.579975081))
+        earlier = dict(progress, deadline=77256.5)
+        self.assertEqual(requested_progress(earlier, 77256.579764769), earlier)
+        self.assertEqual(requested_progress(progress, None), progress)
+        self.assertIsNone(requested_progress(None, 77256.579764769))
+
     def test_exhausted_step_does_not_execute(self):
         calls = []
         with self.assertRaises(TimeoutError):

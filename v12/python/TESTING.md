@@ -1518,3 +1518,36 @@ Set `BATON_01L_DESIGN_SUMMARY` and `BATON_ABSOLUTE_INSTANCE_SUMMARY` to external
 JSON paths to retain each ledger and adjacent before/after source identities;
 retain the combined console log alongside them. One final-candidate 04U run
 supplies both focused gates' evidence; do not rerun them separately.
+
+## Authoring shutdown deadline (Job 050)
+
+The manager's shutdown budget re-reads the controller's requested absolute
+deadline before every step and only lowers its own, and the controller's report
+states the requested deadline when the manager's is later (the manager's value
+kept as `manager_deadline`). `tests.manager.test_authoring_shutdown_deadline.FastContract`
+(`manager-pure`) reproduces the rc.4 overshoot with an injected clock and checks
+the report clamp. No registry change.
+
+## Superseded attempt rows (Job 055)
+
+An implementation attempt a correction round or the owner's continue after a
+correction hold superseded reads why it ended, never the failure-cause shape.
+The Run publishes the ADDITIVE `superseded_attempts` (`run_progress`), read
+through the Worker Manager's verdict reader for the findings locator.
+`tests.tools.test_correction_status.SupersededAttemptRows` (`tools-pure`)
+checks each supersession, the unpublished fallbacks and that a real failure
+keeps its shape on `status`, `job status` and the TUI detail;
+`tests.tools.test_owner_phase_start.OwnerPhaseStart.test_superseded_attempts_say_why_they_ended`
+(`tools-pure`) drives a real correction round, a hold and the owner continue and
+checks the published facts and every surface. No registry change.
+
+## TUI column header (Job 05D)
+
+The Job index has a pinned header line of short column titles (abbreviated to
+the column's width; a dropped column drops its title) and a rule beneath it; the
+Run detail's phase rows get the same. `tests.tools.test_job_tui.ColumnHeader`
+(`tools-pure`) checks alignment at wide and narrow widths, the dropped progress
+title, pinning while the rows scroll and the detail phase titles. Changed
+expectations in the same module: rows and the selected line moved down by the
+two header lines (`JobUuidColumn`, `RecordedNames`, `TheList` case 02 and
+`LayoutNomination.shown_rows`). No registry change.

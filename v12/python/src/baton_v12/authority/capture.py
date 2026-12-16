@@ -46,7 +46,7 @@ def capture_work(core, owner, *, project_uuid, source, display_name, objective,
         # The operation UUID supplies a stable native identity without a Job ID.
         work_id = f'{core.authority_uuid[:8]}-W{UUID(operation_id).int}'
         if core.work_creation(work_id) is not None:
-            raise Refusal('capture cannot adopt an existing Work')
+            raise Refusal('capture cannot adopt an existing Job')
         created = core.create_work(work_id, 'parked', contract=V12, phase='parked',
                                    labels=wanted, operation_id=operation_id + ':work')
         # The compact operator-facing Work ID is part of the capture answer:

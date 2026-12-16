@@ -141,7 +141,7 @@ class FromTheReleaseTarballToAScheduledJob(release_fixture.ReleaseTarballInstall
                        "--authority", str(self.destination / "db" / "authority.sqlite3"),
                        "--control", selector["control_store"], "--project", project, "--source", "installed",
                        "--task", "First change", "--statement", "Make the agreed first change.",
-                       "--acceptance", "The change is implemented and verified.", "--work-scope", "tests",
+                       "--acceptance", "The change is implemented and verified.", "--job-scope", "tests",
                        "--verification", "sh tests/verify.sh",
                        "--request-file", str(self.disk / "first-run-request.json"))
         created = json.loads(done.stdout)

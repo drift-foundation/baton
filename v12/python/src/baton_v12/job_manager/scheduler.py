@@ -568,13 +568,18 @@ def _eligible_workers(store, stage, excluded=None):
                 if worker["worker_id"] not in excluded_workers
                 and worker["participant"] not in excluded_participants
                 and worker["canonical_principal"] not in excluded_principals]
+    # 05B: EACH FILTER'S SURVIVORS, in the order they run, so an empty set
+    # can say which frozen fact emptied it (`admission_impossible`).
+    survivors = [("profile", list(workers)), ("independence", list(eligible))]
     from . import owner_phase_start, manual_direction
     chosen = owner_phase_start.for_attempt(store, stage['job_id'], assignment_id)
     if chosen and chosen.get('provider') is not None:
         nominated = {w['worker_id'] for w in manual_direction.provider_workers(store, stage, chosen['provider'])}
         eligible = [w for w in eligible if w['worker_id'] in nominated]
+        survivors.append(("nominated-provider", list(eligible)))
     ranks, hard_excluded = provider_ranking(store, stage, workers)
     eligible = [worker for worker in eligible if worker["worker_id"] not in hard_excluded]
+    survivors.append(("provider-diversity", list(eligible)))
     # 02J (D-ah): AN ANSWER REVIEW RUNS AS THE PARTICIPANT THE REQUEST WAS
     # ADDRESSED TO. Any other reviewer would be delivered the question, spend
     # its turn and then be refused at `native_handoffs.commit_answer`, which
@@ -610,21 +615,171 @@ def _eligible_workers(store, stage, excluded=None):
             else:
                 why = ("it is excluded by the required provider-diversity "
                        "ranking")
-            raise ContractRefusal(
+            refusal = ContractRefusal(
                 "refused", "precondition",
                 f"stage {name_value(stage['stage_id'])} answers a request "
                 f"addressed to {name_value(destination)}, and {why}")
-    if not eligible and (role_assignment(store, stage["job_id"], stage["kind"]) or stage.get("provider_diversity") == "required" or hard_excluded):
-        raise ContractRefusal("refused", "precondition", "bound worker or required independent provider unavailable")
+            # 05B: no busy capacity decided this either; it is a decision.
+            refusal.impossible = _decision("answer-destination", stage["stage_id"],
+                                           f"it answers a request addressed to {destination}, and {why}", [CANCEL_FIX])
+            raise refusal
     if not eligible:
-        raise ContractRefusal(
-            "policy", "profile-uncertified",
-            f"stage {name_value(stage['stage_id'])} has no eligible "
-            f"{lane} worker for profile "
-            f"{name_value(stage['profile_name'])}/"
-            f"{name_value(stage['profile_digest'])} after hard "
-            f"independence exclusions", durable=True)
+        # 05B (owner 2026-12-16): AN EMPTY CANDIDATE SET IS NEVER A WAIT. No
+        # filter above reads busy capacity, so nothing can free up: only an
+        # owner act (a pool change, a cancellation) changes the answer.
+        impossible = _emptied(store, stage, lane, generation, survivors, chosen)
+        if role_assignment(store, stage["job_id"], stage["kind"]) or stage.get("provider_diversity") == "required" or hard_excluded:
+            refusal = ContractRefusal("refused", "precondition", impossible["message"])
+        else:
+            refusal = ContractRefusal(
+                "policy", "profile-uncertified",
+                f"stage {name_value(stage['stage_id'])} has no eligible "
+                f"{lane} worker for profile "
+                f"{name_value(stage['profile_name'])}/"
+                f"{name_value(stage['profile_digest'])} after hard "
+                f"independence exclusions", durable=True)
+        refusal.impossible = impossible
+        raise refusal
     return generation, lane, eligible, ranks
+
+
+# 05B: the owner's exits for each class of impossible admission. Each fix is
+# ONE installed command (tests parse every one against the installed parsers);
+# prose goes in `advice`. Surfaces substitute <job>, <run> and keep the other
+# placeholders. A frozen selection is corrected only by a new Run with a new
+# selection; on this build that is a cancelled Run and a new Job
+# (`CORRECTED_RUN_FIXES`), so a later `replace-run` selection option changes
+# that one tuple.
+CANCEL_FIX = "job cancel <job> --instance <instance> --reason <reason>"
+CREATE_FIX = ("job create --instance <instance> "
+              "--project <project> --task <task> --statement <statement> --acceptance <criterion> "
+              "--job-scope <path> --review-profile <profile-of-another-provider> --schedule")
+CORRECTED_RUN_FIXES = (CANCEL_FIX, CREATE_FIX)
+CORRECTED_RUN_ADVICE = ("cancel this Run, then create the work again with a review profile of another provider, "
+                        "or with --provider-diversity preferred in place of --review-profile; job replace-run "
+                        "reuses this Run's frozen selection and would wait the same way")
+
+
+WITHDRAW_START_FIX = ("run withdraw-start <run> --instance <instance> --start-operation <start-request-id> "
+                      "--reason <reason> --request-id <new-uuid>")
+
+
+def _reopen_fix(worker_id):
+    return f"pool reopen-worker {worker_id} --instance <instance> --request-id <new-uuid>"
+
+
+def _reassign_fix(kind, worker_id):
+    return (f"run reassign-worker <run> --instance <instance> --role {kind} --worker <eligible-worker> "
+            f"--expected-worker {worker_id} --request-id <new-uuid>")
+
+
+def fix_spellings():
+    """Every fix command form this module can name (tests parse each one)."""
+    return [CANCEL_FIX, *CORRECTED_RUN_FIXES, WITHDRAW_START_FIX, _reopen_fix("<worker-id>"),
+            _reassign_fix("review", "<bound-worker>"), _add_worker_fix("review"), _add_worker_fix("implementation")]
+
+
+def _add_worker_fix(lane):
+    return f"pool add-worker <worker-id> --instance <instance> --request-id <new-uuid> --role {lane} --account <account>"
+
+
+def _decision(filter_name, stage_id, cause, fixes, advice=None):
+    fixes = list(fixes)
+    message = (f"stage {name_value(stage_id)} can never be admitted as frozen: {cause}. Owner decision needed"
+               + (f" ({advice})" if advice else "") + ": " + " | ".join(fixes))
+    return dict(state="DECISION", filter=filter_name, stage_id=stage_id, cause=cause, fixes=fixes,
+                **({"advice": advice} if advice else {}), message=message)
+
+
+def _providers(store):
+    return {w["worker_id"]: w.get("provider") for w in active_pool_document(store).get("workers", [])}
+
+
+def _profiles_of(stage):
+    return sorted({p["profile_name"] for p in stage.get("eligible_profiles", [stage])})
+
+
+def _emptied(store, stage, lane, generation, survivors, chosen):
+    """05B: which frozen filter emptied this stage's candidate set, as text and fixes."""
+    kind, stage_id = stage["kind"], stage["stage_id"]
+    profiles = ", ".join(_profiles_of(stage))
+    emptied = next((name for name, rows in survivors if not rows), "provider-diversity")
+    if emptied == "profile":
+        pooled = [dict(row) for row in read_rows(store._connection, "pool_workers",
+                  equal=(("generation", generation), ("lane", lane)))
+                  if kind in json.loads(row["eligible_kinds"])]
+        cause = (f"no {lane} worker in the active pool carries its frozen profile ({profiles})" if pooled
+                 else f"the active pool has no {lane} worker that serves {kind}")
+        fixes, advice = [_add_worker_fix(lane), CANCEL_FIX], f"add a {lane} worker carrying profile {profiles}, or cancel"
+    elif emptied == "independence":
+        cause = (f"every {lane} worker carrying its frozen profile ({profiles}) produced this Run's work or shares a "
+                 f"producer's participant or principal, and review must be independent")
+        fixes, advice = [_add_worker_fix(lane), CANCEL_FIX], f"add an independent {lane} worker carrying profile {profiles}, or cancel"
+    elif emptied == "nominated-provider":
+        cause = (f"the owner's Start nominated provider {chosen.get('provider')}, which no eligible {lane} worker runs")
+        fixes, advice = [WITHDRAW_START_FIX, CANCEL_FIX], None
+    else:
+        providers = _providers(store)
+        frozen = sorted({str(providers.get(row["worker_id"])) for row in survivors[-2][1]})
+        if kind == "implementation":
+            cause = (f"provider diversity is required and every eligible implementation worker runs the sticky reviewer's "
+                     f"provider ({', '.join(frozen)})")
+        else:
+            producer = _producer_providers(store, stage)
+            if not producer or None in producer:
+                cause = (f"provider diversity is required and the implementer's provider is not recorded, so no {lane} "
+                         f"worker carrying its frozen profile ({profiles}) can be proven to run another provider")
+            else:
+                cause = (f"provider diversity is required, the implementer runs {', '.join(sorted(producer))}, and every "
+                         f"{lane} worker carrying its frozen profile ({profiles}) runs {', '.join(frozen)}")
+        fixes, advice = CORRECTED_RUN_FIXES, CORRECTED_RUN_ADVICE
+    return _decision(emptied, stage_id, cause, fixes, advice)
+
+
+def admission_impossible(store, stage):
+    """05B (owner 2026-12-16): why a ready stage can NEVER be admitted, or None.
+
+    QUEUED means waiting for a resource that exists and can free up. This
+    answers the other case: the candidate set is empty after the frozen
+    profile, independence, nomination or provider-diversity filters, or the
+    only workers left can never take this assignment (the bound worker left
+    the pool, or every candidate is retired or closed). Busy capacity and a
+    busy bound worker are waits and answer None. A read: it reserves nothing
+    and the scheduler still decides under its own lock.
+    """
+    from . import admission_drain
+    try:
+        generation, lane, eligible, _ = _eligible_workers(store, stage)
+    except ContractRefusal as refusal:
+        return getattr(refusal, "impossible", None)
+    from .native_handoffs import pending_answer_destination
+    if pending_answer_destination(store, stage) is not None:
+        return None
+    kind, stage_id = stage["kind"], stage["stage_id"]
+    binding = role_assignment(store, stage["job_id"], kind)
+    if binding:
+        if any(all(w[key] == binding[key] for key in ("worker_id", "participant", "canonical_principal")) for w in eligible):
+            return None
+        state = admission_drain.worker_state(store, binding["worker_id"])
+        why = ("was retired" if state["retired"] else "is no longer an eligible worker in the active pool")
+        cause = f"this Run's {kind} role is bound to worker {binding['worker_id']}, which {why}"
+        fixes = [_reassign_fix(kind, binding["worker_id"]), CANCEL_FIX]
+        filter_name, advice = "bound-worker", None
+    else:
+        states = {w["worker_id"]: admission_drain.worker_state(store, w["worker_id"]) for w in eligible}
+        if any(not one["closed"] and not one["retired"] for one in states.values()):
+            return None
+        retired = sorted(w for w, one in states.items() if one["retired"])
+        closed = sorted(w for w, one in states.items() if not one["retired"])
+        cause = (f"every eligible {lane} worker is closed to new assignments"
+                 + (f" (retired: {', '.join(retired)})" if retired else "")
+                 + (f" (closed: {', '.join(closed)})" if closed else ""))
+        fixes = ([_reopen_fix(closed[0])] if closed else []) + [
+            _add_worker_fix(lane), CANCEL_FIX]
+        filter_name = "closed-workers" if closed else "retired-workers"
+        advice = (("reopen it, " if closed else "") + f"add a {lane} worker carrying profile "
+                  + ", ".join(_profiles_of(stage)) + ", or cancel")
+    return _decision(filter_name, stage_id, cause, fixes, advice)
 
 
 def reserve(store, stage, *, excluded=None):
@@ -1106,6 +1261,15 @@ class PooledManagerOperations:
             result.workers[key] = prepare(snapshot, control=controls.get(id(control))) if prepare else worker
         return result
 
+    def superseded_attempts(self, store, job_id, stages):
+        """Job 055: why each superseded implementation attempt ended, read
+        through an attached worker's control store (one per pool)."""
+        hook = getattr(self._any(), "superseded_attempts", None) if self.workers else None
+        if hook is not None:
+            return hook(store, job_id, stages)
+        from .run_progress import superseded_attempts
+        return superseded_attempts(store, None, job_id, stages)
+
     def _any(self):
         """Any attached worker, for an answer that is not stage-specific.
 
@@ -1563,6 +1727,14 @@ def provider_ranking(store, stage, workers):
         return {}, set()
     if stage["kind"] not in ("review", "design-review"):
         return {}, set()
+    producers = _producer_providers(store, stage)
+    pool = {w["worker_id"]: w for w in active_pool_document(store).get("workers", [])}
+    ranks = {w["worker_id"]: (0 if producers and None not in producers and pool[w["worker_id"]].get("provider") is not None and pool[w["worker_id"]]["provider"] not in producers else 1) for w in workers}
+    return ranks, ({key for key, rank in ranks.items() if rank} if stage.get("provider_diversity") == "required" else set())
+
+
+def _producer_providers(store, stage):
+    """The providers of the latest design/implementation producer(s) a review is ranked against."""
     producers = set()
     jobs = [stage["job_id"]]
     prior = _prior_producer_job(store._connection, stage["job_id"])
@@ -1575,9 +1747,7 @@ def provider_ranking(store, stage, workers):
             generation = read_rows(store._connection, "pool_generations", equal=(("generation", row["generation"]),)).fetchone()
             worker = next(w for w in json.loads(generation["document"])["workers"] if w["worker_id"] == row["worker_id"])
             producers.add(worker.get("provider"))
-    pool = {w["worker_id"]: w for w in active_pool_document(store).get("workers", [])}
-    ranks = {w["worker_id"]: (0 if producers and None not in producers and pool[w["worker_id"]].get("provider") is not None and pool[w["worker_id"]]["provider"] not in producers else 1) for w in workers}
-    return ranks, ({key for key, rank in ranks.items() if rank} if stage.get("provider_diversity") == "required" else set())
+    return producers
 
 
 def capacity_wait(store, stage):

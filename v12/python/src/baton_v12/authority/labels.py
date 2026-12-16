@@ -53,12 +53,12 @@ def canonical_label(value, *, what="a Work label"):
     what = label_of(what)
     if type(value) is not str:
         raise Refusal(
-            f"{what} is {name_of(value)}; a Work label is text")
+            f"{what} is {name_of(value)}; a Job label is text")
     lowered = "".join(
         chr(ord(one) + 32) if "A" <= one <= "Z" else one for one in value)
     if _LABEL.match(lowered) is None:
         raise Refusal(
-            f"{what} is {name_of(value)}; a Work label is 1 to "
+            f"{what} is {name_of(value)}; a Job label is 1 to "
             f"{MAX_LABEL_LENGTH} characters, starts with an ASCII letter or "
             f"digit, and continues with ASCII letters, digits, dots, "
             f"underscores or hyphens")
@@ -80,7 +80,7 @@ def canonical_label_set(values, *, what="a Work label set"):
     what = label_of(what)
     if type(values) not in (list, tuple):
         raise Refusal(
-            f"{what} is {name_of(values)}; a Work label set is a list of "
+            f"{what} is {name_of(values)}; a Job label set is a list of "
             f"labels")
     seen = {}
     for one in values:

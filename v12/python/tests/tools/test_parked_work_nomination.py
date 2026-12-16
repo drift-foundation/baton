@@ -277,7 +277,8 @@ class NominationCase(test_connected_creation.ConnectedCreationCase):
         """`job schedule J` with exactly the operands `start_argv` gives `start-work`."""
         old = self.start_argv(**changes)
         at = old.index('--work')
-        return ['job', 'schedule', item] + old[1:at] + old[at + 2:]
+        from tools import cli_renames  # 05A: the installed spelling of each flag
+        return cli_renames.flag_user(['job', 'schedule', item] + old[1:at] + old[at + 2:])
 
     def test_job_schedule_replays_an_old_start_work_receipt_to_its_original_run(self):
         """The receipt is written through the owning parser the old installed

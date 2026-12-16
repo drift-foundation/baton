@@ -1614,7 +1614,7 @@ class AReplyIsBoundToTheRequestItWasDelivered(HandoffCase):
                 "checkpoint_ref": other["checkpoint_ref"],
                 "effect": "continuation", "detail": {},
                 "work_id": WORK_A, "job_id": "job-a"})
-        self.assertIn("never another Work's", str(caught.exception))
+        self.assertIn("never another Job's", str(caught.exception))
         self.assertIsNone(self.authority.work_message_reply(
             other["message_id"]))
         self.nothing_committed(held)

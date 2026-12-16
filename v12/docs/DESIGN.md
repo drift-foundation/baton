@@ -1382,6 +1382,16 @@ epoch invalidation and exactly-once continuation across the phase boundary.
 
 **SCH-3a. First assignment and continuity (owner 2026-11-30).** Assignment stickiness is per Run. JR-4 governs fresh selection on a replacement Run and carries forward review history and independence obligations. At first assignment for a Run role, consider available project workers satisfying the Run’s allowed profiles and all hard independence requirements. For review, prefer a provider different from the implementer’s. Distinct subscriptions to the same provider count as one provider for this comparison. If only same-provider reviewers are available, select one when the Run permits it. A hard cross-provider requirement waits for a qualifying reviewer. Within the highest eligible rank, select the worker least recently given a new assignment, considering never-assigned workers first. Break an exact tie by ascending stable worker ID. Continuing an existing assignment does not count as a new assignment.
 
+**SCH-3b. Ranking by worker identity (owner 2026-12-16; refines the provider comparison in SCH-3a).** Every worker profile declares an identity: vendor, model family and model. Account and worker ID come from the pool. Each attempt records that identity as configured; a provider-reported actual model is recorded when available, and otherwise the attempt is labelled unconfirmed. For a fresh review assignment, rank each eligible reviewer by its first identity attribute that differs from the reviewed candidate's author, in this order: vendor, then family, then model, then account, then worker. A reviewer differing in vendor outranks one differing only in family, and so on, so the picker mixes identities as far as the pool allows. Within a rank, SCH-3a's least-recently-assigned rule and stable tie-break apply. Hard rules are unchanged: author exclusion, exact profile eligibility, context separation, and a required cross-provider review (`--provider-diversity required` is a floor at the vendor level). A same-vendor pairing is a lower rank, not forbidden, unless such a floor applies. Stickiness for context reuse is unchanged; ranking applies only to a fresh choice. Later work, not part of this rule: a configurable floor and rank, a deliberate exploration share and a pairings report judged by escaped defects (FINDING review-pairing, Job 05C).
+
+**SCH-3c. Cost tier and escalation (owner 2026-12-16: "a simple gradient and see how it works").** Every worker profile has a cost tier taken from a model catalog: a versioned data file mapping each model to a tier. Adding a model or a tier is a data change, not a code change. Price sets the initial order only, as the quality gauge until measured evidence exists (owner 2026-12-16). The owner may place any model at any tier by editing the catalog, e.g. a cheap model that proves best at a task. Room is reserved for fit (owner 2026-12-16): a catalog entry may carry an optional `fitted_for` list of task kinds the model suits, and a Job may carry an optional `fit` naming its kind. Both are empty today and have no effect. When fit is defined later, the picker applies, in order: hard rules, then fit, then tier, then SCH-3b identity rank. A strong fit can select a model regardless of tier. The fields exist now so that adding fit later changes data and the picker, not the catalog or Job schema. A Job's creator names its kind at creation (`job create … --fit <name>`), and `job revise` may change it while the Job is parked. A design phase may propose a kind, as it proposes a tier. A name is a short slug. While the catalog declares no kinds, any slug is accepted and recorded. Once kinds are declared, an unknown name is refused, and the refusal lists the declared kinds. The Job detail shows the kind. Initial catalog: 1 cheap and fast (claude-haiku-5-5, GPT-6 Luna); 2 standard (claude-sonnet-5-5, GPT-6.2 Sol, GPT-6.1 Terra); 3 strong (claude-opus-5-5); 4 premium, the most capable, most expensive and slowest (claude-fable-5*, GPT-6.x Astra). A model missing from the catalog is refused when a worker is added, with the fix of adding it to the catalog. A tier reflects both token cost and latency. With subscription logins, cost means plan quota, not dollars. A Job carries a starting tier, from 1 up to the catalog's highest tier. The design phase records it with a one-line reason; a Job without a design phase gets it from its creator. The default is 1, so work starts cheap and fast and escalation catches hard work; an owner override always wins. The owner can retry a Job at a chosen tier in one command (`job replace-run J --tier N`), and a later attempt can be re-tiered without new history being rewritten. The Job index shows a TIER column (current tier, with an escalation marker when it rose), so the owner sees and steers it at a glance.
+- **Implementation:** a fresh implementation attempt uses workers of the Run's current tier. If none of that tier exists in the pool, it uses the nearest higher tier, then the nearest lower one.
+- **Escalation:** after two consecutive no-progress correction rounds, the next fresh implementation attempt moves one tier up. A round counts as no progress when it repeats the previous round's findings, returns an unchanged candidate, or the attempt fails without a candidate. At the highest tier, the correction-round allowance and owner hold apply unchanged.
+- **Review:** a fresh review assignment uses a reviewer whose tier is at least the tier of the attempt being reviewed; SCH-3b ranks within that set.
+- **Recording:** each attempt records its tier and why it was chosen (start, escalation or owner), and the Job records its starting and final tier.
+
+Tiers never override hard rules or the SCH-3b floor, and stickiness for context reuse is unchanged. Escalating to a new worker starts a fresh context.
+
 
 Owner selection 2026-12-02: an unpinned Run MUST freeze its registered project
 source, starting revision and eligible role profiles independently of execution
@@ -2509,6 +2519,51 @@ satisfied-elsewhere citation (kind main-commit unless `--evidence-kind` says
 otherwise), shown SATISFIED. A Job with scheduled Runs still closes satisfying
 only with its reviewed candidate.
 
+**OBS-J2b. One owner command finishes a Job (owner ruling 2026-12-16, Job 059).**
+"A Job closes (and archives) as soon as its fix is committed on main, without
+waiting for a deploy." `job finish J`, `job archive J` and `job restore J` take
+only the Job ID: the instance is the command's own installed instance, the
+participant the installed owner binding, the request id is generated (and
+printed) when omitted, and the rationale is defaulted; reruns report
+`already ...` and exit 0. `job finish J` records what main proves, then
+archives: an accepted Baton candidate (the same accepted state the status
+headline READY FOR INTEGRATION reads) found on the Job's source branch, also
+inside a batch commit (04D), is recorded integrated; a host-fixed Job closes
+satisfied-elsewhere with the commit its host phase recorded, or else the newest
+commit on the branch whose subject ends with a parenthesized Job list naming
+it, e.g. `(057, 058)`; an already closed Job only archives. Anything main cannot
+prove refuses with nothing changed, naming where it looked and the missing
+operand (`--repository <path>` or `--commit C`). Main is read, never fetched or
+changed, in `--repository <path>` (remembered for the instance once a finish
+succeeds), else the recorded repository, else the Job's source mirror and each
+local-path `origin` behind it. When main names the Job
+but holds other bytes than the reviewed candidate (a host fix or an edited
+batch), the refusal names `job finish <J> --commit <C> --repository <R>`: the
+owner's named commit declines the candidate, closes the Job
+`satisfied-elsewhere` with that commit and archives it. A branch lists a target revision when the revision is reachable
+from its tip in the target repository itself, never in a source mirror.
+`job decisions J` takes only J and derives the due owner act from the same
+accepted state, so it agrees with the status headline.
+
+**OBS-J2c. A closed Job's row is its outcome and evidence (owner ruling 2026-12-16, Job 05A).**
+A closed Job's row (TUI list, `status`, viewer list) shows only the Job's
+outcome and its evidence: the satisfied-elsewhere citation, else the commit its
+Run was integrated at, e.g. `SATISFIED · ef0e36a4` or `DONE · 2357e7c3`;
+cancelled and rejected show the word alone. A Run candidate's disposition
+(declined, not integrated, integrated) belongs in the Job detail under its Run.
+Only a Run still executing (cancellation not shut down, an open host phase, a
+live or admitted attempt) keeps its headline in the row after the Job's word.
+
+**UX-V1. User vocabulary is Job and Run only (owner ruling 2026-12-16, Job 05A).**
+Every user-facing command, flag, help text, message and JSON key says Job
+(display ID) or Run. Old spellings refuse naming the new one; no alias is kept.
+Renamed flags: `--job-id` (a new Run's UUID) is `--run-id` and `--work-scope` is
+`--job-scope` on `job create` and `job schedule`; `--work-id` is `--job` on
+`run fresh-attempt` and `pool compose-worker`; `view --job` is `view --run`.
+`job decisions J` reports the Job under `job` (`id`, `display_id`, ...).
+Persisted identifiers and schema names (`<8hex>-W<n>`, `work_id` columns,
+evidence kind `work`) are unchanged.
+
 ### Worked Job 00H example
 
 This is a normative worked scenario, not a claim of a live run or settlement.
@@ -2658,6 +2713,17 @@ Start after an answered request on a MANUAL Run. Outstanding deferrals MUST
 show their act and message in Run detail and a short reason on the index line.
 These are read-only observations, not scheduling authority.
 
+Owner ruling 2026-12-16 (Job 05B): QUEUED means one thing, waiting for a
+resource (a worker, account or capacity) that exists and can free up. A Run
+whose phase can never be admitted with its frozen inputs is not QUEUED: it is a
+pending owner decision naming the filter that emptied the candidate set
+(profile, independence, provider diversity, nomination, a bound worker that left
+the pool, or only closed/retired workers) and the commands that resolve it.
+Nothing may sit silently stuck. Creation and `job schedule` refuse a selection
+whose review no eligible worker could ever take, naming the fixes (change or
+drop `--review-profile`, add a reviewer of another provider, or
+`--provider-diversity preferred`). Busy capacity remains WAITING.
+
 Run headlines aggregate the published phase facts. Failure has first priority,
 then a pending owner decision (with its cause on the following line), a recorded
 cancellation request, active work, confirmed admission and ready work, in that
@@ -2771,7 +2837,7 @@ router takes it.
 | `disposition integrated` | Item proposal integration evidence; J, proposal, integration/evidence O | `job integrated J`; pin the exact R/proposal/target evidence, never infer integration |
 | `disposition close`, `disposition satisfied-elsewhere` | Item closure; J, outcome/reason, evidence and O | `job close J`, `job satisfied-elsewhere J`; preserve closure and dependency semantics |
 | `manager close-job` | Manual/owner Run closure; R, comment and O | `job close J`; compose applicable Run closure and Job closure safely, retain manual-takeover requirements. A MANUAL Run that belongs to no Job closes with `run close R` |
-| `manager archive-work`, `manager restore-work` (retired: `manager archive-job`, `manager restore-job`) | Job visibility; J and O | Pending (01L S7): installed spelling is still `manager archive-work`, `manager restore-work`; target `job archive J`, `job restore J`; archiving applies to Jobs only, never Runs (owner 2026-12-13, Job 03H) |
+| `manager archive-work`, `manager restore-work` (retired: `manager archive-job`, `manager restore-job`) | Job visibility; J and O | `job archive J`, `job restore J` (059); J only, instance, participant and request id defaulted, reruns report "already ..."; the old spellings refuse naming these. Archiving applies to Jobs only, never Runs (owner 2026-12-13, Job 03H) |
 | `manager cancel-job`, `manager cancel-status` | Run cancellation and its exact episodes; R | `job cancel J`, `job cancel-status J`; pin selected R/episodes and await all required endings before closed outcome |
 | `manager take-manual-control` | Run advancement mode; R and O | `job take-manual-control J`; pin selected R and fence automatic admission |
 | `manager add-phase`, `manager finish-phase` | MANUAL Run plan/phase; R, P and O | `run add-phase R`, `run finish-phase R`; explicit detail/advanced control |

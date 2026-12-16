@@ -253,7 +253,7 @@ class TheGrammarAndCardinalityAreTheAuthoritys(WorkCommandCase):
         said = self.refused("label-work", participant=SLAW, work=WORK,
                             operation_id=self.op(), labels=["team=core"])
         self.assertIn("'team=core'", said)
-        self.assertIn("a Work label is 1 to 64 characters", said)
+        self.assertIn("a Job label is 1 to 64 characters", said)
         self.assertEqual(self.live(), [])
 
     def test_an_or_like_operand_is_refused_rather_than_split(self):

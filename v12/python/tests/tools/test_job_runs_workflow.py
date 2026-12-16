@@ -18,6 +18,7 @@ conversion suites produce them: the current stores with the tables the old
 schemas lacked dropped and their versions set back. No live provider, engine,
 Docker or deployment is reached; no live qualification is claimed.
 """
+from tools import cli_renames  # 05A: installed flag spellings
 import contextlib
 import io
 import json
@@ -166,7 +167,7 @@ class TheWorkedJobRunFlow(unittest.TestCase):
         # The original selection replays to its original receipt on the converted stores.
         at = case.start_argv().index('--work')
         start = case.start_argv()
-        self.assertEqual(self.answer('job', 'schedule', case.captures[1]['work_id'], *start[1:at], *start[at + 2:]), first)
+        self.assertEqual(self.answer(*cli_renames.flag_user(['job', 'schedule', case.captures[1]['work_id'], *start[1:at], *start[at + 2:]])), first)
         authority = held['composed'].authority
         job, other = authority.work_display_id(work), authority.work_display_id(dependent)
         prior_review = self.checkpoint
@@ -265,10 +266,10 @@ class TheWorkedJobRunFlow(unittest.TestCase):
         # 6. ARCHIVE AND RESTORE: the Job and both its Runs leave the default
         # view together, come back together, and no Run or receipt changes.
         settled = authority.job_runs(work)
-        archive = ('manager', 'archive-work', '--instance', sel, '--job', job, '--request-id', 'archive-00H')
+        archive = ('job', 'archive', job, '--instance', sel, '--request-id', 'archive-00H')
         archived = self.answer(*archive)
-        self.assertEqual(archived['runs'], sorted([held_run, successor]))
-        self.assertEqual(self.answer(*archive), archived)
+        self.assertEqual(archived['receipt']['runs'], sorted([held_run, successor]))
+        self.assertEqual(self.answer(*archive)['result'], 'already archived')
         ours = {held_run, successor}
         self.assertEqual(ours & {one['job_id'] for one in self.status(sel, 'visible')['jobs']}, set())
         self.assertEqual(ours, ours & {one['job_id'] for one in self.status(sel, 'archived')['jobs']})
@@ -277,7 +278,7 @@ class TheWorkedJobRunFlow(unittest.TestCase):
         self.assertEqual([one for one in self.listed(document, 'archived') if one in ours], [successor])
         held_rows = self.rows(document, archive='archived')  # 04R: the archived Job keeps its name over its superseded predecessor
         self.assertEqual((held_rows[successor]['job_name'], held_rows[successor]['earlier_runs']), (name, [held_run]))
-        restore = ('manager', 'restore-work', '--instance', sel, '--job', job, '--request-id', 'restore-00H')
+        restore = ('job', 'restore', job, '--instance', sel, '--request-id', 'restore-00H')
         restored = self.answer(*restore)
         self.assertFalse(restored['archived'])
         self.assertEqual(ours, ours & {one['job_id'] for one in self.status(sel, 'visible')['jobs']})
@@ -286,7 +287,7 @@ class TheWorkedJobRunFlow(unittest.TestCase):
 
         # 7. EVERY OWNER ACT REPLAYS EXACTLY: the original selection, the drain,
         # the edge, the replacement, the DONE and the archive.
-        self.assertEqual(self.answer('job', 'schedule', work, *start[1:at], *start[at + 2:]), first)
+        self.assertEqual(self.answer(*cli_renames.flag_user(['job', 'schedule', work, *start[1:at], *start[at + 2:]])), first)
         self.assertEqual(self.answer('scheduler', 'drain', '--instance', sel, '--request-id', 'drain-00H', '--reason', 'Hold dispatch over the replacement'), drain)
         self.assertEqual(self.answer(*edge_args), edge)
         # The replacement's receipt is unchanged; only its next step is read

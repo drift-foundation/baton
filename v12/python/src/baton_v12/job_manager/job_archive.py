@@ -32,8 +32,8 @@ WAITING_BEHIND_FAILURE = ("blocked", "planned")
 # package cannot import `tools.cli_renames`, so STEPS is the one list, and
 # tests/tools/test_terminal_job_archive.py parses each entry through the router.
 STEPS = dict(
-    archive="baton-v12-stack manager archive-work --instance INSTANCE --job {job} --request-id NEW_UUID",
-    restore="baton-v12-stack manager restore-work --instance INSTANCE --job {job} --request-id NEW_UUID",
+    archive="baton-v12-stack job archive {job} --instance INSTANCE",
+    restore="baton-v12-stack job restore {job} --instance INSTANCE",
     status="baton-v12-stack status --instance INSTANCE",
     view="baton-v12-stack job status {job} --instance INSTANCE",
     mark_done="baton-v12-stack job mark-done {job} --run {run} --instance INSTANCE --request-id NEW_UUID --reason REASON",
@@ -222,6 +222,17 @@ def end_host_runs(store, authority, work, display, runs, selection, actor):
     return ended
 
 
+def job_document(store, operations, work_id, run_ids=()):
+    """059 (performance): the status document of THIS Job's Runs only. A whole
+    store's document derives every Run's attempt causes (seconds on a live
+    store); archive needs the Runs bound, reserved or admitted for this Job,
+    its host Runs and the Runs the Authority selects for it."""
+    from . import host_phases, projection
+    members = {run for run, _ in run_set(store, work_id)} | set(run_ids)
+    members |= {run for run in host_phases.host_run_ids(store) if (host_phases.host_run_of(store, run) or {}).get("work_id") == work_id}
+    return projection.status(store, operations, observed_at=store._now(), job_ids=sorted(members))
+
+
 def run_set(store, work_id):
     """Every Run the Run store binds, reserves or admits for Job `work_id`, with its disposition.
 
@@ -281,7 +292,7 @@ def change(store, work, *, display, archived, operation_id, actor, operations, s
     from . import projection
     if archived and authority is not None:
         before = _identity(store, work_id)
-        document = projection.status(store, operations, observed_at=store._now())
+        document = job_document(store, operations, work_id, run_ids)
         runs = [one for one in document["jobs"] if run_work(one) == work_id]
         unknown = [run for run in run_ids if run not in {one["job_id"] for one in runs}]
         unknown += sorted(run for run, state in before[0] if state == "reserved" and run not in unknown and run not in {one["job_id"] for one in runs})
@@ -289,7 +300,7 @@ def change(store, work, *, display, archived, operation_id, actor, operations, s
         if not before[2]:
             end_host_runs(store, authority, work, display, runs, selection, actor)
     before = _identity(store, work_id)
-    document = projection.status(store, operations, observed_at=store._now())
+    document = job_document(store, operations, work_id, run_ids)
     runs = [one for one in document["jobs"] if run_work(one) == work_id]
     known = {one["job_id"] for one in runs}
     unknown = [run for run in run_ids if run not in known]
@@ -392,7 +403,7 @@ def change_authorized(store, authority, owner, *, work, archived, operation_id, 
     before = _identity(store, work_id)
     if archived and expected['work']['status'] != 'closed':
         raise Refusal('Job is open; close it with ' + step('close', job=work_id, outcome='OUTCOME') + ' before ' + step('archive', job=work_id))
-    document = projection.status(store, operations, observed_at=store._now())
+    document = job_document(store, operations, work_id, [row['job_id'] for row in expected['selection']['history']])
     runs = [one for one in document['jobs'] if run_work(one) == work_id]
     known = {one['job_id'] for one in runs}
     if archived:
@@ -412,7 +423,7 @@ def change_authorized(store, authority, owner, *, work, archived, operation_id, 
         if end_host_runs(store, authority, expected['work'], display, runs, expected['selection'], actor):
             # The host records just written are this act's own; compare from here.
             versions, before = (admission_drain.revision(store), admission_drain.revision(control)), _identity(store, work_id)
-            document = projection.status(store, operations, observed_at=store._now())
+            document = job_document(store, operations, work_id, [row['job_id'] for row in expected['selection']['history']])
             runs = [one for one in document['jobs'] if run_work(one) == work_id]
         check(expected['work'], display, runs, expected['selection'], unknown)
     if _identity(store, work_id) != before or versions != (admission_drain.revision(store), admission_drain.revision(control)):
@@ -483,7 +494,7 @@ def argv(mode):
 # document, not in it. Live, 74 archived Runs were 7.9 MB of a 12 MB compact
 # document and pushed it over the TUI's 16 MiB view bound. `split` takes them
 # out; `merge` puts them back, so every reader that needs them (`--archive
-# archived|all`, `view --job <archived Run>`, `status --snapshot`) sees the
+# archived|all`, `view --run <archived Run>`, `status --snapshot`) sees the
 # same document as before through an explicit second read.
 ARCHIVE_SCHEMA = "baton.v12.status-archive/1"
 ARCHIVE_MARKER = "archive_document"

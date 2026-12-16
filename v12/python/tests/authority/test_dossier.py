@@ -140,7 +140,7 @@ class ItReplaysAndRefusesExactly(DossierCase):
     def test_a_work_this_authority_does_not_have_is_refused(self):
         with self.assertRaises(Refusal) as caught:
             self.bound(work=UUID[:8] + "-W99")
-        self.assertIn("no such Work", str(caught.exception))
+        self.assertIn("no such Job", str(caught.exception))
 
     def test_ANOTHER_AUTHORITYS_work_id_is_not_in_this_store(self):
         """The wrong-authority refusal is the store's own doing: this Core holds
@@ -148,7 +148,7 @@ class ItReplaysAndRefusesExactly(DossierCase):
         under another authority simply is not here."""
         with self.assertRaises(Refusal) as caught:
             self.bound(work=OTHER_UUID[:8] + "-W1")
-        self.assertIn("no such Work", str(caught.exception))
+        self.assertIn("no such Job", str(caught.exception))
 
     def test_a_store_opened_under_the_WRONG_EXPECTED_UUID_refuses(self):
         self.authority.dispose()

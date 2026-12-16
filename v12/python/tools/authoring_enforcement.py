@@ -396,6 +396,7 @@ class Process:
             temporary = target.with_suffix(".tmp")
             temporary.write_text(json.dumps({"run_id": self.run_id, "deadline": deadline}))
             os.replace(temporary, target)
+        self.requested_deadline = deadline
 
     def terminate(self):
         self._signal(signal.SIGTERM)
@@ -405,6 +406,21 @@ class Process:
 
     def wait(self, timeout):
         return self.child.wait(timeout=timeout)
+
+
+def requested_progress(progress, requested):
+    """The manager's shutdown progress, its deadline never later than the one requested.
+
+    Job 050: the manager re-reads the request before every step, but a
+    request written after its last step was never seen by it. This
+    controller enforces the requested absolute deadline itself (it kills and
+    reaps at it), so that is the deadline the report states; the manager's
+    own later value is kept beside it as `manager_deadline`.
+    """
+    if not isinstance(progress, dict) or type(requested) not in (int, float) \
+            or type(progress.get('deadline')) not in (int, float) or progress['deadline'] <= requested:
+        return progress
+    return dict(progress, deadline=requested, manager_deadline=progress['deadline'])
 
 
 def verify_controller(packet):
@@ -629,6 +645,7 @@ def main(argv=None):
         try:
             with bounded(report.get('shutdown_deadline', time.monotonic()), 'read shutdown progress'):
                 report['shutdown_progress'] = json.loads(Path(status_path + '.progress.json').read_text())
+            report['shutdown_progress'] = requested_progress(report['shutdown_progress'], getattr(child, 'requested_deadline', None))
         except FileNotFoundError:
             report['shutdown_progress'] = None
         except Exception as fault:

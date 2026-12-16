@@ -46,6 +46,7 @@ composed the ports itself, all fixed in this candidate:
 import io
 import json
 import os
+import re
 import stat
 import unittest
 from pathlib import Path
@@ -614,11 +615,29 @@ class TheConnectedCreation(ConnectedCreationCase):
             stack_command.main(["manager", *argv])
         said = io.StringIO()
         with mock.patch("sys.stdout", said):
-            code = stack_command.main(["job", "create", "--schedule", *argv[:verb], *argv[verb + 1:]])
+            from tools import cli_renames  # 05A: the installed flag spellings
+            code = stack_command.main(cli_renames.flag_user(["job", "create", "--schedule", *argv[:verb], *argv[verb + 1:]]))
         self.assertEqual(code, 0, said.getvalue())
         held = json.loads(said.getvalue())
         self.assertEqual(held["job_id"], fixture_job_id("job-cli-first"))
         self.assertEqual(held["work_id"], self.job_work())
+
+    def test_job_create_takes_its_stores_from_the_instance(self):
+        """059 addendum (05B review): `--control` and `--authority` are the
+        instance's own; omitted, both are derived from --instance, and a value
+        naming another store refuses before any effect."""
+        self.installed()
+        argv = self.argv(task="from-instance", statement="Stores from the instance.")
+        for flag in ("--control", "--authority"):
+            at = argv.index(flag)
+            del argv[at:at + 2]
+        said = io.StringIO()
+        self.assertEqual(job_manager.main(argv, stream=said), 0, said.getvalue())
+        self.assertEqual(json.loads(said.getvalue())["job_id"], fixture_job_id("job-from-instance"))
+        other = os.path.join(self.root, "other-control.sqlite3")
+        with self.assertRaisesRegex(ContractRefusal, "--control " + re.escape(other) + " is not this instance's control store .*omit --control"):
+            job_manager.main(self.argv(task="elsewhere", statement="Never created.", control=other), stream=io.StringIO())
+        self.assertEqual(self.submitted(fixture_job_id("job-elsewhere")), [])
 
     def test_the_command_creates_binds_and_submits_one_job(self):
         self.installed()
@@ -2008,7 +2027,7 @@ class CreateTimeWorkLabelsThroughTheRealCommand(ConnectedCreationCase):
         for bad in ("team=core", "v12,hot", "has space", "a" * 65):
             with self.subTest(bad=bad):
                 refusal = self.stopped(self.labelled(bad))
-                self.assertIn("a Work label is 1 to 64 characters",
+                self.assertIn("a Job label is 1 to 64 characters",
                               str(refusal))
         self.assertNotIn(fixture_job_id("job-cli-first"), self.bindings())
         self.assertEqual(

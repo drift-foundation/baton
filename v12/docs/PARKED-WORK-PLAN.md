@@ -142,7 +142,7 @@ baton-v12-stack work capture --instance I --project P --name "Objective" \
 baton-v12-stack job list --instance I --phase parked --project P  # historical
 baton-v12-stack job status W --instance I
 baton-v12-stack job schedule W --instance I --request-file start.json \
-  --source-commit FULL-GIT-COMMIT --task "Implementation name" --work-scope PATH --acceptance "Observable outcome" \
+  --source-commit FULL-GIT-COMMIT --task "Implementation name" --job-scope PATH --acceptance "Observable outcome" \
   [existing template, test-scope, verification, worker and permitted limit operands]  # historical
 ```
 

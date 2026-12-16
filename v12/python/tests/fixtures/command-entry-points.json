@@ -87,8 +87,8 @@
   {"module": "admission_control", "argv": ["pool", "close-worker"]},
   {"module": "admission_control", "argv": ["pool", "reopen-worker"]},
   {"module": "admission_control", "argv": ["pool", "retire-worker"]},
-  {"module": "job_archive_command", "argv": ["manager", "archive-work"]},
-  {"module": "job_archive_command", "argv": ["manager", "restore-work"]},
+  {"module": "job_archive_command", "argv": ["job", "archive"]},
+  {"module": "job_archive_command", "argv": ["job", "restore"]},
   {"module": "worker_assignment", "argv": ["run", "reassign-worker"]},
   {"module": "manual_takeover", "argv": ["job", "take-manual-control"]},
   {"module": "host_phase", "argv": ["job", "open-host-run"]},
@@ -129,5 +129,6 @@
   {"module": "dossier_command", "argv": ["admin", "recovery-manifest"]},
   {"module": "dossier_command", "argv": ["admin", "recovery-check"]},
   {"module": "attempt_diagnostics", "argv": ["attempt", "diagnostics"]},
+  {"module": "job_finish", "argv": ["job", "finish"]},
   {"module": "job_command", "argv": ["run", "close"]}
 ]

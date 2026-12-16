@@ -654,7 +654,9 @@ def report(jobs, job_id, *, observed_of, now):
     from . import projection
 
     boundaries.identity(job_id, "a Job id")
-    snapshot = projection.materialized(jobs)
+    # 059 (performance): only this Job's rows. A whole-store materialization
+    # took about 0.8 s on a live store, once per Run `job close` probes.
+    snapshot = projection.materialized(jobs, job_ids=[job_id])
     if job_id not in snapshot["stages_by_job"]:
         _refuse(f"Job {name_value(job_id)} is not held by this store")
     record = snapshot["cancellations"].get(job_id)

@@ -312,7 +312,7 @@ authority_uuid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))
   --template baton.v12.job-template.implementation-review/3 \
   --task 'First change' --statement 'Make the agreed first change in this project.' \
   --acceptance 'The agreed behavior is implemented and verified.' \
-  --work-scope src --test-scope tests \
+  --job-scope src --test-scope tests \
   --verification 'sh tests/verify.sh' \
   --request-file "$HOME/baton/config/first-run-request.json"
 "$baton" status --instance "$selector"

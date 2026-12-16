@@ -1351,8 +1351,8 @@ class EveryCallerTextFamilyIsBounded(unittest.TestCase):
                            # refusal this case is about.
                            lambda: self.authority.create_work(
                                wide_work, "r.x", operation_id=self.op()))
-        self.assertBounded("no such Work",
-                           "no such Work",
+        self.assertBounded("no such Job",
+                           "no such Job",
                            lambda: self.authority.project_work(
                                "0000000b-W" + "2" * 1_000_000))
 

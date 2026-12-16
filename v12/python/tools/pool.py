@@ -1424,7 +1424,7 @@ def main(argv=None, *, stream=None, runner=None):
                                 "this worker is sealed over")
     composing.add_argument("--record", required=True, metavar="PATH",
                            help="the repository-relative dossier path this "
-                                "instance's Jobs are bound to (the Work's "
+                                "instance's Runs are bound to (the Job's "
                                 "durable record); its FINDING.md and PLAN.md "
                                 "are digested from the checkout")
     composing.add_argument("--checkout", default=None,
@@ -1432,8 +1432,8 @@ def main(argv=None, *, stream=None, runner=None):
                                 "from; omitted, the one this command runs "
                                 "from, and refused when there is none")
     composing.add_argument("--work-id", default=None,
-                           help="the Work this worker serves; omitted, the "
-                                "instance's own Work")
+                           help="the Job this worker serves; omitted, the "
+                                "instance's own Job")
     composing.add_argument("--template", default=TEMPLATE_VERSION,
                            metavar="VERSION",
                            help="the job template this worker is composed "

@@ -21,8 +21,8 @@ RETIRED = {"archive-job": "archive-work", "restore-job": "restore-work"}
 
 
 def retired(verb):
-    raise ContractRefusal("refused", "precondition", "`manager " + verb + "` is retired: Runs are never archived, only Jobs, and a Job's Runs go with it; run `manager "
-                          + RETIRED[verb] + " --instance INSTANCE --job JOB --request-id NEW_UUID` with the Job's display id (e.g. 037) or full Work id")
+    raise ContractRefusal("refused", "precondition", "`manager " + verb + "` is retired: Runs are never archived, only Jobs, and a Job's Runs go with it; run `baton-v12-stack job "
+                          + ("archive" if verb == "archive-job" else "restore") + " J` with the Job's display ID (e.g. 037)")
 
 
 def main(argv, *, clock=None, stream=None):

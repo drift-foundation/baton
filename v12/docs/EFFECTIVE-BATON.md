@@ -296,8 +296,9 @@ of its ended Runs, from the default lists. Archive never closes, cancels or
 deletes anything, and restoring brings the Job back exactly as it was.
 
 ```sh
-baton-v12-stack manager archive-work --instance I --job J --request-id K
-baton-v12-stack manager restore-work --instance I --job J --request-id K2
+baton-v12-stack job finish J
+baton-v12-stack job archive J
+baton-v12-stack job restore J
 ```
 
 Archive when a closed Job no longer helps anyone reading the list. Keep it

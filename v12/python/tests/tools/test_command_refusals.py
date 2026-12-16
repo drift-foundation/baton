@@ -276,18 +276,27 @@ class InstalledErrors(CommandAssertions, unittest.TestCase):
         run = '11111111-1111-4111-8111-111111111111'
         operands = ['--control', 'c', '--authority', 'a', '--instance', '/st', '--route', 'r', '--job-id', 'n',
                     '--work-id', 'W7', '--submission-id', 's', '--project', 'P', '--source-commit', 'f' * 40]
+        # 05A: the suggestion spells the renamed flags as the new leaf takes them.
+        shown = ' '.join(operands).replace('--job-id', '--run-id').replace('--work-id', '--job')
         self.refused(self.invoke(['manager', '--store', '/s', '--incarnation', 'i', '--authority-uuid', 'u',
                                   'fresh-attempt', '--prior-job', run, *operands]),
                      'is now `run fresh-attempt R`; use `baton-v12-stack run fresh-attempt ' + run
-                     + ' --store /s --incarnation i --authority-uuid u ' + ' '.join(operands) + '`')
+                     + ' --store /s --incarnation i --authority-uuid u ' + shown + '`')
+        # The former flags on the new leaf refuse, naming the new spelling.
+        self.refused(self.invoke(['run', 'fresh-attempt', run, '--work-id', 'W7']),
+                     'renamed: `--work-id` on `run fresh-attempt` is now `--job`; use `--job W7`')
+        self.refused(self.invoke(['job', 'create', '--job-id=n']), 'renamed: `--job-id` on `job create` is now `--run-id`; use `--run-id n`')
+        self.refused(self.invoke(['view', '--job', 'R']), 'renamed: `--job` on `view` is now `--run`; use `--run R`')
 
     def test_every_old_spelling_is_refused_naming_the_exact_new_one(self):
         """01L S6a, owner 2026-12-15: no aliases and no dead ends."""
         from tools import cli_renames
         run = '11111111-1111-4111-8111-111111111111'
         for row in cli_renames.RENAMES:
+            if not row.old:
+                continue  # 059: a new verb (`job finish`) has no old spelling to refuse.
             common = ['--instance', '/missing/i.json', '--request-id', 'op-1']
-            job_valued = row.flag == '--work' or row.slot == 'work'
+            job_valued = row.flag == '--work' or row.slot == 'work' or row.old in cli_renames.JOB_VALUED
             old = list(row.old) + ([row.flag, '0AB' if job_valued else run] if row.flag else []) + common
             # S6b: J follows the verb; an old --job R is never reused as J (the
             # instance is missing, so the refusal names the Job of that Run).

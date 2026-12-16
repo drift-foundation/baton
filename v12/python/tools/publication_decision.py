@@ -553,9 +553,9 @@ def main(argv, *, clock=None, stream=None):
                              "decision must not be able to change the "
                              "evidence it is judging")
     parser.add_argument("--authority", default=None,
-                        help="the Authority store whose Work this failure "
+                        help="the Authority store whose Job this failure "
                              "ran under; it resolves the deciding "
-                             "participant's principal and the Work's own "
+                             "participant's principal and the Job's own "
                              "effective scope, and this command writes "
                              "nothing to it")
     parser.add_argument("--instance", default=None,
@@ -568,7 +568,7 @@ def main(argv, *, clock=None, stream=None):
                         help="the deployment's owner-port factory as "
                              "module:attribute; it composes the owner "
                              "authorization, the host OUTPUT owner, the host "
-                             "exclusion, the source-aware consumer, the Work "
+                             "exclusion, the source-aware consumer, the Job "
                              "authorization, the deployment binding and the "
                              "instance guard over this instance's own stores")
     parser.add_argument("--job", default=None,
@@ -586,7 +586,7 @@ def main(argv, *, clock=None, stream=None):
                          help="the acting participant. On "
                               "publication-inspect it is optional and reports "
                               "whether that address holds the decision "
-                              "capability in the Work's own scope; on "
+                              "capability in the Job's own scope; on "
                               "publication-decide it is required and there is "
                               "deliberately no --actor")
     reading.add_argument("--control-report", action="store_true",

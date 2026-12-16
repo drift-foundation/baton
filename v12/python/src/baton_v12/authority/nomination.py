@@ -24,7 +24,7 @@ def _eligible(core, work_id, phase):
     work = core._work(work_id)
     if (work['status'] != 'open' or work['phase'] != phase or work['handler'] is not None
             or work['live_generation'] is not None or work['gate'] is not None or work['contract'] != V12):
-        raise Refusal('nomination requires open unclaimed ungated native Work in phase ' + phase)
+        raise Refusal('nomination requires open unclaimed ungated native Job in phase ' + phase)
     return work
 
 
@@ -59,7 +59,7 @@ def reserve_work_job(core, owner, *, capture, source, job_id, request_digest, ro
         selected = select_project(core, owner, capture['project_uuid'], source)
         winner = work_selection(core, work_id)
         if winner is not None:
-            raise Refusal('Work already selected by Job ' + winner['selection']['job_id'])
+            raise Refusal('Job already selected by Run ' + winner['selection']['job_id'])
         _eligible(core, work_id, 'parked')
         from .drain import permit
         permit(core, instance_id=instance_id, job_id=job_id, request_digest=request_digest,

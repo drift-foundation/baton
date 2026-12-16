@@ -75,9 +75,14 @@ class GitProofAdapter:
         held = target_commit(repository, target["revision"])
         if not isinstance(reference, str) or not reference.startswith("refs/heads/") or _git(repository, "check-ref-format", reference) is None:
             _refuse("the selected target reference is a full branch reference")
+        # 059 (rc.7 field evidence): the branch LISTS the revision when the
+        # revision is reachable from its tip, read in the target repository
+        # itself; an owner's main moves on after the landing commit, and
+        # requiring the tip refused a candidate main does contain.
         listed = _git(repository, "rev-parse", "--verify", reference)
-        if listed != held["commit"]:
-            _refuse("the selected target reference does not list the target revision")
+        if not listed or _git(repository, "merge-base", "--is-ancestor", held["commit"], listed) is None:
+            _refuse("the selected target reference " + reference + " in " + repository + " does not list the target revision "
+                    + held["commit"] + "; name a commit on that branch")
         eligible = review_cycles.integration_checkpoint(self.control, verdict["line_id"])
         if eligible is None or any(eligible[key] != verdict[key] for key in ("line_id", "checkpoint_id", "verdict_id")):
             _refuse("retained evidence does not bind the current accepted verdict")

@@ -1264,6 +1264,15 @@ def _review_rounds(store, operations, job_id, stages, gathered):
     return operations.review_rounds(store, job_id, stages, gathered=gathered["corrections"])
 
 
+def _superseded_attempts(store, operations, job_id, stages):
+    """Job 055: `{"superseded_attempts": [...]}` when a correction or an
+    owner continue superseded an implementation attempt, else nothing."""
+    from .run_progress import superseded_attempts
+    hook = getattr(operations, "superseded_attempts", None)
+    found = hook(store, job_id, stages) if hook is not None else superseded_attempts(store, None, job_id, stages)
+    return {"superseded_attempts": found} if found else {}
+
+
 def status(store, operations, *, observed_at, job_ids=None):
     """The read-only status document, versioned and whole.
 
@@ -1308,6 +1317,14 @@ def status(store, operations, *, observed_at, job_ids=None):
             if entry["state"] == "queued" and entry.get("attempt") and not entry.get("allocation") and not entry.get("cancellation"):
                 from . import scheduler
                 stage["capacity_wait"] = scheduler.capacity_wait(store, entry["attempt"])
+                # 05B (owner 2026-12-16): A READY STAGE NO WORKER CAN EVER
+                # TAKE AS FROZEN is a decision, not a queue. Derived on read
+                # from the frozen stage and the active pool, so a Run stored
+                # before this build is classified with no migration.
+                if stage["capacity_wait"] is None:
+                    impossible = scheduler.admission_impossible(store, entry["attempt"])
+                    if impossible is not None:
+                        stage["admission_impossible"] = impossible
             read_verifier = getattr(operations, "verifier_diagnostics", None)
             if read_verifier is not None:
                 reports = read_verifier(stage)
@@ -1356,6 +1373,8 @@ def status(store, operations, *, observed_at, job_ids=None):
             execution_limits=_job_limits(snapshot, job["job_id"]),
             stages=stages,
             review_rounds=_review_rounds(store, operations, job["job_id"], stages, gathered),
+            # Job 055: ADDITIVE, and absent when no attempt was superseded.
+            **_superseded_attempts(store, operations, job["job_id"], stages),
             # Job 054: ADDITIVE. The Run's current correction hold, with the
             # owner's exact commands; absent when the Run is not held.
             **_correction_hold(snapshot, job["job_id"]),

@@ -167,7 +167,7 @@ class InstalledHelp(unittest.TestCase):
                                         # 035: a retired operand is refused, not offered.
                                         self.assertNotIn(option + ' ', help_text, (argv, option))
                                         continue
-                                    self.assertIn(option, help_text, (argv, option))
+                                    self.assertIn(cli_renames.flag_text(argv, option), help_text, (argv, option))
                                 if not action.option_strings and not isinstance(action, argparse._SubParsersAction):
                                     self.assertIn(action.metavar or action.dest if not action.choices else str(next(iter(action.choices))), help_text)
 
@@ -191,7 +191,7 @@ class InstalledHelp(unittest.TestCase):
                                 if action.help == argparse.SUPPRESS:
                                     self.assertNotIn(option + ' ', help_text, (argv, option))
                                     continue
-                                self.assertIn(option, help_text, (argv, option))
+                                self.assertIn(cli_renames.flag_text(argv, option), help_text, (argv, option))
 
     def test_option_selected_forms_show_both_parsers(self):
         from tools import owner_phase_start, manual_job, job_manager
@@ -212,7 +212,8 @@ class InstalledHelp(unittest.TestCase):
                         for action in parser._actions:
                             for option in action.option_strings:
                                 if option not in hidden and action.help != argparse.SUPPRESS:
-                                    self.assertIn(option, text)
+                                    from tools import cli_renames  # 05A: shown in the user's spelling
+                                    self.assertIn(cli_renames.flag_text(['job', verb] if verb == 'create' else ['run', verb], option), text)
 
     def test_every_top_level_command_answers_help_without_an_instance(self):
         for verb in stack_command.COMMANDS:
@@ -296,7 +297,7 @@ def doc_quotes(path):
 def stack_nouns():
     """Every first word the router serves or refuses by name: installed nouns and retired ones."""
     from tools import cli_renames
-    return {leaf[0] for leaf in installed_leaves()} | {row.old[0] for row in cli_renames.RENAMES}
+    return {leaf[0] for leaf in installed_leaves()} | {row.old[0] for row in cli_renames.RENAMES if row.old}
 
 
 VARIABLE_COMMAND = re.compile(r"(?:^|[\s`(;|&])(?:\$\s+)?[\"']?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?[\"']?\s+([a-z][a-z-]*)")
@@ -524,7 +525,7 @@ class EveryDocumentedCommandIsInstalled(unittest.TestCase):
                             "| `manager cancel-job` | `job cancel J` |\n")
             self.assertEqual(list(doc_bare_refusals(page)),
                              [(1, "manager take-manual-control", False), (2, "manager mark-done", True),
-                              (8, "manager cancel-job", False), (9, "manager cancel-job", False),
+                              (4, "manager archive-work", False), (8, "manager cancel-job", False), (9, "manager cancel-job", False),
                               (10, "manager cancel-job", False)])
 
     def test_the_check_refuses_operands_the_installed_parser_does_not_take(self):
@@ -913,3 +914,70 @@ class TheDesignTableNamesInstalledCommands(unittest.TestCase):
                       " ".join(quote_problems("diagnostics", "attempt diagnostics A", leaves)))
         self.assertIn("no option --expect-job", " ".join(quote_problems("x", "job replace-run J --expect-job R", leaves)))
         self.assertEqual(quote_problems("ok", "attempt logs --logs L --attempt A read", leaves), [])
+
+
+# 05A (owner ruling 2026-12-16): user vocabulary is Job and Run only.
+FORMER = re.compile(r"\bWorks?\b|\barchive-work\b|\brestore-work\b|\bstart-work\b")
+# The modules whose refusals an owner reads straight from a command, and the
+# Authority, whose refusals every Job verb relays.
+REFUSING = ("tools/cli_renames.py", "tools/stack_command.py", "tools/instance.py", "tools/job_command.py",
+            "tools/job_finish.py", "tools/job_archive_command.py", "tools/disposition_command.py",
+            "tools/manual_job.py", "tools/job_manager.py", "tools/start_work.py", "tools/host_phase.py",
+            "tools/dossier_command.py", "tools/owner_phase_start.py", "tools/integration_bundle.py",
+            "tools/runtime_upgrade.py", "tools/item_selector.py", "tools/job_integration_command.py",
+            "tools/job_cancellation.py", "tools/job_capture_command.py")
+_REFUSERS = {"_refuse", "refuse", "InstanceRefusal", "CommandRefusal", "ContractRefusal", "Refusal",
+             "diagnostic", "error", "_refused", "print"}
+
+
+class TheUserVocabularyIsJobAndRun(unittest.TestCase):
+    """A scan over the installed `--help` of every command and the refusal
+    catalogs finds no former word. Allowed: a renamed (refused) spelling where
+    a listing names it beside its new one; persisted ids are values (e.g.
+    `9f4c835e-W12`, an evidence kind `work`), never these words."""
+
+    def test_installed_help_says_job_and_run(self):
+        import json
+        from tools import cli_renames
+        moved = {word for row in cli_renames.RENAMES for word in row.old}
+        inventory = json.loads((V12 / "python" / "tests" / "fixtures" / "command-entry-points.json").read_text())
+        found = []
+        for words in [entry["argv"] for entry in inventory] + [[noun] for noun in stack_command.COMMANDS] + [[]]:
+            for line in installed_help(words).splitlines():
+                hits = FORMER.findall(line)
+                listed = "Renamed:" in line or line.split()[:1] and line.split()[0] in moved
+                if hits and not (listed and set(hits) <= moved):
+                    found.append(" ".join(words) + ": " + line.strip())
+        self.assertEqual(sorted(set(found)), [])
+
+    def test_every_rename_and_flag_refusal_names_only_job_and_run(self):
+        from tools import cli_renames
+        run = "11111111-1111-4111-8111-111111111111"
+        for row in cli_renames.RENAMES:
+            if not row.old:
+                continue
+            argv = [*row.old, *([row.flag, "0AB"] if row.flag else []), "--instance", "/missing/i.json", "--request-id", "op-1"]
+            said = cli_renames.refusal(argv) or ""
+            with self.subTest(old=row.old):
+                self.assertTrue(said, argv)
+                # The refused spelling is quoted once; the fix it names is the new vocabulary.
+                self.assertEqual(FORMER.findall(said.split("` is now `", 1)[-1]), [], said)
+        for leaf, old, new, _, _ in cli_renames.FLAGS:
+            said = cli_renames.flag_refusal([*leaf, run, old, "x"])
+            self.assertIn("is now `" + new + "`", said)
+            self.assertEqual(FORMER.findall(said), [], said)
+
+    def test_the_refusal_catalogs_say_job_and_run(self):
+        found = []
+        pages = [V12 / "python" / name for name in REFUSING] + sorted((V12 / "python" / "src" / "baton_v12" / "authority").glob("*.py"))
+        for page in pages:
+            for node in ast.walk(ast.parse(page.read_text())):
+                if not isinstance(node, ast.Call):
+                    continue
+                name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
+                if name not in _REFUSERS:
+                    continue
+                for held in ast.walk(node):
+                    if isinstance(held, ast.Constant) and type(held.value) is str and FORMER.search(held.value):
+                        found.append(page.name + ":" + str(held.lineno) + ": " + held.value.strip()[:80])
+        self.assertEqual(found, [])

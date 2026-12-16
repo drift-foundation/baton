@@ -150,7 +150,7 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
         stage = matches[0]
         work = authority.project_work(stage['work_id'])
         if not authority.holds_capability(actor['participant'], 'start-phase', scope=work['scope']):
-            owner.refuse('the installed owner needs the start-phase capability in this Work scope')
+            owner.refuse("the installed owner needs the start-phase capability in this Job's scope")
         requested = dict(job_id=job_id, phase=phase, operation_id=operation_id,
                          body=body, candidate=candidate, evidence=list(evidence), **({'provider': provider} if provider is not None else {}))
         if jobs.operation_record(owner.request_identity(requested)) is not None:

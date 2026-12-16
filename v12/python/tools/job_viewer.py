@@ -322,12 +322,12 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
                      # 04N: the Run's counts are their own field BEFORE the
                      # headline, which stays the row's last field.
                      + ("   " + observed["progress"] if observed["progress"] else "")
-                     + "   " + (word if observed["closed_settled"] else word + " · " + observed["labelled_headline"] if word else observed["labelled_headline"])
+                     + "   " + (job_observation.closed_index_word(observed) if observed["closed_settled"] else word + " · " + observed["labelled_headline"] if word else observed["labelled_headline"])
                      + (" · " + job_observation.index_reason(observed) if job_observation.index_reason(observed) else ""))
         if observed["headline_reason"]:
             lines.append("  " + observed["headline_reason"])
         if earlier.get(job.get("job_id")):
-            lines.append("  " + job_archive.earlier_line(earlier[job["job_id"]]) + " (Run detail: view --job RUN_UUID)")
+            lines.append("  " + job_archive.earlier_line(earlier[job["job_id"]]) + " (Run detail: view --run RUN_UUID)")
         lines.append("  Run age " + job_observation.job_age(job, observed_at))
         lines.append("  " + observed["summary"])
         if job.get("control_mode"):

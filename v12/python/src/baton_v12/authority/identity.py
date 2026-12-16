@@ -238,7 +238,7 @@ def check_work_id(value, *, what="work_id"):
     what = label_of(what)
     if type(value) is not str or _WORK_ID.match(value) is None:
         raise Refusal(
-            f"{what} is {name_of(value)}; a Work id is the full canonical "
+            f"{what} is {name_of(value)}; a Job id is the full canonical "
             f"<8 hex>-W<positive> identity and a local selector is not one")
     return value
 
@@ -416,13 +416,13 @@ def assignment_key(assignment, *, what="assignment"):
             f"document")
     if set(assignment) != {"work_ref", "participant", "generation"}:
         raise Refusal(
-            f"{what} must be the full four-part identity (authority UUID, Work "
+            f"{what} must be the full four-part identity (authority UUID, Job "
             f"id, participant, generation); a participant alone is not an "
             f"assignment")
     reference = assignment["work_ref"]
     if type(reference) is not dict or set(reference) != {"authority_uuid", "work_id"}:
         raise Refusal(
-            f"{what} must carry the full work_ref (authority UUID and Work id)")
+            f"{what} must carry the full work_ref (authority UUID and Job id)")
     check_authority_uuid(reference["authority_uuid"], what=f"{what}.authority_uuid")
     check_work_id(reference["work_id"], what=f"{what}.work_id")
     check_participant(assignment["participant"], what=f"{what}.participant")

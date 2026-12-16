@@ -20,7 +20,7 @@ another candidate, or record-integration -- is refused naming the disposition
 that exists. The two share one operation identity, so if they race exactly one
 succeeds.
 
-Owner decision M386422 (2026-11-26). Works with every service stopped: it opens
+Owner decision M386422 (2026-11-26). It works with every service stopped: it opens
 the Job store to append one journalled receipt and reads the control store and
 the target repository read-only. It starts nothing, changes no stage, attempt,
 line, custody or verdict, and prints the receipt as one JSON line. An identical

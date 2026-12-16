@@ -491,6 +491,6 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
         if batch:
             print("upgraded   all selected worker policies and images; start the stack with the new runtime", file=stream)
         else:
-            print("stores, Jobs, Works and configuration unchanged; start the stack "
+            print("stores, Jobs, Runs and configuration unchanged; start the stack "
                   "to serve them with the new runtime", file=stream)
         return 0

@@ -158,11 +158,11 @@ class PackagedCreationCase(connected.ConnectedCreationCase):
                 "--authority", self.owned["authority_store"],
                 "--project", self.creation_project,
                 "--task", task or self.TASK,
-                "--job-id", fixture_job_id("job-" + (task or self.TASK)),
+                "--run-id", fixture_job_id("job-" + (task or self.TASK)),
                 "--request-file", str(Path(self.root) / ("request-" + uuid.uuid4().hex + ".json")),
                 "--statement", statement or self.STATEMENT,
                 "--acceptance", self.ACCEPTANCE,
-                "--work-scope", self.SCOPE] + list(extra)
+                "--job-scope", self.SCOPE] + list(extra)
 
     def packaged_create(self, task=None, statement=None, *extra):
         return self.ran(*self.packaged_argv(task, statement, *extra))

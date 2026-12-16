@@ -656,6 +656,26 @@ class NativeIntegrationProof(JobManagerCase):
         self.assertEqual(evidence["merged_paths"], [])
         self.assertEqual(evidence["other_content"], ["other-feature", "unrelated"])
 
+    def test_a_landing_commit_behind_main_with_a_stale_mirror_is_proved_in_the_target(self):
+        """059 (rc.7 field case): the owner's main moved on after the landing
+        commit, and the retained line (the instance's source mirror) has none
+        of the target's commits. The branch is read in --repository and lists
+        every revision reachable from its tip; a revision off the branch still
+        refuses, naming the branch and repository."""
+        landed = self.revision
+        self.git(self.target, "checkout", "-q", "-b", "side", self.prior)
+        (self.target / "side").write_bytes(b"off main\n")
+        off = self.commit(self.target)
+        self.git(self.target, "checkout", "-q", "main")
+        (self.target / "later").write_bytes(b"main moved on\n")
+        self.commit(self.target)
+        self.assertNotEqual(subprocess.run(["git", "-C", str(self.source), "cat-file", "-e", landed],
+                                           env=self.env, capture_output=True).returncode, 0)
+        with self.assertRaisesRegex(ContractRefusal, "refs/heads/main in " + str(self.target) + " does not list the target revision " + off):
+            self.record(target={**self.selected(), "revision": off})
+        receipt = self.record()
+        self.assertEqual(receipt["target"]["revision"], landed)
+
     def test_adjacent_appended_sections_on_a_shared_file_merge_and_are_listed(self):
         self.appended_sections_case()
         (self.target / "TESTING.md").write_bytes(self.shared_reviewed + b"\n## other section\nanother accepted candidate\n")

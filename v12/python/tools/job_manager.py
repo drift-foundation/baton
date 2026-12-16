@@ -866,8 +866,8 @@ def _fresh_attempt_options(retrying):
                                "runtime ceased and its resource returned, "
                                "and unknown refuses rather than proceeds")
     retrying.add_argument("--authority", required=True,
-                          help="the Authority store whose Work this attempt "
-                               "runs under; the prior Job's Work is reused "
+                          help="the Authority store whose Job this attempt "
+                               "runs under; the prior Run's Job is reused "
                                "when it is open, which is what makes the "
                                "installed workers able to serve it")
     retrying.add_argument("--instance", required=True,
@@ -876,8 +876,8 @@ def _fresh_attempt_options(retrying):
                                "and whose selector is asked whether a worker "
                                "can serve each stage")
     retrying.add_argument("--route", default=None,
-                          help="the route a Work is created under, used only "
-                               "when the selected Work does not exist yet; "
+                          help="the route a Job is created under, used only "
+                               "when the selected Job does not exist yet; "
                                "omitted, the deployment's own implementation "
                                "route, and an explicit route no configured "
                                "implementation worker handles is refused")
@@ -886,7 +886,7 @@ def _fresh_attempt_options(retrying):
                                "prior one when omitted, so no operator or "
                                "model has to invent a name")
     retrying.add_argument("--work-id", default=None,
-                          help="the Work this attempt runs under; the prior "
+                          help="the Job this attempt runs under; the prior "
                                "Job's when omitted")
     retrying.add_argument("--submission-id", default=None,
                           help="the submission identity; derived from the "
@@ -905,6 +905,26 @@ def fresh_attempt_main(argv, *, clock=None, stream=None):
     _fresh_attempt_options(parser)
     taken = parser.parse_args(argv)
     return _fresh_attempt(taken, clock or _utc_clock(), stream if stream is not None else sys.stdout)
+
+
+def _instance_stores(taken):
+    """059 (owner ruling 2026-12-16): the control and Authority stores are the
+    instance's own. Omitted, each is derived from --instance; given, a value
+    naming another store refuses, naming the instance's."""
+    from tools import instance
+    if taken.instance is None:
+        taken.instance = instance.own_selector()
+    if os.path.isfile(str(taken.instance)):
+        taken.instance = os.path.dirname(os.path.realpath(str(taken.instance)))  # an instance.json names its root
+    places = instance.layout(os.path.realpath(str(taken.instance)))
+    for name, place in (("control", "control_store"), ("authority", "authority_store")):
+        given = getattr(taken, name)
+        if given is None:
+            setattr(taken, name, places[place])
+        elif os.path.realpath(str(given)) != os.path.realpath(places[place]):
+            raise ContractRefusal("refused", "precondition",
+                                  "--" + name + " " + str(given) + " is not this instance's " + name + " store "
+                                  + places[place] + "; omit --" + name + " (the instance's own is used)")
 
 
 def _create(taken, clock, stream):
@@ -934,11 +954,12 @@ def _create(taken, clock, stream):
     from baton_v12.job_manager import creation, creation_requests
     from baton_v12.worker_manager import workspaces
 
+    _instance_stores(taken)
     request = _creation_request(taken)
     if taken.command == "start-work":
         from baton_v12.authority import Authority
         if not taken.work:
-            raise ContractRefusal("refused", "precondition", "start-work requires --work")
+            raise ContractRefusal("refused", "precondition", "`job schedule` requires J")
         with Authority.open_readonly(taken.authority, expected_authority_uuid=taken.authority_uuid) as authority:
             # `--work` accepts the compact operator-facing Work ID beside the
             # full canonical identity. Resolved before anything is retained,
@@ -947,15 +968,15 @@ def _create(taken, clock, stream):
             taken.work = authority.resolve_work(taken.work)
             capture = authority.work_capture(taken.work)
         if capture is None or (taken.project is not None and taken.project != capture["project_uuid"]):
-            raise ContractRefusal("refused", "precondition", "start-work requires the captured project")
+            raise ContractRefusal("refused", "precondition", "`job schedule` requires the captured project")
         request.update(schema=creation.START_REQUEST_SCHEMA, capture=capture, project_uuid=capture["project_uuid"])
         if taken.source_commit is None:
-            raise ContractRefusal("refused", "precondition", "start-work requires --source-commit with an exact Git commit")
+            raise ContractRefusal("refused", "precondition", "`job schedule` requires --source-commit with an exact Git commit")
         request["source_commit"] = taken.source_commit
     elif taken.source_commit is not None:
-        raise ContractRefusal("refused", "precondition", "--source-commit requires start-work")
+        raise ContractRefusal("refused", "precondition", "--source-commit is for `job schedule J`")
     elif taken.work is not None:
-        raise ContractRefusal("refused", "precondition", "existing Work requires start-work")
+        raise ContractRefusal("refused", "precondition", "an existing Job is scheduled with `job schedule J`, not created")
     place = {"instance": os.path.realpath(str(taken.instance)),
              "authority": os.path.realpath(str(taken.authority)),
              "route": taken.route}
@@ -1846,12 +1867,12 @@ def _producers_of(configuration, *, worker_id=None):
 
 
 DELEGATED_HELP = {
-    "start-work": "Start a captured Work as an ordinary Job.",
+    "start-work": "Schedule a captured Job's first Run.",
     "reassign-worker": "Reassign a Job to an eligible configured worker.",
     "replace-run": "Request a replacement Run for a Job.",
     "withdraw-replacement": "Withdraw an unadmitted replacement request.",
     "take-manual-control": "Put an ordinary Job under owner phase control.",
-    "open-host-run": "Open a MANUAL host Run for an existing Work; dispatches no worker.",
+    "open-host-run": "Open a MANUAL host Run for an existing Job; dispatches no worker.",
     "add-host-phase": "Declare a planned host phase on a MANUAL Run.",
     "start-host-phase": "Start a host phase on a MANUAL Run; reserves no allocation.",
     "note-host-phase": "Append an attributed note or finding to an open host phase.",
@@ -1871,8 +1892,8 @@ DELEGATED_HELP = {
     "decline-integration": "Record the owner decision not to integrate.",
     "archive-work": "Hide a closed Job and all its ended Runs.",
     "restore-work": "Restore visibility of an archived Job.",
-    "archive-job": "Retired Run verb; use archive-work for Job visibility.",
-    "restore-job": "Retired Run verb; use restore-work for Job visibility.",
+    "archive-job": "Retired Run verb; use `job archive J` for Job visibility.",
+    "restore-job": "Retired Run verb; use `job restore J` for Job visibility.",
     "drain-admissions": "Hold first dispatch of newly submitted Runs.",
     "resume-admissions": "Resume admissions for the selected drain epoch.",
     "drain-status": "Read the current admission drain.",
@@ -2103,24 +2124,25 @@ def main(argv, *, clock=None, stream=None):
     creating = commands.add_parser(
         "create", aliases=["start-work"],
         help=argparse.SUPPRESS, description="Create one ordinary Job from a versioned template.")
-    creating.add_argument("--source-commit", help="required exact Git commit for start-work (no refs or defaults)")
-    creating.add_argument("--work", help="captured Work selected by start-work")
-    creating.add_argument("--instance", required=True,
-                          help="the deployment's state root, whose installed "
-                               "workers supply this Job's Work, input "
+    creating.add_argument("--source-commit", help="required exact Git commit for job schedule (no refs or defaults)")
+    creating.add_argument("--work", help="captured Job selected by job schedule")
+    creating.add_argument("--instance", default=None,
+                          help="the deployment's state root or its instance.json "
+                               "(omitted, the command's own instance), whose installed "
+                               "workers supply this Run's Job, input "
                                "digest, policy digest and runtime profiles, "
                                "and whose own bootstrap publishes its "
                                "binding")
-    creating.add_argument("--control", required=True,
+    creating.add_argument("--control", default=None,
                           help="the Worker Manager control store, opened "
                                "READ-ONLY: a creation reads nothing of it "
                                "but the instance guard beside its workspace "
-                               "root")
-    creating.add_argument("--authority", required=True,
-                          help="the Authority store whose Work this Job runs "
-                               "under; the deployment's derived Work is "
+                               "root; omitted, the instance's own (059)")
+    creating.add_argument("--authority", default=None,
+                          help="the Authority store whose Job this Run runs "
+                               "under; the deployment's derived Job is "
                                "reused when it is open and created once when "
-                               "it does not exist")
+                               "it does not exist; omitted, the instance's own")
     creating.add_argument("--task", required=True,
                           help="required nonblank display name; duplicate names are allowed")
     creating.add_argument("--design-profile", action="append", help="eligible installed designer profile; repeat for alternatives")
@@ -2131,7 +2153,7 @@ def main(argv, *, clock=None, stream=None):
     creating.add_argument("--statement", required=True,
                           help="the task as stated. Preserved in the "
                                "resolution and enforced by nothing; the "
-                               "authoritative statement is the Work's own "
+                               "authoritative statement is the Job's own "
                                "dossier")
     creating.add_argument("--acceptance", required=True, action="append",
                           metavar="CRITERION",
@@ -2149,7 +2171,7 @@ def main(argv, *, clock=None, stream=None):
                                "test-change authority")
     creating.add_argument("--test-scope", action="append", default=[],
                           metavar="PATH",
-                          help="one repository-relative path this Work may "
+                          help="one repository-relative path this Job may "
                                "change tests at, repeatable and empty by "
                                "default. This is the bounded test-change "
                                "scope the submission carries as test_scope")
@@ -2168,14 +2190,14 @@ def main(argv, *, clock=None, stream=None):
                                "than an assumption so a later source "
                                "selection has somewhere to go")
     creating.add_argument("--route", default=None,
-                          help="the route a Work is created under, used only "
-                               "when the deployment's derived Work does not "
+                          help="the route a Job is created under, used only "
+                               "when the deployment's derived Job does not "
                                "exist yet; omitted, the deployment's own "
                                "implementation route (the one its bootstrap "
                                "registers the implementation workers on), and "
                                "an explicit route no configured implementation "
-                               "worker handles is refused before any Work or "
-                               "Job is created")
+                               "worker handles is refused before any Job or "
+                               "Run is created")
     creating.add_argument("--wait-seconds", type=int,
                           default=REQUEST_WAIT_SECONDS,
                           help="when this instance's manager is serving, it "
@@ -2212,22 +2234,22 @@ def main(argv, *, clock=None, stream=None):
                                "installed verification runs")
     creating.add_argument("--label", action="append", default=None,
                           metavar="LABEL",
-                          help="one plain Work label, repeatable, applied "
-                               "ONLY when this creation makes the Work "
+                          help="one plain Job label, repeatable, applied "
+                               "ONLY when this creation makes the Job "
                                "(W29401/W29400). A label is one opaque "
                                "lower-case value and never a name=value tag; "
-                               "if the deployment's derived Work already "
+                               "if the deployment's derived Job already "
                                "exists, a creation naming labels refuses by "
-                               "name -- whether or not the Work carries them "
+                               "name -- whether or not the Job carries them "
                                "-- rather than mutating or claiming it, and "
                                "reserves nothing; the one creation that "
                                "reuses it with labels is the creation that "
-                               "minted it, run again with the Work still "
+                               "minted it, run again with the Job still "
                                "carrying exactly what it minted (a refusal "
                                "past the reservation names the exact acts "
-                               "that restore that, or requires a new Job "
-                               "identity). Use `baton-v12-stack work "
-                               "label-work` for an existing Work, which is "
+                               "that restore that, or requires a new Run "
+                               "identity). Use `baton-v12-stack job "
+                               "label J` for an existing Job, which is "
                                "an attributable authorized act of its own, "
                                "then create without --label")
     creating.add_argument("--control-profile", default=None,

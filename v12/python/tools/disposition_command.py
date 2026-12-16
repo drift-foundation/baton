@@ -116,7 +116,7 @@ CLOSED = "closed"
 # What each answer MEANS, in the one sentence an operator needs. Kept beside the
 # constants so an answer and its explanation cannot drift apart.
 MEANING = {
-    NO_CANDIDATE: "this Work has published no candidate, so no owner act is "
+    NO_CANDIDATE: "this Job has published no candidate, so no owner act is "
                   "due; nothing here is waiting on a human",
     AWAITING_VERIFICATION: "the latest candidate has no passed verification, "
                            "so execution has not produced a checkable result "
@@ -139,7 +139,7 @@ MEANING = {
     CLOSURE_DUE: "the candidate is approved and its human integration is "
                  "recorded; the owner's closure on the selected acceptance is "
                  "due",
-    CLOSED: "this Work is terminal and its outcome is recorded; no further "
+    CLOSED: "this Job is terminal and its outcome is recorded; no further "
             "disposition is due",
 }
 
@@ -692,6 +692,11 @@ def _closure_request(taken, expect):
 # -- the verbs ---------------------------------------------------------------
 
 def _pending(taken):
+    _say(pending_answer(taken))
+    return 0
+
+
+def pending_answer(taken):
     """What is due on one Work, and who owes it. READ-ONLY.
 
     A deployment-wide inventory is deliberately NOT here. This authority's
@@ -765,8 +770,7 @@ def _pending(taken):
                 capability: authority.holds_capability(
                     taken.participant, capability, scope=work["scope"])
                 for capability in ("approve", "integrate", "close")}
-        _say(answer)
-    return 0
+    return answer
 
 
 def _decide(taken, disposition):
@@ -1335,13 +1339,13 @@ def main(argv=None):
                               "identity this close ends, when one is live")
 
     elsewhere = verbs.add_parser(
-        "satisfied-elsewhere", help="close a Work already delivered elsewhere, with owner-attested evidence",
-        description="Record delivery elsewhere without accepting a candidate of this Work. Evidence is an owner citation, not a verified review or integration receipt.")
+        "satisfied-elsewhere", help="close a Job already delivered elsewhere, with owner-attested evidence",
+        description="Record delivery elsewhere without accepting a candidate of this Job. Evidence is an owner citation, not a verified review or integration receipt.")
     acting(elsewhere)
     elsewhere.add_argument("--rationale", required=True)
     elsewhere.add_argument("--evidence-kind", required=True, choices=("main-commit", "work", "job"))
     elsewhere.add_argument("--evidence-reference", required=True,
-                           help="full lowercase commit hash, canonical full Work ID, or Job identity")
+                           help="full lowercase commit hash, canonical full Job ID, or Run UUID")
     elsewhere.add_argument("--expect-assignment", default=None,
                            help="JSON file naming the exact live assignment being ended")
     elsewhere.set_defaults(outcome="satisfied-elsewhere", proposal=None, expect_candidate_digest=None, root=None)

@@ -355,7 +355,7 @@ def _verify(taken):
         held = authority.dossier_of(taken.work)
         if held is None:
             return _refused(
-                f"Work {taken.work!r} has no canonical dossier in this "
+                f"Job {taken.work!r} has no canonical dossier in this "
                 f"authority, so there is no evidence to verify")
         cited = authority.dossier_evidence(held["work_id"])
         # THE AUTHORITY'S OWN IDENTITY, asked of the authority rather than

@@ -26,8 +26,8 @@ STEPS = dict(
     create='baton-v12-stack job create --title TITLE --objective TEXT --request-id NEW_UUID --instance INSTANCE',
     ruling='baton-v12-stack run thread ruling {run} --instance INSTANCE --body TEXT --request-id NEW_UUID',
     status='baton-v12-stack job status {job} --instance INSTANCE',
-    schedule=('baton-v12-stack job schedule {job} --instance INSTANCE --task TASK --acceptance TEXT --work-scope PATH'
-              ' --source-commit COMMIT --job-id NEW_UUID --request-file NEW_FILE'),
+    schedule=('baton-v12-stack job schedule {job} --instance INSTANCE --task TASK --acceptance TEXT --job-scope PATH'
+              ' --source-commit COMMIT --run-id NEW_UUID --request-file NEW_FILE'),
 )
 
 
@@ -52,7 +52,7 @@ def stale_nomination(capture, current):
     return ('Job ' + str(job) + ' was revised after this schedule request was composed (the request binds objective revision '
             + str(then) + ', the Job is at revision ' + str(now) + '), and this request id stays refused. Re-read it with '
             + step('status', job=job) + ', then retry ' + step('schedule', job=job)
-            + ' with your other operands unchanged and a NEW request id (--job-id and --request-file)')
+            + ' with your other operands unchanged and a NEW request id (--run-id and --request-file)')
 
 
 def revisions(core, work_id):

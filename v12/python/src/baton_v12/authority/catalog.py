@@ -183,7 +183,7 @@ def create_project_work(core, owner, *, project_uuid, source, job_id, work_id,
         permit(core, instance_id=instance_id, job_id=job_id, request_digest=request_digest,
                operation_id=binding_operation, work_id=work_id)
         if core.work_creation(work_id) is not None:
-            raise Refusal("project creation cannot adopt an existing unbound Work")
+            raise Refusal("project creation cannot adopt an existing unbound Job")
         core.create_work(work_id, route, contract=contract, labels=labels,
                          operation_id=operation_id)
         receipt = dict(schema="baton.v12.project-job-binding/1", authority_uuid=core.authority_uuid,

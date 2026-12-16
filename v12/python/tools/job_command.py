@@ -82,6 +82,10 @@ def run(row, rest):
         if any(word == flag or word.startswith(flag + "=") for word in rest):
             _refuse("`" + said + "` takes the Job as its first operand (J), not " + flag + ": use `" + said + " J ...`"
                     + ("; a Run identity is never a Job identity" if flag == "--job" else ""))
+    if row.handler.startswith("tools.job_finish:"):
+        # 059: these take only J; the instance defaults to the command's own.
+        from tools import job_finish
+        rest = job_finish.with_own_instance(rest)
     if row.slot == "work?" and (not rest or rest[0].startswith("-")):
         return cli_renames.resolve(row)(words + rest, **named)
     if not rest or rest[0].startswith("-"):
@@ -97,6 +101,8 @@ def run(row, rest):
     with opened as authority, _selector_refusals():
         pin = item_selector.job(authority, item)
         if row.slot == "pin":
+            if selector is None:
+                _refuse("`" + said + "` needs the instance that owns the Job: add --instance <instance.json>")
             return cli_renames.resolve(row)(pin, rest, authority=authority, selector=selector)
         if row.slot in ("work", "work?"):
             argv = words + rest + [row.flag or "--work", pin.work_id]
@@ -386,8 +392,12 @@ def owning_parser(row):
     # A refusal-only row (an old spelling) shows its dispatched row's help.
     row = next((one for one in cli_renames.RENAMES if one.new == row.new and one.purpose is not None), row)
     if row.slot == "pin":
-        parser = command_errors.ArgumentParser(prog=cli_renames.spelled(row.new), description=close.__doc__.split("\n\n")[0])
-        _close_options(parser)
+        if row.handler.startswith("tools.job_finish:"):
+            from tools import job_finish
+            parser = job_finish.parser_for(row.new[1])
+        else:
+            parser = command_errors.ArgumentParser(prog=cli_renames.spelled(row.new), description=close.__doc__.split("\n\n")[0])
+            _close_options(parser)
         return _item_first(parser, parser.add_argument("J", help="the Job: display ID such as 0AB, or full <8 hex>-W<n>"))
     words, named = _named(row)
     if row.new == ("run", "start-phase"):

@@ -54,7 +54,7 @@ def open_thread(core, owner, *, work, thread, operation_id):
         core._work(work_id)
         if core._store.get("SELECT 1 AS held FROM work_thread WHERE work_id=? AND thread=?",
                            work_id, named) is not None:
-            raise Refusal(f"Work {name_of(work_id)} already carries the thread {name_of(named)}")
+            raise Refusal(f"Job {name_of(work_id)} already carries the thread {name_of(named)}")
         core._store.run(
             "INSERT INTO work_thread (work_id, thread, opened_by, operation_id, opened_at) "
             "VALUES (?, ?, ?, ?, ?)", work_id, named, actor["participant"], operation_id, at)
@@ -81,7 +81,7 @@ def post(core, owner, *, work, thread, body, operation_id):
         if core._store.get("SELECT 1 AS held FROM work_thread WHERE work_id=? AND thread=?",
                            work_id, named) is None:
             raise Refusal(
-                f"Work {name_of(work_id)} has no thread {name_of(named)}; open it first")
+                f"Job {name_of(work_id)} has no thread {name_of(named)}; open it first")
         core._store.run(
             "INSERT INTO work_discussion (work_id, thread, author, body, operation_id, recorded_at) "
             "VALUES (?, ?, ?, ?, ?, ?)", work_id, named, actor["participant"], said,

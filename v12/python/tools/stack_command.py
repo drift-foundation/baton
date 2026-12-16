@@ -362,8 +362,17 @@ def main(argv=None):
     if said is None and not any(word in ("-h", "--help") for word in argv):
         # 035: `--request-id` is the one retry operand; a former one refuses.
         said = cli_renames.former_request(argv)
+    if said is None:
+        # 05A: a flag spelled with a former word refuses naming its new spelling.
+        said = cli_renames.flag_refusal(argv)
     if said is not None:
         raise command_errors.CommandRefusal(said)
+    if _renamed_leaf(argv):
+        return _with_renamed_flags(argv)
+    return _dispatch(argv)
+
+
+def _dispatch(argv):
     subcommand, operands = argv[0], argv[1:]
     if subcommand not in COMMANDS:
         command_errors.diagnostic("refused: no subcommand named " + repr(subcommand)
@@ -374,6 +383,35 @@ def main(argv=None):
     if given is None:
         return COMMANDS[subcommand](operands)
     return _receipt_spelling(given, lambda: COMMANDS[subcommand](operands))
+
+
+def _renamed_leaf(argv):
+    from tools import cli_renames
+    return bool(cli_renames._flag_rows(argv))
+
+
+def _with_renamed_flags(argv):
+    """05A: serve a leaf whose flags were renamed. The owning parser gets its
+    wire spelling; everything it says is shown in the user's spelling."""
+    import contextlib
+    import io
+    from tools import cli_renames
+    wire = cli_renames.flag_wire(argv)
+    if not any(word in ("-h", "--help") for word in argv):
+        # A running command's output streams (e.g. `view --interval`); only
+        # its refusal is respelled.
+        try:
+            return _dispatch(wire)
+        except command_errors.CommandRefusal as refusal:
+            raise command_errors.CommandRefusal(cli_renames.flag_text(argv, str(refusal))) from None
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            return _dispatch(wire)
+    finally:
+        sys.stdout.write(cli_renames.flag_text(argv, out.getvalue()))
+        sys.stderr.write(cli_renames.flag_text(argv, err.getvalue()))
+        sys.stdout.flush()
 
 
 def _request_id(operands):

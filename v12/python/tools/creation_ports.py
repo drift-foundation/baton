@@ -154,6 +154,8 @@ class DeploymentDerivation:
                     raise BindingRefusal("requested profile is not installed for this role")
             lanes[kind] = found
         if isinstance(selection, dict):
+            self._admissible_review(lanes, diversity, producer)
+        if isinstance(selection, dict):
             from baton_v12.job_manager import creation
             from tools import job_task, pool_policy
             # Bootstrap Work is provenance, not a constraint on an ordinary
@@ -320,6 +322,58 @@ class DeploymentDerivation:
                 + f". A Job carries one {what} and this port will not choose "
                 f"one of them for it")
         return next(iter(seen))
+
+    @staticmethod
+    def add_reviewer_words():
+        """05B: the one fix command both refusals below quote (tests parse it)."""
+        return ["pool", "add-worker", "<worker-id>", "--instance", "<instance.json>", "--request-id",
+                "<new-uuid>", "--role", "review", "--account", "<account>"]
+
+    @staticmethod
+    def _provider_of(worker):
+        return ((worker["deployment"].get("provider_contract") or {}).get("selection") or {}).get("provider")
+
+    def _admissible_review(self, lanes, diversity, producer):
+        """05B (owner 2026-12-16): refuse, before any effect, a selection whose
+        review the scheduler could never admit.
+
+        The same frozen filters the scheduler applies at admission
+        (`scheduler._eligible_workers`): the review profile choice, hard
+        independence from the producer, and required provider diversity
+        against the producer's provider. Every producer this Job may be
+        given is checked, because the review is ranked against whichever one
+        produces; one producer with no admissible reviewer is a Run that
+        would sit with nothing able to review it.
+        """
+        reviewers = lanes.get("review")
+        if not reviewers:
+            return
+        producers = list(lanes.get("implementation", [])) + list(lanes.get("design", []))
+        from tools import command_errors
+        profiles = ", ".join(sorted({one["deployment"]["profile_name"] for one in reviewers}))
+        for one in producers:
+            independent = [r for r in reviewers if r["worker_id"] != one["worker_id"]
+                           and r["deployment"]["participant"] != one["deployment"]["participant"]]
+            if not independent:
+                raise BindingRefusal(
+                    f"no eligible review worker (profiles {profiles}) is independent of {one['role']} worker "
+                    f"{one['worker_id']!r}, so this Job's review could never be admitted. Fix: change or drop "
+                    f"--review-profile, or add an independent reviewer with `" + command_errors.installed_line(self.add_reviewer_words()) + "`; nothing was created")
+            if diversity != "required":
+                continue
+            provider = self._provider_of(one)
+            diverse = [r for r in independent if provider is not None and self._provider_of(r) not in (None, provider)]
+            if not diverse:
+                runs = ", ".join(sorted({str(self._provider_of(r)) for r in independent}))
+                pinned = ("" if producer is not None or len(lanes.get("implementation", [])) < 2 else
+                          ", pin an implementation worker whose provider differs with --implementation-worker")
+                raise BindingRefusal(
+                    f"--provider-diversity required cannot be met: {one['role']} worker {one['worker_id']!r} runs "
+                    f"{provider if provider is not None else 'an unrecorded provider'} and every eligible review "
+                    f"profile ({profiles}) runs {runs}, so this Job's review could never be admitted. Fix: change or "
+                    f"drop --review-profile to include a reviewer of another provider, add a reviewer of another "
+                    f"provider with `" + command_errors.installed_line(self.add_reviewer_words())
+                    + "`" + pinned + ", or use --provider-diversity preferred; nothing was created")
 
     def _profile_choices(self, kind, found, choices, diversity):
         profiles = sorted({(one["deployment"]["profile_name"], one["deployment"]["profile_digest"]) for one in found})

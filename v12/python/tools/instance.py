@@ -252,6 +252,23 @@ def malformed(document, place):
     return None
 
 
+def own_selector():
+    """059 (owner ruling 2026-12-16): the instance a command runs from when
+    --instance is omitted -- the CLI's own instance. An installed command is
+    `<destination>/distro/baton-v12-stack`, so its instance is
+    `<destination>/instance.json`; a source checkout has none and is told to
+    name one."""
+    import sys
+    from tools import stack_command
+    if stack_command.frozen():
+        for executable in (os.path.abspath(sys.executable), os.path.realpath(sys.executable)):
+            candidate = Path(executable).parent.parent / FILENAME
+            if Path(executable).parent.name == DISTRO and candidate.is_file():
+                return selector_path(str(candidate))
+    raise InstanceRefusal("this command is not running from an installed instance, so it has no instance of its own; "
+                          "name one with --instance <instance.json>")
+
+
 def selector_path(place):
     """Bind CLI input to its caller's cwd before recording durable operands.
 

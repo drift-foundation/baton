@@ -37,7 +37,7 @@ def invoke(arguments):
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
         try:
-            code = (disposition_command.main(arguments) if found[0].new == ('job', 'close')
+            code = (disposition_command.main(arguments) if found[0].new in (('job', 'close'), ('job', 'decisions'))
                     else stack_command.main(found[1]))
         except command_errors.CommandRefusal as refusal:
             command_errors.diagnostic('refused: ' + str(refusal))

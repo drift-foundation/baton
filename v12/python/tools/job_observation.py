@@ -204,6 +204,11 @@ def decision_actions(job, phases):
                 + "; " + cancel)
         if phase["state"] in TERMINAL_STATES:
             continue
+        impossible = admission_impossible(stage, phase)
+        if impossible and type(job.get("cancellation")) is not dict:
+            # 05B (owner 2026-12-16): a ready phase no worker can ever take as
+            # frozen is an owner decision naming its cause and exits, never QUEUED.
+            add(identity, impossible_reason(impossible), impossible_commands(impossible, job))
         hold = _owner_hold(stage)
         failed_provider = hold and _mapping(stage.get("runtime")).get("provider_failure")
         if failed_provider and phase["live_attempt"] and not _owner_decision(stage, job):
@@ -853,7 +858,12 @@ def _stage_line(stage, observed_at, job=None, *, fault_sentence=None):
     for one in interpreted["attempts"]:
         if one["admission"] != "admitted":
             continue
-        if not one["live"] or stage.get("state") == "exceptional":
+        superseded = None if one["live"] else superseded_line(job, one)
+        if superseded is not None:
+            # Job 055: a superseded attempt did not fail; it reads why it
+            # ended, never the failure-cause shape.
+            one["superseded"], one["causes"] = True, [superseded]
+        elif not one["live"] or stage.get("state") == "exceptional":
             one["causes"] = attempt_cause_lines(stage, one["attempt_id"], fault_sentence)
     state = stage.get("state")
     state = state if state in _STATUS_STAGE_STATES else UNKNOWN
@@ -946,6 +956,12 @@ def _stage_line(stage, observed_at, job=None, *, fault_sentence=None):
     if state == "queued" and _mapping(stage.get("capacity_wait")).get("state") == "WAITING":
         held["position"] = held["row_position"] = "WAITING; worker capacity"
         held["facts"].append("WAITING: " + _status_text(stage["capacity_wait"].get("reason")))
+    elif admission_impossible(stage) and not (job and type(job.get("cancellation")) is dict):
+        # 05B: not QUEUED and not "admission unknown": nothing can free up.
+        held["position"] = held["row_position"] = "DECISION; cannot be admitted as frozen"
+        held["reason"] = impossible_reason(stage["admission_impossible"])
+        held["facts"].append("DECISION: " + impossible_reason(stage["admission_impossible"]))
+        held["facts"].append("Fix: " + impossible_commands(stage["admission_impossible"], job or {}))
     held["verifier_details"] = verifier_detail_lines(stage)
     if job and job.get("mode") == "MANUAL":
         if job.get("lifecycle") == "closed" and not stage.get("selected_at"):
@@ -1606,6 +1622,39 @@ def outstanding_refusals(stage):
     return sentences
 
 
+_IMPOSSIBLE_SHORT = {"provider-diversity": "no other-provider worker",
+                     "profile": "no worker has the frozen profile",
+                     "independence": "no independent worker",
+                     "nominated-provider": "nominated provider has no worker",
+                     "answer-destination": "addressed reviewer not eligible",
+                     "bound-worker": "bound worker left the pool",
+                     "closed-workers": "eligible workers closed",
+                     "retired-workers": "eligible workers retired"}
+
+
+def admission_impossible(stage, phase=None):
+    """05B: the projection's typed `admission_impossible` for a still-ready phase, or None."""
+    found = _mapping(stage.get("admission_impossible"))
+    state = (phase or {}).get("state", stage.get("state"))
+    if state != "queued" or found.get("state") != "DECISION" or type(found.get("cause")) is not str:
+        return None
+    return found
+
+
+def impossible_reason(impossible):
+    advice = impossible.get("advice")
+    return ("Cannot be admitted as frozen: " + _status_text(impossible.get("cause")) + "; it will never be admitted until the owner decides"
+            + ("; " + advice if type(advice) is str and advice else ""))
+
+
+def impossible_commands(impossible, job):
+    """The scheduler's fix spellings with this Run's Job and Run substituted."""
+    work = shlex.quote(str(run_work_id(job) or "<job>"))
+    run = shlex.quote(str(job.get("job_id", "<run>")))
+    return "; ".join(_status_text(fix).replace("<job>", work).replace("<run>", run)
+                     for fix in (impossible.get("fixes") if type(impossible.get("fixes")) is list else []) if type(fix) is str)
+
+
 def deferral_lines(stage):
     """Outstanding acts, including older episodes still owing settlement.
 
@@ -2113,6 +2162,38 @@ def _facts(stage, held, observed_at):
     return facts
 
 
+# Job 055: the episode endings that supersede an attempt rather than fail it.
+SUPERSEDED_ENDINGS = ("superseded-by-correction", "owner-started")
+
+
+def superseded_line(job, attempt):
+    """Why a superseded attempt ended, from the Run's published
+    `superseded_attempts`, or None for an attempt that was not superseded.
+
+    Job 055: 04R's 25 superseded implementation attempts each read "no
+    specific diagnostic recorded"; a correction (or the owner's continue
+    after a correction hold) ended them, and that is what the row says, with
+    the review attempt whose changes-requested verdict did it and where its
+    findings are retained.
+    """
+    ending = attempt.get("ending")
+    if ending not in SUPERSEDED_ENDINGS:
+        return None
+    recorded = next((one for one in _rows(_mapping(job).get("superseded_attempts"))
+                     if one.get("attempt_id") == attempt.get("attempt_id")), None)
+    if recorded is None:
+        return ("superseded by correction; its verdict is not published" if ending == "superseded-by-correction"
+                else "superseded by owner start-phase")
+    if recorded.get("by") == "owner-continue":
+        head = "superseded by owner continue after correction hold (" + _status_text(recorded.get("hold_reason")) + ")"
+    else:
+        head = "superseded by correction"
+    review = recorded.get("review_episode")
+    return (head + ": review attempt " + (str(review) if type(review) is int else "unknown") + " changes-requested; verdict "
+            + _status_text(recorded.get("verdict_id")) + "; findings "
+            + (_status_text(recorded["findings"]) if recorded.get("findings") else "unavailable"))
+
+
 # W102482 (00A): the one sentence for an attempt none of the retained,
 # attempt-bound records explains. One spelling, so a reader can grep for it.
 NO_RECORDED_CAUSE = "no specific diagnostic recorded"
@@ -2203,7 +2284,8 @@ def attempt_lines(held, *, detail=False):
             # W102482 (00A): the attempt's own recorded causes, then the
             # unchanged admission that everything else is unknown.
             lines.extend("  " + cause for cause in attempt.get("causes") or ())
-            lines.append("  other facts unknown")
+            if not attempt.get("superseded"):
+                lines.append("  other facts unknown")
         else:
             lines.extend("  " + cause for cause in attempt.get("causes") or ())
     return lines
@@ -2277,7 +2359,11 @@ def visible_paragraphs(text):
 
 
 def tui_job_headline(headline):
-    """Presentation only: never feed this spelling into state or label matching."""
+    """Presentation only: never feed this spelling into state or label matching.
+    A closed Job's evidence after ` · ` (a commit) keeps its own case (05A)."""
+    word, dot, evidence = headline.partition(" · ")
+    if dot and word.upper() in _CLOSED_WORDS and evidence == evidence.lower():
+        return word.upper() + dot + evidence
     return headline.upper().replace("IN PROGRESS", "PROGRESS")
 
 
@@ -2285,6 +2371,7 @@ def tui_job_headline(headline):
 CLOSED_WORK_WORDS = {"satisfying": "DONE", "satisfied-elsewhere": "SATISFIED",
                      "cancelled": "CANCELLED", "rejected": "REJECTED",
                      "non-satisfying": "UNSATISFIED"}
+_CLOSED_WORDS = {word + archived for word in (*CLOSED_WORK_WORDS.values(), "CLOSED") for archived in ("", " ARCHIVED")}
 
 
 def closed_job_word(work):
@@ -2296,37 +2383,74 @@ def closed_job_word(work):
     return CLOSED_WORK_WORDS.get(work.get("outcome"), "CLOSED")
 
 
-# Run headlines that end the Run; anything else is still moving, held or unknown.
-_ENDED_RUN_HEADLINES = (DONE, "CANCELLED", "CLOSED", NOT_INTEGRATED, "SUPERSEDED", "FAILED")
 
 
-def run_settled(job, observed):
-    """S5 review R1: True only when the Run's own headline is terminal and it
-    has no live runtime, outstanding owner decision or uncertain ending, so a
-    closed Job's bare outcome word cannot hide a Run that is still live."""
+def run_live(job, observed):
+    """05A: True when the Run is still executing: a cancellation not shut down,
+    an open host phase, or a live or admitted attempt."""
     job, observed = _mapping(job), _mapping(observed)
-    if observed.get("headline") not in _ENDED_RUN_HEADLINES and not job.get("owner_closure"):
-        return False
     cancellation = job.get("cancellation")
     if cancellation is not None and _mapping(cancellation).get("shutdown") != "complete":
-        return False
-    phases = [phase for phase in _rows(observed.get("phases")) if phase.get("kind") != "host"]
+        return True
     for phase in _rows(observed.get("phases")):
-        if phase.get("kind") == "host" and phase.get("state") == "open":
-            return False
-    for phase in phases:
-        if phase.get("state") not in TERMINAL_STATES + HELD_STATES:
-            return False
-        if _mapping(phase.get("live_attempt")).get("live") or phase.get("execution_position") in ("in progress", "admitted"):
-            return False
-    return not decision_actions(job, phases)
+        if phase.get("kind") == "host":
+            if phase.get("state") == "open":
+                return True
+        elif _mapping(phase.get("live_attempt")).get("live") or phase.get("execution_position") in ("in progress", "admitted"):
+            return True
+    return False
+
+
+def run_owes(job, observed):
+    """05A review: True when a closed Job's Run still owes the owner something
+    the close does not settle: an outstanding owner decision (recovery,
+    publication, settlement, a held correction, an open question) or an
+    uncertain ending (a worker phase neither ended nor held). An accepted
+    candidate's integration decision is moot once the Job is closed, so a
+    READY FOR INTEGRATION headline alone owes nothing."""
+    job, observed = _mapping(job), _mapping(observed)
+    phases = [phase for phase in _rows(observed.get("phases")) if phase.get("kind") != "host"]
+    if any(phase.get("state") not in TERMINAL_STATES + HELD_STATES for phase in phases):
+        return True
+    return bool(decision_actions(job, phases))
+
+
+def closed_job_evidence(work, job):
+    """05A: the evidence a closed Job's row shows beside its outcome: the
+    satisfied-elsewhere citation, else the commit its Run was integrated at
+    (8 characters of a commit), or None."""
+    work = _mapping(work)
+    if work.get("status") != "closed":
+        return None
+    cited = _mapping(work.get("delivery_evidence")).get("reference")
+    receipt = integration_receipt(job)
+    target = _mapping(receipt.get("target")) if receipt else {}
+    value = cited if type(cited) is str and cited else target.get("revision", target.get("commit"))
+    if type(value) is not str or not value:
+        return None
+    commit = len(value) in (40, 64) and all(char in "0123456789abcdef" for char in value)
+    return value[:8] if commit else value
 
 
 def closed_marks(work, job, observed):
-    """The closed-Job members a list row carries: its one word, and whether the
-    Run is settled enough for that word to stand alone."""
+    """The closed-Job members a list row carries: its one word, its evidence,
+    and whether the Run is settled enough for them to stand alone.
+
+    05A (owner ruling 2026-12-16): a closed Job's row shows only the Job's
+    outcome and its evidence (`SATISFIED · ef0e36a4`); a Run candidate's
+    disposition (declined, not integrated, integrated) belongs in the Job
+    detail under its Run. A Run still executing, or still owing an owner
+    decision or an uncertain ending, keeps its headline in the row (review R1;
+    05A review)."""
     word = closed_job_word(work)
-    return {"closed_word": word, "closed_settled": bool(word) and run_settled(job, observed)}
+    return {"closed_word": word, "closed_evidence": closed_job_evidence(work, job) if word else None,
+            "closed_settled": bool(word) and not run_live(job, observed) and not run_owes(job, observed)}
+
+
+def closed_index_word(observed, archived=False):
+    """`SATISFIED · ef0e36a4` (with ` ARCHIVED` after the word when archived)."""
+    word = observed["closed_word"] + (" ARCHIVED" if archived else "")
+    return word + (" · " + observed["closed_evidence"] if observed.get("closed_evidence") else "")
 
 
 def index_status(record, observed):
@@ -2336,7 +2460,7 @@ def index_status(record, observed):
         # settled; a Run still live, held or uncertain keeps its own headline
         # and reason after the Job's word (review R1).
         if observed.get("closed_settled"):
-            return observed["closed_word"] + (" ARCHIVED" if record.get("archived") else ""), ""
+            return closed_index_word(observed, record.get("archived")), ""
         words, reason = index_status(record, dict(observed, closed_word=None))
         return observed["closed_word"] + " · " + words, reason
     if observed.get("kind") == "work" and record.get("archived"):
@@ -2462,6 +2586,10 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
     if phases:
         phases[0]["facts"].extend("Pending action: " + action["phase"] + ": " + action["reason"] + "; " + action["command"] for action in actions)
     wait_reasons = [action["reason"] for action in actions if action["reason"] == "Owner Start required"]
+    if type(job.get("cancellation")) is not dict:
+        # 05B: the bounded index reason for a phase that can never be admitted.
+        wait_reasons[:0] = ["never admitted: " + _IMPOSSIBLE_SHORT.get(_mapping(stage.get("admission_impossible")).get("filter"), "owner decision needed")
+                            for stage in _rows(job.get("stages")) if admission_impossible(stage)]
     host = _mapping(job.get("host"))
     if headline == HOST:
         wait_reasons = [host_label(host)[1]]
@@ -2810,6 +2938,11 @@ def shared_job_view(document, row, *, now=None):
         run_word = 'READY'
     elif any(stage.get('state') in ('running', 'waiting', 'reviewing', 'integrating', 'starting', 'answering') for stage in stages):
         run_word = 'UNCERTAIN'
+    elif observed['headline'] in ('WAITING', 'BLOCKED', 'AWAITING ASSIGNMENT', 'CHANGES REQUESTED', 'WAITING FOR AN ANSWER', 'ANSWER RECORDED', 'BUDGET EXHAUSTED'):
+        # 05B: QUEUED means only "waiting for a resource that can become
+        # available"; a capacity wait, a closed dependency or an idle MANUAL
+        # Run keeps its own word rather than falling through to QUEUED.
+        run_word = observed['headline']
     else:
         run_word = 'QUEUED'
     result['run_word'] = run_word

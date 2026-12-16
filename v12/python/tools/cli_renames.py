@@ -125,8 +125,6 @@ _JOB_WORK = (
      _words("cite"), "work"),
     (("record", "verify"), ("job", "record", "verify"), "Resolve every citation of a Job.", "tools.dossier_command:main",
      _words("verify"), "work"),
-    (("disposition", "pending"), ("job", "decisions"), "What owner act is due on one Job.", "tools.disposition_command:main",
-     _words("pending"), "work"),
     (("disposition", "approve"), ("job", "approve"), "Approve the exact reviewed candidate.", "tools.disposition_command:main",
      _words("approve"), "work"),
     (("disposition", "deny"), ("job", "reject"), "Reject the exact reviewed candidate.", "tools.disposition_command:main",
@@ -169,7 +167,21 @@ _JOB = tuple(Rename(old, new, purpose, handler, extra, slot, "--work" if slot el
     Rename(("manager", "decline-integration"), ("job", "decline-integration"),
            "Record that the current Run's accepted candidate will not be integrated.",
            "tools.job_integration_command:main", _words("decline-integration"), "run", "--job"),
+    # 059 (owner ruling 2026-12-16): the Job ID is the whole command. A row
+    # with no old spelling (`old` empty) is a new verb with nothing to refuse.
+    Rename((), ("job", "finish"),
+           "Record the Job's outcome from main (accepted candidate, host fix, or already closed), then archive it.",
+           "tools.job_finish:finish", (), "pin"),
+    Rename(("manager", "archive-work"), ("job", "archive"),
+           "Hide a Job with a terminal outcome and all its Runs; ends its MANUAL host Runs.",
+           "tools.job_finish:archive", (), "pin", "--job"),
+    Rename(("manager", "restore-work"), ("job", "restore"), "Bring an archived Job and its Runs back; reopens nothing.",
+           "tools.job_finish:restore", (), "pin", "--job"),
+    Rename(("disposition", "pending"), ("job", "decisions"), "What owner act is due on one Job, agreeing with its status.",
+           "tools.job_finish:decisions", (), "pin", "--work", (("--authority-store", None), ("--authority-uuid", None))),
 )
+# Old spellings whose `--job` named the JOB (not a Run).
+JOB_VALUED = {("manager", "archive-work"), ("manager", "restore-work")}
 
 RENAMES = RENAMES + _JOB
 
@@ -430,7 +442,7 @@ def _rewritten(row, rest, lookup):
     item, run = None, None
     if row.flag:
         item, rest = _take(rest, row.flag)
-        if item is not None and row.flag == "--job" and row.slot in ("run", "pin"):
+        if item is not None and row.flag == "--job" and row.slot in ("run", "pin") and row.old not in JOB_VALUED:
             # The old `--job` named a RUN (a Run verb, slot "R", keeps it as R). J alone means J's CURRENT Run, which
             # after a replacement (or beside an open host Run) is another Run,
             # so a Run-acting verb carries the named Run as `--run R`. `job
@@ -591,7 +603,7 @@ def refusal(argv, moved_only=False):
             return ("renamed: `manager close-job` of a Run that belongs to no Job is now `run close R`; use `"
                     + run_close_spelling(operands, run) + "`")
         return _close_job_refusal(operands, run)
-    said = "renamed: `" + " ".join(row.old) + "` is now `" + " ".join(row.new) + _item(row) + "`; use `" + spelled(request_spelling(new)) + "`"
+    said = "renamed: `" + " ".join(row.old) + "` is now `" + " ".join(row.new) + _item(row) + "`; use `" + spelled(flag_user(request_spelling(new))) + "`"
     if row.flag in ("--job", "--prior-job") and any(word.startswith("<Job-of-Run-") for word in new):
         said += ("; J is the Job that owns that Run, which this refusal could not read: list Jobs with their Runs with `"
                  + spelled(["status", "--instance", "<instance.json>"]) + "`")
@@ -647,10 +659,93 @@ def call(row, rest):
 
 def map_lines(rows=RENAMES):
     return ["| `" + " ".join(row.old) + (" " + row.flag + " X" if row.flag else "") + "` | `" + " ".join(row.new)
-            + _item(row) + "` |" for row in rows]
+            + _item(row) + "` |" for row in rows if row.old]
 
 
 def spelling(words):
     """The CURRENT installed spelling of a command named by its old words."""
     found = match(list(words))
     return spelled([word for word in found[1] if word != "<J>"] if found else list(words))
+
+
+# 05A (owner ruling 2026-12-16): user vocabulary is Job and Run only. A leaf's
+# flag the owning parser still spells with a former word is renamed at the
+# installed router: the user's spelling is translated to the wire spelling the
+# owning parser (and its replay identity) keeps, the old spelling refuses
+# naming the new one, and the leaf's help shows only the new spelling.
+# (leaf words, old flag, new flag, old metavar, new metavar)
+FLAGS = (
+    (("job", "create"), "--job-id", "--run-id", "JOB_ID", "RUN_ID"),
+    (("job", "create"), "--work-scope", "--job-scope", None, None),
+    (("job", "schedule"), "--job-id", "--run-id", "JOB_ID", "RUN_ID"),
+    (("job", "schedule"), "--work-scope", "--job-scope", None, None),
+    (("run", "fresh-attempt"), "--job-id", "--run-id", "JOB_ID", "RUN_ID"),
+    (("run", "fresh-attempt"), "--work-id", "--job", "WORK_ID", "J"),
+    (("pool", "compose-worker"), "--work-id", "--job", "WORK_ID", "J"),
+    (("view",), "--job", "--run", "JOB", "RUN"),
+)
+
+
+def _flag_rows(argv):
+    words = [word for word in argv if word != "--debug"]
+    return [row for row in FLAGS if tuple(words[:len(row[0])]) == row[0]]
+
+
+def _flag_of(word):
+    return word.partition("=")[0]
+
+
+def flag_refusal(argv):
+    """The refusal for a renamed flag on its leaf, or None."""
+    for leaf, old, new, _, _ in _flag_rows(argv):
+        for at, word in enumerate(argv):
+            if _flag_of(word) == old:
+                value = word.partition("=")[2] if "=" in word else (argv[at + 1] if at + 1 < len(argv) else new_value(new))
+                return ("renamed: `" + old + "` on `" + " ".join(leaf) + "` is now `" + new + "`; use `" + new + " "
+                        + shlex_quote(value) + "`")
+    return None
+
+
+def new_value(flag):
+    return "<" + flag.lstrip("-") + ">"
+
+
+def flag_user(argv):
+    """`argv` (a suggested new spelling) with each renamed flag in its new spelling."""
+    rows = _flag_rows(argv)
+    if not rows:
+        return list(argv)
+    user = {old: new for _, old, new, _, _ in rows}
+    out = []
+    for word in argv:
+        flag, eq, value = word.partition("=")
+        out.append(user[flag] + eq + value if flag in user else word)
+    return out
+
+
+def shlex_quote(value):
+    import shlex
+    return shlex.quote(value)
+
+
+def flag_wire(argv):
+    """`argv` with each renamed flag's new spelling put back as the wire spelling."""
+    rows = _flag_rows(argv)
+    if not rows:
+        return list(argv)
+    wire = {new: old for _, old, new, _, _ in rows}
+    out = []
+    for word in argv:
+        flag, eq, value = word.partition("=")
+        out.append(wire[flag] + eq + value if flag in wire else word)
+    return out
+
+
+def flag_text(argv, text):
+    """A leaf's help or diagnostic with its renamed flags shown in the new spelling."""
+    import re
+    for _, old, new, old_var, new_var in _flag_rows(argv):
+        text = re.sub(r"(?<![\w-])" + re.escape(old) + r"(?![\w-])", new, text)
+        if old_var:
+            text = re.sub(r"\b" + re.escape(old_var) + r"\b", new_var, text)
+    return text

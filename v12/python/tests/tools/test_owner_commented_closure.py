@@ -117,7 +117,7 @@ class OwnerCommentedClosure(unittest.TestCase):
             self.assertIn(text, out.getvalue())
         self.assertFalse(job['archived'])
         # 03H: a closed Run is not archivable on its own; its Job has no terminal outcome yet.
-        with self.assertRaisesRegex(ContractRefusal, 'Runs are never archived.*archive-work'):
+        with self.assertRaisesRegex(ContractRefusal, 'Runs are never archived.*job archive J'):
             self.command('archive-job', '--request-id', 'archive')
         with self.assertRaisesRegex(ContractRefusal, 'no terminal outcome.*baton-v12-stack job close '):
             job_manager.main(['archive-work', '--instance', self.c.places['instance'], '--job', c.work, '--request-id', 'archive'], clock=lambda: fixtures.NOW, stream=io.StringIO())

@@ -26,7 +26,7 @@ def compose(rationale, kind, reference, work_id):
     elif kind == 'work':
         check_work_id(reference)
         if reference == work_id:
-            raise Refusal('satisfied-elsewhere must cite another Work')
+            raise Refusal('satisfied-elsewhere must cite another Job')
     elif kind == 'job':
         check_opaque_id(reference, 'a delivering Job identity')
     else:

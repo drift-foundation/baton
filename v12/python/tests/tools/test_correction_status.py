@@ -112,6 +112,63 @@ class CorrectionSnapshots(unittest.TestCase):
                 self.assertEqual(shared(doc)['run_word'], 'UNCERTAIN')
 
 
+def superseded(ending, recorded=None):
+    """An implementation stage whose first attempt `ending` superseded and
+    whose second is running; `recorded` is the Run's published
+    `superseded_attempts` entry for the first."""
+    doc = observation.document()
+    stage = doc['jobs'][0]['stages'][0]
+    stage['episodes'] = [{'episode': 1, 'attempt_id': 'attempt-0', 'ended_state': ending, 'ended_at': observation.NOW},
+                         {'episode': 2, 'attempt_id': 'attempt-a'}]
+    stage.update(episode=2, allocation={'episode': 2, 'assignment_id': 'attempt-a'},
+                 allocations=[{'episode': 1, 'assignment_id': 'attempt-0', 'worker_id': 'impl-a',
+                               'allocation_state': 'released', 'release_reason': 'cleanup-retained'}])
+    if recorded is not None:
+        doc['jobs'][0]['superseded_attempts'] = [dict(attempt_id='attempt-0', episode=1, **recorded)]
+    return doc
+
+
+class SupersededAttemptRows(unittest.TestCase):
+    """Job 055: 04R's superseded attempts read "release reason
+    cleanup-retained; no specific diagnostic recorded; other facts unknown".
+    A superseded attempt says why it ended; the failure shape is for failures."""
+
+    def rendered(self, doc):
+        phase = model.job_view(doc, doc['jobs'][0])['phases'][0]
+        rows = model.attempt_lines(phase, detail=True)
+        outcomes, _, detail = observation.views(doc)
+        return rows, ' '.join(outcomes.split()), ' '.join(detail.split())
+
+    def test_each_supersession_reads_why_on_every_surface(self):
+        verdict = dict(verdict_id='verdict-r', checkpoint_id='checkpoint-r', review_attempt_id='attempt-r',
+                       review_episode=7, findings='custody/review-attempt-7/findings')
+        cases = (
+            ('superseded-by-correction', dict(verdict, by='correction', hold_reason=None),
+             'superseded by correction: review attempt 7 changes-requested; verdict verdict-r; findings custody/review-attempt-7/findings'),
+            ('owner-started', dict(verdict, by='owner-continue', hold_reason='identical-resubmission'),
+             'superseded by owner continue after correction hold (identical-resubmission): review attempt 7 '
+             'changes-requested; verdict verdict-r; findings custody/review-attempt-7/findings'),
+            ('owner-started', dict(verdict, by='owner-continue', hold_reason='allowance-exhausted', review_episode=None, findings=None),
+             'superseded by owner continue after correction hold (allowance-exhausted): review attempt unknown '
+             'changes-requested; verdict verdict-r; findings unavailable'),
+            ('superseded-by-correction', None, 'superseded by correction; its verdict is not published'),
+            ('owner-started', None, 'superseded by owner start-phase'))
+        for ending, recorded, said in cases:
+            with self.subTest(ending=ending, recorded=recorded):
+                rows, outcomes, detail = self.rendered(superseded(ending, recorded))
+                self.assertIn('  ' + said, rows)
+                self.assertNotIn('  other facts unknown', rows)
+                for text in (outcomes, detail):
+                    self.assertIn(said, text)
+                    self.assertNotIn(model.NO_RECORDED_CAUSE, text)
+
+    def test_a_real_failure_keeps_the_failure_shape(self):
+        rows, _, _ = self.rendered(superseded('expired'))
+        self.assertIn('  ' + model.NO_RECORDED_CAUSE, rows)
+        self.assertIn('  other facts unknown', rows)
+        self.assertFalse(any('superseded' in row for row in rows), rows)
+
+
 class RecordedStoreCut(fixtures.JobManagerCase):
     def test_persisted_ending_projects_correction_without_changing_scheduler_fence(self):
         store = self.store()

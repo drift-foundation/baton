@@ -480,13 +480,49 @@ def _list_columns(view, columns, prefix_width):
     return max(1, room - project - team), project, team, counts
 
 
+def _list_layout(view, columns):
+    """The index's column widths, shared by its rows and its header:
+    (prefixes, prefix, name, project, team, progress)."""
+    prefixes = {key: _row_prefix(key, seen.get("work_display")) for key, seen, _ in view.jobs}
+    prefix_width = max(3, max(map(len, prefixes.values()), default=0))
+    return (prefixes, prefix_width) + tuple(_list_columns(view, columns, prefix_width))
+
+
+# 05D (owner, 2026-12-16): the index's column titles, each a short idea of
+# the column and never its explanation (meanings stay in `?` help). Every
+# column lists its titles longest first; the header shows the first that fits
+# the column's width this frame, else the first letters of the shortest. A
+# column the layout drops (no progress cell on any row) drops its title too.
+# 05C's TIER column joins as one more entry here and in `_list_blocks`.
+COLUMN_TITLES = {"id": ("ID",), "name": ("JOB",), "project": ("PROJECT", "PROJ"),
+                 "team": ("TEAM",), "progress": ("P/A/R", "PAR"), "control": ("M",),
+                 "status": ("STATE",), "phase": ("PHASE",)}
+RULE = "-"
+
+
+def _title(column, width):
+    titles = COLUMN_TITLES[column]
+    return next((one for one in titles if len(one) <= width), titles[-1][:max(0, width)])
+
+
+def _list_header(view, columns):
+    """The index's pinned header line and the rule beneath it, aligned with
+    `_list_blocks`' rows at this width."""
+    _, prefix_width, name_width, project_width, team_width, progress_width = _list_layout(view, columns)
+    line = ("  " + _title("id", prefix_width).ljust(prefix_width) + " "
+            + _title("name", name_width).ljust(name_width) + "  "
+            + _title("project", project_width).rjust(project_width) + " | "
+            + _title("team", team_width).rjust(team_width) + "  "
+            + (_title("progress", progress_width).ljust(progress_width) + "  " if progress_width else "")
+            + _title("control", 1) + " " + _title("status", columns))
+    return [_cut(line, columns), RULE * columns]
+
+
 def _list_blocks(state, view, columns):
     blocks, selected, highlights = [], None, []
     line_at = 0
     present = {one[0]: one for one in view.jobs}
-    prefixes = {key: _row_prefix(key, seen.get("work_display")) for key, seen, _ in view.jobs}
-    prefix_width = max(3, max(map(len, prefixes.values()), default=0))
-    name_width, project_width, team_width, progress_width = _list_columns(view, columns, prefix_width)
+    prefixes, prefix_width, name_width, project_width, team_width, progress_width = _list_layout(view, columns)
     for index, job_id in enumerate(_entries(view.ids(), state.job_id, state.job_at)):
         mark = "> " if job_id == state.job_id else "  "
         if job_id == state.job_id:
@@ -749,6 +785,9 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
         elif state.query:
             head.append(_cut('Search: ' + state.query + ' — %d hits' % len(search_hits(view, state.query)), columns))
         blocks, selected, matches = _list_blocks(state, view, columns)
+        if view.jobs:
+            # 05D: the column titles and their rule, pinned above the rows.
+            head.extend(_list_header(view, columns))
         # W00P: blocks pair 1:1 with the entries `_list_blocks` painted, so the
         # armed Jobs' line indices follow from the block lengths alone. Only a
         # row the snapshot still has can carry the cue; the ABSENT line has no
@@ -807,8 +846,11 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
             identity = [part for line in job_observation.job_identity_lines(snapshot.document or {}, job)
                         for part in textwrap.wrap("  " + line, width=max(1, columns), subsequent_indent="    ",
                                                   break_on_hyphens=False, replace_whitespace=False, drop_whitespace=False) or [""]] + [""]
-            blocks = [identity] + blocks
-            selected = None if selected is None else selected + 1
+            # 05D: the phase rows are columns too; their titles and rule head them.
+            titles = [_cut("  " + _title("phase", label_width).ljust(label_width) + " " + _title("status", columns), columns),
+                      RULE * columns]
+            blocks = [identity, titles] + blocks
+            selected = None if selected is None else selected + 2
             height = rows - len(head) - 1
             tall = selected is not None and state.stage_id in phases and len(blocks[selected]) > height
             if tall:

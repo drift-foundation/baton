@@ -442,7 +442,7 @@ def respond(core, *, operation_id, message_id, reply_to, actor, disposition,
                 f"request {name_of(reply_to)} belongs to "
                 f"{name_of(asked['work_id'])} and this reply answers for "
                 f"{name_of(work_id)}; a reply answers the request its own "
-                f"review assignment was delivered and never another Work's")
+                f"review assignment was delivered and never another Job's")
         if asked["job_id"] != job_id:
             raise Refusal(
                 f"request {name_of(reply_to)} was asked by Job "

@@ -72,9 +72,9 @@ def recovery_permit(core, *, instance_id, job_id, work_id, operation_id, request
             existing_work = core.work_creation(work_id)
             existing_project = work_project(core, work_id) if existing_work is not None else None
             if existing_project is not None and existing_project["project_uuid"] != association["project_uuid"]:
-                raise Refusal("selected Work belongs to a different project")
+                raise Refusal("selected Job belongs to a different project")
             if existing_work is None and work_creation is None:
-                raise Refusal("recovery requires an existing Work or explicit selected Work creation")
+                raise Refusal("recovery requires an existing Job or explicit selected Job creation")
             receipt = permit(core, instance_id=instance_id, job_id=job_id, work_id=work_id,
                           operation_id=operation_id, request_digest=request_digest,
                           association=association, project_binding=binding)

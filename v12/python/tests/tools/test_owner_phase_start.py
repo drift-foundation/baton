@@ -1578,7 +1578,51 @@ class OwnerPhaseStart(native.HandoffJobCase):
     def test_owner_continue_after_a_round_then_a_hold_is_told_the_held_findings(self):
         """Job 054b: a Run that used its one correction round and then held is
         continued with the HOLD's verdict, never the round's stale one."""
-        from baton_v12.job_manager import correction_hold, sweep
+        prompt = self.round_then_hold_continued()
+        self.assertIn(self.FINDINGS + 'F-held: the second rejection', prompt)
+        self.assertNotIn('F-round', prompt)
+
+    def test_superseded_attempts_say_why_they_ended(self):
+        """Job 055: the attempt a correction superseded and the attempt the
+        owner's continue after a correction hold superseded each read why
+        they ended -- the review attempt whose changes-requested verdict did
+        it and its retained findings -- on `status`, `job status` and the TUI
+        detail; never the failure-cause shape."""
+        from baton_v12.job_manager import status
+        from tests.tools import test_job_observation as observation
+        from tools import job_observation
+        self.round_then_hold_continued()
+        self.reconnect()
+        document = json.loads(json.dumps(status(self.job, self.ops, observed_at=fixtures.NOW)))
+        job = document['jobs'][0]
+        recorded = job['superseded_attempts']
+        self.assertEqual([(one['episode'], one['by'], one['hold_reason'], one['review_episode']) for one in recorded],
+                         [(1, 'correction', None, 1), (2, 'owner-continue', 'allowance-exhausted', 2)])
+        for one in recorded:
+            self.assertTrue(one['findings'], one)
+        first = ('superseded by correction: review attempt 1 changes-requested; verdict ' + recorded[0]['verdict_id']
+                 + '; findings ' + recorded[0]['findings'])
+        second = ('superseded by owner continue after correction hold (allowance-exhausted): review attempt 2 '
+                  'changes-requested; verdict ' + recorded[1]['verdict_id'] + '; findings ' + recorded[1]['findings'])
+        phase = next(one for one in job_observation.job_view(document, job)['phases'] if one.get('kind') == 'implementation')
+        rows = job_observation.attempt_lines(phase, detail=True)
+        self.assertIn('  ' + first, rows)
+        self.assertIn('  ' + second, rows)
+        attempts = [line for line in rows if line.startswith('attempt ')]
+        self.assertEqual(len(attempts), 3, rows)
+        self.assertEqual(rows.count('  other facts unknown'), 0, rows)
+        self.assertNotIn(job_observation.NO_RECORDED_CAUSE, '\n'.join(rows))
+        outcomes, _, detail = observation.views(document)
+        for rendered in (outcomes, detail):
+            flat = ' '.join(rendered.split())
+            self.assertIn(' '.join(first.split()), flat)
+            self.assertIn(' '.join(second.split()), flat)
+            self.assertNotIn(job_observation.NO_RECORDED_CAUSE, rendered)
+
+    def round_then_hold_continued(self):
+        """One used correction round, an exhausted hold, then the owner's
+        continue; returns the continue's prompt."""
+        from baton_v12.job_manager import correction_hold
         with mock.patch.object(job_control, 'correction_allowance_in',
                                return_value={'allowance': 1, 'origin': 'fixture allowance'}):
             self.reconnect()
@@ -1604,9 +1648,7 @@ class OwnerPhaseStart(native.HandoffJobCase):
             held = correction_hold.current(self.job, 'job-a')
             self.assertEqual((held['reason'], held['used'], held['allowance']), (correction_hold.EXHAUSTED, 1, 1))
             self.ops.close()
-            prompt = self.continued('continue-1', 'Address the held findings.', {'harness.py': "print('owner round')\n"})
-        self.assertIn(self.FINDINGS + 'F-held: the second rejection', prompt)
-        self.assertNotIn('F-round', prompt)
+            return self.continued('continue-1', 'Address the held findings.', {'harness.py': "print('owner round')\n"})
 
     def test_accepted_checkpoint_rerun_rejects_and_negative_rerun_accepts(self):
         from baton_v12.job_manager import job_integration, review_verdicts, sweep
@@ -4051,8 +4093,8 @@ class PrelaunchDone(design_fixture.DedicatedDesignCase):
         from contextlib import redirect_stdout
         out = io.StringIO()
         with redirect_stdout(out):
-            self.assertEqual(stack_command.main(['manager', 'archive-work', '--instance', self.places['instance'],
-                '--job', self.work, '--request-id', request]), 0)
+            self.assertEqual(stack_command.main(['job', 'archive', self.work, '--instance', self.places['instance'],
+                '--request-id', request]), 0)
         return json.loads(out.getvalue())
 
     def test_settlement_expiry_episodes_two_and_three_done_replay_and_archive(self):
@@ -4094,7 +4136,7 @@ class PrelaunchDone(design_fixture.DedicatedDesignCase):
         archive = str(uuid4())
         receipt = self.archive(archive)
         self.assertTrue(receipt['archived'])
-        self.assertEqual(receipt, self.archive(archive))
+        self.assertEqual(self.archive(archive)['result'], 'already archived')
         self.assertEqual(result, self.mark_done(request))
         self.assertEqual(history, episodes.episodes_of(held.job, stage['stage_id']))
 

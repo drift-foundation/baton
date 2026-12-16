@@ -272,7 +272,7 @@ class ParkedCreateAndRevise(test_connected_creation.ConnectedCreationCase):
                        'binds objective revision 1, the Job is at revision 2',
                        '`baton-v12-stack job status ' + display + ' --instance INSTANCE`',
                        objective_revision.step('schedule', job=display),
-                       'a NEW request id (--job-id and --request-file)'):
+                       'a NEW request id (--run-id and --request-file)'):
             self.assertIn(needed, said)
         store, _ = self.rows()
 

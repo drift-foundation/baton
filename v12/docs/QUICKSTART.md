@@ -76,7 +76,7 @@ pair and appends the verb).
 | `job submit --store $DEST/db/jobs.sqlite3 --incarnation <yours> --authority-uuid 19b4f1459c2442e4aec8c7cd23e92312 --document <submission.json> --instance "$DEST" --control "$DEST/db/control.sqlite3" --authority "$DEST/db/authority.sqlite3" --request-id <retained-UUIDv4> --project <project-UUID> --source-commit <full-commit> --route <implementation-route>` | admit the prepared two-stage submission, once |
 | `manager <the same three operands> status --control $DEST/db/control.sqlite3 --observe tools.stage_execution:observing_factory` | the status projection as JSON, which is the document the publisher writes |
 | `run fresh-attempt <job> --store $DEST/db/jobs.sqlite3 --incarnation <yours> --authority-uuid 19b4f1459c2442e4aec8c7cd23e92312 --control $DEST/db/control.sqlite3 --authority $DEST/db/authority.sqlite3 --instance $DEST` | admit a fresh attempt at a Job **whose execution failed** — see the boundary below |
-| `view --status $DEST/state/status.json --job quickstart-d` | one Job in detail: stage state, work, episode, offer, **attempt**, runtime, assignment, and the frozen result locators |
+| `view --status $DEST/state/status.json --run quickstart-d` | one Job in detail: stage state, work, episode, offer, **attempt**, runtime, assignment, and the frozen result locators |
 | `attempt diagnostics $DEST/state/status.json` | a read-only diagnostic projection over one status document |
 | `attempt logs --logs $DEST/state/launch/$WORKER_ID/logs --attempt <attempt-id> …` | one attempt's retained raw output; opens no store and reaches no engine |
 | `job record … J` | the canonical dossier (`read`, `bind`, `cite`, `verify`); the retained-instance recovery set is `admin recovery-manifest` / `admin recovery-check` |
@@ -165,7 +165,7 @@ The receipt records the configured participant, Authority principal, local UID, 
 After both assignments complete, the to-do list shows **MANUAL OPEN   AWAITING ASSIGNMENT** and **All 2 planned phases finished.** Open the detail view for phase outcomes and retained result locators. Add another named phase or explicitly close the research container with `run close`: it is a MANUAL Run that belongs to no Job, so `job close` does not apply. Closure waits for every selected phase to settle. You can leave never-selected phases unrun, for example after a prerequisite fails. Their history preserves that disposition. Closed Jobs leave the to-do list. Status and monitor history show **MANUAL · CLOSED**, the counts of finished, failed and never-selected phases, and each phase’s retained results.
 
 ```sh
-"$stack" view --status "$DEST/state/status.json" --job "$job"
+"$stack" view --status "$DEST/state/status.json" --run "$job"
 "$stack" run close "$job" --instance "$instance"
 ```
 
@@ -210,8 +210,8 @@ citations against a root and is *not* a verification receipt, and a passing
 verification command closes nothing. A structural verification command is the
 narrowest of these: `quickstart-d`'s checked four headings, a byte floor and
 three markers, and passed on a document about another instance. What the
-owner owes next is answered, read-only, by `disposition pending --work
-19b4f145-W1 --participant baton.slaw`; the acts themselves are PROCEDURE.md
+owner owes next is answered, read-only, by `job decisions
+<J>`; the acts themselves are PROCEDURE.md
 §§1–4.
 
 ## Reading a failed attempt
@@ -292,7 +292,7 @@ after a cancellation would be refused with
 `Work is blocked by 'runtime-quiescence:2'` — an example for that one
 assignment, not a constant of this deployment. Read the generation off the
 assignment you are actually ending: `job decisions J` reports it under
-`work.assignment`, and `view --status $DEST/state/status.json --job
+`work.assignment`, and `view --status $DEST/state/status.json --run
 quickstart-d` prints it with the runtime. Discharging the gate needs the
 engine's own absence sentence naming that exact runtime identity. Uncertainty
 stays held; it is never advanced to make a re-claim possible

@@ -41,7 +41,7 @@ def add(core, owner, *, work_id, requires, operation_id):
     def act():
         left, right = work_capture(core, work_id), work_capture(core, requires)
         if not left or not right or left['project_uuid'] != right['project_uuid'] or left['team_uuid'] != right['team_uuid']:
-            raise Refusal('prerequisites require captured Works in the same Authority, project and team')
+            raise Refusal('prerequisites require captured Jobs in the same Authority, project and team')
         select_project(core, owner, left['project_uuid'], left['source'])
         select_project(core, owner, right['project_uuid'], right['source'])
         if work_selection(core, work_id):

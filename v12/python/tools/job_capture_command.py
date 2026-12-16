@@ -34,7 +34,7 @@ REQUEST_ID_HELP = command_errors.REQUEST_ID_HELP
 # under the installed router (review 2026-12-15).
 STEPS = dict(
     schedule=('baton-v12-stack job schedule {job} --instance {instance} --task TASK --acceptance TEXT'
-              ' --work-scope PATH --source-commit COMMIT --request-file NEW_FILE'),
+              ' --job-scope PATH --source-commit COMMIT --request-file NEW_FILE'),
     status='baton-v12-stack job status {job} --instance {instance}',
     register=('baton-v12-stack catalog register-project --instance INSTANCE --project NEW_UUID --name NAME'
               ' --team TEAM_UUID --source SOURCE --request-id NEW_UUID'),

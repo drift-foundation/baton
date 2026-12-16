@@ -493,8 +493,8 @@ def _job_evidence(jobs, account):
                     and stage["work_id"] == account["work_id"]:
                 matches.append((job, stage))
     if len(matches) != 1:
-        _refuse(f"Work {name_value(account['work_id'])} belongs to "
-                f"{len(matches)} Job implementation stages; a bundle carries "
+        _refuse(f"Job {name_value(account['work_id'])} belongs to "
+                f"{len(matches)} Run implementation stages; a bundle carries "
                 f"one accepted test scope", category="refused",
                 code="precondition")
     job, stage = matches[0]

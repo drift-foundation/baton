@@ -154,6 +154,8 @@ operands; only the command line changed.
 | `manager take-manual-control --job X` | `job take-manual-control J` |
 | `manager record-integration --job X` | `job record-integration J` |
 | `manager decline-integration --job X` | `job decline-integration J` |
+| `manager archive-work --job X` | `job archive J` |
+| `manager restore-work --job X` | `job restore J` |
 | `manager add-phase --job X` | `run add-phase R` |
 | `manager start-phase --job X` | `run start-phase R` |
 | `manager finish-phase --job X` | `run finish-phase R` |
@@ -206,3 +208,13 @@ an installed runtime across versions asks it: `instance upgrade-runtime` and
 `just deploy` rewrite the deployed justfile for the runtime they install, and
 a deploy or forward `upgrade` drains, stops and starts each runtime in the
 spelling that runtime serves. No tool tries one spelling and reads a refusal.
+
+Renamed flags (05A; the old flag refuses on its leaf, naming the new one):
+
+| Leaf | Old flag | New flag |
+| --- | --- | --- |
+| `job create`, `job schedule` | `--job-id` | `--run-id` |
+| `job create`, `job schedule` | `--work-scope` | `--job-scope` |
+| `run fresh-attempt` | `--job-id` | `--run-id` |
+| `run fresh-attempt`, `pool compose-worker` | `--work-id` | `--job` |
+| `view` | `--job` | `--run` |

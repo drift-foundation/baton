@@ -358,7 +358,7 @@ class TheReplyIsBoundToTheExactPendingRequest(MessageCase):
         request = self.asked()
         said = self.refusal(lambda: self.answered(request, work_id=OTHER_WORK))
         self.assertIn("belongs to", said)
-        self.assertIn("never another Work's", said)
+        self.assertIn("never another Job's", said)
         self.assertIsNone(self.authority.work_message_reply(
             request["message_id"]))
         self.assertEqual(len(self.authority.work_messages(WORK)), 1)
@@ -847,7 +847,7 @@ class TheSchemaBoundaryIsExplicit(MessageCase):
         said = self.refusal(lambda: self.asked(expect={
             "work_ref": {"authority_uuid": UUID, "work_id": OTHER_WORK},
             "participant": IMPLEMENTER, "generation": 1}))
-        self.assertIn("no such Work", said)
+        self.assertIn("no such Job", said)
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -4,6 +4,7 @@ The installer fixture supplies an inert runtime; no provider or engine runs.
 Capture, nomination and mark-done are the real owner operations.
 """
 import io
+import os
 import unittest
 import json
 from pathlib import Path
@@ -132,7 +133,7 @@ class ArchiveWork(JobArchiveCase):
         self.assertIn("no terminal outcome", said)
         self.assertIn("baton-v12-stack job mark-done " + self.display(1) + " --run " + self.job, said)
         self.assertIn("baton-v12-stack job close " + self.display(1), said)
-        self.assertIn("archive-work", said)
+        self.assertIn("baton-v12-stack job archive " + self.display(1), said)
         store, _ = self.rows()
         self.assertIsNone(store.operation_record("archive-open"))
         self.assertFalse(self.row(self.read(), self.job)["archived"])
@@ -202,10 +203,10 @@ class FailedRunArchive(JobArchiveCase):
 class NoRunLevelArchive(JobArchiveCase):
     def test_run_level_verbs_refuse_and_name_the_job_level_command(self):
         self.done_run()
-        for verb, successor in (("archive-job", "archive-work"), ("restore-job", "restore-work")):
+        for verb, successor in (("archive-job", "archive"), ("restore-job", "restore")):
             said = self.refused(verb, self.job, verb + "-run")
             self.assertIn("Runs are never archived", said)
-            self.assertIn("manager " + successor + " --instance INSTANCE --job JOB", said)
+            self.assertIn("baton-v12-stack job " + successor + " J", said)
             store, _ = self.rows()
             self.assertIsNone(store.operation_record(verb + "-run"))
         self.assertFalse(self.row(self.read(), self.job)["archived"])
@@ -305,7 +306,7 @@ class AuthorityArchive(JobArchiveCase):
 
     def test_open_and_unfinished_jobs_refuse_with_resolving_commands(self):
         from baton_v12.authority import Refusal
-        with self.assertRaisesRegex(Refusal, 'baton-v12-stack job close .* before `baton-v12-stack manager archive-work'):
+        with self.assertRaisesRegex(Refusal, 'baton-v12-stack job close .* before `baton-v12-stack job archive '):
             self.change(0)
         self.start()
         self.close_work(1, 'non-satisfying')
@@ -372,6 +373,8 @@ class RefusalCommandsParse(unittest.TestCase):
         self.assertEqual(argv[0], 'baton-v12-stack')
         argv = argv[1:]
         self.assertIsNone(cli_renames.refusal(argv), command)
+        self.assertIsNone(cli_renames.flag_refusal(argv), command)  # 05A: flags in the user's spelling
+        argv = cli_renames.flag_wire(argv)
         self.assertIn(argv[0], stack_command.COMMANDS, command)
         if argv[0] == 'job':
             row = max((row for row in cli_renames.RENAMES if tuple(argv[:len(row.new)]) == row.new), key=lambda row: len(row.new))
@@ -563,8 +566,275 @@ class HostJobArchive(JobArchiveCase):
                                     "--reason", "done")
         self.assertEqual((code, out), (2, ""), err)
         self.assertIn("is already closed (satisfied-elsewhere)", err)
-        self.assertIn("manager archive-work", err)
+        self.assertIn("baton-v12-stack job archive " + self.display(1), err)
         self.assertNotIn("job close", err)
         self.assertIsNone(self.host(run)["closure"])
+
+def _keys(value):
+    """Every mapping key in a JSON document, recursively."""
+    if isinstance(value, dict):
+        return [key for key in value] + [inner for one in value.values() for inner in _keys(one)]
+    if isinstance(value, list):
+        return [inner for one in value for inner in _keys(one)]
+    return []
+
+
+class JobFinish(JobArchiveCase):
+    """059 (owner ruling 2026-12-16): `job finish J`, `job archive J` and
+    `job restore J` take only the Job ID; reruns answer "already ..." (exit 0)
+    and anything unprovable refuses naming the one missing operand. Real stores,
+    real Git repositories and the installed router; the accepted-candidate and
+    retained-checkpoint readers are simulated (as in the 04D proof tests)."""
+
+    COMMIT = HostJobArchive.COMMIT
+    stack = HostJobArchive.stack
+    host_run = HostJobArchive.host_run
+    satisfied_elsewhere = HostJobArchive.satisfied_elsewhere
+
+    def git(self, repo, *args):
+        import subprocess
+        env = dict(os.environ, GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="f@example.invalid",
+                   GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="f@example.invalid", GIT_CONFIG_NOSYSTEM="1")
+        return subprocess.run(["git", "-C", str(repo), *args], env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def land(self, subject, name="fix.txt", data="fixed\n"):
+        """A commit on the Job's source repository's current branch."""
+        Path(self.source, name).write_text(data)
+        self.git(self.source, "add", "-A")
+        self.git(self.source, "commit", "-qm", subject)
+        return self.git(self.source, "rev-parse", "HEAD")
+
+    def cmd(self, verb, *argv):
+        return self.stack("job", verb, self.display(1), "--instance", self.selector, *argv)
+
+    def finish(self, *argv):
+        code, out, err = self.cmd("finish", *argv)
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def closure(self):
+        with Authority.open_readonly(self.owned["authority_store"]) as authority:
+            return authority.project_work(self.captures[1]["work_id"])
+
+    def grant(self):
+        with Authority.open(self.owned["authority_store"]) as authority:
+            scope = authority.project_work(self.captures[1]["work_id"])["scope"]
+            if not authority.holds_capability("baton.slaw", "close", scope=scope):
+                authority.grant_capability("baton.slaw", "close", scope=scope)
+
+    def assert_archived(self):
+        store, _ = self.rows()
+        self.assertTrue(job_archive.states(store)[self.captures[1]["work_id"]]["archived"])
+
+    def test_a_host_fix_finishes_with_only_j_from_its_host_phase_commit_and_reruns(self):
+        self.grant()
+        commit = self.land("Host fix")
+        run = self.host_run()
+        code, out, said = self.outcome("finish-host-phase", "--instance", self.selector, "--job", run, "--phase", "implementation",
+                                       "--outcome", "success", "--evidence", "commit " + commit, "--note", "Landed")
+        self.assertEqual(code, 0, said)
+        answer = self.finish()
+        self.assertEqual((answer["outcome"], answer["commit"], answer["evidence_from"], answer["archived"]),
+                         ("satisfied-elsewhere", commit, "host phase", True))
+        self.assertTrue(answer["request_id_generated"])
+        self.assertEqual((self.closure()["status"], self.closure()["outcome"]), ("closed", "satisfied-elsewhere"))
+        self.assert_archived()
+        again = self.finish()
+        self.assertEqual(again["result"], "already finished and archived")
+
+    def test_a_host_fix_finishes_from_a_main_commit_naming_the_job(self):
+        self.grant()
+        self.host_run()
+        self.land("Another fix (0ZZ)", name="other.txt")
+        commit = self.land("A batch of host fixes (" + self.display(0) + ", " + self.display(1) + ")")
+        answer = self.finish()
+        self.assertEqual((answer["outcome"], answer["commit"], answer["evidence_from"]), ("satisfied-elsewhere", commit, "commit subject"))
+        self.assert_archived()
+
+    def test_an_unprovable_host_fix_refuses_naming_the_one_missing_operand(self):
+        self.grant()
+        run = self.host_run()
+        self.land("Unrelated (0ZZ)")
+        code, out, err = self.cmd("finish")
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("baton-v12-stack job finish " + self.display(1) + " --commit C", err)
+        self.assertIn("nothing was done", err)
+        self.assertEqual(self.closure()["status"], "open")
+        self.assertIsNone(HostJobArchive.host(self, run)["closure"])
+        # Naming it finishes.
+        commit = self.land("The fix", name="named.txt")
+        self.assertEqual(self.finish("--commit", commit)["commit"], commit)
+        self.assert_archived()
+
+    def test_an_already_closed_job_just_archives(self):
+        self.host_run()
+        self.satisfied_elsewhere()
+        answer = self.finish()
+        self.assertEqual((answer["result"], answer["archived"]), ("already closed", True))
+        self.assert_archived()
+
+    def candidate(self, subject):
+        """A Run with an accepted candidate (simulated readers) and its bytes landed on main."""
+        import shutil
+        from unittest import mock
+        from baton_v12.checkpoint_profiles import GIT_PROFILE
+        from baton_v12.contracts import digest
+        from baton_v12.job_manager import job_integration
+        from baton_v12.worker_manager import review_cycles
+        from tests.job_manager.test_job_integration import PHASES, verdict
+        self.start()
+        line = Path(self.root, "line")
+        shutil.rmtree(line, ignore_errors=True)
+        self.git(self.source, "clone", "-q", str(self.source), str(line))
+        base = self.git(line, "rev-parse", "HEAD")
+        Path(line, "reviewed.txt").write_text("reviewed bytes\n")
+        self.git(line, "add", "-A")
+        self.git(line, "commit", "-qm", "candidate")
+        head = self.git(line, "rev-parse", "HEAD")
+        self.git(line, "update-ref", "refs/checkpoints/reviewed", head)
+        tree = self.git(line, "rev-parse", "HEAD^{tree}")
+        evidence = {"base": base, "head": head, "tree": tree, "paths": ["reviewed.txt"], "path_set_digest": digest(["reviewed.txt"]),
+                    "profile": GIT_PROFILE, "reference": "refs/checkpoints/reviewed"}
+        eligible = {"line_id": "line-a", "checkpoint_id": "checkpoint-a", "verdict_id": "verdict-a",
+                    "checkpoint_digest": "sha256:retained", "evidence": evidence}
+        accepted = verdict(base_object=base, head_object=head, tree_object=tree)
+        for patch in (mock.patch.object(job_integration, "accepted_candidate", side_effect=lambda *a: (PHASES, dict(accepted))),
+                      mock.patch.object(review_cycles, "integration_checkpoint", side_effect=lambda *a: eligible),
+                      mock.patch.object(review_cycles, "line_of", return_value={"line_path": str(line)})):
+            patch.start()
+            self.addCleanup(patch.stop)
+        landed = self.land(subject, name="reviewed.txt", data="reviewed bytes\n") if subject else None
+        return head, landed
+
+    def test_an_accepted_baton_candidate_on_main_is_recorded_integrated_and_archived(self):
+        head, landed = self.candidate("Batch commit (" + self.display(1) + ", 0ZZ)")
+        decided = json.loads(self.cmd("decisions")[1])
+        self.assertEqual(decided["owner_action"], "integration-due")
+        self.assertEqual(decided["run"]["accepted_candidate"], head)
+        answer = self.finish()
+        self.assertEqual((answer["outcome"], answer["run"], answer["candidate"], answer["commit"]), ("integrated", self.job_id(), head, landed))
+        self.assert_archived()
+        self.assertEqual(self.finish()["result"], "already finished and archived")
+
+    def job_id(self):
+        return self.job
+
+    def test_an_accepted_candidate_not_found_on_main_refuses_naming_commit(self):
+        self.candidate(None)
+        code, out, err = self.cmd("finish")
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("names Job " + self.display(1), err)
+        self.assertIn("job finish " + self.display(1) + " --commit C", err)
+        self.assertIn("searched " + os.path.realpath(self.source), err)
+        self.assertIn("job finish " + self.display(1) + " --repository", err)
+
+    def stale_mirror(self):
+        """The Job's source becomes a stale mirror whose origin is the owner's
+        repository, where main moves on (the live layout, 059 review)."""
+        import shutil
+        target = Path(self.root, "owner-main")
+        shutil.rmtree(target, ignore_errors=True)
+        self.git(self.source, "clone", "-q", str(self.source), str(target))
+        self.git(self.source, "remote", "add", "origin", str(target))
+        return target
+
+    def land_in(self, repo, subject, name, data="fixed\n"):
+        Path(repo, name).write_text(data)
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-qm", subject)
+        return self.git(repo, "rev-parse", "HEAD")
+
+    def test_a_stale_source_mirror_finds_main_through_its_origin_with_no_operands(self):
+        self.grant()
+        self.host_run()
+        target = self.stale_mirror()
+        commit = self.land_in(target, "Host fix (" + self.display(1) + ")", "fix.txt")
+        with self.assertRaises(Exception):
+            self.git(self.source, "cat-file", "-e", commit)
+        answer = self.finish()
+        self.assertEqual((answer["outcome"], answer["commit"], answer["repository"]), ("satisfied-elsewhere", commit, os.path.realpath(target)))
+        self.assert_archived()
+
+    def test_an_accepted_candidate_landed_on_main_behind_a_stale_mirror_is_integrated(self):
+        head, _ = self.candidate(None)
+        target = self.stale_mirror()
+        landed = self.land_in(target, "Batch (" + self.display(1) + ")", "reviewed.txt", "reviewed bytes\n")
+        answer = self.finish()
+        self.assertEqual((answer["outcome"], answer["candidate"], answer["commit"], answer["repository"]),
+                         ("integrated", head, landed, os.path.realpath(target)))
+
+    def test_commit_absent_from_the_mirror_but_in_the_target_finishes(self):
+        self.grant()
+        self.host_run()
+        target = self.stale_mirror()
+        commit = self.land_in(target, "Unnamed host fix", "fix.txt")
+        self.assertEqual(self.finish("--commit", commit[:12])["commit"], commit)
+
+    def test_with_no_resolvable_main_the_refusal_names_repository_and_where_it_looked(self):
+        self.grant()
+        self.host_run()
+        elsewhere = Path(self.root, "unrelated-main")
+        self.git(self.source, "clone", "-q", str(self.source), str(elsewhere))
+        commit = self.land_in(elsewhere, "The fix", "fix.txt")
+        for argv in ((), ("--commit", commit)):
+            with self.subTest(argv=argv):
+                code, out, err = self.cmd("finish", *argv)
+                self.assertEqual((code, out), (2, ""), err)
+                self.assertIn("job finish " + self.display(1) + " --repository", err)
+                self.assertIn("searched " + os.path.realpath(self.source), err)
+        # Naming it finishes, and the instance remembers it for the next finish.
+        answer = self.finish("--commit", commit, "--repository", str(elsewhere))
+        self.assertEqual((answer["commit"], answer["repository"]), (commit, os.path.realpath(elsewhere)))
+        from tools import instance, job_finish
+        self.assertEqual(job_finish.recorded_repository(instance.read(self.selector)), os.path.realpath(elsewhere))
+
+    def test_main_naming_the_job_with_other_bytes_finishes_satisfied_elsewhere_via_the_named_command(self):
+        head, _ = self.candidate(None)
+        fixed = self.land_in(self.source, "Host-fixed instead (" + self.display(1) + ")", "reviewed.txt", "other bytes\n")
+        code, out, err = self.cmd("finish")
+        self.assertEqual((code, out), (2, ""), err)
+        named = "job finish " + self.display(1) + " --commit " + fixed + " --repository " + os.path.realpath(self.source)
+        self.assertIn(named, err)
+        answer = self.finish(*named.split()[3:])
+        self.assertEqual((answer["outcome"], answer["candidate"], answer["commit"]), ("satisfied-elsewhere", head, fixed))
+        self.assertIsNotNone(answer["closure"]["job_closure"])
+        self.assert_archived()
+        self.assertEqual(self.finish(*named.split()[3:])["result"], "already finished and archived")
+
+    def test_decisions_takes_only_j_and_agrees_with_status(self):
+        self.start()
+        code, out, err = self.cmd("decisions")
+        self.assertEqual(code, 0, err)
+        decided = json.loads(out)
+        self.assertNotIn(decided["owner_action"], ("integration-due", "awaiting-verification"))
+        self.assertIsNone(decided["run"]["accepted_candidate"])
+        self.assertIn("phases that have not finished", decided["run"]["reason"])
+        # 05A: user vocabulary is Job and Run, keys included; the Job's full ID is a value.
+        self.assertEqual((decided["job"]["display_id"], decided["job"]["id"]), (self.display(1), self.captures[1]["work_id"]))
+        self.assertFalse([key for key in json.dumps(decided) and _keys(decided) if "work" in key.lower()])
+
+    def test_archive_and_restore_take_only_j_and_reruns_say_already(self):
+        self.host_run()
+        self.satisfied_elsewhere()
+        for verb, result in (("archive", "archived"), ("archive", "already archived"), ("restore", "restored"),
+                             ("restore", "already visible (not archived)")):
+            code, out, err = self.cmd(verb)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["result"], result)
+        code, out, err = self.stack("manager", "archive-work", "--instance", self.selector, "--job", self.display(1), "--request-id", str(uuid4()))
+        self.assertEqual(code, 2, err)
+        self.assertIn("job archive " + self.display(1), err)
+
+    def test_the_instance_defaults_to_the_commands_own(self):
+        import sys
+        from unittest import mock
+        from tools import instance, job_finish, stack_command
+        with mock.patch.object(stack_command, "frozen", return_value=False):
+            with self.assertRaisesRegex(instance.InstanceRefusal, "--instance"):
+                job_finish.with_own_instance([self.display(1)])
+        executable = str(Path(self.selector).parent / instance.DISTRO / "baton-v12-stack")
+        with mock.patch.object(stack_command, "frozen", return_value=True), mock.patch.object(sys, "executable", executable):
+            self.assertEqual(job_finish.with_own_instance([self.display(1)]), [self.display(1), "--instance", self.selector])
+        self.assertEqual(job_finish.with_own_instance(["--instance", "x"]), ["--instance", "x"])
 
 del JobArchiveCase

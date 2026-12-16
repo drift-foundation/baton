@@ -957,7 +957,8 @@ class TheCommandRequestsTheOperation(FreshAttemptCase):
                                                clock=self.clock, stream=stream))
         self.assertEqual(state(), "intended")
         ports["binding"] = ports["binding"].held
-        new = ["run", "fresh-attempt", PRIOR, *triple, *operands]
+        from tools import cli_renames  # 05A: the installed flag spellings
+        new = cli_renames.flag_user(["run", "fresh-attempt", PRIOR, *triple, *operands])
         finished = driven(lambda stream: self.assertEqual(stack_command.main(new), 0))
         self.assertEqual(finished["job_id"], FRESH)
         self.assertEqual(state(), "admitted")

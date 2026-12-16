@@ -31,9 +31,9 @@ def canonical_key(value):
 def _value(value):
     check_text(value, "a Work tag value")
     if not value.strip():
-        raise Refusal("a Work tag value must be nonblank")
+        raise Refusal("a Job tag value must be nonblank")
     if len(value) > MAX_VALUE_LENGTH:
-        raise Refusal(f"a Work tag value is at most {MAX_VALUE_LENGTH} characters")
+        raise Refusal(f"a Job tag value is at most {MAX_VALUE_LENGTH} characters")
     return value
 
 
@@ -43,7 +43,7 @@ def parse(spelled):
     key, separator, value = spelled.partition("=")
     if not separator:
         raise Refusal(
-            f"a Work tag is spelled key=value and {name_of(spelled)} has no "
+            f"a Job tag is spelled key=value and {name_of(spelled)} has no "
             f"'='; a bare key is a label, which has its own verbs")
     return canonical_key(key), _value(value)
 
@@ -65,7 +65,7 @@ def tag(core, owner, *, work, key, value, operation_id):
             count = core._store.get("SELECT COUNT(*) AS held FROM work_tag WHERE work_id=?",
                                     work_id)["held"]
             if count >= MAX_TAGS:
-                raise Refusal(f"a Work holds at most {MAX_TAGS} tags")
+                raise Refusal(f"a Job holds at most {MAX_TAGS} tags")
             core._store.run("INSERT INTO work_tag (work_id, key, value, at) VALUES (?, ?, ?, ?)",
                             work_id, named, said, at)
         elif applied:

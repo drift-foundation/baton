@@ -399,9 +399,9 @@ def main(argv, *, clock=None, stream=None):
                              "owner, and a decision must not be able to "
                              "change the evidence it is judging")
     parser.add_argument("--authority", required=True,
-                        help="the Authority store whose Work this failure "
+                        help="the Authority store whose Job this failure "
                              "ran under; it resolves the deciding "
-                             "participant's principal and the Work's own "
+                             "participant's principal and the Job's own "
                              "effective scope, and this command writes "
                              "nothing to it")
     parser.add_argument("--instance", required=True,
@@ -413,7 +413,7 @@ def main(argv, *, clock=None, stream=None):
     parser.add_argument("--owners", default="tools.recovery_decision:owners",
                         help="the deployment's owner-port factory as "
                              "module:attribute; it composes the owner "
-                             "authorization, the host exclusion, the Work "
+                             "authorization, the host exclusion, the Job "
                              "authorization, the deployment binding and the "
                              "instance guard over this instance's own stores")
     parser.add_argument("--failure", required=True,
@@ -424,7 +424,7 @@ def main(argv, *, clock=None, stream=None):
     reading.add_argument("--participant", default=None,
                          help="the acting participant. On recovery-item it "
                               "is optional and reports whether that address "
-                              "holds the decision capability in the Work's "
+                              "holds the decision capability in the Job's "
                               "own scope; on recovery-decide it is required "
                               "and there is deliberately no --actor")
     reading.add_argument("--control-report", action="store_true",

@@ -17,10 +17,9 @@ SCHEMA = 'baton.v12.job-archive/1'
 KIND = 'job-archive'
 # Release 31 review: every command a refusal names is an installed spelling
 # with its exact operands; tests/tools/test_terminal_job_archive.py parses
-# each entry through the router. (The archive itself is `manager
-# archive-work` until 01L S7 exposes a Job spelling.)
+# each entry through the router. (059: the archive is `job archive J`.)
 STEPS = dict(
-    archive='baton-v12-stack manager archive-work --instance INSTANCE --job {job} --request-id NEW_UUID',
+    archive='baton-v12-stack job archive {job} --instance INSTANCE',
     view='baton-v12-stack job status {job} --instance INSTANCE',
     status='baton-v12-stack status --instance INSTANCE',
     close='baton-v12-stack job close {job} --instance INSTANCE --participant OWNER --request-id NEW_UUID --outcome OUTCOME --rationale TEXT',

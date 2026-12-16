@@ -101,13 +101,15 @@ class Fixture(unittest.TestCase):
         """
         # 01L S6b: the installed spelling is `job VERB J`; `close` is the
         # owning parser here (its `job close` composition is proved in
-        # test_owner_commented_closure).
+        # test_owner_commented_closure). 059: `pending` is the Authority half
+        # of `job decisions J`, whose composition with the Run's accepted
+        # state is proved in test_terminal_job_archive.JobFinish.
         from tools import cli_renames, disposition_command
         found = cli_renames.match(["disposition", *operands])
         out, err = io.StringIO(), io.StringIO()
         from tools import command_errors
         with redirect_stdout(out), redirect_stderr(err):
-            if found is None or found[0].new == ("job", "close"):
+            if found is None or found[0].new in (("job", "close"), ("job", "decisions")):
                 code = disposition_command.main(list(operands))
             else:
                 try:
